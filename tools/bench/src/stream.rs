@@ -311,6 +311,9 @@ impl Sampler {
     pub fn phase(&self, phase: Phase) {
         self.phase.store(phase as u8, Ordering::Relaxed);
     }
+    pub fn in_checkpoint(&self) -> bool {
+        self.phase.load(Ordering::Relaxed) == Phase::Checkpoint as u8
+    }
     pub fn peak(&self, phase: Phase) -> u64 {
         self.peaks[phase as usize].load(Ordering::Relaxed)
     }

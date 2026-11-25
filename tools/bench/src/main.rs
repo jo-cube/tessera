@@ -7,6 +7,7 @@ mod store;
 mod stream;
 mod stream_state;
 mod streaming;
+mod view;
 mod zipf;
 use data::*;
 use hdrhistogram::Histogram;
@@ -361,7 +362,7 @@ impl Span {
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
 const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,bursts,reader_scale,writer_scale,zipf,\
-    stream_state";
+    stream_state,view";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -436,6 +437,11 @@ impl Filter {
             !wants(&f.cases, "stream_state") || (f.datasets == "C" && f.engines == "tessera"),
             "stream_state runs with --dataset C --engine tessera"
         );
+        assert!(
+            !wants(&f.cases, "view")
+                || (f.datasets.split(',').all(|d| d != "C") && f.engines == "tessera"),
+            "view runs with --dataset A or B --engine tessera"
+        );
         f
     }
 }
@@ -466,11 +472,11 @@ fn all(outdir: &str, filter: &Filter) {
             .copied()
             .filter(|e| wants(&filter.engines, e))
         {
-            // Each stream_state configuration runs in its own child.
+            // Each stream_state and view configuration runs in its own child.
             let regular: Vec<&str> = filter
                 .cases
                 .split(',')
-                .filter(|c| *c != "stream_state")
+                .filter(|c| *c != "stream_state" && *c != "view")
                 .collect();
             let mut runs: Vec<(String, Vec<(&str, String)>)> = Vec::new();
             if !regular.is_empty() {
@@ -483,6 +489,15 @@ fn all(outdir: &str, filter: &Filter) {
                         ("TESSERA_BENCH_SS_CADENCE", c),
                     ];
                     runs.push(("stream_state".into(), env));
+                }
+            }
+            if wants(&filter.cases, "view") {
+                for (w, r, c) in view::matrix() {
+                    let env = vec![
+                        ("TESSERA_BENCH_VIEW_THREADS", format!("{w}x{r}")),
+                        ("TESSERA_BENCH_VIEW_CADENCE", c),
+                    ];
+                    runs.push(("view".into(), env));
                 }
             }
             for (cases, env) in runs {
@@ -785,6 +800,9 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
 
     if engine == "tessera" && wants(cases, "stream_state") {
         stream_state::run(&data, outdir, &out);
+    }
+    if engine == "tessera" && wants(cases, "view") {
+        view::run(&data, outdir, &out);
     }
 
     if wants(cases, "writer_scale") {
