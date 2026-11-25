@@ -31,13 +31,13 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 ```
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
-`update_heavy`, `bursts`, `reader_scale`, `writer_scale`, `zipf` and
-`stream_state` when named via `--case`. Datasets
+`update_heavy`, `bursts`, `reader_scale`, `writer_scale`, `zipf`,
+`stream_state` and `view` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
 updated state first; `writer_scale` opens a fresh store per configuration.
 Tessera-only selections skip RAM-disk setup unless they include
-`stream_state`. Each child process has a
+`stream_state` or `view`. Each child process has a
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
 for the regular suite.
 
@@ -133,8 +133,41 @@ Additional selectable cases:
   time to first get, replay time, oracle result and point gets per second
   on the reopened state for 1.5 s. `checkpoints-<row>.csv` lists every
   checkpoint.
+- `view` (`--dataset A` or `B`, `--engine tessera` only): a materialized
+  view with readers beside the writers, on the same checkpoint, crash and
+  replay harness as `stream_state`. Keyspaces are `rows` (key to latest
+  record), `index` (a one-byte bucket, the hash of the value mod 64, then
+  the key, to an empty value) and `agg` (8-byte group to 24 bytes: live
+  count, sum of value lengths, last offset). An event upserts or deletes
+  one key: it gets the old row and the group's aggregate, then writes the
+  row, the index delta (only when the bucket changes) and the aggregate in
+  one batch. Writers own the groups that hash to their partition. The
+  rebuild writes every record once in a shuffled order, 64 per batch with
+  an in-batch aggregate overlay, so its old-row gets miss; it checkpoints
+  at the selected cadence (except in the last half interval), drains and
+  commits a checkpoint at offset 0. The steady phase runs one event per
+  record in its own batch: scrambled Zipfian (θ = 0.99) keys, 2% deletes,
+  otherwise the key's other prepared value where it has one. Readers run
+  through the whole steady phase, checkpoints included, each with its own
+  `Reader`: 80% `rows` gets (scrambled Zipfian with its own seed, 10%
+  misses), 15% `agg` gets (uniform groups) and 5% `index` prefix scans of
+  a bucket and group, capped at 100 entries. Reader latency is reported
+  separately for operations that overlap a checkpoint. The oracle checks
+  20k sampled `rows` keys, 200 sampled index scans against the expected
+  rows and up to 2,000 group aggregates exactly, and the offsets in
+  `metadata()`. Events, queries, partitions, the schedules and the oracle
+  are generated before the engine opens. Rows are
+  `view_w<W>r<R>_<cadence>`; `TESSERA_BENCH_VIEW_THREADS` (writers x
+  readers, for example `1x4,4x4`) and `TESSERA_BENCH_VIEW_CADENCE` select
+  the matrix, by default `1x4` at all three cadences. Beyond the
+  `stream_state` event, checkpoint and recovery rows, it reports rebuild
+  wall time, CPU, write amplification and checkpoints, reader operations
+  per second and thread CPU per read, get and scan p99 inside and outside
+  checkpoints, decoded bytes per reader get and scan, and reads per second
+  on the reopened view for 1.5 s. Event CPU excludes the readers' thread
+  CPU.
 
-Tessera uses default options and, outside `stream_state`, one keyspace,
+Tessera uses default options and, outside `stream_state` and `view`, one keyspace,
 and reads through one `Reader` per thread. RocksDB disables WAL and syncs, uses four
 background jobs, dynamic leveled compaction, two 64 MiB write buffers, LZ4
 upper levels, Zstandard at the bottom, 16 KiB blocks and Bloom filters.
