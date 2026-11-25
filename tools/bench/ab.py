@@ -239,9 +239,9 @@ def run_all(args):
     out = ROOT / 'target/ab' / stamp
     out.mkdir(parents=True)
     command = ' '.join(shlex.quote(a) for a in ['tools/bench/ab.py', *sys.argv[1:]])
-    scale = os.environ.get('TESSERA_BENCH_SCALE')
-    if scale:
-        command = f'TESSERA_BENCH_SCALE={scale} {command}'
+    inherited = [f'{k}={shlex.quote(v)}' for k, v in sorted(os.environ.items())
+                 if k.startswith('TESSERA_BENCH_')]
+    command = ' '.join([*inherited, command])
     made = []
     meta = {'command': command, 'run_args': args.run_args, 'runs': []}
     try:
