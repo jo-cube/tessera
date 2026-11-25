@@ -41,6 +41,51 @@ Tessera-only selections skip RAM-disk setup unless they include
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
 for the regular suite.
 
+`TESSERA_BENCH_OUT` names the output directory instead; it must not exist.
+
+## A/B comparisons
+
+`tools/bench/ab.py` runs two sides of a comparison as interleaved replicates
+and judges each metric by fixed rules. It never tunes or reruns on its own.
+
+```sh
+TESSERA_BENCH_SCALE=8 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
+tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C --engine tessera
+tools/bench/ab.py --report target/ab/<timestamp>
+```
+
+A side is a commit-ish, checked out as a detached worktree under `target/ab/`
+and removed at the end, or the path of an existing checkout. Equal commits
+share one worktree, so `BASE` may equal `VARIANT`: that gives a noise floor,
+or with `--base-env` and `--variant-env` a comparison of settings on one
+commit. A worktree whose `run.sh` lacks `TESSERA_BENCH_OUT` gets this
+checkout's `run.sh`. Arguments after `--` go to every `run.sh` call, and
+variables already set, such as `TESSERA_BENCH_SCALE`, reach both sides.
+
+`--reps N` (default 3) runs N pairs, alternating which side goes first
+(ABBA...), each under `caffeinate -i` in its own `TESSERA_BENCH_OUT`. A run
+that fails, or that overlaps a sleep or wake entry in `pmset -g log`, is
+excluded. Each numeric `(dataset, engine, case, metric)` row gets a class
+from its name (the `CLASSES` table at the top of the script) and a verdict:
+
+| class | difference that counts |
+|---|---|
+| timings, CPU, rates | medians outside each other's ranges, ≥ 3% apart and > 3× the larger CoV |
+| work: write amplification, bytes per logical byte, compaction, flush, checkpoint and decoded bytes, probes, locks per op | medians outside each other's ranges, ≥ 10% apart |
+| settled heap / stored bytes / peak heap | the same, ≥ 2% / ≥ 1% / ≥ 10% |
+
+Rates are higher-is-better; everything else is lower-is-better. A verdict is
+`better`, `worse` or `same`, marked `noisy` when either side's CoV exceeds
+5%. Metrics outside every class, such as counts, RSS and footprint, are
+listed with their medians and no verdict. A side left with fewer than two
+runs gets `too few runs`.
+
+Results go to `target/ab/<timestamp>/`: each run's directory and log,
+`meta.json` (command, commits, env sets, run windows and exclusions),
+`ab.csv` (one row per metric: medians, ranges, CoVs, delta, class, verdict)
+and `ab.md`, the table with differences first. `--report DIR` rebuilds
+`ab.csv` and `ab.md` from a copied directory.
+
 ## Workloads and accounting
 
 Dataset A is 1 GiB of grouped JSON; B is 512 MiB of weak-locality JSON; C is
