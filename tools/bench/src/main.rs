@@ -4,6 +4,8 @@
 mod data;
 mod scaling;
 mod store;
+mod stream;
+mod stream_state;
 mod streaming;
 mod zipf;
 use data::*;
@@ -358,8 +360,8 @@ impl Span {
 // ---- orchestrator ----
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
-const ALL_CASES: &str =
-    "load,update,update_heavy,reads,scan,mixed,bulk,bursts,reader_scale,writer_scale,zipf";
+const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,bursts,reader_scale,writer_scale,zipf,\
+    stream_state";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -430,6 +432,10 @@ impl Filter {
                 "unknown case {c}; cases are {ALL_CASES}"
             );
         }
+        assert!(
+            !wants(&f.cases, "stream_state") || (f.datasets == "C" && f.engines == "tessera"),
+            "stream_state runs with --dataset C --engine tessera"
+        );
         f
     }
 }
@@ -460,61 +466,86 @@ fn all(outdir: &str, filter: &Filter) {
             .copied()
             .filter(|e| wants(&filter.engines, e))
         {
-            eprintln!("[{:>5.0}s] {ds} {engine}", started.elapsed().as_secs_f64());
-            let mut child = Command::new(&exe)
-                .args([
-                    "case",
-                    ds,
-                    engine,
-                    outdir,
-                    &rate.to_string(),
-                    &filter.cases,
-                    if filter.streaming {
-                        "streaming"
-                    } else {
-                        "memory"
-                    },
-                ])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let lines = thread::spawn(move || {
-                BufReader::new(stdout)
-                    .lines()
-                    .map(Result::unwrap)
-                    .collect::<Vec<_>>()
-            });
-            let deadline = Instant::now() + Duration::from_secs(300);
-            let status = loop {
-                if let Some(s) = child.try_wait().unwrap() {
-                    break s.to_string();
-                }
-                if Instant::now() > deadline {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    break "killed: timeout".into();
-                }
-                thread::sleep(Duration::from_millis(100));
-            };
-            let mut lines = lines.join().unwrap();
-            if status != "exit status: 0" {
-                failed = true;
-                lines.push(format!(
-                    "{ds},{engine},process,status,{}",
-                    status.replace(',', ";")
-                ));
+            // Each stream_state configuration runs in its own child.
+            let regular: Vec<&str> = filter
+                .cases
+                .split(',')
+                .filter(|c| *c != "stream_state")
+                .collect();
+            let mut runs: Vec<(String, Vec<(&str, String)>)> = Vec::new();
+            if !regular.is_empty() {
+                runs.push((regular.join(","), Vec::new()));
             }
-            for l in lines {
-                writeln!(csv, "{l}").unwrap();
-                let f: Vec<&str> = l.splitn(5, ',').collect();
-                if f.len() != 5 {
-                    continue;
+            if wants(&filter.cases, "stream_state") {
+                for (t, c) in stream_state::matrix() {
+                    let env = vec![
+                        ("TESSERA_BENCH_SS_THREADS", t.to_string()),
+                        ("TESSERA_BENCH_SS_CADENCE", c),
+                    ];
+                    runs.push(("stream_state".into(), env));
                 }
-                if engine == "tessera" && f[2] == "update" && f[3] == "ops_s" {
-                    rate = 0.7 * f[4].parse::<f64>().unwrap();
+            }
+            for (cases, env) in runs {
+                eprintln!(
+                    "[{:>5.0}s] {ds} {engine} {cases} {env:?}",
+                    started.elapsed().as_secs_f64()
+                );
+                let mut child = Command::new(&exe)
+                    .args([
+                        "case",
+                        ds,
+                        engine,
+                        outdir,
+                        &rate.to_string(),
+                        &cases,
+                        if filter.streaming {
+                            "streaming"
+                        } else {
+                            "memory"
+                        },
+                    ])
+                    .envs(env.iter().map(|(k, v)| (k, v)))
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let lines = thread::spawn(move || {
+                    BufReader::new(stdout)
+                        .lines()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>()
+                });
+                let deadline = Instant::now() + Duration::from_secs(300);
+                let status = loop {
+                    if let Some(s) = child.try_wait().unwrap() {
+                        break s.to_string();
+                    }
+                    if Instant::now() > deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        break "killed: timeout".into();
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                };
+                let mut lines = lines.join().unwrap();
+                if status != "exit status: 0" {
+                    failed = true;
+                    lines.push(format!(
+                        "{ds},{engine},process,status,{}",
+                        status.replace(',', ";")
+                    ));
                 }
-                rows.push(std::array::from_fn(|j| f[j].to_owned()));
+                for l in lines {
+                    writeln!(csv, "{l}").unwrap();
+                    let f: Vec<&str> = l.splitn(5, ',').collect();
+                    if f.len() != 5 {
+                        continue;
+                    }
+                    if engine == "tessera" && f[2] == "update" && f[3] == "ops_s" {
+                        rate = 0.7 * f[4].parse::<f64>().unwrap();
+                    }
+                    rows.push(std::array::from_fn(|j| f[j].to_owned()));
+                }
             }
         }
     }
@@ -750,6 +781,10 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         bursts(&store, &mut data, &mut rng, &memory, &out);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    if engine == "tessera" && wants(cases, "stream_state") {
+        stream_state::run(&data, outdir, &out);
     }
 
     if wants(cases, "writer_scale") {

@@ -1,5 +1,6 @@
 //! One interface over Tessera and the RocksDB adapter in native.cc.
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
 use tessera::diagnostics::{EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
@@ -168,7 +169,8 @@ fn memtable_metrics(phase: &str, out: &super::Out, stats: tessera::diagnostics::
 }
 
 impl Store {
-    pub fn tessera() -> Self {
+    /// Default options with the bench's `TESSERA_BENCH_*` overrides.
+    pub fn tessera_options() -> Options {
         let mut options = Options::default();
         if let Ok(mib) = std::env::var("TESSERA_BENCH_MEMTABLE_MIB") {
             options.memtable_size = mib
@@ -193,6 +195,10 @@ impl Store {
                 }
             };
         }
+        options
+    }
+    pub fn tessera() -> Self {
+        let options = Self::tessera_options();
         eprintln!(
             "Tessera: level_ratio={}, background_threads={}, compression={:?}",
             options.level_ratio, options.background_threads, options.compression
@@ -200,6 +206,20 @@ impl Store {
         let engine = Engine::in_memory(options).unwrap();
         let ks = engine.keyspace("bench").unwrap();
         Self::T(engine, ks)
+    }
+    /// Opens Tessera in `dir`, recovering its latest checkpoint if it has
+    /// one, with `keyspace` as the store's keyspace.
+    pub fn tessera_at(dir: &Path, keyspace: &str) -> Self {
+        let engine = Engine::open(dir, Self::tessera_options()).unwrap();
+        let ks = engine.keyspace(keyspace).unwrap();
+        Self::T(engine, ks)
+    }
+    pub fn engine(&self) -> Option<&Engine> {
+        if let Self::T(e, _) = self {
+            Some(e)
+        } else {
+            None
+        }
     }
     pub fn rocks(dir: &str, cache: u64) -> Self {
         let c = CString::new(dir).unwrap();
