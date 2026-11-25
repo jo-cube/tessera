@@ -12,15 +12,18 @@ cargo build --release --locked --quiet --manifest-path "$root/tools/bench/Cargo.
 sha=$(git -C "$root" rev-parse --short HEAD)
 out=$root/target/bench/$(date +%Y-%m-%d)-$sha${TESSERA_BENCH_SCALE:+-scale$TESSERA_BENCH_SCALE}${1:+-$(date +%H%M%S)}
 mkdir -p "$out"
-# A Tessera-only selection needs no RAM disk or privileged volume setup.
+# A Tessera-only selection needs no RAM disk or privileged volume setup,
+# except stream_state, whose engine checkpoints into the RAM disk.
 engine_filter=
+case_filter=
 previous=
 for arg in "$@"; do
   if [[ "$previous" == --engine ]]; then engine_filter=$arg; fi
+  if [[ "$previous" == --case ]]; then case_filter=$arg; fi
   previous=$arg
 done
 disk_gib=0
-if [[ "$engine_filter" == tessera ]]; then
+if [[ "$engine_filter" == tessera && ",$case_filter," != *,stream_state,* ]]; then
   export TESSERA_BENCH_NO_DISK=1
 else
   unset TESSERA_BENCH_NO_DISK
