@@ -31,11 +31,13 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 ```
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
-`update_heavy`, `bursts`, `reader_scale`, `writer_scale`, and `zipf` when named via `--case`. Datasets
+`update_heavy`, `bursts`, `reader_scale`, `writer_scale`, `zipf` and
+`stream_state` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
 updated state first; `writer_scale` opens a fresh store per configuration.
-Tessera-only selections skip RAM-disk setup. Each child process has a
+Tessera-only selections skip RAM-disk setup unless they include
+`stream_state`. Each child process has a
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
 for the regular suite.
 
@@ -97,9 +99,43 @@ Additional selectable cases:
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.
+- `stream_state` (`--dataset C --engine tessera` only): stream-processing
+  state with checkpoints, a simulated crash, reopen and replay. Each
+  configuration runs in its own child on a fresh `Engine::open` directory on
+  the RAM disk, removed afterwards. The load writes every record into the
+  `state` keyspace (shuffled, 256 per batch), drains and commits a checkpoint
+  at offset 0. The steady phase runs one event per record: a scrambled
+  Zipfian (θ = 0.99) key, partitioned by key hash over T threads that each
+  process their events in offset order. An event gets `state[k]`, adds one to
+  `c` and a delta to `s` in its JSON, gets `win-<w>[k]` (16 bytes: count,
+  sum) and writes both in one batch. Eight tumbling windows span the events;
+  at each boundary all threads stop, one scans window `w - 2` in full,
+  checks its summed counts and drops it. Checkpoints are aligned at the same
+  kind of barrier and carry the global offset and each partition's position
+  as metadata. Their cadence is counted in memtable charge (one plus key,
+  value and `ENTRY_OVERHEAD` per put): `never`, `1x` or `8th` of
+  `memtable_size`. The crash drops the engine half an interval after the last
+  checkpoint that leaves room for one (`never`, or no interval fitting: one
+  checkpoint after the last event, crash at once), after an in-memory drain.
+  The reopen reads the offsets from `metadata()`, replays to the crash point
+  and checks 20k sampled `state` values exactly, every window's summed counts
+  and sums, and that dropped windows are gone. Event keys, deltas, partitions,
+  the checkpoint schedule and the oracle are generated before the engine
+  opens and before timing. Rows are `stream_state_t<T>_<cadence>`;
+  `TESSERA_BENCH_SS_THREADS` and `TESSERA_BENCH_SS_CADENCE` (comma lists)
+  select the matrix, by default T = 4 at all three cadences. Rows report
+  event rate, CPU and latency, lock acquisitions and write groups, writer
+  waits by cause, write amplification and flush and compaction bytes per
+  logical byte (at the crash point and after the drain), stored bytes,
+  memtable charge, peak live heap during events and during checkpoints,
+  checkpoint bytes, runs, CPU and stall, per closed window scan time, drop
+  latency, stall, stored bytes and heap, and reopen wall, CPU, peak heap,
+  time to first get, replay time, oracle result and point gets per second
+  on the reopened state for 1.5 s. `checkpoints-<row>.csv` lists every
+  checkpoint.
 
-Tessera uses default options and one keyspace, and reads through one
-`Reader` per thread. RocksDB disables WAL and syncs, uses four
+Tessera uses default options and, outside `stream_state`, one keyspace,
+and reads through one `Reader` per thread. RocksDB disables WAL and syncs, uses four
 background jobs, dynamic leveled compaction, two 64 MiB write buffers, LZ4
 upper levels, Zstandard at the bottom, 16 KiB blocks and Bloom filters.
 `r-small` has a 128 MiB block cache; `r-large` uses 1.25 times the raw dataset.
