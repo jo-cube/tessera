@@ -2,9 +2,9 @@
 //! dataset C, with aligned checkpoints, a simulated crash, reopen and replay.
 use crate::data::{Data, Rng, mix};
 use crate::store::Store;
-use crate::stream::{self, Phase, Sampler, Stop, Workload};
-use crate::{MOUNT, MemoryReference, Out, Span, cpu, live_heap, zipf};
-use std::{fmt::Write as _, fs, io::Write as _, path::Path, sync::Mutex, time::Instant};
+use crate::stream::{self, Mark, Row, Sampler, Workload, cpu_since};
+use crate::{MOUNT, MemoryReference, Out, Span, live_heap, zipf};
+use std::{fs, io::Write as _, path::Path, sync::Mutex, time::Instant};
 use tessera::{Engine, Keyspace, Reader, WriteBatch, diagnostics::*};
 
 const WINDOWS: usize = 8;
@@ -218,16 +218,11 @@ impl Workload for StreamState<'_> {
     }
 }
 
-fn list(var: &str, default: &str) -> Vec<String> {
-    let v = std::env::var(var).unwrap_or_else(|_| default.into());
-    v.split(',').map(str::to_owned).collect()
-}
-
 /// The selected (threads, cadence) configurations.
 pub fn matrix() -> Vec<(usize, String)> {
-    let cadences = list("TESSERA_BENCH_SS_CADENCE", "never,1x,8th");
+    let cadences = stream::list("TESSERA_BENCH_SS_CADENCE", "never,1x,8th");
     let mut m = Vec::new();
-    for t in list("TESSERA_BENCH_SS_THREADS", "4") {
+    for t in stream::list("TESSERA_BENCH_SS_THREADS", "4") {
         let t: usize = t.parse().expect("integer thread count");
         assert!(t >= 1);
         for c in &cadences {
@@ -245,17 +240,6 @@ pub fn run(data: &Data, outdir: &str, out: &Out) {
     }
 }
 
-/// One results row: integer and three-decimal metrics.
-struct Row<'a>(&'a Out, String);
-impl Row<'_> {
-    fn v(&self, metric: &str, value: impl std::fmt::Display) {
-        self.0.emit(&self.1, metric, value)
-    }
-    fn f(&self, metric: &str, x: f64) {
-        self.v(metric, format_args!("{x:.3}"))
-    }
-}
-
 /// Inputs, checkpoint schedule and oracle, all before any timing.
 fn prepare(
     data: &Data,
@@ -264,12 +248,7 @@ fn prepare(
 ) -> (Events, stream::Schedule, Agg, Vec<(u64, u64)>) {
     let n = data.recs.len();
     let ev = events(n, threads);
-    let memtable = crate::store::Store::tessera_options().memtable_size;
-    let interval = match cadence {
-        "1x" => Some(memtable),
-        "8th" => Some(memtable / 8),
-        _ => None,
-    };
+    let interval = stream::interval(cadence);
     let bounds: Vec<usize> = (1..WINDOWS).map(|j| (j * n).div_ceil(WINDOWS)).collect();
     let charge = |len: usize| 1 + data.key_len + len + ENTRY_OVERHEAD;
     let mut agg = Agg::new(data);
@@ -296,7 +275,6 @@ fn config(data: &Data, threads: usize, cadence: &str, outdir: &str, out: &Out) {
     row.v("events", plan.end);
     let memory = MemoryReference::capture();
     let base = memory.heap;
-    let heap_now = || live_heap().saturating_sub(base);
     let heap = Sampler::start(base);
     assert!(Path::new(MOUNT).exists(), "stream_state needs the RAM disk");
     let dir = Path::new(MOUNT).join(format!("ss-t{threads}-{cadence}"));
@@ -333,68 +311,11 @@ fn config(data: &Data, threads: usize, cadence: &str, outdir: &str, out: &Out) {
     row.v("load_stored_bytes", store.counters()[2]);
 
     // Steady: the events up to the crash point, with stops at aligned barriers.
-    let (c0, m0) = (store.counters(), maintenance(engine));
-    let span = Span::new();
+    let mark = Mark::new(&store);
     let d = stream::drive(engine, &load, &ev.parts, 0, plan.end, &plan.stops, &heap);
-    let cpu_s = cpu_since(span.cpu);
-    let (c1, m1) = (store.counters(), maintenance(engine));
-    let events = d.events as f64;
-    let ms = |ns: u64| ns as f64 / 1e6;
-    let us = |q: f64| d.latency.value_at_quantile(q) as f64 / 1e3;
-    let groups = (m1.write_groups - m0.write_groups).max(1) as f64;
-    for (metric, x) in [
-        ("steady_wall_s", d.wall.as_secs_f64()),
-        ("steady_events_s", events / d.wall.as_secs_f64()),
-        ("steady_cpu_us_per_event", cpu_s * 1e6 / events),
-        ("event_p50_us", us(0.5)),
-        ("event_p99_us", us(0.99)),
-        ("event_max_us", d.latency.max() as f64 / 1e3),
-        (
-            "write_locks_per_event",
-            (m1.write_locks - m0.write_locks) as f64 / events,
-        ),
-        (
-            "write_group_mean",
-            (m1.grouped_writes - m0.grouped_writes) as f64 / groups,
-        ),
-        ("writer_wait_ms", ms(m1.writer_wait_ns - m0.writer_wait_ns)),
-        ("level0_wait_ms", ms(m1.level0_wait_ns - m0.level0_wait_ns)),
-        ("flush_wait_ms", ms(m1.flush_wait_ns - m0.flush_wait_ns)),
-        ("memory_wait_ms", ms(m1.memory_wait_ns - m0.memory_wait_ns)),
-        (
-            "decoded_bytes_per_get",
-            d.decoded as f64 / d.gets.max(1) as f64,
-        ),
-    ] {
-        row.f(metric, x);
-    }
-    let sizes: Vec<String> = (0..m1.write_group_sizes.len())
-        .map(|i| (m1.write_group_sizes[i] - m0.write_group_sizes[i]).to_string())
-        .collect();
-    row.v("write_group_sizes_1to8_9to16_17up", sizes.join(";"));
-    let amp = |c: [u64; 3], prefix: &str| {
-        let (flush, comp) = ((c[0] - c0[0]) as f64, (c[1] - c0[1]) as f64);
-        let logical = plan.logical as f64;
-        row.f(&format!("{prefix}write_amp"), (flush + comp) / flush);
-        row.f(
-            &format!("{prefix}flush_bytes_per_logical_byte"),
-            flush / logical,
-        );
-        row.f(
-            &format!("{prefix}compaction_bytes_per_logical_byte"),
-            comp / logical,
-        );
-    };
-    amp(c1, "steady_");
-    row.v("steady_logical_bytes", plan.logical);
-    row.v("stored_bytes", c1[2]);
-    row.v(
-        "memtable_charge_bytes",
-        engine.engine_stats().memtable_bytes,
-    );
-    row.v("peak_heap_steady_bytes", heap.peak(Phase::Steady));
-    row.v("peak_heap_checkpoint_bytes", heap.peak(Phase::Checkpoint));
-    checkpoints(&row, &first, &d.checkpoints, plan.logical, &dir, outdir);
+    let cpu_s = cpu_since(mark.span.cpu);
+    stream::report(&row, &store, &mark, &d, cpu_s, plan.logical, &heap);
+    stream::checkpoints(&row, &first, &d.checkpoints, plan.logical, &dir, outdir);
     for w in load.closed.lock().unwrap().iter() {
         let p = format!("win{}_", w.window);
         let stall = d
@@ -425,53 +346,23 @@ fn config(data: &Data, threads: usize, cadence: &str, outdir: &str, out: &Out) {
         .filter(|w| !w.ok)
         .count();
 
-    // Crash: drain in memory (nothing is written), drop with no checkpoint, reopen.
-    let heap_crash = heap_now();
-    store.drain();
-    amp(store.counters(), "drained_");
-    row.v("settled_heap_bytes", heap_now());
-    let stored_crash = store.counters()[2];
-    drop((b, store));
-    heap.phase(Phase::Open);
-    let span = Span::new();
-    let store = Store::tessera_at(&dir, "state");
-    let (open_wall, open_cpu) = (span.t.elapsed().as_secs_f64(), cpu_since(span.cpu));
+    // Crash, reopen, metadata check and replay to the crash point.
+    drop(b);
+    let probe = data.recs[ev.keys[0] as usize].key();
+    let (store, failed) = stream::crash(
+        &row,
+        store,
+        (&dir, "state", probe),
+        &mark,
+        &plan,
+        &load,
+        &ev.parts,
+        &heap,
+        base,
+    );
     let engine = store.engine().unwrap();
     let mut r = store.reader();
-    assert!(
-        store.get(data.recs[ev.keys[0] as usize].key(), &mut r, |v| v
-            .is_some())
-    );
-    row.f("reopen_first_get_ms", span.t.elapsed().as_secs_f64() * 1e3);
-    heap.phase(Phase::Steady);
-    row.f("reopen_wall_s", open_wall);
-    row.f("reopen_cpu_s", open_cpu);
-    row.v("reopen_peak_heap_bytes", heap.peak(Phase::Open));
-    row.v(
-        "heap_bytes_crash_open",
-        format_args!("{heap_crash};{}", heap_now()),
-    );
-    row.v(
-        "stored_bytes_crash_open",
-        format_args!("{stored_crash};{}", store.counters()[2]),
-    );
-
-    // Replay from the offsets in the recovered metadata to the crash point.
-    let meta = engine.metadata().unwrap();
-    let (from, _) = stream::decode_offsets(&meta);
-    bad += usize::from(from != plan.recovered || meta != stream::offsets(&ev.parts, from));
-    let stops: Vec<Stop> = plan
-        .stops
-        .iter()
-        .filter(|s| s.boundary)
-        .map(|s| Stop {
-            checkpoint: false,
-            ..*s
-        })
-        .collect();
-    let rd = stream::drive(engine, &load, &ev.parts, from, plan.end, &stops, &heap);
-    row.v("replay_events", rd.events);
-    row.f("replay_s", rd.wall.as_secs_f64());
+    bad += failed;
     bad += load.closed.lock().unwrap().iter().filter(|w| !w.ok).count();
 
     // Oracle: sampled state keys exact, live windows summed, dropped windows gone.
@@ -522,65 +413,4 @@ fn config(data: &Data, threads: usize, cadence: &str, outdir: &str, out: &Out) {
     drop(r);
     drop((store, heap));
     fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Steady-phase checkpoint metrics, and every checkpoint in its own CSV.
-fn checkpoints(
-    row: &Row,
-    first: &stream::Checkpoint,
-    cps: &[stream::Checkpoint],
-    logical: u64,
-    dir: &Path,
-    outdir: &str,
-) {
-    let total: u64 = cps.iter().map(|c| c.report.bytes_written).sum();
-    let mut walls: Vec<f64> = cps.iter().map(|c| c.wall.as_secs_f64() * 1e3).collect();
-    walls.sort_by(f64::total_cmp);
-    let ratios: Vec<f64> = cps
-        .iter()
-        .map(|c| c.report.bytes_written as f64 / c.logical as f64)
-        .collect();
-    let sum = |f: fn(&CheckpointReport) -> usize| cps.iter().map(|c| f(&c.report)).sum::<usize>();
-    row.v("checkpoints", cps.len());
-    row.v("checkpoint_bytes_total", total);
-    row.v("checkpoint_runs_written", sum(|r| r.runs_written));
-    row.v("checkpoint_runs_reused", sum(|r| r.runs_reused));
-    row.v("checkpoint_dir_bytes", stream::dir_bytes(dir));
-    for (metric, x) in [
-        (
-            "checkpoint_bytes_per_logical_byte",
-            total as f64 / logical as f64,
-        ),
-        (
-            "checkpoint_interval_ratio_mean",
-            ratios.iter().sum::<f64>() / ratios.len() as f64,
-        ),
-        (
-            "checkpoint_interval_ratio_max",
-            ratios.iter().copied().fold(0.0, f64::max),
-        ),
-        ("checkpoint_cpu_s", cps.iter().map(|c| c.cpu_s).sum()),
-        ("checkpoint_stall_p50_ms", walls[walls.len() / 2]),
-        ("checkpoint_stall_max_ms", walls[walls.len() - 1]),
-    ] {
-        row.f(metric, x);
-    }
-    let mut csv = String::from(
-        "at,logical,bytes_written,bytes_reused,runs_written,runs_reused,wall_ms,cpu_ms\n",
-    );
-    for c in std::iter::once(first).chain(cps) {
-        let r = &c.report;
-        let (wall, cpu) = (c.wall.as_secs_f64() * 1e3, c.cpu_s * 1e3);
-        let _ = writeln!(
-            csv,
-            "{},{},{},{},{},{},{wall:.3},{cpu:.3}",
-            c.at, c.logical, r.bytes_written, r.bytes_reused, r.runs_written, r.runs_reused
-        );
-    }
-    fs::write(format!("{outdir}/checkpoints-{}.csv", row.1), csv).unwrap();
-}
-
-fn cpu_since((u, s): (f64, f64)) -> f64 {
-    let (u2, s2) = cpu();
-    u2 - u + s2 - s
 }
