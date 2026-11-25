@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the full Tessera vs RocksDB comparison on a 4 GiB APFS RAM disk.
-# Results go to target/bench/<date>-<sha>/, which git ignores. See README.md.
+# Results go to target/bench/<date>-<sha>/, which git ignores, or to
+# TESSERA_BENCH_OUT. See README.md.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 rocks=$HOME/.cache/tessera-bench/rocksdb-11.13.2
@@ -11,6 +12,9 @@ cargo build --release --locked --quiet --manifest-path "$root/tools/bench/Cargo.
 
 sha=$(git -C "$root" rev-parse --short HEAD)
 out=$root/target/bench/$(date +%Y-%m-%d)-$sha${TESSERA_BENCH_SCALE:+-scale$TESSERA_BENCH_SCALE}${1:+-$(date +%H%M%S)}
+# TESSERA_BENCH_OUT names a fresh output directory instead.
+out=${TESSERA_BENCH_OUT:-$out}
+[ -z "${TESSERA_BENCH_OUT:-}" ] || [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
 mkdir -p "$out"
 # A Tessera-only selection needs no RAM disk or privileged volume setup,
 # except stream_state and view, whose engines checkpoint into the RAM disk.
