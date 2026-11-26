@@ -150,6 +150,20 @@ checkpoint intact. An `Io` error from a checkpoint says through
 `Error::checkpoint_committed` whether the commit had happened; if it had, the
 checkpoint is the one recovery opens.
 
+**How often to checkpoint.** A checkpoint flushes the active memtable into
+level 0 whatever its size, so each one does the flush, and soon the
+compaction, that a full memtable would. Checkpoint after about one
+`memtable_size` of writes or more, counting each entry's key, value and 80
+bytes as the memtable charges them. Checkpointing more often multiplies
+that work. In the repository's stream-processing benchmarks, a checkpoint
+after every eighth of a memtable compacted and wrote to disk several times
+the bytes and spent more than twice the CPU per update, compared with one
+checkpoint per memtable, which cost little more than none. A checkpoint
+that follows a compaction of the bottom level writes that level's new runs
+in full, and until the next commit the directory keeps the previous
+generation's files as well, so it can briefly hold about twice the stored
+bytes.
+
 `Engine::checkpoint_with(metadata)` stores an opaque blob of at most 16 MiB
 in the same commit, and `Engine::metadata` returns the latest committed blob,
 including after reopening. A plain `checkpoint` carries the previous blob
