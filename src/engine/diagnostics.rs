@@ -398,6 +398,15 @@ pub struct Maintenance {
     pub gate_waits: u64,
     /// Exclusive state-lock acquisitions.
     pub write_locks: u64,
+    /// Nanoseconds exclusive acquisitions spent from entry until they held
+    /// the state lock, the writer-priority gate included. Timing costs two
+    /// clock reads per acquisition in diagnostics builds.
+    pub write_lock_wait_ns: u64,
+    /// Shared state-lock acquisitions.
+    pub read_locks: u64,
+    /// Nanoseconds shared acquisitions spent from entry until they held the
+    /// state lock, the writer-priority gate included.
+    pub read_lock_wait_ns: u64,
     /// Write groups executed through the combiner.
     pub write_groups: u64,
     /// Write requests applied through the combiner (leaders and followers).
@@ -424,6 +433,9 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         memory_wait_ns: p.memory_wait_ns.load(Relaxed),
         gate_waits: p.gate_waits.load(Relaxed),
         write_locks: p.write_locks.load(Relaxed),
+        write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
+        read_locks: p.read_locks.load(Relaxed),
+        read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
         write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),

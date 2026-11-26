@@ -26,6 +26,12 @@ pub(super) struct Progress {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_locks: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) write_lock_wait_ns: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) read_locks: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) read_lock_wait_ns: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_groups: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) grouped_writes: std::sync::atomic::AtomicU64,
@@ -83,6 +89,20 @@ impl Progress {
         self.grouped_writes
             .fetch_add(size as u64, Ordering::Relaxed);
         self.write_group_sizes[combiner::group_size_bucket(size)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one state-lock acquisition and the time from `start` until it
+    /// held the lock, the writer-priority gate included.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn note_lock(&self, exclusive: bool, start: std::time::Instant) {
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let (count, wait) = if exclusive {
+            (&self.write_locks, &self.write_lock_wait_ns)
+        } else {
+            (&self.read_locks, &self.read_lock_wait_ns)
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        wait.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// Charges one writer wait at the level-0 stop, counted and timed.
