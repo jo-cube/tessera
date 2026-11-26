@@ -312,6 +312,7 @@ fn config(data: &Data, threads: usize, cadence: &str, outdir: &str, out: &Out) {
 
     // Steady: the events up to the crash point, with stops at aligned barriers.
     let mark = Mark::new(&store);
+    crate::trace_phase(&format!("{} steady", row.1));
     let d = stream::drive(engine, &load, &ev.parts, 0, plan.end, &plan.stops, &heap);
     let cpu_s = cpu_since(mark.span.cpu);
     stream::report(&row, &store, &mark, &d, cpu_s, plan.logical, &heap);

@@ -451,6 +451,7 @@ fn config(data: &Data, w: usize, r: usize, cadence: &str, outdir: &str, out: &Ou
 
     // Steady: one event per batch to the crash point, readers throughout.
     let (steady, mark) = (view(false), Mark::new(&store));
+    crate::trace_phase(&format!("{} steady", row.1));
     let (d, reads) = read_while(ev, engine, r, &heap, || {
         stream::drive(engine, &steady, &ev.parts, 0, plan.end, &plan.stops, &heap)
     });
