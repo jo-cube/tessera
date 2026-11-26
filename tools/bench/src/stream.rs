@@ -439,6 +439,18 @@ pub fn report(
             (m1.write_locks - m0.write_locks) as f64 / events,
         ),
         (
+            "write_lock_wait_ns_per_event",
+            (m1.write_lock_wait_ns - m0.write_lock_wait_ns) as f64 / events,
+        ),
+        (
+            "read_locks_per_event",
+            (m1.read_locks - m0.read_locks) as f64 / events,
+        ),
+        (
+            "read_lock_wait_ns_per_event",
+            (m1.read_lock_wait_ns - m0.read_lock_wait_ns) as f64 / events,
+        ),
+        (
             "write_group_mean",
             (m1.grouped_writes - m0.grouped_writes) as f64 / groups,
         ),

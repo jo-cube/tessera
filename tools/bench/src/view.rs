@@ -10,7 +10,7 @@ use crate::{MOUNT, MemoryReference, Out, hist, store::Store, zipf};
 use hdrhistogram::Histogram;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::{fs, hint::black_box, path::Path, thread, time::Duration, time::Instant};
-use tessera::diagnostics::{ENTRY_OVERHEAD, ReaderDiagnostics};
+use tessera::diagnostics::{ENTRY_OVERHEAD, Maintenance, ReaderDiagnostics, maintenance};
 use tessera::{Engine, Keyspace, Reader, WriteBatch};
 
 const SEED: u64 = 0x76696577;
@@ -363,7 +363,8 @@ fn read_while<T>(
     })
 }
 
-fn report_reads(row: &Row, reads: &[Reads], wall: f64) {
+/// Reader rows; the lock counters `m0` to `m1` cover writers and readers.
+fn report_reads(row: &Row, reads: &[Reads], wall: f64, m0: &Maintenance, m1: &Maintenance) {
     let mut h: [Histogram<u64>; 4] = std::array::from_fn(|_| hist());
     for r in reads {
         h.iter_mut().zip(&r.0).for_each(|(a, b)| a.add(b).unwrap());
@@ -372,6 +373,15 @@ fn report_reads(row: &Row, reads: &[Reads], wall: f64) {
     let cpu_s: f64 = reads.iter().map(|r| r.3).sum();
     row.f("reader_reads_s", (ops(0) + ops(1)) / wall);
     row.f("reader_cpu_us_per_read", cpu_s * 1e6 / (ops(0) + ops(1)));
+    let per_read = |a: u64, b: u64| (b - a) as f64 / (ops(0) + ops(1));
+    row.f(
+        "read_locks_per_read",
+        per_read(m0.read_locks, m1.read_locks),
+    );
+    let wait = per_read(m0.read_lock_wait_ns, m1.read_lock_wait_ns);
+    row.f("read_lock_wait_ns_per_read", wait);
+    let wait = per_read(m0.write_lock_wait_ns, m1.write_lock_wait_ns);
+    row.f("write_lock_wait_ns_per_read", wait);
     for (j, kind) in ["get", "scan"].into_iter().enumerate() {
         let p99 = |h: &Histogram<u64>| h.value_at_quantile(0.99) as f64 / 1e3;
         let decoded = reads.iter().map(|r| r.2[j]).sum::<u64>() as f64;
@@ -445,9 +455,10 @@ fn config(data: &Data, w: usize, r: usize, cadence: &str, outdir: &str, out: &Ou
         stream::drive(engine, &steady, &ev.parts, 0, plan.end, &plan.stops, &heap)
     });
     let cpu_s = cpu_since(mark.span.cpu) - reads.iter().map(|r| r.3).sum::<f64>();
+    let m1 = maintenance(engine);
     stream::report(&row, &store, &mark, &d, cpu_s, plan.logical, &heap);
     if r > 0 {
-        report_reads(&row, &reads, d.wall.as_secs_f64());
+        report_reads(&row, &reads, d.wall.as_secs_f64(), &mark.m, &m1);
     }
     stream::checkpoints(&row, &first, &d.checkpoints, plan.logical, &dir, outdir);
 

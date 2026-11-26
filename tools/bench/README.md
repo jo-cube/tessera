@@ -169,8 +169,9 @@ Additional selectable cases:
   opens and before timing. Rows are `stream_state_t<T>_<cadence>`;
   `TESSERA_BENCH_SS_THREADS` and `TESSERA_BENCH_SS_CADENCE` (comma lists)
   select the matrix, by default T = 4 at all three cadences. Rows report
-  event rate, CPU and latency, lock acquisitions and write groups, writer
-  waits by cause, write amplification and flush and compaction bytes per
+  event rate, CPU and latency, shared and exclusive state-lock
+  acquisitions and the time from entry until each held the lock (two clock
+  reads per acquisition), write groups, writer waits by cause, write amplification and flush and compaction bytes per
   logical byte (at the crash point and after the drain), stored bytes,
   memtable charge, peak live heap during events and during checkpoints,
   checkpoint bytes, runs, CPU and stall, per closed window scan time, drop
@@ -207,8 +208,9 @@ Additional selectable cases:
   the matrix, by default `1x4` at all three cadences. Beyond the
   `stream_state` event, checkpoint and recovery rows, it reports rebuild
   wall time, CPU, write amplification and checkpoints, reader operations
-  per second and thread CPU per read, get and scan p99 inside and outside
-  checkpoints, decoded bytes per reader get and scan, and reads per second
+  per second and thread CPU per read, state-lock acquisitions and waits
+  per read (counted over writers and readers together), get and scan p99
+  inside and outside checkpoints, decoded bytes per reader get and scan, and reads per second
   on the reopened view for 1.5 s. Event CPU excludes the readers' thread
   CPU.
 
