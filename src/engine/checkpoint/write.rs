@@ -215,17 +215,19 @@ impl Core {
     fn checkpoint_image(&self) -> Image {
         loop {
             let serial = self.serialize_flush();
-            let mut state = self.write_state();
+            let mut part = self.write_partition();
+            let shared = self.read_shared();
             // Respect the ordinary frozen-table bound before rotating active.
             // This can occur while the background flush is building.
-            if !state.active.is_empty() && state.frozen.len() >= self.max_frozen_memtables {
-                let job = FlushJob::new(self, serial, &state);
-                drop(state);
+            if !part.active.is_empty() && part.frozen.len() >= self.max_frozen_memtables {
+                let job = FlushJob::new(self, serial, &part, &shared);
+                drop(shared);
+                drop(part);
                 job.build().publish();
                 continue;
             }
             let mut image = Image {
-                keyspaces: state
+                keyspaces: shared
                     .keyspaces
                     .iter()
                     .map(|(&id, space)| ImageKeyspace {
@@ -235,18 +237,19 @@ impl Core {
                         runs: space.levels.checkpoint_runs(),
                     })
                     .collect(),
-                next_keyspace: state.next_keyspace,
-                ceiling: state.last_seq,
+                next_keyspace: shared.next_keyspace,
+                ceiling: part.last_seq,
                 _live: Arc::clone(&self.snapshots),
             };
-            if !state.active.is_empty() {
-                self.freeze_active(&mut state);
+            if !part.active.is_empty() {
+                self.freeze_active(&mut part);
             }
-            if state.frozen.is_empty() {
+            if part.frozen.is_empty() {
                 return image;
             }
-            let job = FlushJob::new(self, serial, &state);
-            drop(state);
+            let job = FlushJob::new(self, serial, &part, &shared);
+            drop(shared);
+            drop(part);
             #[cfg(test)]
             AFTER_ROTATION.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {

@@ -884,7 +884,7 @@ mod tests {
             space.runs = super::super::published(runs).collect();
             let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
             space.levels = Levels::recovered(&bottom, 1, 10);
-            state.published([id]);
+            state.published([id], &engine.core.level0_flushes);
             state.split_flushes = false;
         }
         for key in 0..256u16 {

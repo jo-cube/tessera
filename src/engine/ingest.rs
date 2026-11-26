@@ -87,8 +87,8 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
-        let state = self.admit(self.write_state())?;
-        batch.check_keyspaces(&state)?;
+        let part = self.admit(self.write_partition())?;
+        batch.check_live()?;
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
@@ -96,7 +96,7 @@ impl Core {
             size.charge.saturating_mul(3),
             crate::run::workspace_estimate([]).saturating_add(key_workspace),
         );
-        drop(state);
+        drop(part);
         // Sort the keys once for both run building and memtable overlap
         // checks. Keep the position of the last operation for each key so
         // the builder can borrow values directly from the batch.
@@ -158,27 +158,27 @@ impl Core {
         let keys = || indexed_keys.iter().map(stored_key);
         let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
         let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
-        let mut state = self.write_state();
-        batch.check_keyspaces(&state)?;
+        let mut part = self.write_partition();
+        batch.check_live()?;
         // Freeze a potentially large table cheaply, then inspect it unlocked.
         // At the frozen limit, probe active exactly below: unrelated keys must
         // not make ingestion wait for a slot just to perform a coarse check.
-        if state.frozen.len() < self.max_frozen_memtables
-            && state
+        if part.frozen.len() < self.max_frozen_memtables
+            && part
                 .active
                 .iter_from_in(Key::plain(lo))
                 .next()
                 .is_some_and(|record| record.key <= hi)
         {
-            self.freeze_active(&mut state);
+            self.freeze_active(&mut part);
             self.flush_signal.request();
         }
         let mut checked_through = 0;
         loop {
-            state = self.wait_for_level0(state);
+            part = self.wait_for_level0(part);
             // Immutable tables need checking only once. Last-sequence marks
             // increase strictly as non-empty active tables are frozen.
-            let tables: Vec<_> = state
+            let tables: Vec<_> = part
                 .frozen
                 .iter()
                 .filter(|table| table.last_seq().is_some_and(|seq| seq > checked_through))
@@ -186,28 +186,27 @@ impl Core {
                 .collect();
             if let Some(last) = tables.last() {
                 checked_through = last.last_seq().unwrap();
-                drop(state);
+                drop(part);
                 let target = tables
                     .iter()
                     .filter(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
                     .filter_map(|table| table.last_seq())
                     .max();
                 drop(tables);
-                state = self.write_state();
+                part = self.write_partition();
                 while target.is_some_and(|target| {
-                    state
-                        .frozen
+                    part.frozen
                         .first()
                         .is_some_and(|table| table.last_seq().is_some_and(|seq| seq <= target))
                 }) {
                     self.flush_signal.request();
-                    state = self.wait_for_flush(state);
+                    part = self.wait_for_flush(part);
                 }
-                // Include tables frozen by writers while state was released.
+                // Include tables frozen by writers while the partition lock was released.
                 continue;
             }
-            if overlaps(state.active.iter_from_in(Key::plain(lo)), keys()) {
-                state = self.make_room(state);
+            if overlaps(part.active.iter_from_in(Key::plain(lo)), keys()) {
+                part = self.make_room(part);
                 continue;
             }
             break;
@@ -215,8 +214,9 @@ impl Core {
         drop(indexed_keys);
         drop(stored);
         // A keyspace dropped while the runs were built fails the batch.
-        batch.check_keyspaces(&state)?;
-        let seq = state.last_seq.checked_add(1).expect(SEQUENCES);
+        batch.check_live()?;
+        let mut shared = self.write_shared();
+        let seq = part.last_seq.checked_add(1).expect(SEQUENCES);
         for (keyspace, logical, runs) in &mut built {
             for run in runs.iter_mut() {
                 Arc::get_mut(run)
@@ -224,17 +224,21 @@ impl Core {
                     .run
                     .set_seq_override(seq);
             }
-            let space = state.space_mut(*keyspace);
+            let space = shared.space_mut(*keyspace);
             space.levels.push_flush(runs, *logical);
             space.runs.append(runs);
         }
-        state.published(built.iter().map(|(keyspace, _, _)| *keyspace));
-        state.last_seq = seq;
+        shared.published(
+            built.iter().map(|(keyspace, _, _)| *keyspace),
+            &self.level0_flushes,
+        );
+        part.last_seq = seq;
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
         drop(charge);
-        drop(state);
+        drop(shared);
+        drop(part);
         self.resources.changed();
         self.notify_worker();
         Ok(seq)
@@ -487,8 +491,8 @@ mod tests {
             let flush = engine.core.serialize_flush();
             if full {
                 engine.ks().put(b"b", b"old unrelated").unwrap();
-                let mut state = engine.core.write_state();
-                engine.core.freeze_active(&mut state);
+                let mut part = engine.core.write_partition();
+                engine.core.freeze_active(&mut part);
                 engine.core.flush_signal.request();
             }
             let during = Arc::clone(&engine);

@@ -114,7 +114,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.core.combiner.close();
+        self.core.close_combiners();
         let _ = self.stop_workers();
     }
 }
@@ -242,21 +242,21 @@ impl Engine {
         if !valid_name(name) {
             return Err(invalid_name(name));
         }
-        let found = |state: &State| {
+        let found = |state: &SharedState| {
             state
                 .names
-                .get_key_value(name)
-                .map(|(name, &id)| self.handle(id, name))
+                .get(name)
+                .map(|&id| self.handle(id, &state.keyspaces[&id]))
         };
-        if let Some(found) = found(&self.core.read_state()) {
+        if let Some(found) = found(&self.core.read_shared()) {
             return Ok(found);
         }
-        let mut state = self.core.write_state();
+        let mut state = self.core.write_shared();
         if let Some(found) = found(&state) {
             return Ok(found);
         }
         let id = state.create_keyspace(name, self.core.level_ratio)?;
-        Ok(self.handle(id, &state.keyspaces[&id].name))
+        Ok(self.handle(id, &state.keyspaces[&id]))
     }
 
     /// Returns the keyspace `name` if it exists, and `None` otherwise; unlike
@@ -281,24 +281,25 @@ impl Engine {
         if !valid_name(name) {
             return Err(invalid_name(name));
         }
-        let state = self.core.read_state();
+        let state = self.core.read_shared();
         Ok(state
             .names
-            .get_key_value(name)
-            .map(|(name, &id)| self.handle(id, name)))
+            .get(name)
+            .map(|&id| self.handle(id, &state.keyspaces[&id])))
     }
 
-    fn handle(&self, id: u32, name: &Arc<str>) -> Keyspace {
+    fn handle(&self, id: u32, space: &KeyspaceState) -> Keyspace {
         Keyspace {
             shared: Arc::clone(&self.shared),
             id,
-            name: Arc::clone(name),
+            name: Arc::clone(&space.name),
+            live: Arc::clone(&space.live),
         }
     }
 
     /// The names of the live keyspaces, in bytewise order.
     pub fn keyspaces(&self) -> Vec<String> {
-        let state = self.core.read_state();
+        let state = self.core.read_shared();
         state.names.keys().map(|name| name.to_string()).collect()
     }
 
@@ -406,11 +407,7 @@ impl Engine {
                 "an in-memory engine has no directory to checkpoint into",
             ));
         };
-        let _serial = self
-            .core
-            .checkpointing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.core.lock_checkpointing();
         let kept;
         let metadata = match metadata {
             Some(metadata) => Some(metadata),
@@ -459,8 +456,9 @@ impl Engine {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn stats(&self) -> Stats {
-        let state = self.core.read_state();
-        let usage = self.core.usage(&state);
+        let part = self.core.read_partition();
+        let state = self.core.read_shared();
+        let usage = self.core.usage(&part, &state);
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
@@ -516,7 +514,7 @@ impl Engine {
                 false
             }
         };
-        self.core.combiner.close();
+        self.core.close_combiners();
         let stopped = self.shared.stop_workers();
         drop(
             self.shared
@@ -533,7 +531,7 @@ impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Engine");
         out.field("path", &self.shared.dir);
-        match self.core.state.try_read() {
+        match self.core.shared.try_read() {
             Ok(state) => {
                 let names: Vec<&str> = state
                     .keyspaces
@@ -579,6 +577,7 @@ pub struct Keyspace {
     shared: Arc<Shared>,
     id: u32,
     name: Arc<str>,
+    live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Keyspace {
@@ -597,6 +596,14 @@ impl Keyspace {
 
     pub(super) fn shared_name(&self) -> Arc<str> {
         Arc::clone(&self.name)
+    }
+
+    pub(super) fn live(&self) -> &std::sync::atomic::AtomicBool {
+        &self.live
+    }
+
+    pub(super) fn shared_live(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.live)
     }
 
     /// Names this keyspace in a dropped-keyspace error.
@@ -634,7 +641,7 @@ impl Keyspace {
         let _open = self.shared.enter()?;
         self.shared
             .core
-            .update(self.id, key, value)
+            .update(self.id, &self.live, key, value)
             .map_err(|error| self.named(error.into()))?;
         Ok(())
     }
@@ -661,7 +668,7 @@ impl Keyspace {
     /// [`Engine::close`].
     pub fn stats(&self) -> Result<KeyspaceStats> {
         let _open = self.shared.enter()?;
-        let state = self.shared.core.read_state();
+        let state = self.shared.core.read_shared();
         let space = state
             .keyspace(self.id)
             .map_err(|error| self.named(error.into()))?;
@@ -745,7 +752,7 @@ impl Engine {
     pub(crate) fn ingest_sorted(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         assert!(batch.is_sorted(), "ingestion needs strictly sorted keys");
         if batch.is_empty() {
-            return Ok(self.core.read_state().last_seq);
+            return Ok(self.core.read_partition().last_seq);
         }
         let size = batch.validate(self.core.memtable_budget)?;
         self.core.ingest_batch(batch, true, size)
@@ -772,11 +779,7 @@ impl Engine {
         let _open = self.shared.enter()?;
         checkpoint::create_dir(dir)
             .map_err(|error| Error::io(dir, error, "creating the directory"))?;
-        let _serial = self
-            .core
-            .checkpointing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.core.lock_checkpointing();
         Ok(self.core.checkpoint_into(dir, metadata)?)
     }
 
@@ -806,11 +809,15 @@ impl Engine {
 #[cfg(test)]
 impl Keyspace {
     pub(crate) fn put_seq(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
-        self.shared.core.update(self.id, key, Value::Bytes(value))
+        self.shared
+            .core
+            .update(self.id, &self.live, key, Value::Bytes(value))
     }
 
     pub(crate) fn delete_seq(&self, key: &[u8]) -> Result<u64, UpdateError> {
-        self.shared.core.update(self.id, key, Value::Tombstone)
+        self.shared
+            .core
+            .update(self.id, &self.live, key, Value::Tombstone)
     }
 }
 
@@ -990,8 +997,8 @@ mod close_tests {
             let _ = release_flush_rx.lock().unwrap().recv();
         }));
         {
-            let mut state = engine.core.write_state();
-            engine.core.freeze_active(&mut state);
+            let mut part = engine.core.write_partition();
+            engine.core.freeze_active(&mut part);
         }
         engine.core.flush_signal.request();
         flush_started_rx.recv().unwrap();

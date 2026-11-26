@@ -164,7 +164,7 @@ pub(crate) struct CompactionReport {
 /// pieces published earlier remain visible.
 pub(super) struct CompactionJob<'e> {
     pub(super) engine: &'e Core,
-    pub(super) _serial: MutexGuard<'e, ()>,
+    pub(super) _serial: LockGuard<MutexGuard<'e, ()>>,
     /// The keyspace whose runs it compacts.
     pub(super) keyspace: u32,
     pub(super) inputs: Vec<SharedRun>,
@@ -373,7 +373,7 @@ impl<'e> CompactionJob<'e> {
         crate::run::copy_audit::set_bottom_inputs(
             (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0).then(
                 || {
-                    let state = self.engine.read_state();
+                    let state = self.engine.read_shared();
                     let space = state
                         .keyspace(self.keyspace)
                         .expect("a compacting keyspace");
@@ -466,7 +466,7 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("job_before_publish", self.engine.stats());
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
-        let mut state = self.engine.write_state();
+        let mut state = self.engine.write_shared();
         // Dropping a keyspace waits for compactions, so it is live.
         let space = state.space_mut(self.keyspace);
         if space.runs.iter().filter(|run| is_input(run)).count() != inputs.len() {
@@ -520,7 +520,7 @@ impl<'e> CompactionJob<'e> {
         let space = state.space_mut(self.keyspace);
         space.runs.retain(|run| !is_input(run));
         space.runs.extend(outputs);
-        state.published([self.keyspace]);
+        state.published([self.keyspace], &self.engine.level0_flushes);
         state.retire_runs(self.keyspace, inputs);
         drop(charge);
         drop(state);

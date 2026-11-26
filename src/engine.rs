@@ -1,13 +1,17 @@
 //! The engine: memtables, runs in levels, flushes, compaction, checkpoints
 //! and the public handles over them.
 //!
-//! Writes and publication use one exclusive state lock; sequence order is
-//! visibility order. A read takes immutable run references under the shared
-//! lock and decodes after releasing it. Writers have priority over new
-//! readers.
+//! Per-partition memtable state (`Partition`) and cross-partition metadata and
+//! runs (`SharedState`) sit behind separate locks, acquired strictly in the
+//! global order:
+//! `checkpointing → flushing → compacting → partition → shared`.
+//!
+//! Writes take the partition lock; sequence order is visibility order. A read
+//! probes the partition's memtables under its shared lock and decodes runs
+//! outside every lock. Writers have priority over new readers on a partition.
 //!
 //! Writers rotate full memtables and a dedicated worker builds runs outside
-//! the state lock; at most two frozen tables await flush. Level 0 holds
+//! the locks; at most two frozen tables await flush. Level 0 holds
 //! overlapping flushes; deeper levels have disjoint key ranges, with dynamic
 //! targets from [`Options::level_ratio`]. Every publication of runs also
 //! publishes a directory that groups them into the fewest key-disjoint
@@ -82,6 +86,7 @@ use crate::run::{ConflictingCopies, LiveRecord, LiveValue, ReadError};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -159,8 +164,133 @@ struct WriteActivity {
     flushes: u64,
 }
 
-struct State {
+const LOCK_CHECKPOINTING: u8 = 1;
+const LOCK_FLUSHING: u8 = 2;
+const LOCK_COMPACTING: u8 = 3;
+const LOCK_PARTITION: u8 = 4;
+const LOCK_SHARED: u8 = 5;
+
+/// Enforces `checkpointing → flushing → compacting → partition → shared` in
+/// test and debug builds; zero-sized in release builds.
+#[cfg(any(test, debug_assertions))]
+mod lock_order {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Vec<(usize, u8)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Token(usize, u8);
+
+    pub(super) fn enter(core: &super::Core, level: u8) -> Token {
+        let addr = std::ptr::from_ref(core).addr();
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(&(_, max)) = held
+                .iter()
+                .filter(|&&(c, _)| c == addr)
+                .max_by_key(|&&(_, l)| l)
+            {
+                assert!(
+                    level > max,
+                    "lock order violated: acquiring level {level} while holding level {max}"
+                );
+            }
+            held.push((addr, level));
+        });
+        Token(addr, level)
+    }
+
+    impl Drop for Token {
+        fn drop(&mut self) {
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                let at = held
+                    .iter()
+                    .rposition(|&(c, l)| c == self.0 && l == self.1)
+                    .expect("lock order token balanced");
+                held.swap_remove(at);
+            });
+        }
+    }
+}
+
+pub(super) struct LockGuard<G> {
+    guard: G,
+    #[cfg(any(test, debug_assertions))]
+    _order: Option<lock_order::Token>,
+}
+
+impl<G> LockGuard<G> {
+    #[cfg(test)]
+    fn detach_order(&mut self) {
+        self._order = None;
+    }
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for LockGuard<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for LockGuard<G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+type PartReadGuard<'a> = LockGuard<RwLockReadGuard<'a, PartState>>;
+type PartWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, PartState>>;
+type SharedReadGuard<'a> = LockGuard<RwLockReadGuard<'a, SharedState>>;
+type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
+
+struct PartState {
     last_seq: u64,
+    active: Memtable,
+    /// Oldest first. Each table's sequence numbers are above the runs' and
+    /// those of the tables before it, and below `active`'s. Writers rotate
+    /// tables while the flush worker builds.
+    frozen: Vec<Arc<FrozenMemtable>>,
+    /// The latest snapshot of the active table and the `last_seq` it was
+    /// taken at. Every write raises `last_seq`, so while it is unchanged the
+    /// snapshot still equals the active table and can be shared.
+    last_view: Option<(u64, Weak<FrozenMemtable>)>,
+}
+
+#[repr(align(128))]
+struct Partition {
+    state: RwLock<PartState>,
+    /// Gives writers priority: a writer holds it while waiting for `state`,
+    /// and a reader passes through it only while a writer is waiting.
+    gate: Mutex<()>,
+    waiting_writers: AtomicUsize,
+    combiner: combiner::WriteCombiner,
+}
+
+impl Partition {
+    fn new(last_seq: u64, active: Memtable) -> Self {
+        Self {
+            state: RwLock::new(PartState {
+                last_seq,
+                active,
+                frozen: Vec::new(),
+                last_view: None,
+            }),
+            gate: Mutex::new(()),
+            waiting_writers: AtomicUsize::new(0),
+            combiner: combiner::WriteCombiner::default(),
+        }
+    }
+
+    fn pass_gate(&self) -> MutexGuard<'_, ()> {
+        // The gate guards no data, so a panic elsewhere leaves nothing wrong.
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct SharedState {
     /// The live keyspaces by ID. Created and dropped under this lock, so
     /// every write, read and snapshot agrees on them.
     keyspaces: BTreeMap<u32, KeyspaceState>,
@@ -171,18 +301,11 @@ struct State {
     /// Every live keyspace's directory, rebuilt with any of them, so that a
     /// snapshot takes them all with one reference count.
     directories: Directories,
-    active: Memtable,
-    /// Oldest first. Each table's sequence numbers are above the runs' and
-    /// those of the tables before it, and below `active`'s. Writers rotate
-    /// tables while the flush worker builds.
-    frozen: Vec<Arc<FrozenMemtable>>,
     /// Stored and held bytes of every keyspace's runs.
     run_bytes: usize,
     held_bytes: usize,
     /// The most flushes any keyspace's level 0 holds runs of.
     level0_flushes: usize,
-    /// Level-0 writer stop; deterministic tests may change it.
-    level0_stop: usize,
     /// The keyspace compaction served last, where ties resume after.
     compaction_cursor: u32,
     /// Whether flushes are split at level 1's boundaries; tests turn it off
@@ -192,10 +315,6 @@ struct State {
     /// Sources removed from the state, kept track of until no snapshot holds
     /// them. Pruned whenever a source is added.
     retired: Vec<Retired>,
-    /// The latest snapshot of the active table and the `last_seq` it was
-    /// taken at. Every write raises `last_seq`, so while it is unchanged the
-    /// snapshot still equals the active table and can be shared.
-    last_view: Option<(u64, Weak<FrozenMemtable>)>,
     /// Flushes published, and their stored bytes.
     flushes: u64,
     flushed_bytes: u64,
@@ -219,7 +338,7 @@ struct Retained {
     held_bytes: usize,
 }
 
-impl State {
+impl SharedState {
     /// `held_bytes` is `Some` for a run.
     fn retire(&mut self, source: Weak<dyn Send + Sync>, bytes: usize, held_bytes: Option<usize>) {
         self.retired
@@ -262,16 +381,13 @@ type PieceHook = Arc<dyn Fn(usize) + Send + Sync>;
 /// Everything an engine shares with its background worker.
 struct Core {
     chunks: ChunkPool,
-    state: RwLock<State>,
-    /// Gives writers priority. A writer holds it while waiting for the state
-    /// lock, and a reader passes through it only when a writer is waiting, so
-    /// new readers cannot keep overtaking a waiting writer while uncontended
-    /// reads never serialize on this mutex.
-    gate: Mutex<()>,
-    /// Number of writers currently waiting to acquire `state` exclusively.
-    waiting_writers: std::sync::atomic::AtomicUsize,
-    /// Combines concurrent small writes so one lock acquisition serves a group.
-    combiner: combiner::WriteCombiner,
+    /// Per-partition memtable state, lock, writer-priority gate and combiner.
+    partitions: Box<[Partition]>,
+    shared: RwLock<SharedState>,
+    /// Mirrors `SharedState::level0_flushes` for lock-free admission checks.
+    level0_flushes: AtomicUsize,
+    /// Level-0 writer stop; deterministic tests may change it.
+    level0_stop: AtomicUsize,
     /// Held by a flush from start to end, so that flushes run one at a time.
     flushing: Mutex<()>,
     /// Held by a compaction from selection to publication, so that runs are
@@ -339,6 +455,8 @@ struct Core {
     after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_combine: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    shared_waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl Core {
@@ -368,36 +486,32 @@ impl Core {
             Some(worker::Signal::new()),
         );
         let active = Memtable::in_pool(options.memtable_size, Some(last_seq), &chunks);
+        let level0_stop = if background.is_some() {
+            LEVEL0_STOP
+        } else {
+            usize::MAX
+        };
         Self {
             chunks,
-            state: RwLock::new(State {
-                last_seq,
+            partitions: Box::new([Partition::new(last_seq, active)]),
+            shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
                 next_keyspace: 0,
                 directories: Arc::new([]),
-                active,
-                frozen: Vec::new(),
                 run_bytes: 0,
                 held_bytes: 0,
                 level0_flushes: 0,
                 compaction_cursor: 0,
-                level0_stop: if background.is_some() {
-                    LEVEL0_STOP
-                } else {
-                    usize::MAX
-                },
                 #[cfg(test)]
                 split_flushes: true,
                 retired: Vec::new(),
-                last_view: None,
                 flushes: 0,
                 flushed_bytes: 0,
                 flush_totals: FlushReport::default(),
             }),
-            gate: Mutex::new(()),
-            waiting_writers: std::sync::atomic::AtomicUsize::new(0),
-            combiner: combiner::WriteCombiner::default(),
+            level0_flushes: AtomicUsize::new(0),
+            level0_stop: AtomicUsize::new(level0_stop),
             flushing: Mutex::new(()),
             compacting: Mutex::new(()),
             background_threads: options.background_threads,
@@ -446,6 +560,45 @@ impl Core {
             after_ingest_build: Mutex::new(None),
             #[cfg(test)]
             before_combine: Mutex::new(None),
+            #[cfg(test)]
+            shared_waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn partition(&self) -> &Partition {
+        debug_assert_eq!(self.partitions.len(), 1);
+        &self.partitions[0]
+    }
+
+    fn close_combiners(&self) {
+        for partition in &self.partitions {
+            partition.combiner.close();
+        }
+    }
+
+    fn level0_stop(&self) -> usize {
+        self.level0_stop.load(Ordering::Relaxed)
+    }
+
+    fn level0_full(&self) -> bool {
+        self.level0_flushes.load(Ordering::Acquire) >= self.level0_stop()
+    }
+
+    fn write_activity(part: &PartState, shared: &SharedState) -> WriteActivity {
+        WriteActivity {
+            sequence: part.last_seq,
+            flushes: shared.flushes,
+        }
+    }
+
+    fn lock<G>(&self, level: u8, acquire: impl FnOnce() -> G) -> LockGuard<G> {
+        #[cfg(any(test, debug_assertions))]
+        let _order = Some(lock_order::enter(self, level));
+        let _ = level;
+        LockGuard {
+            guard: acquire(),
+            #[cfg(any(test, debug_assertions))]
+            _order,
         }
     }
 
@@ -453,163 +606,173 @@ impl Core {
     /// core alone.
     #[cfg(test)]
     fn put(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
-        self.update(self.test_keyspace(), key, Value::Bytes(value))
+        let (id, live) = self.test_keyspace();
+        self.update(id, &live, key, Value::Bytes(value))
     }
 
     #[cfg(test)]
     fn delete(&self, key: &[u8]) -> Result<u64, UpdateError> {
-        self.update(self.test_keyspace(), key, Value::Tombstone)
+        let (id, live) = self.test_keyspace();
+        self.update(id, &live, key, Value::Tombstone)
     }
 
-    /// Keyspace "test"'s ID, creating it if needed.
+    /// Keyspace "test"'s ID and live flag, creating it if needed.
     #[cfg(test)]
-    fn test_keyspace(&self) -> u32 {
-        let mut state = self.write_state();
-        match state.names.get("test") {
+    fn test_keyspace(&self) -> (u32, Arc<AtomicBool>) {
+        let mut shared = self.write_shared();
+        let id = match shared.names.get("test") {
             Some(&id) => id,
-            None => state.create_keyspace("test", self.level_ratio).unwrap(),
-        }
+            None => shared.create_keyspace("test", self.level_ratio).unwrap(),
+        };
+        (id, Arc::clone(&shared.keyspaces[&id].live))
     }
 
     /// Applies one update to keyspace `keyspace` and returns its sequence
     /// number.
-    fn update(&self, keyspace: u32, key: &[u8], value: Value<'_>) -> Result<u64, UpdateError> {
+    fn update(
+        &self,
+        keyspace: u32,
+        live: &Arc<AtomicBool>,
+        key: &[u8],
+        value: Value<'_>,
+    ) -> Result<u64, UpdateError> {
         self.validate_record(KeyPrefix::new(keyspace), key, value)?;
-        self.combine_single(keyspace, key, value)
+        self.combine_single(keyspace, live, key, value)
     }
 
     fn update_direct(
         &self,
         keyspace: u32,
+        live: &AtomicBool,
         key: &[u8],
         value: Value<'_>,
     ) -> Result<u64, UpdateError> {
-        let state = self.admit(self.write_state())?;
-        self.apply_single(state, keyspace, key, value).0
+        let part = self.admit(self.write_partition())?;
+        self.apply_single(part, keyspace, live, key, value).0
     }
 
     fn apply_single<'s>(
         &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
+        mut part: PartWriteGuard<'s>,
         keyspace: u32,
+        live: &AtomicBool,
         key: &[u8],
         value: Value<'_>,
-    ) -> (
-        Result<u64, UpdateError>,
-        Option<RwLockWriteGuard<'s, State>>,
-    ) {
+    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
+        let prefix = KeyPrefix::new(keyspace);
         loop {
-            let prefix = match state.keyspace(keyspace) {
-                Ok(space) => space.prefix,
-                Err(error) => return (Err(error), Some(state)),
-            };
-            match self.write(&mut state, prefix.key(key), value) {
-                None => match self.admit(self.make_room(state)) {
-                    Ok(next) => state = next,
+            if !live.load(Ordering::Acquire) {
+                return (Err(UpdateError::KeyspaceDropped), Some(part));
+            }
+            match self.write(&mut part, prefix.key(key), value) {
+                None => match self.admit(self.make_room(part)) {
+                    Ok(next) => part = next,
                     Err(error) => return (Err(error), None),
                 },
-                Some(seq) => return (Ok(seq), Some(state)),
+                Some(seq) => return (Ok(seq), Some(part)),
             }
         }
     }
 
     /// Waits only for backpressure, then swaps the active table. Never builds.
-    fn make_room<'s>(
-        &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
-    ) -> RwLockWriteGuard<'s, State> {
-        state = self.wait_for_level0(state);
-        while state.frozen.len() >= self.max_frozen_memtables {
+    fn make_room<'s>(&'s self, mut part: PartWriteGuard<'s>) -> PartWriteGuard<'s> {
+        part = self.wait_for_level0(part);
+        while part.frozen.len() >= self.max_frozen_memtables {
             #[cfg(feature = "diagnostics")]
             let _waiting = self.resources.waiting();
             #[cfg(feature = "diagnostics")]
             let _flush = self.resources.flush_waiting();
-            state = self.wait_for_flush(state);
+            part = self.wait_for_flush(part);
         }
-        if !state.active.is_empty() {
-            self.freeze_active(&mut state);
+        if !part.active.is_empty() {
+            self.freeze_active(&mut part);
         }
         self.flush_signal.request();
-        state
+        part
     }
 
-    fn wait_for_flush<'s>(
-        &'s self,
-        state: RwLockWriteGuard<'s, State>,
-    ) -> RwLockWriteGuard<'s, State> {
+    fn wait_for_flush<'s>(&'s self, part: PartWriteGuard<'s>) -> PartWriteGuard<'s> {
         let progress = self.flush_signal.lock();
         if self.flush_signal.failed(&progress) {
             drop(progress);
-            drop(state);
+            drop(part);
             let serial = self.serialize_flush();
-            let state = self.write_state();
-            let job = FlushJob::new(self, serial, &state);
-            drop(state);
+            let part = self.read_partition();
+            let shared = self.read_shared();
+            let job = FlushJob::new(self, serial, &part, &shared);
+            drop((shared, part));
             if !job.tables.is_empty() {
                 job.build().publish();
             }
-            return self.write_state();
+            return self.write_partition();
         }
-        // Acquire the notification mutex before releasing state: completion
-        // cannot slip between checking the predicate and entering the condvar.
-        drop(state);
+        // Acquire the notification mutex before releasing the partition lock:
+        // completion cannot slip between checking the predicate and entering the condvar.
+        drop(part);
         #[cfg(test)]
-        self.flush_waits
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.flush_waits.fetch_add(1, Ordering::SeqCst);
         drop(self.flush_signal.wait(progress));
-        self.write_state()
+        self.write_partition()
     }
 
-    /// Wait for compaction publication without holding the state lock.
-    fn wait_for_level0<'s>(
-        &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
-    ) -> RwLockWriteGuard<'s, State> {
-        while state.level0_flushes >= state.level0_stop {
+    /// Wait for compaction publication without holding the partition lock.
+    fn wait_for_level0<'s>(&'s self, mut part: PartWriteGuard<'s>) -> PartWriteGuard<'s> {
+        while self.level0_full() {
             #[cfg(feature = "diagnostics")]
             let _waiting = self.resources.waiting();
             #[cfg(feature = "diagnostics")]
             let _level0 = self.resources.level0_waiting();
-            drop(state);
+            drop(part);
             #[cfg(test)]
-            self.level0_waits
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.level0_waits.fetch_add(1, Ordering::SeqCst);
             let signal = self.background.as_ref().expect(WORKER);
-            if signal
-                .wait_for(|| {
-                    let state = self.read_state();
-                    state.level0_flushes < state.level0_stop
-                })
-                .is_err()
-            {
+            if signal.wait_for(|| !self.level0_full()).is_err() {
                 // A worker panic does not prevent synchronous maintenance.
                 self.compact(self.policy, &mut MergeWorkspace::new())
                     .expect("compaction cannot read its inputs while writers wait at level 0");
             }
-            state = self.write_state();
+            part = self.write_partition();
         }
-        state
+        part
     }
 
     /// Waits for any flush in progress and holds off others until the guard
     /// is dropped. The mutex guards no data, so a panic elsewhere leaves
     /// nothing to distrust, and the flush stays retryable.
-    fn serialize_flush(&self) -> MutexGuard<'_, ()> {
-        self.flushing.lock().unwrap_or_else(PoisonError::into_inner)
+    fn serialize_flush(&self) -> LockGuard<MutexGuard<'_, ()>> {
+        self.lock(LOCK_FLUSHING, || {
+            self.flushing.lock().unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    fn lock_compacting(&self) -> LockGuard<MutexGuard<'_, ()>> {
+        self.lock(LOCK_COMPACTING, || {
+            self.compacting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    fn lock_checkpointing(&self) -> LockGuard<MutexGuard<'_, ()>> {
+        self.lock(LOCK_CHECKPOINTING, || {
+            self.checkpointing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Applies a validated RAM-only write to the active table, returning
     /// `None` if the active table must rotate first.
-    fn write(&self, state: &mut State, key: Key<'_>, value: Value<'_>) -> Option<u64> {
-        let was_below = !self.quiet_tail_ready(state);
-        let seq = state.last_seq.checked_add(1).expect(SEQUENCES);
-        match state.active.write(key, seq, value) {
+    fn write(&self, part: &mut PartState, key: Key<'_>, value: Value<'_>) -> Option<u64> {
+        let was_below = !self.quiet_tail_ready(part);
+        let seq = part.last_seq.checked_add(1).expect(SEQUENCES);
+        match part.active.write(key, seq, value) {
             Ok(()) => {}
             Err(TableError::BudgetExceeded { .. }) => return None,
             Err(error) => unreachable!("validated record rejected by memtable: {error:?}"),
         }
         // Set only now: a rejected write must not use up a number.
-        state.last_seq = seq;
+        part.last_seq = seq;
         self.chunks.ingested(
             key.key.len()
                 + match value {
@@ -617,50 +780,54 @@ impl Core {
                     Value::Tombstone => 0,
                 },
         );
-        if was_below && self.quiet_tail_ready(state) {
-            self.arm_quiet_tail(state);
+        if was_below && self.quiet_tail_ready(part) {
+            self.arm_quiet_tail(part);
         }
         Some(seq)
     }
 
     /// Freezes the active table and replaces it, in constant time.
-    fn freeze_active(&self, state: &mut State) {
-        let successor = Memtable::in_pool(self.memtable_budget, Some(state.last_seq), &self.chunks);
-        let table = std::mem::replace(&mut state.active, successor).freeze();
-        state.frozen.push(Arc::new(table));
+    fn freeze_active(&self, part: &mut PartState) {
+        let successor = Memtable::in_pool(self.memtable_budget, Some(part.last_seq), &self.chunks);
+        let table = std::mem::replace(&mut part.active, successor).freeze();
+        part.frozen.push(Arc::new(table));
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
     fn get<'w>(
         &self,
         keyspace: u32,
+        live: &AtomicBool,
         key: &[u8],
         logical: &'w mut LogicalWorkspace,
         value: &'w mut Vec<u8>,
     ) -> Result<Option<&'w [u8]>> {
-        let state = self.read_state();
-        let space = state.keyspace(keyspace)?;
-        let stored = space.prefix.key(key);
-        let in_memory = state.active.get_in(stored).or_else(|| {
-            state
-                .frozen
-                .iter()
-                .rev()
-                .find_map(|table| table.get_in(stored))
-        });
-        if let Some(version) = in_memory {
-            let Value::Bytes(bytes) = version.value else {
-                return Ok(None);
-            };
-            value.clear();
-            value.extend_from_slice(bytes);
-            return Ok(Some(value));
+        {
+            let part = self.read_partition();
+            if !live.load(Ordering::Acquire) {
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            let stored = KeyPrefix::new(keyspace);
+            let stored = stored.key(key);
+            let in_memory = part.active.get_in(stored).or_else(|| {
+                part.frozen
+                    .iter()
+                    .rev()
+                    .find_map(|table| table.get_in(stored))
+            });
+            if let Some(version) = in_memory {
+                let Value::Bytes(bytes) = version.value else {
+                    return Ok(None);
+                };
+                value.clear();
+                value.extend_from_slice(bytes);
+                return Ok(Some(value));
+            }
         }
         // The runs are immutable and shared, so they are read after the lock
-        // is released: the result is the state at the lock, and a writer or
-        // publication waits only for the memtable lookup, not for decoding.
-        let directory = Arc::clone(&space.directory);
-        drop(state);
+        // is released: a writer or publication waits only for the memtable
+        // lookup, not for decoding.
+        let directory = Arc::clone(&self.read_shared().keyspace(keyspace)?.directory);
         let found = latest_from(directory.lookup(), key, logical)?;
         Ok(found.map(|found| {
             value.clear();
@@ -671,75 +838,79 @@ impl Core {
 
     /// A consistent view of the state now, sharing every source.
     fn snapshot(&self) -> View {
-        let view = |state: &State, tables| View {
+        let view = |shared: &SharedState, _last_seq, tables| View {
             tables,
-            directories: Arc::clone(&state.directories),
+            directories: Arc::clone(&shared.directories),
             #[cfg(test)]
-            last_seq: state.last_seq,
-            next_keyspace: state.next_keyspace,
+            last_seq: _last_seq,
+            next_keyspace: shared.next_keyspace,
             _live: Arc::clone(&self.snapshots),
         };
-        // Taking a snapshot mutates state only to cache a new active-table
-        // view; when the active table is empty or the cached view still
-        // matches `last_seq`, a shared read lock suffices.
+        // Taking a snapshot mutates partition state only to cache a new
+        // active-table view; when the active table is empty or the cached view
+        // still matches `last_seq`, shared read locks suffice.
         {
-            let state = self.read_state();
-            if state.active.is_empty() {
-                return view(&state, state.frozen.iter().rev().cloned().collect());
+            let part = self.read_partition();
+            if part.active.is_empty() {
+                return view(
+                    &self.read_shared(),
+                    part.last_seq,
+                    part.frozen.iter().rev().cloned().collect(),
+                );
             }
-            if let Some(active) = state
+            if let Some(active) = part
                 .last_view
                 .as_ref()
-                .filter(|(seq, _)| *seq == state.last_seq)
+                .filter(|(seq, _)| *seq == part.last_seq)
                 .and_then(|(_, view)| view.upgrade())
             {
-                let mut tables = Vec::with_capacity(state.frozen.len() + 1);
+                let mut tables = Vec::with_capacity(part.frozen.len() + 1);
                 tables.push(active);
-                tables.extend(state.frozen.iter().rev().cloned());
-                return view(&state, tables);
+                tables.extend(part.frozen.iter().rev().cloned());
+                return view(&self.read_shared(), part.last_seq, tables);
             }
         }
-        let mut state = self.write_state();
+        let mut part = self.write_partition();
         let mut tables =
-            Vec::with_capacity(state.frozen.len() + usize::from(!state.active.is_empty()));
-        if !state.active.is_empty() {
-            let reusable = state
+            Vec::with_capacity(part.frozen.len() + usize::from(!part.active.is_empty()));
+        if !part.active.is_empty() {
+            let reusable = part
                 .last_view
                 .as_ref()
-                .filter(|(seq, _)| *seq == state.last_seq)
+                .filter(|(seq, _)| *seq == part.last_seq)
                 .and_then(|(_, view)| view.upgrade());
             let active = reusable.unwrap_or_else(|| {
-                let view = Arc::new(state.active.snapshot());
-                state.last_view = Some((state.last_seq, Arc::downgrade(&view)));
+                let view = Arc::new(part.active.snapshot());
+                part.last_view = Some((part.last_seq, Arc::downgrade(&view)));
                 view
             });
             tables.push(active);
         }
-        tables.extend(state.frozen.iter().rev().cloned());
-        view(&state, tables)
+        tables.extend(part.frozen.iter().rev().cloned());
+        view(&self.read_shared(), part.last_seq, tables)
     }
 
     /// Drops keyspace `name` and retires its runs, and returns whether it
     /// was live. Snapshots keep what they hold. Its memtable records stay
     /// charged until the next flush leaves them out.
     ///
-    /// Holding the flush and compaction locks keeps any build from
-    /// publishing the keyspace's runs after this; a batch built outside the
-    /// lock checks its keyspaces when it publishes.
+    /// Holding the flush, compaction and partition locks keeps any build or
+    /// in-flight write from publishing or reading after this; a batch built
+    /// outside the lock checks its keyspaces when it publishes.
     fn drop_keyspace(&self, name: &str) -> bool {
-        if !self.read_state().names.contains_key(name) {
+        if !self.read_shared().names.contains_key(name) {
             return false;
         }
         let _flushing = self.serialize_flush();
-        let _compacting = self
-            .compacting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut state = self.write_state();
-        if !state.remove_keyspace(name) {
+        let _compacting = self.lock_compacting();
+        let _part = self.write_partition();
+        if !self
+            .write_shared()
+            .remove_keyspace(name, &self.level0_flushes)
+        {
             return false;
         }
-        drop(state);
+        drop(_part);
         self.flush_signal.changed();
         self.resources.changed();
         self.notify_worker();
@@ -748,32 +919,32 @@ impl Core {
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn flush(&self) -> Result<FlushReport, BackgroundError> {
-        let mut state = self.write_state();
-        let before = state.flush_totals;
+        let mut part = self.write_partition();
+        let before = self.read_shared().flush_totals;
         if let Some(error) = self.flush_signal.failure() {
             return Err(error);
         }
-        while !state.active.is_empty() && state.frozen.len() >= self.max_frozen_memtables {
+        while !part.active.is_empty() && part.frozen.len() >= self.max_frozen_memtables {
             self.flush_signal.request();
-            state = self.wait_for_flush(state);
+            part = self.wait_for_flush(part);
         }
-        if !state.active.is_empty() {
-            self.freeze_active(&mut state);
+        if !part.active.is_empty() {
+            self.freeze_active(&mut part);
         }
-        let target = state.frozen.last().and_then(|table| table.last_seq());
+        let target = part.frozen.last().and_then(|table| table.last_seq());
         self.flush_signal.request();
         while target.is_some_and(|target| {
-            state
-                .frozen
+            part.frozen
                 .first()
                 .is_some_and(|table| table.last_seq().is_some_and(|seq| seq <= target))
         }) {
-            state = self.wait_for_flush(state);
+            part = self.wait_for_flush(part);
             if let Some(error) = self.flush_signal.failure() {
                 return Err(error);
             }
         }
-        Ok(state.flush_totals.since(before))
+        let after = self.read_shared().flush_totals;
+        Ok(after.since(before))
     }
 
     /// Freezes the active table, unless it is empty, and starts a flush of
@@ -781,15 +952,17 @@ impl Core {
     #[cfg(test)]
     fn begin_flush(&self) -> Option<FlushJob<'_>> {
         let serial = self.serialize_flush();
-        let mut state = self.wait_for_level0(self.write_state());
-        if !state.active.is_empty() {
-            self.freeze_active(&mut state);
+        let mut part = self.wait_for_level0(self.write_partition());
+        if !part.active.is_empty() {
+            self.freeze_active(&mut part);
         }
-        if state.frozen.is_empty() {
+        if part.frozen.is_empty() {
             return None;
         }
-        let job = FlushJob::new(self, serial, &state);
-        drop(state);
+        let shared = self.read_shared();
+        let job = FlushJob::new(self, serial, &part, &shared);
+        drop(shared);
+        drop(part);
         Some(job)
     }
 
@@ -805,49 +978,52 @@ impl Core {
         self.memtable_budget.div_ceil(QUIET_TAIL_DIVISOR)
     }
 
-    fn quiet_tail_ready(&self, state: &State) -> bool {
-        state.active.memory().charged >= self.quiet_tail_min()
+    fn quiet_tail_ready(&self, part: &PartState) -> bool {
+        part.active.memory().charged >= self.quiet_tail_min()
     }
 
-    fn arm_quiet_tail(&self, state: &State) {
-        if state.frozen.is_empty()
+    fn arm_quiet_tail(&self, part: &PartState) {
+        if part.frozen.is_empty()
             && let Some(signal) = &self.background
         {
-            signal.arm_quiet_if_idle(state.write_activity());
+            signal.arm_quiet_if_idle(Self::write_activity(part, &self.read_shared()));
         }
     }
 
     fn idle_activity(&self) -> Option<WriteActivity> {
-        let state = self.read_state();
-        (state.frozen.is_empty() && (state.level0_flushes != 0 || self.quiet_tail_ready(&state)))
-            .then(|| state.write_activity())
+        let part = self.read_partition();
+        let shared = self.read_shared();
+        (part.frozen.is_empty() && (shared.level0_flushes != 0 || self.quiet_tail_ready(&part)))
+            .then(|| Self::write_activity(&part, &shared))
     }
 
     /// Freezes and flushes a large active-memtable tail before a quiet settle,
-    /// using the normal flush path and serialization outside the state lock.
+    /// using the normal flush path and serialization outside the locks.
     /// Returns the activity for the settle that follows, or `None` if writes
     /// or frozen tables intervened.
     fn flush_quiet_tail(&self, activity: WriteActivity) -> Option<WriteActivity> {
         {
-            let state = self.read_state();
-            if !state.frozen.is_empty() || activity != state.write_activity() {
+            let part = self.read_partition();
+            let shared = self.read_shared();
+            if !part.frozen.is_empty() || activity != Self::write_activity(&part, &shared) {
                 return None;
             }
-            if !self.quiet_tail_ready(&state) || state.level0_flushes >= state.level0_stop {
+            if !self.quiet_tail_ready(&part) || shared.level0_flushes >= self.level0_stop() {
                 return Some(activity);
             }
         }
         let serial = self.serialize_flush();
-        let mut state = self.write_state();
-        if !state.frozen.is_empty() || activity != state.write_activity() {
+        let mut part = self.write_partition();
+        let shared = self.read_shared();
+        if !part.frozen.is_empty() || activity != Self::write_activity(&part, &shared) {
             return None;
         }
-        if !self.quiet_tail_ready(&state) || state.level0_flushes >= state.level0_stop {
+        if !self.quiet_tail_ready(&part) || shared.level0_flushes >= self.level0_stop() {
             return Some(activity);
         }
-        self.freeze_active(&mut state);
-        let job = FlushJob::new_quiet(self, serial, &state);
-        drop(state);
+        self.freeze_active(&mut part);
+        let job = FlushJob::new_quiet(self, serial, &part, &shared);
+        drop((shared, part));
         #[cfg(test)]
         if let Some(hook) = self.before_flush_build.lock().unwrap().take() {
             hook();
@@ -878,7 +1054,7 @@ impl Core {
     /// quiet, keyspaces with any level-0 runs are eligible below every
     /// ordinary score. Ties rotate in keyspace ID order.
     fn choose_keyspace(
-        state: &mut State,
+        state: &mut SharedState,
         fit: &Fit,
         reclaim: bool,
         quiet: bool,
@@ -926,10 +1102,7 @@ impl Core {
         quiet: Option<WriteActivity>,
     ) -> Result<Option<Begun<'_>>, CompactionError> {
         // As for flushing, this mutex guards no data.
-        let serial = self
-            .compacting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let serial = self.lock_compacting();
         #[cfg(test)]
         if self
             .panic_step
@@ -937,14 +1110,18 @@ impl Core {
         {
             panic!("injected compaction failure");
         }
-        let mut state = self.write_state();
-        // Pending flushes can join the same ranges when they publish.
-        if quiet
-            .is_some_and(|activity| !state.frozen.is_empty() || activity != state.write_activity())
-        {
-            return Ok(None);
-        }
-        let fit = options.fit(self.target_run_len, state.level0_stop);
+        let mut state = if let Some(activity) = quiet {
+            let part = self.read_partition();
+            let shared = self.write_shared();
+            // Pending flushes can join the same ranges when they publish.
+            if !part.frozen.is_empty() || activity != Self::write_activity(&part, &shared) {
+                return Ok(None);
+            }
+            shared
+        } else {
+            self.write_shared()
+        };
+        let fit = options.fit(self.target_run_len, self.level0_stop());
         let Some((keyspace, residue)) =
             Self::choose_keyspace(&mut state, &fit, options.reclaim, quiet.is_some())
         else {
@@ -973,7 +1150,7 @@ impl Core {
                 if cfg!(any(test, debug_assertions)) {
                     space.levels.check(&space.runs);
                 }
-                state.levels_changed();
+                state.levels_changed(&self.level0_flushes);
                 self.flush_signal.request();
                 return Ok(Some(Begun::Done(CompactionReport {
                     #[cfg(test)]
@@ -1058,7 +1235,10 @@ impl Core {
     ) -> Result<Option<CompactionJob<'_>>, CompactionError> {
         loop {
             match self.begin_compaction(options, None)? {
-                Some(Begun::Job(job)) => return Ok(Some(*job)),
+                Some(Begun::Job(mut job)) => {
+                    job._serial.detach_order();
+                    return Ok(Some(*job));
+                }
                 Some(Begun::Done(_)) => {}
                 None => return Ok(None),
             }
@@ -1089,11 +1269,8 @@ impl Core {
         options: CompactionPolicy,
         picks: Vec<usize>,
     ) -> Result<CompactionJob<'_>, CompactionError> {
-        let serial = self
-            .compacting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let state = self.write_state();
+        let mut serial = self.lock_compacting();
+        let state = self.write_shared();
         let keyspace = state.only_id();
         let space = state.only();
         let inputs: Vec<SharedRun> = picks
@@ -1108,8 +1285,9 @@ impl Core {
         let others = Self::others(space, &inputs);
         let estimated_run_bytes = space
             .levels
-            .segment(&options.fit(self.target_run_len, state.level0_stop));
+            .segment(&options.fit(self.target_run_len, self.level0_stop()));
         drop(state);
+        serial.detach_order();
         Ok(CompactionJob {
             engine: self,
             _serial: serial,
@@ -1138,15 +1316,16 @@ impl Core {
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn stats(&self) -> EngineStats {
-        let state = self.read_state();
-        let retained = state.retained();
-        let usage = self.usage(&state);
-        let spaces = self.keyspace_stats_in(&state);
+        let part = self.read_partition();
+        let shared = self.read_shared();
+        let retained = shared.retained();
+        let usage = self.usage(&part, &shared);
+        let spaces = self.keyspace_stats_in(&shared);
         let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
         let most =
             |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
-        let active = state.active.memory();
-        let frozen = state
+        let active = part.active.memory();
+        let frozen = part
             .frozen
             .iter()
             .map(|table| table.memory())
@@ -1174,24 +1353,24 @@ impl Core {
             pool_reserve_bytes: usage.pool_reserve,
             pool_in_use_bytes: usage.pool_in_use,
             pool_reserve_limit: usage.pool_cap,
-            last_seq: state.last_seq,
+            last_seq: part.last_seq,
             active,
             frozen,
-            frozen_tables: state.frozen.len(),
+            frozen_tables: part.frozen.len(),
             runs: sum(|space| space.runs),
-            run_bytes: state.run_bytes,
-            held_bytes: state.held_bytes,
+            run_bytes: shared.run_bytes,
+            held_bytes: shared.held_bytes,
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
             retained_bytes: retained.bytes + active.pinned + frozen.map_or(0, |f| f.pinned),
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
-            level0_flushes: state.level0_flushes,
+            level0_flushes: shared.level0_flushes,
             level0_runs: sum(|space| space.level0_runs),
             levels: most(|space| space.levels),
-            flushes: state.flushes,
-            flushed_bytes: state.flushed_bytes,
+            flushes: shared.flushes,
+            flushed_bytes: shared.flushed_bytes,
             keyspaces: spaces.len(),
         }
     }
@@ -1199,11 +1378,11 @@ impl Core {
     /// Each live keyspace's runs and levels, in name order.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
-        self.keyspace_stats_in(&self.read_state())
+        self.keyspace_stats_in(&self.read_shared())
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats_in(&self, state: &State) -> Vec<KeyspaceDetail> {
+    fn keyspace_stats_in(&self, state: &SharedState) -> Vec<KeyspaceDetail> {
         state
             .names
             .values()
@@ -1228,48 +1407,75 @@ impl Core {
             .collect()
     }
 
-    fn read_state(&self) -> RwLockReadGuard<'_, State> {
-        #[cfg(any(test, feature = "diagnostics"))]
-        let start = std::time::Instant::now();
-        if self
-            .waiting_writers
-            .load(std::sync::atomic::Ordering::Acquire)
-            != 0
-        {
+    fn read_partition(&self) -> PartReadGuard<'_> {
+        self.lock(LOCK_PARTITION, || {
+            let part = self.partition();
             #[cfg(any(test, feature = "diagnostics"))]
-            self.resources
-                .gate_waits
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            drop(self.pass_gate());
-        }
-        let guard = self.state.read().expect(LOCK);
-        #[cfg(any(test, feature = "diagnostics"))]
-        self.resources.note_lock(false, start);
-        guard
+            let start = std::time::Instant::now();
+            if part.waiting_writers.load(Ordering::Acquire) != 0 {
+                #[cfg(any(test, feature = "diagnostics"))]
+                self.resources.gate_waits.fetch_add(1, Ordering::Release);
+                drop(part.pass_gate());
+            }
+            let guard = part.state.read().expect(LOCK);
+            #[cfg(any(test, feature = "diagnostics"))]
+            self.resources.note_lock(false, start);
+            guard
+        })
     }
 
-    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
-        struct WaitingWriter<'a>(&'a std::sync::atomic::AtomicUsize);
+    fn write_partition(&self) -> PartWriteGuard<'_> {
+        struct WaitingWriter<'a>(&'a AtomicUsize);
         impl Drop for WaitingWriter<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                self.0.fetch_sub(1, Ordering::Release);
             }
         }
-        #[cfg(any(test, feature = "diagnostics"))]
-        let start = std::time::Instant::now();
-        self.waiting_writers
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let _waiting = WaitingWriter(&self.waiting_writers);
-        let _gate = self.pass_gate();
-        let guard = self.state.write().expect(LOCK);
-        #[cfg(any(test, feature = "diagnostics"))]
-        self.resources.note_lock(true, start);
-        guard
+        self.lock(LOCK_PARTITION, || {
+            let part = self.partition();
+            #[cfg(any(test, feature = "diagnostics"))]
+            let start = std::time::Instant::now();
+            part.waiting_writers.fetch_add(1, Ordering::AcqRel);
+            let _waiting = WaitingWriter(&part.waiting_writers);
+            let _gate = part.pass_gate();
+            let guard = part.state.write().expect(LOCK);
+            #[cfg(any(test, feature = "diagnostics"))]
+            self.resources.note_lock(true, start);
+            guard
+        })
     }
 
-    fn pass_gate(&self) -> MutexGuard<'_, ()> {
-        // The gate guards no data, so a panic elsewhere leaves nothing wrong.
-        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read_shared(&self) -> SharedReadGuard<'_> {
+        self.lock(LOCK_SHARED, || self.shared.read().expect(LOCK))
+    }
+
+    fn write_shared(&self) -> SharedWriteGuard<'_> {
+        self.lock(LOCK_SHARED, || {
+            #[cfg(test)]
+            struct SharedWaiter<'a>(&'a AtomicUsize);
+            #[cfg(test)]
+            impl Drop for SharedWaiter<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
+            #[cfg(test)]
+            let _waiter = {
+                self.shared_waiters.fetch_add(1, Ordering::AcqRel);
+                SharedWaiter(&self.shared_waiters)
+            };
+            self.shared.write().expect(LOCK)
+        })
+    }
+
+    #[cfg(test)]
+    fn read_state(&self) -> SharedReadGuard<'_> {
+        self.read_shared()
+    }
+
+    #[cfg(test)]
+    fn write_state(&self) -> SharedWriteGuard<'_> {
+        self.write_shared()
     }
 }
 
@@ -1354,12 +1560,14 @@ impl Engine {
 
     /// Changes the level-0 stop for backpressure correctness tests.
     pub(crate) fn set_level0_stop(&self, stop: usize) {
-        self.core.write_state().level0_stop = stop;
+        self.core
+            .level0_stop
+            .store(stop, std::sync::atomic::Ordering::Release);
     }
 
     /// Turns flush splitting on or off for correctness comparisons.
     pub(crate) fn set_split_flushes(&self, split: bool) {
-        self.core.write_state().split_flushes = split;
+        self.core.write_shared().split_flushes = split;
     }
 }
 
@@ -1378,12 +1586,12 @@ mod tests {
             engine.ks().put(b"k", b"v").unwrap();
             std::thread::scope(|scope| {
                 let poisoned = scope.spawn(|| {
-                    let _state = engine.core.write_state();
+                    let _state = engine.core.write_shared();
                     panic!("poison the state lock");
                 });
                 assert!(poisoned.join().is_err());
             });
-            assert!(engine.core.state.is_poisoned());
+            assert!(engine.core.shared.is_poisoned());
             let core = Arc::clone(&engine.core);
             if worker {
                 // The worker's next compaction meets the poisoned lock and
@@ -1414,9 +1622,9 @@ mod tests {
     }
 
     fn frozen_handle(engine: &Engine) -> Arc<FrozenMemtable> {
-        let state = engine.core.read_state();
-        assert_eq!(state.frozen.len(), 1);
-        Arc::clone(&state.frozen[0])
+        let part = engine.core.read_partition();
+        assert_eq!(part.frozen.len(), 1);
+        Arc::clone(&part.frozen[0])
     }
 
     #[test]
@@ -1458,34 +1666,34 @@ mod tests {
         assert_eq!(reader.buffers.scan_tables.capacity(), capacity);
     }
 
-    /// The writer-priority rule: from the moment a writer waits for the state
-    /// lock until it has it, the gate every reader must pass is closed.
+    /// The writer-priority rule: from the moment a writer waits for the
+    /// partition lock until it has it, the gate every reader must pass is closed.
     #[test]
     fn a_waiting_writer_holds_the_gate_until_it_has_the_lock() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"old").unwrap();
-        let held = engine.core.read_state();
+        let held = engine.core.read_partition();
+        let part = engine.core.partition();
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| ks.put(b"k", b"new").unwrap());
             // The read lock keeps the writer waiting, so once it has the gate it
             // keeps it until the guard is dropped.
             crate::test_support::wait_until(|| {
-                engine.core.waiting_writers.load(Ordering::Acquire) == 1
-                    && engine.core.gate.try_lock().is_err()
+                part.waiting_writers.load(Ordering::Acquire) == 1 && part.gate.try_lock().is_err()
             });
             let reader = scope.spawn(|| ks.get(b"k").unwrap());
             crate::test_support::wait_until(|| {
                 engine.core.resources.gate_waits.load(Ordering::Acquire) == 1
             });
-            assert!(engine.core.gate.try_lock().is_err());
+            assert!(part.gate.try_lock().is_err());
             assert!(!writer.is_finished());
             assert!(!reader.is_finished());
             drop(held);
             writer.join().unwrap();
             assert_eq!(reader.join().unwrap().as_deref(), Some(&b"new"[..]));
         });
-        assert!(engine.core.gate.try_lock().is_ok());
+        assert!(part.gate.try_lock().is_ok());
         assert_eq!(ks.get(b"k").unwrap().unwrap(), b"new");
     }
 
@@ -1507,12 +1715,12 @@ mod tests {
             &p.read_lock_wait_ns,
         ]
         .map(load);
-        let held = engine.core.read_state();
+        let held = engine.core.read_partition();
+        let part = engine.core.partition();
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| ks.put(b"k", b"new").unwrap());
             crate::test_support::wait_until(|| {
-                engine.core.waiting_writers.load(Ordering::Acquire) == 1
-                    && engine.core.gate.try_lock().is_err()
+                part.waiting_writers.load(Ordering::Acquire) == 1 && part.gate.try_lock().is_err()
             });
             let gate_waits = load(&p.gate_waits);
             let reader = scope.spawn(|| ks.get(b"k").unwrap());
@@ -1556,7 +1764,7 @@ mod tests {
 
         // Repeated snapshots without intervening writes reuse `last_view` under the read lock.
         let snap2 = engine.snapshot();
-        let held_read = engine.core.read_state();
+        let held_read = engine.core.partition().state.read().unwrap();
         let snap3 = engine.snapshot();
         drop(held_read);
         assert_eq!(write_locks(), before + 1);
@@ -1785,14 +1993,14 @@ mod tests {
         let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
-                let guard = engine.core.read_state();
+                let guard = engine.core.read_partition();
                 held.wait();
                 release.wait();
                 drop(guard);
             });
             held.wait();
             let writer = scope.spawn(|| ks.put(b"m", b"new").unwrap());
-            while engine.core.gate.try_lock().is_ok() {
+            while engine.core.partition().gate.try_lock().is_ok() {
                 std::thread::yield_now();
             }
             let built = job.build(&mut MergeWorkspace::new()).unwrap();
@@ -2139,6 +2347,150 @@ mod tests {
             panic!("poison state lock");
         }));
         assert!(format!("{engine:?}").contains("<poisoned>"));
+    }
+
+    #[test]
+    fn concurrent_operations_obey_global_lock_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "tessera-lock-order-{}-{:032x}",
+            std::process::id(),
+            checkpoint::new_run_id()
+        ));
+        let engine = Engine::open(
+            &dir,
+            Options {
+                memtable_size: 4 << 10,
+                target_run_len: 4 << 10,
+                background_compaction: None,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let ks = engine.keyspace("main").unwrap();
+        for round in 0..4u32 {
+            let scratch = engine.keyspace(&format!("tmp-{round}")).unwrap();
+            scratch.put(b"s", b"v").unwrap();
+            for i in 0..3u32 {
+                ks.put(format!("r{round}-{i}").as_bytes(), &[round as u8; 128])
+                    .unwrap();
+                ks.put(b"hot", format!("v{round}-{i}").as_bytes()).unwrap();
+                engine.flush().unwrap();
+            }
+            ks.put(b"mem", format!("m{round}").as_bytes()).unwrap();
+
+            let flush_paused = Arc::new(Barrier::new(2));
+            let flush_release = Arc::new(Barrier::new(2));
+            let (fp, fr) = (Arc::clone(&flush_paused), Arc::clone(&flush_release));
+            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+                fp.wait();
+                fr.wait();
+            }));
+
+            let comp_paused = Arc::new(Barrier::new(2));
+            let comp_release = Arc::new(Barrier::new(2));
+            let (cp, cr) = (Arc::clone(&comp_paused), Arc::clone(&comp_release));
+            let comp_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+                if !comp_fired.swap(true, Ordering::SeqCst) {
+                    cp.wait();
+                    cr.wait();
+                }
+            }));
+
+            // Hold both `flushing` and `compacting` before releasing writers,
+            // readers, scanners, snapshots, checkpoint and drop_keyspace together.
+            let go = Arc::new(Barrier::new(7));
+            std::thread::scope(|scope| {
+                let e = &engine;
+                let k = &ks;
+                let flusher = scope.spawn(move || {
+                    e.flush().unwrap();
+                });
+                let compactor = scope.spawn(move || {
+                    let mut ws = MergeWorkspace::new();
+                    while e.compact(&mut ws).unwrap().is_some() {}
+                });
+                flush_paused.wait();
+                comp_paused.wait();
+
+                let g = Arc::clone(&go);
+                let checkpointer = scope.spawn(move || {
+                    g.wait();
+                    e.checkpoint().unwrap();
+                });
+                let g = Arc::clone(&go);
+                let writer = scope.spawn(move || {
+                    g.wait();
+                    for i in 0..16u32 {
+                        let key = format!("w{round}-{i}");
+                        k.put(key.as_bytes(), b"written").unwrap();
+                    }
+                });
+                let g = Arc::clone(&go);
+                let getter = scope.spawn(move || {
+                    g.wait();
+                    let mut reader = e.reader();
+                    for i in 0..16u32 {
+                        let _ = reader.get(k, b"mem").unwrap();
+                        let _ = reader.get(k, b"hot").unwrap();
+                        let _ = reader
+                            .get(k, format!("r{round}-{}", i % 3).as_bytes())
+                            .unwrap();
+                    }
+                });
+                let g = Arc::clone(&go);
+                let scanner = scope.spawn(move || {
+                    g.wait();
+                    let mut reader = e.reader();
+                    for _ in 0..4 {
+                        let mut scan = reader.range(k, ..);
+                        while scan.next().unwrap().is_some() {}
+                    }
+                });
+                let g = Arc::clone(&go);
+                let snapshotter = scope.spawn(move || {
+                    g.wait();
+                    for _ in 0..4 {
+                        let snap = e.snapshot();
+                        let mut reader = snap.reader();
+                        assert!(reader.get(k, b"hot").unwrap().is_some());
+                    }
+                });
+                let g = Arc::clone(&go);
+                let dropper = scope.spawn(move || {
+                    g.wait();
+                    assert!(e.drop_keyspace(&format!("tmp-{round}")).unwrap());
+                });
+
+                go.wait();
+                flush_release.wait();
+                comp_release.wait();
+
+                flusher.join().unwrap();
+                compactor.join().unwrap();
+                checkpointer.join().unwrap();
+                writer.join().unwrap();
+                getter.join().unwrap();
+                scanner.join().unwrap();
+                snapshotter.join().unwrap();
+                dropper.join().unwrap();
+            });
+            *engine.core.after_build.lock().unwrap() = None;
+            assert_eq!(ks.get(b"w0-0").unwrap().as_deref(), Some(&b"written"[..]));
+        }
+        drop(ks);
+        engine.close().unwrap();
+        let reopened = Engine::open(&dir, manual()).unwrap();
+        assert!(
+            reopened
+                .keyspace("main")
+                .unwrap()
+                .get(b"hot")
+                .unwrap()
+                .is_some()
+        );
+        reopened.close().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

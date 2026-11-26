@@ -212,20 +212,20 @@ pub(super) struct Usage {
 }
 
 impl Core {
-    pub(super) fn usage(&self, state: &State) -> Usage {
-        let memtables = state
+    pub(super) fn usage(&self, part: &PartState, shared: &SharedState) -> Usage {
+        let memtables = part
             .frozen
             .iter()
-            .fold(state.active.memory().charged, |sum, table| {
+            .fold(part.active.memory().charged, |sum, table| {
                 sum.saturating_add(table.memory().charged)
             });
-        let snapshots = state.retained().bytes;
+        let snapshots = shared.retained().bytes;
         let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
         let (build_output, build_workspace) = self.resources.estimates();
         let used = [
             memtables,
-            state.run_bytes,
-            state.held_bytes,
+            shared.run_bytes,
+            shared.held_bytes,
             snapshots,
             pool_reserve,
             pool_unaccounted,
@@ -271,22 +271,22 @@ impl Core {
         error.map_or(Ok(()), |error| Err(UpdateError::Rejected(error)))
     }
 
-    /// State -> notification mutex is the lock order for every publisher.
-    /// Taking it before releasing state closes the check/wait race.
+    /// Partition -> notification mutex is the lock order for every publisher.
+    /// Taking it before releasing the partition lock closes the check/wait race.
     fn wait_for_publication<'s>(
         &'s self,
-        state: RwLockWriteGuard<'s, State>,
+        part: PartWriteGuard<'s>,
         briefly: bool,
-    ) -> RwLockWriteGuard<'s, State> {
+    ) -> PartWriteGuard<'s> {
         let event = self
             .resources
             .event
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !briefly && event.output == 0 && event.workspace == 0 {
-            return state;
+            return part;
         }
-        drop(state);
+        drop(part);
         #[cfg(feature = "diagnostics")]
         let _waiting = self.resources.waiting();
         #[cfg(feature = "diagnostics")]
@@ -306,50 +306,50 @@ impl Core {
                     .unwrap_or_else(PoisonError::into_inner),
             );
         }
-        self.write_state()
+        self.write_partition()
     }
 
     pub(super) fn admit<'s>(
         &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
-    ) -> Result<RwLockWriteGuard<'s, State>, UpdateError> {
-        state = self.wait_for_level0(state);
+        mut part: PartWriteGuard<'s>,
+    ) -> Result<PartWriteGuard<'s>, UpdateError> {
+        part = self.wait_for_level0(part);
         let Some(limit) = self.memory_limit else {
-            return Ok(state);
+            return Ok(part);
         };
         let soft = limit - limit / 10;
-        let used = self.usage(&state).used;
+        let used = self.usage(&part, &self.read_shared()).used;
         if used < soft {
-            return Ok(state);
+            return Ok(part);
         }
         if used < limit {
             if let Some(signal) = &self.background {
                 signal.request();
             }
-            state = self.wait_for_publication(state, true);
+            part = self.wait_for_publication(part, true);
         }
         loop {
-            state = self.wait_for_level0(state);
+            part = self.wait_for_level0(part);
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
-            let usage = self.usage(&state);
+            let usage = self.usage(&part, &self.read_shared());
             if usage.used < limit {
-                return Ok(state);
+                return Ok(part);
             }
-            if !state.active.is_empty() {
-                state = self.make_room(state);
+            if !part.active.is_empty() {
+                part = self.make_room(part);
             }
-            if !state.frozen.is_empty() {
+            if !part.frozen.is_empty() {
                 self.flush_signal.request();
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                state = self.wait_for_flush(state);
+                part = self.wait_for_flush(part);
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
-                state = self.wait_for_publication(state, false);
+                part = self.wait_for_publication(part, false);
                 continue;
             }
             let options = CompactionPolicy {
@@ -357,8 +357,9 @@ impl Core {
                 max_overlap: 1,
                 ..self.policy
             };
-            let fit = options.fit(self.target_run_len, state.level0_stop);
-            if state
+            let fit = options.fit(self.target_run_len, self.level0_stop());
+            if self
+                .read_shared()
                 .keyspaces
                 .values()
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle))
@@ -368,25 +369,26 @@ impl Core {
                     limit,
                 });
             }
-            drop(state);
+            drop(part);
             #[cfg(feature = "diagnostics")]
             let waiting = self.resources.waiting();
             #[cfg(feature = "diagnostics")]
             let memory_waiting = self.resources.memory_waiting();
             self.reclaim.store(true, Ordering::SeqCst);
-            let waited = self
-                .background
-                .as_ref()
-                .map(|signal| signal.wait_for(|| self.usage(&self.read_state()).used < limit));
+            let waited = self.background.as_ref().map(|signal| {
+                signal.wait_for(|| {
+                    self.usage(&self.read_partition(), &self.read_shared()).used < limit
+                })
+            });
             if waited.is_none() || waited.is_some_and(|result| result.is_err()) {
                 // Maintenance can still run after a worker panic. A corrupt
                 // input cannot reclaim memory and must not leave a writer waiting.
                 if self.compact(options, &mut MergeWorkspace::new()).is_err() {
-                    let used = self.usage(&self.read_state()).used;
+                    let used = self.usage(&self.read_partition(), &self.read_shared()).used;
                     return Err(UpdateError::MemoryLimit { used, limit });
                 }
             }
-            state = self.write_state();
+            part = self.write_partition();
             #[cfg(feature = "diagnostics")]
             drop((memory_waiting, waiting));
         }
@@ -596,7 +598,7 @@ mod tests {
     fn a_published_flush_counts_its_tables_until_they_are_freed() {
         let core = fixture(0);
         core.put(b"key", &[1; 4096]).unwrap();
-        let charged = core.read_state().active.memory().charged;
+        let charged = core.read_partition().active.memory().charged;
         let (parked, park) = mpsc::channel();
         let (resume, resumed) = mpsc::channel::<()>();
         let resumed = std::sync::Mutex::new(resumed);
@@ -607,7 +609,7 @@ mod tests {
         let during = std::thread::scope(|scope| {
             let publisher = scope.spawn(|| core.begin_flush().unwrap().build().publish());
             park.recv().unwrap();
-            let usage = core.usage(&core.read_state());
+            let usage = core.usage(&core.read_partition(), &core.read_shared());
             resume.send(()).unwrap();
             publisher.join().unwrap();
             usage
@@ -632,7 +634,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first.tables[0], &reused.tables[0]));
         core.put(b"other", &[2; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
-        let table = Arc::clone(&core.read_state().frozen[0]);
+        let table = Arc::clone(&core.read_partition().frozen[0]);
         assert_eq!(Arc::strong_count(&table), 3, "the state, the job and this");
         let (held, charged) = (table.held_by_snapshots(), table.memory().charged);
         assert!(0 < held && held < charged, "held {held} of {charged}");
@@ -645,7 +647,7 @@ mod tests {
         core.put(b"key", &[3; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
         let whole = core.snapshot();
-        let charged = core.read_state().frozen[0].memory().charged;
+        let charged = core.read_partition().frozen[0].memory().charged;
         job.build().publish();
         assert_eq!(core.stats().snapshot_bytes, charged);
         drop(whole);
@@ -917,7 +919,7 @@ mod tests {
         core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
         core.chunks.trim();
         let limit = core.stats().used;
-        core.write_state().level0_stop = 4;
+        core.level0_stop.store(4, Ordering::Release);
         let engine = start(core, limit);
         let ks = engine.ks();
         let compact_hold = engine.core.compacting.lock().unwrap();

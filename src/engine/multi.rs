@@ -270,19 +270,27 @@ impl Core {
     pub(super) fn multi_get<K: AsRef<[u8]>>(
         &self,
         keyspace: u32,
+        live: &std::sync::atomic::AtomicBool,
         keys: &[K],
         multi: &mut Workspace,
     ) -> Result<()> {
         multi.prepare(keys);
-        let state = self.read_state();
-        let space = state.keyspace(keyspace)?;
-        let prefix = space.prefix;
-        multi.table(keys, |key| state.active.get_in(prefix.key(key)));
-        for table in state.frozen.iter().rev() {
-            multi.table(keys, |key| table.get_in(prefix.key(key)));
-        }
-        let directory = Arc::clone(&space.directory);
-        drop(state);
+        let directory = {
+            let part = self.read_partition();
+            if !live.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            let prefix = KeyPrefix::new(keyspace);
+            multi.table(keys, |key| part.active.get_in(prefix.key(key)));
+            for table in part.frozen.iter().rev() {
+                multi.table(keys, |key| table.get_in(prefix.key(key)));
+            }
+            if multi.unresolved == 0 {
+                return Ok(());
+            }
+            let shared = self.read_shared();
+            Arc::clone(&shared.keyspace(keyspace)?.directory)
+        };
         multi.runs(keys, &directory)?;
         Ok(())
     }

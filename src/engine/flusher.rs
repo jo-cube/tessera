@@ -77,12 +77,14 @@ fn run(core: &Core) {
             progress.requested = false;
         }
         let serial = core.serialize_flush();
-        let state = core.write_state();
-        if state.frozen.is_empty() {
+        let part = core.read_partition();
+        if part.frozen.is_empty() {
             continue;
         }
-        let job = FlushJob::new(core, serial, &state);
-        drop(state);
+        let shared = core.read_shared();
+        let job = FlushJob::new(core, serial, &part, &shared);
+        drop(shared);
+        drop(part);
         #[cfg(test)]
         if let Some(hook) = core.before_flush_build.lock().unwrap().take() {
             hook();
@@ -160,7 +162,7 @@ mod tests {
                     .load(std::sync::atomic::Ordering::SeqCst)
                     == 1
             });
-            assert_eq!(engine.core.read_state().frozen.len(), 2);
+            assert_eq!(engine.core.read_partition().frozen.len(), 2);
             assert_eq!(engine.engine_stats().last_seq, 3);
             assert!(rx.try_recv().is_err());
             resume.wait();

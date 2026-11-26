@@ -400,7 +400,7 @@ impl<'a> Reader<'a> {
                 own(shared.id, keyspace)?;
                 shared
                     .core
-                    .get(keyspace.id(), key, logical, value)
+                    .get(keyspace.id(), keyspace.live(), key, logical, value)
                     .map_err(|error| keyspace.named(error))
             }
             Source::Snapshot(snapshot) => {
@@ -454,7 +454,7 @@ impl<'a> Reader<'a> {
                 let _open = shared.enter()?;
                 shared
                     .core
-                    .multi_get(keyspace.id(), &resolved.keys, multi)
+                    .multi_get(keyspace.id(), keyspace.live(), &resolved.keys, multi)
                     .map_err(|error| keyspace.named(error))?;
             }
             Source::Snapshot(snapshot) => {

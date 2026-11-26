@@ -59,6 +59,8 @@ impl KeyPrefix {
 pub(super) struct KeyspaceState {
     pub(super) name: Arc<str>,
     pub(super) prefix: KeyPrefix,
+    /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
+    pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Shared so that a compaction can read its inputs without the lock while
     /// flushes publish beside them.
     pub(super) runs: Vec<SharedRun>,
@@ -80,6 +82,7 @@ impl KeyspaceState {
         Self {
             name,
             prefix: KeyPrefix::new(id),
+            live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             runs: Vec::new(),
             directory: Arc::new(RunDirectory::empty()),
             run_bytes: 0,
@@ -111,15 +114,10 @@ pub(super) fn directory_of(directories: &Directories, id: u32) -> Option<&Arc<Ru
         .map(|at| &directories[at].1)
 }
 
-impl State {
+impl SharedState {
     /// The live keyspace `id`, or [`UpdateError::KeyspaceDropped`].
     pub(super) fn keyspace(&self, id: u32) -> Result<&KeyspaceState, UpdateError> {
         self.keyspaces.get(&id).ok_or(UpdateError::KeyspaceDropped)
-    }
-
-    /// Refuses an update to keyspace `id` unless it is live.
-    pub(super) fn check_keyspace(&self, id: u32) -> Result<(), UpdateError> {
-        self.keyspace(id).map(|_| ())
     }
 
     /// The live keyspace `id`, which the caller knows is live.
@@ -146,24 +144,16 @@ impl State {
         Ok(id)
     }
 
-    /// The commits and flush publications visible under the state lock.
-    pub(super) fn write_activity(&self) -> WriteActivity {
-        WriteActivity {
-            sequence: self.last_seq,
-            flushes: self.flushes,
-        }
-    }
-
     /// Rebuilds the directories and byte counts of the changed keyspaces,
     /// then publishes the shared directory and level-0 count once.
-    pub(super) fn published(&mut self, ids: impl IntoIterator<Item = u32>) {
+    pub(super) fn published(&mut self, ids: impl IntoIterator<Item = u32>, level0: &AtomicUsize) {
         for id in ids {
             let space = self.space_mut(id);
             space.directory = Arc::new(RunDirectory::build(&space.runs));
             self.account_runs(id);
         }
         self.refresh_directories();
-        self.levels_changed();
+        self.levels_changed(level0);
     }
 
     /// Updates the byte counts after changing a keyspace's runs.
@@ -183,13 +173,14 @@ impl State {
     }
 
     /// Recomputes the deepest level 0 after levels changed.
-    pub(super) fn levels_changed(&mut self) {
+    pub(super) fn levels_changed(&mut self, mirror: &AtomicUsize) {
         self.level0_flushes = self
             .keyspaces
             .values()
             .map(|space| space.levels.level0_flushes())
             .max()
             .unwrap_or(0);
+        mirror.store(self.level0_flushes, Ordering::Release);
     }
 
     pub(super) fn refresh_directories(&mut self) {
@@ -220,7 +211,7 @@ impl State {
 
     /// Removes keyspace `name` and retires its runs; returns whether it
     /// was live. Its memtable records stay until a flush leaves them out.
-    pub(super) fn remove_keyspace(&mut self, name: &str) -> bool {
+    pub(super) fn remove_keyspace(&mut self, name: &str, level0: &AtomicUsize) -> bool {
         let Some(id) = self.names.remove(name) else {
             return false;
         };
@@ -228,11 +219,12 @@ impl State {
             .keyspaces
             .remove(&id)
             .expect("named keyspaces are live");
+        space.live.store(false, Ordering::Release);
         self.run_bytes -= space.run_bytes;
         self.held_bytes -= space.held_bytes;
         self.retire_runs(id, &space.runs);
         self.refresh_directories();
-        self.levels_changed();
+        self.levels_changed(level0);
         true
     }
 

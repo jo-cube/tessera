@@ -187,7 +187,7 @@ impl<'e> BuiltCompaction<'e> {
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("piece_before_publish", job.engine.stats());
         let outputs: Vec<_> = published(output.runs).collect();
-        let mut state = job.engine.write_state();
+        let mut state = job.engine.write_shared();
         let space = state.space_mut(job.keyspace);
         space
             .levels
@@ -202,7 +202,7 @@ impl<'e> BuiltCompaction<'e> {
             .runs
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
         space.runs.extend(outputs.iter().cloned());
-        state.published([job.keyspace]);
+        state.published([job.keyspace], &job.engine.level0_flushes);
         let removed: Vec<_> = bottom
             .iter()
             .chain(sources.iter().map(|(r, _)| r))

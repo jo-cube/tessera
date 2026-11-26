@@ -45,7 +45,7 @@ fn fixture_with_threads(background_threads: usize) -> Engine {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id]);
+        state.published([id], &engine.core.level0_flushes);
         state.split_flushes = false;
     }
     for key in 0..KEYS {
@@ -113,12 +113,9 @@ fn readers_snapshots_and_checkpoints_cross_piece_publications() {
         let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
         ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let held = engine.snapshot();
-        let guard = engine.core.read_state();
+        let guard = engine.core.read_shared();
         resume_tx.send(()).unwrap();
-        crate::test_support::wait_until(|| {
-            engine.core.waiting_writers.load(Ordering::Acquire) > 0
-                && engine.core.gate.try_lock().is_err()
-        });
+        crate::test_support::wait_until(|| engine.core.shared_waiters.load(Ordering::Acquire) > 0);
         assert!(
             ready_rx.try_recv().is_err(),
             "publication waits for the state lock"
@@ -374,7 +371,7 @@ fn corruption_in_a_middle_piece_preserves_completed_publications() {
             .unwrap();
         let at = space.runs.iter().position(|r| Arc::ptr_eq(r, old)).unwrap();
         space.runs[at] = new.clone();
-        state.published([id]);
+        state.published([id], &engine.core.level0_flushes);
     };
     replace(&clean, &damaged);
     assert!(matches!(

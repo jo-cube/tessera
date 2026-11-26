@@ -70,14 +70,15 @@ impl Loaded {
         }
         let core = Core::with_pool(options, self.pool);
         {
-            let mut state = core.write_state();
-            state.last_seq = self.ceiling;
-            state.next_keyspace = self.next_keyspace;
-            state.active = crate::memtable::Memtable::in_pool(
+            let mut part = core.write_partition();
+            part.last_seq = self.ceiling;
+            part.active = crate::memtable::Memtable::in_pool(
                 options.memtable_size,
                 Some(self.ceiling),
                 &core.chunks,
             );
+            let mut state = core.write_shared();
+            state.next_keyspace = self.next_keyspace;
             for keyspace in self.keyspaces {
                 let name: Arc<str> = Arc::from(keyspace.name);
                 let mut space =
@@ -95,7 +96,7 @@ impl Loaded {
                 state.account_runs(keyspace.id);
             }
             state.refresh_directories();
-            state.levels_changed();
+            state.levels_changed(&core.level0_flushes);
         }
         core
     }

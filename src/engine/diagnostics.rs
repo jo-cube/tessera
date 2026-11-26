@@ -142,7 +142,7 @@ pub struct LevelMemory {
 /// Every keyspace's runs by level, level 0 first and the bottom level
 /// last: a keyspace with fewer levels adds its levels below level 0 to the
 /// deepest ones, so that every keyspace's bottom level is the last.
-fn aligned_levels(state: &super::State) -> Vec<Vec<super::SharedRun>> {
+fn aligned_levels(state: &super::SharedState) -> Vec<Vec<super::SharedRun>> {
     let depth = state
         .keyspaces
         .values()
@@ -167,7 +167,7 @@ fn aligned_levels(state: &super::State) -> Vec<Vec<super::SharedRun>> {
 /// Memory of each level over every keyspace, level 0 first and the bottom
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     aligned_levels(&state)
         .iter()
         .map(|runs| {
@@ -197,7 +197,7 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
 /// (`0` for level 0 through `depth` for the bottom level), returning
 /// `(depth, map)`.
 pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let depth = levels.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
@@ -232,7 +232,7 @@ pub struct StreamingShape {
 /// engine, over every keyspace: levels align at the bottom, as in
 /// [`levels`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
@@ -300,7 +300,7 @@ pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
 /// physical runs, decoded, with its dictionary and the builder's
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
@@ -317,7 +317,7 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 
 /// Raw block bytes of every keyspace's bottom-level physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     super::physical_runs(bottom)
@@ -444,7 +444,7 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
 pub fn level0_flushes(engine: &Engine) -> usize {
-    engine.core.read_state().level0_flushes
+    engine.core.read_shared().level0_flushes
 }
 
 /// Holds off new compaction jobs until the guard drops, after any job in

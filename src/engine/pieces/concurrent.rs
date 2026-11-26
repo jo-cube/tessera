@@ -157,7 +157,7 @@ impl CompactionJob<'_> {
         // Metadata-only publication partitions each source exactly once, so
         // every piece owns its own directory entries and can finish in any order.
         {
-            let mut state = self.engine.write_state();
+            let mut state = self.engine.write_shared();
             let space = state.space_mut(self.keyspace);
             space
                 .levels
@@ -169,7 +169,7 @@ impl CompactionJob<'_> {
             space
                 .runs
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
-            state.published([self.keyspace]);
+            state.published([self.keyspace], &self.engine.level0_flushes);
         }
         drop(split);
         drop(starts);

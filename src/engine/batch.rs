@@ -39,6 +39,8 @@ pub struct WriteBatch {
     engine: Option<(u64, Arc<str>)>,
     /// The name of a keyspace of another engine, if one was appended.
     foreign: Option<Arc<str>>,
+    /// Distinct keyspaces referenced by this batch and their live flags.
+    live: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
     /// Whether operations name more than one keyspace.
     mixed: bool,
 }
@@ -89,6 +91,7 @@ impl WriteBatch {
         self.operations.clear();
         self.engine = None;
         self.foreign = None;
+        self.live.clear();
         self.mixed = false;
     }
 
@@ -99,10 +102,14 @@ impl WriteBatch {
         if *engine != keyspace.engine_id() && self.foreign.is_none() {
             self.foreign = Some(keyspace.shared_name());
         }
+        let id = keyspace.id();
         self.mixed |= self
             .operations
             .first()
-            .is_some_and(|first| first.keyspace != keyspace.id());
+            .is_some_and(|first| first.keyspace != id);
+        if !self.live.iter().any(|(seen, _)| *seen == id) {
+            self.live.push((id, keyspace.shared_live()));
+        }
     }
 
     fn append(&mut self, bytes: &[u8]) -> Range<usize> {
@@ -157,26 +164,16 @@ impl WriteBatch {
         Ok(())
     }
 
-    /// The keyspaces the operations name, ascending and each once.
-    pub(super) fn keyspaces(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = match self.operations.first() {
-            Some(first) if !self.mixed => vec![first.keyspace],
-            _ => self.operations.iter().map(|op| op.keyspace).collect(),
-        };
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
     /// Refuses the whole batch unless every keyspace it names is live.
-    pub(super) fn check_keyspaces(&self, state: &State) -> Result<(), UpdateError> {
-        match self.operations.first() {
-            None => Ok(()),
-            Some(first) if !self.mixed => state.check_keyspace(first.keyspace),
-            Some(_) => self
-                .keyspaces()
-                .into_iter()
-                .try_for_each(|id| state.check_keyspace(id)),
+    pub(super) fn check_live(&self) -> Result<(), UpdateError> {
+        if self
+            .live
+            .iter()
+            .all(|(_, live)| live.load(std::sync::atomic::Ordering::Acquire))
+        {
+            Ok(())
+        } else {
+            Err(UpdateError::KeyspaceDropped)
         }
     }
 }
@@ -235,7 +232,7 @@ impl Core {
     /// the current one for an empty batch.
     pub(super) fn write_batch(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         if batch.is_empty() {
-            return Ok(self.read_state().last_seq);
+            return Ok(self.read_partition().last_seq);
         }
         let size = batch.validate(self.memtable_budget)?;
         let charge = size.charge;
@@ -247,7 +244,7 @@ impl Core {
         }
         if batch.len() == 1 {
             let (keyspace, key, value) = batch.records().next().unwrap();
-            return self.combine_single(keyspace, key, value);
+            return self.combine_single(keyspace, &batch.live[0].1, key, value);
         }
         self.combine_batch(batch, charge)
     }
@@ -257,36 +254,33 @@ impl Core {
         batch: &WriteBatch,
         charge: usize,
     ) -> Result<u64, UpdateError> {
-        let state = self.admit(self.write_state())?;
-        self.apply_batch(state, batch, charge).0
+        let part = self.admit(self.write_partition())?;
+        self.apply_batch(part, batch, charge).0
     }
 
     pub(super) fn apply_batch<'s>(
         &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
+        mut part: PartWriteGuard<'s>,
         batch: &WriteBatch,
         charge: usize,
-    ) -> (
-        Result<u64, UpdateError>,
-        Option<RwLockWriteGuard<'s, State>>,
-    ) {
+    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
         loop {
-            if let Err(error) = batch.check_keyspaces(&state) {
-                return (Err(error), Some(state));
+            if let Err(error) = batch.check_live() {
+                return (Err(error), Some(part));
             }
-            let end = state
+            let end = part
                 .last_seq
                 .checked_add(batch.len() as u64)
                 .expect(SEQUENCES);
             // Without shared storage, the validated charge already bounds the
             // append and a new slot for every operation. Only snapshots can
-            // add copy-on-write costs, and none can start under the state lock.
-            let needed = if state.active.has_shared_storage() {
+            // add copy-on-write costs, and none can start under the partition lock.
+            let needed = if part.active.has_shared_storage() {
                 let (ops, copy) = batch.records().fold(
                     (0usize, 0usize),
                     |(ops, copy), (keyspace, key, value)| {
                         let prefix = KeyPrefix::new(keyspace);
-                        let (op, chunk) = state.active.write_charge(prefix.key(key), value);
+                        let (op, chunk) = part.active.write_charge(prefix.key(key), value);
                         (ops.saturating_add(op), copy.max(chunk))
                     },
                 );
@@ -294,7 +288,7 @@ impl Core {
             } else {
                 charge
             };
-            let memory = state.active.memory();
+            let memory = part.active.memory();
             if needed <= memory.budget.saturating_sub(memory.charged) {
                 let was_below = memory.charged < self.quiet_tail_min();
                 let single_prefix = (!batch.mixed)
@@ -307,21 +301,20 @@ impl Core {
                     .flatten();
                 for (keyspace, key, value) in batch.records() {
                     let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
-                    let seq = state.last_seq.checked_add(1).expect(SEQUENCES);
-                    state
-                        .active
+                    let seq = part.last_seq.checked_add(1).expect(SEQUENCES);
+                    part.active
                         .write(prefix.key(key), seq, value)
                         .expect("preflight admitted every batch operation");
-                    state.last_seq = seq;
+                    part.last_seq = seq;
                 }
                 self.chunks.ingested(batch.bytes.len());
-                if was_below && self.quiet_tail_ready(&state) {
-                    self.arm_quiet_tail(&state);
+                if was_below && self.quiet_tail_ready(&part) {
+                    self.arm_quiet_tail(&part);
                 }
-                return (Ok(end), Some(state));
+                return (Ok(end), Some(part));
             }
-            match self.admit(self.make_room(state)) {
-                Ok(next) => state = next,
+            match self.admit(self.make_room(part)) {
+                Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
             }
         }
