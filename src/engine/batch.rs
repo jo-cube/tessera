@@ -333,16 +333,24 @@ impl Core {
             }
             let needed = Self::batch_needed_for(&mut part, batch, None, charge);
             let memory = part.active.memory();
-            if needed <= memory.budget.saturating_sub(memory.charged) {
-                let was_below = !self.quiet_tail_ready_part(&part);
+            let est = self.est_active_charged(&part);
+            let local_fits = needed <= memory.budget.saturating_sub(memory.charged);
+            let global_fits =
+                est <= memory.charged || needed <= self.memtable_budget.saturating_sub(est);
+            if local_fits && global_fits {
+                let was_below = est < self.quiet_tail_min();
                 let start = self.alloc_seqs(batch.len() as u64);
                 let end = self.write_batch_into(p, &mut part, batch, start);
-                if was_below && self.quiet_tail_ready_part(&part) {
-                    self.arm_quiet_tail(&part);
+                let after = self.note_active_charged(p, &mut part);
+                if was_below && after >= self.quiet_tail_min() {
+                    self.arm_quiet_tail();
                 }
                 return (Ok(end), Some(part));
             }
-            match self.admit_at(self.make_room_at(p, part), p) {
+            let seen = self.rotation_epoch();
+            drop(part);
+            self.rotate_all(Some(seen), needed, !local_fits);
+            match self.admit_at(self.write_partition_at(p), p) {
                 Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
             }
@@ -374,7 +382,6 @@ impl Core {
             part.last_seq = seq;
             seq += 1;
         }
-        self.sync_memtable_charged(p, part);
         self.chunks.ingested_in(p, batch.bytes.len());
         seq - 1
     }
@@ -397,21 +404,25 @@ impl Core {
             self.admit_unlocked()?;
             let mut guards = self.write_partitions(&parts);
             batch.check_live()?;
-            let full = parts
-                .iter()
-                .zip(&mut guards)
-                .enumerate()
-                .find_map(|(idx, (&p, guard))| {
-                    let needed = Self::batch_needed_for(guard, batch, Some(p), base_charges[idx]);
-                    let mem = guard.active.memory();
-                    (needed > mem.budget.saturating_sub(mem.charged)).then_some(p)
-                });
-            if let Some(target) = full {
+            let mut local_full = false;
+            let mut total_needed = 0usize;
+            for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
+                let needed = Self::batch_needed_for(guard, batch, Some(p), base_charges[idx]);
+                let mem = guard.active.memory();
+                if needed > mem.budget.saturating_sub(mem.charged) {
+                    local_full = true;
+                }
+                total_needed = total_needed.saturating_add(needed);
+            }
+            let est = self.est_active_charged_multi(&guards);
+            let global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
+            if local_full || global_full {
+                let seen = self.rotation_epoch();
                 drop(guards);
-                let part = self.write_partition_at(target);
-                drop(self.make_room_at(target, part));
+                self.rotate_all(Some(seen), total_needed, local_full);
                 continue;
             }
+            let was_below = est < self.quiet_tail_min();
             let start = self.alloc_seqs(batch.len() as u64);
             let mut seq = start;
             #[cfg(test)]
@@ -440,13 +451,12 @@ impl Core {
                 first_written.get_or_insert(target_part);
                 seq += 1;
             }
-            for (idx, (&p, guard)) in parts.iter().zip(&guards).enumerate() {
-                self.sync_memtable_charged(p, guard);
+            for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
+                self.note_active_charged(p, guard);
                 self.chunks.ingested_in(p, payload_bytes[idx]);
             }
-            let arm = guards.iter().any(|g| self.quiet_tail_ready_part(g));
-            if arm {
-                self.arm_quiet_tail(&guards[0]);
+            if was_below && self.est_active_charged_multi(&guards) >= self.quiet_tail_min() {
+                self.arm_quiet_tail();
             }
             return Ok(seq - 1);
         }

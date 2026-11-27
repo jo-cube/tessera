@@ -103,7 +103,6 @@ fn run(core: &Core) {
             hook();
         }
         job.build().publish();
-        core.flush_signal.changed();
     }
 }
 

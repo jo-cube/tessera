@@ -1160,6 +1160,43 @@ fn locate<'k>(
     Some((at, rest))
 }
 
+/// Min-heap entry for k-way flush merging: smallest key first, newest table wins ties.
+struct HeapEntry<'a>(Record<'a>, usize);
+
+impl PartialEq for HeapEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0.key == other.0.key
+    }
+}
+impl Eq for HeapEntry<'_> {}
+impl Ord for HeapEntry<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .key
+            .cmp(self.0.key)
+            .then_with(|| self.1.cmp(&other.1))
+    }
+}
+impl PartialOrd for HeapEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn pop_and_advance<'a>(
+    heap: &mut std::collections::BinaryHeap<HeapEntry<'a>>,
+    iters: &mut [Records<'a>],
+) -> Option<Record<'a>> {
+    let mut top = heap.peek_mut()?;
+    let HeapEntry(record, table) = *top;
+    match iters[table].next() {
+        Some(next) => *top = HeapEntry(next, table),
+        None => drop(std::collections::binary_heap::PeekMut::pop(top)),
+    }
+    Some(record)
+}
+
 /// Builds runs from several frozen tables as if they were one, a separate
 /// set for each of `spaces`, splitting them as [`FrozenMemtable::flush_with`]
 /// does and at each space's cuts. `tables` is ordered oldest first, and
@@ -1205,7 +1242,13 @@ pub(crate) fn flush_merged(
         }
         rests
     };
-    let mut heads: Vec<_> = tables.iter().map(|table| table.iter().peekable()).collect();
+    let mut iters: Vec<_> = tables.iter().map(|table| table.iter()).collect();
+    let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
+    for (table, iter) in iters.iter_mut().enumerate() {
+        if let Some(record) = iter.next() {
+            heap.push(HeapEntry(record, table));
+        }
+    }
     let mut current = None;
     // The space being built, its next cut, the input in the run being
     // built, in the piece being built and still to come, and the runs
@@ -1213,25 +1256,12 @@ pub(crate) fn flush_merged(
     let mut space = None::<usize>;
     let (mut next_cut, mut input, mut piece, mut rest, mut pieces) = (0, 0, 0, 0, 1);
     let mut builder = None::<RunBuilder>;
-    loop {
-        // The smallest key, and among tables holding it the newest.
-        let mut newest: Option<(usize, &[u8])> = None;
-        for (at, head) in heads.iter_mut().enumerate() {
-            if let Some(record) = head.peek()
-                && newest.is_none_or(|(_, smallest)| record.key <= smallest)
-            {
-                newest = Some((at, record.key));
-            }
-        }
-        let Some((winner, stored)) = newest else {
-            break;
-        };
-        let record = heads[winner].next().expect("the winner has a head");
+    while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
+        let stored = record.key;
         let located = locate(spaces, &mut current, stored);
-        for head in &mut heads {
-            if let Some(older) = head.next_if(|other| other.key == stored)
-                && let Some((at, key)) = located
-            {
+        while heap.peek().is_some_and(|other| other.0.key == stored) {
+            let older = pop_and_advance(&mut heap, &mut iters).expect("peeked entry");
+            if let Some((at, key)) = located {
                 out[at].logical += crate::run::input_len(key, older.value);
             }
         }

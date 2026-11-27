@@ -770,7 +770,13 @@ impl Core {
         guard: &mut LeaderGuard<'_>,
     ) -> (Option<Result<u64, UpdateError>>, Option<PartWriteGuard<'s>>) {
         let mem = part.active.memory();
-        let mut remaining = mem.budget.saturating_sub(mem.charged);
+        let est = self.est_active_charged(&part);
+        let local_remaining = mem.budget.saturating_sub(mem.charged);
+        let mut remaining = if est > mem.charged {
+            local_remaining.min(self.memtable_budget.saturating_sub(est))
+        } else {
+            local_remaining
+        };
         let fast = self.memory_limit.is_none() && !part.active.has_shared_storage();
         let mut total_ops = 0u64;
         if let Some(req) = &first {
@@ -797,7 +803,7 @@ impl Core {
         if total_ops == 0 {
             return (None, Some(part));
         }
-        let was_below = !self.quiet_tail_ready_part(&part);
+        let was_below = est < self.quiet_tail_min();
         let mut next_seq = self.alloc_seqs(total_ops);
         let leader =
             first.map(|req| Ok(self.write_preallocated(p, &mut part, req.as_op(), &mut next_seq)));
@@ -806,8 +812,9 @@ impl Core {
             let end = self.write_preallocated(p, &mut part, entry.request.as_op(), &mut next_seq);
             guard.completed.push((entry.slot, Ok(end)));
         }
-        if was_below && self.quiet_tail_ready_part(&part) {
-            self.arm_quiet_tail(&part);
+        let after = self.note_active_charged(p, &mut part);
+        if was_below && after >= self.quiet_tail_min() {
+            self.arm_quiet_tail();
         }
         (leader, Some(part))
     }
@@ -832,7 +839,6 @@ impl Core {
                     .write(KeyPrefix::new(keyspace).key(key), seq, value)
                     .expect("preflight admitted combiner write");
                 part.last_seq = seq;
-                self.sync_memtable_charged(p, part);
                 self.chunks.ingested_in(p, op.payload_bytes());
                 seq
             }

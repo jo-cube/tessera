@@ -217,11 +217,13 @@ impl Core {
             let serial = self.serialize_flush();
             let mut parts = self.write_all_partitions();
             let shared = self.read_shared();
-            // Respect the ordinary frozen-table bound before rotating active.
+            // Respect the ordinary frozen-cohort bound before rotating active.
             // This can occur while the background flush is building.
-            if parts
-                .iter()
-                .any(|p| !p.active.is_empty() && p.frozen.len() >= self.max_frozen_memtables)
+            if parts.iter().any(|p| !p.active.is_empty())
+                && self
+                    .frozen_cohorts
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    >= self.max_frozen_memtables
             {
                 let job = FlushJob::new(self, serial, &parts, &shared);
                 drop(shared);
@@ -244,11 +246,7 @@ impl Core {
                 ceiling: self.current_seq(),
                 _live: Arc::clone(&self.snapshots),
             };
-            for (slot, part) in parts.iter_mut().enumerate() {
-                if !part.active.is_empty() {
-                    self.freeze_active_at(slot, part);
-                }
-            }
+            self.freeze_cohort(&mut parts);
             if parts.iter().all(|p| p.frozen.is_empty()) {
                 return image;
             }

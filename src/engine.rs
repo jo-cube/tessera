@@ -159,6 +159,9 @@ const COMPACTION_TRIGGER: usize = 4; // Flush groups that trigger level 0.
 /// memtable while promoting the flushed run can rewrite a full bottom run, so
 /// a trickle of small writes never causes a rewrite every quiet period.
 const QUIET_TAIL_DIVISOR: usize = 8;
+/// Coarse step for rolling per-partition active memtable charges into the
+/// shared rotation trigger, avoiding a shared atomic update per record.
+const ACTIVE_CHARGE_STEP: usize = 64 << 10;
 const SOFT_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +259,8 @@ type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
 struct PartState {
     last_seq: u64,
     active: Memtable,
+    /// Bytes of `active` already folded into `Core::active_charged`.
+    reported_active: usize,
     /// Oldest first. Each table's sequence numbers are above the runs' and
     /// those of the tables before it, and below `active`'s. Writers rotate
     /// tables while the flush worker builds.
@@ -285,6 +290,7 @@ impl Partition {
             state: RwLock::new(PartState {
                 last_seq,
                 active,
+                reported_active: 0,
                 frozen: Vec::new(),
                 last_view: None,
             }),
@@ -417,6 +423,14 @@ struct Core {
     partitions: Box<[Partition]>,
     /// Global sequence counter; allocated under partition write locks.
     last_seq: AtomicU64,
+    /// Coarse sum of active memtable charges across partitions.
+    active_charged: AtomicUsize,
+    /// Per-partition delta before updating `active_charged`.
+    active_charge_step: usize,
+    /// Frozen cohorts awaiting flush across all partitions.
+    frozen_cohorts: AtomicUsize,
+    /// Monotonic cohort rotation counter; lets racing writers skip duplicate rotations.
+    rotations: AtomicU64,
     shared: RwLock<SharedState>,
     /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
     dir_version: AtomicU64,
@@ -541,10 +555,16 @@ impl Core {
         } else {
             usize::MAX
         };
+        let active_charge_step =
+            ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
         Self {
             chunks,
             partitions,
             last_seq: AtomicU64::new(last_seq),
+            active_charged: AtomicUsize::new(0),
+            active_charge_step,
+            frozen_cohorts: AtomicUsize::new(0),
+            rotations: AtomicU64::new(0),
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
@@ -653,6 +673,73 @@ impl Core {
         self.partitions[slot]
             .memtable_charged
             .store(charged, Ordering::Relaxed);
+    }
+
+    fn rotation_epoch(&self) -> u64 {
+        self.rotations.load(Ordering::Acquire)
+    }
+
+    fn add_unreported(base: usize, part: &PartState) -> usize {
+        let active = part.active.memory().charged;
+        if active >= part.reported_active {
+            base.saturating_add(active - part.reported_active)
+        } else {
+            base.saturating_sub(part.reported_active - active)
+        }
+    }
+
+    fn est_active_charged(&self, part: &PartState) -> usize {
+        if self.partitions.len() == 1 {
+            return part.active.memory().charged;
+        }
+        Self::add_unreported(self.active_charged.load(Ordering::Relaxed), part)
+    }
+
+    fn est_active_charged_multi(&self, guards: &[PartWriteGuard<'_>]) -> usize {
+        if self.partitions.len() == 1 {
+            return guards[0].active.memory().charged;
+        }
+        guards
+            .iter()
+            .fold(self.active_charged.load(Ordering::Relaxed), |est, g| {
+                Self::add_unreported(est, g)
+            })
+    }
+
+    /// Updates partition `p`'s charge mirror and folds coarse active deltas
+    /// into `Core::active_charged`, returning the estimated global active total.
+    fn note_active_charged(&self, p: usize, part: &mut PartState) -> usize {
+        let active = part.active.memory().charged;
+        self.sync_memtable_charged(p, part);
+        if self.partitions.len() == 1 {
+            return active;
+        }
+        let step = self.active_charge_step;
+        if active >= part.reported_active.saturating_add(step) {
+            let delta = active - part.reported_active;
+            part.reported_active = active;
+            return self.active_charged.fetch_add(delta, Ordering::AcqRel) + delta;
+        }
+        if part.reported_active > active && (active == 0 || part.reported_active - active >= step) {
+            let delta = part.reported_active - active;
+            part.reported_active = active;
+            return self
+                .active_charged
+                .fetch_sub(delta, Ordering::AcqRel)
+                .saturating_sub(delta);
+        }
+        self.est_active_charged(part)
+    }
+
+    fn sync_all_active_charged(&self, parts: &mut [PartWriteGuard<'_>]) -> usize {
+        let mut total = 0usize;
+        for part in parts.iter_mut() {
+            let active = part.active.memory().charged;
+            part.reported_active = active;
+            total = total.saturating_add(active);
+        }
+        self.active_charged.store(total, Ordering::Release);
+        total
     }
 
     fn close_combiners(&self) {
@@ -826,60 +913,60 @@ impl Core {
                 return (Err(UpdateError::KeyspaceDropped), Some(part));
             }
             match self.write(p, &mut part, prefix.key(key), value) {
-                None => match self.admit_at(self.make_room_at(p, part), p) {
-                    Ok(next) => part = next,
-                    Err(error) => return (Err(error), None),
-                },
-                Some(seq) => return (Ok(seq), Some(part)),
+                Ok(seq) => return (Ok(seq), Some(part)),
+                Err((need, force)) => {
+                    let seen = self.rotation_epoch();
+                    drop(part);
+                    self.rotate_all(Some(seen), need, force);
+                    match self.admit_at(self.write_partition_at(p), p) {
+                        Ok(next) => part = next,
+                        Err(error) => return (Err(error), None),
+                    }
+                }
             }
         }
     }
 
-    /// Waits only for backpressure, then swaps partition `p`'s active table. Never builds.
-    fn make_room_at<'s>(&'s self, p: usize, mut part: PartWriteGuard<'s>) -> PartWriteGuard<'s> {
-        while self.level0_full() {
-            drop(part);
-            self.wait_for_level0_unlocked();
-            part = self.write_partition_at(p);
-        }
-        while part.frozen.len() >= self.max_frozen_memtables {
-            #[cfg(feature = "diagnostics")]
-            let _waiting = self.resources.waiting();
-            #[cfg(feature = "diagnostics")]
-            let _flush = self.resources.flush_waiting();
-            part = self.wait_for_flush_at(p, part);
-        }
-        if !part.active.is_empty() {
-            self.freeze_active_at(p, &mut part);
-        }
-        self.flush_signal.request();
-        part
-    }
-
-    /// Freezes every non-empty active table under memory pressure, respecting backpressure.
-    fn make_room_all(&self) {
-        self.wait_for_level0_unlocked();
+    /// Freezes every non-empty active table together as one cohort, respecting
+    /// level-0 and frozen-cohort backpressure.
+    fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool) {
         loop {
+            if seen.is_some_and(|epoch| self.rotation_epoch() != epoch) {
+                return;
+            }
+            self.wait_for_level0_unlocked();
             let mut parts = self.write_all_partitions();
-            if parts.iter().any(|part| {
-                !part.active.is_empty() && part.frozen.len() >= self.max_frozen_memtables
-            }) {
+            if seen.is_some_and(|epoch| self.rotation_epoch() != epoch) {
+                return;
+            }
+            let total_active = self.sync_all_active_charged(&mut parts);
+            if total_active == 0 {
+                return;
+            }
+            if !force && total_active.saturating_add(need) <= self.memtable_budget {
+                return;
+            }
+            if self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables {
+                let progress = self.flush_signal.lock();
+                if self.flush_signal.failed(&progress) {
+                    drop(progress);
+                    drop(parts);
+                    self.flush_synchronously();
+                    continue;
+                }
+                // Acquire the notification mutex before releasing the partition
+                // locks so completion cannot slip before entering the condvar.
                 drop(parts);
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                self.wait_for_flush_unlocked();
+                #[cfg(test)]
+                self.flush_waits.fetch_add(1, Ordering::SeqCst);
+                drop(self.flush_signal.wait(progress));
                 continue;
             }
-            let mut froze = false;
-            for (slot, part) in parts.iter_mut().enumerate() {
-                if !part.active.is_empty() {
-                    self.freeze_active_at(slot, part);
-                    froze = true;
-                }
-            }
-            if froze {
+            if self.freeze_cohort(&mut parts) {
                 self.flush_signal.request();
             }
             return;
@@ -895,23 +982,6 @@ impl Core {
         if !job.tables.is_empty() {
             job.build().publish();
         }
-    }
-
-    fn wait_for_flush_at<'s>(&'s self, p: usize, part: PartWriteGuard<'s>) -> PartWriteGuard<'s> {
-        let progress = self.flush_signal.lock();
-        if self.flush_signal.failed(&progress) {
-            drop(progress);
-            drop(part);
-            self.flush_synchronously();
-            return self.write_partition_at(p);
-        }
-        // Acquire the notification mutex before releasing the partition lock:
-        // completion cannot slip between checking the predicate and entering the condvar.
-        drop(part);
-        #[cfg(test)]
-        self.flush_waits.fetch_add(1, Ordering::SeqCst);
-        drop(self.flush_signal.wait(progress));
-        self.write_partition_at(p)
     }
 
     fn wait_for_flush_unlocked(&self) {
@@ -976,28 +1046,37 @@ impl Core {
     }
 
     /// Applies a validated RAM-only write to partition `p`'s active table,
-    /// returning `None` if the active table must rotate first.
-    fn write(&self, p: usize, part: &mut PartState, key: Key<'_>, value: Value<'_>) -> Option<u64> {
-        let was_below = !self.quiet_tail_ready_part(part);
+    /// returning whether the active cohort must rotate first.
+    fn write(
+        &self,
+        p: usize,
+        part: &mut PartState,
+        key: Key<'_>,
+        value: Value<'_>,
+    ) -> Result<u64, (usize, bool)> {
+        let val_len = match value {
+            Value::Bytes(bytes) => bytes.len(),
+            Value::Tombstone => 0,
+        };
+        let need = key.prefix.len() + key.key.len() + val_len + ENTRY_OVERHEAD;
+        let local_charged = part.active.memory().charged;
+        let est = self.est_active_charged(part);
+        if est > local_charged && est.saturating_add(need) > self.memtable_budget {
+            return Err((need, false));
+        }
+        let was_below = est < self.quiet_tail_min();
         let seq = match part.active.write_with(key, value, || self.alloc_seqs(1)) {
             Ok(seq) => seq,
-            Err(TableError::BudgetExceeded { .. }) => return None,
+            Err(TableError::BudgetExceeded { .. }) => return Err((0, true)),
             Err(error) => unreachable!("validated record rejected by memtable: {error:?}"),
         };
         part.last_seq = seq;
-        self.sync_memtable_charged(p, part);
-        self.chunks.ingested_in(
-            p,
-            key.key.len()
-                + match value {
-                    Value::Bytes(bytes) => bytes.len(),
-                    Value::Tombstone => 0,
-                },
-        );
-        if was_below && self.quiet_tail_ready_part(part) {
-            self.arm_quiet_tail(part);
+        let after = self.note_active_charged(p, part);
+        self.chunks.ingested_in(p, key.key.len() + val_len);
+        if was_below && after >= self.quiet_tail_min() {
+            self.arm_quiet_tail();
         }
-        Some(seq)
+        Ok(seq)
     }
 
     /// Freezes partition `p`'s active table and replaces it, in constant time.
@@ -1005,13 +1084,38 @@ impl Core {
         let successor =
             Memtable::in_pool_slot(self.memtable_budget, Some(part.last_seq), &self.chunks, p);
         let table = std::mem::replace(&mut part.active, successor).freeze();
+        part.reported_active = 0;
         part.frozen.push(Arc::new(table));
         self.sync_memtable_charged(p, part);
     }
 
+    /// Freezes every non-empty partition together into one cohort. Returns
+    /// `false` if every partition is empty.
+    fn freeze_cohort(&self, parts: &mut [PartWriteGuard<'_>]) -> bool {
+        let mut froze = false;
+        for (slot, part) in parts.iter_mut().enumerate() {
+            if !part.active.is_empty() {
+                self.freeze_active_at(slot, part);
+                froze = true;
+            }
+        }
+        if froze {
+            self.active_charged.store(0, Ordering::Release);
+            self.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
+            self.rotations.fetch_add(1, Ordering::AcqRel);
+        }
+        froze
+    }
+
     #[cfg(test)]
     fn freeze_active(&self, part: &mut PartState) {
+        let reported = part.reported_active;
         self.freeze_active_at(0, part);
+        if reported > 0 {
+            self.active_charged.fetch_sub(reported, Ordering::AcqRel);
+        }
+        self.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
+        self.rotations.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
@@ -1201,25 +1305,25 @@ impl Core {
         if let Some(error) = self.flush_signal.failure() {
             return Err(error);
         }
-        while parts
-            .iter()
-            .any(|p| !p.active.is_empty() && p.frozen.len() >= self.max_frozen_memtables)
+        while parts.iter().any(|p| !p.active.is_empty())
+            && self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
         {
             drop(parts);
             self.flush_signal.request();
             self.wait_for_flush_unlocked();
+            if let Some(error) = self.flush_signal.failure() {
+                return Err(error);
+            }
             parts = self.write_all_partitions();
         }
-        for (slot, part) in parts.iter_mut().enumerate() {
-            if !part.active.is_empty() {
-                self.freeze_active_at(slot, part);
-            }
-        }
+        let froze = self.freeze_cohort(&mut parts);
         let targets: Vec<Option<u64>> = parts
             .iter()
             .map(|p| p.frozen.last().and_then(|t| t.last_seq()))
             .collect();
-        self.flush_signal.request();
+        if froze || targets.iter().any(Option::is_some) {
+            self.flush_signal.request();
+        }
         while parts.iter().zip(&targets).any(|(part, target)| {
             target.is_some_and(|target| {
                 part.frozen
@@ -1253,11 +1357,7 @@ impl Core {
         let serial = self.serialize_flush();
         self.wait_for_level0_unlocked();
         let mut parts = self.write_all_partitions();
-        for (slot, part) in parts.iter_mut().enumerate() {
-            if !part.active.is_empty() {
-                self.freeze_active_at(slot, part);
-            }
-        }
+        self.freeze_cohort(&mut parts);
         if parts.iter().all(|p| p.frozen.is_empty()) {
             return None;
         }
@@ -1280,10 +1380,6 @@ impl Core {
         self.memtable_budget.div_ceil(QUIET_TAIL_DIVISOR)
     }
 
-    fn quiet_tail_ready_part(&self, part: &PartState) -> bool {
-        part.active.memory().charged >= self.quiet_tail_min()
-    }
-
     fn quiet_tail_ready_parts<G: std::ops::Deref<Target = PartState>>(&self, parts: &[G]) -> bool {
         let total: usize = parts.iter().fold(0usize, |sum, p| {
             sum.saturating_add(p.active.memory().charged)
@@ -1291,8 +1387,8 @@ impl Core {
         total >= self.quiet_tail_min()
     }
 
-    fn arm_quiet_tail(&self, part: &PartState) {
-        if part.frozen.is_empty()
+    fn arm_quiet_tail(&self) {
+        if self.frozen_cohorts.load(Ordering::Acquire) == 0
             && let Some(signal) = &self.background
         {
             signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
@@ -1333,11 +1429,7 @@ impl Core {
         if !self.quiet_tail_ready_parts(&parts) || shared.level0_flushes >= self.level0_stop() {
             return Some(activity);
         }
-        for (slot, part) in parts.iter_mut().enumerate() {
-            if !part.active.is_empty() {
-                self.freeze_active_at(slot, part);
-            }
-        }
+        self.freeze_cohort(&mut parts);
         let job = FlushJob::new_quiet(self, serial, &parts, &shared);
         drop((shared, parts));
         #[cfg(test)]

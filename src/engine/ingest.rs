@@ -163,21 +163,22 @@ impl Core {
         // Freeze a potentially large table cheaply, then inspect it unlocked.
         // At the frozen limit, probe active exactly below: unrelated keys must
         // not make ingestion wait for a slot just to perform a coarse check.
-        let mut froze = false;
-        for (&p, part) in touched.iter().zip(&mut guards) {
-            if part.frozen.len() < self.max_frozen_memtables
-                && part
-                    .active
-                    .iter_from_in(Key::plain(lo))
-                    .next()
-                    .is_some_and(|record| record.key <= hi)
+        let may_overlap = guards.iter().any(|part| {
+            part.active
+                .iter_from_in(Key::plain(lo))
+                .next()
+                .is_some_and(|record| record.key <= hi)
+        });
+        if may_overlap && self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables {
+            drop(guards);
+            let mut all = self.write_all_partitions();
+            if self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables
+                && self.freeze_cohort(&mut all)
             {
-                self.freeze_active_at(p, part);
-                froze = true;
+                self.flush_signal.request();
             }
-        }
-        if froze {
-            self.flush_signal.request();
+            drop(all);
+            guards = self.write_partitions(&touched);
         }
         let mut checked_through = vec![0u64; touched.len()];
         loop {
@@ -228,13 +229,13 @@ impl Core {
                 // Include tables frozen by writers while the partition locks were released.
                 continue;
             }
-            let overlap_part = touched.iter().zip(&guards).find_map(|(&p, part)| {
-                overlaps(part.active.iter_from_in(Key::plain(lo)), keys()).then_some(p)
-            });
-            if let Some(p) = overlap_part {
+            let overlap = guards
+                .iter()
+                .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
+            if overlap {
+                let seen = self.rotation_epoch();
                 drop(guards);
-                let part = self.write_partition_at(p);
-                drop(self.make_room_at(p, part));
+                self.rotate_all(Some(seen), 0, true);
                 guards = self.write_partitions(&touched);
                 continue;
             }

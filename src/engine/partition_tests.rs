@@ -662,14 +662,18 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
     let mut ephem_model = Model::new();
     let mut snapshots: Vec<(Snapshot, Model, Model)> = Vec::new();
     let mut step = 0usize;
+    let mut explicit_rotations = 0u64;
+    let mut auto_rotations = 0u64;
+    let pad = "p".repeat(180);
 
-    for op in 0..160 {
+    for op in 0..240 {
         step += 1;
+        let rot_before = engine.core.rotations.load(Ordering::Acquire);
         match rng.below(100) {
             0..=34 => {
                 // Single put
                 let key = &keys[rng.below(keys.len())];
-                let val = format!("v-{step}-{}", rng.next() % 1000).into_bytes();
+                let val = format!("v-{step}-{}-{pad}", rng.next() % 1000).into_bytes();
                 let target_aux = rng.below(4) == 0;
                 if target_aux {
                     aux_ks.put(key, &val).unwrap();
@@ -678,19 +682,21 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     main_ks.put(key, &val).unwrap();
                     main_model.insert(key.clone(), val);
                 }
+                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
             }
             35..=49 => {
                 // Single delete
                 let key = &keys[rng.below(keys.len())];
                 main_ks.delete(key).unwrap();
                 main_model.remove(key);
+                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
             }
             50..=64 => {
                 // Single-partition cross-keyspace batch (same key in main & aux)
                 let key = &keys[rng.below(keys.len())];
                 let mut batch = WriteBatch::new();
-                let v1 = format!("sb1-{step}").into_bytes();
-                let v2 = format!("sb2-{step}").into_bytes();
+                let v1 = format!("sb1-{step}-{pad}").into_bytes();
+                let v2 = format!("sb2-{step}-{pad}").into_bytes();
                 batch.put(&main_ks, key, &v1);
                 if rng.below(2) == 0 {
                     batch.put(&aux_ks, key, &v2);
@@ -702,6 +708,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                 main_model.insert(key.clone(), v1);
                 assert_eq!(batch.partitions().len(), 1);
                 engine.write(&batch).unwrap();
+                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
             }
             65..=79 => {
                 // Multi-partition batch (mixed puts/deletes across random keys & keyspaces)
@@ -720,7 +727,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                             main_model.remove(key);
                         }
                     } else {
-                        let val = format!("mb-{step}-{j}").into_bytes();
+                        let val = format!("mb-{step}-{j}-{pad}").into_bytes();
                         if use_aux {
                             batch.put(&aux_ks, key, &val);
                             aux_model.insert(key.clone(), val);
@@ -732,11 +739,12 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                 }
                 if let Some(ephem) = &ephem_ks {
                     let key = &keys[rng.below(keys.len())];
-                    let val = format!("ep-{step}").into_bytes();
+                    let val = format!("ep-{step}-{pad}").into_bytes();
                     batch.put(ephem, key, &val);
                     ephem_model.insert(key.clone(), val);
                 }
                 engine.write(&batch).unwrap();
+                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
             }
             80..=84 => {
                 // Snapshot
@@ -747,6 +755,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
             85..=89 => {
                 // Flush
                 engine.flush().unwrap();
+                explicit_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
             }
             90..=93 => {
                 // Compact
@@ -820,6 +829,12 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
         }
     }
 
+    // Confirm the run crossed automatic rotations (not only explicit flushes).
+    assert!(
+        auto_rotations >= 2,
+        "oracle at K={k} rule={rule:?} saw only {auto_rotations} auto rotations (explicit={explicit_rotations})"
+    );
+
     // Final verification of latest state, snapshots, flush, compaction and reopen.
     for (snap, mm, am) in snapshots.drain(..) {
         let mut r = snap.reader();
@@ -888,4 +903,288 @@ fn model_oracle_matches_across_partition_counts_and_rules() {
             run_oracle_case(k, reopen_k, rule, seed);
         }
     }
+}
+
+#[test]
+fn skewed_single_partition_flushes_at_memtable_size() {
+    let budget = 16 << 10;
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        memtable_size: budget,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("skew", PartitionKey::Until(b':'))
+        .unwrap();
+    let val = vec![b's'; 166]; // 1 prefix + 9 key + 166 val + 80 overhead = 256 B
+    for i in 0..64u32 {
+        let key = format!("hot:k{i:04}");
+        ks.put(key.as_bytes(), &val).unwrap();
+    }
+    // Exactly 16 KiB charged on one partition must not have rotated early.
+    assert_eq!(engine.engine_stats().flushes, 0);
+    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+    assert_eq!(engine.engine_stats().active.charged, budget);
+
+    // One more record crosses `memtable_size` and triggers the first rotation.
+    ks.put(b"hot:k0064", &val).unwrap();
+    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 1);
+
+    // Write 3 full memtables total plus a small tail.
+    for i in 65..200u32 {
+        let key = format!("hot:k{i:04}");
+        ks.put(key.as_bytes(), &val).unwrap();
+    }
+    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 3);
+    engine.flush().unwrap();
+    let stats = engine.engine_stats();
+    assert!(
+        (3..=4).contains(&stats.flushes),
+        "expected 3-4 flushes for ~3.1x memtable_size, got {}",
+        stats.flushes
+    );
+    for i in 0..200u32 {
+        let key = format!("hot:k{i:04}");
+        assert_eq!(
+            ks.get(key.as_bytes()).unwrap().as_deref(),
+            Some(val.as_slice())
+        );
+    }
+}
+
+#[test]
+fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
+    let budget = 16 << 10;
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        memtable_size: budget,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("spread", PartitionKey::Until(b':'))
+        .unwrap();
+    let groups = distinct_partition_keys(&ks, 8, |i| format!("g{i:02}:").into_bytes());
+    // Write 3 rounds of just over 1 * memtable_size each, spread evenly across
+    // all 8 partitions (~2 KiB per partition per round, well below each
+    // partition's 16 KiB local cap). Letting the flusher drain between rounds
+    // proves each memtable_size of total data produces exactly one flush, not K.
+    let val = vec![b'x'; 165]; // 1 prefix + 9 key + 165 val + 80 overhead = 255 B
+    let per_round = 66u32; // ~16.8 KiB > 16 KiB budget
+    let mut next_id = 0u32;
+    for round in 1..=3u64 {
+        for _ in 0..per_round {
+            let (_, prefix) = &groups[(next_id as usize) % groups.len()];
+            let mut key = prefix.clone();
+            key.extend_from_slice(format!("k{next_id:04}").as_bytes());
+            ks.put(&key, &val).unwrap();
+            next_id += 1;
+        }
+        assert_eq!(
+            engine.core.rotations.load(Ordering::Acquire),
+            round,
+            "round {round} should trigger one coordinated rotation across 8 partitions"
+        );
+        crate::test_support::wait_until(|| engine.core.frozen_cohorts.load(Ordering::Acquire) == 0);
+        assert_eq!(engine.engine_stats().flushes, round);
+    }
+    engine.flush().unwrap();
+    let stats = engine.engine_stats();
+    assert_eq!(
+        stats.flushes, 4,
+        "3 automatic flushes plus 1 tail flush, not K per memtable_size"
+    );
+    assert_eq!(
+        stats.used,
+        stats.memtable_bytes
+            + stats.run_bytes
+            + stats.held_bytes
+            + stats.snapshot_bytes
+            + stats.pool_reserve_bytes
+            + stats.pool_unaccounted_bytes
+            + stats.build_output_bytes
+            + stats.build_workspace_bytes
+    );
+    for i in 0..next_id {
+        let (_, prefix) = &groups[(i as usize) % groups.len()];
+        let mut key = prefix.clone();
+        key.extend_from_slice(format!("k{i:04}").as_bytes());
+        assert_eq!(ks.get(&key).unwrap().as_deref(), Some(val.as_slice()));
+    }
+}
+
+#[test]
+fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
+    let budget = 4 << 10;
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        memtable_size: budget,
+        max_frozen_memtables: 2,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("cohorts", PartitionKey::Until(b':'))
+        .unwrap();
+    let groups = distinct_partition_keys(&ks, 8, |i| format!("c{i:02}:").into_bytes());
+    let val = vec![b'c'; 200]; // ~290 B charged -> ~14 records per 4 KiB cohort
+
+    let started = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let (s, r) = (Arc::clone(&started), Arc::clone(&resume));
+    *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+        s.wait();
+        r.wait();
+    }));
+
+    let mut next_id = 0u32;
+    let mut put_next = |ks: &Keyspace| {
+        let (_, prefix) = &groups[(next_id as usize) % groups.len()];
+        let mut key = prefix.clone();
+        key.extend_from_slice(format!("r{next_id:04}").as_bytes());
+        ks.put(&key, &val).unwrap();
+        next_id += 1;
+    };
+
+    // Fill until cohort 1 freezes; flusher pauses inside `before_flush_build`.
+    while engine.core.rotations.load(Ordering::Acquire) < 1 {
+        put_next(&ks);
+    }
+    started.wait();
+    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 1);
+    assert!(
+        engine.engine_stats().frozen_tables > 1,
+        "cohort 1 should freeze multiple partitions together"
+    );
+
+    // Fill until cohort 2 freezes: allowed because MAX_FROZEN_MEMTABLES counts
+    // cohorts (2), not individual frozen tables (up to 16).
+    while engine.core.rotations.load(Ordering::Acquire) < 2 {
+        put_next(&ks);
+    }
+    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+    assert!(engine.engine_stats().frozen_tables >= 4);
+
+    // Spawn a writer that writes enough records to require cohort 3 and must block.
+    std::thread::scope(|scope| {
+        let (done_tx, done_rx) = mpsc::channel();
+        let ks_ref = &ks;
+        let groups_ref = &groups;
+        let val_ref = &val;
+        let start_id = next_id;
+        let writer = scope.spawn(move || {
+            for id in start_id..start_id + 20 {
+                let (_, prefix) = &groups_ref[(id as usize) % groups_ref.len()];
+                let mut key = prefix.clone();
+                key.extend_from_slice(format!("r{id:04}").as_bytes());
+                ks_ref.put(&key, val_ref).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+        assert!(done_rx.try_recv().is_err());
+
+        resume.wait();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+    });
+    next_id += 20;
+
+    engine.flush().unwrap();
+    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
+    assert_eq!(engine.engine_stats().frozen_tables, 0);
+    for id in 0..next_id {
+        let (_, prefix) = &groups[(id as usize) % groups.len()];
+        let mut key = prefix.clone();
+        key.extend_from_slice(format!("r{id:04}").as_bytes());
+        assert_eq!(ks.get(&key).unwrap().as_deref(), Some(val.as_slice()));
+    }
+}
+
+#[test]
+fn idle_engine_freezes_and_flushes_nothing() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        ..Options::default()
+    })
+    .unwrap();
+    let _plain = engine.keyspace("plain").unwrap();
+    let _part = engine
+        .keyspace_with("part", PartitionKey::Until(b':'))
+        .unwrap();
+    let _snap = engine.snapshot();
+    let report = engine.flush().unwrap();
+    assert_eq!(report.tables, 0);
+    assert_eq!(report.runs, 0);
+    let stats = engine.engine_stats();
+    assert_eq!(stats.flushes, 0);
+    assert_eq!(stats.frozen_tables, 0);
+    assert_eq!(stats.runs, 0);
+    assert_eq!(stats.active.charged, 0);
+    assert_eq!(stats.pool_in_use_bytes, 0);
+    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn level0_shape_matches_between_k1_and_k8() {
+    let run = |k: usize| {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(k),
+            memtable_size: 16 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Uncompressed,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine
+            .keyspace_with("shape", PartitionKey::Until(b':'))
+            .unwrap();
+        // Establish 3 disjoint L1 runs so flush cuts exercise L1 boundaries too.
+        for band in ["a", "m", "z"] {
+            for i in 0..20u32 {
+                ks.put(format!("{band}{i:02}:seed").as_bytes(), &[b'0'; 200])
+                    .unwrap();
+            }
+            engine.flush().unwrap();
+            let mut ws = MergeWorkspace::new();
+            while engine.compact(&mut ws).unwrap().is_some() {}
+        }
+        assert_eq!(engine.engine_stats().level0_runs, 0);
+
+        // Write the exact same 300 records (~76 KiB = ~4.75x memtable_size)
+        // spread across 16 groups so K=8 spans all partitions.
+        let val = vec![b'v'; 165];
+        for i in 0..300u32 {
+            let key = format!("g{:02}:k{i:04}", i % 16);
+            ks.put(key.as_bytes(), &val).unwrap();
+        }
+        engine.flush().unwrap();
+        let stats = engine.engine_stats();
+        for i in 0..300u32 {
+            let key = format!("g{:02}:k{i:04}", i % 16);
+            assert_eq!(
+                ks.get(key.as_bytes()).unwrap().as_deref(),
+                Some(val.as_slice())
+            );
+        }
+        (stats.level0_runs, stats.level0_flushes)
+    };
+
+    let (runs_1, flushes_1) = run(1);
+    let (runs_8, flushes_8) = run(8);
+    assert!(
+        runs_1.abs_diff(runs_8) <= 1,
+        "level-0 runs diverged: K=1 had {runs_1} ({flushes_1} flushes), K=8 had {runs_8} ({flushes_8} flushes)"
+    );
+    assert!(
+        flushes_1.abs_diff(flushes_8) <= 1,
+        "level-0 flushes diverged: K=1 had {flushes_1}, K=8 had {flushes_8}"
+    );
 }

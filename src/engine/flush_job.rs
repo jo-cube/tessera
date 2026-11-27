@@ -16,6 +16,8 @@ pub(super) struct FlushJob<'e> {
     pub(super) tables: Vec<Arc<FrozenMemtable>>,
     /// Number of oldest frozen tables taken from each partition.
     pub(super) per_part: Box<[usize]>,
+    /// Number of oldest frozen cohorts covered by `per_part`.
+    pub(super) cohorts: usize,
     /// The keyspaces live when the flush began, sorted by prefix, and where
     /// to split each one's runs, from its level 1 then. Level 1 may change
     /// before the flush publishes; level 0 allows any overlap, so stale cuts
@@ -63,6 +65,7 @@ impl<'e> FlushJob<'e> {
             _serial: serial,
             tables,
             per_part: per_part.into_boxed_slice(),
+            cohorts: engine.frozen_cohorts.load(Ordering::Acquire),
             spaces: shared.flush_spaces(engine.target_run_len, quiet),
         }
     }
@@ -263,12 +266,22 @@ impl BuiltFlush<'_> {
             }
             job.engine.sync_memtable_charged(slot, part);
         }
+        let remaining_cohorts = job
+            .engine
+            .frozen_cohorts
+            .fetch_sub(job.cohorts, Ordering::AcqRel)
+            - job.cohorts;
+        debug_assert_eq!(
+            remaining_cohorts == 0,
+            parts.iter().all(|part| part.frozen.is_empty()),
+            "frozen cohort count matches frozen tables across partitions"
+        );
         drop(charge);
         if notify_compaction {
             // Requested under the lock, as flushes and admission do, so that a
             // reader who sees the run also sees the compaction request.
             job.engine.notify_worker();
-        } else if parts.iter().any(|p| !p.frozen.is_empty()) {
+        } else if remaining_cohorts > 0 {
             job.engine.flush_signal.request();
         }
         // Unless a snapshot holds them, `job` has the last references, so the
