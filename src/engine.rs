@@ -1234,7 +1234,15 @@ impl Core {
             }
             parts = self.write_all_partitions();
         }
-        let after = self.read_shared().flush_totals;
+        let (after, published) = {
+            let shared = self.read_shared();
+            (shared.flush_totals, shared.flushes)
+        };
+        drop(parts);
+        self.flush_signal.wait_completed(published);
+        if let Some(error) = self.flush_signal.failure() {
+            return Err(error);
+        }
         Ok(after.since(before))
     }
 

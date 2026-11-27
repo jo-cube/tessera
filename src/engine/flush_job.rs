@@ -272,16 +272,31 @@ impl BuiltFlush<'_> {
             job.engine.flush_signal.request();
         }
         // Unless a snapshot holds them, `job` has the last references, so the
-        // tables are freed after this releases the locks.
+        // tables are freed after this releases the locks. Notify completion
+        // only once `tables` are dropped, even if a test hook unwinds.
         drop(shared);
         drop(parts);
-        let engine = job.engine;
+        struct Complete<'a>(&'a flusher::Signal);
+        impl Drop for Complete<'_> {
+            fn drop(&mut self) {
+                self.0.complete();
+            }
+        }
+        let FlushJob {
+            engine,
+            _serial,
+            tables,
+            ..
+        } = job;
+        let _complete = Complete(&engine.flush_signal);
+        let _tables = tables;
         #[cfg(test)]
         if let Some(hook) = engine.after_flush_publish.lock().unwrap().take() {
             hook();
         }
-        drop(job);
-        engine.flush_signal.changed();
+        drop(_tables);
+        drop(_complete);
+        drop(_serial);
         engine.resources.changed();
         (report, kept)
     }

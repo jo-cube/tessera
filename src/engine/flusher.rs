@@ -14,6 +14,8 @@ pub(super) struct Signal {
 pub(super) struct Progress {
     requested: bool,
     stop: bool,
+    /// Flushes whose tables have been dropped after publication.
+    completed: u64,
     failure: Option<BackgroundError>,
 }
 impl Signal {
@@ -37,6 +39,17 @@ impl Signal {
     pub(super) fn request(&self) {
         self.lock().requested = true;
         self.changed.notify_all();
+    }
+    pub(super) fn complete(&self) {
+        self.lock().completed += 1;
+        self.changed.notify_all();
+    }
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn wait_completed(&self, target: u64) {
+        let mut progress = self.lock();
+        while progress.completed < target && progress.failure.is_none() {
+            progress = self.wait(progress);
+        }
     }
     pub(super) fn changed(&self) {
         drop(self.lock());
@@ -192,5 +205,50 @@ mod tests {
         assert_eq!(engine.ks().get(b"a").unwrap().unwrap(), b"vvv");
         assert_eq!(engine.ks().get(b"b").unwrap().unwrap(), b"vvv");
         assert!(engine.close().is_err());
+    }
+
+    #[test]
+    fn flush_waits_until_the_publishing_job_drops_its_tables() {
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.ks().put(b"k", &[7; 1024]).unwrap();
+
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let engine_ref = &engine;
+            let flusher = scope.spawn(move || {
+                let report = engine_ref.flush().unwrap();
+                done_tx.send(report).unwrap();
+            });
+            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Frozen tables are drained, yet `job` still holds them, so
+            // `flush()` must stay blocked until `job` drops them.
+            assert!(engine.core.read_partition().frozen.is_empty());
+            assert!(engine.engine_stats().retained_sources > 0);
+            assert!(done_rx.try_recv().is_err());
+            release_tx.send(()).unwrap();
+            let report = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(report.tables, 1);
+            flusher.join().unwrap();
+        });
+
+        let stats = engine.engine_stats();
+        assert_eq!(stats.retained_sources, 0);
+        assert_eq!(stats.snapshot_bytes, 0);
     }
 }
