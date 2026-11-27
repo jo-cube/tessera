@@ -275,12 +275,14 @@ impl BuiltFlush<'_> {
         // tables are freed after this releases the locks.
         drop(shared);
         drop(parts);
+        let engine = job.engine;
         #[cfg(test)]
-        if let Some(hook) = job.engine.after_flush_publish.lock().unwrap().take() {
+        if let Some(hook) = engine.after_flush_publish.lock().unwrap().take() {
             hook();
         }
-        job.engine.flush_signal.changed();
-        job.engine.resources.changed();
+        drop(job);
+        engine.flush_signal.changed();
+        engine.resources.changed();
         (report, kept)
     }
 }
