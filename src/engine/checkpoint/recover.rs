@@ -72,10 +72,11 @@ impl Loaded {
         {
             let mut part = core.write_partition();
             part.last_seq = self.ceiling;
-            part.active = crate::memtable::Memtable::in_pool(
+            part.active = crate::memtable::Memtable::in_pool_slot(
                 options.memtable_size,
                 Some(self.ceiling),
                 &core.chunks,
+                core.partition().slot,
             );
             let mut state = core.write_shared();
             state.next_keyspace = self.next_keyspace;
@@ -198,7 +199,7 @@ pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manife
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let pool = ChunkPool::new(RESERVE_BYTES);
+    let pool = ChunkPool::with_slots(RESERVE_BYTES, 2);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;

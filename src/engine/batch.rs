@@ -307,7 +307,8 @@ impl Core {
                         .expect("preflight admitted every batch operation");
                     part.last_seq = seq;
                 }
-                self.chunks.ingested(batch.bytes.len());
+                self.chunks
+                    .ingested_in(self.partition().slot, batch.bytes.len());
                 if was_below && self.quiet_tail_ready(&part) {
                     self.arm_quiet_tail(&part);
                 }

@@ -261,6 +261,7 @@ struct PartState {
 
 #[repr(align(128))]
 struct Partition {
+    slot: usize,
     state: RwLock<PartState>,
     /// Gives writers priority: a writer holds it while waiting for `state`,
     /// and a reader passes through it only while a writer is waiting.
@@ -270,8 +271,9 @@ struct Partition {
 }
 
 impl Partition {
-    fn new(last_seq: u64, active: Memtable) -> Self {
+    fn new(slot: usize, last_seq: u64, active: Memtable) -> Self {
         Self {
+            slot,
             state: RwLock::new(PartState {
                 last_seq,
                 active,
@@ -486,7 +488,8 @@ struct Core {
 
 impl Core {
     fn new(options: &Options) -> Self {
-        Self::with_pool(options, ChunkPool::new(RESERVE_BYTES))
+        // Slot 0 belongs to partition 0; the final slot serves run builders and bulk ingest.
+        Self::with_pool(options, ChunkPool::with_slots(RESERVE_BYTES, 2))
     }
 
     fn with_pool(options: &Options, chunks: ChunkPool) -> Self {
@@ -510,7 +513,7 @@ impl Core {
             options.memtable_size / BULK_INGEST_DIVISOR,
             Some(worker::Signal::new()),
         );
-        let active = Memtable::in_pool(options.memtable_size, Some(last_seq), &chunks);
+        let active = Memtable::in_pool_slot(options.memtable_size, Some(last_seq), &chunks, 0);
         let level0_stop = if background.is_some() {
             LEVEL0_STOP
         } else {
@@ -518,7 +521,7 @@ impl Core {
         };
         Self {
             chunks,
-            partitions: Box::new([Partition::new(last_seq, active)]),
+            partitions: Box::new([Partition::new(0, last_seq, active)]),
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
@@ -868,7 +871,8 @@ impl Core {
         }
         // Set only now: a rejected write must not use up a number.
         part.last_seq = seq;
-        self.chunks.ingested(
+        self.chunks.ingested_in(
+            self.partition().slot,
             key.key.len()
                 + match value {
                     Value::Bytes(bytes) => bytes.len(),
@@ -883,7 +887,12 @@ impl Core {
 
     /// Freezes the active table and replaces it, in constant time.
     fn freeze_active(&self, part: &mut PartState) {
-        let successor = Memtable::in_pool(self.memtable_budget, Some(part.last_seq), &self.chunks);
+        let successor = Memtable::in_pool_slot(
+            self.memtable_budget,
+            Some(part.last_seq),
+            &self.chunks,
+            self.partition().slot,
+        );
         let table = std::mem::replace(&mut part.active, successor).freeze();
         part.frozen.push(Arc::new(table));
     }

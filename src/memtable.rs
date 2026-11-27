@@ -455,9 +455,9 @@ struct Admitted<'v> {
 }
 
 impl Table {
-    fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool) -> Self {
+    fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
         Self {
-            arena: Arena::new(pool),
+            arena: Arena::with_slot(pool, slot),
             root: Arc::new(Node::Leaf(Leaf { slots: Vec::new() })),
             depth: 1,
             len: 0,
@@ -830,8 +830,18 @@ impl Memtable {
         Self::in_pool(budget, after, &ChunkPool::new(0))
     }
 
+    #[cfg(test)]
     pub(crate) fn in_pool(budget: usize, after: Option<u64>, pool: &ChunkPool) -> Self {
-        Self(Table::new(budget, after, pool))
+        Self::in_pool_slot(budget, after, pool, 0)
+    }
+
+    pub(crate) fn in_pool_slot(
+        budget: usize,
+        after: Option<u64>,
+        pool: &ChunkPool,
+        slot: usize,
+    ) -> Self {
+        Self(Table::new(budget, after, pool, slot))
     }
 
     /// Sets `key` to `value` at sequence number `seq`.
