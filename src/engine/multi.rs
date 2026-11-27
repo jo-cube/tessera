@@ -335,13 +335,25 @@ impl Core {
             multi.route_keys(keys, partition, self.partitions.len());
             let filter = !multi.partitions.is_empty();
             let touched = std::mem::take(&mut multi.touched);
-            let guards = self.read_partitions(&touched);
+            let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];
+            let mut overflow = Vec::new();
+            if touched.len() <= inline.len() {
+                for (slot, &p) in inline.iter_mut().zip(&touched) {
+                    *slot = Some(self.read_partition_at(p));
+                }
+            } else {
+                overflow = self.read_partitions(&touched);
+            }
             let alive = live.load(std::sync::atomic::Ordering::Acquire);
             if !alive {
                 multi.touched = touched;
                 return Err(UpdateError::KeyspaceDropped.into());
             }
-            for (&p, part) in touched.iter().zip(&guards) {
+            for (idx, &p) in touched.iter().enumerate() {
+                let part = inline
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .unwrap_or_else(|| &overflow[idx]);
                 let by = filter.then_some(p);
                 multi.table_filtered(keys, by, |key| part.active.get_in(prefix.key(key)));
                 for table in part.frozen.iter().rev() {
