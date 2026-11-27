@@ -130,6 +130,7 @@ impl SharedState {
         &mut self,
         name: &str,
         level_ratio: usize,
+        dir_version: &AtomicU64,
     ) -> Result<u32, UpdateError> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
             return Err(UpdateError::Keyspaces);
@@ -140,19 +141,24 @@ impl SharedState {
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
             .insert(id, KeyspaceState::new(id, name, level_ratio));
-        self.refresh_directories();
+        self.refresh_directories(dir_version);
         Ok(id)
     }
 
     /// Rebuilds the directories and byte counts of the changed keyspaces,
     /// then publishes the shared directory and level-0 count once.
-    pub(super) fn published(&mut self, ids: impl IntoIterator<Item = u32>, level0: &AtomicUsize) {
+    pub(super) fn published(
+        &mut self,
+        ids: impl IntoIterator<Item = u32>,
+        level0: &AtomicUsize,
+        dir_version: &AtomicU64,
+    ) {
         for id in ids {
             let space = self.space_mut(id);
             space.directory = Arc::new(RunDirectory::build(&space.runs));
             self.account_runs(id);
         }
-        self.refresh_directories();
+        self.refresh_directories(dir_version);
         self.levels_changed(level0);
     }
 
@@ -183,12 +189,13 @@ impl SharedState {
         mirror.store(self.level0_flushes, Ordering::Release);
     }
 
-    pub(super) fn refresh_directories(&mut self) {
+    pub(super) fn refresh_directories(&mut self, dir_version: &AtomicU64) {
         self.directories = self
             .keyspaces
             .iter()
             .map(|(&id, space)| (id, Arc::clone(&space.directory)))
             .collect();
+        dir_version.fetch_add(1, Ordering::Release);
     }
 
     /// Retires those of `inputs` that keyspace `id` does not hold.
@@ -211,7 +218,12 @@ impl SharedState {
 
     /// Removes keyspace `name` and retires its runs; returns whether it
     /// was live. Its memtable records stay until a flush leaves them out.
-    pub(super) fn remove_keyspace(&mut self, name: &str, level0: &AtomicUsize) -> bool {
+    pub(super) fn remove_keyspace(
+        &mut self,
+        name: &str,
+        level0: &AtomicUsize,
+        dir_version: &AtomicU64,
+    ) -> bool {
         let Some(id) = self.names.remove(name) else {
             return false;
         };
@@ -223,7 +235,7 @@ impl SharedState {
         self.run_bytes -= space.run_bytes;
         self.held_bytes -= space.held_bytes;
         self.retire_runs(id, &space.runs);
-        self.refresh_directories();
+        self.refresh_directories(dir_version);
         self.levels_changed(level0);
         true
     }

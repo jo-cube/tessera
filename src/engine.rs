@@ -86,7 +86,7 @@ use crate::run::{ConflictingCopies, LiveRecord, LiveValue, ReadError};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -378,12 +378,37 @@ impl SharedState {
 #[cfg(test)]
 type PieceHook = Arc<dyn Fn(usize) + Send + Sync>;
 
+/// Per-reader cached run directories, invalidated when runs are retired so
+/// idle readers never keep replaced runs alive.
+#[repr(align(128))]
+pub(super) struct ReaderCache {
+    cached: Mutex<Option<(u64, Directories)>>,
+}
+
+impl ReaderCache {
+    pub(super) fn clear(&self) {
+        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_populated(&self) -> bool {
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
 /// Everything an engine shares with its background worker.
 struct Core {
     chunks: ChunkPool,
     /// Per-partition memtable state, lock, writer-priority gate and combiner.
     partitions: Box<[Partition]>,
     shared: RwLock<SharedState>,
+    /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
+    dir_version: AtomicU64,
+    /// Active readers' directory caches, cleared after runs are retired.
+    reader_caches: Mutex<Vec<Weak<ReaderCache>>>,
     /// Mirrors `SharedState::level0_flushes` for lock-free admission checks.
     level0_flushes: AtomicUsize,
     /// Level-0 writer stop; deterministic tests may change it.
@@ -510,6 +535,8 @@ impl Core {
                 flushed_bytes: 0,
                 flush_totals: FlushReport::default(),
             }),
+            dir_version: AtomicU64::new(0),
+            reader_caches: Mutex::new(Vec::new()),
             level0_flushes: AtomicUsize::new(0),
             level0_stop: AtomicUsize::new(level0_stop),
             flushing: Mutex::new(()),
@@ -584,6 +611,72 @@ impl Core {
         self.level0_flushes.load(Ordering::Acquire) >= self.level0_stop()
     }
 
+    pub(super) fn dir_version(&self) -> u64 {
+        self.dir_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reader_cache<'c>(
+        &self,
+        slot: &'c mut Option<Arc<ReaderCache>>,
+    ) -> &'c Arc<ReaderCache> {
+        slot.get_or_insert_with(|| {
+            let cache = Arc::new(ReaderCache {
+                cached: Mutex::new(None),
+            });
+            let mut caches = self
+                .reader_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            caches.retain(|weak| weak.strong_count() > 0);
+            caches.push(Arc::downgrade(&cache));
+            cache
+        })
+    }
+
+    /// Clears stale directory caches on live readers so retired runs are freed
+    /// promptly without waiting for idle readers to make another call. Must be
+    /// called outside engine state locks.
+    pub(super) fn evict_reader_caches(&self) {
+        let current = self.dir_version();
+        let live: Vec<Arc<ReaderCache>> = {
+            let mut caches = self
+                .reader_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut live = Vec::with_capacity(caches.len());
+            caches.retain(|weak| match weak.upgrade() {
+                Some(cache) => {
+                    live.push(cache);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for cache in live {
+            let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(|(version, _)| *version != current)
+            {
+                *guard = None;
+            }
+        }
+    }
+
+    pub(super) fn cached_directories<'c>(
+        &self,
+        cache: &'c mut Option<(u64, Directories)>,
+    ) -> &'c Directories {
+        let version = self.dir_version();
+        if !cache.as_ref().is_some_and(|(cached, _)| *cached == version) {
+            let shared = self.read_shared();
+            let version = self.dir_version();
+            *cache = Some((version, Arc::clone(&shared.directories)));
+        }
+        &cache.as_ref().unwrap().1
+    }
+
     fn write_activity(part: &PartState, shared: &SharedState) -> WriteActivity {
         WriteActivity {
             sequence: part.last_seq,
@@ -622,7 +715,9 @@ impl Core {
         let mut shared = self.write_shared();
         let id = match shared.names.get("test") {
             Some(&id) => id,
-            None => shared.create_keyspace("test", self.level_ratio).unwrap(),
+            None => shared
+                .create_keyspace("test", self.level_ratio, &self.dir_version)
+                .unwrap(),
         };
         (id, Arc::clone(&shared.keyspaces[&id].live))
     }
@@ -799,6 +894,7 @@ impl Core {
         keyspace: u32,
         live: &AtomicBool,
         key: &[u8],
+        cache_slot: &mut Option<Arc<ReaderCache>>,
         logical: &'w mut LogicalWorkspace,
         value: &'w mut Vec<u8>,
     ) -> Result<Option<&'w [u8]>> {
@@ -827,7 +923,12 @@ impl Core {
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
         // lookup, not for decoding.
-        let directory = Arc::clone(&self.read_shared().keyspace(keyspace)?.directory);
+        let cache = self.reader_cache(cache_slot);
+        let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        let dirs = self.cached_directories(&mut guard);
+        let Some(directory) = keyspaces::directory_of(dirs, keyspace) else {
+            return Err(UpdateError::KeyspaceDropped.into());
+        };
         let found = latest_from(directory.lookup(), key, logical)?;
         Ok(found.map(|found| {
             value.clear();
@@ -906,11 +1007,14 @@ impl Core {
         let _part = self.write_partition();
         if !self
             .write_shared()
-            .remove_keyspace(name, &self.level0_flushes)
+            .remove_keyspace(name, &self.level0_flushes, &self.dir_version)
         {
             return false;
         }
         drop(_part);
+        drop(_compacting);
+        drop(_flushing);
+        self.evict_reader_caches();
         self.flush_signal.changed();
         self.resources.changed();
         self.notify_worker();
@@ -2491,6 +2595,191 @@ mod tests {
         );
         reopened.close().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reader_created_before_flush_sees_flushed_data_after_frozen_is_gone() {
+        let engine = Engine::in_memory(manual()).unwrap();
+        let ks = engine.keyspace("ks").unwrap();
+        ks.put(b"old", b"v0").unwrap();
+        engine.flush().unwrap();
+
+        // Warm the reader's directory cache before the second flush.
+        let mut reader = engine.reader();
+        assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
+        assert!(reader.has_cached_dirs());
+
+        ks.put(b"new", b"v1").unwrap();
+        let published = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (p, r) = (Arc::clone(&published), Arc::clone(&release));
+        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            p.wait();
+            r.wait();
+        }));
+        std::thread::scope(|scope| {
+            let flusher = scope.spawn(|| engine.flush().unwrap());
+            published.wait();
+            // Frozen tables are already removed, and the flusher has released
+            // both locks; the pre-existing reader must refresh and see "new".
+            assert!(engine.core.read_partition().frozen.is_empty());
+            assert_eq!(reader.get(&ks, b"new").unwrap(), Some(&b"v1"[..]));
+            assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
+            release.wait();
+            flusher.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn concurrent_gets_across_flush_compaction_and_drop_keyspace() {
+        let engine = Engine::in_memory(manual()).unwrap();
+        let ks = engine.keyspace("live").unwrap();
+        let temp = engine.keyspace("dropme").unwrap();
+        for i in 0..32u32 {
+            let key = format!("k{i:02}");
+            ks.put(key.as_bytes(), b"v1").unwrap();
+            temp.put(key.as_bytes(), b"t1").unwrap();
+        }
+        engine.flush().unwrap();
+        for i in 0..32u32 {
+            let key = format!("k{i:02}");
+            ks.put(key.as_bytes(), b"v2").unwrap();
+        }
+
+        // Pre-warm readers so each holds a cached pre-flush directory.
+        let mut r1 = engine.reader();
+        let mut r2 = engine.reader();
+        assert_eq!(r1.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
+        assert_eq!(r2.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
+
+        // 1) Concurrent gets across flush publish.
+        let paused = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(3));
+        let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
+        *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            p.wait();
+            g.wait();
+        }));
+        std::thread::scope(|scope| {
+            let flusher = scope.spawn(|| engine.flush().unwrap());
+            paused.wait();
+            let reader_thread = scope.spawn(|| {
+                go.wait();
+                for _ in 0..8 {
+                    for i in 0..32u32 {
+                        let key = format!("k{i:02}");
+                        assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
+                    }
+                }
+            });
+            go.wait();
+            flusher.join().unwrap();
+            reader_thread.join().unwrap();
+        });
+
+        // 2) Concurrent gets across compaction publish.
+        let paused = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(3));
+        let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
+        let fired = Arc::new(AtomicBool::new(false));
+        *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                p.wait();
+                g.wait();
+            }
+        }));
+        std::thread::scope(|scope| {
+            let compactor = scope.spawn(|| {
+                let mut ws = MergeWorkspace::new();
+                while engine.compact(&mut ws).unwrap().is_some() {}
+            });
+            paused.wait();
+            let reader_thread = scope.spawn(|| {
+                go.wait();
+                for _ in 0..8 {
+                    for i in 0..32u32 {
+                        let key = format!("k{i:02}");
+                        assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
+                    }
+                }
+            });
+            go.wait();
+            compactor.join().unwrap();
+            reader_thread.join().unwrap();
+        });
+        *engine.core.after_build.lock().unwrap() = None;
+
+        // 3) Concurrent gets across drop_keyspace and immediate KeyspaceDropped.
+        let start = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let reader_thread = scope.spawn(|| {
+                start.wait();
+                loop {
+                    match r2.get(&temp, b"k00") {
+                        Ok(Some(v)) => assert_eq!(v, b"t1"),
+                        Ok(None) => panic!("live key must not vanish before KeyspaceDropped"),
+                        Err(err) => {
+                            assert_eq!(err.kind(), ErrorKind::KeyspaceDropped);
+                            break;
+                        }
+                    }
+                }
+            });
+            start.wait();
+            assert!(engine.drop_keyspace("dropme").unwrap());
+            reader_thread.join().unwrap();
+        });
+        // A reader holding the pre-drop cache sees KeyspaceDropped immediately.
+        assert_eq!(
+            r1.get(&temp, b"k00").unwrap_err().kind(),
+            ErrorKind::KeyspaceDropped
+        );
+    }
+
+    #[test]
+    fn cached_reader_directories_release_retired_runs_on_refresh_or_drop() {
+        let engine = Engine::in_memory(manual()).unwrap();
+        let ks = engine.keyspace("ks").unwrap();
+        for round in 0..3u8 {
+            for i in 0..16u32 {
+                ks.put(&i.to_be_bytes(), &[round; 64]).unwrap();
+            }
+            engine.flush().unwrap();
+        }
+        let mut r_refresh = engine.reader();
+        let mut r_drop = engine.reader();
+        assert_eq!(
+            r_refresh.get(&ks, &0u32.to_be_bytes()).unwrap(),
+            Some(&[2u8; 64][..])
+        );
+        assert_eq!(
+            r_drop.get(&ks, &0u32.to_be_bytes()).unwrap(),
+            Some(&[2u8; 64][..])
+        );
+
+        let mut ws = MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+
+        // Compaction evicts stale cached directories from idle readers so
+        // retired runs return to zero immediately without waiting for them.
+        assert!(!r_refresh.has_cached_dirs());
+        assert!(!r_drop.has_cached_dirs());
+        assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+        assert_eq!(engine.engine_stats().retained_sources, 0);
+        assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+
+        // Refreshing r_refresh repopulates its cache with the compacted runs,
+        // and dropping a reader clears its cache before returning buffers to the pool.
+        assert_eq!(
+            r_refresh.get(&ks, &0u32.to_be_bytes()).unwrap(),
+            Some(&[2u8; 64][..])
+        );
+        assert!(r_refresh.has_cached_dirs());
+        drop(r_refresh);
+        drop(r_drop);
+        let reused = engine.reader();
+        assert!(!reused.has_cached_dirs());
+        assert_eq!(engine.engine_stats().retained_run_bytes, 0);
     }
 }
 

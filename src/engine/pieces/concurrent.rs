@@ -169,7 +169,11 @@ impl CompactionJob<'_> {
             space
                 .runs
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
-            state.published([self.keyspace], &self.engine.level0_flushes);
+            state.published(
+                [self.keyspace],
+                &self.engine.level0_flushes,
+                &self.engine.dir_version,
+            );
         }
         drop(split);
         drop(starts);

@@ -95,7 +95,7 @@ impl Loaded {
                 state.keyspaces.insert(keyspace.id, space);
                 state.account_runs(keyspace.id);
             }
-            state.refresh_directories();
+            state.refresh_directories(&core.dir_version);
             state.levels_changed(&core.level0_flushes);
         }
         core

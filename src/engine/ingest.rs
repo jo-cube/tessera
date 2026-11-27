@@ -231,6 +231,7 @@ impl Core {
         shared.published(
             built.iter().map(|(keyspace, _, _)| *keyspace),
             &self.level0_flushes,
+            &self.dir_version,
         );
         part.last_seq = seq;
         #[cfg(feature = "diagnostics")]

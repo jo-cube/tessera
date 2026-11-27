@@ -198,6 +198,8 @@ pub(super) struct Buffers {
     pub(super) scan_tables: Vec<TableCursor<'static>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
+    /// Registered directory cache slot; always cleared when returned to the pool.
+    dir_cache: Option<Arc<ReaderCache>>,
 }
 
 /// Retained capacity above this is released when buffers return to the
@@ -393,14 +395,26 @@ impl<'a> Reader<'a> {
     /// A latest-state reader panics if the state lock is poisoned.
     pub fn get(&mut self, keyspace: &Keyspace, key: &[u8]) -> Result<Option<&[u8]>> {
         self.pinned = None;
-        let Buffers { logical, value, .. } = &mut self.buffers;
+        let Buffers {
+            logical,
+            value,
+            dir_cache,
+            ..
+        } = &mut self.buffers;
         match self.source {
             Source::Latest(shared) => {
                 let _open = shared.enter()?;
                 own(shared.id, keyspace)?;
                 shared
                     .core
-                    .get(keyspace.id(), keyspace.live(), key, logical, value)
+                    .get(
+                        keyspace.id(),
+                        keyspace.live(),
+                        key,
+                        dir_cache,
+                        logical,
+                        value,
+                    )
                     .map_err(|error| keyspace.named(error))
             }
             Source::Snapshot(snapshot) => {
@@ -439,6 +453,7 @@ impl<'a> Reader<'a> {
             multi,
             keys: spare_keys,
             results,
+            dir_cache,
             ..
         } = &mut self.buffers;
         // Validate engine/keyspace ownership before resolving keys so rejected
@@ -454,7 +469,13 @@ impl<'a> Reader<'a> {
                 let _open = shared.enter()?;
                 shared
                     .core
-                    .multi_get(keyspace.id(), keyspace.live(), &resolved.keys, multi)
+                    .multi_get(
+                        keyspace.id(),
+                        keyspace.live(),
+                        &resolved.keys,
+                        dir_cache,
+                        multi,
+                    )
                     .map_err(|error| keyspace.named(error))?;
             }
             Source::Snapshot(snapshot) => {
@@ -631,11 +652,22 @@ impl<'a> Reader<'a> {
             self.buffers.value.capacity(),
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_dirs(&self) -> bool {
+        self.buffers
+            .dir_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_populated())
+    }
 }
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.pinned = None;
+        if let Some(cache) = &self.buffers.dir_cache {
+            cache.clear();
+        }
         self.pool.give(std::mem::take(&mut self.buffers));
     }
 }

@@ -211,6 +211,7 @@ impl BuiltFlush<'_> {
             shared.published(
                 kept.iter().map(|space| space.keyspace),
                 &job.engine.level0_flushes,
+                &job.engine.dir_version,
             );
         }
         #[cfg(feature = "diagnostics")]

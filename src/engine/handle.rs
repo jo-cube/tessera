@@ -255,7 +255,7 @@ impl Engine {
         if let Some(found) = found(&state) {
             return Ok(found);
         }
-        let id = state.create_keyspace(name, self.core.level_ratio)?;
+        let id = state.create_keyspace(name, self.core.level_ratio, &self.core.dir_version)?;
         Ok(self.handle(id, &state.keyspaces[&id]))
     }
 

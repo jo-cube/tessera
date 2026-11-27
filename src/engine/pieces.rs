@@ -202,7 +202,11 @@ impl<'e> BuiltCompaction<'e> {
             .runs
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
         space.runs.extend(outputs.iter().cloned());
-        state.published([job.keyspace], &job.engine.level0_flushes);
+        state.published(
+            [job.keyspace],
+            &job.engine.level0_flushes,
+            &job.engine.dir_version,
+        );
         let removed: Vec<_> = bottom
             .iter()
             .chain(sources.iter().map(|(r, _)| r))
@@ -236,6 +240,7 @@ impl<'e> BuiltCompaction<'e> {
         }
         drop(charge);
         drop(state);
+        job.engine.evict_reader_caches();
         job.engine.resources.changed();
         job.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]

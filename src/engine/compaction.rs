@@ -520,10 +520,15 @@ impl<'e> CompactionJob<'e> {
         let space = state.space_mut(self.keyspace);
         space.runs.retain(|run| !is_input(run));
         space.runs.extend(outputs);
-        state.published([self.keyspace], &self.engine.level0_flushes);
+        state.published(
+            [self.keyspace],
+            &self.engine.level0_flushes,
+            &self.engine.dir_version,
+        );
         state.retire_runs(self.keyspace, inputs);
         drop(charge);
         drop(state);
+        self.engine.evict_reader_caches();
         self.engine.resources.changed();
         self.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]

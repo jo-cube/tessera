@@ -272,10 +272,16 @@ impl Core {
         keyspace: u32,
         live: &std::sync::atomic::AtomicBool,
         keys: &[K],
+        cache_slot: &mut Option<Arc<ReaderCache>>,
         multi: &mut Workspace,
     ) -> Result<()> {
         multi.prepare(keys);
-        let directory = {
+        if cache_slot.is_none() {
+            self.reader_cache(cache_slot);
+        }
+        let cache = cache_slot.as_ref().unwrap();
+        let mut guard;
+        {
             let part = self.read_partition();
             if !live.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(UpdateError::KeyspaceDropped.into());
@@ -288,10 +294,13 @@ impl Core {
             if multi.unresolved == 0 {
                 return Ok(());
             }
-            let shared = self.read_shared();
-            Arc::clone(&shared.keyspace(keyspace)?.directory)
+            guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cached_directories(&mut guard);
+        }
+        let Some(directory) = keyspaces::directory_of(&guard.as_ref().unwrap().1, keyspace) else {
+            return Err(UpdateError::KeyspaceDropped.into());
         };
-        multi.runs(keys, &directory)?;
+        multi.runs(keys, directory)?;
         Ok(())
     }
 }
