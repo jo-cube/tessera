@@ -241,8 +241,40 @@ impl Engine {
         Ok(self.open_keyspace(name, None, true)?.unwrap())
     }
 
-    /// Returns the keyspace `name` using `key` to route records across memtable
-    /// partitions, creating it if it does not exist.
+    /// Returns the keyspace `name`, creating it if it does not exist, and
+    /// routes its memtable writes and reads with `key`. Names follow the rules
+    /// of [`Engine::keyspace`].
+    ///
+    /// A keyspace's partition rule is fixed for the current open session on
+    /// its first handle ([`Engine::keyspace`], `keyspace_with`, or
+    /// [`Engine::existing_keyspace`]) and is not stored in checkpoints. A later
+    /// `keyspace_with` call with a different rule fails with
+    /// [`ErrorKind::InvalidInput`]; calling [`Engine::keyspace`] or
+    /// [`Engine::existing_keyspace`] reuses the fixed rule. Reopening from a
+    /// checkpoint starts a new session where a different rule may be chosen.
+    ///
+    /// ```
+    /// use tessera::{Engine, ErrorKind, Options, PartitionKey};
+    ///
+    /// let engine = Engine::in_memory(Options::default())?;
+    /// let orders = engine.keyspace_with("orders", PartitionKey::Until(b':'))?;
+    /// orders.put(b"user42:orders:17", b"open")?;
+    ///
+    /// // Plain handles reuse the session's rule; a conflicting rule fails.
+    /// let same = engine.keyspace("orders")?;
+    /// assert_eq!(same.get(b"user42:orders:17")?.as_deref(), Some(&b"open"[..]));
+    /// assert_eq!(
+    ///     engine.keyspace_with("orders", PartitionKey::WholeKey).unwrap_err().kind(),
+    ///     ErrorKind::InvalidInput,
+    /// );
+    /// # Ok::<(), tessera::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidInput`] for an invalid name, when creating the
+    /// keyspace would exceed the limit, or when `name` already has a different
+    /// partition rule in this session; [`ErrorKind::Stopped`] after
+    /// [`Engine::close`].
     pub fn keyspace_with(&self, name: &str, key: PartitionKey) -> Result<Keyspace> {
         Ok(self.open_keyspace(name, Some(key), true)?.unwrap())
     }

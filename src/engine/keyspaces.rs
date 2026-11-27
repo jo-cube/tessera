@@ -10,16 +10,62 @@
 
 use super::*;
 
-/// How a keyspace extracts the bytes that route keys across memtable partitions.
+/// How a keyspace extracts the bytes that route keys across memtable
+/// partitions, passed to [`Engine::keyspace_with`].
+///
+/// The engine hashes only the extracted slice, never the keyspace name or ID,
+/// so keys sharing a partition key co-locate in one partition across keyspaces
+/// and single-entity [`WriteBatch`] writes lock only that partition. Keys too
+/// short for the rule (or where [`Custom`](Self::Custom) returns `None` or a
+/// length past the key) route to partition 0, as do unpartitioned keyspaces.
+///
+/// # Scans
+///
+/// - Unpartitioned keyspaces ([`Engine::keyspace`]) keep every scan on
+///   partition 0.
+/// - [`Reader::prefix`] stays on one partition whenever the scan prefix itself
+///   contains a complete partition key (for [`Prefix`](Self::Prefix),
+///   [`Until`](Self::Until), or a prefix-stable [`Custom`](Self::Custom)
+///   function).
+/// - Shorter prefixes, [`WholeKey`](Self::WholeKey), and [`Reader::range`]
+///   read across all partitions.
+///
+/// # Examples
+///
+/// ```
+/// use tessera::{Engine, Options, PartitionKey};
+///
+/// let engine = Engine::in_memory(Options::default())?;
+///
+/// // Default: unpartitioned, all keys and scans stay on partition 0.
+/// let meta = engine.keyspace("meta")?;
+/// meta.put(b"version", b"1")?;
+///
+/// // Delimited key: `user42:orders:17` routes by `user42`.
+/// // Prefix scans for `user42:` stay on one partition.
+/// let orders = engine.keyspace_with("orders", PartitionKey::Until(b':'))?;
+/// orders.put(b"user42:orders:17", b"open")?;
+///
+/// // Fixed 8-byte group ID: prefix scans of at least 8 bytes stay on one partition.
+/// let events = engine.keyspace_with("events", PartitionKey::Prefix(8))?;
+/// let mut key = [0u8; 12];
+/// key[..8].copy_from_slice(&42u64.to_be_bytes());
+/// key[8..].copy_from_slice(&1u32.to_be_bytes());
+/// events.put(&key, b"payload")?;
+/// # Ok::<(), tessera::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub enum PartitionKey {
     /// The first `n` bytes of the key.
     Prefix(usize),
     /// The bytes before the first occurrence of this delimiter byte.
     Until(u8),
-    /// The whole key.
+    /// The whole key. Point writes and lookups spread across partitions;
+    /// prefix and range scans merge all partitions.
     WholeKey,
-    /// A function returning the partition key's prefix length, or `None` if too short.
+    /// A function returning the partition key's prefix length, or `None` if
+    /// the key is too short. Return the same length for any prefix containing
+    /// a complete partition key so [`Reader::prefix`] stays on one partition.
     Custom(fn(&[u8]) -> Option<usize>),
 }
 
