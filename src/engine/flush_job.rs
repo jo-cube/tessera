@@ -143,11 +143,11 @@ pub(super) struct BuiltFlush<'e> {
     pub(super) spaces: Vec<(u32, crate::memtable::SpaceRuns)>,
 }
 
-/// One keyspace's runs of a published flush, and the level-0 flush they
-/// were published as.
+/// One keyspace's kept flush runs, and their level-0 flush number if
+/// published to the live state.
 pub(super) struct Kept {
     pub(super) keyspace: u32,
-    pub(super) flush: u64,
+    pub(super) flush: Option<u64>,
     pub(super) runs: Vec<SharedRun>,
 }
 
@@ -208,17 +208,20 @@ impl BuiltFlush<'_> {
         let mut published_ids = Vec::with_capacity(spaces.len());
         let mut kept = Vec::new();
         for (keyspace, space) in spaces {
-            // A keyspace dropped since the flush began, which holds every
-            // partition lock to drop, has its runs discarded here unpublished.
+            // A dropped keyspace's outputs belong only to the checkpoint.
             // Its ID is never reused, so a re-created keyspace is not matched.
-            let Some(target) = shared.keyspaces.get_mut(&keyspace) else {
+            let target = shared.keyspaces.get_mut(&keyspace);
+            if target.is_none() && !keep {
                 continue;
-            };
+            }
             let runs: Vec<SharedRun> = published(space.runs).collect();
-            let flush = target.levels.next_flush();
-            target.levels.push_flush(&runs, space.logical);
-            target.runs.extend(runs.iter().cloned());
-            published_ids.push(keyspace);
+            let flush = target.map(|target| {
+                let flush = target.levels.next_flush();
+                target.levels.push_flush(&runs, space.logical);
+                target.runs.extend(runs.iter().cloned());
+                published_ids.push(keyspace);
+                flush
+            });
             if keep {
                 kept.push(Kept {
                     keyspace,

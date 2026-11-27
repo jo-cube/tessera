@@ -1638,16 +1638,44 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_during_the_checkpoint_flush_excludes_the_dropped_keyspace() {
+    fn a_drop_during_the_checkpoint_flush_keeps_the_keyspace_at_the_cut() {
         let dir = scratch("drop-during-checkpoint-flush");
         let engine = Arc::new(Engine::in_memory(manual()).unwrap());
-        let doomed = engine.keyspace("doomed").unwrap();
         let kept = engine.keyspace("kept").unwrap();
-        doomed.put(b"a", b"flushed").unwrap();
         kept.put(b"k", b"kept").unwrap();
+        kept.put(b"k2", b"kept2").unwrap();
+        engine.flush().unwrap();
+        let accounting = || {
+            let stats = engine.engine_stats();
+            (
+                stats.memtable_bytes,
+                stats.run_bytes,
+                stats.held_bytes,
+                stats.retained_bytes,
+                stats.snapshot_bytes,
+                stats.build_output_bytes,
+                stats.build_workspace_bytes,
+            )
+        };
+        crate::test_support::wait_until(|| {
+            let stats = engine.engine_stats();
+            stats.retained_bytes == 0
+                && stats.build_output_bytes == 0
+                && stats.build_workspace_bytes == 0
+        });
+        let baseline = accounting();
+        let doomed = engine.keyspace("doomed").unwrap();
+        doomed.put(b"a", b"flushed").unwrap();
+        doomed.put(b"b", b"old").unwrap();
+        doomed.put(b"c", b"deleted").unwrap();
+        engine.flush().unwrap();
+        doomed.put(b"d", b"second run").unwrap();
         engine.flush().unwrap();
         doomed.put(b"b", b"in memory").unwrap();
-        kept.put(b"k2", b"kept2").unwrap();
+        doomed.delete(b"c").unwrap();
+        doomed.put(b"e", b"active only").unwrap();
+        let expected = every_keyspace(&engine);
+        let ceiling = engine.engine_stats().last_seq;
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let checkpoint_engine = Arc::clone(&engine);
@@ -1661,19 +1689,35 @@ mod tests {
             });
             checkpoint_engine.checkpoint_to(&checkpoint_dir)
         });
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        ready_rx.recv().unwrap();
         assert!(engine.drop_keyspace("doomed").unwrap());
-        assert!(!checkpoint.is_finished());
+        assert!(
+            !checkpoint.is_finished(),
+            "the drop returned before the flush"
+        );
+        assert_eq!(engine.keyspaces(), ["kept"]);
+        assert_eq!(
+            doomed.get(b"a").unwrap_err().kind(),
+            ErrorKind::KeyspaceDropped
+        );
+        assert!(engine.engine_stats().retained_run_bytes > 0);
         resume_tx.send(()).unwrap();
-        checkpoint.join().unwrap().unwrap();
+        let report = checkpoint.join().unwrap().unwrap();
+        assert_eq!(report.last_seq, ceiling);
+        assert_eq!(engine.keyspaces(), ["kept"]);
+        crate::test_support::wait_until(|| accounting() == baseline);
         let recovered = Engine::open(&dir, manual()).unwrap();
-        assert_eq!(recovered.keyspaces(), ["kept"]);
-        let r_kept = recovered.keyspace("kept").unwrap();
-        assert_eq!(r_kept.get(b"k").unwrap().as_deref(), Some(&b"kept"[..]));
-        assert_eq!(r_kept.get(b"k2").unwrap().as_deref(), Some(&b"kept2"[..]));
-        drop(r_kept);
+        assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
+        assert_eq!(every_keyspace(&recovered), expected);
+        let r_doomed = recovered.keyspace("doomed").unwrap();
+        let groups: Vec<_> = recovered.core.read_shared().keyspaces[&r_doomed.id()]
+            .levels
+            .checkpoint_runs()
+            .into_iter()
+            .map(|(level, flush, _)| (level, flush))
+            .collect();
+        assert_eq!(groups, [(0, 0), (0, 1), (0, 2)]);
+        drop(r_doomed);
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

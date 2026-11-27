@@ -1278,7 +1278,7 @@ impl Core {
     /// write from reading or publishing after this; a batch built outside the
     /// lock checks its keyspaces when it publishes. It does not wait for a
     /// flush or compaction in progress: each checks the keyspace under the
-    /// state lock when it publishes, and discards its runs if it is gone.
+    /// state lock when it publishes, and publishes no runs for it if gone.
     fn drop_keyspace(&self, name: &str) -> bool {
         if !self.read_shared().names.contains_key(name) {
             return false;
