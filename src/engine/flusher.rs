@@ -77,14 +77,14 @@ fn run(core: &Core) {
             progress.requested = false;
         }
         let serial = core.serialize_flush();
-        let part = core.read_partition();
-        if part.frozen.is_empty() {
+        let parts = core.read_all_partitions();
+        if parts.iter().all(|part| part.frozen.is_empty()) {
             continue;
         }
         let shared = core.read_shared();
-        let job = FlushJob::new(core, serial, &part, &shared);
+        let job = FlushJob::new(core, serial, &parts, &shared);
         drop(shared);
-        drop(part);
+        drop(parts);
         #[cfg(test)]
         if let Some(hook) = core.before_flush_build.lock().unwrap().take() {
             hook();

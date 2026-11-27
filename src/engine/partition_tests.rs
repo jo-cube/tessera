@@ -1,0 +1,891 @@
+//! Tests for partition keys, routing, cuts, atomic multi-partition visibility,
+//! session rules, and a randomized model-based oracle across K = 1, 4 and 8.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::{Barrier, mpsc};
+use std::time::Duration;
+
+fn custom_prefix_4(key: &[u8]) -> Option<usize> {
+    (key.len() >= 4).then_some(4)
+}
+
+fn custom_second_colon(key: &[u8]) -> Option<usize> {
+    let first = key.iter().position(|&b| b == b':')?;
+    let second = key[first + 1..].iter().position(|&b| b == b':')?;
+    Some(first + 1 + second)
+}
+
+fn custom_oversized(key: &[u8]) -> Option<usize> {
+    if key.starts_with(b"bad") {
+        Some(key.len() + 10)
+    } else {
+        key.iter().position(|&b| b == b':')
+    }
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tessera-part-{tag}-{}-{:032x}",
+        std::process::id(),
+        checkpoint::new_run_id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        self.0
+    }
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() >> 16) as usize % bound
+    }
+}
+
+/// Finds `count` distinct keys in `ks` that map to distinct partitions.
+fn distinct_partition_keys(
+    ks: &Keyspace,
+    count: usize,
+    make: impl Fn(usize) -> Vec<u8>,
+) -> Vec<(usize, Vec<u8>)> {
+    let mut found: Vec<(usize, Vec<u8>)> = Vec::new();
+    for i in 0..10_000 {
+        let key = make(i);
+        let p = ks.partition_of(&key);
+        if !found.iter().any(|(seen, _)| *seen == p) {
+            found.push((p, key));
+            if found.len() == count {
+                found.sort_by_key(|(p, _)| *p);
+                return found;
+            }
+        }
+    }
+    panic!("could not find {count} distinct partitions");
+}
+
+#[test]
+fn empty_partitions_hold_no_arena_chunks_and_memory_limit_clamps_k() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    assert_eq!(engine.core.partitions.len(), 8);
+    assert_eq!(engine.engine_stats().pool_in_use_bytes, 0);
+
+    // Writing to an unpartitioned keyspace uses only partition 0's single chunk.
+    let plain = engine.keyspace("plain").unwrap();
+    plain.put(b"k", b"v").unwrap();
+    assert_eq!(
+        engine.engine_stats().pool_in_use_bytes,
+        crate::chunk::CHUNK_BYTES
+    );
+
+    // Memory limit clamps automatic K to <= memory_limit / 4 MiB (min 1).
+    let tight = Options {
+        memory_limit: Some(2 << 20),
+        ..Options::default()
+    };
+    assert_eq!(tight.partition_count(), 1);
+    let eight_mib = Options {
+        memory_limit: Some(8 << 20),
+        ..Options::default()
+    };
+    assert!(eight_mib.partition_count() <= 2 && eight_mib.partition_count() >= 1);
+}
+
+#[test]
+fn short_keys_route_to_partition_zero_and_cross_keyspace_entity_batches_colocate() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(8),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let p8 = engine.keyspace_with("p8", PartitionKey::Prefix(8)).unwrap();
+    let until = engine
+        .keyspace_with("until", PartitionKey::Until(b':'))
+        .unwrap();
+    let custom = engine
+        .keyspace_with("custom", PartitionKey::Custom(custom_oversized))
+        .unwrap();
+    let state = engine
+        .keyspace_with("state", PartitionKey::Until(b':'))
+        .unwrap();
+    let win = engine
+        .keyspace_with("win", PartitionKey::Until(b':'))
+        .unwrap();
+
+    // Short / missing-delimiter / None / out-of-bounds lengths go to partition 0.
+    assert_eq!(p8.partition_of(b"short"), 0);
+    assert_eq!(until.partition_of(b"no-colon"), 0);
+    assert_eq!(custom.partition_of(b"no-colon"), 0);
+    assert_eq!(custom.partition_of(b"bad:key"), 0);
+
+    // Two keyspaces sharing the same partition key co-locate onto one partition.
+    for i in 0..32u32 {
+        let k1 = format!("user{i}:state");
+        let k2 = format!("user{i}:win:5");
+        assert_eq!(
+            state.partition_of(k1.as_bytes()),
+            win.partition_of(k2.as_bytes())
+        );
+        let mut batch = WriteBatch::new();
+        batch.put(&state, k1.as_bytes(), b"s");
+        batch.put(&win, k2.as_bytes(), b"w");
+        assert_eq!(batch.partitions().len(), 1);
+        engine.write(&batch).unwrap();
+    }
+    for i in 0..32u32 {
+        let k1 = format!("user{i}:state");
+        let k2 = format!("user{i}:win:5");
+        assert_eq!(
+            state.get(k1.as_bytes()).unwrap().as_deref(),
+            Some(&b"s"[..])
+        );
+        assert_eq!(win.get(k2.as_bytes()).unwrap().as_deref(), Some(&b"w"[..]));
+    }
+}
+
+#[test]
+fn session_rule_enforces_conflicts_reuses_fixed_rule_and_resets_on_reopen() {
+    let dir = temp_dir("session-rule");
+    let engine = Engine::open(
+        &dir,
+        Options {
+            partitions: Some(4),
+            background_compaction: None,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+
+    // Plain keyspace fixes "none"; keyspace_with must fail with InvalidInput.
+    let plain = engine.keyspace("plain").unwrap();
+    assert_eq!(
+        engine
+            .keyspace_with("plain", PartitionKey::WholeKey)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    plain.put(b"a", b"1").unwrap();
+
+    // Partitioned keyspace fixes its rule; matching keyspace_with and plain
+    // keyspace()/existing_keyspace() succeed and share the same routing.
+    let orders = engine
+        .keyspace_with("orders", PartitionKey::Until(b':'))
+        .unwrap();
+    let orders_same = engine
+        .keyspace_with("orders", PartitionKey::Until(b':'))
+        .unwrap();
+    let orders_plain = engine.keyspace("orders").unwrap();
+    let orders_existing = engine.existing_keyspace("orders").unwrap().unwrap();
+    assert_eq!(orders_plain.partition(), Some(PartitionKey::Until(b':')));
+    assert_eq!(orders_existing.partition(), Some(PartitionKey::Until(b':')));
+
+    // Conflicting rules return InvalidInput.
+    for conflict in [
+        PartitionKey::Prefix(4),
+        PartitionKey::Until(b'/'),
+        PartitionKey::WholeKey,
+        PartitionKey::Custom(custom_prefix_4),
+    ] {
+        assert_eq!(
+            engine.keyspace_with("orders", conflict).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    // Function-pointer rules compare by address.
+    let custom = engine
+        .keyspace_with("custom", PartitionKey::Custom(custom_prefix_4))
+        .unwrap();
+    assert!(
+        engine
+            .keyspace_with("custom", PartitionKey::Custom(custom_prefix_4))
+            .is_ok()
+    );
+    assert_eq!(
+        engine
+            .keyspace_with("custom", PartitionKey::Custom(custom_second_colon))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Handles opened via keyspace() / keyspace_with() read each other's writes.
+    orders.put(b"user42:order:1", b"open").unwrap();
+    assert_eq!(
+        orders_plain.get(b"user42:order:1").unwrap().as_deref(),
+        Some(&b"open"[..])
+    );
+    assert_eq!(
+        orders_same.get(b"user42:order:1").unwrap().as_deref(),
+        Some(&b"open"[..])
+    );
+    custom.put(b"abcd:1", b"v").unwrap();
+
+    // Dropping a keyspace clears the session rule for a fresh keyspace of the same name.
+    assert!(engine.drop_keyspace("custom").unwrap());
+    let custom_new = engine
+        .keyspace_with("custom", PartitionKey::WholeKey)
+        .unwrap();
+    custom_new.put(b"abcd:1", b"fresh").unwrap();
+
+    engine.checkpoint().unwrap();
+    drop((
+        plain,
+        orders,
+        orders_same,
+        orders_plain,
+        orders_existing,
+        custom,
+        custom_new,
+    ));
+    engine.close().unwrap();
+
+    // Reopen at a different K: rules are not persisted, so a new rule is accepted.
+    let reopened = Engine::open(
+        &dir,
+        Options {
+            partitions: Some(8),
+            background_compaction: None,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let orders_re = reopened
+        .keyspace_with("orders", PartitionKey::Prefix(6))
+        .unwrap();
+    assert_eq!(
+        orders_re.get(b"user42:order:1").unwrap().as_deref(),
+        Some(&b"open"[..])
+    );
+    orders_re.put(b"user42:order:2", b"shipped").unwrap();
+    assert_eq!(
+        orders_re.get(b"user42:order:2").unwrap().as_deref(),
+        Some(&b"shipped"[..])
+    );
+
+    // Calling existing_keyspace() first on a recovered keyspace fixes "none".
+    let plain_re = reopened.existing_keyspace("plain").unwrap().unwrap();
+    assert_eq!(plain_re.partition(), None);
+    assert_eq!(
+        reopened
+            .keyspace_with("plain", PartitionKey::Prefix(2))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(plain_re.get(b"a").unwrap().as_deref(), Some(&b"1"[..]));
+
+    drop((orders_re, plain_re));
+    reopened.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(4),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("items", PartitionKey::Until(b':'))
+        .unwrap();
+    let picked = distinct_partition_keys(&ks, 4, |i| format!("u{i}:a").into_bytes());
+    for (idx, (_, key)) in picked.iter().enumerate() {
+        ks.put(key, format!("v{idx}").as_bytes()).unwrap();
+    }
+    // Hold an exclusive write lock on partition 3 from another thread so any
+    // attempt to lock partition 3 would block.
+    let locked = Barrier::new(2);
+    let release = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let _held = engine.core.write_partition_at(picked[3].0);
+            locked.wait();
+            release.wait();
+        });
+        locked.wait();
+
+        // A prefix scan whose prefix holds a complete partition key for
+        // partition 0 reads only partition 0 and never blocks on partition 3.
+        let prefix0 = {
+            let k = &picked[0].1;
+            let colon = k.iter().position(|&b| b == b':').unwrap();
+            &k[..=colon]
+        };
+        let mut reader = engine.reader();
+        let mut scan = reader.prefix(&ks, prefix0);
+        let mut rows = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            rows.push((k.to_vec(), v.to_vec()));
+        }
+        drop(scan);
+        assert_eq!(rows, vec![(picked[0].1.clone(), b"v0".to_vec())]);
+
+        // multi_get touching only partitions 0 and 1 never blocks on partition 3.
+        let values = reader
+            .multi_get(&ks, &[picked[1].1.as_slice(), picked[0].1.as_slice()])
+            .unwrap();
+        assert_eq!(&*values, &[Some(&b"v1"[..]), Some(&b"v0"[..])]);
+        drop(values);
+
+        release.wait();
+        holder.join().unwrap();
+    });
+}
+
+#[test]
+fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(4),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("acct", PartitionKey::Until(b':'))
+        .unwrap();
+    let picked = distinct_partition_keys(&ks, 3, |i| format!("acct{i}:bal").into_bytes());
+    let k1 = &picked[0].1;
+    let k2 = &picked[1].1;
+    let k3 = &picked[2].1;
+    ks.put(k1, b"100").unwrap();
+    ks.put(k2, b"100").unwrap();
+    ks.put(k3, b"untouched").unwrap();
+
+    let paused = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (p, r) = (Arc::clone(&paused), Arc::clone(&release));
+    *engine.core.after_multi_batch_partition.lock().unwrap() = Some(Arc::new(move || {
+        p.wait();
+        r.wait();
+    }));
+
+    let mut batch = WriteBatch::new();
+    batch.put(&ks, k1, b"50");
+    batch.put(&ks, k2, b"150");
+    assert_eq!(batch.partitions().len(), 2);
+
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| engine.write(&batch).unwrap());
+        paused.wait();
+
+        // While paused between partition 0 and partition 1, an untouched
+        // partition remains immediately readable.
+        assert_eq!(ks.get(k3).unwrap().as_deref(), Some(&b"untouched"[..]));
+
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let (mg_tx, mg_rx) = mpsc::channel();
+        let (g1_tx, g1_rx) = mpsc::channel();
+        let (g2_tx, g2_rx) = mpsc::channel();
+
+        let (engine_ref, ks_ref) = (&engine, &ks);
+        let snap_t = scope.spawn(move || {
+            let snap = engine_ref.snapshot();
+            let mut r = snap.reader();
+            let a = r.get(ks_ref, k1).unwrap().map(<[u8]>::to_vec);
+            let b = r.get(ks_ref, k2).unwrap().map(<[u8]>::to_vec);
+            snap_tx.send((a, b)).unwrap();
+        });
+        let mg_t = scope.spawn(move || {
+            let mut r = engine_ref.reader();
+            let vals = r
+                .multi_get(ks_ref, &[k1.as_slice(), k2.as_slice()])
+                .unwrap();
+            mg_tx
+                .send((vals[0].map(<[u8]>::to_vec), vals[1].map(<[u8]>::to_vec)))
+                .unwrap();
+        });
+        let g1_t = scope.spawn(move || g1_tx.send(ks_ref.get(k1).unwrap()).unwrap());
+        let g2_t = scope.spawn(move || g2_tx.send(ks_ref.get(k2).unwrap()).unwrap());
+
+        // Wait until readers are actually queued behind the locked partitions.
+        crate::test_support::wait_until(|| {
+            engine
+                .core
+                .partition_at(picked[0].0)
+                .state
+                .try_read()
+                .is_err()
+                && engine
+                    .core
+                    .partition_at(picked[1].0)
+                    .state
+                    .try_read()
+                    .is_err()
+        });
+        assert!(snap_rx.try_recv().is_err());
+        assert!(mg_rx.try_recv().is_err());
+        assert!(g1_rx.try_recv().is_err());
+        assert!(g2_rx.try_recv().is_err());
+
+        release.wait();
+        writer.join().unwrap();
+
+        let expected = (Some(b"50".to_vec()), Some(b"150".to_vec()));
+        assert_eq!(
+            snap_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            mg_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            g1_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected.0
+        );
+        assert_eq!(
+            g2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected.1
+        );
+        snap_t.join().unwrap();
+        mg_t.join().unwrap();
+        g1_t.join().unwrap();
+        g2_t.join().unwrap();
+    });
+
+    // A rejected multi-partition batch (dropped keyspace) consumes no sequences
+    // and exposes no partial writes.
+    let drop_ks = engine.keyspace_with("tmp", PartitionKey::WholeKey).unwrap();
+    let before_seq = engine.engine_stats().last_seq;
+    assert!(engine.drop_keyspace("tmp").unwrap());
+    let mut failing = WriteBatch::new();
+    failing.put(&ks, k1, b"999");
+    failing.put(&drop_ks, b"x", b"y");
+    failing.put(&ks, k2, b"999");
+    assert_eq!(
+        engine.write(&failing).unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    assert_eq!(engine.engine_stats().last_seq, before_seq);
+    assert_eq!(ks.get(k1).unwrap().as_deref(), Some(&b"50"[..]));
+    assert_eq!(ks.get(k2).unwrap().as_deref(), Some(&b"150"[..]));
+}
+
+/// Independent BTreeMap oracle for one keyspace (live keys only).
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn check_reader_against_model(
+    reader: &mut Reader<'_>,
+    ks: &Keyspace,
+    model: &Model,
+    keys: &[Vec<u8>],
+    prefixes: &[Vec<u8>],
+    rng: &mut Rng,
+) {
+    // Point gets
+    for _ in 0..8 {
+        let key = &keys[rng.below(keys.len())];
+        assert_eq!(
+            reader.get(ks, key).unwrap(),
+            model.get(key).map(Vec::as_slice)
+        );
+    }
+    // multi_get (unsorted, duplicates, misses)
+    let probe_count = 1 + rng.below(10);
+    let probes: Vec<&[u8]> = (0..probe_count)
+        .map(|_| keys[rng.below(keys.len())].as_slice())
+        .collect();
+    let got = reader.multi_get(ks, &probes).unwrap();
+    let expected: Vec<Option<&[u8]>> = probes
+        .iter()
+        .map(|k| model.get(*k).map(Vec::as_slice))
+        .collect();
+    assert_eq!(&*got, &expected[..]);
+    drop(got);
+
+    // Prefix scans (both full-partition-key prefixes and short/empty prefixes)
+    for prefix in prefixes {
+        let mut scan = reader.prefix(ks, prefix);
+        let mut actual = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            actual.push((k.to_vec(), v.to_vec()));
+        }
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = model
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(actual, expected, "prefix scan mismatch for {prefix:?}");
+    }
+
+    // Range scan with random bounds
+    let lo_key = &keys[rng.below(keys.len())];
+    let hi_key = &keys[rng.below(keys.len())];
+    let start = match rng.below(3) {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(lo_key.as_slice()),
+        _ => Bound::Excluded(lo_key.as_slice()),
+    };
+    let end = match rng.below(3) {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(hi_key.as_slice()),
+        _ => Bound::Excluded(hi_key.as_slice()),
+    };
+    let mut scan = reader.range(ks, (start, end));
+    let mut actual = Vec::new();
+    while let Some((k, v)) = scan.next().unwrap() {
+        actual.push((k.to_vec(), v.to_vec()));
+    }
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = model
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.as_slice();
+            let above = match start {
+                Bound::Unbounded => true,
+                Bound::Included(s) => k >= s,
+                Bound::Excluded(s) => k > s,
+            };
+            let below = match end {
+                Bound::Unbounded => true,
+                Bound::Included(e) => k <= e,
+                Bound::Excluded(e) => k < e,
+            };
+            above && below
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(actual, expected, "range scan mismatch");
+}
+
+fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut keys = Vec::new();
+    let mut prefixes = vec![Vec::new()];
+    match rule {
+        None | Some(PartitionKey::WholeKey) => {
+            for g in 0..8u8 {
+                for s in 0..5u8 {
+                    keys.push(format!("g{g}:k{s}").into_bytes());
+                }
+            }
+            keys.push(b"short".to_vec());
+            prefixes.extend([
+                b"g0:".to_vec(),
+                b"g3".to_vec(),
+                b"g7:k2".to_vec(),
+                b"z".to_vec(),
+            ]);
+        }
+        Some(PartitionKey::Prefix(n)) => {
+            for g in 0..8u8 {
+                let p = format!("p{g:03}");
+                assert_eq!(p.len(), n);
+                prefixes.push(p.as_bytes().to_vec());
+                for s in 0..5u8 {
+                    keys.push(format!("{p}:item{s}").into_bytes());
+                }
+            }
+            // Include keys shorter than n to exercise partition-0 fallback.
+            keys.extend([b"a".to_vec(), b"ab".to_vec(), b"p00".to_vec()]);
+            prefixes.extend([b"p0".to_vec(), b"p002:item".to_vec(), b"a".to_vec()]);
+        }
+        Some(PartitionKey::Until(b':')) => {
+            for g in 0..8u8 {
+                prefixes.push(format!("u{g}:").into_bytes());
+                for s in 0..5u8 {
+                    keys.push(format!("u{g}:k{s}").into_bytes());
+                }
+            }
+            keys.extend([
+                b"nodelim1".to_vec(),
+                b"nodelim2".to_vec(),
+                b":leading".to_vec(),
+            ]);
+            prefixes.extend([
+                b"u".to_vec(),
+                b"u2:k".to_vec(),
+                b":".to_vec(),
+                b"no".to_vec(),
+            ]);
+        }
+        Some(PartitionKey::Custom(_)) => {
+            for t in 0..4u8 {
+                for u in 0..3u8 {
+                    prefixes.push(format!("t{t}:u{u}:").into_bytes());
+                    for s in 0..3u8 {
+                        keys.push(format!("t{t}:u{u}:r{s}").into_bytes());
+                    }
+                }
+            }
+            keys.extend([b"t0:onlyone".to_vec(), b"none".to_vec()]);
+            prefixes.extend([b"t1:".to_vec(), b"t2:u1:r".to_vec()]);
+        }
+        _ => unreachable!(),
+    }
+    (keys, prefixes)
+}
+
+fn open_rule(engine: &Engine, name: &str, rule: Option<PartitionKey>) -> Keyspace {
+    match rule {
+        None => engine.keyspace(name).unwrap(),
+        Some(key) => engine.keyspace_with(name, key).unwrap(),
+    }
+}
+
+fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: u64) {
+    let dir = temp_dir(&format!("oracle-k{k}-{seed}"));
+    let mut rng = Rng(seed);
+    let (keys, prefixes) = oracle_keys_and_prefixes(rule);
+
+    let opts = |parts: usize| Options {
+        memtable_size: 4 << 10,
+        target_run_len: 1 << 10,
+        level_ratio: 2,
+        background_compaction: None,
+        partitions: Some(parts),
+        ..Options::default()
+    };
+
+    let mut engine = Engine::open(&dir, opts(k)).unwrap();
+    let mut main_ks = open_rule(&engine, "main", rule);
+    let mut aux_ks = open_rule(&engine, "aux", rule);
+    let mut ephem_ks = Some(open_rule(&engine, "ephem", rule));
+
+    let mut main_model = Model::new();
+    let mut aux_model = Model::new();
+    let mut ephem_model = Model::new();
+    let mut snapshots: Vec<(Snapshot, Model, Model)> = Vec::new();
+    let mut step = 0usize;
+
+    for op in 0..160 {
+        step += 1;
+        match rng.below(100) {
+            0..=34 => {
+                // Single put
+                let key = &keys[rng.below(keys.len())];
+                let val = format!("v-{step}-{}", rng.next() % 1000).into_bytes();
+                let target_aux = rng.below(4) == 0;
+                if target_aux {
+                    aux_ks.put(key, &val).unwrap();
+                    aux_model.insert(key.clone(), val);
+                } else {
+                    main_ks.put(key, &val).unwrap();
+                    main_model.insert(key.clone(), val);
+                }
+            }
+            35..=49 => {
+                // Single delete
+                let key = &keys[rng.below(keys.len())];
+                main_ks.delete(key).unwrap();
+                main_model.remove(key);
+            }
+            50..=64 => {
+                // Single-partition cross-keyspace batch (same key in main & aux)
+                let key = &keys[rng.below(keys.len())];
+                let mut batch = WriteBatch::new();
+                let v1 = format!("sb1-{step}").into_bytes();
+                let v2 = format!("sb2-{step}").into_bytes();
+                batch.put(&main_ks, key, &v1);
+                if rng.below(2) == 0 {
+                    batch.put(&aux_ks, key, &v2);
+                    aux_model.insert(key.clone(), v2);
+                } else {
+                    batch.delete(&aux_ks, key);
+                    aux_model.remove(key);
+                }
+                main_model.insert(key.clone(), v1);
+                assert_eq!(batch.partitions().len(), 1);
+                engine.write(&batch).unwrap();
+            }
+            65..=79 => {
+                // Multi-partition batch (mixed puts/deletes across random keys & keyspaces)
+                let mut batch = WriteBatch::new();
+                let count = 2 + rng.below(6);
+                for j in 0..count {
+                    let key = &keys[rng.below(keys.len())];
+                    let use_aux = rng.below(3) == 0;
+                    let is_del = rng.below(4) == 0;
+                    if is_del {
+                        if use_aux {
+                            batch.delete(&aux_ks, key);
+                            aux_model.remove(key);
+                        } else {
+                            batch.delete(&main_ks, key);
+                            main_model.remove(key);
+                        }
+                    } else {
+                        let val = format!("mb-{step}-{j}").into_bytes();
+                        if use_aux {
+                            batch.put(&aux_ks, key, &val);
+                            aux_model.insert(key.clone(), val);
+                        } else {
+                            batch.put(&main_ks, key, &val);
+                            main_model.insert(key.clone(), val);
+                        }
+                    }
+                }
+                if let Some(ephem) = &ephem_ks {
+                    let key = &keys[rng.below(keys.len())];
+                    let val = format!("ep-{step}").into_bytes();
+                    batch.put(ephem, key, &val);
+                    ephem_model.insert(key.clone(), val);
+                }
+                engine.write(&batch).unwrap();
+            }
+            80..=84 => {
+                // Snapshot
+                if snapshots.len() < 4 {
+                    snapshots.push((engine.snapshot(), main_model.clone(), aux_model.clone()));
+                }
+            }
+            85..=89 => {
+                // Flush
+                engine.flush().unwrap();
+            }
+            90..=93 => {
+                // Compact
+                let mut ws = MergeWorkspace::new();
+                let _ = engine.compact(&mut ws).unwrap();
+            }
+            94..=96 => {
+                // Drop and recreate ephemeral keyspace
+                if let Some(old) = ephem_ks.take() {
+                    assert!(engine.drop_keyspace("ephem").unwrap());
+                    assert_eq!(
+                        old.get(&keys[0]).unwrap_err().kind(),
+                        ErrorKind::KeyspaceDropped
+                    );
+                    ephem_model.clear();
+                } else {
+                    ephem_ks = Some(open_rule(&engine, "ephem", rule));
+                }
+            }
+            _ => {
+                // Checkpoint and reopen at a different K
+                engine.checkpoint().unwrap();
+                // Verify held snapshots before closing.
+                for (snap, mm, am) in snapshots.drain(..) {
+                    let mut r = snap.reader();
+                    check_reader_against_model(&mut r, &main_ks, &mm, &keys, &prefixes, &mut rng);
+                    check_reader_against_model(&mut r, &aux_ks, &am, &keys, &prefixes, &mut rng);
+                }
+                drop((main_ks, aux_ks, ephem_ks.take()));
+                engine.close().unwrap();
+
+                let next_k = if op % 2 == 0 { reopen_k } else { k };
+                engine = Engine::open(&dir, opts(next_k)).unwrap();
+                main_ks = open_rule(&engine, "main", rule);
+                aux_ks = open_rule(&engine, "aux", rule);
+                if engine.keyspaces().iter().any(|n| n == "ephem") {
+                    ephem_ks = Some(open_rule(&engine, "ephem", rule));
+                }
+            }
+        }
+
+        // Verify latest-state reader periodically.
+        if op % 5 == 0 {
+            let mut reader = engine.reader();
+            check_reader_against_model(
+                &mut reader,
+                &main_ks,
+                &main_model,
+                &keys,
+                &prefixes,
+                &mut rng,
+            );
+            check_reader_against_model(
+                &mut reader,
+                &aux_ks,
+                &aux_model,
+                &keys,
+                &prefixes,
+                &mut rng,
+            );
+            if let Some(ephem) = &ephem_ks {
+                check_reader_against_model(
+                    &mut reader,
+                    ephem,
+                    &ephem_model,
+                    &keys,
+                    &prefixes,
+                    &mut rng,
+                );
+            }
+        }
+    }
+
+    // Final verification of latest state, snapshots, flush, compaction and reopen.
+    for (snap, mm, am) in snapshots.drain(..) {
+        let mut r = snap.reader();
+        check_reader_against_model(&mut r, &main_ks, &mm, &keys, &prefixes, &mut rng);
+        check_reader_against_model(&mut r, &aux_ks, &am, &keys, &prefixes, &mut rng);
+    }
+    engine.flush().unwrap();
+    let mut ws = MergeWorkspace::new();
+    while engine.compact(&mut ws).unwrap().is_some() {}
+    {
+        let mut reader = engine.reader();
+        check_reader_against_model(
+            &mut reader,
+            &main_ks,
+            &main_model,
+            &keys,
+            &prefixes,
+            &mut rng,
+        );
+        check_reader_against_model(&mut reader, &aux_ks, &aux_model, &keys, &prefixes, &mut rng);
+    }
+    engine.checkpoint().unwrap();
+    drop((main_ks, aux_ks, ephem_ks));
+    engine.close().unwrap();
+
+    let final_engine = Engine::open(&dir, opts(reopen_k)).unwrap();
+    // Reopen with a different rule too (WholeKey) and verify full recovery.
+    let final_main = final_engine
+        .keyspace_with("main", PartitionKey::WholeKey)
+        .unwrap();
+    let final_aux = final_engine.keyspace("aux").unwrap();
+    let mut reader = final_engine.reader();
+    check_reader_against_model(
+        &mut reader,
+        &final_main,
+        &main_model,
+        &keys,
+        &prefixes,
+        &mut rng,
+    );
+    check_reader_against_model(
+        &mut reader,
+        &final_aux,
+        &aux_model,
+        &keys,
+        &prefixes,
+        &mut rng,
+    );
+    drop((reader, final_main, final_aux));
+    final_engine.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn model_oracle_matches_across_partition_counts_and_rules() {
+    let rules = [
+        None,
+        Some(PartitionKey::Prefix(4)),
+        Some(PartitionKey::Until(b':')),
+        Some(PartitionKey::WholeKey),
+        Some(PartitionKey::Custom(custom_second_colon)),
+    ];
+    for &(k, reopen_k) in &[(1, 4), (4, 8), (8, 1)] {
+        for (idx, &rule) in rules.iter().enumerate() {
+            let seed = ((k as u64) << 16) ^ (((idx as u64) + 1) * 0x9e37_79b9);
+            run_oracle_case(k, reopen_k, rule, seed);
+        }
+    }
+}

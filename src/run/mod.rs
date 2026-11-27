@@ -117,6 +117,7 @@ pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate};
 #[cfg(test)]
 pub(crate) use compact::{compact_erasing, compact_with};
 pub(crate) use filter::MAX_FILTER_BYTES;
+pub(crate) use filter::hash as key_hash;
 pub(crate) use group::RunList;
 #[cfg(test)]
 pub(crate) use logical::latest_in;

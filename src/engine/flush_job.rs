@@ -11,9 +11,11 @@ use super::*;
 pub(super) struct FlushJob<'e> {
     pub(super) engine: &'e Core,
     pub(super) _serial: LockGuard<MutexGuard<'e, ()>>,
-    /// Oldest first: a prefix of the partition's frozen tables, since only
-    /// flushes, one at a time, add or remove them.
+    /// Frozen tables taken from every partition, oldest first within each
+    /// partition. Keys across partitions are disjoint.
     pub(super) tables: Vec<Arc<FrozenMemtable>>,
+    /// Number of oldest frozen tables taken from each partition.
+    pub(super) per_part: Box<[usize]>,
     /// The keyspaces live when the flush began, sorted by prefix, and where
     /// to split each one's runs, from its level 1 then. Level 1 may change
     /// before the flush publishes; level 0 allows any overlap, so stale cuts
@@ -23,37 +25,44 @@ pub(super) struct FlushJob<'e> {
 }
 
 impl<'e> FlushJob<'e> {
-    /// A flush of every frozen table in `part`, holding `serial`.
-    pub(super) fn new(
+    /// A flush of every frozen table across `parts`, holding `serial`.
+    pub(super) fn new<G: std::ops::Deref<Target = PartState>>(
         engine: &'e Core,
         serial: LockGuard<MutexGuard<'e, ()>>,
-        part: &PartState,
+        parts: &[G],
         shared: &SharedState,
     ) -> Self {
-        Self::with_cuts(engine, serial, part, shared, false)
+        Self::with_cuts(engine, serial, parts, shared, false)
     }
 
     /// A quiet tail flush aligned to pending level-0 slice boundaries.
-    pub(super) fn new_quiet(
+    pub(super) fn new_quiet<G: std::ops::Deref<Target = PartState>>(
         engine: &'e Core,
         serial: LockGuard<MutexGuard<'e, ()>>,
-        part: &PartState,
+        parts: &[G],
         shared: &SharedState,
     ) -> Self {
-        Self::with_cuts(engine, serial, part, shared, true)
+        Self::with_cuts(engine, serial, parts, shared, true)
     }
 
-    fn with_cuts(
+    fn with_cuts<G: std::ops::Deref<Target = PartState>>(
         engine: &'e Core,
         serial: LockGuard<MutexGuard<'e, ()>>,
-        part: &PartState,
+        parts: &[G],
         shared: &SharedState,
         quiet: bool,
     ) -> Self {
+        let mut tables = Vec::new();
+        let mut per_part = Vec::with_capacity(parts.len());
+        for part in parts {
+            per_part.push(part.frozen.len());
+            tables.extend(part.frozen.iter().cloned());
+        }
         Self {
             engine,
             _serial: serial,
-            tables: part.frozen.clone(),
+            tables,
+            per_part: per_part.into_boxed_slice(),
             spaces: shared.flush_spaces(engine.target_run_len, quiet),
         }
     }
@@ -149,21 +158,21 @@ impl BuiltFlush<'_> {
     /// Publishes the runs and removes the frozen tables in one step.
     ///
     pub(super) fn publish(self) -> FlushReport {
-        self.publish_inner(true).0
+        self.publish_inner(true, false).0
     }
 
     /// Publishes a quiet tail flush run by the compaction worker itself,
     /// without queuing an ordinary compaction request ahead of its settle.
     pub(super) fn publish_quiet(self) -> FlushReport {
-        self.publish_inner(false).0
+        self.publish_inner(false, false).0
     }
 
     /// The checkpoint keeps the exact outputs even if compaction replaces them.
     pub(super) fn publish_kept(self) -> (FlushReport, Vec<Kept>) {
-        self.publish_inner(true)
+        self.publish_inner(true, true)
     }
 
-    fn publish_inner(self, notify_compaction: bool) -> (FlushReport, Vec<Kept>) {
+    fn publish_inner(self, notify_compaction: bool, keep: bool) -> (FlushReport, Vec<Kept>) {
         let Self {
             job,
             spaces,
@@ -180,17 +189,21 @@ impl BuiltFlush<'_> {
         };
         #[cfg(feature = "diagnostics")]
         let raw: usize = runs().map(Run::raw_len).sum();
-        let mut part = job.engine.write_partition();
+        let mut parts = job.engine.write_all_partitions();
         let mut shared = job.engine.write_shared();
-        let flushed = job.tables.len();
-        assert!(
-            part.frozen[..flushed]
-                .iter()
-                .zip(&job.tables)
-                .all(|(held, flushed)| Arc::ptr_eq(held, flushed)),
-            "a flush's tables are the oldest frozen ones"
-        );
-        let mut kept = Vec::with_capacity(spaces.len());
+        let mut offset = 0usize;
+        for (part, &count) in parts.iter().zip(&job.per_part) {
+            assert!(
+                part.frozen[..count]
+                    .iter()
+                    .zip(&job.tables[offset..offset + count])
+                    .all(|(held, flushed)| Arc::ptr_eq(held, flushed)),
+                "a flush's tables are the oldest frozen ones"
+            );
+            offset += count;
+        }
+        let mut published_ids = Vec::with_capacity(spaces.len());
+        let mut kept = Vec::new();
         for (keyspace, space) in spaces {
             // Dropping a keyspace waits for flushes, so this holds; a
             // keyspace dropped before the flush began is not among them.
@@ -201,15 +214,18 @@ impl BuiltFlush<'_> {
             let flush = target.levels.next_flush();
             target.levels.push_flush(&runs, space.logical);
             target.runs.extend(runs.iter().cloned());
-            kept.push(Kept {
-                keyspace,
-                flush,
-                runs,
-            });
+            published_ids.push(keyspace);
+            if keep {
+                kept.push(Kept {
+                    keyspace,
+                    flush,
+                    runs,
+                });
+            }
         }
-        if !kept.is_empty() {
+        if !published_ids.is_empty() {
             shared.published(
-                kept.iter().map(|space| space.keyspace),
+                published_ids,
                 &job.engine.level0_flushes,
                 &job.engine.dir_version,
             );
@@ -219,40 +235,46 @@ impl BuiltFlush<'_> {
         shared.flushes += 1;
         shared.flushed_bytes += report.run_bytes as u64;
         shared.flush_totals.add(report);
-        for table in part.frozen.drain(..flushed).collect::<Vec<_>>() {
-            // This and the job's are the engine's references, and snapshots
-            // are taken only under the lock, so any other is a snapshot's,
-            // which keeps the whole table. Otherwise only views of it can
-            // remain, which share its family, so this follows all of them.
-            let charged = table.memory().charged;
-            let held = if Arc::strong_count(&table) > 2 {
-                charged
-            } else {
-                table.held_by_snapshots()
-            };
-            shared.retire(table.family() as Weak<dyn Send + Sync>, held, None);
-            // `job` frees the table after the lock is released; until then
-            // the rest of its charge is counted through the table itself.
-            if held < charged {
-                shared.retire(
-                    Arc::downgrade(&table) as Weak<dyn Send + Sync>,
-                    charged - held,
-                    None,
-                );
+        for (slot, (part, &count)) in parts.iter_mut().zip(&job.per_part).enumerate() {
+            if count == 0 {
+                continue;
             }
+            for table in part.frozen.drain(..count).collect::<Vec<_>>() {
+                // This and the job's are the engine's references, and snapshots
+                // are taken only under the lock, so any other is a snapshot's,
+                // which keeps the whole table. Otherwise only views of it can
+                // remain, which share its family, so this follows all of them.
+                let charged = table.memory().charged;
+                let held = if Arc::strong_count(&table) > 2 {
+                    charged
+                } else {
+                    table.held_by_snapshots()
+                };
+                shared.retire(table.family() as Weak<dyn Send + Sync>, held, None);
+                // `job` frees the table after the lock is released; until then
+                // the rest of its charge is counted through the table itself.
+                if held < charged {
+                    shared.retire(
+                        Arc::downgrade(&table) as Weak<dyn Send + Sync>,
+                        charged - held,
+                        None,
+                    );
+                }
+            }
+            job.engine.sync_memtable_charged(slot, part);
         }
         drop(charge);
         if notify_compaction {
             // Requested under the lock, as flushes and admission do, so that a
             // reader who sees the run also sees the compaction request.
             job.engine.notify_worker();
-        } else if !part.frozen.is_empty() {
+        } else if parts.iter().any(|p| !p.frozen.is_empty()) {
             job.engine.flush_signal.request();
         }
         // Unless a snapshot holds them, `job` has the last references, so the
         // tables are freed after this releases the locks.
         drop(shared);
-        drop(part);
+        drop(parts);
         #[cfg(test)]
         if let Some(hook) = job.engine.after_flush_publish.lock().unwrap().take() {
             hook();

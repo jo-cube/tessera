@@ -135,8 +135,8 @@ mod run;
 
 pub use engine::{
     Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceStats, MAX_KEY_LEN,
-    MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN, MultiGet, Options, Reader, Result,
-    Scan, Snapshot, Stats, WriteBatch,
+    MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN, MultiGet, Options, PartitionKey,
+    Reader, Result, Scan, Snapshot, Stats, WriteBatch,
 };
 
 #[cfg(feature = "diagnostics")]

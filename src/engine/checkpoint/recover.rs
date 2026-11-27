@@ -1,8 +1,10 @@
 //! Opening and validating a committed checkpoint.
 
 use super::*;
+use crate::engine::SessionRule;
 use crate::engine::directory::RunDirectory;
 use crate::run::{MergeCursor, MergeWorkspace, ReadError};
+use std::sync::atomic::Ordering;
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
@@ -25,7 +27,7 @@ pub(in crate::engine) fn recover(
             });
         }
     }
-    let mut loaded = load(dir)?;
+    let mut loaded = load(dir, options.partition_count() + 1)?;
     let metadata = loaded.metadata.take();
     Ok(Some((loaded.into_core(options), metadata)))
 }
@@ -70,20 +72,28 @@ impl Loaded {
         }
         let core = Core::with_pool(options, self.pool);
         {
-            let mut part = core.write_partition();
-            part.last_seq = self.ceiling;
-            part.active = crate::memtable::Memtable::in_pool_slot(
-                options.memtable_size,
-                Some(self.ceiling),
-                &core.chunks,
-                core.partition().slot,
-            );
+            core.last_seq.store(self.ceiling, Ordering::Release);
+            let mut parts = core.write_all_partitions();
+            for (slot, part) in parts.iter_mut().enumerate() {
+                part.last_seq = self.ceiling;
+                part.active = crate::memtable::Memtable::in_pool_slot(
+                    options.memtable_size,
+                    Some(self.ceiling),
+                    &core.chunks,
+                    slot,
+                );
+                core.sync_memtable_charged(slot, part);
+            }
             let mut state = core.write_shared();
             state.next_keyspace = self.next_keyspace;
             for keyspace in self.keyspaces {
                 let name: Arc<str> = Arc::from(keyspace.name);
-                let mut space =
-                    KeyspaceState::new(keyspace.id, Arc::clone(&name), options.level_ratio);
+                let mut space = KeyspaceState::new(
+                    keyspace.id,
+                    Arc::clone(&name),
+                    options.level_ratio,
+                    SessionRule::Unset,
+                );
                 space.runs = keyspace
                     .runs
                     .iter()
@@ -197,9 +207,9 @@ pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manife
 }
 
 /// Reads and checks exactly CURRENT's generation under LOCK.
-pub(super) fn load(dir: &Path) -> Result<Loaded, OpenError> {
+pub(super) fn load(dir: &Path, pool_slots: usize) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let pool = ChunkPool::with_slots(RESERVE_BYTES, 2);
+    let pool = ChunkPool::with_slots(RESERVE_BYTES, pool_slots);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;

@@ -10,8 +10,11 @@ use std::sync::LazyLock;
 /// The engine's state at one moment: what a [`Snapshot`] holds, and what a
 /// latest-state scan pins for its life.
 pub(super) struct View {
-    /// Newest first.
+    /// Newest first within each partition.
     pub(super) tables: Vec<Arc<FrozenMemtable>>,
+    /// Per-partition slices into `tables` for full-engine snapshots; `None` for
+    /// single-partition views whose `tables` belong to one partition.
+    pub(super) part_ranges: Option<Box<[ops::Range<usize>]>>,
     /// The directory of every keyspace live at that moment.
     pub(super) directories: Directories,
     #[cfg(test)]
@@ -30,6 +33,13 @@ enum Visible<'v> {
 }
 
 impl View {
+    pub(super) fn tables_for(&self, partition: usize) -> &[Arc<FrozenMemtable>] {
+        match &self.part_ranges {
+            Some(ranges) => &self.tables[ranges[partition].clone()],
+            None => &self.tables,
+        }
+    }
+
     fn visible(&self, keyspace: u32) -> Visible<'_> {
         match keyspaces::directory_of(&self.directories, keyspace) {
             Some(directory) => Visible::Live(directory),
@@ -50,18 +60,30 @@ impl View {
         let Visible::Live(runs) = self.visible(keyspace) else {
             return Ok(None);
         };
-        self.get_in(KeyPrefix::new(keyspace), runs, key, logical)
+        self.get_in_tables(&self.tables, KeyPrefix::new(keyspace), runs, key, logical)
     }
 
     fn get_in<'r>(
         &'r self,
+        partition: usize,
+        prefix: KeyPrefix,
+        runs: &'r RunDirectory,
+        key: &[u8],
+        logical: &'r mut LogicalWorkspace,
+    ) -> Result<Option<LiveValue<'r>>, ReadError> {
+        self.get_in_tables(self.tables_for(partition), prefix, runs, key, logical)
+    }
+
+    fn get_in_tables<'r>(
+        &'r self,
+        tables: &'r [Arc<FrozenMemtable>],
         prefix: KeyPrefix,
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
-        let in_memory = self.tables.iter().find_map(|table| table.get_in(stored));
+        let in_memory = tables.iter().find_map(|table| table.get_in(stored));
         resolve(in_memory, runs, key, logical)
     }
 
@@ -408,6 +430,7 @@ impl<'a> Reader<'a> {
                 shared
                     .core
                     .get(
+                        keyspace.partition_of(key),
                         keyspace.id(),
                         keyspace.live(),
                         key,
@@ -422,7 +445,13 @@ impl<'a> Reader<'a> {
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live(runs) => Ok(snapshot
                         .view
-                        .get_in(KeyPrefix::new(keyspace.id()), runs, key, logical)?
+                        .get_in(
+                            keyspace.partition_of(key),
+                            KeyPrefix::new(keyspace.id()),
+                            runs,
+                            key,
+                            logical,
+                        )?
                         .map(|found| found.value)),
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
@@ -472,6 +501,7 @@ impl<'a> Reader<'a> {
                     .multi_get(
                         keyspace.id(),
                         keyspace.live(),
+                        keyspace.partition(),
                         &resolved.keys,
                         dir_cache,
                         multi,
@@ -485,7 +515,8 @@ impl<'a> Reader<'a> {
                         let resolved = ResolvedKeys::new(keys, spare_keys);
                         multi.lookup_view(
                             &resolved.keys,
-                            &snapshot.view.tables,
+                            &snapshot.view,
+                            keyspace.partition(),
                             KeyPrefix::new(keyspace.id()),
                             runs,
                         )?;
@@ -555,26 +586,40 @@ impl<'a> Reader<'a> {
             upper,
             ..
         } = buffers;
+        let prefix_bytes = match bounds {
+            Bounds::Prefix(prefix) => Some(prefix),
+            Bounds::Range(..) => None,
+        };
+        let single_part = keyspace.scan_partition(prefix_bytes);
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
                 own(shared.id, keyspace)?;
-                let view = pinned.insert(shared.core.snapshot());
+                let view = match single_part {
+                    Some(p) => pinned.insert(shared.core.snapshot_partition(p)),
+                    None => pinned.insert(shared.core.snapshot()),
+                };
                 match view.visible(keyspace.id()) {
-                    Visible::Live(runs) => Ok(Some((&*view, runs))),
+                    Visible::Live(runs) => Ok(Some((&view.tables[..], runs))),
                     _ => Err(Error::keyspace_dropped(keyspace.name())),
                 }
             }),
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
-                    Visible::Live(runs) => Ok(Some((&*snapshot.view, runs))),
+                    Visible::Live(runs) => {
+                        let tables = match single_part {
+                            Some(p) => snapshot.view.tables_for(p),
+                            None => &snapshot.view.tables[..],
+                        };
+                        Ok(Some((tables, runs)))
+                    }
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
                 }
             }),
         };
         match view {
-            Ok(Some((view, runs))) => Scan::new(&view.tables, runs, limit, logical, scan_tables),
+            Ok(Some((tables, runs))) => Scan::new(tables, runs, limit, logical, scan_tables),
             Ok(None) => Scan::new(&[], &EMPTY, limit, logical, scan_tables),
             Err(error) => {
                 let mut scan = Scan::new(&[], &EMPTY, limit, logical, scan_tables);

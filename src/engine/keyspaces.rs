@@ -10,6 +10,86 @@
 
 use super::*;
 
+/// How a keyspace extracts the bytes that route keys across memtable partitions.
+#[derive(Clone, Copy, Debug)]
+pub enum PartitionKey {
+    /// The first `n` bytes of the key.
+    Prefix(usize),
+    /// The bytes before the first occurrence of this delimiter byte.
+    Until(u8),
+    /// The whole key.
+    WholeKey,
+    /// A function returning the partition key's prefix length, or `None` if too short.
+    Custom(fn(&[u8]) -> Option<usize>),
+}
+
+impl PartialEq for PartitionKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Prefix(a), Self::Prefix(b)) => a == b,
+            (Self::Until(a), Self::Until(b)) => a == b,
+            (Self::WholeKey, Self::WholeKey) => true,
+            (Self::Custom(a), Self::Custom(b)) => std::ptr::fn_addr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for PartitionKey {}
+
+impl PartitionKey {
+    fn slice<'a>(&self, bytes: &'a [u8], prefix_scan: bool) -> Option<&'a [u8]> {
+        match *self {
+            Self::Prefix(n) => bytes.get(..n),
+            Self::Until(delim) => bytes.iter().position(|&b| b == delim).map(|i| &bytes[..i]),
+            Self::WholeKey => (!prefix_scan).then_some(bytes),
+            Self::Custom(f) => f(bytes).and_then(|n| bytes.get(..n)),
+        }
+    }
+
+    pub(super) fn partition_of(&self, key: &[u8], count: usize) -> usize {
+        if count <= 1 {
+            return 0;
+        }
+        self.slice(key, false)
+            .map_or(0, |s| (crate::run::key_hash(s) as usize) % count)
+    }
+
+    pub(super) fn prefix_partition(&self, prefix: &[u8], count: usize) -> Option<usize> {
+        if count <= 1 {
+            return Some(0);
+        }
+        self.slice(prefix, true)
+            .map(|s| (crate::run::key_hash(s) as usize) % count)
+    }
+}
+
+/// A keyspace's partition rule for the current open session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionRule {
+    Unset,
+    Plain,
+    Key(PartitionKey),
+}
+
+impl SessionRule {
+    pub(super) fn partition_key(self) -> Option<PartitionKey> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::Unset | Self::Plain => None,
+        }
+    }
+
+    /// Resolves `requested` against this fixed rule, or `None` if still `Unset`.
+    pub(super) fn match_existing(self, requested: Option<PartitionKey>) -> Option<Result<(), ()>> {
+        match (self, requested) {
+            (Self::Unset, _) => None,
+            (Self::Plain | Self::Key(_), None) => Some(Ok(())),
+            (Self::Key(existing), Some(rule)) if existing == rule => Some(Ok(())),
+            (_, Some(_)) => Some(Err(())),
+        }
+    }
+}
+
 /// The most live keyspaces an engine holds.
 pub(super) const MAX_KEYSPACES: usize = 4096;
 
@@ -59,6 +139,8 @@ impl KeyPrefix {
 pub(super) struct KeyspaceState {
     pub(super) name: Arc<str>,
     pub(super) prefix: KeyPrefix,
+    /// Partition rule fixed for this session (not persisted).
+    pub(super) rule: SessionRule,
     /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Shared so that a compaction can read its inputs without the lock while
@@ -78,10 +160,11 @@ pub(super) struct KeyspaceState {
 }
 
 impl KeyspaceState {
-    pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize) -> Self {
+    pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize, rule: SessionRule) -> Self {
         Self {
             name,
             prefix: KeyPrefix::new(id),
+            rule,
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             runs: Vec::new(),
             directory: Arc::new(RunDirectory::empty()),
@@ -130,6 +213,7 @@ impl SharedState {
         &mut self,
         name: &str,
         level_ratio: usize,
+        rule: SessionRule,
         dir_version: &AtomicU64,
     ) -> Result<u32, UpdateError> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
@@ -140,7 +224,7 @@ impl SharedState {
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
-            .insert(id, KeyspaceState::new(id, name, level_ratio));
+            .insert(id, KeyspaceState::new(id, name, level_ratio, rule));
         self.refresh_directories(dir_version);
         Ok(id)
     }

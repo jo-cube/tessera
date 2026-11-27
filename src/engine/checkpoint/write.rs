@@ -215,14 +215,17 @@ impl Core {
     fn checkpoint_image(&self) -> Image {
         loop {
             let serial = self.serialize_flush();
-            let mut part = self.write_partition();
+            let mut parts = self.write_all_partitions();
             let shared = self.read_shared();
             // Respect the ordinary frozen-table bound before rotating active.
             // This can occur while the background flush is building.
-            if !part.active.is_empty() && part.frozen.len() >= self.max_frozen_memtables {
-                let job = FlushJob::new(self, serial, &part, &shared);
+            if parts
+                .iter()
+                .any(|p| !p.active.is_empty() && p.frozen.len() >= self.max_frozen_memtables)
+            {
+                let job = FlushJob::new(self, serial, &parts, &shared);
                 drop(shared);
-                drop(part);
+                drop(parts);
                 job.build().publish();
                 continue;
             }
@@ -238,18 +241,20 @@ impl Core {
                     })
                     .collect(),
                 next_keyspace: shared.next_keyspace,
-                ceiling: part.last_seq,
+                ceiling: self.current_seq(),
                 _live: Arc::clone(&self.snapshots),
             };
-            if !part.active.is_empty() {
-                self.freeze_active(&mut part);
+            for (slot, part) in parts.iter_mut().enumerate() {
+                if !part.active.is_empty() {
+                    self.freeze_active_at(slot, part);
+                }
             }
-            if part.frozen.is_empty() {
+            if parts.iter().all(|p| p.frozen.is_empty()) {
                 return image;
             }
-            let job = FlushJob::new(self, serial, &part, &shared);
+            let job = FlushJob::new(self, serial, &parts, &shared);
             drop(shared);
-            drop(part);
+            drop(parts);
             #[cfg(test)]
             AFTER_ROTATION.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {

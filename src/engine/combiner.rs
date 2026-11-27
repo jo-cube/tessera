@@ -235,15 +235,37 @@ impl Request {
         }
     }
 
-    fn payload_bytes(&self) -> usize {
+    fn as_op(&self) -> OpRef<'_> {
         match self {
-            Self::Single { bytes, .. } => bytes.len(),
-            Self::Batch { batch, .. } => batch.payload_bytes(),
+            Self::Single {
+                keyspace,
+                live,
+                bytes,
+                key_len,
+                tombstone,
+            } => OpRef::Single {
+                keyspace: *keyspace,
+                live,
+                key: &bytes[..*key_len],
+                value: if *tombstone {
+                    Value::Tombstone
+                } else {
+                    Value::Bytes(&bytes[*key_len..])
+                },
+            },
+            Self::Batch { batch, charge } => OpRef::Batch {
+                batch,
+                charge: *charge,
+            },
         }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.as_op().payload_bytes()
     }
 }
 
-enum LeaderRequest<'a> {
+enum OpRef<'a> {
     Single {
         keyspace: u32,
         live: &'a AtomicBool,
@@ -254,21 +276,59 @@ enum LeaderRequest<'a> {
         batch: &'a WriteBatch,
         charge: usize,
     },
-    Owned(Request),
 }
 
-impl LeaderRequest<'_> {
+impl OpRef<'_> {
     fn payload_bytes(&self) -> usize {
-        match self {
+        match *self {
             Self::Single { key, value, .. } => {
                 key.len()
                     + match value {
-                        Value::Bytes(bytes) => bytes.len(),
+                        Value::Bytes(b) => b.len(),
                         Value::Tombstone => 0,
                     }
             }
             Self::Batch { batch, .. } => batch.payload_bytes(),
-            Self::Owned(request) => request.payload_bytes(),
+        }
+    }
+
+    fn wave_info(&self) -> (bool, usize, u64) {
+        match *self {
+            Self::Single { keyspace, live, .. } => (
+                live.load(Ordering::Acquire),
+                KeyPrefix::new(keyspace).as_bytes().len() + self.payload_bytes() + ENTRY_OVERHEAD,
+                1,
+            ),
+            Self::Batch { batch, charge } => {
+                (batch.check_live().is_ok(), charge, batch.len() as u64)
+            }
+        }
+    }
+}
+
+enum LeaderRequest<'a> {
+    Borrowed(OpRef<'a>),
+    Owned(Request),
+}
+
+impl LeaderRequest<'_> {
+    fn as_op(&self) -> OpRef<'_> {
+        match self {
+            Self::Borrowed(op) => match *op {
+                OpRef::Single {
+                    keyspace,
+                    live,
+                    key,
+                    value,
+                } => OpRef::Single {
+                    keyspace,
+                    live,
+                    key,
+                    value,
+                },
+                OpRef::Batch { batch, charge } => OpRef::Batch { batch, charge },
+            },
+            Self::Owned(req) => req.as_op(),
         }
     }
 }
@@ -531,6 +591,7 @@ impl WriteCombiner {
 impl Core {
     pub(super) fn combine_single(
         &self,
+        p: usize,
         keyspace: u32,
         live: &Arc<AtomicBool>,
         key: &[u8],
@@ -542,47 +603,54 @@ impl Core {
                 Value::Tombstone => 0,
             };
         if payload > GROUP_MAX_BYTES {
-            return self.update_direct(keyspace, live, key, value);
+            return self.update_direct(p, keyspace, live, key, value);
         }
-        if let Some(_direct) = self.partition().combiner.try_enter_direct() {
-            return self.update_direct(keyspace, live, key, value);
+        if let Some(_direct) = self.partition_at(p).combiner.try_enter_direct() {
+            return self.update_direct(p, keyspace, live, key, value);
         }
         self.submit_contended(
-            LeaderRequest::Single {
+            p,
+            LeaderRequest::Borrowed(OpRef::Single {
                 keyspace,
                 live,
                 key,
                 value,
-            },
+            }),
             || Request::single(keyspace, live, key, value),
         )
     }
 
     pub(super) fn combine_batch(
         &self,
+        p: usize,
         batch: &WriteBatch,
         charge: usize,
     ) -> Result<u64, UpdateError> {
         if charge >= self.bulk_ingest_min || batch.payload_bytes() > GROUP_MAX_BYTES {
-            return self.write_batch_direct(batch, charge);
+            return self.write_batch_direct(p, batch, charge);
         }
-        if let Some(_direct) = self.partition().combiner.try_enter_direct() {
-            return self.write_batch_direct(batch, charge);
+        if let Some(_direct) = self.partition_at(p).combiner.try_enter_direct() {
+            return self.write_batch_direct(p, batch, charge);
         }
-        self.submit_contended(LeaderRequest::Batch { batch, charge }, || Request::Batch {
-            batch: batch.clone(),
-            charge,
-        })
+        self.submit_contended(
+            p,
+            LeaderRequest::Borrowed(OpRef::Batch { batch, charge }),
+            || Request::Batch {
+                batch: batch.clone(),
+                charge,
+            },
+        )
     }
 
     fn submit_contended(
         &self,
+        p: usize,
         borrowed: LeaderRequest<'_>,
         to_owned: impl FnOnce() -> Request,
     ) -> Result<u64, UpdateError> {
-        let combiner = &self.partition().combiner;
+        let combiner = &self.partition_at(p).combiner;
         if combiner.try_claim_leader()? {
-            return self.run_leader(borrowed);
+            return self.run_leader(p, borrowed);
         }
         let request = to_owned();
         let slot = Arc::new(Slot::new());
@@ -608,12 +676,12 @@ impl Core {
         }
         match slot.wait() {
             SlotOutcome::Done(result) => result,
-            SlotOutcome::Leader(request) => self.run_leader(LeaderRequest::Owned(request)),
+            SlotOutcome::Leader(request) => self.run_leader(p, LeaderRequest::Owned(request)),
         }
     }
 
-    fn run_leader(&self, first: LeaderRequest<'_>) -> Result<u64, UpdateError> {
-        let combiner = &self.partition().combiner;
+    fn run_leader(&self, p: usize, first: LeaderRequest<'_>) -> Result<u64, UpdateError> {
+        let combiner = &self.partition_at(p).combiner;
         let mut guard = LeaderGuard::new(combiner);
         if combiner.is_closed() {
             guard.finish();
@@ -626,7 +694,7 @@ impl Core {
                 hook();
             }
         }
-        let part = match self.admit(self.write_partition()) {
+        let part = match self.admit_at(self.write_partition_at(p), p) {
             Ok(part) => part,
             Err(error) => {
                 guard.finish();
@@ -634,16 +702,20 @@ impl Core {
             }
         };
         let mut group_requests = 1usize;
-        let mut group_bytes = first.payload_bytes();
+        let mut group_bytes = first.as_op().payload_bytes();
         combiner.drain_shards(&mut group_requests, &mut group_bytes, &mut guard.pending);
 
-        let (leader_result, mut part_opt) = self.apply_leader_request(part, first);
+        let (leader_result, mut part_opt) = self.apply_wave(p, part, Some(first), &mut guard);
+        let leader_result = leader_result.expect("leader request produces a result");
         let mut abort_error = match (&leader_result, &part_opt) {
             (Err(error), None) => Some(error.clone()),
             _ => None,
         };
 
         loop {
+            if let Some(part) = part_opt.take() {
+                part_opt = self.apply_wave(p, part, None, &mut guard).1;
+            }
             while let Some(entry) = guard.pending.pop_front() {
                 let Some(mut part) = part_opt.take() else {
                     let error = abort_error
@@ -654,7 +726,7 @@ impl Core {
                 };
                 guard.current = Some(entry.slot);
                 if self.memory_limit.is_some() {
-                    match self.admit(part) {
+                    match self.admit_at(part, p) {
                         Ok(admitted) => part = admitted,
                         Err(error) => {
                             abort_error = Some(error.clone());
@@ -664,7 +736,7 @@ impl Core {
                         }
                     }
                 }
-                let (result, next_part) = self.apply_owned_request(part, entry.request);
+                let (result, next_part) = self.apply_op(p, part, entry.request.as_op());
                 if next_part.is_none()
                     && let Err(error) = &result
                 {
@@ -688,45 +760,104 @@ impl Core {
         leader_result
     }
 
-    fn apply_leader_request<'s>(
+    /// Allocates one global sequence range for the leader (if present) and all
+    /// queued followers that fit in the active table without rotation.
+    fn apply_wave<'s>(
         &'s self,
+        p: usize,
+        mut part: PartWriteGuard<'s>,
+        first: Option<LeaderRequest<'_>>,
+        guard: &mut LeaderGuard<'_>,
+    ) -> (Option<Result<u64, UpdateError>>, Option<PartWriteGuard<'s>>) {
+        let mem = part.active.memory();
+        let mut remaining = mem.budget.saturating_sub(mem.charged);
+        let fast = self.memory_limit.is_none() && !part.active.has_shared_storage();
+        let mut total_ops = 0u64;
+        if let Some(req) = &first {
+            let (live, need, ops) = req.as_op().wave_info();
+            if !fast || !live || need > remaining {
+                let (res, next) = self.apply_op(p, part, req.as_op());
+                return (Some(res), next);
+            }
+            remaining -= need;
+            total_ops = ops;
+        } else if !fast || guard.pending.is_empty() {
+            return (None, Some(part));
+        }
+        let mut fit = 0usize;
+        for entry in &guard.pending {
+            let (live, need, ops) = entry.request.as_op().wave_info();
+            if !live || need > remaining {
+                break;
+            }
+            remaining -= need;
+            total_ops += ops;
+            fit += 1;
+        }
+        if total_ops == 0 {
+            return (None, Some(part));
+        }
+        let was_below = !self.quiet_tail_ready_part(&part);
+        let mut next_seq = self.alloc_seqs(total_ops);
+        let leader =
+            first.map(|req| Ok(self.write_preallocated(p, &mut part, req.as_op(), &mut next_seq)));
+        for _ in 0..fit {
+            let entry = guard.pending.pop_front().unwrap();
+            let end = self.write_preallocated(p, &mut part, entry.request.as_op(), &mut next_seq);
+            guard.completed.push((entry.slot, Ok(end)));
+        }
+        if was_below && self.quiet_tail_ready_part(&part) {
+            self.arm_quiet_tail(&part);
+        }
+        (leader, Some(part))
+    }
+
+    fn write_preallocated(
+        &self,
+        p: usize,
+        part: &mut PartState,
+        op: OpRef<'_>,
+        next_seq: &mut u64,
+    ) -> u64 {
+        match op {
+            OpRef::Single {
+                keyspace,
+                key,
+                value,
+                ..
+            } => {
+                let seq = *next_seq;
+                *next_seq += 1;
+                part.active
+                    .write(KeyPrefix::new(keyspace).key(key), seq, value)
+                    .expect("preflight admitted combiner write");
+                part.last_seq = seq;
+                self.sync_memtable_charged(p, part);
+                self.chunks.ingested_in(p, op.payload_bytes());
+                seq
+            }
+            OpRef::Batch { batch, .. } => {
+                let start = *next_seq;
+                *next_seq += batch.len() as u64;
+                self.write_batch_into(p, part, batch, start)
+            }
+        }
+    }
+
+    fn apply_op<'s>(
+        &'s self,
+        p: usize,
         part: PartWriteGuard<'s>,
-        request: LeaderRequest<'_>,
+        op: OpRef<'_>,
     ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        match request {
-            LeaderRequest::Single {
+        match op {
+            OpRef::Single {
                 keyspace,
                 live,
                 key,
                 value,
-            } => self.apply_single(part, keyspace, live, key, value),
-            LeaderRequest::Batch { batch, charge } => self.apply_batch(part, batch, charge),
-            LeaderRequest::Owned(request) => self.apply_owned_request(part, request),
-        }
-    }
-
-    fn apply_owned_request<'s>(
-        &'s self,
-        part: PartWriteGuard<'s>,
-        request: Request,
-    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        match request {
-            Request::Single {
-                keyspace,
-                live,
-                bytes,
-                key_len,
-                tombstone,
-            } => {
-                let key = &bytes[..key_len];
-                let value = if tombstone {
-                    Value::Tombstone
-                } else {
-                    Value::Bytes(&bytes[key_len..])
-                };
-                self.apply_single(part, keyspace, &live, key, value)
-            }
-            Request::Batch { batch, charge } => self.apply_batch(part, &batch, charge),
+            } => self.apply_single(p, part, keyspace, live, key, value),
+            OpRef::Batch { batch, charge } => self.apply_batch(p, part, batch, charge),
         }
     }
 }
@@ -1039,6 +1170,7 @@ mod tests {
             let (core, ks, payload) = (&engine.core, &ks, &payload);
             handles.push(scope.spawn(move || {
                 core.update(
+                    0,
                     ks.id(),
                     &ks.shared_live(),
                     b"k00",
@@ -1052,6 +1184,7 @@ mod tests {
                 let key = format!("k{i:02}");
                 handles.push(scope.spawn(move || {
                     core.update(
+                        0,
                         ks.id(),
                         &ks.shared_live(),
                         key.as_bytes(),
@@ -1173,8 +1306,9 @@ mod tests {
 
         let (leader_res, follower_res) = std::thread::scope(|scope| {
             let (core, ks) = (&engine.core, &ks);
-            let leader = scope
-                .spawn(move || core.update(ks.id(), &ks.shared_live(), b"l", Value::Bytes(b"v")));
+            let leader = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"l", Value::Bytes(b"v"))
+            });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             wait_for_combining(core);
 
@@ -1183,6 +1317,7 @@ mod tests {
                 let key = format!("f{i}");
                 followers.push(scope.spawn(move || {
                     core.update(
+                        0,
                         ks.id(),
                         &ks.shared_live(),
                         key.as_bytes(),
@@ -1352,16 +1487,18 @@ mod tests {
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let (core, ks, big_a, big_b) = (&engine.core, &ks, &big_a, &big_b);
-            let t1 = scope
-                .spawn(move || core.update(ks.id(), &ks.shared_live(), b"l0", Value::Bytes(big_a)));
+            let t1 = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"l0", Value::Bytes(big_a))
+            });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             wait_for_combining(core);
 
-            let t2 = scope
-                .spawn(move || core.update(ks.id(), &ks.shared_live(), b"f1", Value::Bytes(big_b)));
+            let t2 = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"f1", Value::Bytes(big_b))
+            });
             wait_for_queued(core, 1);
             let t3 = scope.spawn(move || {
-                core.update(ks.id(), &ks.shared_live(), b"f2", Value::Bytes(b"tiny"))
+                core.update(0, ks.id(), &ks.shared_live(), b"f2", Value::Bytes(b"tiny"))
             });
             wait_for_queued(core, 2);
 

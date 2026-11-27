@@ -45,6 +45,8 @@ pub struct Options {
     pub(crate) bulk_ingest_min: Option<usize>,
     #[cfg(test)]
     pub(crate) background_compaction: Option<CompactionPolicy>,
+    #[cfg(test)]
+    pub(crate) partitions: Option<usize>,
 }
 
 impl Default for Options {
@@ -67,9 +69,16 @@ impl Default for Options {
             bulk_ingest_min: None,
             #[cfg(test)]
             background_compaction: Some(CompactionPolicy::default()),
+            #[cfg(test)]
+            partitions: None,
         }
     }
 }
+
+/// Upper bound on automatic memtable partitions.
+const MAX_PARTITIONS: usize = 32;
+/// Minimum memory budget per automatic partition.
+const BYTES_PER_PARTITION: usize = 4 << 20;
 
 /// The least `memory_limit`. The active memtable takes memory in 1 MiB pool
 /// chunks, each counted in full when taken, so a smaller limit leaves no
@@ -77,6 +86,25 @@ impl Default for Options {
 pub(super) const MIN_MEMORY_LIMIT: usize = 2 * crate::chunk::CHUNK_BYTES;
 
 impl Options {
+    /// Fixed memtable partition count chosen at open.
+    pub(super) fn partition_count(&self) -> usize {
+        #[cfg(test)]
+        if let Some(count) = self.partitions {
+            return count.max(1);
+        }
+        #[cfg(test)]
+        if let Ok(raw) = std::env::var("TESSERA_TEST_PARTITIONS")
+            && let Ok(count) = raw.parse::<usize>()
+        {
+            return count.max(1);
+        }
+        let mut count = std::thread::available_parallelism()
+            .map_or(1, |cpus| cpus.get().clamp(1, MAX_PARTITIONS));
+        if let Some(limit) = self.memory_limit {
+            count = count.min((limit / BYTES_PER_PARTITION).max(1));
+        }
+        count
+    }
     /// The one check of these options, made before an engine starts a
     /// worker, allocates or touches a file. See [`ConfigError`].
     pub(super) fn validate(&self) -> Result<(), ConfigError> {

@@ -238,25 +238,59 @@ impl Engine {
     /// creating the keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace(&self, name: &str) -> Result<Keyspace> {
+        Ok(self.open_keyspace(name, None, true)?.unwrap())
+    }
+
+    /// Returns the keyspace `name` using `key` to route records across memtable
+    /// partitions, creating it if it does not exist.
+    pub fn keyspace_with(&self, name: &str, key: PartitionKey) -> Result<Keyspace> {
+        Ok(self.open_keyspace(name, Some(key), true)?.unwrap())
+    }
+
+    fn open_keyspace(
+        &self,
+        name: &str,
+        requested: Option<PartitionKey>,
+        create: bool,
+    ) -> Result<Option<Keyspace>> {
         let _open = self.shared.enter()?;
         if !valid_name(name) {
             return Err(invalid_name(name));
         }
-        let found = |state: &SharedState| {
-            state
-                .names
-                .get(name)
-                .map(|&id| self.handle(id, &state.keyspaces[&id]))
+        let fast = {
+            let state = self.core.read_shared();
+            match state.names.get(name) {
+                None if !create => Some(Ok(None)),
+                None => None,
+                Some(&id) => {
+                    let space = &state.keyspaces[&id];
+                    space.rule.match_existing(requested).map(|ok| {
+                        ok.map(|()| Some(self.handle(id, space)))
+                            .map_err(|()| conflicting_partition_key(name))
+                    })
+                }
+            }
         };
-        if let Some(found) = found(&self.core.read_shared()) {
-            return Ok(found);
+        if let Some(res) = fast {
+            return res;
         }
         let mut state = self.core.write_shared();
-        if let Some(found) = found(&state) {
-            return Ok(found);
+        let rule = requested.map_or(SessionRule::Plain, SessionRule::Key);
+        if let Some(&id) = state.names.get(name) {
+            let space = state.space_mut(id);
+            match space.rule.match_existing(requested) {
+                None => space.rule = rule,
+                Some(Ok(())) => {}
+                Some(Err(())) => return Err(conflicting_partition_key(name)),
+            }
+            return Ok(Some(self.handle(id, space)));
         }
-        let id = state.create_keyspace(name, self.core.level_ratio, &self.core.dir_version)?;
-        Ok(self.handle(id, &state.keyspaces[&id]))
+        if !create {
+            return Ok(None);
+        }
+        let id =
+            state.create_keyspace(name, self.core.level_ratio, rule, &self.core.dir_version)?;
+        Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
     /// Returns the keyspace `name` if it exists, and `None` otherwise; unlike
@@ -277,15 +311,7 @@ impl Engine {
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     pub fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>> {
-        let _open = self.shared.enter()?;
-        if !valid_name(name) {
-            return Err(invalid_name(name));
-        }
-        let state = self.core.read_shared();
-        Ok(state
-            .names
-            .get(name)
-            .map(|&id| self.handle(id, &state.keyspaces[&id])))
+        self.open_keyspace(name, None, false)
     }
 
     fn handle(&self, id: u32, space: &KeyspaceState) -> Keyspace {
@@ -294,6 +320,7 @@ impl Engine {
             id,
             name: Arc::clone(&space.name),
             live: Arc::clone(&space.live),
+            partition: space.rule.partition_key(),
         }
     }
 
@@ -456,9 +483,9 @@ impl Engine {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn stats(&self) -> Stats {
-        let part = self.core.read_partition();
+        let parts = self.core.read_all_partitions();
         let state = self.core.read_shared();
-        let usage = self.core.usage(&part, &state);
+        let usage = self.core.usage_parts(&parts, &state);
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
@@ -569,6 +596,13 @@ fn invalid_name(name: &str) -> Error {
     )
 }
 
+fn conflicting_partition_key(name: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!("keyspace {name:?} already has a different partition key in this session"),
+    )
+}
+
 /// A named keyspace of an [`Engine`]: a cheap, cloneable handle. Keys are
 /// independent across keyspaces. A handle keeps its engine running, as an
 /// [`Engine`] handle does. `Send + Sync`.
@@ -578,6 +612,7 @@ pub struct Keyspace {
     id: u32,
     name: Arc<str>,
     live: Arc<std::sync::atomic::AtomicBool>,
+    partition: Option<PartitionKey>,
 }
 
 impl Keyspace {
@@ -588,6 +623,28 @@ impl Keyspace {
 
     pub(super) fn id(&self) -> u32 {
         self.id
+    }
+
+    pub(super) fn partition(&self) -> Option<PartitionKey> {
+        self.partition
+    }
+
+    pub(super) fn partition_of(&self, key: &[u8]) -> usize {
+        self.partition.map_or(0, |rule| {
+            rule.partition_of(key, self.shared.core.partitions.len())
+        })
+    }
+
+    pub(super) fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
+        let count = self.shared.core.partitions.len();
+        if count <= 1 {
+            return Some(0);
+        }
+        match (self.partition, prefix) {
+            (None, _) => Some(0),
+            (Some(rule), Some(prefix)) => rule.prefix_partition(prefix, count),
+            (Some(_), None) => None,
+        }
     }
 
     pub(super) fn engine_id(&self) -> u64 {
@@ -641,7 +698,7 @@ impl Keyspace {
         let _open = self.shared.enter()?;
         self.shared
             .core
-            .update(self.id, &self.live, key, value)
+            .update(self.partition_of(key), self.id, &self.live, key, value)
             .map_err(|error| self.named(error.into()))?;
         Ok(())
     }
@@ -721,6 +778,7 @@ const _: () = {
     const fn bounds<T: Send + Sync>() {}
     bounds::<Engine>();
     bounds::<Keyspace>();
+    bounds::<PartitionKey>();
     bounds::<WriteBatch>();
     bounds::<Stats>();
 };
@@ -752,7 +810,8 @@ impl Engine {
     pub(crate) fn ingest_sorted(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         assert!(batch.is_sorted(), "ingestion needs strictly sorted keys");
         if batch.is_empty() {
-            return Ok(self.core.read_partition().last_seq);
+            let _parts = self.core.read_all_partitions();
+            return Ok(self.core.current_seq());
         }
         let size = batch.validate(self.core.memtable_budget)?;
         self.core.ingest_batch(batch, true, size)
@@ -809,15 +868,23 @@ impl Engine {
 #[cfg(test)]
 impl Keyspace {
     pub(crate) fn put_seq(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
-        self.shared
-            .core
-            .update(self.id, &self.live, key, Value::Bytes(value))
+        self.shared.core.update(
+            self.partition_of(key),
+            self.id,
+            &self.live,
+            key,
+            Value::Bytes(value),
+        )
     }
 
     pub(crate) fn delete_seq(&self, key: &[u8]) -> Result<u64, UpdateError> {
-        self.shared
-            .core
-            .update(self.id, &self.live, key, Value::Tombstone)
+        self.shared.core.update(
+            self.partition_of(key),
+            self.id,
+            &self.live,
+            key,
+            Value::Tombstone,
+        )
     }
 }
 
