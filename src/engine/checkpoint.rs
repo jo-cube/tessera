@@ -42,8 +42,9 @@
 //! restart also prevents collisions with abandoned or forked recovery branches.
 //! File names remain unchanged for recovered runs. A checkpoint retains one
 //! structural snapshot, but builds no additional copy of an existing run.
-//! Recovery temporarily holds one contiguous file while packing its frames into
-//! pool chunks. Application metadata is bounded at 16 MiB.
+//! Recovery holds at most one contiguous file per validation thread while packing
+//! frames into pool chunks, or one file with a memory limit. Application metadata
+//! is bounded at 16 MiB.
 
 use crate::chunk::{ChunkPool, RESERVE_BYTES};
 
@@ -317,6 +318,99 @@ mod tests {
             Engine::open(&dir, manual()).unwrap_err().kind(),
             ErrorKind::Corruption
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_matches_with_one_two_and_four_threads() {
+        let dir = scratch("recovery-threads");
+        let engine = Engine::in_memory(manual()).unwrap();
+        let named = engine.keyspace("named").unwrap();
+        for i in 0..8u8 {
+            engine.ks().put(&[i], &[i; 256]).unwrap();
+            named.put(&[i % 3], &[i; 128]).unwrap();
+            engine.flush().unwrap();
+        }
+        engine.ks().delete(&[0]).unwrap();
+        engine.checkpoint_to_with(&dir, Some(b"offsets")).unwrap();
+        let expected = state(&engine);
+        let expected_named = snapshot_state(&engine.snapshot(), &named);
+        drop(named);
+        engine.close().unwrap();
+        assert!(manifest(&dir).runs.len() > 4);
+        for memory_limit in [None, Some(2 << 20)] {
+            for background_threads in [1, 2, 4] {
+                let recovered = Engine::open(
+                    &dir,
+                    Options {
+                        background_threads,
+                        memory_limit,
+                        ..manual()
+                    },
+                )
+                .unwrap();
+                assert_eq!(state(&recovered), expected);
+                let named = recovered.existing_keyspace("named").unwrap().unwrap();
+                assert_eq!(
+                    snapshot_state(&recovered.snapshot(), &named),
+                    expected_named
+                );
+                assert_eq!(recovered.metadata().as_deref(), Some(b"offsets".as_slice()));
+                drop(named);
+                recovered.close().unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
+        let dir = scratch("recovery-error-order");
+        let engine = Engine::in_memory(manual()).unwrap();
+        for i in 0..5u8 {
+            let mut batch = crate::engine::WriteBatch::new();
+            batch.put(&engine.ks(), &[i], &[i; 1024]);
+            engine.ingest_sorted(&batch).unwrap();
+        }
+        engine.checkpoint_to(&dir).unwrap();
+        engine.close().unwrap();
+        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
+        assert_eq!(manifest.runs.len(), 5);
+        let damaged = dir.join(RUNS).join(run_name(manifest.runs[1].id));
+        let mut data = fs::read(&damaged).unwrap();
+        data[0] ^= 1;
+        manifest.runs[1].sum = crc(&[&data]);
+        fs::write(&damaged, data).unwrap();
+        fs::remove_file(dir.join(RUNS).join(run_name(manifest.runs[3].id))).unwrap();
+        fs::write(dir.join(LOCK), []).unwrap();
+        for assembly_error in [false, true] {
+            if assembly_error {
+                manifest.runs[0].seq_override = Some(manifest.last_seq + 1);
+            }
+            fs::write(&path, manifest.encode().unwrap()).unwrap();
+            let before = files(&dir);
+            let expected_path = if assembly_error {
+                dir.join(RUNS).join(run_name(manifest.runs[0].id))
+            } else {
+                damaged.clone()
+            };
+            let mut first = None;
+            for background_threads in [1, 2, 4] {
+                let error = Engine::open(
+                    &dir,
+                    Options {
+                        background_threads,
+                        ..manual()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Corruption);
+                assert_eq!(error.path(), Some(expected_path.as_path()));
+                let message = error.to_string();
+                assert_eq!(first.get_or_insert_with(|| message.clone()), &message);
+                assert_eq!(files(&dir), before);
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

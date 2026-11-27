@@ -27,7 +27,7 @@ pub(in crate::engine) fn recover(
             });
         }
     }
-    let mut loaded = load(dir, options.partition_count() + 1)?;
+    let mut loaded = load(dir, options)?;
     let metadata = loaded.metadata.take();
     Ok(Some((loaded.into_core(options), metadata)))
 }
@@ -206,15 +206,73 @@ pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manife
     Ok((path, manifest_path, manifest))
 }
 
+fn read_run(
+    dir: &Path,
+    entry: &RunEntry,
+    pool: &ChunkPool,
+) -> Result<(Run<Vec<u8>>, u64), OpenError> {
+    let file = dir.join(RUNS).join(run_name(entry.id));
+    let mut data = read_bounded(&file, entry.len)?;
+    if data.len() as u64 != entry.len {
+        return Err(corrupt(
+            &file,
+            Damage::Length {
+                expected: entry.len,
+                found: data.len() as u64,
+            },
+        ));
+    }
+    let filter_at = entry.run_len as usize;
+    let filter_end = data.len() - 4;
+    let filter = &data[filter_at..filter_end];
+    if crc(&[filter]).to_le_bytes() != data[filter_end..] {
+        return Err(corrupt(&file, Damage::FilterChecksum));
+    }
+    if crc(&[&data]) != entry.sum {
+        return Err(corrupt(&file, Damage::Checksum));
+    }
+    let filter = filter.to_vec();
+    data.truncate(filter_at);
+    Run::recover_checkpoint_in(data, &filter, pool)
+        .map_err(|error| corrupt(&file, Damage::Run(error)))
+}
+
 /// Reads and checks exactly CURRENT's generation under LOCK.
-pub(super) fn load(dir: &Path, pool_slots: usize) -> Result<Loaded, OpenError> {
+pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let pool = ChunkPool::with_slots(RESERVE_BYTES, pool_slots);
+    let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;
     let mut backings: HashMap<u128, Run<Vec<u8>>> = HashMap::new();
-    for entry in &manifest.runs {
+    let threads = if options.memory_limit.is_some() {
+        1
+    } else {
+        options.background_threads
+    };
+    let mut seen = HashSet::new();
+    // Each batch holds at most one file buffer per worker. Consume results in
+    // manifest order, including errors, before starting the next batch.
+    let recovered = manifest.runs.chunks(threads).flat_map(|entries| {
+        if entries.len() == 1 {
+            let entry = &entries[0];
+            return vec![seen.insert(entry.id).then(|| read_run(dir, entry, &pool))];
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .iter()
+                .map(|entry| {
+                    seen.insert(entry.id)
+                        .then(|| scope.spawn(|| read_run(dir, entry, &pool)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.map(|h| h.join().unwrap()))
+                .collect()
+        })
+    });
+    for (entry, recovered) in manifest.runs.iter().zip(recovered) {
         let file = dir.join(RUNS).join(run_name(entry.id));
         // Decoding checked that the keyspace is listed.
         let at = manifest
@@ -230,29 +288,7 @@ pub(super) fn load(dir: &Path, pool_slots: usize) -> Result<Loaded, OpenError> {
         let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
             (backing.clone(), backing.max_seq())
         } else {
-            let mut data = read_bounded(&file, entry.len)?;
-            if data.len() as u64 != entry.len {
-                return Err(corrupt(
-                    &file,
-                    Damage::Length {
-                        expected: entry.len,
-                        found: data.len() as u64,
-                    },
-                ));
-            }
-            let filter_at = entry.run_len as usize;
-            let filter_end = data.len() - 4;
-            let filter = &data[filter_at..filter_end];
-            if crc(&[filter]).to_le_bytes() != data[filter_end..] {
-                return Err(corrupt(&file, Damage::FilterChecksum));
-            }
-            if crc(&[&data]) != entry.sum {
-                return Err(corrupt(&file, Damage::Checksum));
-            }
-            let filter = filter.to_vec();
-            data.truncate(filter_at);
-            let (run, max_seq) = Run::recover_checkpoint_in(data, &filter, &pool)
-                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
+            let (run, max_seq) = recovered.unwrap()?;
             records += run.len() as u64;
             backings.insert(entry.id, run.clone());
             (run, max_seq)
