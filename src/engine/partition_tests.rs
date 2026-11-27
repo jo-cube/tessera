@@ -939,12 +939,9 @@ fn skewed_single_partition_flushes_at_memtable_size() {
     }
     assert_eq!(engine.core.rotations.load(Ordering::Acquire), 3);
     engine.flush().unwrap();
-    let stats = engine.engine_stats();
-    assert!(
-        (3..=4).contains(&stats.flushes),
-        "expected 3-4 flushes for ~3.1x memtable_size, got {}",
-        stats.flushes
-    );
+    // The flusher may take two frozen tables in one job, so count tables:
+    // three rotated at `memtable_size`, then the tail.
+    assert_eq!(engine.core.read_shared().flush_totals.tables, 4);
     for i in 0..200u32 {
         let key = format!("hot:k{i:04}");
         assert_eq!(
