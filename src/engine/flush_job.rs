@@ -208,8 +208,9 @@ impl BuiltFlush<'_> {
         let mut published_ids = Vec::with_capacity(spaces.len());
         let mut kept = Vec::new();
         for (keyspace, space) in spaces {
-            // Dropping a keyspace waits for flushes, so this holds; a
-            // keyspace dropped before the flush began is not among them.
+            // A keyspace dropped since the flush began, which holds every
+            // partition lock to drop, has its runs discarded here unpublished.
+            // Its ID is never reused, so a re-created keyspace is not matched.
             let Some(target) = shared.keyspaces.get_mut(&keyspace) else {
                 continue;
             };

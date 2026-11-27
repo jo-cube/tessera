@@ -134,6 +134,9 @@ impl CompactionJob<'_> {
                 request: 0,
             })
             .collect();
+        if self.dropped() {
+            return Ok(report);
+        }
         let mut split = Vec::with_capacity(sources.len());
         let workspace_charge = self.read_charge(&sources);
         let mut workspace = crate::run::ReadWorkspace::new();
@@ -158,7 +161,9 @@ impl CompactionJob<'_> {
         // every piece owns its own directory entries and can finish in any order.
         {
             let mut state = self.engine.write_shared();
-            let space = state.space_mut(self.keyspace);
+            let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+                return Ok(report);
+            };
             space
                 .levels
                 .split_sources(&split)
@@ -281,6 +286,15 @@ impl CompactionJob<'_> {
                     hook(piece.index);
                 }
             }
+            if self.dropped() {
+                // Pieces already building find the queue stopped.
+                pipeline
+                    .queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stopped = true;
+                continue;
+            }
             let budget =
                 crate::run::OutputBudget::new(&self.engine.resources.outputs, piece.request);
             let result = self.build_inputs(
@@ -294,7 +308,7 @@ impl CompactionJob<'_> {
                 .queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !queue.stopped {
+            if !queue.stopped && !self.dropped() {
                 match result {
                     Err(CompactionError::OutputLimit { .. }) if pipeline.grows(&piece) => {
                         // Drop failed output, then retry with at least the
@@ -317,6 +331,9 @@ impl CompactionJob<'_> {
                                 queue.completed += 1;
                                 queue.peak_output = queue.peak_output.max(bytes);
                                 add_report(&mut queue.report, part);
+                                if self.dropped() {
+                                    queue.stopped = true;
+                                }
                             }
                             Err(error) => {
                                 queue.error = Some(error);
@@ -326,6 +343,7 @@ impl CompactionJob<'_> {
                     }
                 }
             } else {
+                queue.stopped = true;
                 drop(result);
             }
             drop(queue);

@@ -46,6 +46,8 @@ mod compaction_model_tests;
 #[cfg(test)]
 mod copy_forward_tests;
 #[cfg(test)]
+mod drop_tests;
+#[cfg(test)]
 mod level_invariants_tests;
 #[cfg(test)]
 mod partition_tests;
@@ -1272,15 +1274,15 @@ impl Core {
     /// was live. Snapshots keep what they hold. Its memtable records stay
     /// charged until the next flush leaves them out.
     ///
-    /// Holding the flush, compaction and every partition lock keeps any build or
-    /// in-flight write from publishing or reading after this; a batch built
-    /// outside the lock checks its keyspaces when it publishes.
+    /// Holding every partition lock and the state lock keeps any in-flight
+    /// write from reading or publishing after this; a batch built outside the
+    /// lock checks its keyspaces when it publishes. It does not wait for a
+    /// flush or compaction in progress: each checks the keyspace under the
+    /// state lock when it publishes, and discards its runs if it is gone.
     fn drop_keyspace(&self, name: &str) -> bool {
         if !self.read_shared().names.contains_key(name) {
             return false;
         }
-        let _flushing = self.serialize_flush();
-        let _compacting = self.lock_compacting();
         let _parts = self.write_all_partitions();
         if !self
             .write_shared()
@@ -1289,8 +1291,6 @@ impl Core {
             return false;
         }
         drop(_parts);
-        drop(_compacting);
-        drop(_flushing);
         self.evict_reader_caches();
         self.flush_signal.changed();
         self.resources.changed();
@@ -1609,6 +1609,7 @@ impl Core {
             }
         };
         let space = state.space_mut(keyspace);
+        let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
         let others = Self::others(space, &inputs);
         // Output into the bottom level erases the sequences no unselected
@@ -1621,6 +1622,7 @@ impl Core {
             engine: self,
             _serial: serial,
             keyspace,
+            live,
             inputs,
             others,
             options,
@@ -1683,6 +1685,7 @@ impl Core {
         let state = self.write_shared();
         let keyspace = state.only_id();
         let space = state.only();
+        let live = Arc::clone(&space.live);
         let inputs: Vec<SharedRun> = picks
             .iter()
             .map(|&index| Arc::clone(&space.runs[index]))
@@ -1702,6 +1705,7 @@ impl Core {
             engine: self,
             _serial: serial,
             keyspace,
+            live,
             inputs,
             others,
             options,

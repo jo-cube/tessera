@@ -232,17 +232,13 @@ fn dropping_a_keyspace_during_idle_compaction_retires_its_runs() {
     dropped.put(b"key", b"value").unwrap();
     drain(&engine);
     let snapshot = engine.snapshot();
-    drop(engine.core.serialize_flush());
     let (built, release) = pause_build(&engine);
     advance_clock(signal_for(&engine), QUIET_PERIOD);
     built.recv_timeout(TEST_TIMEOUT).unwrap();
-    thread::scope(|scope| {
-        let dropper = scope.spawn(|| engine.drop_keyspace("discard"));
-        // Drop holds the flush lock while waiting for the selected job.
-        crate::test_support::wait_until(|| engine.core.flushing.try_lock().is_err());
-        release.send(()).unwrap();
-        assert!(dropper.join().unwrap().unwrap());
-    });
+    // Drop returns without waiting for the paused idle compaction.
+    assert!(engine.drop_keyspace("discard").unwrap());
+    assert!(engine.background_status().unwrap().busy);
+    release.send(()).unwrap();
     engine.wait_for_compaction().unwrap();
     assert_eq!(engine.engine_stats().runs, 0);
     let replacement = engine.keyspace("discard").unwrap();

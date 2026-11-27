@@ -167,6 +167,8 @@ pub(super) struct CompactionJob<'e> {
     pub(super) _serial: LockGuard<MutexGuard<'e, ()>>,
     /// The keyspace whose runs it compacts.
     pub(super) keyspace: u32,
+    /// Cleared when that keyspace is dropped.
+    pub(super) live: Arc<AtomicBool>,
     pub(super) inputs: Vec<SharedRun>,
     /// Unselected runs whose key ranges overlap the inputs' span. They may
     /// hold older versions that the inputs' tombstones hide.
@@ -195,6 +197,12 @@ pub(super) enum Begun<'e> {
 }
 
 impl<'e> CompactionJob<'e> {
+    /// Whether its keyspace was dropped since the job began. Keyspace IDs
+    /// are never reused, so one re-created under the same name is not it.
+    pub(super) fn dropped(&self) -> bool {
+        !self.live.load(Ordering::Acquire)
+    }
+
     pub(super) fn input_bytes(&self) -> usize {
         physical_runs(&self.inputs)
             .map(|run| run.run.stored_len())
@@ -371,19 +379,20 @@ impl<'e> CompactionJob<'e> {
         };
         #[cfg(feature = "diagnostics")]
         crate::run::copy_audit::set_bottom_inputs(
-            (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0).then(
-                || {
+            (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0)
+                .then(|| {
                     let state = self.engine.read_shared();
-                    let space = state
-                        .keyspace(self.keyspace)
-                        .expect("a compacting keyspace");
+                    // A keyspace dropped since the job began is not audited.
+                    let space = state.keyspace(self.keyspace).ok()?;
                     let bottom = space.levels.runs().last().expect("a bottom level");
-                    inputs
-                        .iter()
-                        .map(|run| bottom.iter().any(|b| Arc::ptr_eq(b, run)))
-                        .collect()
-                },
-            ),
+                    Some(
+                        inputs
+                            .iter()
+                            .map(|run| bottom.iter().any(|b| Arc::ptr_eq(b, run)))
+                            .collect(),
+                    )
+                })
+                .flatten(),
         );
         let output = if let Some(budget) = budget {
             crate::run::compact_limited_in(
@@ -467,8 +476,13 @@ impl<'e> CompactionJob<'e> {
         diagnostics::observe("job_before_publish", self.engine.stats());
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
         let mut state = self.engine.write_shared();
-        // Dropping a keyspace waits for compactions, so it is live.
-        let space = state.space_mut(self.keyspace);
+        // A keyspace dropped during the build retired the inputs already, and
+        // its ID is never reused: the output is discarded unpublished.
+        let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+            drop((state, output, charge));
+            self.engine.resources.changed();
+            return Ok(CompactionReport::default());
+        };
         if space.runs.iter().filter(|run| is_input(run)).count() != inputs.len() {
             drop(state);
             unreachable!("compactions are serialized, so only this one removes runs");

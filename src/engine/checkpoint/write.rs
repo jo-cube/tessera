@@ -260,13 +260,22 @@ impl Core {
                 }
             });
             let (_, kept) = job.build().publish_kept();
+            // A keyspace dropped during the build lost its flushed runs, so
+            // the image leaves it out, as if it had been dropped first.
+            let shared = self.read_shared();
+            image
+                .keyspaces
+                .retain(|space| shared.keyspaces.contains_key(&space.id));
+            drop(shared);
             for kept in kept {
-                // The flush began in the section the image was taken in, so
-                // its keyspaces are the image's.
-                let at = image
+                // A keyspace dropped between publication and `read_shared` was
+                // removed above; its kept runs are discarded with it.
+                let Ok(at) = image
                     .keyspaces
                     .binary_search_by_key(&kept.keyspace, |space| space.id)
-                    .expect("a flushed keyspace is in the image");
+                else {
+                    continue;
+                };
                 let space = &mut image.keyspaces[at];
                 space
                     .runs

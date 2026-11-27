@@ -1636,4 +1636,45 @@ mod tests {
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_drop_during_the_checkpoint_flush_excludes_the_dropped_keyspace() {
+        let dir = scratch("drop-during-checkpoint-flush");
+        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let doomed = engine.keyspace("doomed").unwrap();
+        let kept = engine.keyspace("kept").unwrap();
+        doomed.put(b"a", b"flushed").unwrap();
+        kept.put(b"k", b"kept").unwrap();
+        engine.flush().unwrap();
+        doomed.put(b"b", b"in memory").unwrap();
+        kept.put(b"k2", b"kept2").unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let checkpoint_engine = Arc::clone(&engine);
+        let checkpoint_dir = dir.clone();
+        let checkpoint = std::thread::spawn(move || {
+            AFTER_ROTATION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }))
+            });
+            checkpoint_engine.checkpoint_to(&checkpoint_dir)
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(engine.drop_keyspace("doomed").unwrap());
+        assert!(!checkpoint.is_finished());
+        resume_tx.send(()).unwrap();
+        checkpoint.join().unwrap().unwrap();
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(recovered.keyspaces(), ["kept"]);
+        let r_kept = recovered.keyspace("kept").unwrap();
+        assert_eq!(r_kept.get(b"k").unwrap().as_deref(), Some(&b"kept"[..]));
+        assert_eq!(r_kept.get(b"k2").unwrap().as_deref(), Some(&b"kept2"[..]));
+        drop(r_kept);
+        recovered.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -71,6 +71,10 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
         while !bottom.is_empty() {
+            // A dropped keyspace retired every piece published so far.
+            if self.dropped() {
+                break;
+            }
             #[cfg(test)]
             if self
                 .engine
@@ -188,7 +192,11 @@ impl<'e> BuiltCompaction<'e> {
         diagnostics::observe("piece_before_publish", job.engine.stats());
         let outputs: Vec<_> = published(output.runs).collect();
         let mut state = job.engine.write_shared();
-        let space = state.space_mut(job.keyspace);
+        let Some(space) = state.keyspaces.get_mut(&job.keyspace) else {
+            drop((state, outputs, charge));
+            job.engine.resources.changed();
+            return Ok((CompactionReport::default(), job));
+        };
         space
             .levels
             .replace_piece(sources, bottom, &outputs, job.dest)

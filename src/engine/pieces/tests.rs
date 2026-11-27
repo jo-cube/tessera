@@ -797,3 +797,160 @@ fn split_views_count_physical_input_bytes_once() {
         "split views of one physical run must not count held bytes repeatedly"
     );
 }
+
+fn piece_retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
+    let shared = engine.core.read_shared();
+    physical_runs(&shared.keyspaces[&id].runs)
+        .map(|run| run.run.retirement())
+        .collect()
+}
+
+/// Dropped between piece publications, a job publishes nothing more, builds
+/// no further piece and ends without an error; the drop retired the pieces
+/// already published, and everything the job held is released when it ends.
+/// `paused` returns once a piece is published and the job is held; `resume`
+/// lets it go on.
+fn assert_drop_between_pieces(
+    engine: &Engine,
+    builds: &AtomicUsize,
+    expected_builds: usize,
+    paused: impl FnOnce(),
+    resume: impl FnOnce(),
+) {
+    let ks = engine.ks();
+    let id = ks.id();
+    let originals = piece_retirements(engine, id);
+    let mut cached = engine.reader();
+    assert_eq!(
+        cached.get(&ks, &0u16.to_be_bytes()).unwrap(),
+        Some(&[1; 128][..])
+    );
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
+        paused();
+        let published = piece_retirements(engine, id);
+        assert!(
+            published
+                .iter()
+                .any(|run| !originals.iter().any(|o| o.ptr_eq(run))),
+            "a piece was published before the drop"
+        );
+        assert!(engine.drop_keyspace("test").unwrap());
+        assert!(!job.is_finished(), "the drop returned before the job ended");
+        let check_gone = |cached: &mut Reader<'_>| {
+            assert_eq!(
+                ks.get(&0u16.to_be_bytes()).unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            assert_eq!(
+                cached.get(&ks, &0u16.to_be_bytes()).unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            assert_eq!(
+                engine
+                    .snapshot()
+                    .reader()
+                    .get(&ks, &0u16.to_be_bytes())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            let shared = engine.core.read_shared();
+            assert!(!shared.keyspaces.contains_key(&id));
+            assert!(keyspaces::directory_of(&shared.directories, id).is_none());
+            assert_eq!(
+                engine.core.level0_flushes.load(Ordering::Acquire),
+                shared.level0_flushes
+            );
+            drop(shared);
+            let scratch = Scratch::new("drop-between-pieces");
+            engine.checkpoint_to(&scratch.0).unwrap();
+            let recovered = Engine::open(&scratch.0, options()).unwrap();
+            assert!(recovered.keyspaces().is_empty());
+        };
+        check_gone(&mut cached);
+        resume();
+        let report = job.join().unwrap().unwrap().unwrap();
+        assert!(report.outputs >= 1, "{report:?}");
+        check_gone(&mut cached);
+        crate::test_support::wait_until(|| {
+            let stats = engine.engine_stats();
+            stats.build_output_bytes == 0
+                && stats.build_workspace_bytes == 0
+                && stats.retained_run_bytes == 0
+                && originals
+                    .iter()
+                    .chain(&published)
+                    .all(|run| run.strong_count() == 0)
+        });
+    });
+    *engine.core.after_build.lock().unwrap() = None;
+    *engine.core.before_piece.lock().unwrap() = None;
+    assert_eq!(builds.load(Ordering::SeqCst), expected_builds);
+}
+
+#[test]
+fn a_drop_between_sequential_pieces_stops_the_job() {
+    let engine = fixture();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let (held, release) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
+    let (count, h, r) = (builds.clone(), held.clone(), release.clone());
+    // The second piece is built after the first is published, and is held
+    // before its own publication.
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            h.wait();
+            r.wait();
+        }
+    }));
+    assert_drop_between_pieces(
+        &engine,
+        &builds,
+        2,
+        || {
+            held.wait();
+        },
+        || {
+            release.wait();
+        },
+    );
+}
+
+#[test]
+fn a_drop_between_concurrent_pieces_stops_the_job() {
+    let engine = fixture_with_threads(4);
+    engine
+        .core
+        .piece_output_budget
+        .store(32 << 10, Ordering::Relaxed);
+    let builds = Arc::new(AtomicUsize::new(0));
+    let count = builds.clone();
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    // Every piece but the first waits for the gate.
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let held = gate.clone();
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        let (open, changed) = &*held;
+        let mut open = open.lock().unwrap();
+        while index != 0 && !*open {
+            open = changed.wait(open).unwrap();
+        }
+    }));
+    assert_drop_between_pieces(
+        &engine,
+        &builds,
+        1,
+        || {
+            crate::test_support::wait_until(|| engine.get_seq(&0u16.to_be_bytes()).unwrap().0 == 0);
+        },
+        || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        },
+    );
+}
