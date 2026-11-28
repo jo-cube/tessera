@@ -22,9 +22,14 @@ fn signal_for(engine: &Engine) -> &Signal {
     signal(&engine.core)
 }
 
+/// One background pass, which leaves level 0's tail for the quiet period.
+fn wait_pass(engine: &Engine) {
+    signal_for(engine).wait().unwrap();
+}
+
 fn drain(engine: &Engine) {
     engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(engine);
 }
 
 fn settle(engine: &Engine) {
@@ -144,7 +149,7 @@ fn frozen_tables_defer_idle_compaction_until_they_publish() {
     ks.put(b"key", b"base").unwrap();
     drain(&engine);
     ks.put(b"key", b"tail").unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
 
     let signal = signal_for(&engine);
     let flush = engine.core.begin_flush().unwrap();
@@ -155,7 +160,7 @@ fn frozen_tables_defer_idle_compaction_until_they_publish() {
     assert_eq!(signal.status().compactions, before.compactions);
 
     flush.build().publish();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     settle(&engine);
     assert_eq!(ks.get(b"key").unwrap().unwrap(), b"tail");
 }
@@ -239,7 +244,7 @@ fn dropping_a_keyspace_during_idle_compaction_retires_its_runs() {
     assert!(engine.drop_keyspace("discard").unwrap());
     assert!(engine.background_status().unwrap().busy);
     release.send(()).unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     assert_eq!(engine.engine_stats().runs, 0);
     let replacement = engine.keyspace("discard").unwrap();
     assert!(replacement.get(b"key").unwrap().is_none());
@@ -309,7 +314,7 @@ fn a_checkpoint_during_idle_compaction_recovers_its_captured_runs() {
     engine.checkpoint_to(&dir.0).unwrap();
     release.send(()).unwrap();
 
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     assert_eq!(engine.engine_stats().level0_runs, 1);
     settle(&engine);
     let recovered = Engine::open(&dir.0, Options::default()).unwrap();
@@ -358,7 +363,7 @@ fn quiet_compaction_reclaims_split_flush_remainders_at_each_builder_count() {
             ),
             (1, 1)
         );
-        engine.wait_for_compaction().unwrap();
+        wait_pass(&engine);
         settle(&engine);
 
         let actual: Vec<_> = b"abcdefpqrstz"
@@ -435,7 +440,7 @@ fn quiet_tail_at_or_above_threshold_flushes_and_settles_in_one_period() {
     batch.put(&ks, b"k1", &value_c);
     batch.put(&ks, b"k3", &value_d);
     engine.write(&batch).unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
     wait_for(signal, |progress| progress.status.passes > passes);
@@ -471,7 +476,7 @@ fn quiet_tail_below_threshold_stays_in_active_memtable() {
     // Level-0 residue still settles while a below-threshold tail stays active.
     drain(&engine);
     ks.put(b"tiny", b"stays").unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     assert!(engine.engine_stats().active.charged < (1 << 10));
     settle(&engine);
     assert_eq!(engine.engine_stats().flushes, 1);
@@ -635,7 +640,7 @@ fn quiet_tail_flush_aligns_cuts_to_oldest_level_0_flush_group() {
         batch.put(&ks, &[prefix, 0], &[2u8; 700]);
     }
     engine.write(&batch).unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     assert!(engine.engine_stats().active.charged >= (2 << 10));
 
     let (paused, release) = pause_build(&engine);

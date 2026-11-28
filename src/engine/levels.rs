@@ -163,6 +163,14 @@ pub(super) struct Levels {
     pending_flushes: VecDeque<(u64, u64, u64)>,
     /// Highest level-0 flush tag belonging to the active cascade, if any.
     pub(super) cascade_end: Option<u64>,
+    /// Whether the active cascade is a tail: the short generation a complete
+    /// pass makes of the tickets up to `tail_end`.
+    pub(super) cascade_tail: bool,
+    /// The newest ticket a requested complete pass covers, until merged.
+    tail_end: Option<u64>,
+    /// Cascades opened.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) cascades: u64,
     /// Per level, the logical and stored bytes merges have published into
     /// it, for the stored size of a full run there.
     merged: Vec<(u64, u64)>,
@@ -230,6 +238,10 @@ impl Levels {
             flushed_stored: 0,
             pending_flushes: VecDeque::new(),
             cascade_end: None,
+            cascade_tail: false,
+            tail_end: None,
+            #[cfg(any(test, feature = "diagnostics"))]
+            cascades: 0,
             merged: vec![(0, 0); 2],
         }
     }
@@ -758,8 +770,17 @@ impl Levels {
         }
     }
 
+    /// Makes the tickets level 0 holds now one generation of their own, the
+    /// tail, merged after any full generation of older tickets.
+    pub(super) fn request_tail(&mut self) {
+        if let Some(&last) = self.flushes.last() {
+            self.tail_end = Some(last);
+        }
+    }
+
     /// Advances the generation cascade at a fixed point: closes a completed
-    /// cascade, and opens the next when a full generation of tickets is ready.
+    /// cascade, and opens the next when a full generation of tickets is
+    /// ready, or a requested tail once no full generation precedes it.
     pub(super) fn prepare_cascade(&mut self, fit: &Fit) {
         if let Some(end) = self.cascade_end
             && self.generation_l0_len(end) == 0
@@ -772,8 +793,22 @@ impl Levels {
         }
         if self.cascade_end.is_none() {
             let batch = fit.trigger.min(fit.level0_stop).max(1);
-            if let Some(end) = self.nth_flush_tag(batch) {
+            let full = self.nth_flush_tag(batch);
+            let tail = match self.tail_end {
+                Some(tail) if full.is_none_or(|end| end > tail) => {
+                    let last = self.flushes[..self.generation_l0_len(tail)].last();
+                    self.tail_end = self.tail_end.filter(|_| last.is_some());
+                    last.copied()
+                }
+                _ => None,
+            };
+            if let Some(end) = tail.or(full) {
                 self.cascade_end = Some(end);
+                self.cascade_tail = tail.is_some();
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    self.cascades += 1;
+                }
                 self.commit_flush_bytes(Some(end));
                 self.insert_levels(fit, Some(end));
             }
@@ -789,10 +824,11 @@ impl Levels {
         };
         let gen_len = self.generation_l0_len(end);
         if gen_len > 0 {
-            return self.plan_generation_l0(gen_len);
+            let tail = self.cascade_tail && self.cascade_end.is_some();
+            return self.plan_generation_l0(gen_len, tail);
         }
         if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
-            return self.plan_level(level, fit, false);
+            return self.plan_level(level, fit);
         }
         self.plan_neighbours(fit, Some(end)).unwrap_or(Plan::Idle)
     }
@@ -849,11 +885,18 @@ impl Levels {
 
     /// Plans the level-0 step for the oldest generation's `gen_len` runs:
     /// moves disjoint non-overlapping runs without rebuilding, otherwise merges
-    /// all of the generation's runs with the level-1 runs they overlap.
-    fn plan_generation_l0(&self, gen_len: usize) -> Plan {
+    /// all of the generation's runs with the level-1 runs they overlap. A
+    /// tail promoted into the bottom is rewritten if that discards filters or
+    /// tombstones and old versions.
+    fn plan_generation_l0(&self, gen_len: usize, tail: bool) -> Plan {
         let sources = &self.levels[0][..gen_len];
         let below = &self.levels[1];
-        if all_disjoint(sources, below) {
+        let clean = tail
+            && self.depth() == 1
+            && sources
+                .iter()
+                .any(|run| run.run.reclaimable() || run.run.filter_bytes() != 0);
+        if !clean && all_disjoint(sources, below) {
             return Plan::Move {
                 level: 0,
                 run: Arc::clone(&sources[0]),
@@ -882,10 +925,10 @@ impl Levels {
     pub(super) fn plan_reclaim(&self, fit: &Fit) -> Plan {
         let eager = Fit { trigger: 1, ..*fit };
         if let Some((level, _, _)) = self.due_deeper(self.base(&eager, None)) {
-            return self.plan_level(level, &eager, false);
+            return self.plan_level(level, &eager);
         }
         if self.has_level0() {
-            return self.plan_level(0, &eager, false);
+            return self.plan_level(0, &eager);
         }
         if let Some(plan) = self.plan_neighbours(&eager, None) {
             return plan;
@@ -899,7 +942,7 @@ impl Levels {
                 {
                     // Use the existing cursor choice; moving other sources out
                     // of its way also makes finite progress towards this run.
-                    return self.plan_level(level, &eager, false);
+                    return self.plan_level(level, &eager);
                 }
             }
         }
@@ -920,12 +963,7 @@ impl Levels {
         Plan::Idle
     }
 
-    /// Promotes a level-0 slice below the usual flush threshold.
-    pub(super) fn plan_idle(&self, fit: &Fit) -> Plan {
-        self.plan_level(0, fit, true)
-    }
-
-    fn plan_level(&self, level: usize, fit: &Fit, idle: bool) -> Plan {
+    fn plan_level(&self, level: usize, fit: &Fit) -> Plan {
         let here = &self.levels[level];
         let at = if level == 0 {
             0
@@ -936,12 +974,7 @@ impl Levels {
         let source = &here[at];
         let below = &self.levels[level + 1];
         let dests = overlapping(below, min_of(source), max_of(source));
-        // An isolated promotion into the bottom can also discard its filter
-        // and any tombstones that unselected runs cannot contest.
-        let clean = idle
-            && self.depth() == 1
-            && (source.run.reclaimable() || source.run.filter_bytes() != 0);
-        if dests.is_empty() && !clean {
+        if dests.is_empty() {
             return Plan::Move {
                 level,
                 run: Arc::clone(source),

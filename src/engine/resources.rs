@@ -47,6 +47,10 @@ pub(super) struct Progress {
     pub(super) piece_retries: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) forced_compaction_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) tail_compaction_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) neighbour_merges: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]

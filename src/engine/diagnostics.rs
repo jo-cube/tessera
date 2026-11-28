@@ -51,10 +51,7 @@ impl EngineDiagnostics for Engine {
 
     fn wait_for_compaction(&self) -> crate::Result<()> {
         let _open = self.shared.enter()?;
-        match &self.core.background {
-            Some(signal) => Ok(signal.wait()?),
-            None => Ok(()),
-        }
+        Ok(self.core.complete_compaction()?)
     }
 
     fn background_status(&self) -> Option<BackgroundStatus> {
@@ -415,6 +412,10 @@ pub struct Maintenance {
     pub write_group_sizes: [u64; super::combiner::GROUP_SIZE_BUCKETS],
     /// Output bytes published by timing- or pressure-driven compactions.
     pub forced_compaction_bytes: u64,
+    /// Output bytes published by the tail cascades of complete passes.
+    pub tail_compaction_bytes: u64,
+    /// Merges of two small neighbouring runs.
+    pub neighbour_merges: u64,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
@@ -442,7 +443,19 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         grouped_writes: p.grouped_writes.load(Relaxed),
         write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),
         forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
+        tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
+        neighbour_merges: p.neighbour_merges.load(Relaxed),
     }
+}
+
+/// Generation cascades every live keyspace has opened.
+pub fn cascades(engine: &Engine) -> u64 {
+    let state = engine.core.read_shared();
+    state
+        .keyspaces
+        .values()
+        .map(|space| space.levels.cascades)
+        .sum()
 }
 
 /// Output bytes published by timing- or pressure-driven compactions.

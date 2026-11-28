@@ -827,10 +827,7 @@ impl Engine {
     }
 
     pub(crate) fn wait_for_compaction(&self) -> Result<(), BackgroundError> {
-        match &self.core.background {
-            Some(signal) => signal.wait(),
-            None => Ok(()),
-        }
+        self.core.complete_compaction()
     }
 
     pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {

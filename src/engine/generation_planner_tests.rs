@@ -107,6 +107,11 @@ fn drain_flushes(
     core.flush_signal.wait_completed(to);
 }
 
+/// One background pass without a tail: a hold, not a complete pass.
+fn wait_pass(engine: &Engine) {
+    engine.core.background.as_ref().unwrap().wait().unwrap();
+}
+
 fn pseudo_value(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9;
     let mut out = Vec::with_capacity(len);
@@ -230,20 +235,20 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
             match pattern {
                 0 => {
                     if l0 >= COMPACTION_TRIGGER {
-                        engine.wait_for_compaction().unwrap();
+                        wait_pass(&engine);
                     }
                 }
                 1 => {
                     if l0 >= LEVEL0_STOP - 2 {
                         gate.resume();
-                        engine.wait_for_compaction().unwrap();
+                        wait_pass(&engine);
                         gate.pause();
                     }
                 }
                 _ => {
                     if mid_cascade_pending || l0 >= LEVEL0_STOP - 2 {
                         gate.resume();
-                        engine.wait_for_compaction().unwrap();
+                        wait_pass(&engine);
                         gate.pause();
                         mid_cascade_pending = false;
                     } else if l0 >= COMPACTION_TRIGGER {
@@ -265,7 +270,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
             drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
             if engine.engine_stats().level0_flushes >= LEVEL0_STOP - 1 {
                 gate.resume();
-                engine.wait_for_compaction().unwrap();
+                wait_pass(&engine);
                 if pattern != 0 {
                     gate.pause();
                 }
@@ -449,7 +454,7 @@ fn forced_compaction_bytes_tracks_quiet_and_reclaim_apart_from_cascades() {
     // 2. Quiet-period settle increments forced_compaction_bytes.
     ks.put(b"k", &[99; 64]).unwrap();
     engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
+    wait_pass(&engine);
     assert_eq!(
         engine
             .core
@@ -586,4 +591,52 @@ fn full_merged_runs_of_compressible_data_are_not_neighbours() {
     let size = |run: &SharedRun| run.run.stored_len() + run.run.held_bytes();
     assert!(size(&runs[0]) < flushed_small && size(&runs[1]) < flushed_small);
     assert!(levels.level_segment(1, &fit, None) / 2 < size(&runs[0]));
+}
+
+#[test]
+fn a_complete_pass_merges_the_remaining_tickets_as_one_tail_generation() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.ks();
+    let generations = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&generations);
+    *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |trace| {
+        let mut tags: Vec<u64> = trace.inputs.iter().filter_map(|input| input.1).collect();
+        tags.dedup();
+        if !tags.is_empty() {
+            sink.lock().unwrap().push(tags);
+        }
+    }));
+    let flush = |round: u64| {
+        ks.put(b"a", &round.to_be_bytes()).unwrap();
+        ks.put(b"z", &round.to_be_bytes()).unwrap();
+        engine.flush().unwrap();
+    };
+    for round in 0..11 {
+        flush(round);
+    }
+    wait_pass(&engine);
+    assert_eq!(engine.engine_stats().level0_flushes, 3);
+    let p = &engine.core.resources;
+    assert_eq!(p.tail_compaction_bytes.load(Ordering::Relaxed), 0);
+    engine.wait_for_compaction().unwrap();
+    assert_eq!(engine.engine_stats().level0_flushes, 0);
+    let tail = p.tail_compaction_bytes.load(Ordering::Relaxed);
+    assert!(tail > 0);
+    // Generations continue from the ticket after the tail.
+    for round in 11..19 {
+        flush(round);
+    }
+    wait_pass(&engine);
+    assert_eq!(engine.engine_stats().level0_flushes, 0);
+    assert_eq!(p.tail_compaction_bytes.load(Ordering::Relaxed), tail);
+    assert_eq!(p.forced_compaction_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        *generations.lock().unwrap(),
+        [
+            (0..8).collect::<Vec<_>>(),
+            (8..11).collect(),
+            (11..19).collect()
+        ]
+    );
+    assert_eq!(ks.get(b"a").unwrap(), Some(18u64.to_be_bytes().to_vec()));
 }

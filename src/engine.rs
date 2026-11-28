@@ -1524,16 +1524,29 @@ impl Core {
     ) -> Result<Option<CompactionReport>, CompactionError> {
         #[cfg(any(test, feature = "diagnostics"))]
         let forced = options.reclaim || quiet.is_some();
-        let report = match self.begin_compaction(options, quiet)? {
+        let begun = self.begin_compaction(options, quiet)?;
+        #[cfg(any(test, feature = "diagnostics"))]
+        let (tail, neighbours) = match &begun {
+            Some(Begun::Job(job)) => (job.tail, job.cuts.single),
+            _ => (false, false),
+        };
+        let report = match begun {
             Some(Begun::Job(job)) => Some(job.execute(workspace)?),
             Some(Begun::Done(report)) => Some(report),
             None => None,
         };
         #[cfg(any(test, feature = "diagnostics"))]
-        if forced && let Some(report) = &report {
-            self.resources
-                .forced_compaction_bytes
-                .fetch_add(report.output_bytes as u64, Ordering::Relaxed);
+        if let Some(report) = &report {
+            let p = &self.resources;
+            let bytes = report.output_bytes as u64;
+            if forced {
+                p.forced_compaction_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            } else if tail {
+                p.tail_compaction_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            p.neighbour_merges
+                .fetch_add(u64::from(neighbours), Ordering::Relaxed);
         }
         Ok(report)
     }
@@ -1629,22 +1642,23 @@ impl Core {
             return Ok(None);
         };
         let space = state.space_mut(keyspace);
-        let cutoff = (!options.reclaim && !residue)
+        if residue {
+            // A quiet period merges the remaining tickets as one generation.
+            space.levels.request_tail();
+            space.levels.prepare_cascade(&fit);
+        }
+        let cutoff = (!options.reclaim)
             .then_some(space.levels.cascade_end)
             .flatten();
-        if options.reclaim {
-            space.levels.cascade_end = None;
-        }
-        if options.reclaim || residue {
-            space.levels.commit_flush_bytes(None);
-        }
         let plan = if options.reclaim {
+            space.levels.cascade_end = None;
+            space.levels.commit_flush_bytes(None);
             space.levels.plan_reclaim(&fit)
-        } else if residue {
-            space.levels.plan_idle(&fit)
         } else {
             space.levels.plan(&fit)
         };
+        #[cfg(any(test, feature = "diagnostics"))]
+        let tail = cutoff.is_some() && space.levels.cascade_tail;
         let mut source_count = 0;
         #[cfg(test)]
         let kind = match &plan {
@@ -1755,6 +1769,8 @@ impl Core {
             cursor,
             estimated_run_bytes,
             source_count,
+            #[cfg(any(test, feature = "diagnostics"))]
+            tail,
             #[cfg(test)]
             trace_inputs,
             #[cfg(test)]
@@ -1841,9 +1857,27 @@ impl Core {
             cursor: None,
             estimated_run_bytes,
             source_count: 0,
+            tail: false,
             trace_inputs: Vec::new(),
             trace_outputs: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Requests a complete compaction pass and waits for it: each keyspace's
+    /// level-0 tickets published so far are merged as generations, the
+    /// last one short, then cascaded.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn complete_compaction(&self) -> Result<(), BackgroundError> {
+        let Some(signal) = &self.background else {
+            return Ok(());
+        };
+        // A poisoned state lock is the worker's to report.
+        if !self.shared.is_poisoned() {
+            for space in self.write_shared().keyspaces.values_mut() {
+                space.levels.request_tail();
+            }
+        }
+        signal.wait()
     }
 
     /// Asks the worker, if any, to look for eligible compactions.

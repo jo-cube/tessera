@@ -188,6 +188,9 @@ pub(super) struct CompactionJob<'e> {
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
+    /// Whether it is a step of a tail cascade.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) tail: bool,
     #[cfg(test)]
     pub(super) trace_inputs: Vec<RunIdentity>,
     #[cfg(test)]
