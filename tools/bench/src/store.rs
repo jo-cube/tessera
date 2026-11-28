@@ -185,6 +185,13 @@ impl Store {
         if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
             options.background_threads = threads.parse().expect("integer builder count");
         }
+        if let Ok(mib) = std::env::var("TESSERA_BENCH_RECORD_CACHE_MIB") {
+            options.record_cache_size = mib
+                .parse::<usize>()
+                .expect("integer record cache MiB")
+                .checked_mul(1 << 20)
+                .expect("record cache size fits usize");
+        }
         if let Ok(compression) = std::env::var("TESSERA_BENCH_COMPRESSION") {
             options.compression = match compression.as_str() {
                 "zstd" => Compression::Zstd,
@@ -200,8 +207,11 @@ impl Store {
     pub fn tessera() -> Self {
         let options = Self::tessera_options();
         eprintln!(
-            "Tessera: level_ratio={}, background_threads={}, compression={:?}",
-            options.level_ratio, options.background_threads, options.compression
+            "Tessera: level_ratio={}, background_threads={}, compression={:?}, record_cache_size={}",
+            options.level_ratio,
+            options.background_threads,
+            options.compression,
+            options.record_cache_size
         );
         let engine = Engine::in_memory(options).unwrap();
         let ks = engine.keyspace("bench").unwrap();

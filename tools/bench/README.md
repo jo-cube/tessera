@@ -240,3 +240,7 @@ value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets
 `Options::compression` (`Zstd`, the default; `ZstdFastDecode`;
 `Uncompressed`) for every Tessera store; `environment.txt` records it.
+`TESSERA_BENCH_RECORD_CACHE_MIB` sets `Options::record_cache_size` in MiB
+(unset: 0, no cache); `stream_state` and `view` rows then report the
+cache's hit rate over the steady phase (`record_cache_hit_pct`) and its
+charged MiB at the end of it (`record_cache_mib`).

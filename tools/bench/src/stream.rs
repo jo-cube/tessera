@@ -465,6 +465,18 @@ pub fn report(
     ] {
         row.f(metric, x);
     }
+    if m1.record_cache_bytes > 0 {
+        let hits = (m1.record_cache_hits - m0.record_cache_hits) as f64;
+        let misses = (m1.record_cache_misses - m0.record_cache_misses) as f64;
+        row.f(
+            "record_cache_hit_pct",
+            100.0 * hits / (hits + misses).max(1.0),
+        );
+        row.f(
+            "record_cache_mib",
+            m1.record_cache_bytes as f64 / (1 << 20) as f64,
+        );
+    }
     let sizes: Vec<String> = (0..m1.write_group_sizes.len())
         .map(|i| (m1.write_group_sizes[i] - m0.write_group_sizes[i]).to_string())
         .collect();
