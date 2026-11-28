@@ -45,9 +45,9 @@ pub(super) struct Progress {
     pub(super) write_group_sizes: [std::sync::atomic::AtomicU64; combiner::GROUP_SIZE_BUCKETS],
     #[cfg(feature = "diagnostics")]
     pub(super) output_limit: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) peak_reserved: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) peak_active: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "diagnostics")]
     pub(super) piece_retries: std::sync::atomic::AtomicUsize,

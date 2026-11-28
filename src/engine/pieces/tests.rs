@@ -954,3 +954,141 @@ fn a_drop_between_concurrent_pieces_stops_the_job() {
         },
     );
 }
+
+#[test]
+fn count_admission_runs_three_large_pieces_together_at_three_threads() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 2 << 20,
+        target_run_len: 64 << 10,
+        background_threads: 3,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Three bottom runs of ~110 KiB each, so each forms its own piece and
+    // each piece's estimate plus L0 updates exceeds MIN_PIECE_BUDGET (128 KiB).
+    let keys_per_run = 400u16;
+    let total_keys = keys_per_run * 3;
+    let runs: Vec<_> = (0..3u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 256]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for round in 1..=2u8 {
+        for key in (0..total_keys).step_by(2) {
+            engine.ks().put(&key.to_be_bytes(), &[round; 256]).unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 3 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, Duration::from_secs(5), |c| *c < 3)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out() && *count >= 3,
+                "all 3 pieces must build at once at 3 threads; saw {count}"
+            );
+        }
+    }));
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    assert!(
+        engine.core.resources.peak_active.load(Ordering::Relaxed) >= 3,
+        "peak active pieces must reach 3"
+    );
+    for key in 0..total_keys {
+        let expected = if key % 2 == 0 { [2; 256] } else { [0; 256] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
+#[test]
+fn memory_limit_caps_concurrent_piece_reservations() {
+    let limit = 4 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 1 << 20,
+        background_threads: 8,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Six bottom runs of ~150 KiB each, forced into separate pieces. After
+    // flushing > 1 MiB, the segment estimate is ~1 MiB, so 6 unconstrained
+    // pieces would reserve ~6 MiB > 4 MiB memory_limit.
+    let keys_per_run = 300u16;
+    let total_keys = keys_per_run * 6;
+    let runs: Vec<_> = (0..6u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 512]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for key in 0..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 600]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(1, Ordering::Relaxed);
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    let peak = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert!(peak > 0, "concurrent pieces must record reservations");
+    assert!(
+        peak <= limit,
+        "peak reserved {peak} exceeded memory_limit {limit}"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    for key in (0..total_keys).step_by(17) {
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&[3; 600][..])
+        );
+    }
+}

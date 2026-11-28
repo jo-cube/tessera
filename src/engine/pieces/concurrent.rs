@@ -21,7 +21,9 @@ struct Queue {
     report: CompactionReport,
     completed: usize,
     peak_output: usize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
+    peak_reserved: usize,
+    #[cfg(any(test, feature = "diagnostics"))]
     peak_running: usize,
     #[cfg(feature = "diagnostics")]
     waited_pieces: usize,
@@ -92,9 +94,13 @@ impl Pipeline {
                 let piece = queue.pending.pop_front().unwrap();
                 queue.reserved += piece.request;
                 queue.running += 1;
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    queue.peak_reserved = queue.peak_reserved.max(queue.reserved);
+                    queue.peak_running = queue.peak_running.max(queue.running);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
-                    queue.peak_running = queue.peak_running.max(queue.running);
                     if piece.waited {
                         queue.waited_pieces += 1;
                     }
@@ -144,7 +150,8 @@ impl CompactionJob<'_> {
         let forced = self.engine.piece_output_budget.load(Relaxed);
         #[cfg(test)]
         let output_budget = if forced == 0 { output_budget } else { forced };
-        let capacity = output_budget.saturating_mul(self.engine.background_threads);
+        #[cfg(test)]
+        let forced_capacity = output_budget.saturating_mul(self.engine.background_threads);
         let sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
         let mut bottom: VecDeque<_> = std::mem::take(&mut self.inputs).into();
         let mut groups: Vec<Vec<SharedRun>> = Vec::new();
@@ -245,7 +252,7 @@ impl CompactionJob<'_> {
                 .max(output_budget);
             #[cfg(test)]
             if forced != 0 {
-                piece.request = piece.request.min(capacity);
+                piece.request = piece.request.min(forced_capacity);
             }
             #[cfg(test)]
             match self.engine.piece_request.load(Relaxed) {
@@ -254,6 +261,25 @@ impl CompactionJob<'_> {
             }
         }
         let workers = self.engine.background_threads.min(tasks.len()).max(1);
+        // Admit up to `workers` pieces at once by sizing the shared output
+        // capacity to the sum of the `workers` largest piece allowances,
+        // bounded by `memory_limit` when configured. Unpublished output stays
+        // within `capacity` because each running piece is capped by its
+        // `OutputBudget` and charged through `resources`.
+        let mut requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
+        requests.sort_unstable_by(|a, b| b.cmp(a));
+        let sum = requests[..workers]
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .max(output_budget.saturating_mul(workers));
+        let capacity = self.engine.memory_limit.map_or(sum, |limit| sum.min(limit));
+        #[cfg(test)]
+        let capacity = if forced != 0 {
+            forced_capacity
+        } else {
+            capacity
+        };
         #[cfg(feature = "diagnostics")]
         let initial_requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
         let pipeline = Pipeline {
@@ -266,7 +292,9 @@ impl CompactionJob<'_> {
                 report,
                 completed: 0,
                 peak_output: 0,
-                #[cfg(feature = "diagnostics")]
+                #[cfg(any(test, feature = "diagnostics"))]
+                peak_reserved: 0,
+                #[cfg(any(test, feature = "diagnostics"))]
                 peak_running: 0,
                 #[cfg(feature = "diagnostics")]
                 waited_pieces: 0,
@@ -307,6 +335,17 @@ impl CompactionJob<'_> {
             .queue
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self.engine
+                .resources
+                .peak_reserved
+                .fetch_max(queue.peak_reserved, Relaxed);
+            self.engine
+                .resources
+                .peak_active
+                .fetch_max(queue.peak_running, Relaxed);
+        }
         if let Some(error) = queue.error {
             return Err(error);
         }
@@ -357,7 +396,7 @@ impl CompactionJob<'_> {
         while let Some((mut piece, lease)) = pipeline.take() {
             #[cfg(feature = "diagnostics")]
             let piece_started = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(test, feature = "diagnostics"))]
             {
                 let queue = pipeline
                     .queue
@@ -366,11 +405,11 @@ impl CompactionJob<'_> {
                 self.engine
                     .resources
                     .peak_reserved
-                    .fetch_max(queue.reserved, Relaxed);
+                    .fetch_max(queue.peak_reserved, Relaxed);
                 self.engine
                     .resources
                     .peak_active
-                    .fetch_max(queue.running, Relaxed);
+                    .fetch_max(queue.peak_running, Relaxed);
             }
             #[cfg(test)]
             {
