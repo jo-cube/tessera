@@ -1728,7 +1728,11 @@ impl Core {
         // run can contest; `build` decides record by record. Snapshots and
         // checkpoints keep the directories, and so the runs, they started from.
         let zero_seq = matches!(dest, Dest::Level(level) if level == space.levels.depth());
-        let estimated_run_bytes = space.levels.segment(&fit, cutoff);
+        let estimated_run_bytes = match dest {
+            Dest::Level(level) => space.levels.level_segment(level, &fit, cutoff),
+            #[cfg(test)]
+            _ => space.levels.segment(&fit, cutoff),
+        };
         #[cfg(test)]
         let trace_inputs = space.levels.run_identities(&inputs);
         drop(state);

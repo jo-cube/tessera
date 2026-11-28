@@ -3,8 +3,8 @@ use super::*;
 use std::collections::VecDeque;
 mod concurrent;
 
-/// Bottom input bytes per piece, in estimated full stored runs. A single
-/// oversized bottom run is indivisible and is always accepted on its own.
+/// Bottom input bytes a piece reaches, in estimated full stored runs. A
+/// single oversized bottom run is indivisible and is always accepted on its own.
 const PIECE_RUNS: usize = 1;
 /// One ordinary maximum block, a dictionary and ownership/index metadata must
 /// fit even when tiny private test runs make the ratio estimate much smaller.
@@ -80,11 +80,13 @@ impl<'e> CompactionJob<'e> {
             let mut bytes = 0usize;
             let mut selected = Vec::new();
             while let Some(next) = bottom.front() {
-                let size = next.run.stored_len();
-                if !selected.is_empty() && bytes.saturating_add(size) > budget {
+                // A piece takes runs until it holds a full run's bytes, so
+                // that a short run joins its neighbour rather than making a
+                // short piece of its own.
+                if !selected.is_empty() && bytes >= budget {
                     break;
                 }
-                bytes = bytes.saturating_add(size);
+                bytes = bytes.saturating_add(next.run.stored_len());
                 selected.push(bottom.pop_front().unwrap());
             }
             let end = bottom
@@ -196,6 +198,13 @@ impl<'e> BuiltCompaction<'e> {
             .levels
             .replace_piece(sources, bottom, &outputs, job.dest)
             .map_err(|_| CompactionError::Stale)?;
+        #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
+        if let Dest::Level(level) = job.dest {
+            let stored = output.output_bytes + output.held_bytes;
+            space
+                .levels
+                .record_merge(level, output.logical_bytes, stored);
+        }
         let is_removed = |run: &SharedRun| {
             bottom.iter().any(|r| Arc::ptr_eq(r, run))
                 || sources.iter().any(|(r, _)| Arc::ptr_eq(r, run))

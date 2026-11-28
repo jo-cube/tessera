@@ -547,3 +547,43 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
     assert_eq!(recovered.engine_stats().level0_flushes, 1);
     assert_eq!(ks.get(b"k").unwrap(), Some(vec![8; 32]));
 }
+
+#[test]
+fn full_merged_runs_of_compressible_data_are_not_neighbours() {
+    let target_run_len = 64 << 10;
+    let engine = Engine::in_memory(Options {
+        background_compaction: None,
+        target_run_len,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    // Interleaved keys, so that one generation merges into full runs whose
+    // erased sequences store far denser than the flushes did.
+    let flushes = COMPACTION_TRIGGER as u64;
+    for flush in 0..flushes {
+        for i in 0..1_500u64 {
+            ks.put(&(i * flushes + flush).to_be_bytes(), &[]).unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    let mut kinds = Vec::new();
+    while let Some(report) = engine
+        .core
+        .compact(CompactionPolicy::default(), &mut MergeWorkspace::new())
+        .unwrap()
+    {
+        kinds.push(report.kind);
+    }
+    assert!(!kinds.contains(&CompactionKind::Neighbours), "{kinds:?}");
+    let state = engine.core.read_state();
+    let levels = &state.only().levels;
+    let runs = &levels.runs()[1];
+    assert!(runs.len() >= 4, "{} runs", runs.len());
+    let fit = CompactionPolicy::default().fit(target_run_len, engine.core.level0_stop());
+    // The flush ratio would call two adjacent full runs small.
+    let flushed_small = levels.segment(&fit, None) / 2;
+    let size = |run: &SharedRun| run.run.stored_len() + run.run.held_bytes();
+    assert!(size(&runs[0]) < flushed_small && size(&runs[1]) < flushed_small);
+    assert!(levels.level_segment(1, &fit, None) / 2 < size(&runs[0]));
+}

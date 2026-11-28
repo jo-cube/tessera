@@ -163,6 +163,9 @@ pub(super) struct Levels {
     pending_flushes: VecDeque<(u64, u64, u64)>,
     /// Highest level-0 flush tag belonging to the active cascade, if any.
     pub(super) cascade_end: Option<u64>,
+    /// Per level, the logical and stored bytes merges have published into
+    /// it, for the stored size of a full run there.
+    merged: Vec<(u64, u64)>,
 }
 
 fn bytes_of(run: &SharedRun) -> usize {
@@ -227,6 +230,7 @@ impl Levels {
             flushed_stored: 0,
             pending_flushes: VecDeque::new(),
             cascade_end: None,
+            merged: vec![(0, 0); 2],
         }
     }
 
@@ -258,6 +262,7 @@ impl Levels {
         levels.levels.resize_with(depth.max(1) + 1, Vec::new);
         levels.bytes.resize(depth.max(1) + 1, 0);
         levels.cursors.resize_with(depth.max(1) + 1, Vec::new);
+        levels.merged.resize(depth.max(1) + 1, (0, 0));
         for &(level, flush, ref run) in runs {
             levels.levels[level].push(Arc::clone(run));
             if level == 0 {
@@ -698,6 +703,35 @@ impl Levels {
             .clamp(1, target)
     }
 
+    /// Notes that a merge published runs of `logical` bytes of records,
+    /// stored in `stored` bytes, into `level`.
+    pub(super) fn record_merge(&mut self, level: usize, logical: usize, stored: usize) {
+        if let Some((l, s)) = self.merged.get_mut(level) {
+            *l = l.saturating_add(logical as u64);
+            *s = s.saturating_add(stored as u64);
+        }
+    }
+
+    /// The stored and held bytes of a full run in `level`: the run length at
+    /// the ratio merges into that level have had, once they have written a
+    /// run length; before that, [`Self::segment`]. Merged data can be far
+    /// denser than flushed data, so a full run there must not look small.
+    pub(super) fn level_segment(&self, level: usize, fit: &Fit, cutoff: Option<u64>) -> usize {
+        let target = fit.target_run_len.max(1);
+        match self.merged.get(level) {
+            Some(&(logical, stored)) if level > 0 && logical >= target as u64 => {
+                let scaled = target as u128 * stored as u128 / logical as u128;
+                (scaled as usize).clamp(1, target)
+            }
+            _ => self.segment(fit, cutoff),
+        }
+    }
+
+    /// Level 1's least target: [`BASE_SEGMENTS`] of its full runs.
+    fn base(&self, fit: &Fit, cutoff: Option<u64>) -> usize {
+        BASE_SEGMENTS.saturating_mul(self.level_segment(1, fit, cutoff))
+    }
+
     fn target(&self, level: usize, base: usize) -> usize {
         let last = self.levels.len() - 1;
         let shrink = self.ratio.saturating_pow((last - level) as u32);
@@ -708,7 +742,7 @@ impl Levels {
     /// for the levels above it: dynamic level sizing. Moves nothing.
     /// Returns how many were added.
     pub(super) fn insert_levels(&mut self, fit: &Fit, cutoff: Option<u64>) -> usize {
-        let base = BASE_SEGMENTS.saturating_mul(self.segment(fit, cutoff));
+        let base = self.base(fit, cutoff);
         let mut added = 0;
         loop {
             let last = self.levels.len() - 1;
@@ -719,6 +753,7 @@ impl Levels {
             self.levels.insert(1, Vec::new());
             self.bytes.insert(1, 0);
             self.cursors.insert(1, Vec::new());
+            self.merged.insert(1, (0, 0));
             added += 1;
         }
     }
@@ -730,8 +765,8 @@ impl Levels {
             && self.generation_l0_len(end) == 0
         {
             self.insert_levels(fit, Some(end));
-            let segment = self.segment(fit, Some(end));
-            if self.due_deeper(segment).is_none() && self.plan_neighbours(segment).is_none() {
+            let base = self.base(fit, Some(end));
+            if self.due_deeper(base).is_none() && self.plan_neighbours(fit, Some(end)).is_none() {
                 self.cascade_end = None;
             }
         }
@@ -756,11 +791,10 @@ impl Levels {
         if gen_len > 0 {
             return self.plan_generation_l0(gen_len);
         }
-        let segment = self.segment(fit, Some(end));
-        if let Some((level, _, _)) = self.due_deeper(segment) {
+        if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
             return self.plan_level(level, fit, false);
         }
-        self.plan_neighbours(segment).unwrap_or(Plan::Idle)
+        self.plan_neighbours(fit, Some(end)).unwrap_or(Plan::Idle)
     }
 
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
@@ -773,11 +807,11 @@ impl Levels {
         if self.generation_l0_len(end) > 0 {
             return Some(Score::new(1, 1, 1));
         }
-        let segment = self.segment(fit, Some(end));
-        if let Some((_, numerator, denominator)) = self.due_deeper(segment) {
+        if let Some((_, numerator, denominator)) = self.due_deeper(self.base(fit, Some(end))) {
             return Some(Score::new(1, numerator, denominator));
         }
-        self.plan_neighbours(segment).map(|_| Score::new(0, 1, 1))
+        self.plan_neighbours(fit, Some(end))
+            .map(|_| Score::new(0, 1, 1))
     }
 
     /// Bytes a reclaiming compaction could free at most: every level above
@@ -795,8 +829,7 @@ impl Levels {
     }
 
     /// The highest-scoring deeper level (`1..last`) over its target.
-    fn due_deeper(&self, segment: usize) -> Option<(usize, usize, usize)> {
-        let base = BASE_SEGMENTS.saturating_mul(segment);
+    fn due_deeper(&self, base: usize) -> Option<(usize, usize, usize)> {
         let last = self.levels.len() - 1;
         let mut due: Vec<(usize, usize, usize)> = Vec::new();
         for level in 1..last {
@@ -848,14 +881,13 @@ impl Levels {
     /// still follows the same source, overlap and output-cut policy.
     pub(super) fn plan_reclaim(&self, fit: &Fit) -> Plan {
         let eager = Fit { trigger: 1, ..*fit };
-        let segment = self.segment(&eager, None);
-        if let Some((level, _, _)) = self.due_deeper(segment) {
+        if let Some((level, _, _)) = self.due_deeper(self.base(&eager, None)) {
             return self.plan_level(level, &eager, false);
         }
         if self.has_level0() {
             return self.plan_level(0, &eager, false);
         }
-        if let Some(plan) = self.plan_neighbours(segment) {
+        if let Some(plan) = self.plan_neighbours(&eager, None) {
             return plan;
         }
         let last = self.levels.len() - 1;
@@ -971,12 +1003,13 @@ impl Levels {
         }
     }
 
-    /// Two adjacent runs of a level below 0, both under half a segment,
-    /// whose merged range overlaps at most `ratio` segments' bytes below.
-    fn plan_neighbours(&self, segment: usize) -> Option<Plan> {
-        let small = segment / 2;
+    /// Two adjacent runs of a level below 0, both under half a full run of
+    /// that level, whose merged range overlaps at most `ratio` full runs'
+    /// bytes below.
+    fn plan_neighbours(&self, fit: &Fit, cutoff: Option<u64>) -> Option<Plan> {
         let last = self.levels.len() - 1;
         for level in 1..=last {
+            let small = self.level_segment(level, fit, cutoff) / 2;
             let here = &self.levels[level];
             for pair in here.windows(2) {
                 let (a, b) = (&pair[0], &pair[1]);
@@ -987,7 +1020,9 @@ impl Levels {
                     let below = &self.levels[level + 1];
                     let range = overlapping(below, min_of(a), max_of(b));
                     below[range].iter().map(bytes_of).sum::<usize>()
-                        <= self.ratio.saturating_mul(segment)
+                        <= self
+                            .ratio
+                            .saturating_mul(self.level_segment(level + 1, fit, cutoff))
                 };
                 if bounded {
                     return Some(Plan::Neighbours {
@@ -1021,6 +1056,7 @@ impl Levels {
         assert!(self.levels.len() >= 2);
         assert_eq!(self.bytes.len(), self.levels.len());
         assert_eq!(self.cursors.len(), self.levels.len());
+        assert_eq!(self.merged.len(), self.levels.len());
         for (level, runs) in self.levels.iter().enumerate() {
             assert_eq!(self.bytes[level], total_bytes(runs), "level {level} bytes");
             if level > 0 {

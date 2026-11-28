@@ -268,6 +268,8 @@ pub struct Compacted {
     pub output_bytes: usize,
     /// Their [`Run::held_bytes`]: key filters and physical segment metadata.
     pub held_bytes: usize,
+    /// Their records' logical bytes, as run lengths count them.
+    pub logical_bytes: usize,
     /// The workspace estimate checked before decoding.
     pub workspace_bytes: usize,
     /// What was read and written.
@@ -610,6 +612,7 @@ fn try_compact_parallel_in<'a>(
         runs: Vec::new(),
         output_bytes: 0,
         held_bytes: 0,
+        logical_bytes: 0,
         workspace_bytes: metadata,
         stats: CompactStats::default(),
         copied: CopyStats::default(),
@@ -618,6 +621,7 @@ fn try_compact_parallel_in<'a>(
         out.runs.extend(part.runs);
         out.output_bytes += part.output_bytes;
         out.held_bytes += part.held_bytes;
+        out.logical_bytes += part.logical_bytes;
         out.workspace_bytes += part.workspace_bytes;
         out.stats.records_read += part.stats.records_read;
         out.stats.records_written += part.stats.records_written;
@@ -878,6 +882,7 @@ fn compact_range_checked<'a>(
         runs: output.runs,
         output_bytes: output.bytes - output.held_bytes,
         held_bytes: output.held_bytes,
+        logical_bytes: output.logical,
         workspace_bytes: range.needed,
         stats,
         copied: forward.stats,
@@ -1054,6 +1059,8 @@ struct Output<'c> {
     hash_bytes: usize,
     builder: Option<RunBuilder>,
     input: usize,
+    /// Logical bytes of the finished runs.
+    logical: usize,
     runs: Vec<Run<Vec<u8>>>,
     /// Stored and filter bytes of the finished runs.
     bytes: usize,
@@ -1091,6 +1098,7 @@ impl<'c> Output<'c> {
             hash_bytes: limits.max_workspace_bytes - range.needed,
             builder: None,
             input: 0,
+            logical: 0,
             runs: Vec::new(),
             bytes: 0,
             held_bytes: 0,
@@ -1255,6 +1263,7 @@ impl<'c> Output<'c> {
             return Ok(());
         };
         let run = builder.finish_checked()?;
+        self.logical += self.input;
         self.input = 0;
         self.held_bytes += run.held_bytes();
         self.bytes += run.stored_len() + run.held_bytes();

@@ -184,7 +184,7 @@ pub(super) struct CompactionJob<'e> {
     pub(super) cuts: OutputCuts,
     /// The source's largest key to advance the source level's cursor past.
     pub(super) cursor: Option<Vec<u8>>,
-    /// Stored size of a full target-length run, using the planner estimate.
+    /// Stored size of a full target-length run in the destination level.
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
@@ -541,6 +541,13 @@ impl<'e> CompactionJob<'e> {
         }
         if let Some(key) = &self.cursor {
             space.levels.advance(self.level, key);
+        }
+        #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
+        if let Dest::Level(level) = self.dest {
+            let stored = output.output_bytes + output.held_bytes;
+            space
+                .levels
+                .record_merge(level, output.logical_bytes, stored);
         }
         #[cfg(feature = "diagnostics")]
         #[allow(irrefutable_let_patterns, reason = "test-only destinations")]

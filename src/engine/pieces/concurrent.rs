@@ -111,11 +111,10 @@ impl CompactionJob<'_> {
             let mut bytes = 0usize;
             let mut group = Vec::new();
             while let Some(next) = bottom.front() {
-                let size = next.run.stored_len();
-                if !group.is_empty() && bytes.saturating_add(size) > bottom_budget {
+                if !group.is_empty() && bytes >= bottom_budget {
                     break;
                 }
-                bytes = bytes.saturating_add(size);
+                bytes = bytes.saturating_add(next.run.stored_len());
                 group.push(bottom.pop_front().unwrap());
             }
             groups.push(group);
