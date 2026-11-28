@@ -33,6 +33,10 @@ examples:
 long:
     cargo test --locked --lib long_ -- --ignored --test-threads=2
 
+# Repeat selected library tests in fresh processes; --load adds CPU ballast.
+repeat +args:
+    python3 scripts/repeat.py {{args}}
+
 build:
     cargo build --locked --release --lib
 

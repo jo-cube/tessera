@@ -42,9 +42,11 @@ mod stats;
 mod worker;
 
 #[cfg(test)]
-mod compaction_model_tests;
+// Schedule CPU-heavy ballast before the concurrency suites in repeat runs.
+#[path = "engine/copy_forward_tests.rs"]
+mod ballast_tests;
 #[cfg(test)]
-mod copy_forward_tests;
+mod compaction_model_tests;
 #[cfg(test)]
 mod drop_tests;
 #[cfg(test)]
