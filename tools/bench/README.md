@@ -31,7 +31,7 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 ```
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
-`update_heavy`, `bursts`, `reader_scale`, `writer_scale`, `zipf`,
+`update_heavy`, `reader_scale`, `writer_scale`, `zipf`,
 `stream_state` and `view` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
@@ -130,9 +130,6 @@ Additional selectable cases:
   waits, and live heap sampled every 10 ms through the drain and quiet wait.
   Quiet rows include final heap, stored bytes and physical footprint;
   `update_heavy_settled` includes quiet maintenance in write amplification.
-- `bursts`: four update bursts, each just over one memtable of updates, on a
-  settled database with 6 s quiet gaps between them, reporting compaction
-  input/output bytes, CPU, stored bytes and heap after the final gap.
 - `reader_scale`: 1, 2, 4, 8 reader threads (plus `maxt` at available
   parallelism when larger), measuring latest-state `Reader` and (on Tessera)
   `Snapshot` readers over uniform and scrambled Zipfian (θ = 0.99) lookups,

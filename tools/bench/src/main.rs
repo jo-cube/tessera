@@ -509,7 +509,7 @@ impl Span {
 // ---- orchestrator ----
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
-const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,bursts,reader_scale,writer_scale,zipf,\
+const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
     stream_state,view";
 
 /// Comma-separated selections; each defaults to everything.
@@ -953,14 +953,6 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
                 mixed(&store, &data, &mut rng, &out, rate);
             }
         }
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    if engine == "tessera" && wants(cases, "bursts") {
-        data.state.fill(ORIGINAL);
-        let store = open("bursts");
-        bursts(&store, &mut data, &mut rng, &memory, &out);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1525,72 +1517,6 @@ fn update_heavy(
         format!("{:.2}", peak as f64 / MIB as f64),
     );
     gate(store, data, rng, out, "update_heavy");
-}
-
-/// Four update bursts (each ~1.2 memtables) separated by 6 s quiet gaps on a
-/// settled database, reporting total compaction work, CPU and final memory.
-fn bursts(store: &Store, data: &mut Data, rng: &mut Rng, memory: &MemoryReference, out: &Out) {
-    let Store::T(engine, _) = store else { return };
-    {
-        let mut b = store.batch();
-        let mut bytes = 0;
-        for i in 0..data.recs.len() {
-            let v = data.value(i);
-            bytes += data.key_len + v.len();
-            b.push(data.recs[i].key(), Some(v));
-            if bytes >= 64 * MIB || i + 1 == data.recs.len() {
-                store.ingest(&mut b, "");
-                bytes = 0;
-            }
-        }
-    }
-    store.drain();
-    let mut b = store.batch();
-    let before = store.counters();
-    let before_bg = engine.background_status().unwrap();
-    let span = Span::new();
-    trace_phase("bursts");
-    let (mut next, mut ops, mut written) = (0usize, 0usize, 0usize);
-    let mut after_bg = before_bg.clone();
-    for _ in 0..4 {
-        let mut charge = 0usize;
-        while charge < 76 * MIB {
-            for _ in 0..256 {
-                let i = data.updates[next % data.updates.len()] as usize;
-                let v = data.update(i);
-                let vlen = v.len();
-                b.push(data.recs[i].key(), Some(v));
-                data.state[i] = UPDATED;
-                written += data.key_len + vlen;
-                charge += 1 + data.key_len + vlen + tessera::diagnostics::ENTRY_OVERHEAD;
-                ops += 1;
-                next += 1;
-            }
-            store.write(&mut b);
-        }
-        store.drain_frozen();
-        after_bg = wait_quiet(engine, Duration::from_secs(6), memory.heap).0;
-    }
-    span.finish(out, "bursts", ops, written);
-    out.emit(
-        "bursts",
-        "compaction_input_bytes",
-        after_bg.input_bytes - before_bg.input_bytes,
-    );
-    out.emit(
-        "bursts",
-        "compaction_output_bytes",
-        after_bg.output_bytes - before_bg.output_bytes,
-    );
-    out.emit(
-        "bursts",
-        "compactions",
-        after_bg.compactions - before_bg.compactions,
-    );
-    amplification(out, "bursts", before, store.counters());
-    memory.report(store, out, "bursts", data.live_bytes());
-    store.emit_levels("bursts", || data.recs.len(), out);
-    gate(store, data, rng, out, "bursts");
 }
 
 #[cfg(test)]
