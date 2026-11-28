@@ -1,11 +1,31 @@
 //! Direct run ingestion builds once with placeholder sequences. Publication
 //! assigns one effective sequence to the whole batch, after draining earlier
-//! frozen cohorts and any coarse active overlap. Compaction materializes it;
-//! checkpoints preserve the override.
+//! frozen cohorts and later tables sharing a batch key. Compaction materializes
+//! it; checkpoints preserve the override.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
 use std::ops::Range;
+
+/// Whether an ordered table shares any key with the sorted, unique batch keys.
+/// Starting the table at the first batch key bounds the walk to their range.
+fn overlaps<'a, 'k>(
+    records: impl Iterator<Item = Record<'a>>,
+    keys: impl Iterator<Item = &'k [u8]>,
+) -> bool {
+    let mut keys = keys.peekable();
+    for record in records {
+        while keys.peek().is_some_and(|key| *key < record.key) {
+            keys.next();
+        }
+        match keys.peek() {
+            Some(key) if *key == record.key => return true,
+            None => return false,
+            _ => {}
+        }
+    }
+    false
+}
 
 /// An operation's position in the batch and its prefixed key in scratch.
 struct IndexedKey {
@@ -21,6 +41,33 @@ struct Ingested {
 }
 
 impl Core {
+    /// Waits for the captured rotations, without including later cohorts.
+    fn wait_for_ingest_epoch(&self, epoch: u64) {
+        #[cfg(test)]
+        self.flush_waits.fetch_add(1, Ordering::SeqCst);
+        self.flush_signal.request();
+        self.flush_signal.wait_completed(epoch);
+        if self.flush_signal.failure().is_none() {
+            return;
+        }
+        // A failed worker leaves the captured cohorts for synchronous flushes.
+        loop {
+            let serial = self.serialize_flush();
+            let parts = self.read_all_partitions();
+            if parts.iter().all(|part| {
+                part.frozen_tickets
+                    .first()
+                    .is_none_or(|ticket| ticket.cohort >= epoch)
+            }) {
+                return;
+            }
+            let shared = self.read_shared();
+            let job = FlushJob::new(self, serial, &parts, &shared);
+            drop((shared, parts));
+            job.build().publish();
+        }
+    }
+
     /// Builds sorted, unique records into runs of their own keyspace, with
     /// placeholder sequences.
     fn build_ingestion<'a>(
@@ -68,14 +115,8 @@ impl Core {
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
         self.admit_unlocked()?;
-        // Admission may wait for build memory. Exclude its writers before
-        // reserving that memory, so publication never waits on those writers.
-        let mut ingesting = self.memory_limit.map(|_| {
-            self.ingesting
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-        });
         batch.check_live()?;
+        let accepted_epoch = self.rotation_epoch();
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
@@ -143,46 +184,57 @@ impl Core {
                 )
             })
             .collect();
+        self.wait_for_ingest_epoch(accepted_epoch);
+        let keys = || indexed_keys.iter().map(stored_key);
         let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
         let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
         let touched = batch.partitions();
-        // Publication excludes writers so new cohorts cannot prolong the drain.
-        // Checkpoints can freeze the remaining
-        // active tables once, but cannot refill them without a memtable writer.
-        let _ingesting = ingesting.get_or_insert_with(|| {
-            self.ingesting
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-        });
-        let mut guards = self.write_all_partitions();
+        let mut guards = self.write_partitions(&touched);
         batch.check_live()?;
+        // Freeze the accepted active cohort before waiting without its locks.
+        // A later rotation leaves only exact overlap checks to do below.
+        let may_overlap = guards.iter().any(|part| {
+            part.active
+                .iter_from_in(Key::plain(lo))
+                .next()
+                .is_some_and(|record| record.key <= hi)
+        });
+        if may_overlap && self.rotation_epoch() == accepted_epoch {
+            drop(guards);
+            let mut all = self.write_all_partitions();
+            let froze = self.rotation_epoch() == accepted_epoch
+                && self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables
+                && self.freeze_cohort(&mut all, false);
+            let epoch = self.rotation_epoch();
+            drop(all);
+            if froze {
+                self.wait_for_ingest_epoch(epoch);
+            }
+            guards = self.write_partitions(&touched);
+        }
         loop {
             if self.level0_full() {
                 drop(guards);
                 self.wait_for_level0_unlocked();
-                guards = self.write_all_partitions();
-                continue;
-            }
-            if guards.iter().any(|part| !part.frozen.is_empty()) {
+            } else if guards.iter().any(|part| {
+                part.frozen
+                    .iter()
+                    .any(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
+            }) {
                 drop(guards);
                 self.flush_signal.request();
                 self.wait_for_flush_unlocked();
-                guards = self.write_all_partitions();
-                continue;
+            } else if guards
+                .iter()
+                .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()))
+            {
+                let seen = self.rotation_epoch();
+                drop(guards);
+                self.rotate_all(Some(seen), 0, true, false);
+            } else {
+                break;
             }
-            // All earlier cohorts have published, so a frozen slot is free.
-            let may_overlap = touched.iter().any(|&p| {
-                guards[p]
-                    .active
-                    .iter_from_in(Key::plain(lo))
-                    .next()
-                    .is_some_and(|record| record.key <= hi)
-            });
-            if may_overlap && self.freeze_cohort(&mut guards, false) {
-                self.flush_signal.request();
-                continue;
-            }
-            break;
+            guards = self.write_partitions(&touched);
         }
         drop(indexed_keys);
         drop(stored);
@@ -609,6 +661,56 @@ mod tests {
                 std::fs::remove_dir_all(&dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn later_overlapping_frozen_and_active_tables_publish_before_ingestion() {
+        for compression in [Compression::Uncompressed, Compression::Zstd] {
+            let engine = Engine::in_memory(Options {
+                compression,
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap();
+            engine.ks().put(b"a", b"before").unwrap();
+            let during = engine.clone();
+            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+                during.ks().put(b"a", b"later frozen").unwrap();
+                let epoch = during.core.rotation_epoch();
+                during.core.rotate_all(Some(epoch), 0, true, false);
+                during.ks().put(b"a", b"later active").unwrap();
+                during.ks().delete(b"b").unwrap();
+            }));
+            let mut batch = WriteBatch::new();
+            for key in [b"a", b"b", b"c"] {
+                batch.put(&engine.ks(), key, b"ingest");
+            }
+            assert_eq!(engine.ingest_sorted(&batch), Ok(5));
+            assert_eq!(engine.engine_stats().flushes, 3);
+            check_engine(&engine, [Some(b"ingest"); 3]);
+            engine.flush().unwrap();
+            settle(&engine);
+            check_engine(&engine, [Some(b"ingest"); 3]);
+        }
+    }
+
+    #[test]
+    fn ingestion_finishes_earlier_cohorts_after_a_flush_worker_failure() {
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        *engine.core.before_flush_build.lock().unwrap() =
+            Some(Arc::new(|| panic!("flush build failed")));
+        engine.ks().put(b"z", b"earlier").unwrap();
+        engine.core.rotate_all(Some(0), 0, true, false);
+        let mut batch = WriteBatch::new();
+        batch.put(&engine.ks(), b"a", b"ingest");
+        assert_eq!(engine.ingest_sorted(&batch), Ok(2));
+        assert_eq!(engine.engine_stats().flushes, 1);
+        assert_eq!(engine.ks().get(b"z").unwrap(), Some(b"earlier".to_vec()));
+        assert_eq!(engine.ks().get(b"a").unwrap(), Some(b"ingest".to_vec()));
     }
 
     fn last_sequence_engine() -> (Engine, WriteBatch) {

@@ -402,7 +402,7 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
 }
 
 #[test]
-fn ingestion_drains_cohorts_outside_its_partitions_and_bounds_new_writes() {
+fn ingestion_drains_cohorts_outside_its_partitions() {
     let engine = Engine::in_memory(Options {
         partitions: Some(2),
         memtable_size: 512,
@@ -437,10 +437,9 @@ fn ingestion_drains_cohorts_outside_its_partitions_and_bounds_new_writes() {
     std::thread::scope(|scope| {
         let ingest = scope.spawn(|| engine.write_seq(&batch).unwrap());
         crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
-        let later = scope.spawn(|| ks.put_seq(&earlier, b"later").unwrap());
+        let later = ks.put_seq(&earlier, b"later").unwrap();
         release_tx.send(()).unwrap();
-        let seq = ingest.join().unwrap();
-        assert_eq!(later.join().unwrap(), seq + 1);
+        assert!(later < ingest.join().unwrap());
     });
     assert_eq!(engine.engine_stats().flushes, 1);
     *engine.core.before_flush_select.lock().unwrap() = None;
@@ -452,7 +451,7 @@ fn ingestion_drains_cohorts_outside_its_partitions_and_bounds_new_writes() {
 }
 
 #[test]
-fn memory_limited_ingestion_excludes_admission_before_reserving_build_memory() {
+fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
     let engine = Engine::in_memory(Options {
         memtable_size: 512,
         memory_limit: Some(2 << 20),
@@ -466,9 +465,7 @@ fn memory_limited_ingestion_excludes_admission_before_reserving_build_memory() {
     let release_rx = Mutex::new(release_rx);
     let core = Arc::clone(&engine.core);
     *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-        // A writer doing admission could otherwise wait for this build while
-        // holding the shared gate needed by the build's publication.
-        assert!(core.ingesting.try_read().is_err());
+        // Admission can wait for this build without holding a publication lock.
         assert!(core.usage_all().used > core.memory_limit.unwrap());
         ready_tx.send(()).unwrap();
         release_rx.lock().unwrap().recv().unwrap();
@@ -482,7 +479,125 @@ fn memory_limited_ingestion_excludes_admission_before_reserving_build_memory() {
         ready_rx.recv().unwrap();
         let later = scope.spawn(|| ks.put_seq(b"later", b"admitted").unwrap());
         release_tx.send(()).unwrap();
-        assert_eq!(later.join().unwrap(), ingestion.join().unwrap() + 1);
+        ingestion.join().unwrap();
+        later.join().unwrap();
     });
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
+}
+
+fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
+    for threads in [1, 2, 4] {
+        for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {
+            let engine = Engine::in_memory(Options {
+                partitions: Some(4),
+                memtable_size: 4096,
+                memory_limit,
+                background_threads: threads,
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine
+                .keyspace_with("image", PartitionKey::WholeKey)
+                .unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
+                ready_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }));
+            for cohort in 0..pending {
+                ks.put(b"z-earlier", &[cohort as u8; 300]).unwrap();
+                engine.core.rotate_all(Some(cohort), 0, true, false);
+            }
+            ready_rx.recv().unwrap();
+            let accepted = engine.core.rotation_epoch();
+            let mut batch = WriteBatch::new();
+            for key in 0..32u8 {
+                batch.put(&ks, &[b'a', key], &[7; 300]);
+            }
+            let start = std::sync::Barrier::new(5);
+            let stop = AtomicBool::new(false);
+            let (written_tx, written_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let mut writers = Vec::new();
+                for writer in 0..4u8 {
+                    let written = written_tx.clone();
+                    let (ks, start, stop) = (&ks, &start, &stop);
+                    writers.push(scope.spawn(move || {
+                        start.wait();
+                        let mut writes = 0u64;
+                        loop {
+                            let mut key = [0; 10];
+                            key[..2].copy_from_slice(&[b'z', writer]);
+                            key[2..].copy_from_slice(&writes.to_be_bytes());
+                            ks.put(&key, &[writer; 300]).unwrap();
+                            writes += 1;
+                            written.send(writer).unwrap();
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        writes
+                    }));
+                }
+                let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+                let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
+                crate::test_support::wait_until(|| {
+                    engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                });
+                start.wait();
+                // This write completes while an accepted cohort is still held.
+                written_rx.recv().unwrap();
+                for _ in 1..pending {
+                    release_tx.send(()).unwrap();
+                    ready_rx.recv().unwrap();
+                }
+                crate::test_support::wait_until(|| engine.core.rotation_epoch() > accepted);
+                release_tx.send(()).unwrap();
+                // Hold the first later cohort: ingestion must finish without it.
+                ready_rx.recv().unwrap();
+                ingestion.join().unwrap();
+                let later = engine.core.rotation_epoch() - accepted;
+                assert!(later > 0);
+                assert_eq!(engine.engine_stats().flushes, accepted);
+                assert!(engine.core.read_all_partitions().iter().any(|part| {
+                    part.frozen_tickets
+                        .iter()
+                        .any(|ticket| ticket.cohort >= accepted)
+                }));
+                stop.store(true, Ordering::Release);
+                *engine.core.before_flush_select.lock().unwrap() = None;
+                release_tx.send(()).unwrap();
+                let writes: u64 = writers
+                    .into_iter()
+                    .map(|writer| {
+                        let writes = writer.join().unwrap();
+                        assert!(writes > 0);
+                        writes
+                    })
+                    .sum();
+                assert!(writes > 0);
+                eprintln!(
+                    "memory_limit={}, threads={threads}, accepted={accepted}: waited {accepted} cohorts, later frozen={later}, later waited=0, writer completions={writes}",
+                    memory_limit.is_some()
+                );
+            });
+            engine.flush().unwrap();
+            for key in 0..32u8 {
+                assert_eq!(ks.get(&[b'a', key]).unwrap(), Some(vec![7; 300]));
+            }
+        }
+    }
+}
+
+#[test]
+fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
+    ingestion_with_continuous_writers(None);
+}
+
+#[test]
+fn memory_limited_disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
+    ingestion_with_continuous_writers(Some(64 << 20));
 }
