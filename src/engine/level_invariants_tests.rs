@@ -140,10 +140,8 @@ fn reads_match_a_model_through_leveled_compaction() {
     }
     let stats = engine.engine_stats();
     assert!(stats.levels >= 2, "{stats:?}");
-    for kind in ["Merge", "Move"] {
-        assert!(steps.kinds.contains_key(kind), "{steps:?}");
-    }
-    assert!(stats.level0_flushes <= 4, "{stats:?}");
+    assert!(steps.kinds.contains_key("Merge"), "{steps:?}");
+    assert!(stats.level0_flushes < COMPACTION_TRIGGER, "{stats:?}");
     drop((now, snapshots));
     crate::test_support::wait_until(|| engine.engine_stats().retained_run_bytes == 0);
     assert_eq!(engine.engine_stats().retained_run_bytes, 0);
@@ -338,9 +336,9 @@ fn flushes_after_recovery_split_at_the_recovered_runs() {
     let existing_level0 = engine.engine_stats().level0_runs;
     let before = engine.snapshot();
     let level0 = writes(&engine, &mut model);
-    assert!(
-        level0 > unsplit,
-        "the flushes were cut at recovered boundaries: {level0} level-0 runs, {unsplit} unsplit"
+    assert_eq!(
+        level0, unsplit,
+        "ordinary flushes stay independent of level-1 run boundaries"
     );
     assert_eq!(engine.engine_stats().levels, 1, "nothing has compacted yet");
     assert_eq!(scan(&engine.snapshot()), model);
@@ -456,7 +454,10 @@ fn flushes_split_at_level_1_boundaries_and_stay_bounded() {
             assert!(steps[at].refusal.is_none(), "{:?}", steps[at]);
         }
     }
-    assert!(runs[0] > runs[1], "splitting cut some flushes: {runs:?}");
+    assert_eq!(
+        runs[0], runs[1],
+        "ordinary flushes stay independent of level-1 boundaries: {runs:?}"
+    );
     for engine in &engines {
         assert_eq!(scan(&engine.snapshot()), model);
         level_ids(engine);
@@ -497,7 +498,7 @@ fn a_flush_split_at_stale_boundaries_publishes_correctly() {
         put(&engine, index * 59 + 3, 20_000 + index);
     }
     let job = engine.core.begin_flush().unwrap();
-    assert!(!job.spaces[0].2.at.is_empty());
+    assert!(job.spaces[0].2.at.is_empty());
     // ... then compaction rewrites level 1 under it.
     let mut workspace = MergeWorkspace::new();
     let report = engine.core.compact(eager, &mut workspace).unwrap().unwrap();
@@ -652,7 +653,9 @@ fn an_unselected_overlapping_run_keeps_sequences_until_the_final_merge() {
     engine.ks().put(b"key", b"three").unwrap();
     engine.flush().unwrap();
     let job = engine.core.begin_job(limits).unwrap().unwrap();
-    assert!(!job.others.is_empty());
+    // The newer level-0 ticket has strictly higher sequences and is excluded
+    // from the contest set.
+    assert!(job.others.is_empty());
     assert!(job.zero_seq);
     job.build(&mut MergeWorkspace::new())
         .unwrap()
@@ -734,6 +737,7 @@ fn a_skipped_interleaved_run_keeps_only_the_sequences_it_may_contest() {
     let job = engine
         .core
         .begin_job(CompactionPolicy {
+            reclaim: true,
             max_inputs: 3,
             ..eager
         })
@@ -874,15 +878,15 @@ fn split_level0_flushes_compact_by_overlapping_slice_unlike_unsplit() {
     };
 
     let (split_before, split_inputs, split_after_runs, split_after_flushes) = run_case(true);
-    assert_eq!(split_before, 8);
-    assert_eq!(split_inputs, 5); // 4 lower-slice L0 runs + 1 lower bottom run
-    assert_eq!(split_after_runs, 4);
-    assert_eq!(split_after_flushes, 4);
+    assert_eq!(split_before, 4);
+    assert_eq!(split_inputs, 6); // all 4 generation L0 runs + both bottom runs
+    assert_eq!(split_after_runs, 0);
+    assert_eq!(split_after_flushes, 0);
 
     let (unsplit_before, unsplit_inputs, unsplit_after_runs, unsplit_after_flushes) =
         run_case(false);
-    assert_eq!(unsplit_before, 7); // 1 full-span L0 run + 3 split flushes (6 runs)
-    assert_eq!(unsplit_inputs, 9); // all 7 L0 runs + both bottom runs
+    assert_eq!(unsplit_before, 4);
+    assert_eq!(unsplit_inputs, 6);
     assert_eq!(unsplit_after_runs, 0);
     assert_eq!(unsplit_after_flushes, 0);
 }
@@ -932,7 +936,7 @@ fn level_0_fan_in_charges_sources_and_bounds_all_input_workspace() {
         let source_bytes: usize = runs[0].iter().map(bytes).sum();
         let mut fit = eager.fit(1 << 20, LEVEL0_STOP);
         assert!(bytes(&runs[1][0]) > source_bytes);
-        let selected = |fit: &levels::Fit| match levels.plan(fit) {
+        let selected = |fit: &levels::Fit| match levels.plan_reclaim(fit) {
             levels::Plan::Merge { sources, dests, .. } => {
                 assert_eq!(dests.len(), 1);
                 sources.len()

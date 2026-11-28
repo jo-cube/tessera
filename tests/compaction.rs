@@ -83,23 +83,11 @@ fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
     engine.ks().put(b"k151", b"new").unwrap();
     engine.flush().unwrap();
 
-    // The large run moves to level 1, writing nothing. With two inputs a
-    // job, the tombstone's run merges with it, and the newest run, which
-    // also covers k100, is left out.
+    // Merge the two newer runs while leaving the oldest run (which holds the
+    // shadowed k100) unselected: the tombstone must survive until it merges.
     let mut workspace = MergeWorkspace::new();
     let report = engine
-        .core
-        .compact(options(2), &mut workspace)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (report.kind, report.output_bytes),
-        (CompactionKind::Move, 0)
-    );
-    let report = engine
-        .core
-        .compact(options(2), &mut workspace)
-        .unwrap()
+        .compact_picked(options(8), vec![1, 2], &mut workspace)
         .unwrap();
     assert_eq!(report.kind, CompactionKind::Merge);
     assert_eq!((report.inputs, report.outputs), (2, 1));
@@ -110,7 +98,13 @@ fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
 
     let report = engine
         .core
-        .compact(options(8), &mut workspace)
+        .compact(
+            CompactionPolicy {
+                max_overlap: 2,
+                ..options(8)
+            },
+            &mut workspace,
+        )
         .unwrap()
         .unwrap();
     assert!(report.complete);
@@ -130,8 +124,8 @@ fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
 }
 
 /// Level 0 waits for its trigger: small flushes over a large run are left
-/// alone until there are `max_overlap` of them, and are then merged into it
-/// together, so the large run is rewritten once for all of them.
+/// alone until there are `max_overlap` of them, and are then merged together
+/// in one generation job.
 #[test]
 fn level_0_is_compacted_at_its_trigger_in_one_job() {
     let engine = Engine::in_memory(manual()).unwrap();
@@ -144,6 +138,7 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
     engine.flush().unwrap();
     let mut workspace = MergeWorkspace::new();
     let options = CompactionPolicy::default();
+    let trigger = options.max_overlap;
     // Alone in level 0, below the trigger: nothing is due.
     assert!(
         engine
@@ -153,7 +148,7 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
             .is_none()
     );
     let base = engine.engine_stats().run_bytes;
-    for round in 0..3 {
+    for round in 0..trigger - 2 {
         engine
             .ks()
             .put(b"k0000", format!("{round}").as_bytes())
@@ -164,14 +159,7 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
             .unwrap();
         engine.flush().unwrap();
     }
-    assert_eq!(engine.engine_stats().max_overlap, 4);
-    let report = engine
-        .core
-        .compact(options, &mut workspace)
-        .unwrap()
-        .unwrap();
-    // The oldest, the large run, moves to the empty level 1.
-    assert_eq!(report.kind, CompactionKind::Move);
+    assert_eq!(engine.engine_stats().max_overlap, trigger - 1);
     assert!(
         engine
             .core
@@ -179,15 +167,18 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
             .unwrap()
             .is_none()
     );
-    engine.ks().put(b"k0000", b"3").unwrap();
-    engine.ks().put(b"k1999", b"3").unwrap();
+    engine.ks().put(b"k0000", b"final").unwrap();
+    engine.ks().put(b"k1999", b"final").unwrap();
     engine.flush().unwrap();
     let report = engine
         .core
         .compact(options, &mut workspace)
         .unwrap()
         .unwrap();
-    assert_eq!((report.kind, report.inputs), (CompactionKind::Merge, 5));
+    assert_eq!(
+        (report.kind, report.inputs),
+        (CompactionKind::Merge, trigger)
+    );
     assert!(report.input_bytes > base);
     assert!(report.complete);
     assert!(
@@ -202,8 +193,8 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
         (stats.runs, stats.max_overlap, stats.level0_flushes),
         (1, 1, 0)
     );
-    assert_eq!(get(&engine, b"k0000").unwrap(), b"3");
-    assert_eq!(get(&engine, b"k1999").unwrap(), b"3");
+    assert_eq!(get(&engine, b"k0000").unwrap(), b"final");
+    assert_eq!(get(&engine, b"k1999").unwrap(), b"final");
     assert_eq!(get(&engine, b"k1000").unwrap(), b"base");
     assert_eq!(everything(&engine).len(), 2_000);
 }
@@ -265,7 +256,7 @@ fn filters_follow_runs_through_flushes_splits_compactions_and_snapshots() {
         (compacted.retained_run_bytes, compacted.retained_held_bytes),
         (stats.run_bytes, stats.held_bytes)
     );
-    assert!(inputs.1 > stats.held_bytes);
+    assert!(inputs.1 >= stats.held_bytes);
     // Every key, deleted ones included, reads as the model says, from the
     // compacted runs and from the snapshot's replaced ones.
     for i in 0..1_000 {

@@ -22,14 +22,7 @@ impl<'e> CompactionJob<'e> {
                 return override_bytes;
             }
         }
-        let minimum = if self.engine.background_threads == 1 {
-            1
-        } else {
-            MIN_PIECE_BUDGET
-        };
-        self.estimated_run_bytes
-            .saturating_mul(PIECE_RUNS)
-            .max(minimum)
+        self.estimated_run_bytes.saturating_mul(PIECE_RUNS).max(1)
     }
 
     /// Charges a read workspace that bounds `runs`, for as long as it is held.
@@ -147,6 +140,8 @@ impl<'e> CompactionJob<'e> {
             report.output_bytes,
             peak_output,
         );
+        #[cfg(test)]
+        self.emit_trace(report.output_bytes);
         let _ = piece_count;
         Ok(report)
     }
@@ -210,6 +205,11 @@ impl<'e> BuiltCompaction<'e> {
             .runs
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
         space.runs.extend(outputs.iter().cloned());
+        #[cfg(test)]
+        job.trace_outputs
+            .lock()
+            .unwrap()
+            .extend(outputs.iter().cloned());
         state.published(
             [job.keyspace],
             &job.engine.level0_flushes,

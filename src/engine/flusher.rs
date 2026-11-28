@@ -90,7 +90,10 @@ fn run(core: &Core) {
             progress.requested = false;
         }
         #[cfg(test)]
-        if core.frozen_cohorts.load(Ordering::Acquire) > 0 {
+        {
+            if core.frozen_cohorts.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             let hook = core.before_flush_select.lock().unwrap().clone();
             if let Some(hook) = hook {
                 hook();

@@ -1,0 +1,549 @@
+use super::*;
+use std::sync::{Condvar, mpsc};
+
+type StoredRecord = (Vec<u8>, u64, Option<Vec<u8>>);
+type KeyModel = BTreeMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepSummary {
+    level: usize,
+    kind: CompactionKind,
+    inputs: Vec<RunIdentity>,
+    outputs: Vec<StoredRecord>,
+    output_bytes: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunTrace {
+    steps: BTreeMap<u32, Vec<StepSummary>>,
+    flushed_bytes: u64,
+    compaction_output_bytes: u64,
+}
+
+fn run_records(runs: &[SharedRun]) -> Vec<StoredRecord> {
+    let mut out = Vec::new();
+    for run in runs {
+        let mut ws = crate::run::ReadWorkspace::new();
+        let mut cursor = run.run.cursor(&mut ws);
+        while let Some(rec) = cursor.next_record().unwrap() {
+            let value = match rec.value {
+                Value::Bytes(bytes) => Some(bytes.to_vec()),
+                Value::Tombstone => None,
+            };
+            out.push((rec.key.to_vec(), rec.seq, value));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn scan_all(snapshot: &Snapshot, ks: &Keyspace) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut reader = snapshot.reader();
+    let mut scan = reader.range(ks, ..);
+    let mut out = BTreeMap::new();
+    while let Some((k, v)) = scan.next().unwrap() {
+        out.insert(k.to_vec(), v.to_vec());
+    }
+    out
+}
+
+struct CompactorGate {
+    state: Mutex<(bool, usize)>,
+    changed: Condvar,
+}
+
+impl CompactorGate {
+    fn new(paused: bool) -> Self {
+        Self {
+            state: Mutex::new((paused, 0)),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn pause(&self) {
+        let mut g = self.state.lock().unwrap();
+        *g = (true, 0);
+    }
+
+    fn resume(&self) {
+        let mut g = self.state.lock().unwrap();
+        *g = (false, 0);
+        self.changed.notify_all();
+    }
+
+    fn allow_steps(&self, count: usize) {
+        let mut g = self.state.lock().unwrap();
+        g.0 = true;
+        g.1 += count;
+        self.changed.notify_all();
+    }
+
+    fn enter(&self) {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if !g.0 {
+                return;
+            }
+            if g.1 > 0 {
+                g.1 -= 1;
+                return;
+            }
+            g = self.changed.wait(g).unwrap();
+        }
+    }
+}
+
+fn drain_flushes(
+    core: &Core,
+    ready: &mpsc::Receiver<()>,
+    release: &mpsc::Sender<()>,
+    from: u64,
+    to: u64,
+) {
+    for _ in from..to {
+        ready.recv().unwrap();
+        release.send(()).unwrap();
+    }
+    core.flush_signal.wait_completed(to);
+}
+
+fn pseudo_value(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        out.push((state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8);
+    }
+    out
+}
+
+fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 2048,
+        target_run_len: 2048,
+        level_ratio: 2,
+        partitions: Some(2),
+        background_threads: threads,
+        background_compaction: Some(CompactionPolicy::default()),
+        ..Options::default()
+    })
+    .unwrap();
+    let spaces = [
+        engine
+            .keyspace_with("left", PartitionKey::WholeKey)
+            .unwrap(),
+        engine
+            .keyspace_with("right", PartitionKey::WholeKey)
+            .unwrap(),
+    ];
+    let mut keys = [Vec::new(), Vec::new()];
+    for n in 0..2000u32 {
+        let key = n.to_be_bytes().to_vec();
+        let p = spaces[0].partition_of(&key);
+        if keys[p].len() < 128 {
+            keys[p].push(key);
+        }
+    }
+    assert!(keys.iter().all(|k| k.len() == 128));
+
+    let steps = Arc::new(Mutex::new(BTreeMap::<u32, Vec<StepSummary>>::new()));
+    let steps_sink = Arc::clone(&steps);
+    *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |trace| {
+        let summary = StepSummary {
+            level: trace.level,
+            kind: trace.kind,
+            inputs: trace.inputs,
+            outputs: run_records(&trace.outputs),
+            output_bytes: trace.output_bytes,
+        };
+        steps_sink
+            .lock()
+            .unwrap()
+            .entry(trace.keyspace)
+            .or_default()
+            .push(summary);
+    }));
+
+    let gate = Arc::new(CompactorGate::new(pattern != 0));
+    if pattern != 0 {
+        let g = Arc::clone(&gate);
+        *engine.core.before_compaction_begin.lock().unwrap() = Some(Arc::new(move || {
+            g.enter();
+        }));
+    }
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
+        ready_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+
+    let mut model = [KeyModel::new(), KeyModel::new()];
+    let mut held_snapshot: Option<(Snapshot, [KeyModel; 2])> = None;
+    let mut flushed = 0u64;
+    let mut group = 0usize;
+    let mut mid_cascade_pending = false;
+
+    // Fixed trace of 5,600 writes: >350 rotations (>43 generations per keyspace),
+    // mixing updates, deletes, two keyspaces, and two partitions.
+    let total_writes = 5_600usize;
+    let snap_at = 1_400usize;
+    let drop_snap_at = 3_400usize;
+
+    for i in 0..total_writes {
+        let s = i % 2;
+        let p = (i / 2) % 2;
+        let k_idx = (i * 37 + (i / 512) * 13) % 128;
+        let key = &keys[p][k_idx];
+        if i % 7 == 0 {
+            spaces[s].delete(key).unwrap();
+            model[s].remove(key);
+        } else {
+            let val = pseudo_value(i as u64, 48);
+            spaces[s].put(key, &val).unwrap();
+            model[s].insert(key.clone(), val);
+        }
+
+        let width = match pattern {
+            0 => 1,
+            1 => 2,
+            _ if mid_cascade_pending => 1,
+            _ => {
+                if group % 2 == 1 {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let epoch = engine.core.rotation_epoch();
+        if epoch >= flushed + width as u64 {
+            drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
+            flushed = epoch;
+            group += 1;
+
+            let l0 = engine.engine_stats().level0_flushes;
+            match pattern {
+                0 => {
+                    if l0 >= COMPACTION_TRIGGER {
+                        engine.wait_for_compaction().unwrap();
+                    }
+                }
+                1 => {
+                    if l0 >= LEVEL0_STOP - 2 {
+                        gate.resume();
+                        engine.wait_for_compaction().unwrap();
+                        gate.pause();
+                    }
+                }
+                _ => {
+                    if mid_cascade_pending || l0 >= LEVEL0_STOP - 2 {
+                        gate.resume();
+                        engine.wait_for_compaction().unwrap();
+                        gate.pause();
+                        mid_cascade_pending = false;
+                    } else if l0 >= COMPACTION_TRIGGER {
+                        let before_steps =
+                            steps.lock().unwrap().values().map(Vec::len).sum::<usize>();
+                        gate.allow_steps(1);
+                        crate::test_support::wait_until(|| {
+                            steps.lock().unwrap().values().map(Vec::len).sum::<usize>()
+                                > before_steps
+                        });
+                        mid_cascade_pending = true;
+                    }
+                }
+            }
+        }
+
+        if i == snap_at {
+            let epoch = engine.core.rotation_epoch();
+            drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
+            if engine.engine_stats().level0_flushes >= LEVEL0_STOP - 1 {
+                gate.resume();
+                engine.wait_for_compaction().unwrap();
+                if pattern != 0 {
+                    gate.pause();
+                }
+                mid_cascade_pending = false;
+            }
+            std::thread::scope(|scope| {
+                let f = scope.spawn(|| engine.flush().unwrap());
+                ready_rx.recv().unwrap();
+                release_tx.send(()).unwrap();
+                f.join().unwrap();
+            });
+            flushed = engine.core.rotation_epoch();
+            held_snapshot = Some((engine.snapshot(), model.clone()));
+        }
+        if i == drop_snap_at
+            && let Some((snap, expected)) = held_snapshot.take()
+        {
+            for s in 0..2 {
+                assert_eq!(scan_all(&snap, &spaces[s]), expected[s]);
+            }
+            drop(snap);
+        }
+    }
+
+    let epoch = engine.core.rotation_epoch();
+    drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
+    *engine.core.before_flush_select.lock().unwrap() = None;
+    gate.resume();
+    *engine.core.before_compaction_begin.lock().unwrap() = None;
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+
+    assert!(held_snapshot.is_none());
+    let final_snap = engine.snapshot();
+    for s in 0..2 {
+        assert_eq!(scan_all(&final_snap, &spaces[s]), model[s]);
+    }
+    drop(final_snap);
+
+    assert_eq!(
+        engine
+            .core
+            .resources
+            .forced_compaction_bytes
+            .load(Ordering::Relaxed),
+        0,
+        "no quiet or pressure compaction may fire during steady writes"
+    );
+    assert_eq!(
+        engine.core.timing_rotations.load(Ordering::Relaxed),
+        0,
+        "no timing rotation may fire during steady writes"
+    );
+
+    let stats = engine.engine_stats();
+    let bg = engine.background_status().unwrap();
+    assert!(
+        stats.levels >= 2,
+        "expected multi-level cascades, got depth {}",
+        stats.levels
+    );
+    let recorded = steps.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    for ks in &spaces {
+        let l0_steps = recorded[&ks.id()]
+            .iter()
+            .filter(|step| step.level == 0)
+            .count();
+        assert!(
+            l0_steps >= 40,
+            "expected >= 40 generations for keyspace {}, got {l0_steps}",
+            ks.id()
+        );
+    }
+
+    RunTrace {
+        steps: recorded,
+        flushed_bytes: stats.flushed_bytes,
+        compaction_output_bytes: bg.output_bytes,
+    }
+}
+
+#[test]
+fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
+    let reference = replay_cascades(1, 0);
+    for threads in [1, 2, 4] {
+        for pattern in 0..3 {
+            let trace = replay_cascades(threads, pattern);
+            assert_eq!(
+                trace.flushed_bytes, reference.flushed_bytes,
+                "flushed_bytes mismatch at threads={threads}, pattern={pattern}"
+            );
+            assert_eq!(
+                trace.compaction_output_bytes, reference.compaction_output_bytes,
+                "compaction_output_bytes mismatch at threads={threads}, pattern={pattern}"
+            );
+            assert_eq!(
+                trace.steps, reference.steps,
+                "step trace mismatch at threads={threads}, pattern={pattern}"
+            );
+        }
+    }
+}
+
+#[test]
+fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
+    let engine = Engine::in_memory(Options {
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    // Publish 11 overlapping tickets: 0..=7 form generation 0, 8..=10 are newer.
+    for round in 0..11u8 {
+        ks.put(b"a", &[round; 32]).unwrap();
+        if round == 7 {
+            ks.delete(b"gone").unwrap();
+        } else if round < 7 {
+            ks.put(b"gone", &[round; 32]).unwrap();
+        }
+        ks.put(b"z", &[round; 32]).unwrap();
+        engine.flush().unwrap();
+    }
+    assert_eq!(engine.engine_stats().level0_flushes, 11);
+
+    let job = engine
+        .core
+        .begin_job(CompactionPolicy::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.level, 0);
+    // Exact oldest 8 tickets only; tickets 8..=10 are untouched and excluded from `others`.
+    assert_eq!(job.inputs.len(), COMPACTION_TRIGGER);
+    let tags: Vec<_> = job.trace_inputs.iter().map(|i| i.1.unwrap()).collect();
+    assert_eq!(tags, (0..COMPACTION_TRIGGER as u64).collect::<Vec<_>>());
+    assert!(
+        job.others.is_empty(),
+        "newer L0 tickets must be excluded from contest set"
+    );
+    assert!(job.zero_seq);
+
+    let report = job
+        .build(&mut MergeWorkspace::new())
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert!(report.complete);
+    assert_eq!(engine.engine_stats().level0_flushes, 3);
+    // The deleted key's tombstone was discarded cleanly; newer tickets still win on live keys.
+    assert_eq!(ks.get(b"gone").unwrap(), None);
+    assert_eq!(ks.get(b"a").unwrap(), Some(vec![10; 32]));
+    assert_eq!(ks.get(b"z").unwrap(), Some(vec![10; 32]));
+    // Output records in bottom have sequence erased to 0.
+    let state = engine.core.read_state();
+    let bottom = state.only().levels.runs().last().unwrap();
+    assert_eq!(bottom.len(), 1);
+    let recs = run_records(bottom);
+    assert!(recs.iter().all(|(k, seq, _)| k != b"gone" && *seq == 0));
+}
+
+#[test]
+fn forced_compaction_bytes_tracks_quiet_and_reclaim_apart_from_cascades() {
+    // 1. Ordinary generation cascade records zero forced bytes.
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.ks();
+    for round in 0..COMPACTION_TRIGGER as u8 {
+        ks.put(b"k", &[round; 64]).unwrap();
+        engine.flush().unwrap();
+    }
+    engine.wait_for_compaction().unwrap();
+    assert!(engine.background_status().unwrap().output_bytes > 0);
+    assert_eq!(
+        engine
+            .core
+            .resources
+            .forced_compaction_bytes
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // 2. Quiet-period settle increments forced_compaction_bytes.
+    ks.put(b"k", &[99; 64]).unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    assert_eq!(
+        engine
+            .core
+            .resources
+            .forced_compaction_bytes
+            .load(Ordering::Relaxed),
+        0
+    );
+    let activity = engine.core.write_activity(&engine.core.read_shared());
+    let report = engine
+        .core
+        .compact_when(
+            CompactionPolicy::default(),
+            &mut MergeWorkspace::new(),
+            Some(activity),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(report.output_bytes > 0);
+    let forced_quiet = engine
+        .core
+        .resources
+        .forced_compaction_bytes
+        .load(Ordering::Relaxed);
+    assert_eq!(forced_quiet, report.output_bytes as u64);
+
+    // 3. Reclaim increments forced_compaction_bytes.
+    ks.put(b"k", &[100; 64]).unwrap();
+    engine.flush().unwrap();
+    let reclaim_report = engine
+        .core
+        .compact(
+            CompactionPolicy {
+                reclaim: true,
+                max_overlap: 1,
+                ..CompactionPolicy::default()
+            },
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(reclaim_report.output_bytes > 0);
+    assert_eq!(
+        engine
+            .core
+            .resources
+            .forced_compaction_bytes
+            .load(Ordering::Relaxed),
+        forced_quiet + reclaim_report.output_bytes as u64
+    );
+}
+
+#[test]
+fn recovered_level_0_runs_form_generations_in_tag_order() {
+    let dir = crate::test_support::Scratch::new("recovered-generations");
+    let opts = Options {
+        background_compaction: None,
+        ..Options::default()
+    };
+    let engine = Engine::in_memory(opts).unwrap();
+    let ks = engine.ks();
+    for round in 0..6u8 {
+        ks.put(b"k", &[round; 32]).unwrap();
+        engine.flush().unwrap();
+    }
+    engine.checkpoint_to(&dir.0).unwrap();
+    engine.close().unwrap();
+
+    let recovered = Engine::open(&dir.0, opts).unwrap();
+    let ks = recovered.ks();
+    // 6 recovered tags < 8: nothing due yet.
+    assert!(
+        recovered
+            .core
+            .compact(CompactionPolicy::default(), &mut MergeWorkspace::new())
+            .unwrap()
+            .is_none()
+    );
+    // Add 3 more flushes (tags 6, 7, 8): total 9 -> generation takes 0..=7, leaves tag 8.
+    for round in 6..9u8 {
+        ks.put(b"k", &[round; 32]).unwrap();
+        recovered.flush().unwrap();
+    }
+    let job = recovered
+        .core
+        .begin_job(CompactionPolicy::default())
+        .unwrap()
+        .unwrap();
+    let tags: Vec<_> = job.trace_inputs.iter().map(|i| i.1.unwrap()).collect();
+    assert_eq!(tags, (0..8u64).collect::<Vec<_>>());
+    job.build(&mut MergeWorkspace::new())
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(recovered.engine_stats().level0_flushes, 1);
+    assert_eq!(ks.get(b"k").unwrap(), Some(vec![8; 32]));
+}

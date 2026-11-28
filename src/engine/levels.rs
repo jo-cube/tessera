@@ -10,7 +10,7 @@
 //! Checkpoints preserve level membership and level-0 flush tags. Scheduling
 //! cursors and size estimates restart on recovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -156,10 +156,13 @@ pub(super) struct Levels {
     /// Per level, the key after the last source taken from it.
     cursors: Vec<Vec<u8>>,
     /// Logical bytes (keys, values and per-record overhead, as run lengths
-    /// count them) and stored bytes of every flush, for the stored size of
-    /// a full run.
+    /// count them) and stored bytes of every flush folded into cascades so far.
     flushed_logical: u64,
     flushed_stored: u64,
+    /// Unfolded `(tag, logical, stored)` flush sizes, in tag order.
+    pending_flushes: VecDeque<(u64, u64, u64)>,
+    /// Highest level-0 flush tag belonging to the active cascade, if any.
+    pub(super) cascade_end: Option<u64>,
 }
 
 fn bytes_of(run: &SharedRun) -> usize {
@@ -197,6 +200,18 @@ fn workspace(runs: &[&SharedRun]) -> usize {
     workspace_estimate(runs.iter().map(|run| run.largest_block))
 }
 
+fn all_disjoint(sources: &[SharedRun], below: &[SharedRun]) -> bool {
+    if sources
+        .iter()
+        .any(|r| !overlapping(below, min_of(r), max_of(r)).is_empty())
+    {
+        return false;
+    }
+    let mut spans: Vec<_> = sources.iter().map(|r| (min_of(r), max_of(r))).collect();
+    spans.sort_unstable_by_key(|&(lo, _)| lo);
+    spans.windows(2).all(|p| p[0].1 < p[1].0)
+}
+
 impl Levels {
     /// Level 0 and one empty level below it.
     pub(super) fn new(ratio: usize) -> Self {
@@ -210,6 +225,8 @@ impl Levels {
             cursors: vec![Vec::new(), Vec::new()],
             flushed_logical: 0,
             flushed_stored: 0,
+            pending_flushes: VecDeque::new(),
+            cascade_end: None,
         }
     }
 
@@ -298,8 +315,46 @@ impl Levels {
         self.flushes.extend(runs.iter().map(|_| flush));
         let stored = runs.iter().map(bytes_of).sum::<usize>();
         self.bytes[0] += stored;
-        self.flushed_logical = self.flushed_logical.saturating_add(logical as u64);
-        self.flushed_stored = self.flushed_stored.saturating_add(stored as u64);
+        self.pending_flushes
+            .push_back((flush, logical as u64, stored as u64));
+    }
+
+    pub(super) fn commit_flush_bytes(&mut self, cutoff: Option<u64>) {
+        while self
+            .pending_flushes
+            .front()
+            .is_some_and(|&(tag, _, _)| cutoff.is_none_or(|end| tag <= end))
+        {
+            let (_, l, s) = self.pending_flushes.pop_front().unwrap();
+            self.flushed_logical = self.flushed_logical.saturating_add(l);
+            self.flushed_stored = self.flushed_stored.saturating_add(s);
+        }
+    }
+
+    fn flushed_totals(&self, cutoff: Option<u64>) -> (u64, u64) {
+        self.pending_flushes
+            .iter()
+            .take_while(|&&(tag, _, _)| cutoff.is_none_or(|end| tag <= end))
+            .fold(
+                (self.flushed_logical, self.flushed_stored),
+                |(l, s), &(_, dl, ds)| (l.saturating_add(dl), s.saturating_add(ds)),
+            )
+    }
+
+    fn nth_flush_tag(&self, n: usize) -> Option<u64> {
+        let mut count = 0;
+        let mut last = None;
+        self.flushes.iter().copied().find(|&f| {
+            if last != Some(f) {
+                last = Some(f);
+                count += 1;
+            }
+            count == n
+        })
+    }
+
+    fn generation_l0_len(&self, end: u64) -> usize {
+        self.flushes.partition_point(|&flush| flush <= end)
     }
 
     pub(super) fn record_ticket(&mut self, accepted: usize, timing: bool) {
@@ -366,6 +421,23 @@ impl Levels {
     #[cfg(test)]
     pub(super) fn level_of(&self, run: &SharedRun) -> Option<usize> {
         self.find(run).map(|(level, _)| level)
+    }
+
+    /// Identities `(level, l0_tag, min_key, max_key)` for step tracing in tests.
+    #[cfg(test)]
+    pub(super) fn run_identities(&self, runs: &[SharedRun]) -> Vec<super::RunIdentity> {
+        runs.iter()
+            .map(|r| {
+                let (level, at) = self.find(r).expect("selected run in levels");
+                let range = r.run.key_range().expect(NOT_EMPTY);
+                (
+                    level,
+                    (level == 0).then(|| self.flushes[at]),
+                    range.min.to_vec(),
+                    range.max.to_vec(),
+                )
+            })
+            .collect()
     }
 
     /// Where `run` is, by identity: level 0 by scan, the others by search.
@@ -577,11 +649,21 @@ impl Levels {
     }
 
     /// The published runs outside `inputs` whose ranges share a key with
-    /// `lo..=hi`: every level 0 run by scan, every deeper level by search.
-    pub(super) fn others(&self, inputs: &[SharedRun], lo: &[u8], hi: &[u8]) -> Vec<SharedRun> {
+    /// `lo..=hi`: level-0 runs up to `max_l0_flush` (all if `None`), plus every
+    /// deeper level by search.
+    pub(super) fn others(
+        &self,
+        inputs: &[SharedRun],
+        lo: &[u8],
+        hi: &[u8],
+        max_l0_flush: Option<u64>,
+    ) -> Vec<SharedRun> {
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
         let level0 = self.levels[0]
             .iter()
+            .zip(&self.flushes)
+            .filter(|&(_, &tag)| max_l0_flush.is_none_or(|cutoff| tag <= cutoff))
+            .map(|(run, _)| run)
             .filter(|run| min_of(run) <= hi && lo <= max_of(run));
         let deeper = self.levels[1..]
             .iter()
@@ -593,24 +675,25 @@ impl Levels {
             .collect()
     }
 
-    /// The stored and held bytes of a full run: the run length at the
-    /// stored-to-logical ratio flushes have had, once they have written a
-    /// run length; before that (after recovery), the largest run below
-    /// level 0, or level 0's. At most the run length. It sizes level 1 and
-    /// decides which runs are small.
-    pub(super) fn segment(&self, fit: &Fit) -> usize {
+    /// The stored and held bytes of a full run, considering only flushes up to
+    /// `cutoff` (or all flushes if `None`).
+    pub(super) fn segment(&self, fit: &Fit, cutoff: Option<u64>) -> usize {
         let target = fit.target_run_len.max(1);
-        if self.flushed_logical >= target as u64 {
-            let scaled =
-                target as u128 * self.flushed_stored as u128 / self.flushed_logical as u128;
+        let (flushed_logical, flushed_stored) = self.flushed_totals(cutoff);
+        if flushed_logical >= target as u64 {
+            let scaled = target as u128 * flushed_stored as u128 / flushed_logical as u128;
             return (scaled as usize).clamp(1, target);
         }
         let largest = |runs: &[SharedRun]| runs.iter().map(bytes_of).max();
+        let l0 = match cutoff {
+            Some(end) => &self.levels[0][..self.generation_l0_len(end)],
+            None => &self.levels[0],
+        };
         self.levels[1..]
             .iter()
             .filter_map(|runs| largest(runs))
             .max()
-            .or_else(|| largest(&self.levels[0]))
+            .or_else(|| largest(l0))
             .unwrap_or(target)
             .clamp(1, target)
     }
@@ -624,8 +707,8 @@ impl Levels {
     /// Adds empty levels under level 0 while the last level is too large
     /// for the levels above it: dynamic level sizing. Moves nothing.
     /// Returns how many were added.
-    pub(super) fn insert_levels(&mut self, fit: &Fit) -> usize {
-        let base = BASE_SEGMENTS.saturating_mul(self.segment(fit));
+    pub(super) fn insert_levels(&mut self, fit: &Fit, cutoff: Option<u64>) -> usize {
+        let base = BASE_SEGMENTS.saturating_mul(self.segment(fit, cutoff));
         let mut added = 0;
         loop {
             let last = self.levels.len() - 1;
@@ -640,10 +723,41 @@ impl Levels {
         }
     }
 
-    /// The next step: the highest-scoring level, then small neighbours, or idle.
+    /// Advances the generation cascade at a fixed point: closes a completed
+    /// cascade, and opens the next when a full generation of tickets is ready.
+    pub(super) fn prepare_cascade(&mut self, fit: &Fit) {
+        if let Some(end) = self.cascade_end
+            && self.generation_l0_len(end) == 0
+        {
+            self.insert_levels(fit, Some(end));
+            let segment = self.segment(fit, Some(end));
+            if self.due_deeper(segment).is_none() && self.plan_neighbours(segment).is_none() {
+                self.cascade_end = None;
+            }
+        }
+        if self.cascade_end.is_none() {
+            let batch = fit.trigger.min(fit.level0_stop).max(1);
+            if let Some(end) = self.nth_flush_tag(batch) {
+                self.cascade_end = Some(end);
+                self.commit_flush_bytes(Some(end));
+                self.insert_levels(fit, Some(end));
+            }
+        }
+    }
+
+    /// The next cascade step: the active generation's level-0 merge, then
+    /// deeper due levels and small neighbours until idle.
     pub(super) fn plan(&self, fit: &Fit) -> Plan {
-        let segment = self.segment(fit);
-        if let Some((level, _, _)) = self.due(fit, segment) {
+        let batch = fit.trigger.min(fit.level0_stop).max(1);
+        let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) else {
+            return Plan::Idle;
+        };
+        let gen_len = self.generation_l0_len(end);
+        if gen_len > 0 {
+            return self.plan_generation_l0(gen_len);
+        }
+        let segment = self.segment(fit, Some(end));
+        if let Some((level, _, _)) = self.due_deeper(segment) {
             return self.plan_level(level, fit, false);
         }
         self.plan_neighbours(segment).unwrap_or(Plan::Idle)
@@ -651,11 +765,16 @@ impl Levels {
 
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
     pub(super) fn score(&self, fit: &Fit) -> Option<Score> {
+        let batch = fit.trigger.min(fit.level0_stop).max(1);
+        let end = self.cascade_end.or_else(|| self.nth_flush_tag(batch))?;
         if self.level0_flushes() >= fit.level0_stop {
             return Some(Score::new(2, 1, 1));
         }
-        let segment = self.segment(fit);
-        if let Some((_, numerator, denominator)) = self.due(fit, segment) {
+        if self.generation_l0_len(end) > 0 {
+            return Some(Score::new(1, 1, 1));
+        }
+        let segment = self.segment(fit, Some(end));
+        if let Some((_, numerator, denominator)) = self.due_deeper(segment) {
             return Some(Score::new(1, numerator, denominator));
         }
         self.plan_neighbours(segment).map(|_| Score::new(0, 1, 1))
@@ -675,26 +794,11 @@ impl Levels {
         above + below
     }
 
-    /// The highest-scoring level over its target, with its score as a
-    /// fraction.
-    fn due(&self, fit: &Fit, segment: usize) -> Option<(usize, usize, usize)> {
+    /// The highest-scoring deeper level (`1..last`) over its target.
+    fn due_deeper(&self, segment: usize) -> Option<(usize, usize, usize)> {
         let base = BASE_SEGMENTS.saturating_mul(segment);
         let last = self.levels.len() - 1;
-        // Scores as fractions: (numerator, denominator), compared exactly.
         let mut due: Vec<(usize, usize, usize)> = Vec::new();
-        // At most the stop, so that level 0 is due whenever flushes wait
-        // for it: a pass of the worker never ends idle with level 0 at its
-        // stop.
-        let trigger = fit.trigger.min(fit.level0_stop).max(1);
-        let flushes = self.level0_flushes();
-        // Level 0's score is 1 however many flushes it holds, so a level
-        // below over its target goes first. Scoring level 0 by its flushes
-        // would let a backlog (the worker behind the writers) grow level 1
-        // to the backlog's multiple of its target, and every level-0 merge
-        // would then rewrite that much more of it.
-        if flushes >= trigger {
-            due.push((0, 1, 1));
-        }
         for level in 1..last {
             let target = self.target(level, base).max(1);
             if self.bytes[level] > target {
@@ -710,12 +814,48 @@ impl Levels {
         due.first().copied()
     }
 
+    /// Plans the level-0 step for the oldest generation's `gen_len` runs:
+    /// moves disjoint non-overlapping runs without rebuilding, otherwise merges
+    /// all of the generation's runs with the level-1 runs they overlap.
+    fn plan_generation_l0(&self, gen_len: usize) -> Plan {
+        let sources = &self.levels[0][..gen_len];
+        let below = &self.levels[1];
+        if all_disjoint(sources, below) {
+            return Plan::Move {
+                level: 0,
+                run: Arc::clone(&sources[0]),
+            };
+        }
+        let lo = sources.iter().map(min_of).min().unwrap();
+        let hi = sources.iter().map(max_of).max().unwrap();
+        let dests = overlapping(below, lo, hi);
+        let below_dest = match self.levels.get(2) {
+            Some(runs) => runs[overlapping(runs, lo, hi)]
+                .iter()
+                .map(|run| min_of(run).to_vec())
+                .collect(),
+            None => Vec::new(),
+        };
+        Plan::Merge {
+            level: 0,
+            sources: sources.to_vec(),
+            dests: below[dests].to_vec(),
+            below: below_dest,
+        }
+    }
+
     /// Pressure may reclaim versions below ordinary level targets. Every job
     /// still follows the same source, overlap and output-cut policy.
     pub(super) fn plan_reclaim(&self, fit: &Fit) -> Plan {
         let eager = Fit { trigger: 1, ..*fit };
-        let plan = self.plan(&eager);
-        if !matches!(plan, Plan::Idle) {
+        let segment = self.segment(&eager, None);
+        if let Some((level, _, _)) = self.due_deeper(segment) {
+            return self.plan_level(level, &eager, false);
+        }
+        if self.has_level0() {
+            return self.plan_level(0, &eager, false);
+        }
+        if let Some(plan) = self.plan_neighbours(segment) {
             return plan;
         }
         let last = self.levels.len() - 1;
@@ -735,7 +875,7 @@ impl Levels {
             for run in &self.levels[level] {
                 if run.run.reclaimable()
                     && self
-                        .others(std::slice::from_ref(run), min_of(run), max_of(run))
+                        .others(std::slice::from_ref(run), min_of(run), max_of(run), None)
                         .is_empty()
                 {
                     return Plan::Clean {

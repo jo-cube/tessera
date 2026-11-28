@@ -413,6 +413,8 @@ pub struct Maintenance {
     pub grouped_writes: u64,
     /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
     pub write_group_sizes: [u64; super::combiner::GROUP_SIZE_BUCKETS],
+    /// Output bytes published by timing- or pressure-driven compactions.
+    pub forced_compaction_bytes: u64,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
@@ -439,7 +441,24 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
         write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),
+        forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
     }
+}
+
+/// Output bytes published by timing- or pressure-driven compactions.
+pub fn forced_compaction_bytes(engine: &Engine) -> u64 {
+    engine
+        .core
+        .resources
+        .forced_compaction_bytes
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resets the recorded peak level-0 ticket count to the current count and returns it.
+pub fn take_max_level0_flushes(engine: &Engine) -> usize {
+    let mut shared = engine.core.write_shared();
+    let current = shared.level0_flushes;
+    std::mem::replace(&mut shared.max_level0_flushes, current)
 }
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.

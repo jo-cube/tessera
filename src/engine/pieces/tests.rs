@@ -263,7 +263,7 @@ fn interleaved_skipped_run_contests_erasure_in_every_piece() {
     let mut job = engine
         .core
         .begin_job(CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 3,
             ..CompactionPolicy::default()
         })
         .unwrap()
@@ -780,20 +780,20 @@ fn split_views_count_physical_input_bytes_once() {
         Err(CompactionError::OutputLimit { .. })
     ));
     engine.core.piece_output_budget.store(0, Ordering::Relaxed);
+    let before_second = engine.engine_stats();
     engine.ks().put(&0u16.to_be_bytes(), &[2; 128]).unwrap();
     engine
         .ks()
         .put(&(KEYS - 1).to_be_bytes(), &[2; 128])
         .unwrap();
     engine.flush().unwrap();
-    let stats = engine.engine_stats();
     let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
     assert_eq!(
-        report.input_bytes, stats.run_bytes,
+        report.input_bytes, before_second.run_bytes,
         "split views of one physical run must not be counted repeatedly"
     );
     assert_eq!(
-        report.input_held_bytes, stats.held_bytes,
+        report.input_held_bytes, before_second.held_bytes,
         "split views of one physical run must not count held bytes repeatedly"
     );
 }

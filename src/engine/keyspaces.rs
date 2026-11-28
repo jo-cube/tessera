@@ -220,14 +220,14 @@ impl KeyspaceState {
         }
     }
 
-    /// Where a flush beginning now splits this keyspace's runs.
+    /// Where a flush beginning now splits this keyspace's runs. Ordinary flushes
+    /// cut only at `target_run_len` so flush output is independent of compaction
+    /// timing; quiet tail flushes still align to pending level-0 slices.
     pub(super) fn flush_cuts(&self, split: bool, target_run_len: usize, quiet: bool) -> FlushCuts {
-        if !split {
-            FlushCuts::default()
-        } else if quiet {
+        if split && quiet {
             self.levels.quiet_flush_cuts(target_run_len)
         } else {
-            self.levels.flush_cuts(target_run_len)
+            FlushCuts::default()
         }
     }
 }
@@ -316,6 +316,7 @@ impl SharedState {
             .map(|space| space.levels.level0_flushes())
             .max()
             .unwrap_or(0);
+        self.max_level0_flushes = self.max_level0_flushes.max(self.level0_flushes);
         mirror.store(self.level0_flushes, Ordering::Release);
     }
 

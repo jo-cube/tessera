@@ -348,7 +348,7 @@ fn quiet_compaction_reclaims_split_flush_remainders_at_each_builder_count() {
             ks.delete(b"t").unwrap();
             drain(&engine);
         }
-        assert_eq!(engine.engine_stats().level0_runs, 4);
+        assert_eq!(engine.engine_stats().level0_runs, 2);
         let step = engine.core.compact_step(&mut workspace).unwrap().unwrap();
         assert_eq!(step.level, 0);
         assert_eq!(
@@ -356,7 +356,7 @@ fn quiet_compaction_reclaims_split_flush_remainders_at_each_builder_count() {
                 engine.engine_stats().level0_runs,
                 engine.engine_stats().level0_flushes
             ),
-            (2, 2)
+            (1, 1)
         );
         engine.wait_for_compaction().unwrap();
         settle(&engine);
@@ -614,18 +614,21 @@ fn quiet_tail_flush_aligns_cuts_to_oldest_level_0_flush_group() {
     assert_eq!(engine.engine_stats().level0_runs, 0);
     assert!(engine.engine_stats().runs >= 3);
 
-    // Flush one level-0 group split across the bottom runs, then write a tail
-    // above the 1/8 threshold (2 KiB) spanning the same key range.
+    // Flush one level-0 group cut into multiple runs by `target_run_len`, then
+    // write a tail above the 1/8 threshold spanning the same key range.
     let mut batch = WriteBatch::new();
     for prefix in *b"amz" {
         for i in 0..4u8 {
-            batch.put(&ks, &[prefix, i], &[1u8; 300]);
+            batch.put(&ks, &[prefix, i], &[1u8; 450]);
         }
     }
     engine.write(&batch).unwrap();
     drain(&engine);
     let l0_before = engine.engine_stats().level0_runs;
-    assert!(l0_before >= 2, "expected split L0 flush, got {l0_before}");
+    assert!(
+        l0_before >= 2,
+        "expected multi-run L0 flush, got {l0_before}"
+    );
 
     batch.clear();
     for prefix in *b"amz" {
@@ -649,7 +652,7 @@ fn quiet_tail_flush_aligns_cuts_to_oldest_level_0_flush_group() {
     assert_eq!(engine.engine_stats().level0_runs, 0);
     for prefix in *b"amz" {
         assert_eq!(ks.get(&[prefix, 0]).unwrap().unwrap(), vec![2u8; 700]);
-        assert_eq!(ks.get(&[prefix, 1]).unwrap().unwrap(), vec![1u8; 300]);
+        assert_eq!(ks.get(&[prefix, 1]).unwrap().unwrap(), vec![1u8; 450]);
     }
 }
 

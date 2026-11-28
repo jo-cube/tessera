@@ -50,6 +50,8 @@ mod drop_tests;
 #[cfg(test)]
 mod flush_ticket_tests;
 #[cfg(test)]
+mod generation_planner_tests;
+#[cfg(test)]
 mod level_invariants_tests;
 #[cfg(test)]
 mod partition_tests;
@@ -157,7 +159,7 @@ const MAX_FROZEN_MEMTABLES: usize = 2; // Bound the flush backlog.
 const MAX_COMPACTION_INPUTS: usize = 32; // Optional level-0 fan-in.
 const COMPACTION_INPUT_BYTES: usize = 256 << 20; // Optional level-0 source bytes.
 const COMPACTION_WORKSPACE_BYTES: usize = 64 << 20; // Parallel builder allowance.
-const COMPACTION_TRIGGER: usize = 4; // Flush groups that trigger level 0.
+const COMPACTION_TRIGGER: usize = 8; // Flush tickets per level-0 generation.
 /// Fraction of the memtable budget the active table must reach before a quiet
 /// period flushes it. Below one eighth, the saving is under an eighth of one
 /// memtable while promoting the flushed run can rewrite a full bottom run, so
@@ -351,6 +353,8 @@ struct SharedState {
     held_bytes: usize,
     /// The most flushes any keyspace's level 0 holds runs of.
     level0_flushes: usize,
+    /// Peak `level0_flushes` observed since creation or last diagnostic reset.
+    max_level0_flushes: usize,
     /// The keyspace compaction served last, where ties resume after.
     compaction_cursor: u32,
     /// Whether flushes are split at level 1's boundaries; tests turn it off
@@ -422,6 +426,19 @@ impl SharedState {
 
 #[cfg(test)]
 type PieceHook = Arc<dyn Fn(usize) + Send + Sync>;
+#[cfg(test)]
+pub(super) type RunIdentity = (usize, Option<u64>, Vec<u8>, Vec<u8>);
+#[cfg(test)]
+struct CompactionStepTrace {
+    keyspace: u32,
+    level: usize,
+    kind: CompactionKind,
+    inputs: Vec<RunIdentity>,
+    outputs: Vec<SharedRun>,
+    output_bytes: usize,
+}
+#[cfg(test)]
+type StepHook = Arc<dyn Fn(CompactionStepTrace) + Send + Sync>;
 
 /// Per-reader cached run directories, invalidated when runs are retired so
 /// idle readers never keep replaced runs alive.
@@ -541,6 +558,10 @@ struct Core {
     #[cfg(test)]
     after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    before_compaction_begin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    on_compaction_step: Mutex<Option<StepHook>>,
+    #[cfg(test)]
     shared_waiters: std::sync::atomic::AtomicUsize,
 }
 
@@ -605,6 +626,7 @@ impl Core {
                 run_bytes: 0,
                 held_bytes: 0,
                 level0_flushes: 0,
+                max_level0_flushes: 0,
                 compaction_cursor: 0,
                 #[cfg(test)]
                 split_flushes: true,
@@ -669,6 +691,10 @@ impl Core {
             before_combine: Mutex::new(None),
             #[cfg(test)]
             after_multi_batch_partition: Mutex::new(None),
+            #[cfg(test)]
+            before_compaction_begin: Mutex::new(None),
+            #[cfg(test)]
+            on_compaction_step: Mutex::new(None),
             #[cfg(test)]
             shared_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1494,11 +1520,20 @@ impl Core {
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        match self.begin_compaction(options, quiet)? {
-            Some(Begun::Job(job)) => job.execute(workspace).map(Some),
-            Some(Begun::Done(report)) => Ok(Some(report)),
-            None => Ok(None),
+        #[cfg(any(test, feature = "diagnostics"))]
+        let forced = options.reclaim || quiet.is_some();
+        let report = match self.begin_compaction(options, quiet)? {
+            Some(Begun::Job(job)) => Some(job.execute(workspace)?),
+            Some(Begun::Done(report)) => Some(report),
+            None => None,
+        };
+        #[cfg(any(test, feature = "diagnostics"))]
+        if forced && let Some(report) = &report {
+            self.resources
+                .forced_compaction_bytes
+                .fetch_add(report.output_bytes as u64, Ordering::Relaxed);
         }
+        Ok(report)
     }
 
     /// The keyspace compaction serves next, after adding the levels each
@@ -1517,8 +1552,9 @@ impl Core {
         let mut best = None;
         for (&id, space) in &mut state.keyspaces {
             let turn = (id <= cursor, id);
-            space.levels.insert_levels(fit);
             let rank = if reclaim {
+                space.levels.commit_flush_bytes(None);
+                space.levels.insert_levels(fit, None);
                 if matches!(space.levels.plan_reclaim(fit), Plan::Idle) {
                     continue;
                 }
@@ -1527,6 +1563,7 @@ impl Core {
                     space.levels.reclaimable_bytes(),
                 )
             } else {
+                space.levels.prepare_cascade(fit);
                 let score = space.levels.score(fit);
                 if score.is_none() && !(quiet && space.levels.has_level0()) {
                     continue;
@@ -1554,6 +1591,13 @@ impl Core {
         options: CompactionPolicy,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<Begun<'_>>, CompactionError> {
+        #[cfg(test)]
+        {
+            let hook = self.before_compaction_begin.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         // As for flushing, this mutex guards no data.
         let serial = self.lock_compacting();
         #[cfg(test)]
@@ -1583,6 +1627,15 @@ impl Core {
             return Ok(None);
         };
         let space = state.space_mut(keyspace);
+        let cutoff = (!options.reclaim && !residue)
+            .then_some(space.levels.cascade_end)
+            .flatten();
+        if options.reclaim {
+            space.levels.cascade_end = None;
+        }
+        if options.reclaim || residue {
+            space.levels.commit_flush_bytes(None);
+        }
         let plan = if options.reclaim {
             space.levels.plan_reclaim(&fit)
         } else if residue {
@@ -1599,6 +1652,8 @@ impl Core {
         let (level, inputs, dest, mut cuts, cursor) = match plan {
             Plan::Idle => return Ok(None),
             Plan::Move { level, run } => {
+                #[cfg(test)]
+                let trace_input = space.levels.run_identities(std::slice::from_ref(&run));
                 if space.levels.move_down(level, &run).is_err() {
                     return Err(CompactionError::Stale);
                 }
@@ -1607,6 +1662,18 @@ impl Core {
                 }
                 state.levels_changed(&self.level0_flushes);
                 self.flush_signal.request();
+                drop(state);
+                #[cfg(test)]
+                if let Some(hook) = self.on_compaction_step.lock().unwrap().clone() {
+                    hook(CompactionStepTrace {
+                        keyspace,
+                        level,
+                        kind: CompactionKind::Move,
+                        inputs: trace_input,
+                        outputs: vec![run],
+                        output_bytes: 0,
+                    });
+                }
                 return Ok(Some(Begun::Done(CompactionReport {
                     #[cfg(test)]
                     kind: CompactionKind::Move,
@@ -1656,12 +1723,14 @@ impl Core {
         let space = state.space_mut(keyspace);
         let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
-        let others = Self::others(space, &inputs);
+        let others = Self::others(space, &inputs, cutoff);
         // Output into the bottom level erases the sequences no unselected
         // run can contest; `build` decides record by record. Snapshots and
         // checkpoints keep the directories, and so the runs, they started from.
         let zero_seq = matches!(dest, Dest::Level(level) if level == space.levels.depth());
-        let estimated_run_bytes = space.levels.segment(&fit);
+        let estimated_run_bytes = space.levels.segment(&fit, cutoff);
+        #[cfg(test)]
+        let trace_inputs = space.levels.run_identities(&inputs);
         drop(state);
         Ok(Some(Begun::Job(Box::new(CompactionJob {
             engine: self,
@@ -1680,6 +1749,10 @@ impl Core {
             cursor,
             estimated_run_bytes,
             source_count,
+            #[cfg(test)]
+            trace_inputs,
+            #[cfg(test)]
+            trace_outputs: Mutex::new(Vec::new()),
         }))))
     }
 
@@ -1704,14 +1777,14 @@ impl Core {
 
     /// The runs of `space` outside `inputs` that overlap their span, for
     /// the tombstone rule.
-    fn others(space: &KeyspaceState, inputs: &[SharedRun]) -> Vec<SharedRun> {
+    fn others(space: &KeyspaceState, inputs: &[SharedRun], cutoff: Option<u64>) -> Vec<SharedRun> {
         let ranges = inputs
             .iter()
             .map(|run| run.run.key_range().expect(NOT_EMPTY));
         let min = ranges.clone().map(|range| range.min).min();
         let max = ranges.map(|range| range.max).max();
         match (min, max) {
-            (Some(min), Some(max)) => space.levels.others(inputs, min, max),
+            (Some(min), Some(max)) => space.levels.others(inputs, min, max, cutoff),
             _ => Vec::new(),
         }
     }
@@ -1740,10 +1813,10 @@ impl Core {
             .filter_map(|run| space.levels.level_of(run))
             .max()
             .unwrap_or(0);
-        let others = Self::others(space, &inputs);
+        let others = Self::others(space, &inputs, None);
         let estimated_run_bytes = space
             .levels
-            .segment(&options.fit(self.target_run_len, self.level0_stop()));
+            .segment(&options.fit(self.target_run_len, self.level0_stop()), None);
         drop(state);
         serial.detach_order();
         Ok(CompactionJob {
@@ -1762,6 +1835,8 @@ impl Core {
             cursor: None,
             estimated_run_bytes,
             source_count: 0,
+            trace_inputs: Vec::new(),
+            trace_outputs: Mutex::new(Vec::new()),
         })
     }
 
@@ -2439,14 +2514,8 @@ mod tests {
             ..CompactionPolicy::default()
         };
         let mut workspace = MergeWorkspace::new();
-        // The oldest run moves to level 1; the next merges with it, and the
-        // newest is left in level 0.
-        let report = engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .unwrap();
-        assert_eq!(report.kind, CompactionKind::Move);
+        // The oldest two overlapping tickets merge together into level 1,
+        // leaving the newest ticket untouched in level 0.
         let report = engine
             .core
             .compact(options, &mut workspace)
@@ -2497,7 +2566,10 @@ mod tests {
         overlapping_runs(&engine);
         let job = engine
             .core
-            .begin_job(options(8, usize::MAX))
+            .begin_job(CompactionPolicy {
+                max_overlap: 3,
+                ..options(8, usize::MAX)
+            })
             .unwrap()
             .unwrap();
         let ks = engine.ks();
@@ -2662,9 +2734,9 @@ mod tests {
     /// published, and starts no other.
     #[test]
     fn dropping_during_a_compaction_publishes_it_and_then_stops() {
-        let engine = Engine::in_memory(background(1)).unwrap();
+        let engine = Engine::in_memory(background(3)).unwrap();
         let (built, release) = pause_after_build(&engine);
-        // Held while the runs are flushed, so that one compaction takes all.
+        // Held while the runs are flushed, so that one generation takes all.
         let slot = engine.core.compacting.lock().unwrap();
         overlapping_runs(&engine);
         drop(slot);
@@ -2680,8 +2752,7 @@ mod tests {
         });
         assert_eq!(Arc::strong_count(&core), 1);
         let status = core.background.as_ref().unwrap().status();
-        // The oldest run's move, then the merge that was held.
-        assert_eq!((status.running, status.compactions), (false, 2));
+        assert_eq!((status.running, status.compactions), (false, 1));
         assert_eq!(core.stats().runs, 1);
     }
 
@@ -2690,7 +2761,7 @@ mod tests {
     /// taken before stays readable.
     #[test]
     fn closing_during_a_compaction_publishes_it_and_succeeds() {
-        let engine = Engine::in_memory(background(1)).unwrap();
+        let engine = Engine::in_memory(background(3)).unwrap();
         let (built, release) = pause_after_build(&engine);
         let slot = engine.core.compacting.lock().unwrap();
         overlapping_runs(&engine);
@@ -2709,8 +2780,7 @@ mod tests {
         });
         assert_eq!(Arc::strong_count(&core), 1);
         let status = core.background.as_ref().unwrap().status();
-        // The oldest run's move, then the merge that was held.
-        assert_eq!((status.running, status.compactions), (false, 2));
+        assert_eq!((status.running, status.compactions), (false, 1));
         assert_eq!(core.stats().runs, 1);
         assert_eq!(snapshot.value(b"a").unwrap(), b"3");
     }

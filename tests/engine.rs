@@ -842,7 +842,7 @@ fn the_defaults_compact_in_the_background() {
         defaults.background_compaction,
         Some(CompactionPolicy::default())
     );
-    assert_eq!(CompactionPolicy::default().max_overlap, 4);
+    assert_eq!(CompactionPolicy::default().max_overlap, 8);
     assert_eq!(
         (defaults.compression, defaults.block_size),
         (Compression::Zstd, 1024)
@@ -853,8 +853,7 @@ fn the_defaults_compact_in_the_background() {
     })
     .unwrap();
     assert!(engine.background_status().unwrap().running);
-    // Eight flushes of the same keys: eight overlapping runs, unless
-    // compacted.
+    // Eight flushes of the same keys form one generation and compact.
     for round in 0..8u32 {
         for i in 0..50u32 {
             engine
@@ -868,7 +867,7 @@ fn the_defaults_compact_in_the_background() {
     let status = engine.background_status().unwrap();
     assert!(status.compactions >= 1, "{status:?}");
     assert!(
-        engine.engine_stats().max_overlap <= 4,
+        engine.engine_stats().max_overlap <= 8,
         "{:?}",
         engine.engine_stats()
     );

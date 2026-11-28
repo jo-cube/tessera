@@ -257,6 +257,8 @@ impl CompactionJob<'_> {
             report.output_bytes,
             queue.peak_output,
         );
+        #[cfg(test)]
+        self.emit_trace(report.output_bytes);
         let _ = bottom_bytes;
         Ok(report)
     }

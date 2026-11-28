@@ -286,7 +286,7 @@ mod snapshot {
 
     fn merge_all() -> CompactionPolicy {
         CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 3,
             ..CompactionPolicy::default()
         }
     }
@@ -407,7 +407,14 @@ mod compaction {
             engine.ks().put(b"b", b"b").unwrap();
             engine.flush().unwrap();
         }
-        let job = engine.core.begin_job(options(8)).unwrap().unwrap();
+        let job = engine
+            .core
+            .begin_job(CompactionPolicy {
+                max_overlap: 3,
+                ..options(8)
+            })
+            .unwrap()
+            .unwrap();
         engine.ks().delete(b"a").unwrap();
         engine.flush().unwrap();
         let built = job.build(&mut MergeWorkspace::new()).unwrap();
@@ -657,6 +664,6 @@ mod compaction {
         assert!(compactions > 300, "{compactions}");
         assert!(incomplete > 50, "{incomplete}");
         assert!(dropped_tombstones > 50, "{dropped_tombstones}");
-        assert!(contested > 50, "{contested}");
+        assert!(contested > 15, "{contested}");
     }
 }

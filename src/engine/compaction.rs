@@ -188,6 +188,10 @@ pub(super) struct CompactionJob<'e> {
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
+    #[cfg(test)]
+    pub(super) trace_inputs: Vec<RunIdentity>,
+    #[cfg(test)]
+    pub(super) trace_outputs: Mutex<Vec<SharedRun>>,
 }
 
 /// A compaction step chosen under the lock: a job to build or a finished move.
@@ -458,12 +462,33 @@ pub(super) struct BuiltCompaction<'e> {
 impl BuiltCompaction<'_> {
     /// Publish an ordinary atomic job through the same path as a range piece.
     pub(super) fn publish(self) -> Result<CompactionReport, CompactionError> {
-        self.job
-            .publish_inputs(&self.job.inputs, self.output, self.charge, true)
+        let report = self
+            .job
+            .publish_inputs(&self.job.inputs, self.output, self.charge, true)?;
+        #[cfg(test)]
+        self.job.emit_trace(report.output_bytes);
+        Ok(report)
     }
 }
 
 impl<'e> CompactionJob<'e> {
+    #[cfg(test)]
+    pub(super) fn emit_trace(&self, output_bytes: usize) {
+        let hook = self.engine.on_compaction_step.lock().unwrap().clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let outputs = std::mem::take(&mut *self.trace_outputs.lock().unwrap());
+        hook(CompactionStepTrace {
+            keyspace: self.keyspace,
+            level: self.level,
+            kind: self.kind,
+            inputs: self.trace_inputs.clone(),
+            outputs,
+            output_bytes,
+        });
+    }
+
     pub(super) fn publish_inputs(
         &self,
         inputs: &[SharedRun],
@@ -533,6 +558,11 @@ impl<'e> CompactionJob<'e> {
         }
         let space = state.space_mut(self.keyspace);
         space.runs.retain(|run| !is_input(run));
+        #[cfg(test)]
+        self.trace_outputs
+            .lock()
+            .unwrap()
+            .extend(outputs.iter().cloned());
         space.runs.extend(outputs);
         state.published(
             [self.keyspace],
