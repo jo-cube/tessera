@@ -18,6 +18,8 @@ pub(super) struct FlushJob<'e> {
     pub(super) per_part: Box<[usize]>,
     /// Number of oldest frozen cohorts covered by `per_part`.
     pub(super) cohorts: usize,
+    accepted: BTreeMap<u32, usize>,
+    timing: bool,
     /// The keyspaces live when the flush began, sorted by prefix, and where
     /// to split each one's runs, from its level 1 then. Level 1 may change
     /// before the flush publishes; level 0 allows any overlap, so stale cuts
@@ -27,7 +29,7 @@ pub(super) struct FlushJob<'e> {
 }
 
 impl<'e> FlushJob<'e> {
-    /// A flush of every frozen table across `parts`, holding `serial`.
+    /// A flush of the oldest frozen cohort across `parts`, holding `serial`.
     pub(super) fn new<G: std::ops::Deref<Target = PartState>>(
         engine: &'e Core,
         serial: LockGuard<MutexGuard<'e, ()>>,
@@ -54,18 +56,37 @@ impl<'e> FlushJob<'e> {
         shared: &SharedState,
         quiet: bool,
     ) -> Self {
+        let oldest = parts
+            .iter()
+            .filter_map(|p| p.frozen_tickets.first())
+            .map(|ticket| ticket.cohort)
+            .min();
         let mut tables = Vec::new();
         let mut per_part = Vec::with_capacity(parts.len());
+        let mut accepted = BTreeMap::new();
+        let mut timing = false;
         for part in parts {
-            per_part.push(part.frozen.len());
-            tables.extend(part.frozen.iter().cloned());
+            let ticket = part
+                .frozen_tickets
+                .first()
+                .filter(|t| Some(t.cohort) == oldest);
+            per_part.push(usize::from(ticket.is_some()));
+            if let Some(ticket) = ticket {
+                tables.push(Arc::clone(&part.frozen[0]));
+                timing |= ticket.timing;
+                for (&keyspace, &mass) in &ticket.accepted {
+                    *accepted.entry(keyspace).or_default() += mass;
+                }
+            }
         }
         Self {
             engine,
             _serial: serial,
             tables,
             per_part: per_part.into_boxed_slice(),
-            cohorts: engine.frozen_cohorts.load(Ordering::Acquire),
+            cohorts: usize::from(oldest.is_some()),
+            accepted,
+            timing,
             spaces: shared.flush_spaces(engine.target_run_len, quiet),
         }
     }
@@ -151,7 +172,7 @@ pub(super) struct Kept {
     pub(super) runs: Vec<SharedRun>,
 }
 
-impl BuiltFlush<'_> {
+impl<'e> BuiltFlush<'e> {
     /// The runs built, over every keyspace.
     #[cfg(test)]
     pub(super) fn runs(&self) -> impl Iterator<Item = &Run<Vec<u8>>> {
@@ -170,12 +191,16 @@ impl BuiltFlush<'_> {
         self.publish_inner(false, false).0
     }
 
-    /// The checkpoint keeps the exact outputs even if compaction replaces them.
-    pub(super) fn publish_kept(self) -> (FlushReport, Vec<Kept>) {
+    /// The checkpoint keeps the exact outputs and serializes its next cohort.
+    pub(super) fn publish_kept(self) -> (FlushReport, Vec<Kept>, LockGuard<MutexGuard<'e, ()>>) {
         self.publish_inner(true, true)
     }
 
-    fn publish_inner(self, notify_compaction: bool, keep: bool) -> (FlushReport, Vec<Kept>) {
+    fn publish_inner(
+        self,
+        notify_compaction: bool,
+        keep: bool,
+    ) -> (FlushReport, Vec<Kept>, LockGuard<MutexGuard<'e, ()>>) {
         let Self {
             job,
             spaces,
@@ -218,6 +243,9 @@ impl BuiltFlush<'_> {
             let flush = target.map(|target| {
                 let flush = target.levels.next_flush();
                 target.levels.push_flush(&runs, space.logical);
+                target
+                    .levels
+                    .record_ticket(job.accepted[&keyspace], job.timing);
                 target.runs.extend(runs.iter().cloned());
                 published_ids.push(keyspace);
                 flush
@@ -246,6 +274,7 @@ impl BuiltFlush<'_> {
             if count == 0 {
                 continue;
             }
+            part.frozen_tickets.drain(..count);
             for table in part.frozen.drain(..count).collect::<Vec<_>>() {
                 // This and the job's are the engine's references, and snapshots
                 // are taken only under the lock, so any other is a snapshot's,
@@ -313,9 +342,8 @@ impl BuiltFlush<'_> {
         }
         drop(_tables);
         drop(_complete);
-        drop(_serial);
         engine.resources.changed();
-        (report, kept)
+        (report, kept, _serial)
     }
 }
 

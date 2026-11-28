@@ -1680,17 +1680,23 @@ mod tests {
 
     #[test]
     fn writes_during_the_checkpoint_flush_are_excluded_even_if_they_publish_first() {
+        for frozen_limit in [1, 2] {
+            checkpoint_flush_ceiling(frozen_limit);
+        }
+    }
+
+    fn checkpoint_flush_ceiling(frozen_limit: usize) {
         let dir = scratch("flush-ceiling");
         let engine = Arc::new(
             Engine::in_memory(Options {
-                max_frozen_memtables: 1,
+                max_frozen_memtables: frozen_limit,
                 ..manual()
             })
             .unwrap(),
         );
         engine.ks().put(b"a", b"base").unwrap();
-        // Leave a full frozen queue and a nonempty successor, as after an
-        // abandoned flush. Checkpoint must drain the queue before rotation.
+        // Leave a frozen cohort and a nonempty successor. The checkpoint
+        // drains first only if the frozen-cohort limit requires it.
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"checkpointed").unwrap();
         let expected = state(&engine);
@@ -1713,7 +1719,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             engine.engine_stats().frozen_tables,
-            1,
+            frozen_limit,
             "checkpoint respects the frozen-table limit"
         );
         // Both operations finish while checkpoint compression is paused. The
@@ -1764,7 +1770,7 @@ mod tests {
         doomed.put(b"c", b"deleted").unwrap();
         engine.flush().unwrap();
         doomed.put(b"d", b"second run").unwrap();
-        engine.flush().unwrap();
+        drop(engine.core.begin_flush().unwrap());
         doomed.put(b"b", b"in memory").unwrap();
         doomed.delete(b"c").unwrap();
         doomed.put(b"e", b"active only").unwrap();

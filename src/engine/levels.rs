@@ -10,6 +10,7 @@
 //! Checkpoints preserve level membership and level-0 flush tags. Scheduling
 //! cursors and size estimates restart on recovery.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -132,6 +133,14 @@ impl Eq for Score {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stale;
 
+/// Accepted bytes before updates were absorbed, and whether rotation used timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct FlushTicket {
+    pub(super) accepted: usize,
+    pub(super) timing: bool,
+}
+
 pub(super) struct Levels {
     ratio: usize,
     /// `levels[0]` in publication order; the rest sorted and disjoint.
@@ -140,6 +149,8 @@ pub(super) struct Levels {
     /// runs stay next to each other, so counting changes counts flushes.
     flushes: Vec<u64>,
     next_flush: u64,
+    /// Only live level-0 tickets; recovered runs have no accepted mass.
+    pub(super) tickets: BTreeMap<u64, FlushTicket>,
     /// Stored and held bytes per level.
     bytes: Vec<usize>,
     /// Per level, the key after the last source taken from it.
@@ -194,6 +205,7 @@ impl Levels {
             levels: vec![Vec::new(), Vec::new()],
             flushes: Vec::new(),
             next_flush: 0,
+            tickets: BTreeMap::new(),
             bytes: vec![0, 0],
             cursors: vec![Vec::new(), Vec::new()],
             flushed_logical: 0,
@@ -288,6 +300,11 @@ impl Levels {
         self.bytes[0] += stored;
         self.flushed_logical = self.flushed_logical.saturating_add(logical as u64);
         self.flushed_stored = self.flushed_stored.saturating_add(stored as u64);
+    }
+
+    pub(super) fn record_ticket(&mut self, accepted: usize, timing: bool) {
+        self.tickets
+            .insert(self.next_flush - 1, FlushTicket { accepted, timing });
     }
 
     /// Where a flush is split: at the smallest keys of level 1's runs, so
@@ -491,6 +508,8 @@ impl Levels {
     }
 
     fn recount(&mut self) {
+        self.tickets
+            .retain(|tag, _| self.flushes.binary_search(tag).is_ok());
         for (bytes, runs) in self.bytes.iter_mut().zip(&self.levels) {
             *bytes = total_bytes(runs);
         }

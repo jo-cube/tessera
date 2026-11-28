@@ -381,7 +381,7 @@ impl Core {
                 return Ok(());
             }
             if any_active {
-                self.rotate_all(None, 0, true);
+                self.rotate_all(None, 0, true, true);
             }
             if any_frozen || any_active {
                 self.flush_signal.request();

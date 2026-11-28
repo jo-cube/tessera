@@ -838,6 +838,7 @@ impl Core {
                 part.active
                     .write(KeyPrefix::new(keyspace).key(key), seq, value)
                     .expect("preflight admitted combiner write");
+                part.accept(keyspace, key, value);
                 part.last_seq = seq;
                 self.chunks.ingested_in(p, op.payload_bytes());
                 seq

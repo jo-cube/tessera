@@ -348,8 +348,9 @@ impl Core {
                 return (Ok(end), Some(part));
             }
             let seen = self.rotation_epoch();
+            let timing = part.active.has_shared_storage();
             drop(part);
-            self.rotate_all(Some(seen), needed, !local_fits);
+            self.rotate_all(Some(seen), needed, !local_fits, timing);
             match self.admit_at(self.write_partition_at(p), p) {
                 Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
@@ -379,6 +380,7 @@ impl Core {
             part.active
                 .write(prefix.key(key), seq, value)
                 .expect("preflight admitted every batch operation");
+            part.accept(keyspace, key, value);
             part.last_seq = seq;
             seq += 1;
         }
@@ -418,8 +420,9 @@ impl Core {
             let global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
             if local_full || global_full {
                 let seen = self.rotation_epoch();
+                let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
                 drop(guards);
-                self.rotate_all(Some(seen), total_needed, local_full);
+                self.rotate_all(Some(seen), total_needed, local_full, timing);
                 continue;
             }
             let was_below = est < self.quiet_tail_min();
@@ -446,6 +449,7 @@ impl Core {
                     .active
                     .write(prefix.key(key), seq, value)
                     .expect("preflight admitted every batch operation");
+                guards[idx].accept(ks, key, value);
                 guards[idx].last_seq = seq;
                 #[cfg(test)]
                 first_written.get_or_insert(target_part);

@@ -246,11 +246,15 @@ impl Core {
                 ceiling: self.current_seq(),
                 _live: Arc::clone(&self.snapshots),
             };
-            self.freeze_cohort(&mut parts);
+            self.freeze_cohort(&mut parts, false);
             if parts.iter().all(|p| p.frozen.is_empty()) {
                 return image;
             }
-            let job = FlushJob::new(self, serial, &parts, &shared);
+            let cohorts = self
+                .frozen_cohorts
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut job = FlushJob::new(self, serial, &parts, &shared);
+            let spaces = job.spaces.clone();
             drop(shared);
             drop(parts);
             #[cfg(test)]
@@ -259,7 +263,19 @@ impl Core {
                     hook();
                 }
             });
-            let (_, kept) = job.build().publish_kept();
+            let mut kept = Vec::new();
+            for pending in (0..cohorts).rev() {
+                let (_, flushed, serial) = job.build().publish_kept();
+                kept.extend(flushed);
+                if pending == 0 {
+                    break;
+                }
+                let parts = self.read_all_partitions();
+                let shared = self.read_shared();
+                job = FlushJob::new(self, serial, &parts, &shared);
+                // Keep the ceiling's keyspaces even if a live one was dropped.
+                job.spaces.clone_from(&spaces);
+            }
             for kept in kept {
                 // The flush began in the section the image was taken in, so
                 // its keyspaces are the image's, even if dropped meanwhile.

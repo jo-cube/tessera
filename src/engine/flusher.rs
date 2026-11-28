@@ -89,6 +89,13 @@ fn run(core: &Core) {
             }
             progress.requested = false;
         }
+        #[cfg(test)]
+        if core.frozen_cohorts.load(Ordering::Acquire) > 0 {
+            let hook = core.before_flush_select.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let serial = core.serialize_flush();
         let parts = core.read_all_partitions();
         if parts.iter().all(|part| part.frozen.is_empty()) {

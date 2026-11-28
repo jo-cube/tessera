@@ -143,14 +143,14 @@ mod flush {
     }
 
     #[test]
-    fn a_full_flush_writes_a_retried_table_and_the_active_one_as_one_set_of_runs() {
+    fn a_full_flush_writes_retried_and_active_cohorts_as_separate_runs() {
         let engine = engine();
         engine.ks().put(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"v").unwrap();
 
         let report = engine.flush().unwrap();
-        assert_eq!((report.tables, report.records, report.runs), (2, 2, 1));
+        assert_eq!((report.tables, report.records, report.runs), (2, 2, 2));
         let stats = engine.engine_stats();
         assert!(no_frozen(stats));
         assert_eq!(stats.active.payload, 0);

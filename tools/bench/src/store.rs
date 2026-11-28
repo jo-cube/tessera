@@ -477,6 +477,10 @@ impl Store {
             let bg = engine.background_status().unwrap();
             memtable_metrics(phase, out, stats);
             out.emit(phase, "flushes_total", stats.flushes);
+            let (cohorts, tags, timing) = tessera::diagnostics::flush_ticket_counts(engine);
+            out.emit(phase, "frozen_cohorts_total", cohorts);
+            out.emit(phase, "flush_tags_total", tags);
+            out.emit(phase, "timing_tickets_total", timing);
             out.emit(phase, "compactions_total", bg.compactions);
             let copy = tessera::diagnostics::copy_forward(engine);
             out.emit(phase, "copy_forward_blocks", copy.blocks);

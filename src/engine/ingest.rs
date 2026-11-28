@@ -102,7 +102,9 @@ impl Core {
         let mut stored = Vec::with_capacity(size.key_bytes);
         let mut indexed_keys = Vec::with_capacity(batch.len());
         let mut logical: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut accepted: BTreeMap<u32, usize> = BTreeMap::new();
         for (index, (keyspace, key, value)) in batch.records().enumerate() {
+            *accepted.entry(keyspace).or_default() += accepted_bytes(keyspace, key, value);
             let start = stored.len();
             stored.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
             stored.extend_from_slice(key);
@@ -173,7 +175,7 @@ impl Core {
             drop(guards);
             let mut all = self.write_all_partitions();
             if self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables
-                && self.freeze_cohort(&mut all)
+                && self.freeze_cohort(&mut all, true)
             {
                 self.flush_signal.request();
             }
@@ -235,7 +237,7 @@ impl Core {
             if overlap {
                 let seen = self.rotation_epoch();
                 drop(guards);
-                self.rotate_all(Some(seen), 0, true);
+                self.rotate_all(Some(seen), 0, true, false);
                 guards = self.write_partitions(&touched);
                 continue;
             }
@@ -256,6 +258,7 @@ impl Core {
             }
             let space = shared.space_mut(*keyspace);
             space.levels.push_flush(runs, *logical);
+            space.levels.record_ticket(accepted[keyspace], false);
             space.runs.append(runs);
         }
         shared.published(
