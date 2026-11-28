@@ -36,8 +36,8 @@ pub struct Options {
     /// stores 16 KiB raw blocks.
     pub block_size: usize,
     /// Bytes of decoded latest values kept for point reads that miss the
-    /// memtables (default 0: no cache). A cached value is used only until the
-    /// next flush or compaction of its keyspace. Each entry is charged its
+    /// memtables (default 0: no cache). A cached value is used only until its
+    /// keyspace's runs next change: a flush, a large batch or a compaction. Each entry is charged its
     /// key, its value and 128 bytes toward [`Self::memory_limit`], which caps
     /// the cache at a sixteenth of the limit; writers waiting for memory evict
     /// entries first. Worth it when readers' hot keys are not the ones being

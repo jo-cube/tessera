@@ -119,9 +119,9 @@ the runs after missing the memtables, and the absence of keys they did not
 find. The next lookup of such a key copies the value instead of decoding a
 block of every run that may hold it. A key is cached on its second miss.
 
-An entry is valid only for the runs it was read from. Any flush, ingest or
-compaction of its keyspace makes every entry of that keyspace stale, and the
-next read of a key refreshes it. Snapshot readers do not use the cache.
+An entry is valid only for the runs it was read from. Any flush, large batch
+or compaction of its keyspace makes every entry of that keyspace stale, and
+the next read of a key refreshes it. Snapshot readers do not use the cache.
 
 Turn it on when readers' hot keys are not the keys being written: keys
 written recently are still in the memtables, which answer them anyway, and a

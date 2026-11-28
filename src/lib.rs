@@ -78,9 +78,9 @@
 //! that may hold the key. [`Options::record_cache_size`] keeps the values
 //! such lookups found, or that a key is absent, so that the next lookup of
 //! the key skips the runs. It is off by default. An entry serves only readers
-//! of the runs it was read from: any flush or compaction of its keyspace
-//! makes it stale, and the next read refreshes it. A key is cached on its
-//! second miss. It pays when readers' hot keys are not the keys being
+//! of the runs it was read from: any flush, large batch or compaction of its
+//! keyspace makes it stale, and the next read refreshes it. A key is cached
+//! on its second miss. It pays when readers' hot keys are not the keys being
 //! written, which stay in the memtables anyway; when every key read is soon
 //! written, it only costs memory and copies. Snapshot readers do not use it.
 //!
