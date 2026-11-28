@@ -385,7 +385,8 @@ impl Engine {
     /// win. An empty batch changes nothing.
     ///
     /// A large batch of strictly ascending keys is built into runs outside
-    /// the state lock, so other writes and reads proceed meanwhile.
+    /// the state lock. Reads proceed meanwhile; with no memory limit, other
+    /// writes also proceed during the build.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a key over [`MAX_KEY_LEN`], a value

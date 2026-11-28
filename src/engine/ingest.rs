@@ -68,6 +68,13 @@ impl Core {
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
         self.admit_unlocked()?;
+        // Admission may wait for build memory. Exclude its writers before
+        // reserving that memory, so publication never waits on those writers.
+        let mut ingesting = self.memory_limit.map(|_| {
+            self.ingesting
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
         batch.check_live()?;
         let key_workspace = size
             .key_bytes
@@ -139,13 +146,14 @@ impl Core {
         let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
         let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
         let touched = batch.partitions();
-        // Building permits concurrent writes; publication excludes them so new
-        // cohorts cannot prolong the drain. Checkpoints can freeze the remaining
+        // Publication excludes writers so new cohorts cannot prolong the drain.
+        // Checkpoints can freeze the remaining
         // active tables once, but cannot refill them without a memtable writer.
-        let _ingesting = self
-            .ingesting
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _ingesting = ingesting.get_or_insert_with(|| {
+            self.ingesting
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
         let mut guards = self.write_all_partitions();
         batch.check_live()?;
         loop {

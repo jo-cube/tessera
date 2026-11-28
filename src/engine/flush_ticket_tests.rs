@@ -450,3 +450,39 @@ fn ingestion_drains_cohorts_outside_its_partitions_and_bounds_new_writes() {
     assert_eq!(image[&ks.id()][0].2[0].0, earlier);
     assert_eq!(image[&ks.id()][1].2[0].0, ingested);
 }
+
+#[test]
+fn memory_limited_ingestion_excludes_admission_before_reserving_build_memory() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 512,
+        memory_limit: Some(2 << 20),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("image").unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let core = Arc::clone(&engine.core);
+    *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        // A writer doing admission could otherwise wait for this build while
+        // holding the shared gate needed by the build's publication.
+        assert!(core.ingesting.try_read().is_err());
+        assert!(core.usage_all().used > core.memory_limit.unwrap());
+        ready_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let mut batch = WriteBatch::new();
+    for key in 0..8192u32 {
+        batch.put(&ks, &key.to_be_bytes(), &[7; 300]);
+    }
+    std::thread::scope(|scope| {
+        let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
+        ready_rx.recv().unwrap();
+        let later = scope.spawn(|| ks.put_seq(b"later", b"admitted").unwrap());
+        release_tx.send(()).unwrap();
+        assert_eq!(later.join().unwrap(), ingestion.join().unwrap() + 1);
+    });
+    assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
+}

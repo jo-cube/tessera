@@ -252,6 +252,7 @@ mod robustness;
 mod tests {
     use super::*;
     use crate::engine::{Engine, ErrorKind};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn an_unsupported_manifest_version_is_rejected_with_a_valid_checksum() {
@@ -1679,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_during_the_checkpoint_flush_are_excluded_even_if_they_publish_first() {
+    fn writes_during_the_checkpoint_flush_are_excluded_and_ingestion_waits() {
         for frozen_limit in [1, 2] {
             checkpoint_flush_ceiling(frozen_limit);
         }
@@ -1722,14 +1723,18 @@ mod tests {
             frozen_limit,
             "checkpoint respects the frozen-table limit"
         );
-        // Both operations finish while checkpoint compression is paused. The
-        // ingestion publishes first, yet its sequence is above the ceiling.
+        // The memtable write finishes while checkpoint compression is paused.
+        // Ingestion must wait for the earlier frozen checkpoint cohorts.
         assert!(engine.ks().put_seq(b"z", b"later").unwrap() > ceiling);
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"zz", b"published-before-checkpoint-flush");
-        assert!(engine.ingest_sorted(&batch).unwrap() > ceiling);
+        let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+        let ingest_engine = Arc::clone(&engine);
+        let ingestion = std::thread::spawn(move || ingest_engine.ingest_sorted(&batch));
+        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > waits);
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
+        assert!(ingestion.join().unwrap().unwrap() > ceiling);
         assert_eq!(report.last_seq, ceiling);
         let recovered = Engine::open(&dir, manual()).unwrap();
         assert_eq!(state(&recovered), expected);
