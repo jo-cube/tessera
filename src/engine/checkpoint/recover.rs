@@ -352,7 +352,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     for (keyspace, runs) in manifest.keyspaces.into_iter().zip(runs_by_keyspace) {
         let published: Vec<_> = runs.iter().map(|(_, _, run)| Arc::clone(run)).collect();
         let directory = Arc::new(RunDirectory::build(&published));
-        validate_copies(&directory, &mut workspace, &manifest_path)?;
+        validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
         keyspaces.push(LoadedKeyspace {
             id: keyspace.id,
             name: keyspace.name,
@@ -371,6 +371,33 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     })
 }
 
+/// Split only when each worker can receive at least 256 KiB of stored input.
+/// Index fence keys keep every version of a user key in the same range.
+fn copy_cuts(directory: &RunDirectory, threads: usize) -> Vec<Vec<u8>> {
+    let runs = || directory.group_slices().flat_map(|(_, _, runs)| runs);
+    let bytes: usize = runs().map(|r| r.run.range_stored_estimate()).sum();
+    let threads = threads.min(bytes / (256 << 10));
+    if threads <= 1 {
+        return Vec::new();
+    }
+    let mut weights: Vec<_> = runs().flat_map(|r| r.run.block_weights()).collect();
+    weights.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let total: usize = weights.iter().map(|(_, bytes)| bytes).sum();
+    let mut cuts = Vec::new();
+    let mut seen = 0;
+    for (key, bytes) in &weights {
+        seen += bytes;
+        if cuts.len() < threads - 1
+            && seen >= total / threads * (cuts.len() + 1)
+            && *key != weights[0].0
+            && cuts.last() != Some(key)
+        {
+            cuts.push(key.clone());
+        }
+    }
+    cuts
+}
+
 /// Each run has already been validated. A single directory group has
 /// disjoint key ranges, so only overlapping groups can disagree. Check
 /// all versions in the merge, including older ones that compaction may visit.
@@ -378,11 +405,42 @@ fn validate_copies(
     directory: &RunDirectory,
     workspace: &mut MergeWorkspace,
     path: &Path,
+    threads: usize,
 ) -> Result<(), OpenError> {
     if directory.group_count() <= 1 {
         return Ok(());
     }
+    let cuts = copy_cuts(directory, threads);
+    let check = |at: usize, workspace: &mut MergeWorkspace| {
+        let lo = at.checked_sub(1).map_or(&[][..], |i| cuts[i].as_slice());
+        let hi = cuts.get(at).map_or(std::ops::Bound::Unbounded, |k| {
+            std::ops::Bound::Excluded(k.as_slice())
+        });
+        validate_copy_range(directory, workspace, path, lo, hi)
+    };
+    if cuts.is_empty() {
+        return check(0usize, workspace);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..=cuts.len())
+            .map(|at| scope.spawn(move || check(at, &mut MergeWorkspace::new())))
+            .collect();
+        // Join in key order so the lowest failing range wins.
+        handles.into_iter().try_for_each(|h| h.join().unwrap())
+    })
+}
+
+fn validate_copy_range(
+    directory: &RunDirectory,
+    workspace: &mut MergeWorkspace,
+    path: &Path,
+    lo: &[u8],
+    hi: std::ops::Bound<&[u8]>,
+) -> Result<(), OpenError> {
     let mut cursor = MergeCursor::grouped(directory, directory.groups(), workspace);
+    cursor
+        .seek_range(lo, hi)
+        .map_err(|error| corrupt(path, Damage::Run(error)))?;
     while cursor
         .next_record()
         .map_err(|error| corrupt(path, Damage::Run(error)))?
@@ -398,3 +456,7 @@ fn validate_copies(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "copy_tests.rs"]
+mod copy_tests;
