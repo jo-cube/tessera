@@ -467,12 +467,18 @@ pub struct Maintenance {
     pub tail_compaction_bytes: u64,
     /// Merges of two small neighbouring runs.
     pub neighbour_merges: u64,
+    /// Record cache lookups that hit and missed, and the bytes it is charged.
+    pub record_cache_hits: u64,
+    pub record_cache_misses: u64,
+    pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &engine.core.resources;
     let (current, peak) = p.outputs.snapshot();
+    let records = engine.core.records.as_ref();
+    let (hits, misses) = records.map_or((0, 0), |records| records.lookups());
     Maintenance {
         unpublished_bytes: current,
         peak_unpublished_bytes: peak,
@@ -499,6 +505,9 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
         tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
         neighbour_merges: p.neighbour_merges.load(Relaxed),
+        record_cache_hits: hits,
+        record_cache_misses: misses,
+        record_cache_bytes: records.map_or(0, |records| records.charged()),
     }
 }
 
