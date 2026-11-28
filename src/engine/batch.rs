@@ -278,6 +278,10 @@ impl Core {
                 return self.ingest_batch(batch, sorted, size);
             }
         }
+        let _writing = self
+            .ingesting
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if batch.multi_partition {
             return self.write_batch_multi(batch);
         }

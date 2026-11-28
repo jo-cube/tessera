@@ -460,6 +460,8 @@ struct Core {
     frozen_cohorts: AtomicUsize,
     /// Monotonic cohort rotation counter; lets racing writers skip duplicate rotations.
     rotations: AtomicU64,
+    /// Excludes memtable writers while ingestion drains and publishes.
+    ingesting: RwLock<()>,
     shared: RwLock<SharedState>,
     /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
     dir_version: AtomicU64,
@@ -597,6 +599,7 @@ impl Core {
             active_charge_step,
             frozen_cohorts: AtomicUsize::new(0),
             rotations: AtomicU64::new(0),
+            ingesting: RwLock::new(()),
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
@@ -917,6 +920,10 @@ impl Core {
         value: Value<'_>,
     ) -> Result<u64, UpdateError> {
         self.validate_record(KeyPrefix::new(keyspace), key, value)?;
+        let _writing = self
+            .ingesting
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         self.combine_single(p, keyspace, live, key, value)
     }
 

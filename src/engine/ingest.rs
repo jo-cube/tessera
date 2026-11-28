@@ -1,31 +1,11 @@
 //! Direct run ingestion builds once with placeholder sequences. Publication
-//! assigns one effective sequence to the whole batch, after draining only
-//! tables that share an actual batch key. Compaction materializes it;
+//! assigns one effective sequence to the whole batch, after draining earlier
+//! frozen cohorts and any coarse active overlap. Compaction materializes it;
 //! checkpoints preserve the override.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
 use std::ops::Range;
-
-/// Whether an ordered table shares any key with the sorted, unique batch keys.
-/// Starting the table at the first batch key bounds the walk to their range.
-fn overlaps<'a, 'k>(
-    records: impl Iterator<Item = Record<'a>>,
-    keys: impl Iterator<Item = &'k [u8]>,
-) -> bool {
-    let mut keys = keys.peekable();
-    for record in records {
-        while keys.peek().is_some_and(|key| *key < record.key) {
-            keys.next();
-        }
-        match keys.peek() {
-            Some(key) if *key == record.key => return true,
-            None => return false,
-            _ => {}
-        }
-    }
-    false
-}
 
 /// An operation's position in the batch and its prefixed key in scratch.
 struct IndexedKey {
@@ -156,89 +136,42 @@ impl Core {
                 )
             })
             .collect();
-        let keys = || indexed_keys.iter().map(stored_key);
         let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
         let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
         let touched = batch.partitions();
-        let mut guards = self.write_partitions(&touched);
+        // Building permits concurrent writes; publication excludes them so new
+        // cohorts cannot prolong the drain. Checkpoints can freeze the remaining
+        // active tables once, but cannot refill them without a memtable writer.
+        let _ingesting = self
+            .ingesting
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut guards = self.write_all_partitions();
         batch.check_live()?;
-        // Freeze a potentially large table cheaply, then inspect it unlocked.
-        // At the frozen limit, probe active exactly below: unrelated keys must
-        // not make ingestion wait for a slot just to perform a coarse check.
-        let may_overlap = guards.iter().any(|part| {
-            part.active
-                .iter_from_in(Key::plain(lo))
-                .next()
-                .is_some_and(|record| record.key <= hi)
-        });
-        if may_overlap && self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables {
-            drop(guards);
-            let mut all = self.write_all_partitions();
-            if self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables
-                && self.freeze_cohort(&mut all, true)
-            {
-                self.flush_signal.request();
-            }
-            drop(all);
-            guards = self.write_partitions(&touched);
-        }
-        let mut checked_through = vec![0u64; touched.len()];
         loop {
             if self.level0_full() {
                 drop(guards);
                 self.wait_for_level0_unlocked();
-                guards = self.write_partitions(&touched);
+                guards = self.write_all_partitions();
                 continue;
             }
-            // Immutable tables need checking only once. Last-sequence marks
-            // increase strictly as non-empty active tables are frozen.
-            let mut tables = Vec::new();
-            for (idx, part) in guards.iter().enumerate() {
-                for table in &part.frozen {
-                    if table
-                        .last_seq()
-                        .is_some_and(|seq| seq > checked_through[idx])
-                    {
-                        tables.push((idx, Arc::clone(table)));
-                        checked_through[idx] = table.last_seq().unwrap();
-                    }
-                }
-            }
-            if !tables.is_empty() {
+            if guards.iter().any(|part| !part.frozen.is_empty()) {
                 drop(guards);
-                let mut targets = vec![None::<u64>; touched.len()];
-                for (idx, table) in &tables {
-                    if overlaps(table.iter_from_in(Key::plain(lo)), keys())
-                        && let Some(seq) = table.last_seq()
-                    {
-                        targets[*idx] = Some(targets[*idx].map_or(seq, |prev| prev.max(seq)));
-                    }
-                }
-                drop(tables);
-                guards = self.write_partitions(&touched);
-                while guards.iter().zip(&targets).any(|(part, target)| {
-                    target.is_some_and(|target| {
-                        part.frozen
-                            .first()
-                            .is_some_and(|t| t.last_seq().is_some_and(|seq| seq <= target))
-                    })
-                }) {
-                    drop(guards);
-                    self.flush_signal.request();
-                    self.wait_for_flush_unlocked();
-                    guards = self.write_partitions(&touched);
-                }
-                // Include tables frozen by writers while the partition locks were released.
+                self.flush_signal.request();
+                self.wait_for_flush_unlocked();
+                guards = self.write_all_partitions();
                 continue;
             }
-            let overlap = guards
-                .iter()
-                .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
-            if overlap {
-                let seen = self.rotation_epoch();
-                drop(guards);
-                self.rotate_all(Some(seen), 0, true, false);
-                guards = self.write_partitions(&touched);
+            // All earlier cohorts have published, so a frozen slot is free.
+            let may_overlap = touched.iter().any(|&p| {
+                guards[p]
+                    .active
+                    .iter_from_in(Key::plain(lo))
+                    .next()
+                    .is_some_and(|record| record.key <= hi)
+            });
+            if may_overlap && self.freeze_cohort(&mut guards, false) {
+                self.flush_signal.request();
                 continue;
             }
             break;
@@ -509,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_writes_inside_the_batch_range_never_wait_for_the_flush_worker() {
+    fn coarse_overlap_drains_after_earlier_cohorts_without_rebuilding() {
         for full in [false, true] {
             let engine = Arc::new(
                 Engine::in_memory(Options {
@@ -519,9 +452,7 @@ mod tests {
                 })
                 .unwrap(),
             );
-            // A publication that waited for any unrelated table would deadlock
-            // here. Test both a free frozen slot and an already full queue.
-            let flush = engine.core.serialize_flush();
+            // Test both a free frozen slot and an already full queue.
             if full {
                 engine.ks().put(b"b", b"old unrelated").unwrap();
                 let mut part = engine.core.write_partition();
@@ -548,12 +479,11 @@ mod tests {
                     .take()
                     .is_some()
             );
-            assert_eq!(engine.engine_stats().flushes, 0);
+            assert_eq!(engine.engine_stats().flushes, if full { 2 } else { 1 });
             check_engine(
                 &engine,
                 [Some(b"ingest"), Some(b"unrelated"), Some(b"ingest")],
             );
-            drop(flush);
             engine.flush().unwrap();
             settle(&engine);
             check_engine(
@@ -582,19 +512,12 @@ mod tests {
                 during.ks().put(b"a", b"during build").unwrap();
                 during.ks().delete(b"b").unwrap();
             }));
-            let during = Arc::clone(&engine);
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
-                // Land in the new active table while ingestion waits for its
-                // first frozen overlap. Publication must drain these too.
-                during.ks().put(b"a", b"during flush").unwrap();
-                during.ks().delete(b"b").unwrap();
-            }));
             let mut batch = WriteBatch::new();
             for key in [b"a", b"b", b"c"] {
                 batch.put(&engine.ks(), key, b"ingest");
             }
             let seq = engine.ingest_sorted(&batch).unwrap();
-            assert_eq!(seq, 8);
+            assert_eq!(seq, 6);
             check_engine(&engine, [Some(b"ingest"); 3]);
             for key in [b"a", b"b", b"c"] {
                 assert_eq!(engine.get_seq(key).unwrap().0, seq);

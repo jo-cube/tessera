@@ -54,7 +54,7 @@ fn drain_group(
     core.flush_signal.wait_completed(to);
 }
 
-fn replay(threads: usize, pattern: usize) -> Tickets {
+fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
     let engine = Engine::in_memory(Options {
         memtable_size: 2048,
         partitions: Some(2),
@@ -120,7 +120,46 @@ fn replay(threads: usize, pattern: usize) -> Tickets {
     }
     let rotations = engine.core.rotation_epoch();
     assert!(rotations >= 40);
-    drain_group(&engine.core, &ready_rx, &release_tx, completed, rotations);
+    let mut extra_mass = BTreeMap::<u32, usize>::new();
+    if ingestion {
+        // Both batches exceed the memtable, while each record still fits it.
+        let mut disjoint = WriteBatch::new();
+        for key in [b"x", b"y"] {
+            disjoint.put(&spaces[0], key, &[9; 1536]);
+            *extra_mass.entry(spaces[0].id()).or_default() +=
+                accepted_bytes(spaces[0].id(), key, Value::Bytes(&[9; 1536]));
+        }
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write(&disjoint).unwrap());
+            drain_group(&engine.core, &ready_rx, &release_tx, completed, rotations);
+            writer.join().unwrap();
+        });
+        let mut overlapping = WriteBatch::new();
+        let last_key = &keys[(1535 / 60) % 2][(1535 / 2) % 16];
+        for key in [last_key.as_slice(), b"z"] {
+            overlapping.put(&spaces[1], key, &[8; 1536]);
+            *extra_mass.entry(spaces[1].id()).or_default() +=
+                accepted_bytes(spaces[1].id(), key, Value::Bytes(&[8; 1536]));
+        }
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write(&overlapping).unwrap());
+            drain_group(
+                &engine.core,
+                &ready_rx,
+                &release_tx,
+                rotations,
+                rotations + 1,
+            );
+            writer.join().unwrap();
+        });
+        assert_eq!(engine.core.rotation_epoch(), rotations + 1);
+        eprintln!(
+            "threads={threads}, pattern={pattern}: disjoint waited {}, overlapping waited 1 flush",
+            rotations - completed
+        );
+    } else {
+        drain_group(&engine.core, &ready_rx, &release_tx, completed, rotations);
+    }
     *engine.core.before_flush_select.lock().unwrap() = None;
     engine.flush().unwrap();
     assert_eq!(engine.engine_stats().flushes, rotations + 1);
@@ -134,25 +173,32 @@ fn replay(threads: usize, pattern: usize) -> Tickets {
             .iter()
             .map(|(tag, mass, _)| (*tag, *mass))
             .collect();
-        assert_eq!(
-            got,
-            masses
-                .into_iter()
-                .enumerate()
-                .map(|(i, mass)| (i as u64, mass))
-                .collect::<Vec<_>>()
-        );
+        if ingestion {
+            assert_eq!(
+                got.iter().map(|(_, mass)| mass).sum::<usize>(),
+                masses.iter().sum::<usize>() + extra_mass[&ks.id()]
+            );
+        } else {
+            assert_eq!(
+                got,
+                masses
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mass)| (i as u64, mass))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     actual
 }
 
 #[test]
 fn flush_tickets_are_deterministic_across_delays_and_thread_counts() {
-    let reference = replay(1, 0);
+    let reference = replay(1, 0, false);
     for threads in [1, 2, 4] {
         for pattern in 0..3 {
             assert_eq!(
-                replay(threads, pattern),
+                replay(threads, pattern, false),
                 reference,
                 "threads={threads}, pattern={pattern}"
             );
@@ -273,4 +319,134 @@ fn recovery_keeps_tags_and_starts_with_no_accepted_mass() {
     drop(image);
     recovered.close().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ingestion_tickets_are_deterministic_across_delays_and_thread_counts() {
+    let reference = replay(1, 0, true);
+    for threads in [1, 2, 4] {
+        for pattern in 0..3 {
+            assert_eq!(
+                replay(threads, pattern, true),
+                reference,
+                "threads={threads}, pattern={pattern}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
+    fn trace(delayed: bool, pending: u64) -> Tickets {
+        let engine = Engine::in_memory(Options {
+            memtable_size: ENTRY_OVERHEAD + 1 + 1 + 100,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("image").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
+            ready_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }));
+        for key in 0..=pending as u8 {
+            ks.put(&[b'a' + key], &[key + 1; 100]).unwrap();
+        }
+        if !delayed {
+            drain_group(&engine.core, &ready_rx, &release_tx, 0, pending);
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"x", &[3; 100]);
+        batch.put(&ks, b"y", &[4; 100]);
+        let before = engine.engine_stats().flushes;
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write(&batch).unwrap());
+            if delayed {
+                crate::test_support::wait_until(|| {
+                    engine.core.flush_waits.load(Ordering::SeqCst) > 0
+                });
+                assert_eq!(engine.core.current_seq(), pending + 1);
+                drain_group(&engine.core, &ready_rx, &release_tx, 0, pending);
+            }
+            writer.join().unwrap();
+        });
+        let waited = engine.engine_stats().flushes - before;
+        assert_eq!(waited, if delayed { pending } else { 0 });
+        eprintln!("delayed={delayed}, pending={pending}: ingestion waited {waited} flushes");
+        *engine.core.before_flush_select.lock().unwrap() = None;
+        engine.flush().unwrap();
+        let image = tickets(&engine);
+        let keys: Vec<_> = image[&ks.id()]
+            .iter()
+            .map(|(tag, _, records)| {
+                (
+                    *tag,
+                    records.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let mut expected: Vec<_> = (0..pending)
+            .map(|i| (i, vec![vec![b'a' + i as u8]]))
+            .collect();
+        expected.push((pending, vec![b"x".to_vec(), b"y".to_vec()]));
+        expected.push((pending + 1, vec![vec![b'a' + pending as u8]]));
+        assert_eq!(keys, expected);
+        image
+    }
+    for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {
+        assert_eq!(trace(false, pending), trace(true, pending));
+    }
+}
+
+#[test]
+fn ingestion_drains_cohorts_outside_its_partitions_and_bounds_new_writes() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(2),
+        memtable_size: 512,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("image", PartitionKey::WholeKey)
+        .unwrap();
+    let key = |p| {
+        (0..1000u32)
+            .map(u32::to_be_bytes)
+            .find(|key| ks.partition_of(key) == p)
+            .unwrap()
+    };
+    let earlier = key(0);
+    let ingested = key(1);
+    ks.put(&earlier, b"earlier").unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
+        ready_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    engine.core.rotate_all(Some(0), 0, true, false);
+    ready_rx.recv().unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(&ks, &ingested, &[1; 300]);
+    batch.put(&ks, &ingested, &[2; 300]);
+    std::thread::scope(|scope| {
+        let ingest = scope.spawn(|| engine.write_seq(&batch).unwrap());
+        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
+        let later = scope.spawn(|| ks.put_seq(&earlier, b"later").unwrap());
+        release_tx.send(()).unwrap();
+        let seq = ingest.join().unwrap();
+        assert_eq!(later.join().unwrap(), seq + 1);
+    });
+    assert_eq!(engine.engine_stats().flushes, 1);
+    *engine.core.before_flush_select.lock().unwrap() = None;
+    engine.flush().unwrap();
+    let image = tickets(&engine);
+    assert_eq!(image[&ks.id()].len(), 3);
+    assert_eq!(image[&ks.id()][0].2[0].0, earlier);
+    assert_eq!(image[&ks.id()][1].2[0].0, ingested);
 }
