@@ -247,7 +247,7 @@ fn recovery_keeps_tags_and_starts_with_no_accepted_mass() {
     };
     let dir =
         std::env::temp_dir().join(format!("tessera-tickets-{:032x}", checkpoint::new_run_id()));
-    let engine = Engine::in_memory(options.clone()).unwrap();
+    let engine = Engine::in_memory(options).unwrap();
     let ks = engine.keyspace("image").unwrap();
     for value in [b"old", b"new"] {
         ks.put(b"key", value).unwrap();

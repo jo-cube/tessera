@@ -471,6 +471,22 @@ pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::R
     Ok(engine.core.compact_step(workspace)?.is_some())
 }
 
+/// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
+/// timing-determined rotations. Flush job count is `EngineStats::flushes`.
+pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
+    let core = &engine.core;
+    (
+        core.rotations.load(std::sync::atomic::Ordering::Relaxed),
+        core.read_shared()
+            .keyspaces
+            .values()
+            .map(|s| s.levels.next_flush())
+            .sum(),
+        core.timing_rotations
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
@@ -549,20 +565,4 @@ mod streaming_tests {
         assert!(counters.filter_false_positives < 100);
         assert!(maintenance(&engine).write_locks >= 2_000);
     }
-}
-
-/// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
-/// timing-determined rotations. Flush job count is `EngineStats::flushes`.
-pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
-    let core = &engine.core;
-    (
-        core.rotations.load(std::sync::atomic::Ordering::Relaxed),
-        core.read_shared()
-            .keyspaces
-            .values()
-            .map(|s| s.levels.next_flush())
-            .sum(),
-        core.timing_rotations
-            .load(std::sync::atomic::Ordering::Relaxed),
-    )
 }
