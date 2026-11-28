@@ -20,6 +20,25 @@ struct RunTrace {
     flushed_bytes: u64,
     compaction_output_bytes: u64,
     tail_bytes: u64,
+    /// Each keyspace's level-0 tail after the mid-trace and final complete passes.
+    tails: Vec<Option<(u64, usize)>>,
+}
+
+/// Asserts that each keyspace's level 0 holds at most one tail run, the
+/// runs of one flush tag, and returns its tag and the tickets it counts as.
+fn level0_tails(engine: &Engine, spaces: &[Keyspace]) -> Vec<Option<(u64, usize)>> {
+    let state = engine.core.read_shared();
+    spaces
+        .iter()
+        .map(|ks| {
+            let levels = &state.keyspaces[&ks.id()].levels;
+            let identities = levels.run_identities(&levels.runs()[0]);
+            let mut tags: Vec<u64> = identities.iter().map(|id| id.1.unwrap()).collect();
+            tags.dedup();
+            assert!(tags.len() <= 1, "tickets outside the tail run: {tags:?}");
+            tags.first().map(|&tag| (tag, levels.level0_flushes()))
+        })
+        .collect()
 }
 
 fn run_records(runs: &[SharedRun]) -> Vec<StoredRecord> {
@@ -195,6 +214,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     let mut flushed = 0u64;
     let mut group = 0usize;
     let mut mid_cascade_pending = false;
+    let mut tails = Vec::new();
 
     // Fixed trace of 5,600 writes: >350 rotations (>43 generations per keyspace),
     // mixing updates, deletes, two keyspaces, and two partitions.
@@ -296,7 +316,10 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
             flushed = epoch;
             gate.resume();
             engine.wait_for_compaction().unwrap();
-            assert_eq!(engine.engine_stats().level0_flushes, 0);
+            tails = level0_tails(&engine, &spaces);
+            for tail in &tails {
+                assert!(tail.is_some_and(|(_, tickets)| tickets >= 2), "{tails:?}");
+            }
             if pattern != 0 {
                 gate.pause();
             }
@@ -319,7 +342,8 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     *engine.core.before_compaction_begin.lock().unwrap() = None;
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
-    assert_eq!(engine.engine_stats().level0_flushes, 0);
+    let mid_tails = tails.clone();
+    tails.extend(level0_tails(&engine, &spaces));
 
     assert!(held_snapshot.is_none());
     let final_snap = engine.snapshot();
@@ -364,6 +388,16 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         );
     }
 
+    // A later generation merges the mid-trace tail run with newer tickets.
+    for (ks, tail) in spaces.iter().zip(&mid_tails) {
+        let (tag, _) = tail.unwrap();
+        let absorbed = recorded[&ks.id()].iter().any(|step| {
+            step.inputs.iter().any(|input| input.1 == Some(tag))
+                && step.inputs.iter().any(|input| input.1 > Some(tag))
+        });
+        assert!(absorbed, "tail run {tag} of keyspace {}", ks.id());
+    }
+
     let tail_bytes = engine
         .core
         .resources
@@ -375,6 +409,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         flushed_bytes: stats.flushed_bytes,
         compaction_output_bytes: bg.output_bytes,
         tail_bytes,
+        tails,
     }
 }
 
@@ -404,6 +439,10 @@ fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
             assert_eq!(
                 trace.tail_bytes, reference.tail_bytes,
                 "tail bytes mismatch at threads={threads}, pattern={pattern}"
+            );
+            assert_eq!(
+                trace.tails, reference.tails,
+                "level-0 tails mismatch at threads={threads}, pattern={pattern}"
             );
             assert_eq!(
                 trace.steps, reference.steps,
@@ -632,16 +671,18 @@ fn full_merged_runs_of_compressible_data_are_not_neighbours() {
 }
 
 #[test]
-fn a_complete_pass_merges_the_remaining_tickets_as_one_tail_generation() {
+fn a_complete_pass_merges_the_remaining_tickets_into_one_level_0_tail_run() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
-    let generations = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&generations);
+    // Each step's input flush tags, and whether it read a run below level 0.
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&steps);
     *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |trace| {
         let mut tags: Vec<u64> = trace.inputs.iter().filter_map(|input| input.1).collect();
         tags.dedup();
+        let deeper = trace.inputs.iter().any(|input| input.0 > 0);
         if !tags.is_empty() {
-            sink.lock().unwrap().push(tags);
+            sink.lock().unwrap().push((tags, deeper));
         }
     }));
     let flush = |round: u64| {
@@ -649,7 +690,7 @@ fn a_complete_pass_merges_the_remaining_tickets_as_one_tail_generation() {
         ks.put(b"z", &round.to_be_bytes()).unwrap();
         engine.flush().unwrap();
     };
-    for round in 0..11 {
+    for round in 0..19 {
         flush(round);
     }
     wait_pass(&engine);
@@ -657,24 +698,35 @@ fn a_complete_pass_merges_the_remaining_tickets_as_one_tail_generation() {
     let p = &engine.core.resources;
     assert_eq!(p.tail_compaction_bytes.load(Ordering::Relaxed), 0);
     engine.wait_for_compaction().unwrap();
-    assert_eq!(engine.engine_stats().level0_flushes, 0);
+    // Tickets 16..19 are one run in level 0, tagged 18, counting as three.
+    assert_eq!(engine.engine_stats().level0_flushes, 3);
+    assert_eq!(
+        level0_tails(&engine, std::slice::from_ref(&ks)),
+        [Some((18, 3))]
+    );
     let tail = p.tail_compaction_bytes.load(Ordering::Relaxed);
     assert!(tail > 0);
-    // Generations continue from the ticket after the tail.
-    for round in 11..19 {
+    // The next generation is the tail run and tickets 19..24.
+    for round in 19..24 {
         flush(round);
     }
     wait_pass(&engine);
     assert_eq!(engine.engine_stats().level0_flushes, 0);
     assert_eq!(p.tail_compaction_bytes.load(Ordering::Relaxed), tail);
     assert_eq!(p.forced_compaction_bytes.load(Ordering::Relaxed), 0);
+    let steps = steps.lock().unwrap().clone();
     assert_eq!(
-        *generations.lock().unwrap(),
+        steps
+            .iter()
+            .map(|(tags, _)| tags.clone())
+            .collect::<Vec<_>>(),
         [
             (0..8).collect::<Vec<_>>(),
-            (8..11).collect(),
-            (11..19).collect()
+            (8..16).collect(),
+            (16..19).collect(),
+            (18..24).collect()
         ]
     );
-    assert_eq!(ks.get(b"a").unwrap(), Some(18u64.to_be_bytes().to_vec()));
+    assert!(!steps[2].1, "the tail merge reads no run below level 0");
+    assert_eq!(ks.get(b"a").unwrap(), Some(23u64.to_be_bytes().to_vec()));
 }

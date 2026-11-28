@@ -97,8 +97,9 @@ pub struct EngineStats {
     pub retained_run_bytes: usize,
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
-    /// Flushes whose runs level 0 holds. Writers wait at 20; pending flushes
-    /// can still publish while they wait.
+    /// Flushes whose runs level 0 holds, a tail run counting as the flushes
+    /// merged into it. Writers wait at 20; pending flushes can still publish
+    /// while they wait.
     pub level0_flushes: usize,
     /// Runs in level 0.
     pub level0_runs: usize,
@@ -140,7 +141,8 @@ pub struct KeyspaceDetail {
     pub block_bytes_live: usize,
     /// The most of its runs whose key ranges share one key.
     pub max_overlap: usize,
-    /// Flushes whose runs its level 0 holds.
+    /// Flushes whose runs its level 0 holds, its tail run counting as the
+    /// flushes merged into it.
     pub level0_flushes: usize,
     /// Runs in its level 0.
     pub level0_runs: usize,

@@ -1645,8 +1645,8 @@ impl Core {
         };
         let space = state.space_mut(keyspace);
         if residue {
-            // A quiet period merges the remaining tickets as one generation.
-            space.levels.request_tail();
+            // A quiet period promotes the remaining tickets as one generation.
+            space.levels.request_tail(levels::Tail::Promote);
             space.levels.prepare_cascade(&fit);
         }
         let cutoff = (!options.reclaim)
@@ -1660,7 +1660,7 @@ impl Core {
             space.levels.plan(&fit)
         };
         #[cfg(any(test, feature = "diagnostics"))]
-        let tail = cutoff.is_some() && space.levels.cascade_tail;
+        let tail = cutoff.is_some() && space.levels.cascade_tail.is_some();
         let mut source_count = 0;
         #[cfg(test)]
         let kind = match &plan {
@@ -1723,6 +1723,7 @@ impl Core {
                 let dest = Dest::Level(level + 1);
                 (level, inputs, dest, cuts, cursor)
             }
+            Plan::Tail { sources } => (0, sources, Dest::Level(0), OutputCuts::default(), None),
             Plan::Clean { level, run } => (
                 level,
                 vec![run],
@@ -1870,8 +1871,9 @@ impl Core {
     }
 
     /// Requests a complete compaction pass and waits for it: each keyspace's
-    /// level-0 tickets published so far are merged as generations, the
-    /// last one short, then cascaded.
+    /// full generations of the level-0 tickets published so far are merged
+    /// and cascaded, then the remaining tickets merge with each other only
+    /// into one level-0 tail run.
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         let Some(signal) = &self.background else {
@@ -1880,7 +1882,7 @@ impl Core {
         // A poisoned state lock is the worker's to report.
         if !self.shared.is_poisoned() {
             for space in self.write_shared().keyspaces.values_mut() {
-                space.levels.request_tail();
+                space.levels.request_tail(levels::Tail::Level0);
             }
         }
         signal.wait()

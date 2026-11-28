@@ -34,6 +34,9 @@ const FLUSH_MAX_PIECES: usize = 8;
 pub(super) enum Plan {
     /// Nothing is due.
     Idle,
+    /// Merge level 0's oldest `sources`, the tickets of a tail, with each
+    /// other only, into one tail run that stays in level 0.
+    Tail { sources: Vec<SharedRun> },
     /// Relabel `run` from `level` to the next, which it overlaps nowhere.
     Move { level: usize, run: SharedRun },
     /// Merge `sources` of `level` with the runs `dests` of the next level
@@ -50,6 +53,17 @@ pub(super) enum Plan {
     Neighbours { level: usize, runs: [SharedRun; 2] },
     /// Rewrite an isolated run to discard its tombstones or old versions.
     Clean { level: usize, run: SharedRun },
+}
+
+/// What a requested tail generation becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tail {
+    /// One tail run in level 0, merged from the tail's tickets only: a
+    /// complete pass. It counts as those tickets.
+    Level0,
+    /// Merged below level 0, rewritten if that discards filters or
+    /// tombstones: a quiet period.
+    Promote,
 }
 
 /// Scheduling bounds on optional fan-in, from the internal policy.
@@ -78,7 +92,8 @@ impl Fit {
 /// Where a publication's outputs go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Dest {
-    /// Into this level, at least 1, in key order beside its other runs.
+    /// Into this level in key order beside its other runs; into level 0
+    /// only as a tail run, in its inputs' place.
     Level(usize),
     /// Into `level` if they fit there, or else into level 0 as a new flush:
     /// for the tests' arbitrary merges.
@@ -163,11 +178,13 @@ pub(super) struct Levels {
     pending_flushes: VecDeque<(u64, u64, u64)>,
     /// Highest level-0 flush tag belonging to the active cascade, if any.
     pub(super) cascade_end: Option<u64>,
-    /// Whether the active cascade is a tail: the short generation a complete
-    /// pass makes of the tickets up to `tail_end`.
-    pub(super) cascade_tail: bool,
-    /// The newest ticket a requested complete pass covers, until merged.
-    tail_end: Option<u64>,
+    /// The kind of tail the active cascade is, if it is one: a short
+    /// generation of the tickets up to `tail_end`.
+    pub(super) cascade_tail: Option<Tail>,
+    /// The newest ticket a requested tail covers, and its kind, until merged.
+    tail_end: Option<(u64, Tail)>,
+    /// The flush tag of level 0's tail run and how many tickets it counts as.
+    tail_run: Option<(u64, usize)>,
     /// Cascades opened.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) cascades: u64,
@@ -238,8 +255,9 @@ impl Levels {
             flushed_stored: 0,
             pending_flushes: VecDeque::new(),
             cascade_end: None,
-            cascade_tail: false,
+            cascade_tail: None,
             tail_end: None,
+            tail_run: None,
             #[cfg(any(test, feature = "diagnostics"))]
             cascades: 0,
             merged: vec![(0, 0); 2],
@@ -300,11 +318,20 @@ impl Levels {
         let mut last = None;
         for &flush in &self.flushes {
             if last != Some(flush) {
-                count += 1;
+                count += self.tickets_of(flush);
                 last = Some(flush);
             }
         }
         count
+    }
+
+    /// The tickets the level-0 runs of flush `tag` count as: those merged
+    /// into the tail run, or one.
+    fn tickets_of(&self, tag: u64) -> usize {
+        match self.tail_run {
+            Some((tail, tickets)) if tail == tag => tickets,
+            _ => 1,
+        }
     }
 
     /// Each level's runs and bytes, level 0 first.
@@ -364,9 +391,9 @@ impl Levels {
         self.flushes.iter().copied().find(|&f| {
             if last != Some(f) {
                 last = Some(f);
-                count += 1;
+                count += self.tickets_of(f);
             }
-            count == n
+            count >= n
         })
     }
 
@@ -520,6 +547,10 @@ impl Levels {
                 self.push_flush(outputs, 0);
                 return Ok(());
             }
+            Dest::Level(0) if found.iter().all(|&(level, _)| level == 0) => {
+                self.replace_tail(&found, outputs);
+                return Ok(());
+            }
             Dest::Level(level) if level >= 1 && fits_level(level) => dest,
             Dest::Level(_) => return Err(Stale),
         };
@@ -539,6 +570,24 @@ impl Levels {
         }
         self.recount();
         Ok(())
+    }
+
+    /// Replaces the level-0 runs at `found` with `outputs`, the tail run,
+    /// in their place in publication order. It keeps the newest input's tag
+    /// and counts as every ticket the inputs counted as.
+    fn replace_tail(&mut self, found: &[(usize, usize)], outputs: &[SharedRun]) {
+        let at = found.iter().map(|&(_, at)| at).min().unwrap_or(0);
+        let mut tags: Vec<u64> = found.iter().map(|&(_, at)| self.flushes[at]).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        let tickets = tags.iter().map(|&tag| self.tickets_of(tag)).sum();
+        self.remove(found);
+        if let Some(&tag) = tags.last() {
+            self.levels[0].splice(at..at, outputs.iter().cloned());
+            self.flushes.splice(at..at, outputs.iter().map(|_| tag));
+            self.tail_run = Some((tag, tickets));
+        }
+        self.recount();
     }
 
     /// Removes the runs at `found`, which are valid positions.
@@ -599,6 +648,9 @@ impl Levels {
     fn recount(&mut self) {
         self.tickets
             .retain(|tag, _| self.flushes.binary_search(tag).is_ok());
+        self.tail_run = self
+            .tail_run
+            .filter(|(tag, _)| self.flushes.binary_search(tag).is_ok());
         for (bytes, runs) in self.bytes.iter_mut().zip(&self.levels) {
             *bytes = total_bytes(runs);
         }
@@ -771,40 +823,58 @@ impl Levels {
     }
 
     /// Makes the tickets level 0 holds now one generation of their own, the
-    /// tail, merged after any full generation of older tickets.
-    pub(super) fn request_tail(&mut self) {
+    /// tail, merged after any full generation of older tickets: as a level-0
+    /// tail run, or promoted below level 0.
+    pub(super) fn request_tail(&mut self, kind: Tail) {
         if let Some(&last) = self.flushes.last() {
-            self.tail_end = Some(last);
+            self.tail_end = Some((last, kind));
         }
+    }
+
+    /// Whether the level-0 runs up to flush `end` hold at most one flush.
+    fn one_flush(&self, end: u64) -> bool {
+        let runs = &self.flushes[..self.generation_l0_len(end)];
+        runs.first() == runs.last()
     }
 
     /// Advances the generation cascade at a fixed point: closes a completed
     /// cascade, and opens the next when a full generation of tickets is
-    /// ready, or a requested tail once no full generation precedes it.
+    /// ready, or a requested tail once no full generation precedes it. A
+    /// level-0 tail completes once its tickets are one tail run.
     pub(super) fn prepare_cascade(&mut self, fit: &Fit) {
-        if let Some(end) = self.cascade_end
-            && self.generation_l0_len(end) == 0
-        {
-            self.insert_levels(fit, Some(end));
-            let base = self.base(fit, Some(end));
-            if self.due_deeper(base).is_none() && self.plan_neighbours(fit, Some(end)).is_none() {
+        if let Some(end) = self.cascade_end {
+            let done = if self.cascade_tail == Some(Tail::Level0) {
+                self.one_flush(end)
+            } else if self.generation_l0_len(end) == 0 {
+                self.insert_levels(fit, Some(end));
+                let base = self.base(fit, Some(end));
+                self.due_deeper(base).is_none() && self.plan_neighbours(fit, Some(end)).is_none()
+            } else {
+                false
+            };
+            if done {
+                if self.cascade_tail == Some(Tail::Level0) {
+                    self.tail_end = None;
+                }
                 self.cascade_end = None;
+                self.cascade_tail = None;
             }
         }
         if self.cascade_end.is_none() {
             let batch = fit.trigger.min(fit.level0_stop).max(1);
             let full = self.nth_flush_tag(batch);
             let tail = match self.tail_end {
-                Some(tail) if full.is_none_or(|end| end > tail) => {
-                    let last = self.flushes[..self.generation_l0_len(tail)].last();
+                Some((tail, kind)) if full.is_none_or(|end| end > tail) => {
+                    let last = self.flushes[..self.generation_l0_len(tail)].last().copied();
+                    let last = last.filter(|&end| kind == Tail::Promote || !self.one_flush(end));
                     self.tail_end = self.tail_end.filter(|_| last.is_some());
-                    last.copied()
+                    last.map(|end| (end, kind))
                 }
                 _ => None,
             };
-            if let Some(end) = tail.or(full) {
+            if let Some(end) = tail.map(|(end, _)| end).or(full) {
                 self.cascade_end = Some(end);
-                self.cascade_tail = tail.is_some();
+                self.cascade_tail = tail.map(|(_, kind)| kind);
                 #[cfg(any(test, feature = "diagnostics"))]
                 {
                     self.cascades += 1;
@@ -816,16 +886,24 @@ impl Levels {
     }
 
     /// The next cascade step: the active generation's level-0 merge, then
-    /// deeper due levels and small neighbours until idle.
+    /// deeper due levels and small neighbours until idle. A level-0 tail
+    /// merges its tickets with each other only.
     pub(super) fn plan(&self, fit: &Fit) -> Plan {
         let batch = fit.trigger.min(fit.level0_stop).max(1);
         let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) else {
             return Plan::Idle;
         };
         let gen_len = self.generation_l0_len(end);
+        let tail = self.cascade_end.and(self.cascade_tail);
+        if tail == Some(Tail::Level0) {
+            if self.one_flush(end) {
+                return Plan::Idle;
+            }
+            let sources = self.levels[0][..gen_len].to_vec();
+            return Plan::Tail { sources };
+        }
         if gen_len > 0 {
-            let tail = self.cascade_tail && self.cascade_end.is_some();
-            return self.plan_generation_l0(gen_len, tail);
+            return self.plan_generation_l0(gen_len, tail == Some(Tail::Promote));
         }
         if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
             return self.plan_level(level, fit);

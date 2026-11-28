@@ -374,10 +374,13 @@ impl<'e> CompactionJob<'e> {
             .iter()
             .map(|run| run.run.key_range().expect(NOT_EMPTY))
             .collect();
+        // A level-0 tail run keeps every tombstone.
+        let tail_run = matches!(self.dest, Dest::Level(0));
         let keep_tombstone = |key: &[u8]| {
-            ranges
-                .iter()
-                .any(|range| range.min <= key && key <= range.max)
+            tail_run
+                || ranges
+                    .iter()
+                    .any(|range| range.min <= key && key <= range.max)
         };
         let floors = self.seq_floors_for(inputs);
         let limits = CompactLimits {
