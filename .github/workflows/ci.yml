@@ -1,7 +1,6 @@
-# `checks` runs `just all`, the repository's whole check list, on Linux. The
-# platform jobs then run the tests and a release build of that same revision on
-# every supported host, and `msrv` proves the minimum Rust version. Release
-# runs this workflow through `workflow_call` with `package: true`.
+# `checks` and `long` run the complete check list concurrently on Linux.
+# Platforms need only `checks`; `msrv` runs independently. Any job failure
+# fails CI, including when release calls it with `package: true`.
 name: ci
 
 on:
@@ -33,7 +32,7 @@ env:
 
 jobs:
   checks:
-    name: just all
+    name: standard checks
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -56,7 +55,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           key: checks
-      - run: just all
+      - run: just fmt clippy test doc examples package scripts-test
       - name: Upload the .crate
         if: inputs.package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -65,6 +64,26 @@ jobs:
           path: target/package/tessera-*.crate
           if-no-files-found: error
           retention-days: 14
+
+  long:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # master, 2026-07-16
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: 1.59.0
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: long
+      - run: just long
 
   platforms:
     name: ${{ matrix.target }}

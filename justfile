@@ -1,4 +1,4 @@
-# Tessera's checks. `just all` is exactly CI's `checks` job; CI and
+# Tessera's complete checks. CI splits these across `checks` and `long`; CI and
 # `scripts/validate.sh check` call these recipes rather than repeat them.
 
 # The minimum supported Rust version, from `rust-version` in Cargo.toml.

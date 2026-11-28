@@ -19,12 +19,13 @@ The `justfile` is the one list of checks. CI runs its recipes, and so does
 | `just test` | the default tests, then the integration tests that need `diagnostics` |
 | `just doc` | rustdoc with warnings and missing docs denied |
 | `just examples` | runs each program in `examples/`; each checks its own results |
-| `just long` | the ignored long correctness campaigns, one at a time |
+| `just long` | the ignored long correctness campaigns on two test threads |
+| `just repeat N FILTER... [--load]` | builds the library test binary once, then repeats matching tests in fresh processes |
 | `just build` | a release build of the library |
 | `just package` | `cargo package --locked`, then a check that the `.crate` holds only `src`, `tests`, `examples`, the README, license, changelog and architecture notes |
 | `just msrv` | `cargo check` and Clippy on every target on Rust 1.89 |
 | `just scripts-test` | the unit tests of `scripts/release.py` |
-| `just all` | fmt, clippy, test, doc, examples, long, package and scripts-test: CI's `checks` job |
+| `just all` | fmt, clippy, test, doc, examples, long, package and scripts-test: every check |
 | `just validate [STEP]` | `scripts/validate.sh STEP` |
 | `just bench [ARGS]` | the macOS comparison harness, `tools/bench/run.sh ARGS` |
 | `just release-prep X.Y.Z` | release preparation; see [releases](releases.md#releasing) |
@@ -33,7 +34,9 @@ The `justfile` is the one list of checks. CI runs its recipes, and so does
 The default suite includes bounded mutation tests, a concurrent sequence
 model with a 20-second process deadline and a model of five keyspaces with
 drops, snapshots and reopening. The long campaigns are longer variants of
-these, sized to finish within half the `long` step's bound in the container.
+these. The keyspace campaign splits seeds 3–7 and 8–11 into separate tests
+so two test threads share the work; the container step retains its 300-second
+bound. No seeds are omitted.
 They use fixed seeds unless `TESSERA_TEST_SEED` holds a decimal `u64`; the
 checkpoint mutation, concurrent model and keyspace model campaigns then
 derive their seeds from it. The same value repeats the same operation
@@ -42,6 +45,26 @@ The bounded tests keep their fixed seeds. For example:
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
 The large-allocation boundary tests are also ignored and run only in the
 container (`scripts/validate.sh limits`).
+
+## Repeat gate and CI tiers
+
+For a concurrency change, repeat its tests 20 times, both alone and with
+CPU load: `scripts/validate.sh repeat 20 combiner:: idle_tests:: --load`.
+Omit `--load` for the solo run. Filters are library test-name substrings
+combined as alternatives. The runner builds once, starts a fresh process
+with two test threads per iteration, stops on the first failure and prints
+the iteration and seed (`fixed` when unset). `--load` adds the existing
+`engine::ballast_tests::tiny_runs_fit_the_default_concurrent_allowance` test;
+its name schedules CPU work before the concurrency tests. The container
+bounds compilation and all iterations at 300 + 30 × N seconds.
+
+PR and push CI run standard `checks`, `long` and `msrv` concurrently. The
+four platform jobs need only `checks`; any failure, including `long`, fails
+the workflow. Release calls that same complete CI workflow. The weekly
+Monday stress workflow (also manually dispatchable) runs on Ubuntu only:
+`long` derives seeds from the run number, the default suite runs 20 times,
+and the combiner, idle, concurrent-model and partition tests repeat 20 times
+with CPU load. It stops at the first failure and never runs `limits`.
 
 ## Container validation
 
@@ -64,6 +87,7 @@ scripts/validate.sh deps         # after a dependency change (online)
 scripts/validate.sh              # `check`: every `just all` recipe, then a release build
 scripts/validate.sh full         # check, then the large-allocation limits
 scripts/validate.sh msrv         # just msrv
+scripts/validate.sh repeat 20 combiner:: idle_tests:: --load
 scripts/validate.sh exec 60 CMD  # any command under the same limits
 ```
 
