@@ -104,6 +104,8 @@ fn run(core: &Core) {
         if parts.iter().all(|part| part.frozen.is_empty()) {
             continue;
         }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let shared = core.read_shared();
         let job = FlushJob::new(core, serial, &parts, &shared);
         drop(shared);
@@ -113,6 +115,11 @@ fn run(core: &Core) {
             hook();
         }
         job.build().publish();
+        #[cfg(feature = "diagnostics")]
+        core.resources.flush_busy_ns.fetch_add(
+            started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 

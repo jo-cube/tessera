@@ -20,6 +20,12 @@ pub(super) struct Progress {
     #[cfg(feature = "diagnostics")]
     pub(super) flush_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(feature = "diagnostics")]
+    pub(super) flush_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_thread_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
     pub(super) memory_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) gate_waits: std::sync::atomic::AtomicU64,

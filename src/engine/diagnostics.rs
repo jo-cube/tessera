@@ -366,6 +366,51 @@ pub(super) fn bottom_job(
     }
 }
 
+/// Per-job piece concurrency and admission statistics.
+#[derive(Clone, Debug)]
+pub struct PieceJob {
+    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`.
+    pub mode: &'static str,
+    /// Destination level index, or `usize::MAX` if not a level.
+    pub dest_level: usize,
+    /// Whether the destination is the bottom level.
+    pub bottom: bool,
+    /// Number of pieces in this merge.
+    pub pieces: usize,
+    /// Peak pieces building simultaneously during this merge.
+    pub max_active: usize,
+    /// Total job wall time in nanoseconds.
+    pub wall_ns: u64,
+    /// Sum of individual piece build times in nanoseconds.
+    pub piece_build_ns: u64,
+    /// Pieces that waited in admission for capacity.
+    pub waited_pieces: usize,
+    /// Total worker-thread nanoseconds spent waiting in admission for capacity.
+    pub take_wait_ns: u64,
+    /// Pipeline shared capacity in bytes (`0` outside the concurrent pipeline).
+    pub capacity: usize,
+    /// Per-piece output budget floor in bytes (`0` outside the concurrent pipeline).
+    pub output_budget: usize,
+    /// Initial per-piece output requests in bytes.
+    pub requests: Vec<usize>,
+    /// Piece retries after an output limit was reached.
+    pub retries: usize,
+    /// Stored input bytes of this merge.
+    pub input_bytes: usize,
+    /// Stored output bytes of this merge.
+    pub output_bytes: usize,
+}
+static PIECE_JOB_OBSERVER: std::sync::OnceLock<fn(PieceJob)> = std::sync::OnceLock::new();
+/// Install the repository tool's per-merge piece concurrency sink.
+pub fn set_piece_job_observer(observer: fn(PieceJob)) {
+    assert!(PIECE_JOB_OBSERVER.set(observer).is_ok());
+}
+pub(super) fn piece_job(job: PieceJob) {
+    if let Some(observer) = PIECE_JOB_OBSERVER.get() {
+        observer(job);
+    }
+}
+
 /// Concurrent-piece memory and writer-backpressure counters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Maintenance {
@@ -389,6 +434,12 @@ pub struct Maintenance {
     pub level0_wait_ns: u64,
     /// Writer nanoseconds waiting on frozen memtable flushes.
     pub flush_wait_ns: u64,
+    /// Flush worker nanoseconds spent building and publishing flushes.
+    pub flush_busy_ns: u64,
+    /// Compaction worker nanoseconds spent executing merges.
+    pub merge_busy_ns: u64,
+    /// Sum of merge worker thread nanoseconds spent building and publishing pieces.
+    pub merge_thread_busy_ns: u64,
     /// Writer nanoseconds waiting on memory-limit admission or reclamation.
     pub memory_wait_ns: u64,
     /// Reader acquisitions that entered the writer-priority gate.
@@ -433,6 +484,9 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         level0_waits: p.level0_waits.load(Relaxed),
         level0_wait_ns: p.level0_wait_ns.load(Relaxed),
         flush_wait_ns: p.flush_wait_ns.load(Relaxed),
+        flush_busy_ns: p.flush_busy_ns.load(Relaxed),
+        merge_busy_ns: p.merge_busy_ns.load(Relaxed),
+        merge_thread_busy_ns: p.merge_thread_busy_ns.load(Relaxed),
         memory_wait_ns: p.memory_wait_ns.load(Relaxed),
         gate_waits: p.gate_waits.load(Relaxed),
         write_locks: p.write_locks.load(Relaxed),
