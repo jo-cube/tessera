@@ -596,8 +596,16 @@ fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
 
 #[test]
 #[ignore = "long keyspace model campaign"]
-fn long_keyspace_model() {
-    for seed in 3..12 {
+fn long_keyspace_model_seeds_3_through_7() {
+    for seed in 3..8 {
+        keyspace_model(campaign_seed(seed), 5000);
+    }
+}
+
+#[test]
+#[ignore = "long keyspace model campaign"]
+fn long_keyspace_model_seeds_8_through_11() {
+    for seed in 8..12 {
         keyspace_model(campaign_seed(seed), 5000);
     }
 }

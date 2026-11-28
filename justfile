@@ -29,9 +29,9 @@ examples:
     cargo run --locked --example offsets
     cargo run --locked --example hot_reads
 
-# The ignored long correctness campaigns, one at a time.
+# The ignored long correctness campaigns, on two test threads.
 long:
-    cargo test --locked --lib long_ -- --ignored --test-threads=1
+    cargo test --locked --lib long_ -- --ignored --test-threads=2
 
 build:
     cargo build --locked --release --lib
