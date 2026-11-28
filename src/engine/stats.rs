@@ -97,7 +97,7 @@ pub struct EngineStats {
     pub retained_run_bytes: usize,
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
-    /// Flushes whose runs level 0 holds. Writers wait at 12; pending flushes
+    /// Flushes whose runs level 0 holds. Writers wait at 20; pending flushes
     /// can still publish while they wait.
     pub level0_flushes: usize,
     /// Runs in level 0.

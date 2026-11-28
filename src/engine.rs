@@ -149,9 +149,11 @@ fn published(runs: Vec<Run<Vec<u8>>>) -> impl Iterator<Item = SharedRun> {
 
 // Internal scheduling defaults. None is an admission/refusal limit.
 const TARGET_RUN_LEN: usize = crate::memtable::TARGET_RUN_LEN; // 64 MiB logical input per run.
-const LEVEL0_STOP: usize = 12; // Bound read amplification while writers wait.
+// Writers wait here: room for one generation compacting, the next
+// accumulating, and a cascade's deeper steps. It bounds read amplification.
+const LEVEL0_STOP: usize = 2 * COMPACTION_TRIGGER + 4;
 const _: () = assert!(
-    LEVEL0_STOP == 12,
+    LEVEL0_STOP == 20,
     "EngineStats::level0_flushes documents the stop"
 );
 const BULK_INGEST_DIVISOR: usize = 2; // Sorted ingestion at half a memtable.

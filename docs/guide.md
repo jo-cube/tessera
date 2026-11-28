@@ -80,7 +80,7 @@ reclamation, and fail with `MemoryLimit` only when live data and held
 snapshots leave nothing to reclaim. Reads, snapshots, checkpoints and
 maintenance never wait on the budget, so maintenance can always finish and
 free memory. Writers also wait, whatever the budget, while two frozen
-memtables await a flush or while any keyspace's level 0 holds twelve
+memtables await a flush or while any keyspace's level 0 holds twenty
 flushes.
 
 Across keyspaces the budget is shared. The memtables are shared too, so one
