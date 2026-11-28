@@ -145,26 +145,6 @@ impl MemoryReference {
         );
         self.report(store, out, &phase, live);
         store.emit_levels(&phase, || live_keys, out);
-
-        if case == "update"
-            && let Some(window) = sample_duration("TESSERA_BENCH_IDLE_SAMPLE_MS")
-        {
-            let phase = "update_idle";
-            let (user, system) = cpu();
-            let started = Instant::now();
-            thread::sleep(window);
-            let status = engine.background_status().unwrap();
-            let (end_user, end_system) = cpu();
-            let idle_cpu = end_user - user + end_system - system;
-            out.emit(
-                phase,
-                "wall_s",
-                format!("{:.3}", started.elapsed().as_secs_f64()),
-            );
-            out.emit(phase, "cpu_total_s", format!("{idle_cpu:.6}"));
-            out.emit(phase, "compactions", status.compactions - after.compactions);
-            out.emit(phase, "passes", status.passes - after.passes);
-        }
     }
 
     fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {

@@ -114,9 +114,7 @@ comparison. The `load_quiet` and `update_quiet` rows include stored bytes,
 heap, peak heap during the wait, and CPU and compaction bytes spent after the
 ordinary drain. The timed
 load and update rows exclude the delay and its extra maintenance. Leave the
-variable unset to run without these pauses. With quiet sampling enabled,
-`TESSERA_BENCH_IDLE_SAMPLE_MS` adds a post-update window that records CPU,
-worker passes, and compaction steps. `TESSERA_BENCH_LEVEL_DIAG=1` adds level
+variable unset to run without these pauses. `TESSERA_BENCH_LEVEL_DIAG=1` adds level
 and memtable accounting, including charged active and frozen bytes at the
 end of writes and after each sample.
 
