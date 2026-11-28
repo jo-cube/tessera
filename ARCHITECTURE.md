@@ -150,6 +150,21 @@ stopping rule closes the scope.
   out before anything is decoded, and the search stops once no group can hold a
   newer version. A lookup decodes into two reusable buffers.
 - **Multi-get** sorts the keys once and decodes each block once per batch.
+- **Record cache** (opt-in, `record_cache_size`). Every directory is
+  stamped, when built, with a generation no other directory in the process
+  shares. A latest-state get or multi-get that misses the memtables probes the
+  cache with the generation of the directory it is about to read, and a hit
+  must match it exactly; on a miss it records the lookup's result, a value or
+  "absent", tagged with that generation. A directory never changes, so an
+  entry holds exactly what a read of its directory returns, and any
+  publication, whatever path made it, leaves older entries unmatched. An insert
+  that raced a publication carries the old generation and is never served; an
+  insert from an older directory never replaces a newer entry. Writes and
+  publications do no cache work. The cache is 16 shards, each a mutex over a
+  map and a second-chance queue (a hit marks an entry; eviction skips a marked
+  entry once); a key enters on its second miss among a shard's remembered
+  misses. Snapshots do not use it: they hold no reference to the engine, and
+  their older directories would only miss.
 - **Scans** merge the memtables with one cursor per group, so a scan holds one
   decoded block and one decompression context per group, not per run.
 - **Conflicts.** Identical copies of an update count once; differing copies
@@ -160,8 +175,10 @@ stopping rule closes the scope.
 `memory_limit` is one writer-admission budget. It sums charged memtables,
 stored runs with their filters and metadata, retired sources held by snapshots,
 the pool reserve and unused checked-out capacity, and estimates of in-flight
-build output and workspace. Shared sources count once. Below 90% writers
-proceed; above it they wait briefly on publication; at 100% they request
+build output and workspace, and record cache entries (key + value + 128 bytes
+each, at most a sixteenth of the limit). Shared sources count once. Below 90%
+writers proceed; above it they evict record cache entries worth the excess,
+the most expendable memory, then wait briefly on publication; at 100% they request
 reclamation and fail with `MemoryLimit` only when live data and held
 snapshots cannot shrink. Admission checks usage as it is before a write and
 reserves nothing for it, so one write, or one ingested batch with its build
@@ -333,6 +350,21 @@ gives the output a segment that inherits its dictionary.
   the README documents allocator settings instead.
 - Charging the typical 55 bytes per entry that random keys measure: 80 bytes
   covers the worst-case leaf occupancy, so the budget stays a bound.
+
+**A record cache invalidated by directory generation, off by default.**
+Latest values are cached per key, not decoded blocks, and an entry is valid
+for exactly one directory, so soundness rests on directories being immutable
+and uniquely stamped, with nothing to argue about what a flush, merge or erasure
+preserves.
+- Invalidating only the flushed keys, at flush or at write: higher hit rates
+  under a steady writer, but it puts work per key on the flush thread or on
+  every write.
+- A generation bumped only by flushes and ingests, which merges keep: about
+  the same hit rates, for one more invariant (a merge never changes a latest
+  answer).
+- On by default: values copied out of compressed runs cost memory that the
+  engine otherwise keeps compressed, and workloads that read what they just
+  wrote never hit.
 
 **An embedded library with a synchronous API.**
 - A Redis-style single-threaded front end: an extra handoff hop and a

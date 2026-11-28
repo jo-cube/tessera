@@ -72,10 +72,12 @@ memtable has room to fill one 1 MiB pool chunk. `Stats::memory_used` sums:
   (`Stats::snapshot_bytes`);
 - the chunk pool's free reserve (at most 32 MiB) and unused checked-out
   capacity;
-- estimates of builds in progress.
+- estimates of builds in progress;
+- the record cache's entries, if it is on.
 
-Below 90% of the limit writers proceed. Above it they wait briefly for a
-flush or compaction to publish. At the limit they request a flush and
+Below 90% of the limit writers proceed. Above it they first evict record
+cache entries worth the excess, then wait briefly for a flush or compaction
+to publish. At the limit they request a flush and
 reclamation, and fail with `MemoryLimit` only when live data and held
 snapshots leave nothing to reclaim. Reads, snapshots, checkpoints and
 maintenance never wait on the budget, so maintenance can always finish and
@@ -108,6 +110,32 @@ throughput, so measure it with the application's workload. Allocators that
 return freed memory, such as mimalloc or jemalloc with default settings,
 avoid the retention too. See
 [performance](performance.md#linux-resident-memory).
+
+## Record cache
+
+`Options::record_cache_size` (default 0, off) keeps, for point reads, the
+values that `Reader::get`, `Reader::multi_get` and `Keyspace::get` found in
+the runs after missing the memtables, and the absence of keys they did not
+find. The next lookup of such a key copies the value instead of decoding a
+block of every run that may hold it. A key is cached on its second miss.
+
+An entry is valid only for the runs it was read from. Any flush, ingest or
+compaction of its keyspace makes every entry of that keyspace stale, and the
+next read of a key refreshes it. Snapshot readers do not use the cache.
+
+Turn it on when readers' hot keys are not the keys being written: keys
+written recently are still in the memtables, which answer them anyway, and a
+key that is read and then written straight back never hits. A materialized
+view whose readers look up rows that writers touch rarely is the case it is
+for. Start at 4 to 16 MiB and compare read throughput and CPU per read with
+and without it; a keyspace that publishes many times a second refills the
+cache constantly, so more memory buys little there.
+
+Each entry is charged its key, its value (none for an absent key) and 128
+bytes, and the charges count toward `Stats::memory_used`. With
+`memory_limit` set, the cache takes at most a sixteenth of it, and writers
+short of memory evict entries before they wait. The cache's memory is
+bounded: it does not grow with the data.
 
 ## Threads and handles
 
