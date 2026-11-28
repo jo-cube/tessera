@@ -118,7 +118,9 @@ impl<'e> CompactionJob<'e> {
             drop(reader);
             drop(reader_charge);
             self.inputs.extend(selected.iter().cloned());
-            let built = self.build_with_threads(workspace, 1)?;
+            #[cfg(test)]
+            self.trace_cuts.lock().unwrap().extend(end.clone());
+            let built = self.build_with_threads(workspace, None)?;
             let (part, mut job) = built.publish_piece(&replacements, &selected)?;
             // Drop every reference to this piece's bottom inputs immediately.
             job.inputs.clear();

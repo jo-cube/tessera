@@ -195,6 +195,8 @@ pub(super) struct CompactionJob<'e> {
     pub(super) trace_inputs: Vec<RunIdentity>,
     #[cfg(test)]
     pub(super) trace_outputs: Mutex<Vec<SharedRun>>,
+    #[cfg(test)]
+    pub(super) trace_cuts: Mutex<Vec<Vec<u8>>>,
 }
 
 /// A compaction step chosen under the lock: a job to build or a finished move.
@@ -324,13 +326,15 @@ impl<'e> CompactionJob<'e> {
         workspace: &mut MergeWorkspace,
     ) -> Result<BuiltCompaction<'e>, CompactionError> {
         let threads = self.engine.background_threads;
-        self.build_with_threads(workspace, threads)
+        self.build_with_threads(workspace, Some(threads))
     }
 
+    /// Builds the output in pieces from the inputs, `threads` at once, or
+    /// with `None` in one piece.
     pub(super) fn build_with_threads(
         self,
         workspace: &mut MergeWorkspace,
-        threads: usize,
+        threads: Option<usize>,
     ) -> Result<BuiltCompaction<'e>, CompactionError> {
         let (output, charge) = self.build_inputs(
             &self.inputs,
@@ -350,7 +354,7 @@ impl<'e> CompactionJob<'e> {
         &self,
         inputs: &[SharedRun],
         workspace: &mut MergeWorkspace,
-        threads: usize,
+        threads: Option<usize>,
         workspace_allowance: usize,
         budget: Option<Arc<crate::run::OutputBudget>>,
     ) -> Result<(crate::run::Compacted, resources::BuildCharge<'e>), CompactionError> {
@@ -417,8 +421,8 @@ impl<'e> CompactionJob<'e> {
                 keep_tombstone,
                 limits,
                 &self.cuts,
-                threads,
-                self.estimated_run_bytes,
+                threads.unwrap_or(1),
+                threads.map_or(usize::MAX, |_| self.estimated_run_bytes),
                 (workspace, &self.engine.chunks, &floors),
             )
             .map_err(CompactionError::from)
@@ -482,7 +486,9 @@ impl<'e> CompactionJob<'e> {
             return;
         };
         let outputs = std::mem::take(&mut *self.trace_outputs.lock().unwrap());
+        let cuts = std::mem::take(&mut *self.trace_cuts.lock().unwrap());
         hook(CompactionStepTrace {
+            cuts,
             keyspace: self.keyspace,
             level: self.level,
             kind: self.kind,
@@ -538,6 +544,8 @@ impl<'e> CompactionJob<'e> {
         };
         #[cfg(feature = "diagnostics")]
         let copied_raw = output.copied.raw as usize;
+        #[cfg(test)]
+        let output_pieces = output.pieces;
         let outputs: Vec<SharedRun> = published(output.runs).collect();
         if space.levels.replace(inputs, &outputs, self.dest).is_err() {
             return Err(CompactionError::Stale);
@@ -573,6 +581,8 @@ impl<'e> CompactionJob<'e> {
             .lock()
             .unwrap()
             .extend(outputs.iter().cloned());
+        #[cfg(test)]
+        self.trace_cuts.lock().unwrap().extend(output_pieces);
         space.runs.extend(outputs);
         state.published(
             [self.keyspace],

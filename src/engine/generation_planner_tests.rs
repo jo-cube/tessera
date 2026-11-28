@@ -11,6 +11,7 @@ struct StepSummary {
     inputs: Vec<RunIdentity>,
     outputs: Vec<StoredRecord>,
     output_bytes: usize,
+    cuts: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,6 +19,7 @@ struct RunTrace {
     steps: BTreeMap<u32, Vec<StepSummary>>,
     flushed_bytes: u64,
     compaction_output_bytes: u64,
+    tail_bytes: u64,
 }
 
 fn run_records(runs: &[SharedRun]) -> Vec<StoredRecord> {
@@ -162,6 +164,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
             inputs: trace.inputs,
             outputs: run_records(&trace.outputs),
             output_bytes: trace.output_bytes,
+            cuts: trace.cuts,
         };
         steps_sink
             .lock()
@@ -197,6 +200,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     // mixing updates, deletes, two keyspaces, and two partitions.
     let total_writes = 5_600usize;
     let snap_at = 1_400usize;
+    let complete_at = 2_600usize;
     let drop_snap_at = 3_400usize;
 
     for i in 0..total_writes {
@@ -285,6 +289,19 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
             flushed = engine.core.rotation_epoch();
             held_snapshot = Some((engine.snapshot(), model.clone()));
         }
+        if i == complete_at {
+            // A complete pass over the tickets published so far.
+            let epoch = engine.core.rotation_epoch();
+            drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
+            flushed = epoch;
+            gate.resume();
+            engine.wait_for_compaction().unwrap();
+            assert_eq!(engine.engine_stats().level0_flushes, 0);
+            if pattern != 0 {
+                gate.pause();
+            }
+            mid_cascade_pending = false;
+        }
         if i == drop_snap_at
             && let Some((snap, expected)) = held_snapshot.take()
         {
@@ -302,6 +319,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     *engine.core.before_compaction_begin.lock().unwrap() = None;
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
+    assert_eq!(engine.engine_stats().level0_flushes, 0);
 
     assert!(held_snapshot.is_none());
     let final_snap = engine.snapshot();
@@ -346,16 +364,32 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         );
     }
 
+    let tail_bytes = engine
+        .core
+        .resources
+        .tail_compaction_bytes
+        .load(Ordering::Relaxed);
+    assert!(tail_bytes > 0);
     RunTrace {
         steps: recorded,
         flushed_bytes: stats.flushed_bytes,
         compaction_output_bytes: bg.output_bytes,
+        tail_bytes,
     }
 }
 
 #[test]
 fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
     let reference = replay_cascades(1, 0);
+    // Merges built in pieces, by piece count, in both keyspaces.
+    let mut pieces = BTreeMap::<usize, Vec<usize>>::new();
+    for step in reference.steps.values().flatten() {
+        if !step.cuts.is_empty() {
+            let entry = pieces.entry(step.level).or_default();
+            entry.push(step.cuts.len() + 1);
+        }
+    }
+    assert!(pieces.values().flatten().any(|&n| n >= 3), "{pieces:?}");
     for threads in [1, 2, 4] {
         for pattern in 0..3 {
             let trace = replay_cascades(threads, pattern);
@@ -366,6 +400,10 @@ fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
             assert_eq!(
                 trace.compaction_output_bytes, reference.compaction_output_bytes,
                 "compaction_output_bytes mismatch at threads={threads}, pattern={pattern}"
+            );
+            assert_eq!(
+                trace.tail_bytes, reference.tail_bytes,
+                "tail bytes mismatch at threads={threads}, pattern={pattern}"
             );
             assert_eq!(
                 trace.steps, reference.steps,

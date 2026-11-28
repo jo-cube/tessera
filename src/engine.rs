@@ -438,6 +438,8 @@ struct CompactionStepTrace {
     inputs: Vec<RunIdentity>,
     outputs: Vec<SharedRun>,
     output_bytes: usize,
+    /// Keys at which the step cut its inputs into pieces.
+    cuts: Vec<Vec<u8>>,
 }
 #[cfg(test)]
 type StepHook = Arc<dyn Fn(CompactionStepTrace) + Send + Sync>;
@@ -1688,6 +1690,7 @@ impl Core {
                         inputs: trace_input,
                         outputs: vec![run],
                         output_bytes: 0,
+                        cuts: Vec::new(),
                     });
                 }
                 return Ok(Some(Begun::Done(CompactionReport {
@@ -1775,6 +1778,8 @@ impl Core {
             trace_inputs,
             #[cfg(test)]
             trace_outputs: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            trace_cuts: Mutex::new(Vec::new()),
         }))))
     }
 
@@ -1860,6 +1865,7 @@ impl Core {
             tail: false,
             trace_inputs: Vec::new(),
             trace_outputs: Mutex::new(Vec::new()),
+            trace_cuts: Mutex::new(Vec::new()),
         })
     }
 

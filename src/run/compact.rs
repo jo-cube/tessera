@@ -276,6 +276,9 @@ pub struct Compacted {
     pub stats: CompactStats,
     /// Blocks copied forward.
     pub(crate) copied: CopyStats,
+    /// The keys at which a build in pieces cut its inputs.
+    #[cfg(test)]
+    pub(crate) pieces: Vec<Vec<u8>>,
 }
 
 /// What copying forward did in one merge.
@@ -425,6 +428,15 @@ pub fn compact_parallel<'a>(
     )
 }
 
+/// Input bytes per piece of a parallel build, in estimated full runs: each
+/// piece ends its last output run early, so a piece covers several.
+const PIECE_RUNS: usize = 2;
+
+/// Builds a job in pieces chosen from its inputs alone, one per
+/// [`PIECE_RUNS`] estimated full runs of input, cut at fixed index keys.
+/// `threads` decides only how many pieces build at once, so the output is
+/// the same for any thread count. Single-output neighbour merges and jobs of
+/// one piece build serially.
 pub(crate) fn compact_parallel_in<'a>(
     inputs: &[RunView<'a>],
     keep_tombstone: impl Fn(&[u8]) -> bool + Sync,
@@ -441,18 +453,16 @@ pub(crate) fn compact_parallel_in<'a>(
         ..limits
     };
     let stored: usize = inputs.iter().map(|input| input.frame_bytes()).sum();
-    // Use the planner's flush-derived stored/logical ratio: a builder must
-    // have at least one full target-length run to build. Ignore the final tail.
+    // The planner's stored size of a full run in the destination level.
     let estimated_run_bytes = estimated_run_bytes.max(1);
-    let full_runs = stored / estimated_run_bytes;
-    let threads = threads.min(full_runs).min(stored / (256 << 10)).max(1);
+    let pieces = stored / estimated_run_bytes.saturating_mul(PIECE_RUNS);
     if let Some(compacted) = try_compact_parallel_in(
         inputs,
         &keep_tombstone,
         limits,
         needed,
         cuts,
-        threads,
+        (pieces, threads),
         estimated_run_bytes,
         (pool, floors),
     )? {
@@ -475,11 +485,11 @@ fn try_compact_parallel_in<'a>(
     limits: CompactLimits,
     needed: usize,
     cuts: &OutputCuts,
-    threads: usize,
+    (pieces, threads): (usize, usize),
     estimated_run_bytes: usize,
     (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
 ) -> Result<Option<Compacted>, ReadError> {
-    if threads == 1 || cuts.single {
+    if pieces <= 1 || cuts.single {
         return Ok(None);
     }
     // Size the sparse-index key buffer before allocating partition scratch so
@@ -502,31 +512,10 @@ fn try_compact_parallel_in<'a>(
             }
         }
     }
-    let mut threads = threads.min(count);
-    if threads <= 1 {
+    let pieces = pieces.min(count);
+    if pieces <= 1 {
         return Ok(None);
     }
-    let largest = inputs
-        .iter()
-        .map(|input| input.largest_block_len())
-        .collect::<Result<Vec<_>, _>>()?;
-    // Keep selection's workspace limit. `boundaries` is dropped before workers
-    // start, so only `boundary_bytes` and `starts` share the workspace limit
-    // with the parallel builders.
-    let (segment_len, builder_workspace) = loop {
-        let segment = SEGMENT_RAW_LEN.div_ceil(threads).max(super::RAW_BLOCK_CAP);
-        let builder = workspace_for_segment(largest.iter().copied(), segment);
-        let starts_bytes = threads.saturating_sub(1) * size_of::<&[u8]>();
-        let live = key_bytes.saturating_add(starts_bytes);
-        let allowance = limits.max_workspace_bytes.saturating_sub(live) / threads;
-        if fixed_metadata.saturating_add(live) <= max_metadata && builder <= allowance {
-            break (segment, builder);
-        }
-        threads -= 1;
-        if threads == 1 {
-            return Ok(None);
-        }
-    };
     let mut boundary_bytes = Vec::new();
     boundary_bytes.reserve_exact(key_bytes);
     let mut boundaries = Vec::new();
@@ -540,7 +529,7 @@ fn try_compact_parallel_in<'a>(
             boundaries.push((start..boundary_bytes.len(), input.block_bytes(block)));
         }
     }
-    let starts_bytes = threads.saturating_sub(1) * size_of::<&[u8]>();
+    let starts_bytes = (pieces - 1) * size_of::<&[u8]>();
     let peak_metadata = boundary_bytes
         .capacity()
         .saturating_add(boundaries.capacity() * size_of::<(std::ops::Range<usize>, usize)>())
@@ -555,7 +544,7 @@ fn try_compact_parallel_in<'a>(
         |at| &boundary_bytes[boundaries[at].0.clone()],
         |at| boundaries[at].1,
         estimated_run_bytes,
-        threads,
+        pieces,
     );
     drop(boundaries);
     if starts.is_empty() {
@@ -564,50 +553,67 @@ fn try_compact_parallel_in<'a>(
     let metadata = boundary_bytes
         .capacity()
         .saturating_add(starts.capacity() * size_of::<&[u8]>());
-    let per_builder = limits.max_workspace_bytes.saturating_sub(metadata) / threads;
-    if metadata > max_metadata || builder_workspace > per_builder {
+    if metadata > max_metadata {
         return Ok(None);
     }
-    let parts = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..=starts.len())
-            .map(|at| {
-                let start = at.checked_sub(1).map(|i| starts[i]);
-                let end = starts.get(at).copied();
-                #[cfg(feature = "diagnostics")]
-                let bottom = super::copy_audit::bottom_inputs();
-                scope.spawn(move || {
+    // Every builder holds a full segment, as a serial build does; as many
+    // run at once as the threads and the workspace allow.
+    let pieces = starts.len() + 1;
+    let room = limits.max_workspace_bytes.saturating_sub(metadata);
+    let workers = threads.min(pieces).min(room / needed.max(1)).max(1);
+    let build = |at: usize| {
+        compact_range(
+            inputs,
+            keep_tombstone,
+            CompactLimits {
+                max_workspace_bytes: room / workers,
+                ..limits
+            },
+            cuts,
+            &mut MergeWorkspace::new(),
+            BuildRange {
+                pool,
+                floors,
+                start: at.checked_sub(1).map(|i| starts[i]),
+                end: starts.get(at).copied(),
+                segment_len: SEGMENT_RAW_LEN,
+                needed,
+            },
+        )
+    };
+    let parts = if workers == 1 {
+        (0..pieces).map(build).collect::<Vec<_>>()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let built = std::sync::Mutex::new((0..pieces).map(|_| None).collect::<Vec<_>>());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
                     #[cfg(feature = "diagnostics")]
-                    super::copy_audit::set_bottom_inputs(bottom);
-                    compact_range(
-                        inputs,
-                        keep_tombstone,
-                        CompactLimits {
-                            max_workspace_bytes: per_builder,
-                            ..limits
-                        },
-                        cuts,
-                        &mut MergeWorkspace::new(),
-                        BuildRange {
-                            pool,
-                            floors,
-                            start,
-                            end,
-                            segment_len,
-                            needed: builder_workspace,
-                        },
-                    )
+                    let bottom = super::copy_audit::bottom_inputs();
+                    scope.spawn(|| {
+                        #[cfg(feature = "diagnostics")]
+                        super::copy_audit::set_bottom_inputs(bottom);
+                        loop {
+                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if at >= pieces {
+                                break;
+                            }
+                            let part = build(at);
+                            built.lock().unwrap()[at] = Some(part);
+                        }
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
+                .collect();
+            for handle in handles {
                 handle
                     .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            }
+        });
+        let built = built.into_inner().unwrap();
+        built.into_iter().map(|part| part.expect("built")).collect()
+    };
     let mut out = Compacted {
         runs: Vec::new(),
         output_bytes: 0,
@@ -616,13 +622,19 @@ fn try_compact_parallel_in<'a>(
         workspace_bytes: metadata,
         stats: CompactStats::default(),
         copied: CopyStats::default(),
+        #[cfg(test)]
+        pieces: starts.iter().map(|key| key.to_vec()).collect(),
     };
-    for part in parts {
+    for (at, part) in parts.into_iter().enumerate() {
+        let part = part?;
+        if at < workers {
+            // The most workspace `workers` builders hold at once.
+            out.workspace_bytes += part.workspace_bytes;
+        }
         out.runs.extend(part.runs);
         out.output_bytes += part.output_bytes;
         out.held_bytes += part.held_bytes;
         out.logical_bytes += part.logical_bytes;
-        out.workspace_bytes += part.workspace_bytes;
         out.stats.records_read += part.stats.records_read;
         out.stats.records_written += part.stats.records_written;
         out.stats.versions_dropped += part.stats.versions_dropped;
@@ -886,6 +898,8 @@ fn compact_range_checked<'a>(
         workspace_bytes: range.needed,
         stats,
         copied: forward.stats,
+        #[cfg(test)]
+        pieces: Vec::new(),
     })
 }
 

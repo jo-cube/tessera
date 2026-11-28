@@ -124,6 +124,11 @@ impl CompactionJob<'_> {
             .skip(1)
             .map(|g| g[0].run.key_range().unwrap().min.to_vec())
             .collect();
+        #[cfg(test)]
+        self.trace_cuts
+            .lock()
+            .unwrap()
+            .extend(starts.iter().cloned());
         let mut tasks: Vec<_> = groups
             .into_iter()
             .enumerate()
@@ -301,7 +306,7 @@ impl CompactionJob<'_> {
             let result = self.build_inputs(
                 &piece.inputs,
                 &mut workspace,
-                1,
+                None,
                 self.options.max_workspace_bytes / workers,
                 Some(budget.clone()),
             );

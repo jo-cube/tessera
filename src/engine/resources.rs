@@ -728,7 +728,7 @@ mod tests {
         };
         let job = core.begin_job(policy).unwrap().unwrap();
         let mut workspace = MergeWorkspace::new();
-        let built = job.build_with_threads(&mut workspace, 1).unwrap();
+        let built = job.build_with_threads(&mut workspace, Some(1)).unwrap();
         assert!(built.output.workspace_bytes > 0, "the merge decoded blocks");
         let held = workspace.capacity() + workspace.context_bytes();
         let charged = core.stats().build_workspace_bytes;
