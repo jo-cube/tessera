@@ -2,6 +2,7 @@
 //! run group. Values and metadata use reusable arenas; no per-key allocation.
 use super::*;
 use crate::run::ReadWorkspace;
+use records::RecordCache;
 use std::ops::Range;
 
 #[derive(Debug, Default, Clone)]
@@ -284,6 +285,56 @@ impl Workspace {
         self.runs(keys, runs)
     }
 
+    /// Resolves the keys the tables left that the record cache holds for
+    /// the directory with `generation`.
+    fn cached<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        prefix: &KeyPrefix,
+        generation: u64,
+        records: &RecordCache,
+    ) {
+        for (key, hit) in keys.iter().zip(&mut self.hits) {
+            if hit.memory {
+                continue;
+            }
+            let start = self.values.len();
+            self.values.extend_from_slice(prefix.as_bytes());
+            self.values.extend_from_slice(key.as_ref());
+            match records.get(&mut self.values, start, generation) {
+                Some(present) => {
+                    hit.memory = true;
+                    hit.value = present.then_some(start..self.values.len());
+                    self.unresolved -= 1;
+                }
+                None => self.values.truncate(start),
+            }
+        }
+    }
+
+    /// Records in the record cache what the runs gave each key that neither
+    /// the tables nor the cache resolved.
+    fn record<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        prefix: &KeyPrefix,
+        generation: u64,
+        records: &RecordCache,
+    ) {
+        let Self { hits, values, .. } = self;
+        for (key, hit) in keys.iter().zip(hits.iter()) {
+            if hit.memory {
+                continue;
+            }
+            let start = values.len();
+            values.extend_from_slice(prefix.as_bytes());
+            values.extend_from_slice(key.as_ref());
+            let value = hit.value.clone().map(|range| &values[range]);
+            records.insert(&values[start..], generation, value);
+            values.truncate(start);
+        }
+    }
+
     /// Releases buffers whose capacity exceeds `bytes`.
     pub(super) fn trim(&mut self, bytes: usize) {
         if self.values.capacity() > bytes {
@@ -370,7 +421,14 @@ impl Core {
         let Some(directory) = keyspaces::directory_of(&guard.as_ref().unwrap().1, keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
+        let (prefix, generation) = (KeyPrefix::new(keyspace), directory.generation());
+        if let Some(records) = &self.records {
+            multi.cached(keys, &prefix, generation, records);
+        }
         multi.runs(keys, directory)?;
+        if let Some(records) = &self.records {
+            multi.record(keys, &prefix, generation, records);
+        }
         Ok(())
     }
 }

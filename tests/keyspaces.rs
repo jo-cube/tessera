@@ -446,9 +446,8 @@ enum Step {
 /// Random puts, deletes, cross-keyspace batches, drops, recreations,
 /// snapshots and checkpoint/recover cycles over several keyspaces, checked
 /// against a model, including snapshots read long after they were taken.
-fn keyspace_model(seed: u64, steps: usize) {
+fn keyspace_model(seed: u64, steps: usize, options: Options) {
     let scratch = Scratch::new(&format!("model-{seed}"));
-    let options = small();
     let mut engine = Engine::open(&scratch.0, options).unwrap();
     let mut rng = Rng(seed);
     let names = ["a", "b", "c", "d", "e"];
@@ -456,6 +455,8 @@ fn keyspace_model(seed: u64, steps: usize) {
     let mut handles: BTreeMap<&str, Keyspace> = BTreeMap::new();
     let mut snapshots: Vec<(crate::Snapshot, Seen)> = Vec::new();
     let key = |rng: &mut Rng| format!("key{:03}", rng.below(200)).into_bytes();
+    let cache_hits = |engine: &Engine| engine.core.records.as_ref().map_or(0, |r| r.lookups().0);
+    let mut hits = 0;
     for step in 0..steps {
         let name = names[rng.below(names.len())];
         let ks = handles
@@ -544,6 +545,16 @@ fn keyspace_model(seed: u64, steps: usize) {
                         .entry(name)
                         .or_insert_with(|| engine.keyspace(name).unwrap());
                     assert_eq!(&contents(&mut reader, ks), records, "step {step}");
+                    // Twice, so that the record cache serves the second pass.
+                    let passes = if options.record_cache_size > 0 {
+                        400
+                    } else {
+                        0
+                    };
+                    for key in (0..passes).map(|i| format!("key{:03}", i % 200).into_bytes()) {
+                        let found = reader.get(ks, &key).unwrap();
+                        assert_eq!(found, records.get(&key).map(Vec::as_slice), "step {step}");
+                    }
                 }
                 drop(reader);
                 for (snapshot, seen) in &snapshots {
@@ -574,6 +585,7 @@ fn keyspace_model(seed: u64, steps: usize) {
                     ks.put(b"lost", b"lost").unwrap();
                     snapshots.clear();
                     handles.clear();
+                    hits += cache_hits(&engine);
                     engine.close().unwrap();
                     engine = Engine::open(&scratch.0, options).unwrap();
                     model = checkpointed;
@@ -584,13 +596,26 @@ fn keyspace_model(seed: u64, steps: usize) {
             }
         }
     }
+    hits += cache_hits(&engine);
+    assert_eq!(hits > 0, options.record_cache_size > 0, "{hits} cache hits");
     engine.close().unwrap();
 }
 
 #[test]
 fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
     for seed in [1, 2] {
-        keyspace_model(seed, 1500);
+        keyspace_model(seed, 1500, small());
+    }
+}
+
+#[test]
+fn a_keyspace_model_agrees_with_the_record_cache_on() {
+    let options = Options {
+        record_cache_size: 64 << 10,
+        ..small()
+    };
+    for seed in [3, 4] {
+        keyspace_model(seed, 1500, options);
     }
 }
 
@@ -598,7 +623,7 @@ fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
 #[ignore = "long keyspace model campaign"]
 fn long_keyspace_model_seeds_3_through_7() {
     for seed in 3..8 {
-        keyspace_model(campaign_seed(seed), 5000);
+        keyspace_model(campaign_seed(seed), 5000, small());
     }
 }
 
@@ -606,6 +631,6 @@ fn long_keyspace_model_seeds_3_through_7() {
 #[ignore = "long keyspace model campaign"]
 fn long_keyspace_model_seeds_8_through_11() {
     for seed in 8..12 {
-        keyspace_model(campaign_seed(seed), 5000);
+        keyspace_model(campaign_seed(seed), 5000, small());
     }
 }

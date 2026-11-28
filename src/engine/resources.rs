@@ -228,7 +228,12 @@ impl Core {
         let snapshots = shared.retained().bytes;
         let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
         let (build_output, build_workspace) = self.resources.estimates();
+        let records = self
+            .records
+            .as_ref()
+            .map_or(0, records::RecordCache::charged);
         let used = [
+            records,
             memtables,
             shared.run_bytes,
             shared.held_bytes,
@@ -360,6 +365,15 @@ impl Core {
         }
     }
 
+    /// Evicts cached records worth the usage above `soft`, the first memory
+    /// a waiting writer takes back; returns the bytes freed.
+    fn shed_records(&self, used: usize, soft: usize) -> usize {
+        match &self.records {
+            Some(records) if used >= soft => records.shed(used - soft),
+            _ => 0,
+        }
+    }
+
     pub(super) fn admit_unlocked(&self) -> Result<(), UpdateError> {
         self.wait_for_level0_unlocked();
         let Some(limit) = self.memory_limit else {
@@ -367,6 +381,7 @@ impl Core {
         };
         let soft = limit - limit / 10;
         let used = self.usage_all().used;
+        let used = used - self.shed_records(used, soft);
         if used < soft {
             return Ok(());
         }
@@ -389,7 +404,7 @@ impl Core {
                     parts.iter().any(|p| !p.frozen.is_empty()),
                 )
             };
-            if usage.used < limit {
+            if usage.used - self.shed_records(usage.used, soft) < limit {
                 return Ok(());
             }
             if any_active {

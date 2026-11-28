@@ -72,6 +72,18 @@
 //! state until the reader's next call. Readers take their buffers from a
 //! pool in the engine and return them when dropped.
 //!
+//! # Record cache
+//!
+//! A get or multi-get that misses the memtables decodes a block of each run
+//! that may hold the key. [`Options::record_cache_size`] keeps the values
+//! such lookups found, or that a key is absent, so that the next lookup of
+//! the key skips the runs. It is off by default. An entry serves only readers
+//! of the runs it was read from: any flush or compaction of its keyspace
+//! makes it stale, and the next read refreshes it. A key is cached on its
+//! second miss. It pays when readers' hot keys are not the keys being
+//! written, which stay in the memtables anyway; when every key read is soon
+//! written, it only costs memory and copies. Snapshot readers do not use it.
+//!
 //! # Snapshots
 //!
 //! [`Engine::snapshot`] is a consistent view of every keyspace that holds no
@@ -84,14 +96,16 @@
 //! # Memory
 //!
 //! [`Options::memory_limit`] is a writer admission budget, unlimited by
-//! default and at least 2 MiB when set. [`Stats::memory_used`] sums charged memtables, stored runs and
-//! their filters and indexes, pool reserve, retained snapshot sources and
-//! estimates of builds in progress. Estimates and allocator overhead make it
-//! an admission budget, not a cap on the process's memory. Below 90% of the
-//! limit writers proceed; above it they wait briefly for publication; at
-//! the limit they flush and ask compaction to reclaim memory, and fail with
-//! [`ErrorKind::MemoryLimit`] when nothing can be reclaimed. Reads,
-//! snapshots, checkpoints and maintenance never wait on the budget.
+//! default and at least 2 MiB when set. [`Stats::memory_used`] sums charged
+//! memtables, stored runs and their filters and indexes, pool reserve,
+//! retained snapshot sources, estimates of builds in progress and the record
+//! cache's entries. Estimates and allocator overhead make it an admission
+//! budget, not a cap on the process's memory. Below 90% of the limit writers
+//! proceed; above it they first evict record cache entries worth the excess,
+//! then wait briefly for publication; at the limit they flush and ask
+//! compaction to reclaim memory, and fail with [`ErrorKind::MemoryLimit`]
+//! when nothing can be reclaimed. Reads, snapshots, checkpoints and
+//! maintenance never wait on the budget.
 //!
 //! # Checkpoints
 //!

@@ -37,6 +37,7 @@ mod multi;
 mod options;
 mod pieces;
 mod read;
+mod records;
 mod resources;
 mod stats;
 mod worker;
@@ -57,6 +58,8 @@ mod generation_planner_tests;
 mod level_invariants_tests;
 #[cfg(test)]
 mod partition_tests;
+#[cfg(test)]
+mod record_cache_tests;
 #[cfg(test)]
 mod staged_tests;
 
@@ -513,6 +516,8 @@ struct Core {
     /// Cloned by every snapshot, so that its count is the live snapshots.
     snapshots: Arc<()>,
     memory_limit: Option<usize>,
+    /// Latest values read from the runs; `None` when the option is 0.
+    records: Option<records::RecordCache>,
     policy: CompactionPolicy,
     resources: resources::Progress,
     reclaim: std::sync::atomic::AtomicBool,
@@ -535,6 +540,9 @@ struct Core {
     /// Runs between building a compaction and returning it.
     #[cfg(test)]
     after_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs before a get records what it read in the record cache.
+    #[cfg(test)]
+    before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Cleared by equivalence tests to rewrite every block.
     #[cfg(test)]
     copy_forward: std::sync::atomic::AtomicBool,
@@ -660,6 +668,7 @@ impl Core {
             snapshots: Arc::new(()),
             background,
             memory_limit: options.memory_limit,
+            records: options.record_cache_bytes().map(records::RecordCache::new),
             policy,
             resources: resources::Progress::default(),
             reclaim: std::sync::atomic::AtomicBool::new(false),
@@ -673,6 +682,8 @@ impl Core {
             flush_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             after_build: Mutex::new(None),
+            #[cfg(test)]
+            before_record: Mutex::new(None),
             #[cfg(test)]
             copy_forward: std::sync::atomic::AtomicBool::new(true),
             #[cfg(test)]
@@ -1241,7 +1252,23 @@ impl Core {
         let Some(directory) = keyspaces::directory_of(dirs, keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
+        // The cache key, the keyspace prefix and `key`, stays in `value`
+        // until a miss is recorded.
+        if let Some(records) = &self.records {
+            value.clear();
+            value.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
+            value.extend_from_slice(key);
+            if let Some(present) = records.get(value, 0, directory.generation()) {
+                return Ok(present.then_some(&value[..]));
+            }
+        }
         let found = latest_from(directory.lookup(), key, logical)?;
+        if let Some(records) = &self.records {
+            #[cfg(test)]
+            self.run_before_record();
+            let read = found.as_ref().map(|found| found.value);
+            records.insert(value, directory.generation(), read);
+        }
         Ok(found.map(|found| {
             value.clear();
             value.extend_from_slice(found.value);

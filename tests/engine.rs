@@ -770,6 +770,7 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
 
             compression: [Compression::Zstd, Compression::Uncompressed][rng.below(2)],
             block_size: [64, 2 << 10, 16 << 10][rng.below(3)],
+            record_cache_size: [0, 4 << 10, 1 << 20][rng.below(3)],
             memory_limit: None,
             partitions: None,
         })

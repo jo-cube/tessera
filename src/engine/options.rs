@@ -35,6 +35,14 @@ pub struct Options {
     /// read and compress worse. [`Compression::Uncompressed`] ignores it and
     /// stores 16 KiB raw blocks.
     pub block_size: usize,
+    /// Bytes of decoded latest values kept for point reads that miss the
+    /// memtables (default 0: no cache). A cached value is used only until the
+    /// next flush or compaction of its keyspace. Each entry is charged its
+    /// key, its value and 128 bytes toward [`Self::memory_limit`], which caps
+    /// the cache at a sixteenth of the limit; writers waiting for memory evict
+    /// entries first. Worth it when readers' hot keys are not the ones being
+    /// written; see the [guide](crate#record-cache).
+    pub record_cache_size: usize,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -60,6 +68,7 @@ impl Default for Options {
                 .map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
             compression: Compression::default(),
             block_size: TARGET_BLOCK_COMPRESSED,
+            record_cache_size: 0,
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]
@@ -80,6 +89,9 @@ impl Default for Options {
 const MAX_PARTITIONS: usize = 32;
 /// Minimum memory budget per automatic partition.
 const BYTES_PER_PARTITION: usize = 4 << 20;
+
+/// The largest share of `memory_limit` the record cache takes.
+const RECORD_CACHE_SHARE: usize = 16;
 
 /// The least `memory_limit`. The active memtable takes memory in 1 MiB pool
 /// chunks, each counted in full when taken, so a smaller limit leaves no
@@ -106,6 +118,14 @@ impl Options {
         }
         count
     }
+    /// The record cache's capacity, or `None` for no cache.
+    pub(super) fn record_cache_bytes(&self) -> Option<usize> {
+        let cap = self
+            .memory_limit
+            .map_or(usize::MAX, |l| l / RECORD_CACHE_SHARE);
+        Some(self.record_cache_size.min(cap)).filter(|&bytes| bytes > 0)
+    }
+
     /// The one check of these options, made before an engine starts a
     /// worker, allocates or touches a file. See [`ConfigError`].
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
@@ -145,6 +165,13 @@ impl Options {
             1,
             RAW_BLOCK_CAP as u64,
             "compressed targets are from 1 byte to the 64 KiB raw cap",
+        )?;
+        ConfigError::check(
+            "Options::record_cache_size",
+            self.record_cache_size as u64,
+            0,
+            (usize::MAX / 2) as u64,
+            "the cache's charges must not overflow the memory usage",
         )?;
         Ok(())
     }

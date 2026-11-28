@@ -20,11 +20,14 @@
 //! run's own, found when it was built or validated. It is rebuilt whole, under
 //! the state lock, whenever the set of runs changes, and is never modified
 //! after, so a reader holding one sees exactly the runs published together.
+//! Each directory gets a generation no other directory in the process shares,
+//! which tags what the record cache learned from it.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::run::{LookupSource, Run, RunList};
 
@@ -40,6 +43,14 @@ pub(super) struct RunDirectory {
     runs: Box<[SharedRun]>,
     /// Largest bound first.
     groups: Box<[Group]>,
+    /// Unique to this directory.
+    generation: u64,
+}
+
+/// A generation no directory built before has.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A slice of the directory's runs whose key ranges are strictly disjoint.
@@ -56,6 +67,7 @@ impl RunDirectory {
         Self {
             runs: Box::new([]),
             groups: Box::new([]),
+            generation: next_generation(),
         }
     }
 
@@ -132,7 +144,12 @@ impl RunDirectory {
         Self {
             runs: flat.into(),
             groups: groups.into(),
+            generation: next_generation(),
         }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Every run once, in directory order: a run's index here is its position
