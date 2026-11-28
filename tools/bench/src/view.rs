@@ -307,13 +307,14 @@ fn thread_cpu() -> f64 {
 }
 
 /// One reader's latency (get, get during a checkpoint, scan, scan during a
-/// checkpoint), operations and decoded bytes (gets, scans), and thread CPU.
-struct Reads([Histogram<u64>; 4], [u64; 2], [u64; 2], f64);
+/// checkpoint), operations and decoded bytes (gets, scans), thread CPU and
+/// the thread CPU of its scans.
+struct Reads([Histogram<u64>; 4], [u64; 2], [u64; 2], f64, f64);
 
 /// One reader cycling through the queries from its own start until `stop`.
 fn read(ev: &Events, engine: &Engine, start: usize, heap: &Sampler, stop: &AtomicBool) -> Reads {
     let (ks, mut r, cpu) = (keyspaces(engine), engine.reader(), thread_cpu());
-    let mut out = Reads(std::array::from_fn(|_| hist()), [0; 2], [0; 2], 0.0);
+    let mut out = Reads(std::array::from_fn(|_| hist()), [0; 2], [0; 2], 0.0, 0.0);
     for q in ev.queries.iter().cycle().skip(start) {
         if stop.load(Relaxed) {
             break;
@@ -322,12 +323,16 @@ fn read(ev: &Events, engine: &Engine, start: usize, heap: &Sampler, stop: &Atomi
         let (d0, during) = (r.counters().decoded_bytes, heap.in_checkpoint());
         let t = Instant::now();
         if scan == 1 {
+            // Scans are about 5% of queries: timing them leaves gets untouched.
+            let c = thread_cpu();
             let mut s = r.prefix(&ks[1], q);
             let mut n = 0;
             while n < 100 && s.next().unwrap().is_some() {
                 n += 1;
             }
             black_box(n);
+            drop(s);
+            out.4 += thread_cpu() - c;
         } else {
             let ks = &ks[if q.len() == 8 { 2 } else { 0 }];
             black_box(r.get(ks, q).unwrap().is_some());
@@ -373,6 +378,12 @@ fn report_reads(row: &Row, reads: &[Reads], wall: f64, m0: &Maintenance, m1: &Ma
     let cpu_s: f64 = reads.iter().map(|r| r.3).sum();
     row.f("reader_reads_s", (ops(0) + ops(1)) / wall);
     row.f("reader_cpu_us_per_read", cpu_s * 1e6 / (ops(0) + ops(1)));
+    let scan_s: f64 = reads.iter().map(|r| r.4).sum();
+    row.f("reader_get_cpu_us_per_get", (cpu_s - scan_s) * 1e6 / ops(0));
+    row.f(
+        "reader_scan_cpu_us_per_scan",
+        scan_s * 1e6 / ops(1).max(1.0),
+    );
     let per_read = |a: u64, b: u64| (b - a) as f64 / (ops(0) + ops(1));
     row.f(
         "read_locks_per_read",
