@@ -168,8 +168,7 @@ above; compression, and so memory and write CPU, depend on the data.
   `scripts/validate.sh exec` so they stay bounded.
 - **`tools/bench`**, on macOS, runs load, update, read, scan, mixed and bulk
   workloads against Tessera and RocksDB, with correctness gates:
-  `just bench`, or `just bench --mode streaming` for the larger datasets. It
-  writes `results.csv`, `summary.md`, per-second samples and a local
+  `just bench`. It writes `results.csv`, `summary.md` and a local
   `environment.txt` under `target/bench/<date>-<commit>/`.
   [tools/bench/README.md](../tools/bench/README.md) lists its prerequisites,
   cases and accounting.

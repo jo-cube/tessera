@@ -206,7 +206,7 @@ pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, u
     (depth, map)
 }
 
-/// Drained run shape for the streaming comparison harness.
+/// Published run shape, aligned at the bottom level.
 #[derive(Clone, Debug, Default)]
 pub struct StreamingShape {
     /// Published run counts, level 0 first and bottom level last.

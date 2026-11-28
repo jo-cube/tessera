@@ -6,7 +6,6 @@ mod scaling;
 mod store;
 mod stream;
 mod stream_state;
-mod streaming;
 mod view;
 mod zipf;
 use data::*;
@@ -32,19 +31,12 @@ const MOUNT: &str = "/Volumes/tessbench";
 /// Process RSS plus RAM-disk bytes beyond which a child aborts.
 const LIMIT: u64 = 8 << 30;
 const ENGINES: [&str; 3] = ["tessera", "r-small", "r-large"];
-const SCALE_ENGINES: [&str; 3] = ["tessera", "r-small", "r-mid"];
 const MISS: u32 = u32::MAX;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("all") => all(&args[2], &Filter::parse(&args[3..])),
-        Some("case") if args.get(7).is_some_and(|s| s == "streaming") => streaming::run(
-            args[2].chars().next().unwrap(),
-            &args[3],
-            &args[4],
-            &args[6],
-        ),
         Some("case") => case(
             args[2].chars().next().unwrap(),
             &args[3],
@@ -525,7 +517,6 @@ struct Filter {
     datasets: String,
     engines: String,
     cases: String,
-    streaming: bool,
 }
 impl Filter {
     fn parse(args: &[String]) -> Self {
@@ -533,54 +524,23 @@ impl Filter {
             datasets: "A,B".into(),
             engines: ENGINES.join(","),
             cases: CASES.into(),
-            streaming: false,
         };
         for pair in args.chunks(2) {
             let value = pair.get(1).cloned().expect("a filter needs a value");
             match pair[0].as_str() {
-                "--mode" => {
-                    assert!(value == "memory" || value == "streaming");
-                    f.streaming = value == "streaming";
-                }
+                "--mode" => assert_eq!(value, "memory", "mode must be memory"),
                 "--dataset" => f.datasets = value,
                 "--engine" => f.engines = value,
                 "--case" => f.cases = value,
                 other => panic!("unknown option {other}"),
             }
         }
-        if f.streaming {
-            if !args.iter().any(|a| a == "--engine") {
-                f.engines = SCALE_ENGINES.join(",");
-            }
-            if !args.iter().any(|a| a == "--case") {
-                f.cases = "load,update,reads".into();
-            }
-            assert!(
-                f.engines.split(',').all(|e| SCALE_ENGINES.contains(&e)),
-                "streaming engines: tessera,r-small,r-mid"
-            );
-            assert!(
-                f.cases
-                    .split(',')
-                    .all(|c| ["load", "update", "reads"].contains(&c)),
-                "streaming cases: load,update,reads"
-            );
-            assert!(
-                f.datasets.split(',').all(|d| ["A", "B"].contains(&d)),
-                "streaming datasets: A,B"
-            );
-        } else {
-            assert!(
-                f.datasets.split(',').all(|d| ["A", "B", "C"].contains(&d)),
-                "unknown dataset; datasets are A,B,C"
-            );
-        }
         assert!(
-            f.engines.split(',').all(|e| if f.streaming {
-                SCALE_ENGINES.contains(&e)
-            } else {
-                ENGINES.contains(&e)
-            }),
+            f.datasets.split(',').all(|d| ["A", "B", "C"].contains(&d)),
+            "unknown dataset; datasets are A,B,C"
+        );
+        assert!(
+            f.engines.split(',').all(|e| ENGINES.contains(&e)),
             "unknown engine"
         );
         for c in f.cases.split(',') {
@@ -613,11 +573,7 @@ fn all(outdir: &str, filter: &Filter) {
     writeln!(csv, "dataset,engine,case,metric,value").unwrap();
     let mut rows: Vec<[String; 5]> = Vec::new();
     let mut failed = false;
-    let engines = if filter.streaming {
-        &SCALE_ENGINES
-    } else {
-        &ENGINES
-    };
+    let engines = &ENGINES;
     for ds in ["A", "B", "C"]
         .into_iter()
         .filter(|d| wants(&filter.datasets, d))
@@ -662,19 +618,7 @@ fn all(outdir: &str, filter: &Filter) {
                     started.elapsed().as_secs_f64()
                 );
                 let mut child = Command::new(&exe)
-                    .args([
-                        "case",
-                        ds,
-                        engine,
-                        outdir,
-                        &rate.to_string(),
-                        &cases,
-                        if filter.streaming {
-                            "streaming"
-                        } else {
-                            "memory"
-                        },
-                    ])
+                    .args(["case", ds, engine, outdir, &rate.to_string(), &cases])
                     .envs(env.iter().map(|(k, v)| (k, v)))
                     .stdout(Stdio::piped())
                     .spawn()
@@ -1684,7 +1628,7 @@ mod memory_tests {
                 "1".into(),
             ]
         });
-        let text = summary(&rows, 0.0, &SCALE_ENGINES);
+        let text = summary(&rows, 0.0, &ENGINES);
         assert!(
             text.contains("engine_heap_mib")
                 && text.contains("live_per_heap")

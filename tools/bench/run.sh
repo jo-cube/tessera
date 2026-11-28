@@ -3,6 +3,10 @@
 # Results go to target/bench/<date>-<sha>/, which git ignores, or to
 # TESSERA_BENCH_OUT. See README.md.
 set -euo pipefail
+if [[ "${1:-}" == --help ]]; then
+  echo 'usage: run.sh [--dataset A,B,C] [--engine tessera,r-small,r-large] [--case CASE,...]'
+  exit 0
+fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 rocks=$HOME/.cache/tessera-bench/rocksdb-11.13.2
 [ -f "$rocks/librocksdb.a" ] || { echo "missing $rocks/librocksdb.a; see tools/bench/README.md" >&2; exit 1; }
@@ -33,7 +37,6 @@ else
   unset TESSERA_BENCH_NO_DISK
   [ ! -e /Volumes/tessbench ] || { echo "/Volumes/tessbench already exists" >&2; exit 1; }
   disk_gib=4
-  if [[ " $* " == *" --mode streaming "* ]]; then disk_gib=8; fi
   disk_gib=${TESSERA_BENCH_DISK_GIB:-$disk_gib}
   [[ "$disk_gib" =~ ^[1-9][0-9]*$ ]] || { echo "invalid RAM-disk GiB: $disk_gib" >&2; exit 1; }
   sectors=$((disk_gib * 2097152))

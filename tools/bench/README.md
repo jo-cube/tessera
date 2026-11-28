@@ -234,23 +234,14 @@ and `malloc_trim` on glibc Linux. The relieved row is omitted where the
 allocator relief call is unavailable. Relief can affect later samples in the
 same process.
 
-## Streaming mode
+## Configuration
 
-`run.sh --mode streaming` regenerates records with bounded input buffers:
-A is 8 GiB and B is 4 GiB raw, with an 8 GiB RAM disk. Engines are Tessera,
-`r-small` and `r-mid` (1 GiB cache). It measures load, updates/deletes and
-200k random gets with 1 or 4 readers. Regeneration and write permutation are
-included in timing. Group boundaries and RNG checkpoints supply the oracle;
-only 256 owned records are buffered per write.
-
-`samples-*.csv` records heap, RSS, footprint and stored bytes every two seconds
-and at workload endpoints. Each child has a 300-second deadline and a 12 GiB
-RSS-plus-used-disk guard. Input generation is excluded from engine memory.
-`TESSERA_BENCH_SCALE` divides sizes; `TESSERA_BENCH_DISK_GIB` sets RAM-disk
-capacity. `TESSERA_BENCH_LEVEL_RATIO` and `TESSERA_BENCH_BACKGROUND_THREADS`
-override Tessera options for controlled comparisons. `TESSERA_BENCH_MEMTABLE_MIB`
-sets `Options::memtable_size` in MiB for every Tessera store in both regular
-and streaming modes. Use the same value on both sides of a comparison.
+`TESSERA_BENCH_SCALE` divides dataset sizes; `TESSERA_BENCH_DISK_GIB` sets
+RAM-disk capacity, including for `stream_state` and `view`.
+`TESSERA_BENCH_LEVEL_RATIO` and `TESSERA_BENCH_BACKGROUND_THREADS` override
+Tessera options for controlled comparisons. `TESSERA_BENCH_MEMTABLE_MIB`
+sets `Options::memtable_size` in MiB for every Tessera store. Use the same
+value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets
 `Options::compression` (`Zstd`, the default; `ZstdFastDecode`;
 `Uncompressed`) for every Tessera store; `environment.txt` records it.
