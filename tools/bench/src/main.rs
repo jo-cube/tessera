@@ -685,6 +685,16 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
                 &format!("{outdir}/OPTIONS-{ds}-{engine}"),
             );
         }
+        let load_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let sample_stop = std::sync::Arc::clone(&load_stop);
+        let load_heap = thread::spawn(move || {
+            let mut peak = live_heap();
+            while !sample_stop.load(Ordering::Relaxed) {
+                peak = peak.max(live_heap());
+                thread::sleep(Duration::from_millis(10));
+            }
+            peak.max(live_heap())
+        });
         let span = Span::new();
         trace_phase("load");
         let mut b = store.batch();
@@ -705,6 +715,12 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             store.drain();
         }
         span.finish(&out, "load", n, data.raw);
+        load_stop.store(true, Ordering::Relaxed);
+        out.emit(
+            "load",
+            "peak_heap_bytes",
+            load_heap.join().unwrap().saturating_sub(memory.heap),
+        );
         out.lat("load_writer", &writer);
         let c = store.counters();
         amplification(&out, "load", [0; 3], c);
