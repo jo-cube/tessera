@@ -724,6 +724,22 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         out.lat("load_writer", &writer);
         let c = store.counters();
         amplification(&out, "load", [0; 3], c);
+        if let Some(engine) = store.engine() {
+            let m = tessera::diagnostics::maintenance(engine);
+            let bg = engine.background_status().unwrap();
+            out.emit(
+                "load",
+                "level0_wait_s",
+                format!("{:.6}", m.level0_wait_ns as f64 / 1e9),
+            );
+            out.emit(
+                "load",
+                "max_level0_flushes",
+                tessera::diagnostics::take_max_level0_flushes(engine),
+            );
+            out.emit("load", "compactions", bg.compactions);
+            out.emit("load", "forced_compaction_bytes", m.forced_compaction_bytes);
+        }
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
         gate(&store, &data, &mut rng, &out, "load");
 
@@ -1228,6 +1244,14 @@ fn update_heavy(
         });
         let before = store.counters();
         let wait_before = store.maintenance();
+        let bg_before = store
+            .engine()
+            .and_then(|e| e.background_status())
+            .map(|s| s.compactions);
+        let forced_before = wait_before.map(|m| m.forced_compaction_bytes);
+        if let Some(e) = store.engine() {
+            let _ = tessera::diagnostics::take_max_level0_flushes(e);
+        }
         let span = Span::new();
         trace_phase("update_heavy");
         let mut batch = store.batch();
@@ -1273,6 +1297,20 @@ fn update_heavy(
             store.drain();
         }
         finish("update_heavy_drained");
+        if let Some(e) = store.engine() {
+            let max_l0 = tessera::diagnostics::take_max_level0_flushes(e);
+            out.emit("update_heavy", "max_level0_flushes", max_l0);
+            if let (Some(b0), Some(bg)) = (bg_before, e.background_status()) {
+                out.emit("update_heavy", "compactions", bg.compactions - b0);
+            }
+            if let (Some(f0), Some(m)) = (forced_before, store.maintenance()) {
+                out.emit(
+                    "update_heavy",
+                    "forced_compaction_bytes",
+                    m.forced_compaction_bytes - f0,
+                );
+            }
+        }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {
             *state = if rec.has_update() { UPDATED } else { ORIGINAL };
         }
