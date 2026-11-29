@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::open(&dir, options)?;
     let (rows, by_status, agg) = open_view(&engine)?;
 
-    // 1. Rebuild from a log in sorted key order per keyspace, then checkpoint.
+    // 1. Rebuild rows, index entries and aggregates from a log, then checkpoint.
     let mut batch = WriteBatch::new();
     for customer in CUSTOMERS {
         let (mut open_count, mut open_amount) = (0u64, 0u64);
