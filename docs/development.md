@@ -64,6 +64,8 @@ Run tests, Clippy, fault injection and any unbounded workload through
 per-process memory ceiling). Each step runs in an offline Linux container
 inside Colima (4 GiB VM, 3 GiB cgroup with no swap, 2 CPUs, 256 pids, 512 MiB
 `/tmp` tmpfs and a per-step timeout). Only `image` and `deps` use the network.
+Plain `cargo test` works on Linux, as CI shows; use the container locally to
+enforce the memory and time limits above.
 
 ```sh
 colima start
