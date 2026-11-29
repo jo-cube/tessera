@@ -66,7 +66,9 @@ For what `Stats::memory_used` counts and what sits outside it, see
   then at most one run per disjoint directory group (pruned by key range,
   Bloom filter and sequence bound before decoding one block into pooled
   buffers). `multi_get` sorts keys and decodes each block once per call. Scans
-  merge memtables with one cursor per disjoint group.
+  merge memtables with one cursor per disjoint group. Frequent writes with range
+  scans keep up to 8 flushes in level 0, so scans merge more runs until
+  compaction catches up.
 
 ## Tuning trade-offs
 
