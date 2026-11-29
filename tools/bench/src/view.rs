@@ -308,14 +308,43 @@ fn thread_cpu() -> f64 {
 
 /// One reader's latency (get, get during a checkpoint, scan, scan during a
 /// checkpoint), operations and decoded bytes (gets, scans), thread CPU and
-/// the thread CPU of its scans.
-struct Reads([Histogram<u64>; 4], [u64; 2], [u64; 2], f64, f64);
+/// the thread CPU of its scans and pacing waits.
+struct Reads([Histogram<u64>; 4], [u64; 2], [u64; 2], f64, f64, f64);
 
 /// One reader cycling through the queries from its own start until `stop`.
-fn read(ev: &Events, engine: &Engine, start: usize, heap: &Sampler, stop: &AtomicBool) -> Reads {
+fn read(
+    ev: &Events,
+    engine: &Engine,
+    start: usize,
+    heap: &Sampler,
+    stop: &AtomicBool,
+    rate: f64,
+) -> Reads {
     let (ks, mut r, cpu) = (keyspaces(engine), engine.reader(), thread_cpu());
-    let mut out = Reads(std::array::from_fn(|_| hist()), [0; 2], [0; 2], 0.0, 0.0);
+    let mut out = Reads(
+        std::array::from_fn(|_| hist()),
+        [0; 2],
+        [0; 2],
+        0.0,
+        0.0,
+        0.0,
+    );
+    let (epoch, mut scheduled, mut waiting_cpu) = (Instant::now(), 0u64, 0.0);
     for q in ev.queries.iter().cycle().skip(start) {
+        if rate > 0.0 {
+            // A fixed schedule with one millisecond of lookahead lets us sleep
+            // in useful slices. Discard older slots after a stall: no backlog.
+            let elapsed = epoch.elapsed().as_secs_f64();
+            let due = scheduled as f64 / rate;
+            if due - elapsed >= 0.001 {
+                let c = thread_cpu();
+                thread::sleep(std::time::Duration::from_secs_f64(due - elapsed));
+                waiting_cpu += thread_cpu() - c;
+            } else if elapsed - due > 0.001 {
+                scheduled = (elapsed * rate) as u64;
+            }
+            scheduled += 1;
+        }
         if stop.load(Relaxed) {
             break;
         }
@@ -343,6 +372,7 @@ fn read(ev: &Events, engine: &Engine, start: usize, heap: &Sampler, stop: &Atomi
         out.2[scan] += r.counters().decoded_bytes - d0;
     }
     out.3 = thread_cpu() - cpu;
+    out.5 = waiting_cpu;
     out
 }
 
@@ -354,12 +384,17 @@ fn read_while<T>(
     heap: &Sampler,
     body: impl FnOnce() -> T,
 ) -> (T, Vec<Reads>) {
+    let rate = std::env::var("TESSERA_BENCH_VIEW_READ_RATE").map_or(0.0, |s| {
+        let rate: f64 = s.parse().expect("positive total reads per second");
+        assert!(rate.is_finite() && rate > 0.0);
+        rate / threads.max(1) as f64
+    });
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let readers: Vec<_> = (0..threads)
             .map(|t| {
                 let stop = &stop;
-                scope.spawn(move || read(ev, engine, t * QUERIES / threads, heap, stop))
+                scope.spawn(move || read(ev, engine, t * QUERIES / threads, heap, stop, rate))
             })
             .collect();
         let t = body();
@@ -379,7 +414,11 @@ fn report_reads(row: &Row, reads: &[Reads], wall: f64, m0: &Maintenance, m1: &Ma
     row.f("reader_reads_s", (ops(0) + ops(1)) / wall);
     row.f("reader_cpu_us_per_read", cpu_s * 1e6 / (ops(0) + ops(1)));
     let scan_s: f64 = reads.iter().map(|r| r.4).sum();
-    row.f("reader_get_cpu_us_per_get", (cpu_s - scan_s) * 1e6 / ops(0));
+    let waiting_s: f64 = reads.iter().map(|r| r.5).sum();
+    row.f(
+        "reader_get_cpu_us_per_get",
+        (cpu_s - scan_s - waiting_s) * 1e6 / ops(0),
+    );
     row.f(
         "reader_scan_cpu_us_per_scan",
         scan_s * 1e6 / ops(1).max(1.0),
