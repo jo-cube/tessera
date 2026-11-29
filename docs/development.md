@@ -94,8 +94,8 @@ Use two complementary tools before merging performance-sensitive changes:
 
 1. **Work and memory counters (container):** the hidden `diagnostics` feature
    exposes per-level work, write amplification, erasure, decoded bytes and wait
-   counters. Run `counters` under container limits (add `,tools-memory` on
-   Linux for Rust heap tracking):
+   counters. Run `tools/counters.rs` as `--example counters` under container
+   limits (add `,tools-memory` on Linux for Rust heap tracking):
    ```sh
    scripts/validate.sh exec 600 cargo run --locked --release \
      --features diagnostics --example counters -- --scale 4 A B
