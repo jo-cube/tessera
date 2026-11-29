@@ -26,8 +26,9 @@ doc:
 examples:
     cargo run --locked --example basic
     cargo run --locked --example keyspaces
-    cargo run --locked --example offsets
     cargo run --locked --example hot_reads
+    cargo run --locked --example materialized_view
+    cargo run --locked --example stream_state
 
 # The ignored long correctness campaigns, on two test threads.
 long:

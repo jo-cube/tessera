@@ -64,7 +64,7 @@ keyspace `i % N`, and checks every read in its keyspace; the probe rows,
 
 The hidden `diagnostics` feature provides the counters. It is not part of the
 stable API. The programs in [`examples/`](../examples) demonstrate the public
-API: `basic`, `keyspaces`, `offsets` and `hot_reads`.
+API: `basic`, `keyspaces`, `hot_reads`, `materialized_view` and `stream_state`.
 
 The macOS [comparison harness](bench/README.md) measures Tessera and RocksDB.
 
