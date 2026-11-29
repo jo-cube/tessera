@@ -202,16 +202,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })?;
 
-    engine.checkpoint()?;
+    // All writers have joined: no writes can race with this metadata checkpoint.
+    let next_offset = rebuilt_offset + u64::from(EXTRA_PER_CUSTOMER) * CUSTOMERS.len() as u64;
+    engine.checkpoint_with(&next_offset.to_be_bytes())?;
     engine.close()?;
 
     // 3. Reopen: verify expected keyspaces, re-apply PartitionKey first in the
-    // new session, and verify the recovered view.
+    // new session, and verify the recovered view and log offset.
     let engine = Engine::open(&dir, options)?;
     let names = engine.keyspaces();
     assert_eq!(names, ["agg", "by_status", "rows"]);
     let (rows, by_status, agg) = open_view(&engine)?;
     let snap = engine.snapshot();
+    let recovered_offset = u64::from_be_bytes(
+        engine
+            .metadata()
+            .expect("checkpoint offset")
+            .try_into()
+            .expect("8-byte offset"),
+    );
+    // Each log event adds one row; closing an older order keeps its row.
+    let mut reader = snap.reader();
+    let mut scan = reader.prefix(&rows, b"");
+    let mut recovered_rows = 0u64;
+    while scan.next()?.is_some() {
+        recovered_rows += 1;
+    }
+    assert_eq!(recovered_offset, recovered_rows);
+    assert_eq!(recovered_offset, next_offset);
+    drop(scan);
+    drop(reader);
     // 50 initial + 25 new - 13 closed (even steps 0, 2, ..., 24) = 62 open orders per customer.
     for customer in CUSTOMERS {
         let (count, amount) = check_customer(&snap, &rows, &by_status, &agg, customer)?;
