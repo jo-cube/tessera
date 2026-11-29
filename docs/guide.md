@@ -14,6 +14,7 @@ Use this pattern when your process rebuilds queryable state (rows, secondary
 indexes and aggregates) from an upstream log, serves concurrent readers, and
 checkpoints periodically so restarts replay only recent log events. Full
 program: [`examples/materialized_view.rs`](../examples/materialized_view.rs).
+For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-with-exact-resume).
 
 1. **Co-locate related keyspaces by entity partition.** Open keyspaces with
    [`Engine::keyspace_with`](#keyspaces-and-partitioning) using the same
