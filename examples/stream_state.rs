@@ -112,12 +112,12 @@ fn consume(
 
         // Once every partition finishes a window, scan and drop it.
         let min_offset = *next.iter().min().unwrap();
-        if min_offset > 0 && min_offset % WINDOW_SIZE == 0 && min_offset < LOG_LEN {
+        if min_offset > 0 && min_offset.is_multiple_of(WINDOW_SIZE) && min_offset < LOG_LEN {
             let finished = min_offset / WINDOW_SIZE - 1;
             let events = close_window(engine, finished)?;
             assert_eq!(events, WINDOW_SIZE * u64::from(PARTITIONS));
         }
-        if poll % checkpoint_every == 0 {
+        if poll.is_multiple_of(checkpoint_every) {
             engine.checkpoint()?;
         }
     }

@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 parse_pair(reader.get(agg, &agg_key(customer))?.expect("summary"));
                             batch.clear();
                             // Close an older order if even, and always open a new one.
-                            if step % 2 == 0 {
+                            if step.is_multiple_of(2) {
                                 let closed_id = step;
                                 let closed_amount = u64::from(closed_id % 40 + 1);
                                 batch.put(
