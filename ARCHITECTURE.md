@@ -175,7 +175,7 @@ stopping rule closes the scope.
 `memory_limit` is one writer-admission budget. It sums charged memtables,
 stored runs with their filters and metadata, retired sources held by snapshots,
 the pool reserve and unused checked-out capacity, and estimates of in-flight
-build output and workspace, and record cache entries (key + value + 128 bytes
+build output and workspace, and record cache entries (power-of-two allocation estimates + 128 bytes
 each, at most a sixteenth of the limit). Shared sources count once. Below 90%
 writers proceed; above it they evict record cache entries worth the excess,
 the most expendable memory, then wait briefly on publication; at 100% they request

@@ -43,8 +43,24 @@ struct Entry {
     marked: bool,
 }
 
+/// A conservative size-class envelope, including allocation metadata and
+/// alignment. Power-of-two boundaries cover both Darwin's allocation quanta
+/// and glibc's aligned chunks (or page rounding for large allocations).
+fn allocation_charge(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes
+        .saturating_add(4 * size_of::<usize>())
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+}
+
 fn charge(key: &[u8], value: Option<&[u8]>) -> usize {
-    key.len() + value.map_or(0, <[u8]>::len) + ENTRY_OVERHEAD
+    // The key's Arc allocation also owns two reference counts.
+    allocation_charge(key.len().saturating_add(2 * size_of::<usize>()))
+        .saturating_add(value.map_or(0, |v| allocation_charge(v.len())))
+        .saturating_add(ENTRY_OVERHEAD)
 }
 
 impl RecordCache {

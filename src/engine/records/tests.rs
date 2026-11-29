@@ -118,3 +118,19 @@ fn an_entry_too_large_for_its_shard_is_not_cached() {
     assert_eq!(cache.entry(b"k"), None);
     assert_eq!(cache.recounted(), cache.charged());
 }
+
+#[test]
+fn allocation_charges_cover_size_class_boundaries_and_overflow() {
+    assert_eq!(allocation_charge(0), 0);
+    for power in 6..=24 {
+        let boundary = 1usize << power;
+        assert!(allocation_charge(boundary - 1) > boundary);
+        assert!(allocation_charge(boundary) > boundary);
+        assert!(allocation_charge(boundary + 1) > boundary);
+    }
+    assert_eq!(allocation_charge(usize::MAX), usize::MAX);
+    // The key's reference counts and a present empty value are distinct from
+    // a missing value, but the empty value itself needs no allocation.
+    assert_eq!(charge(b"k", Some(b"")), charge(b"k", None));
+    assert!(charge(b"k", None) >= 1 + 2 * size_of::<usize>() + ENTRY_OVERHEAD);
+}

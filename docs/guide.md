@@ -131,8 +131,13 @@ for. Start at 4 to 16 MiB and compare read throughput and CPU per read with
 and without it; a keyspace that publishes many times a second refills the
 cache constantly, so more memory buys little there.
 
-Each entry is charged its key, its value (none for an absent key) and 128
-bytes, and the charges count toward `Stats::memory_used`. With
+Each entry is charged a conservative allocation estimate for its key and
+value (none for an absent key), plus 128 bytes for map and queue slots.
+Each buffer's allocation size, including the key's reference counts, adds
+four machine words for allocator metadata and alignment and rounds up to a
+power of two. This covers size-class rounding on Darwin and glibc without
+querying the allocator; it can reduce the number of entries that fit.
+The charges count toward `Stats::memory_used`. With
 `memory_limit` set, the cache takes at most a sixteenth of it, and writers
 short of memory evict entries before they wait. The cache's memory is
 bounded: it does not grow with the data.
