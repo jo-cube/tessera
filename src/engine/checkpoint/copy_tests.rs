@@ -225,3 +225,31 @@ fn copy_cuts_respect_slices_and_keep_small_inputs_serial() {
     assert!(copy_cuts(&directory(&[small.clone(), small]), 4).is_empty());
     assert!(copy_cuts(&directory(&[full.clone(), full]), 1).is_empty());
 }
+
+#[test]
+fn recovery_parallelism_has_a_cpu_floor_without_a_memory_limit() {
+    for cpus in [1, 2, 4, 8] {
+        for background_threads in [1, 2, 4, 8] {
+            let mut options = Options {
+                background_threads,
+                ..Options::default()
+            };
+            assert_eq!(
+                validation_threads(&options, cpus),
+                background_threads.max(cpus.min(4))
+            );
+            options.memory_limit = Some(2 << 20);
+            assert_eq!(validation_threads(&options, cpus), 1);
+        }
+    }
+    let options = Options {
+        background_threads: 1,
+        ..Options::default()
+    };
+    let full = run(&[]);
+    let directory = directory(&[full.clone(), full]);
+    assert_eq!(
+        copy_cuts(&directory, validation_threads(&options, 4)).len(),
+        3
+    );
+}

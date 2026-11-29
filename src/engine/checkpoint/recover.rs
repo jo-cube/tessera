@@ -237,6 +237,14 @@ fn read_run(
         .map_err(|error| corrupt(&file, Damage::Run(error)))
 }
 
+fn validation_threads(options: &Options, cpus: usize) -> usize {
+    if options.memory_limit.is_some() {
+        1
+    } else {
+        options.background_threads.max(cpus.clamp(1, 4))
+    }
+}
+
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
@@ -245,11 +253,10 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;
     let mut backings: HashMap<u128, Run<Vec<u8>>> = HashMap::new();
-    let threads = if options.memory_limit.is_some() {
-        1
-    } else {
-        options.background_threads
-    };
+    let threads = validation_threads(
+        options,
+        std::thread::available_parallelism().map_or(1, usize::from),
+    );
     let mut seen = HashSet::new();
     // Each batch holds at most one file buffer per worker. Consume results in
     // manifest order, including errors, before starting the next batch.

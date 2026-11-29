@@ -28,8 +28,8 @@ Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
   when nothing can be reclaimed. See
   [Memory and admission](guide.md#memory-and-admission).
 - Also caps `record_cache_size` at `memory_limit / 16`, caps automatic memtable
-  partitions at `(memory_limit / 4 MiB).max(1)`, and forces single-threaded
-  checkpoint recovery.
+  partitions at `(memory_limit / 4 MiB).max(1)`, and controls checkpoint
+  recovery concurrency (see [`background_threads`](#background_threads)).
 
 ### `memtable_size`
 
@@ -56,9 +56,9 @@ Target size multiplier between adjacent levels below level 0.
 
 ### `background_threads`
 
-Number of worker threads building compaction pieces in parallel and validating
-run files during `Engine::open` (recovery uses 1 thread if `memory_limit` is
-set).
+Number of worker threads building compaction pieces in parallel. During
+`Engine::open`, checkpoint validation uses the greater of this value and
+`min(4, available CPUs)`; with `memory_limit` set, it uses one thread.
 
 - **Raising it** drains compaction and recovers checkpoints sooner, using more
   CPU and transient build memory at once.
