@@ -60,8 +60,9 @@ large write ─▶ private runs ────────────────
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
   `plan_reclaim` runs eagerly (`trigger = 1`) and lets overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
-  source bytes, 64 MiB workspace), counting only source bytes against the byte
-  bound. When ordinary work is idle and either level 0 is non-empty or active
+  source bytes), counting only source bytes against the byte bound. The shared
+  parallel workspace allowance is 64 MiB per configured builder, capped at
+  one eighth of `memory_limit` when set; tight budgets reduce concurrency. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
   seconds, then flushes the active cohort (aligned to the oldest level-0 group's
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0

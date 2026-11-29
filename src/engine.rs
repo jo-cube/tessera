@@ -589,7 +589,8 @@ impl Core {
     }
 
     fn with_pool(options: &Options, chunks: ChunkPool) -> Self {
-        let policy = CompactionPolicy::for_memory(options.memory_limit);
+        let policy =
+            CompactionPolicy::for_threads(options.memory_limit, options.background_threads);
         #[cfg(test)]
         let (last_seq, target_run_len, max_frozen_memtables, bulk_ingest_min, policy, background) = (
             options.last_seq,

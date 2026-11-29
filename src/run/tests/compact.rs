@@ -575,3 +575,30 @@ fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
         assert_eq!(merged(&parallel), merged(&serial));
     }
 }
+
+#[test]
+fn parallel_workspace_allows_all_requested_builders() {
+    let runs = parallel_inputs();
+    let views: Vec<_> = runs.iter().map(Run::view).collect();
+    let needed = super::super::compact::workspace_bytes(&views).unwrap();
+    for threads in [1, 2, 4] {
+        let limits = CompactLimits {
+            max_workspace_bytes: (64 << 20) * threads,
+            ..UNLIMITED
+        };
+        let out = super::super::compact_parallel(
+            &views,
+            |_| true,
+            limits,
+            &OutputCuts::default(),
+            threads,
+            256 << 10,
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap();
+        // The result accounts one full workspace for each concurrent builder.
+        assert!(out.workspace_bytes >= needed * threads);
+        assert!(out.workspace_bytes < needed * (threads + 1));
+        assert!(out.workspace_bytes <= limits.max_workspace_bytes);
+    }
+}

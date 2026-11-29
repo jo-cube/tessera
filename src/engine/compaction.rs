@@ -30,6 +30,14 @@ impl CompactionPolicy {
             reclaim: false,
         }
     }
+    /// Parallel builders share an allowance capped by the admission budget.
+    pub(super) fn for_threads(limit: Option<usize>, threads: usize) -> Self {
+        let workspace = COMPACTION_WORKSPACE_BYTES.saturating_mul(threads.max(1));
+        Self {
+            max_workspace_bytes: limit.map_or(workspace, |n| (n / 8).clamp(1, workspace)),
+            ..Self::for_memory(limit)
+        }
+    }
     #[cfg(test)]
     pub(super) fn with_test_policy(self, policy: Self) -> Self {
         Self {

@@ -973,3 +973,26 @@ fn level_0_fan_in_charges_sources_and_bounds_all_input_workspace() {
         assert_eq!(get(&engine, &key), Some(value));
     }
 }
+
+#[test]
+fn parallel_workspace_scales_with_workers_within_the_memory_budget() {
+    for threads in [1, 2, 4] {
+        let unlimited = CompactionPolicy::for_threads(None, threads);
+        assert_eq!(
+            unlimited.max_workspace_bytes,
+            COMPACTION_WORKSPACE_BYTES * threads
+        );
+        for limit in [256 << 20, 1 << 30, 4usize << 30] {
+            let bounded = CompactionPolicy::for_threads(Some(limit), threads);
+            assert_eq!(
+                bounded.max_workspace_bytes,
+                (limit / 8).min(unlimited.max_workspace_bytes)
+            );
+            assert!(bounded.max_workspace_bytes <= limit / 8);
+        }
+    }
+    assert_eq!(
+        CompactionPolicy::for_threads(None, usize::MAX).max_workspace_bytes,
+        usize::MAX
+    );
+}
