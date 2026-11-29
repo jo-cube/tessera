@@ -124,10 +124,10 @@ fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
 }
 
 /// Level 0 waits for its trigger: small flushes over a large run are left
-/// alone until there are `max_overlap` of them, and are then merged together
+/// alone until the first generation threshold, and are then merged together
 /// in one generation job.
 #[test]
-fn level_0_is_compacted_at_its_trigger_in_one_job() {
+fn first_level_0_generation_is_compacted_at_its_trigger_in_one_job() {
     let engine = Engine::in_memory(manual()).unwrap();
     for i in 0..2_000 {
         engine
@@ -138,7 +138,7 @@ fn level_0_is_compacted_at_its_trigger_in_one_job() {
     engine.flush().unwrap();
     let mut workspace = MergeWorkspace::new();
     let options = CompactionPolicy::default();
-    let trigger = options.max_overlap;
+    let trigger = options.max_overlap.min(4);
     // Alone in level 0, below the trigger: nothing is due.
     assert!(
         engine

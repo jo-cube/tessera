@@ -837,6 +837,16 @@ impl Levels {
         runs.first() == runs.last()
     }
 
+    /// Keyspaces with no deeper runs establish a generation after four flushes.
+    fn generation_batch(&self, fit: &Fit) -> usize {
+        let batch = fit.trigger.min(fit.level0_stop).max(1);
+        if self.levels[1..].iter().all(Vec::is_empty) {
+            batch.min(4)
+        } else {
+            batch
+        }
+    }
+
     /// Advances the generation cascade at a fixed point: closes a completed
     /// cascade, and opens the next when a full generation of tickets is
     /// ready, or a requested tail once no full generation precedes it. A
@@ -861,7 +871,7 @@ impl Levels {
             }
         }
         if self.cascade_end.is_none() {
-            let batch = fit.trigger.min(fit.level0_stop).max(1);
+            let batch = self.generation_batch(fit);
             let full = self.nth_flush_tag(batch);
             let tail = match self.tail_end {
                 Some((tail, kind)) if full.is_none_or(|end| end > tail) => {
@@ -889,7 +899,7 @@ impl Levels {
     /// deeper due levels and small neighbours until idle. A level-0 tail
     /// merges its tickets with each other only.
     pub(super) fn plan(&self, fit: &Fit) -> Plan {
-        let batch = fit.trigger.min(fit.level0_stop).max(1);
+        let batch = self.generation_batch(fit);
         let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) else {
             return Plan::Idle;
         };
@@ -913,7 +923,7 @@ impl Levels {
 
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
     pub(super) fn score(&self, fit: &Fit) -> Option<Score> {
-        let batch = fit.trigger.min(fit.level0_stop).max(1);
+        let batch = self.generation_batch(fit);
         let end = self.cascade_end.or_else(|| self.nth_flush_tag(batch))?;
         if self.level0_flushes() >= fit.level0_stop {
             return Some(Score::new(2, 1, 1));
@@ -1182,5 +1192,73 @@ impl Levels {
         for pair in self.flushes.windows(2) {
             assert!(pair[0] <= pair[1], "level 0 is in publication order");
         }
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    use crate::block::Value;
+    use crate::engine::{CompactionPolicy, Published};
+    use crate::run::{Codec, RunBuilder};
+    use std::sync::OnceLock;
+
+    fn run() -> SharedRun {
+        let mut builder = RunBuilder::new(Codec::None);
+        builder.add(b"key", 1, Value::Bytes(b"value")).unwrap();
+        let run = builder.finish();
+        Arc::new(Published {
+            id: 1,
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn first_generation_starts_at_four_flushes_only_with_empty_deeper_levels() {
+        let fit = CompactionPolicy::default().fit(1 << 20, 20);
+        for below in [None, Some(1), Some(2)] {
+            let mut levels = Levels::new(10);
+            if let Some(level) = below {
+                if level == 2 {
+                    levels.levels.push(Vec::new());
+                    levels.bytes.push(0);
+                    levels.cursors.push(Vec::new());
+                    levels.merged.push((0, 0));
+                }
+                let run = run();
+                levels.bytes[level] = bytes_of(&run);
+                levels.levels[level].push(run);
+            }
+            let trigger = if below.is_none() { 4 } else { 8 };
+            for flush in 1..=trigger {
+                levels.push_flush(&[run()], 100);
+                if flush < trigger {
+                    assert!(matches!(levels.plan(&fit), Plan::Idle));
+                    assert!(levels.score(&fit).is_none());
+                } else {
+                    assert!(!matches!(levels.plan(&fit), Plan::Idle));
+                    assert!(levels.score(&fit).is_some());
+                }
+                levels.prepare_cascade(&fit);
+                assert_eq!(
+                    levels.cascade_end,
+                    (flush == trigger).then_some(trigger as u64 - 1)
+                );
+            }
+        }
+        let levels = Levels::new(10);
+        for trigger in [1, 2, 4, 8] {
+            let fit = Fit { trigger, ..fit };
+            assert_eq!(levels.generation_batch(&fit), trigger.min(4));
+        }
+        assert_eq!(
+            levels.generation_batch(&Fit {
+                level0_stop: 2,
+                ..fit
+            }),
+            2
+        );
     }
 }

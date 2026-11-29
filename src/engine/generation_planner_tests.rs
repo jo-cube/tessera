@@ -460,18 +460,18 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
     })
     .unwrap();
     let ks = engine.ks();
-    // Publish 11 overlapping tickets: 0..=7 form generation 0, 8..=10 are newer.
-    for round in 0..11u8 {
+    // Publish 7 overlapping tickets: 0..=3 form the first generation, 4..=6 are newer.
+    for round in 0..7u8 {
         ks.put(b"a", &[round; 32]).unwrap();
-        if round == 7 {
+        if round == 3 {
             ks.delete(b"gone").unwrap();
-        } else if round < 7 {
+        } else if round < 3 {
             ks.put(b"gone", &[round; 32]).unwrap();
         }
         ks.put(b"z", &[round; 32]).unwrap();
         engine.flush().unwrap();
     }
-    assert_eq!(engine.engine_stats().level0_flushes, 11);
+    assert_eq!(engine.engine_stats().level0_flushes, 7);
 
     let job = engine
         .core
@@ -479,10 +479,10 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
         .unwrap()
         .unwrap();
     assert_eq!(job.level, 0);
-    // Exact oldest 8 tickets only; tickets 8..=10 are untouched and excluded from `others`.
-    assert_eq!(job.inputs.len(), COMPACTION_TRIGGER);
+    // Exact oldest 4 tickets only; tickets 4..=6 are untouched and excluded from `others`.
+    assert_eq!(job.inputs.len(), 4);
     let tags: Vec<_> = job.trace_inputs.iter().map(|i| i.1.unwrap()).collect();
-    assert_eq!(tags, (0..COMPACTION_TRIGGER as u64).collect::<Vec<_>>());
+    assert_eq!(tags, (0..4u64).collect::<Vec<_>>());
     assert!(
         job.others.is_empty(),
         "newer L0 tickets must be excluded from contest set"
@@ -498,8 +498,8 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
     assert_eq!(engine.engine_stats().level0_flushes, 3);
     // The deleted key's tombstone was discarded cleanly; newer tickets still win on live keys.
     assert_eq!(ks.get(b"gone").unwrap(), None);
-    assert_eq!(ks.get(b"a").unwrap(), Some(vec![10; 32]));
-    assert_eq!(ks.get(b"z").unwrap(), Some(vec![10; 32]));
+    assert_eq!(ks.get(b"a").unwrap(), Some(vec![6; 32]));
+    assert_eq!(ks.get(b"z").unwrap(), Some(vec![6; 32]));
     // Output records in bottom have sequence erased to 0.
     let state = engine.core.read_state();
     let bottom = state.only().levels.runs().last().unwrap();
@@ -593,7 +593,7 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
     };
     let engine = Engine::in_memory(opts).unwrap();
     let ks = engine.ks();
-    for round in 0..6u8 {
+    for round in 0..3u8 {
         ks.put(b"k", &[round; 32]).unwrap();
         engine.flush().unwrap();
     }
@@ -602,7 +602,7 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
 
     let recovered = Engine::open(&dir.0, opts).unwrap();
     let ks = recovered.ks();
-    // 6 recovered tags < 8: nothing due yet.
+    // 3 recovered tags < 4: nothing due yet.
     assert!(
         recovered
             .core
@@ -610,8 +610,8 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
             .unwrap()
             .is_none()
     );
-    // Add 3 more flushes (tags 6, 7, 8): total 9 -> generation takes 0..=7, leaves tag 8.
-    for round in 6..9u8 {
+    // Add 2 more flushes (tags 3, 4): total 5 -> generation takes 0..=3, leaves tag 4.
+    for round in 3..5u8 {
         ks.put(b"k", &[round; 32]).unwrap();
         recovered.flush().unwrap();
     }
@@ -621,13 +621,13 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
         .unwrap()
         .unwrap();
     let tags: Vec<_> = job.trace_inputs.iter().map(|i| i.1.unwrap()).collect();
-    assert_eq!(tags, (0..8u64).collect::<Vec<_>>());
+    assert_eq!(tags, (0..4u64).collect::<Vec<_>>());
     job.build(&mut MergeWorkspace::new())
         .unwrap()
         .publish()
         .unwrap();
     assert_eq!(recovered.engine_stats().level0_flushes, 1);
-    assert_eq!(ks.get(b"k").unwrap(), Some(vec![8; 32]));
+    assert_eq!(ks.get(b"k").unwrap(), Some(vec![4; 32]));
 }
 
 #[test]
@@ -640,6 +640,19 @@ fn full_merged_runs_of_compressible_data_are_not_neighbours() {
     })
     .unwrap();
     let ks = engine.ks();
+    // Establish a bottom run so the next generation uses the regular threshold.
+    ks.put(&0u64.to_be_bytes(), &[]).unwrap();
+    engine.flush().unwrap();
+    let eager = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+    while engine
+        .core
+        .compact(eager, &mut MergeWorkspace::new())
+        .unwrap()
+        .is_some()
+    {}
     // Interleaved keys, so that one generation merges into full runs whose
     // erased sequences store far denser than the flushes did.
     let flushes = COMPACTION_TRIGGER as u64;
@@ -690,7 +703,7 @@ fn a_complete_pass_merges_the_remaining_tickets_into_one_level_0_tail_run() {
         ks.put(b"z", &round.to_be_bytes()).unwrap();
         engine.flush().unwrap();
     };
-    for round in 0..19 {
+    for round in 0..15 {
         flush(round);
     }
     wait_pass(&engine);
@@ -698,16 +711,16 @@ fn a_complete_pass_merges_the_remaining_tickets_into_one_level_0_tail_run() {
     let p = &engine.core.resources;
     assert_eq!(p.tail_compaction_bytes.load(Ordering::Relaxed), 0);
     engine.wait_for_compaction().unwrap();
-    // Tickets 16..19 are one run in level 0, tagged 18, counting as three.
+    // Tickets 12..15 are one run in level 0, tagged 14, counting as three.
     assert_eq!(engine.engine_stats().level0_flushes, 3);
     assert_eq!(
         level0_tails(&engine, std::slice::from_ref(&ks)),
-        [Some((18, 3))]
+        [Some((14, 3))]
     );
     let tail = p.tail_compaction_bytes.load(Ordering::Relaxed);
     assert!(tail > 0);
-    // The next generation is the tail run and tickets 19..24.
-    for round in 19..24 {
+    // The next generation is the tail run and tickets 15..20.
+    for round in 15..20 {
         flush(round);
     }
     wait_pass(&engine);
@@ -721,12 +734,12 @@ fn a_complete_pass_merges_the_remaining_tickets_into_one_level_0_tail_run() {
             .map(|(tags, _)| tags.clone())
             .collect::<Vec<_>>(),
         [
-            (0..8).collect::<Vec<_>>(),
-            (8..16).collect(),
-            (16..19).collect(),
-            (18..24).collect()
+            (0..4).collect::<Vec<_>>(),
+            (4..12).collect(),
+            (12..15).collect(),
+            (14..20).collect()
         ]
     );
     assert!(!steps[2].1, "the tail merge reads no run below level 0");
-    assert_eq!(ks.get(b"a").unwrap(), Some(23u64.to_be_bytes().to_vec()));
+    assert_eq!(ks.get(b"a").unwrap(), Some(19u64.to_be_bytes().to_vec()));
 }

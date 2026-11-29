@@ -49,7 +49,8 @@ large write ─▶ private runs ────────────────
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
   targets scaled by `level_ratio` (default 10). Level 0 opens a generation
-  cascade at `COMPACTION_TRIGGER = 8` flush tickets; writers stall at
+  cascade at 4 flush tickets when every deeper level is empty, otherwise at
+  `COMPACTION_TRIGGER = 8`; writers stall at
   `LEVEL0_STOP = 2 * 8 + 4 = 20` (room for one generation compacting, the next
   accumulating, and deeper cascade steps; up to 22 with 2 pending frozen
   cohorts). A cascade first processes its generation's level-0 runs (moving

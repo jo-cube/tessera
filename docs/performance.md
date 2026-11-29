@@ -50,7 +50,7 @@ For what `Stats::memory_used` counts and what sits outside it, see
   `WriteBatch` inside one partition lets writers scale across partitions;
   multi-partition batches lock every partition they touch.
 - **Compaction and write amplification:** flushes build level-0 runs outside
-  locks; compaction merges 8-flush generations down the leveled tree
+  locks; compaction merges generations down the leveled tree
   (`level_ratio`, default 10). Write CPU grows with level depth and with how
   broadly updates scatter across keys.
 - **Bottom-level erasure and copy-forward:** once no older run can hold a key,
