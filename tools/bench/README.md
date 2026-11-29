@@ -200,7 +200,12 @@ Additional selectable cases:
   are generated before the engine opens. Rows are
   `view_w<W>r<R>_<cadence>`; `TESSERA_BENCH_VIEW_THREADS` (writers x
   readers, for example `1x4,4x4`) and `TESSERA_BENCH_VIEW_CADENCE` select
-  the matrix, by default `1x4` at all three cadences. Beyond the
+  the matrix, by default `1x4` at all three cadences. Set
+  `TESSERA_BENCH_VIEW_READ_RATE` to a positive total reads/s across the
+  readers to pace them on a fixed schedule with one millisecond of
+  lookahead; older slots are discarded after stalls. Unset means
+  closed-loop. Pacing sleeps for at least one millisecond; get CPU
+  excludes CPU spent in those waits, and total reader CPU includes it. Beyond the
   `stream_state` event, checkpoint and recovery rows, it reports rebuild
   wall time, CPU, write amplification and checkpoints, reader operations
   per second and thread CPU per read, state-lock acquisitions and waits

@@ -129,7 +129,9 @@ key that is read and then written straight back never hits. A materialized
 view whose readers look up rows that writers touch rarely is the case it is
 for. Start at 4 to 16 MiB and compare read throughput and CPU per read with
 and without it; a keyspace that publishes many times a second refills the
-cache constantly, so more memory buys little there.
+cache constantly, so more memory buys little there. With closed-loop readers,
+faster lookups can increase shared-lock contention and reduce writer
+throughput. At a given read demand, the gain is lower reader CPU.
 
 Each entry is charged a conservative allocation estimate for its key and
 value (none for an absent key), plus 128 bytes for map and queue slots.
