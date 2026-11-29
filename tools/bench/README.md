@@ -49,7 +49,7 @@ for the regular suite.
 and judges each metric by fixed rules. It never tunes or reruns on its own.
 
 ```sh
-TESSERA_BENCH_SCALE=8 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
+TESSERA_BENCH_SCALE=32 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
 tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C --engine tessera
 tools/bench/ab.py --report target/ab/<timestamp>
 ```
