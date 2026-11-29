@@ -86,13 +86,13 @@ re-applying already-checkpointed offsets. Full program:
 
 ```rust,ignore
 let state = engine.keyspace_with("state", PartitionKey::Until(b'/'))?;
-let offsets = engine.keyspace("offsets")?;
+let offsets = engine.keyspace_with("offsets", PartitionKey::Until(b'/'))?;
 let win = engine.keyspace_with("win-0", PartitionKey::Until(b'/'))?;
 
 let mut batch = WriteBatch::new();
 batch.put(&state, b"p0/user-7", b"count=3");
 batch.put(&win, b"p0/user-7", b"1");
-batch.put(&offsets, &0u32.to_be_bytes(), &next_offset.to_be_bytes());
+batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
 engine.write(&batch)?;
 // Checkpoint after ~memtable_size of writes; drop old windows after scanning:
 engine.drop_keyspace("win-0")?;
