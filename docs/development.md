@@ -1,140 +1,133 @@
 # Development
 
-`rust-toolchain.toml` pins Rust 1.98.1 with rustfmt and Clippy, which rustup
-installs on first use. The library's minimum is Rust 1.89 (`rust-version`),
-which `just msrv` checks. The other tools are [just](https://just.systems),
-Python 3.9 or newer for `scripts/release.py`, and a C compiler for the bundled
-Zstandard. Container validation also needs Colima and Docker.
+`rust-toolchain.toml` pins Rust 1.98.1 with `rustfmt` and `clippy`. The
+crate's minimum supported Rust version is 1.89 (`rust-version`), verified by
+`just msrv`. Other tools: [just](https://just.systems), Python 3.9+ (for
+`scripts/release.py`, `scripts/repeat.py`, `tools/bench/ab.py`), a C compiler
+(for bundled Zstandard), plus Colima and Docker for container validation.
 
 ## Recipes
 
-The `justfile` is the one list of checks. CI runs its recipes, and so does
-`scripts/validate.sh check`, one recipe per bounded step.
+The `justfile` is the single list of checks invoked by CI and
+`scripts/validate.sh check`.
 
 | Recipe | What it runs |
 | --- | --- |
-| `just` | the recipe list |
-| `just fmt` | `cargo fmt --check`; `cargo fmt` fixes it |
-| `just clippy` | Clippy on every target and feature, warnings denied |
-| `just test` | the default tests, then the integration tests that need `diagnostics` |
-| `just doc` | rustdoc with warnings and missing docs denied |
-| `just examples` | runs each program in `examples/`; each checks its own results |
-| `just long` | the ignored long correctness campaigns on two test threads |
-| `just repeat N FILTER... [--load]` | builds the library test binary once, then repeats matching tests in fresh processes |
-| `just build` | a release build of the library |
-| `just package` | `cargo package --locked`, then a check that the `.crate` holds only `src`, `tests`, `examples`, the README, license, changelog and architecture notes |
-| `just msrv` | `cargo check` and Clippy on every target on Rust 1.89 |
-| `just scripts-test` | the unit tests of `scripts/release.py` |
-| `just all` | fmt, clippy, test, doc, examples, long, package and scripts-test: every check |
+| `just` | list recipes |
+| `just fmt` | `cargo fmt --check` (`cargo fmt` fixes formatting) |
+| `just clippy` | Clippy on all targets and features, warnings denied |
+| `just test` | default unit/integration/doc tests, then `diagnostics` integration tests |
+| `just doc` | rustdoc with warnings and `missing_docs` denied |
+| `just examples` | runs every example in `examples/`; each asserts its own output |
+| `just long` | ignored long correctness campaigns on 2 test threads |
+| `just repeat N FILTER... [--load]` | builds library test binary once, repeats matching tests in fresh processes |
+| `just build` | release build of the library |
+| `just package` | `cargo package --locked` + `scripts/release.py check-package` |
+| `just msrv` | `cargo check` and Clippy on all targets with Rust 1.89 |
+| `just scripts-test` | unit tests for `scripts/release.py` |
+| `just all` | `fmt`, `clippy`, `test`, `doc`, `examples`, `long`, `package`, `scripts-test` |
 | `just validate [STEP]` | `scripts/validate.sh STEP` |
-| `just bench [ARGS]` | the macOS comparison harness, `tools/bench/run.sh ARGS` |
-| `just release-prep X.Y.Z` | release preparation; see [releases](releases.md#releasing) |
+| `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |
+| `just release-prep X.Y.Z` | prepare release commit; see [Releasing](releases.md#releasing) |
 
-`just package` packages the committed tree, so commit before running it.
-The default suite includes bounded mutation tests, a concurrent sequence
-model with a 20-second process deadline and a model of five keyspaces with
-drops, snapshots and reopening. The long campaigns are longer variants of
-these. The keyspace campaign splits seeds 3–7 and 8–11 into separate tests
-so two test threads share the work; the container step retains its 300-second
-bound. No seeds are omitted.
-They use fixed seeds unless `TESSERA_TEST_SEED` holds a decimal `u64`; the
-checkpoint mutation, concurrent model and keyspace model campaigns then
-derive their seeds from it. The same value repeats the same operation
-streams, though the concurrent model's interleavings still vary.
-The bounded tests keep their fixed seeds. For example:
+`just package` inspects the committed tree, so commit before running it.
+
+The default suite includes bounded mutation tests, a concurrent sequence model
+(20-second process deadline) and a five-keyspace model with drops, snapshots
+and reopens. `just long` runs longer variants (splitting keyspace seeds 3–7 and
+8–11 across two threads). Set `TESSERA_TEST_SEED=<u64>` to vary campaign seeds
+reproducibly, for example:
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
-The large-allocation boundary tests are also ignored and run only in the
-container (`scripts/validate.sh limits`).
+Large-allocation boundary tests run only in the container via
+`scripts/validate.sh limits`.
 
 ## Repeat gate and CI tiers
 
-For a concurrency change, repeat its tests 20 times, both alone and with
-CPU load: `scripts/validate.sh repeat 20 combiner:: idle_tests:: --load`.
-Omit `--load` for the solo run. Filters are library test-name substrings
-combined as alternatives. The runner builds once, starts a fresh process
-with two test threads per iteration, stops on the first failure and prints
-the iteration and seed (`fixed` when unset). `--load` adds the existing
-`engine::ballast_tests::tiny_runs_fit_the_default_concurrent_allowance` test;
-its name schedules CPU work before the concurrency tests. The container
-bounds compilation and all iterations at 300 + 30 × N seconds.
+For concurrency changes, repeat affected tests 20 times alone and under CPU
+load: `scripts/validate.sh repeat 20 combiner:: idle_tests:: --load` (omit
+`--load` for the solo run). Filters are OR-combined substrings of library test
+names; each iteration spawns a fresh process with 2 test threads and stops on
+the first failure. `--load` schedules CPU ballast
+(`engine::ballast_tests::tiny_runs_fit_the_default_concurrent_allowance`). The
+container timeout is `300 + 30 × N` seconds.
 
-PR and push CI run standard `checks`, `long` and `msrv` concurrently. The
-four platform jobs need only `checks`; any failure, including `long`, fails
-the workflow. Release calls that same complete CI workflow. The weekly
-Monday stress workflow (also manually dispatchable) runs on Ubuntu only:
-`long` derives seeds from the run number, the default suite runs 20 times,
-and the combiner, idle, concurrent-model and partition tests repeat 20 times
-with CPU load. It stops at the first failure and never runs `limits`.
+PR and push CI run `checks`, `long` and `msrv` in parallel, with the four
+platform jobs depending on `checks`. The weekly Monday `stress` workflow runs
+on Ubuntu: `long` seeded by run number, 20 runs of `just test`, and 20
+`--load` repeats of `combiner::`, `idle_tests::`, `bounded_concurrent_model`
+and `partition_tests::`.
 
 ## Container validation
 
-Run tests, Clippy, fault injection and anything else that can loop or
-allocate without bound through `scripts/validate.sh`, not in a macOS shell.
-macOS cannot enforce a per-process memory ceiling, and a broken change
-under test can exhaust the host: a fault-injection run that retains every
-record can take all of a development machine's memory and force a restart.
-The script runs each step in a
-container inside the Colima VM, which the hypervisor caps at 4 GiB, under a
-3 GiB cgroup with no swap, two CPUs, 256 processes and its own timeout. Tests
-write only to a 512 MiB tmpfs. Every step except `image` and `deps` is offline.
+Run tests, Clippy, fault injection and any unbounded workload through
+`scripts/validate.sh`, not directly on macOS (macOS cannot enforce a
+per-process memory ceiling). Each step runs in an offline Linux container
+inside Colima (4 GiB VM, 3 GiB cgroup with no swap, 2 CPUs, 256 pids, 512 MiB
+`/tmp` tmpfs and a per-step timeout). Only `image` and `deps` use the network.
 
 ```sh
 colima start
-scripts/validate.sh verify       # prove the memory, pid and time limits hold
-scripts/validate.sh image        # once: the toolchain image (online)
+scripts/validate.sh verify       # prove memory, pid and time limits hold
+scripts/validate.sh image        # once: build toolchain image (online)
 scripts/validate.sh msrv-image   # once: add Rust 1.89 (online)
-scripts/validate.sh deps         # after a dependency change (online)
-scripts/validate.sh              # `check`: every `just all` recipe, then a release build
-scripts/validate.sh full         # check, then the large-allocation limits
-scripts/validate.sh msrv         # just msrv
+scripts/validate.sh deps         # after Cargo.toml changes (online)
+scripts/validate.sh              # `check`: `just all` step by step + release build
+scripts/validate.sh full         # check, then large-allocation `limits`
+scripts/validate.sh msrv         # `just msrv`
 scripts/validate.sh repeat 20 combiner:: idle_tests:: --load
-scripts/validate.sh exec 60 CMD  # any command under the same limits
+scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
 
-The image adds just 1.59.0 as the prebuilt musl binary from its GitHub
-release, checked against the SHA-256 in the release's `SHA256SUMS`; no build
-script runs while the network is up. Each step prints its exit status, peak
-memory, out-of-memory kills, wall time and bytes written. To test a modified
-copy of the sources, put it under `target/` and set `TESSERA_SOURCE` to it, so
-that it gets its own build cache.
+Each step prints exit status, peak memory, OOM kills, wall time and bytes
+written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which
+gives it an isolated build cache) and wrap long runs with `caffeinate -i` so
+host idle sleep cannot pause the VM under the step timeout. Check
+`docker --context colima ps -q --filter label=tessera.validate` before starting
+so two containers do not contend for the VM's RAM, and stop Colima when done
+if nothing else is using it.
 
-## Diagnostics and counters
+## Checking for regressions
 
-The `diagnostics` feature adds hidden work and memory counters by level. It is
-not part of the stable API. `just test` runs the two integration tests that
-need it, `lookup_allocations` and `retention`. The `counters` example prints
-the counters for three large scenarios as CSV:
+Use two complementary tools before merging performance-sensitive changes:
 
-```sh
-cargo run --release --features diagnostics --example counters
-```
-
-[tools/README.md](../tools/README.md) describes its scenarios, flags and audits.
-Run large scenarios with `scripts/validate.sh exec`.
-
-## macOS comparison with RocksDB
-
-`tools/bench` is a separate crate that compares Tessera with RocksDB on APFS
-RAM disks. It needs Homebrew LZ4 and Zstandard, and RocksDB 11.13.2 built from
-source into `~/.cache/tessera-bench/rocksdb-11.13.2/`, a cache kept outside the
-repository so it survives clean checkouts. `just bench` builds and runs the
-suite and writes results under `target/bench/<date>-<commit>/`, which git
-ignores; the run's `environment.txt` describes the host and stays local. It
-is not a release gate.
-[tools/bench/README.md](../tools/bench/README.md) covers the build, workloads
-and accounting, and [performance](performance.md) how to read the results.
+1. **Work and memory counters (container):** the hidden `diagnostics` feature
+   exposes per-level work, write amplification, erasure, decoded bytes and wait
+   counters. Run `counters` under container limits (add `,tools-memory` on
+   Linux for Rust heap tracking):
+   ```sh
+   scripts/validate.sh exec 600 cargo run --locked --release \
+     --features diagnostics --example counters -- --scale 4 A B
+   ```
+   See [tools/README.md](../tools/README.md) for all scenarios and audit flags.
+2. **Interleaved A/B comparison (macOS host):** `tools/bench/ab.py` compares
+   two commits (or one commit with different env settings) in alternating
+   `ABBA...` replicates under `caffeinate -i`, excluding runs overlapped by
+   system sleep, and judges every metric by fixed thresholds (`≥ 3%` and
+   `> 3× CoV` for timings/CPU/rates; `≥ 10%` for work/WA/peak heap; `≥ 2%`
+   settled heap; `≥ 1%` stored bytes). Smoke-test new paths first with
+   `TESSERA_BENCH_SCALE=32`:
+   ```sh
+   TESSERA_BENCH_SCALE=32 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
+   tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C --engine tessera
+   ```
+   Results (`ab.csv`, `ab.md`, `meta.json`) write to `target/ab/<timestamp>/`.
+   For RocksDB comparisons (`just bench`) and Homebrew/RocksDB prerequisites,
+   see [tools/bench/README.md](../tools/bench/README.md). Keep `environment.txt`
+   and raw bench outputs out of commits.
 
 ## Commits
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org):
+Use [Conventional Commits](https://www.conventionalcommits.org):
 `type(scope): lower-case imperative summary`, at most 72 characters, with no
-attribution trailers.
+attribution trailers (`Co-Authored-By`, `Signed-off-by`, etc.).
 
-- **Types:** feat, fix, perf, refactor, test, docs, build, ci, chore, revert.
-- **Scopes:** engine, api, memtable, run, block, compaction, read, checkpoint,
-  memory, bench, tools, ci, docs, deps.
+- **Types:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`,
+  `chore`, `revert`.
+- **Scopes:** `engine`, `api`, `memtable`, `run`, `block`, `compaction`,
+  `read`, `checkpoint`, `memory`, `bench`, `tools`, `ci`, `docs`, `deps`.
 
-The changelog is generated from them. `feat`, `fix` and `perf` go under
-Features, Fixes and Performance. Any commit scoped `api` goes under API.
-`test`, `ci`, `chore` and `docs` are left out, and everything else goes under
-Other. Mark a breaking change with `!` after the type or scope.
+`scripts/release.py` builds `CHANGELOG.md` from commit subjects: `feat`, `fix`
+and `perf` map to Features, Fixes and Performance; any `api`-scoped commit
+maps to API; `test`, `ci`, `chore` and `docs` are omitted unless scoped `api`;
+all others go under Other. Append `!` after the type or scope for breaking
+changes.
