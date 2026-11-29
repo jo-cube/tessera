@@ -44,7 +44,10 @@ impl Signal {
         self.lock().completed += 1;
         self.changed.notify_all();
     }
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn completion_pending(&self, target: u64) -> bool {
+        let progress = self.lock();
+        progress.completed < target && progress.failure.is_none()
+    }
     pub(super) fn wait_completed(&self, target: u64) {
         let mut progress = self.lock();
         while progress.completed < target && progress.failure.is_none() {

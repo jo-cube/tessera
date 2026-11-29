@@ -534,7 +534,7 @@ struct Core {
     /// writer is blocked.
     #[cfg(test)]
     level0_waits: std::sync::atomic::AtomicUsize,
-    /// Writers that have waited for a flush to clear frozen tables.
+    /// Writers that have waited for frozen or published flush tables.
     #[cfg(test)]
     flush_waits: std::sync::atomic::AtomicUsize,
     /// Runs between building a compaction and returning it.

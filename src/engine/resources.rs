@@ -395,17 +395,28 @@ impl Core {
             self.wait_for_level0_unlocked();
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
-            let (usage, any_active, any_frozen) = {
+            let (usage, any_active, any_frozen, pending_flush) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
+                // Sample completion first: cleanup can release retired tables
+                // without taking `shared`, invalidating an earlier usage sample.
+                let pending_flush = self
+                    .flush_signal
+                    .completion_pending(shared.flushes)
+                    .then_some(shared.flushes);
                 (
                     self.usage_parts(&parts, &shared),
                     parts.iter().any(|p| !p.active.is_empty()),
                     parts.iter().any(|p| !p.frozen.is_empty()),
+                    pending_flush,
                 )
             };
             if usage.used - self.shed_records(usage.used, soft) < limit {
                 return Ok(());
+            }
+            // Cleanup can return chunks after the trim above.
+            if usage.pool_reserve != 0 {
+                continue;
             }
             if any_active {
                 self.rotate_all(None, 0, true, true);
@@ -417,6 +428,16 @@ impl Core {
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
                 self.wait_for_flush_unlocked();
+                continue;
+            }
+            if let Some(published) = pending_flush {
+                #[cfg(feature = "diagnostics")]
+                let _waiting = self.resources.waiting();
+                #[cfg(feature = "diagnostics")]
+                let _flush = self.resources.flush_waiting();
+                #[cfg(test)]
+                self.flush_waits.fetch_add(1, Ordering::SeqCst);
+                self.flush_signal.wait_completed(published);
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
@@ -971,6 +992,59 @@ mod tests {
     }
 
     #[test]
+    fn admit_waits_for_published_flush_to_release_tables() {
+        let core = Core::new(&Options {
+            memtable_size: 64 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Zstd,
+            ..Options::default()
+        });
+        core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
+        core.chunks.trim();
+        let limit = core.stats().used;
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }));
+        let engine = start(core, limit);
+        std::thread::scope(|scope| {
+            // Disconnect the hook on an assertion failure before joining threads.
+            let release = release_tx;
+            let flusher = scope.spawn(|| engine.flush().unwrap());
+            published_rx.recv().unwrap();
+            let stats = engine.engine_stats();
+            assert_eq!(stats.frozen_tables, 0);
+            assert!(stats.retained_bytes > 0 && stats.used >= limit);
+            let before = engine.core.flush_waits.load(Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            let engine_ref = &engine;
+            let writer = scope.spawn(move || {
+                tx.send(engine_ref.ks().put_seq(b"after-flush", b"x"))
+                    .unwrap();
+            });
+            let mut returned = None;
+            crate::test_support::wait_until(|| {
+                returned = rx.try_recv().ok();
+                returned.is_some() || engine.core.flush_waits.load(Ordering::SeqCst) > before
+            });
+            let waited = returned.is_none();
+            release.send(()).unwrap();
+            flusher.join().unwrap();
+            let result = returned.unwrap_or_else(|| rx.recv().unwrap());
+            assert_eq!(result, Ok(2));
+            assert!(waited, "writer returned before flush cleanup");
+            writer.join().unwrap();
+        });
+        assert_eq!(
+            engine.ks().get(b"after-flush").unwrap().as_deref(),
+            Some(&b"x"[..])
+        );
+    }
+
+    #[test]
     fn admit_rechecks_level0_stop_after_wait_for_flush() {
         let core = Core::new(&Options {
             memtable_size: 64 << 10,
@@ -988,16 +1062,27 @@ mod tests {
         core.chunks.trim();
         let limit = core.stats().used;
         core.level0_stop.store(4, Ordering::Release);
+        let (build_tx, build_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            build_tx.send(()).unwrap();
+            resume_rx.lock().unwrap().recv().unwrap();
+        }));
         let engine = start(core, limit);
         let ks = engine.ks();
         let compact_hold = engine.core.compacting.lock().unwrap();
 
         std::thread::scope(|scope| {
+            let resume = resume_tx;
             let (tx, rx) = mpsc::channel();
             let ks = &ks;
             let writer = scope.spawn(move || {
                 tx.send(ks.put_seq(b"past-stop", b"x")).unwrap();
             });
+            build_rx.recv().unwrap();
+            crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
+            resume.send(()).unwrap();
             crate::test_support::wait_until(|| {
                 assert!(
                     rx.try_recv().is_err(),
@@ -1008,7 +1093,7 @@ mod tests {
             assert_eq!(engine.engine_stats().level0_flushes, 4);
             assert!(rx.try_recv().is_err());
             drop(compact_hold);
-            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+            assert_eq!(rx.recv().unwrap(), Ok(5));
             writer.join().unwrap();
         });
         assert_eq!(ks.get(b"past-stop").unwrap().as_deref(), Some(&b"x"[..]));

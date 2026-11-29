@@ -195,7 +195,8 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 - 90%–100%: writers evict record-cache entries worth the excess, request
   compaction and wait briefly (2 ms) for publication.
 - At 100%: writers trim the pool reserve, flush active/frozen memtables, wait
-  for in-flight builds and ask compaction to reclaim. A write fails with
+  for published flushes to release their tables and for in-flight builds, then
+  ask compaction to reclaim. A write fails with
   `ErrorKind::MemoryLimit` only when live data and held snapshots leave nothing
   reclaimable.
 - Reads, snapshots, checkpoints and background maintenance never wait on the
