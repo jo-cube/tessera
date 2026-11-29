@@ -891,7 +891,7 @@ impl Core {
         cache: &'c mut Option<(u64, Directories)>,
     ) -> &'c Directories {
         let version = self.dir_version();
-        if !cache.as_ref().is_some_and(|(cached, _)| *cached == version) {
+        if cache.as_ref().is_none_or(|(cached, _)| *cached != version) {
             let shared = self.read_shared();
             let version = self.dir_version();
             *cache = Some((version, Arc::clone(&shared.directories)));
