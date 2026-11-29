@@ -37,9 +37,10 @@ pub struct Options {
     pub block_size: usize,
     /// Bytes of decoded latest values kept for point reads that miss the
     /// memtables (default 0: no cache). A cached value is used only until its
-    /// keyspace's runs next change: a flush, a large batch or a compaction. Each entry is charged its
-    /// key, its value and 128 bytes toward [`Self::memory_limit`], which caps
-    /// the cache at a sixteenth of the limit; writers waiting for memory evict
+    /// keyspace's runs next change: a flush, a large batch or a compaction.
+    /// Each entry charges allocator-rounded key and value buffers plus 128
+    /// bytes toward [`Self::memory_limit`], which caps the cache at a
+    /// sixteenth of the limit; writers waiting for memory evict
     /// entries first. Worth it when readers' hot keys are not the ones being
     /// written; see the [guide](crate#record-cache).
     pub record_cache_size: usize,
