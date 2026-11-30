@@ -1853,4 +1853,38 @@ mod tests {
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn checkpoint_refuses_to_commit_an_undecodable_manifest() {
+        let dir = scratch("undecodable-manifest");
+        let engine = Engine::in_memory(manual()).unwrap();
+        engine.ks().put(b"a", b"1").unwrap();
+        engine.flush().unwrap();
+        engine.ks().put(b"b", b"2").unwrap();
+        engine.flush().unwrap();
+        let first = engine.checkpoint_to(&dir).unwrap();
+        assert_eq!(first.generation, 1);
+
+        // Invert level-0 flush tags so the encoded manifest fails Manifest::decode.
+        engine
+            .core
+            .write_shared()
+            .only_mut()
+            .levels
+            .reverse_l0_flushes();
+        let err = engine.checkpoint_to(&dir).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(
+            recovered.ks().get(b"a").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            recovered.ks().get(b"b").unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
+        recovered.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

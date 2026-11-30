@@ -501,6 +501,12 @@ fn write_runs(
     let path = checkpoint_dir(dir, generation);
     let file = path.join(MANIFEST);
     let manifest = written.manifest.encode().map_err(io_error(&file))?;
+    Manifest::decode(&manifest).map_err(|damage| {
+        io_error(&file)(io::Error::other(OpenError::Corrupt {
+            path: file.clone(),
+            damage,
+        }))
+    })?;
     let total = written.bytes.saturating_add(manifest.len() as u64);
     write_synced(&file, &manifest)?;
     written.bytes = total;

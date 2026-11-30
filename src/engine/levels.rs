@@ -646,6 +646,10 @@ impl Levels {
     }
 
     fn recount(&mut self) {
+        debug_assert!(
+            self.flushes.is_sorted(),
+            "level-0 flush tags must stay sorted"
+        );
         self.tickets
             .retain(|tag, _| self.flushes.binary_search(tag).is_ok());
         self.tail_run = self
@@ -1161,6 +1165,11 @@ impl Levels {
     /// Checks the invariants against `runs`, the published set: every run
     /// in exactly one level, deeper levels sorted and strictly disjoint,
     /// level 0's flush tags beside it, and byte counts exact.
+    #[cfg(test)]
+    pub(super) fn reverse_l0_flushes(&mut self) {
+        self.flushes.reverse();
+    }
+
     pub(super) fn check(&self, runs: &[SharedRun]) {
         let members: usize = self.levels.iter().map(Vec::len).sum();
         assert_eq!(members, runs.len(), "levels hold every published run once");
