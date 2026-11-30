@@ -166,3 +166,30 @@ fn a_child_that_executes_another_program_does_not_keep_the_lock() {
         Model::from([(b"k".to_vec(), b"v".to_vec())])
     );
 }
+
+#[test]
+fn large_valid_record_cache_size_opens_without_aborting() {
+    if std::env::var("TESSERA_CACHE_SIZE_CHILD").is_ok() {
+        let mut opts = options();
+        opts.record_cache_size = usize::MAX / 2;
+        let engine = Engine::in_memory(opts).unwrap();
+        engine.close().unwrap();
+        return;
+    }
+    let _serial = one_at_a_time();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "large_valid_record_cache_size_opens_without_aborting",
+            "--test-threads=1",
+        ])
+        .env("TESSERA_CACHE_SIZE_CHILD", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "opening with accepted record_cache_size failed: {status}"
+    );
+}

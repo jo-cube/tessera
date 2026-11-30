@@ -12,6 +12,10 @@ const SHARDS: usize = 16;
 const ENTRY_OVERHEAD: usize = 128;
 /// Cache bytes per remembered miss; each costs 8 bytes.
 const BYTES_PER_MISS: usize = 256;
+/// Initial miss-table words allocated on a shard's first miss.
+const INITIAL_MISSED_WORDS: usize = 64;
+/// Upper bound on miss-table words per shard (8 MiB per shard, 128 MiB total).
+const MAX_MISSED_WORDS: usize = 1 << 20;
 
 pub(super) struct RecordCache {
     hasher: RandomState,
@@ -29,7 +33,10 @@ struct Entries {
     /// Every key in `map` once, oldest first.
     queue: VecDeque<Arc<[u8]>>,
     /// Hashes of keys that missed and were not admitted, one per slot.
+    /// Starts empty and grows on demand up to `missed_cap`.
     missed: Box<[u64]>,
+    missed_cap: usize,
+    missed_inserts: usize,
     capacity: usize,
     /// Every entry's charge plus `missed`.
     charged: usize,
@@ -67,22 +74,21 @@ impl RecordCache {
     /// A cache charged at most about `bytes`.
     pub(super) fn new(bytes: usize) -> Self {
         let capacity = bytes / SHARDS;
+        let missed_cap = (capacity / BYTES_PER_MISS).clamp(1, MAX_MISSED_WORDS);
         let shards = (0..SHARDS)
-            .map(|_| {
-                let missed = vec![0; (capacity / BYTES_PER_MISS).max(1)].into_boxed_slice();
-                let charged = size_of_val::<[u64]>(&missed);
-                Shard {
-                    entries: Mutex::new(Entries {
-                        map: HashMap::new(),
-                        queue: VecDeque::new(),
-                        missed,
-                        capacity,
-                        charged,
-                        hits: 0,
-                        misses: 0,
-                    }),
-                    charged: AtomicUsize::new(charged),
-                }
+            .map(|_| Shard {
+                entries: Mutex::new(Entries {
+                    map: HashMap::new(),
+                    queue: VecDeque::new(),
+                    missed: Box::default(),
+                    missed_cap,
+                    missed_inserts: 0,
+                    capacity,
+                    charged: 0,
+                    hits: 0,
+                    misses: 0,
+                }),
+                charged: AtomicUsize::new(0),
             })
             .collect();
         Self {
@@ -138,8 +144,14 @@ impl RecordCache {
             entry.marked = true;
             entry.value = value.map(Box::from);
         } else {
+            let grew = entries.ensure_missed();
             let slot = (hash / SHARDS as u64) as usize % entries.missed.len();
             if std::mem::replace(&mut entries.missed[slot], hash) != hash {
+                entries.missed_inserts += 1;
+                if grew {
+                    entries.evict_to(entries.capacity);
+                    shard.charged.store(entries.charged, Ordering::Relaxed);
+                }
                 return;
             }
             entries.missed[slot] = 0;
@@ -177,7 +189,13 @@ impl RecordCache {
             .map(|shard| {
                 let mut entries = shard.lock();
                 let before = entries.charged;
-                entries.evict_to(before.saturating_sub(share));
+                let target = before.saturating_sub(share);
+                entries.evict_to(target);
+                if entries.map.is_empty() && entries.charged > target {
+                    entries.charged -= size_of_val::<[u64]>(&entries.missed);
+                    entries.missed = Box::default();
+                    entries.missed_inserts = 0;
+                }
                 shard.charged.store(entries.charged, Ordering::Relaxed);
                 before - entries.charged
             })
@@ -201,6 +219,30 @@ impl Shard {
 }
 
 impl Entries {
+    /// Allocates or grows `missed` on demand, returning whether its byte charge
+    /// increased.
+    fn ensure_missed(&mut self) -> bool {
+        let target = if self.missed.is_empty() {
+            INITIAL_MISSED_WORDS.min(self.missed_cap)
+        } else if self.missed.len() < self.missed_cap && self.missed_inserts >= self.missed.len() {
+            self.missed.len().saturating_mul(2).min(self.missed_cap)
+        } else {
+            return false;
+        };
+        let old_bytes = size_of_val::<[u64]>(&self.missed);
+        let mut next = vec![0u64; target].into_boxed_slice();
+        for &hash in &self.missed {
+            if hash != 0 {
+                next[(hash / SHARDS as u64) as usize % target] = hash;
+            }
+        }
+        self.missed = next;
+        self.missed_inserts = 0;
+        let new_bytes = size_of_val::<[u64]>(&self.missed);
+        self.charged = self.charged - old_bytes + new_bytes;
+        true
+    }
+
     /// Evicts unmarked entries, oldest first, until at most `bytes` are
     /// charged or none is left; unmarks each marked entry passed over.
     fn evict_to(&mut self, bytes: usize) {
