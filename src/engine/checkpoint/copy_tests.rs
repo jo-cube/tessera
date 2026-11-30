@@ -253,3 +253,35 @@ fn recovery_parallelism_has_a_cpu_floor_without_a_memory_limit() {
         3
     );
 }
+
+#[test]
+fn spawn_failure_during_recovery_returns_io_without_panicking() {
+    let scratch = Scratch::new("recovery-spawn-failure");
+    let runs: Vec<_> = (0..5).map(|_| run(&[])).collect();
+    checkpoint(&scratch.0, &runs);
+    let options = Options {
+        background_threads: 4,
+        background_compaction: None,
+        ..Options::default()
+    };
+    // Spawns 0..4 read the first 4-run batch (the 5th run runs inline);
+    // spawns 4..8 validate copy ranges across the 4 cut segments.
+    for fail_at in [0, 1, 4, 5] {
+        FAIL_SPAWN.with(|fail| fail.set(Some(fail_at)));
+        let error = Engine::open(&scratch.0, options).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::engine::ErrorKind::Io,
+            "fail_at={fail_at}: {error}"
+        );
+        FAIL_SPAWN.with(|fail| assert_eq!(fail.get(), None, "spawn {fail_at} was not reached"));
+    }
+    // Failed opens leave the checkpoint intact and openable.
+    let engine = Engine::open(&scratch.0, options).unwrap();
+    let ks = engine.existing_keyspace("data").unwrap().unwrap();
+    for at in 0..64 {
+        assert_eq!(ks.get(&key(at)).unwrap().as_deref(), Some(&[0; 4096][..]));
+    }
+    drop(ks);
+    engine.close().unwrap();
+}

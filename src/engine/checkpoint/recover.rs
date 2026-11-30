@@ -9,6 +9,45 @@ use std::sync::atomic::Ordering;
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn spawn_validator<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    path: &Path,
+    f: F,
+) -> Result<std::thread::ScopedJoinHandle<'scope, T>, OpenError>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    #[cfg(test)]
+    if FAIL_SPAWN.with(|fail| match fail.get() {
+        Some(0) => {
+            fail.set(None);
+            true
+        }
+        Some(n) => {
+            fail.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }) {
+        return Err(OpenError::Io {
+            path: path.to_owned(),
+            error: io::Error::other("injected spawn failure"),
+        });
+    }
+    std::thread::Builder::new()
+        .spawn_scoped(scope, f)
+        .map_err(|error| OpenError::Io {
+            path: path.to_owned(),
+            error,
+        })
+}
+
 /// Recovers the checkpoint `CURRENT` names in `dir`, which the caller has
 /// locked, without rewriting checkpoint data and with no fallback; sequences
 /// continue after its ceiling. Returns `None` if `dir` has no `CURRENT`.
@@ -260,90 +299,95 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let mut seen = HashSet::new();
     // Each batch holds at most one file buffer per worker. Consume results in
     // manifest order, including errors, before starting the next batch.
-    let recovered = manifest.runs.chunks(threads).flat_map(|entries| {
-        if entries.len() == 1 {
+    for entries in manifest.runs.chunks(threads) {
+        let batch = if entries.len() == 1 {
             let entry = &entries[0];
-            return vec![seen.insert(entry.id).then(|| read_run(dir, entry, &pool))];
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = entries
-                .iter()
-                .map(|entry| {
-                    seen.insert(entry.id)
-                        .then(|| scope.spawn(|| read_run(dir, entry, &pool)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.map(|h| h.join().unwrap()))
-                .collect()
-        })
-    });
-    for (entry, recovered) in manifest.runs.iter().zip(recovered) {
-        let file = dir.join(RUNS).join(run_name(entry.id));
-        // Decoding checked that the keyspace is listed.
-        let at = manifest
-            .keyspaces
-            .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
-            .map_err(|_| {
-                corrupt(
-                    &manifest_path,
-                    Damage::UnknownKeyspace { id: entry.keyspace },
-                )
-            })?;
-        let runs = &mut runs_by_keyspace[at];
-        let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
-            (backing.clone(), backing.max_seq())
+            vec![seen.insert(entry.id).then(|| read_run(dir, entry, &pool))]
         } else {
-            let (run, max_seq) = recovered.unwrap()?;
-            records += run.len() as u64;
-            backings.insert(entry.id, run.clone());
-            (run, max_seq)
+            std::thread::scope(|scope| -> Result<Vec<_>, OpenError> {
+                let mut handles = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let handle = if seen.insert(entry.id) {
+                        Some(spawn_validator(scope, &manifest_path, || {
+                            read_run(dir, entry, &pool)
+                        })?)
+                    } else {
+                        None
+                    };
+                    handles.push(handle);
+                }
+                Ok(handles
+                    .into_iter()
+                    .map(|handle| handle.map(|h| h.join().unwrap()))
+                    .collect())
+            })?
         };
-        if max_seq > manifest.last_seq
-            || entry
-                .seq_override
-                .is_some_and(|seq| seq > manifest.last_seq)
-        {
-            return Err(corrupt(
-                &file,
-                Damage::Sequence {
-                    seq: max_seq.max(entry.seq_override.unwrap_or(0)),
-                    ceiling: manifest.last_seq,
-                },
-            ));
-        }
-        if let Some(seq) = entry.seq_override {
-            if max_seq != 0 {
+        for (entry, recovered) in entries.iter().zip(batch) {
+            let file = dir.join(RUNS).join(run_name(entry.id));
+            // Decoding checked that the keyspace is listed.
+            let at = manifest
+                .keyspaces
+                .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
+                .map_err(|_| {
+                    corrupt(
+                        &manifest_path,
+                        Damage::UnknownKeyspace { id: entry.keyspace },
+                    )
+                })?;
+            let runs = &mut runs_by_keyspace[at];
+            let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
+                (backing.clone(), backing.max_seq())
+            } else {
+                let (run, max_seq) = recovered.unwrap()?;
+                records += run.len() as u64;
+                backings.insert(entry.id, run.clone());
+                (run, max_seq)
+            };
+            if max_seq > manifest.last_seq
+                || entry
+                    .seq_override
+                    .is_some_and(|seq| seq > manifest.last_seq)
+            {
+                return Err(corrupt(
+                    &file,
+                    Damage::Sequence {
+                        seq: max_seq.max(entry.seq_override.unwrap_or(0)),
+                        ceiling: manifest.last_seq,
+                    },
+                ));
+            }
+            if let Some(seq) = entry.seq_override {
+                if max_seq != 0 {
+                    return Err(corrupt(&file, Damage::Order));
+                }
+                run.set_seq_override(seq);
+            }
+            if let Some((min, max)) = &entry.bounds {
+                run.restore_slice(min.clone(), max.clone())
+                    .map_err(|error| corrupt(&file, Damage::Run(error)))?;
+            }
+            let Some(range) = run.key_range() else {
+                return Err(corrupt(&file, Damage::Order));
+            };
+            if entry.level > 0
+                && runs.last().is_some_and(|(level, _, previous)| {
+                    *level == entry.level && previous.run.key_range().unwrap().max >= range.min
+                })
+            {
                 return Err(corrupt(&file, Damage::Order));
             }
-            run.set_seq_override(seq);
+            let largest_block = run.largest_block();
+            runs.push((
+                entry.level,
+                entry.flush,
+                Arc::new(Published {
+                    id: entry.id,
+                    checkpoint_crc: OnceLock::from(entry.sum),
+                    run,
+                    largest_block,
+                }),
+            ));
         }
-        if let Some((min, max)) = &entry.bounds {
-            run.restore_slice(min.clone(), max.clone())
-                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-        }
-        let Some(range) = run.key_range() else {
-            return Err(corrupt(&file, Damage::Order));
-        };
-        if entry.level > 0
-            && runs.last().is_some_and(|(level, _, previous)| {
-                *level == entry.level && previous.run.key_range().unwrap().max >= range.min
-            })
-        {
-            return Err(corrupt(&file, Damage::Order));
-        }
-        let largest_block = run.largest_block();
-        runs.push((
-            entry.level,
-            entry.flush,
-            Arc::new(Published {
-                id: entry.id,
-                checkpoint_crc: OnceLock::from(entry.sum),
-                run,
-                largest_block,
-            }),
-        ));
     }
     if records != manifest.records {
         return Err(corrupt(
@@ -428,10 +472,13 @@ fn validate_copies(
     if cuts.is_empty() {
         return check(0usize, workspace);
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..=cuts.len())
-            .map(|at| scope.spawn(move || check(at, &mut MergeWorkspace::new())))
-            .collect();
+    std::thread::scope(|scope| -> Result<(), OpenError> {
+        let mut handles = Vec::with_capacity(cuts.len() + 1);
+        for at in 0..=cuts.len() {
+            handles.push(spawn_validator(scope, path, move || {
+                check(at, &mut MergeWorkspace::new())
+            })?);
+        }
         // Join in key order so the lowest failing range wins.
         handles.into_iter().try_for_each(|h| h.join().unwrap())
     })
