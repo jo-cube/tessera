@@ -380,7 +380,8 @@ impl Core {
     }
 
     pub(super) fn admit_unlocked(&self) -> Result<(), UpdateError> {
-        self.wait_for_level0_unlocked();
+        self.wait_for_level0_unlocked()
+            .map_err(UpdateError::Compaction)?;
         let Some(limit) = self.memory_limit else {
             return Ok(());
         };
@@ -397,7 +398,8 @@ impl Core {
             self.wait_for_publication_unlocked(true);
         }
         loop {
-            self.wait_for_level0_unlocked();
+            self.wait_for_level0_unlocked()
+                .map_err(UpdateError::Compaction)?;
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
             #[cfg(test)]

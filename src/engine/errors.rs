@@ -77,6 +77,9 @@ pub(crate) enum UpdateError {
     Stopped,
     /// The write-group leader panicked before completing this request.
     LeaderPanicked,
+    /// The writer's own compaction of a full level 0, after the background
+    /// worker failed or stopped, failed too.
+    Compaction(CompactionError),
 }
 
 impl fmt::Display for UpdateError {
@@ -94,6 +97,7 @@ impl fmt::Display for UpdateError {
             ),
             Self::Stopped => f.write_str("the engine was closed"),
             Self::LeaderPanicked => f.write_str("a write group leader panicked"),
+            Self::Compaction(error) => write!(f, "level-0 compaction failed: {error}"),
         }
     }
 }

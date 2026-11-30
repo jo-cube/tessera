@@ -530,6 +530,9 @@ struct Core {
     /// before it takes the state lock.
     #[cfg(test)]
     panic_step: std::sync::atomic::AtomicBool,
+    /// Makes a writer's own level-0 compaction fail while set.
+    #[cfg(test)]
+    fail_compaction: std::sync::atomic::AtomicBool,
     /// Flushes that have waited for level 0, so that tests can tell when a
     /// writer is blocked.
     #[cfg(test)]
@@ -682,6 +685,8 @@ impl Core {
             panic_worker: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_step: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_compaction: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             level0_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1019,7 +1024,10 @@ impl Core {
             if seen.is_some_and(|epoch| self.rotation_epoch() != epoch) {
                 return;
             }
-            self.wait_for_level0_unlocked();
+            // The caller's next admission reports a failed level-0 wait.
+            if self.wait_for_level0_unlocked().is_err() {
+                return;
+            }
             let mut parts = self.write_all_partitions();
             if seen.is_some_and(|epoch| self.rotation_epoch() != epoch) {
                 return;
@@ -1090,7 +1098,15 @@ impl Core {
     }
 
     /// Wait for compaction publication without holding any partition lock.
-    fn wait_for_level0_unlocked(&self) {
+    ///
+    /// After a worker panic or a failed pass, the writer compacts level 0
+    /// itself. That compaction can fail as the worker's did: a damaged input
+    /// or two copies of one update that disagree ([`CompactionError::Read`]),
+    /// a single range larger than the output allowance under a tight
+    /// `memory_limit` ([`CompactionError::OutputLimit`]), or a defect
+    /// ([`CompactionError::Stale`]). The error goes to the waiting caller,
+    /// which has used no sequence number.
+    fn wait_for_level0_unlocked(&self) -> Result<(), CompactionError> {
         while self.level0_full() {
             #[cfg(feature = "diagnostics")]
             let _waiting = self.resources.waiting();
@@ -1101,10 +1117,14 @@ impl Core {
             let signal = self.background.as_ref().expect(WORKER);
             if signal.wait_for(|| !self.level0_full()).is_err() {
                 // A worker panic does not prevent synchronous maintenance.
-                self.compact(self.policy, &mut MergeWorkspace::new())
-                    .expect("compaction cannot read its inputs while writers wait at level 0");
+                #[cfg(test)]
+                if self.fail_compaction.load(Ordering::SeqCst) {
+                    return Err(CompactionError::Stale);
+                }
+                self.compact(self.policy, &mut MergeWorkspace::new())?;
             }
         }
+        Ok(())
     }
 
     /// Waits for any flush in progress and holds off others until the guard
@@ -1467,7 +1487,7 @@ impl Core {
     #[cfg(test)]
     fn begin_flush(&self) -> Option<FlushJob<'_>> {
         let serial = self.serialize_flush();
-        self.wait_for_level0_unlocked();
+        self.wait_for_level0_unlocked().unwrap();
         let mut parts = self.write_all_partitions();
         self.freeze_cohort(&mut parts, false);
         if parts.iter().all(|p| p.frozen.is_empty()) {
@@ -2951,6 +2971,34 @@ mod tests {
         let core = Arc::clone(&engine.core);
         drop(engine);
         assert_eq!(Arc::strong_count(&core), 1);
+    }
+
+    /// With the worker stopped by a panic, a writer at the level-0 stop
+    /// compacts level 0 itself. If that fails too, the write returns the
+    /// error, uses no sequence number, and a later write succeeds.
+    #[test]
+    fn a_failed_level0_compaction_after_a_worker_panic_fails_the_write() {
+        let engine = Engine::in_memory(background(1)).unwrap();
+        engine.core.panic_worker.store(true, Ordering::Relaxed);
+        overlapping_runs(&engine);
+        assert!(matches!(
+            engine.wait_for_compaction(),
+            Err(BackgroundError::Panicked(_))
+        ));
+        let stats = engine.engine_stats();
+        assert!(stats.level0_flushes > 0);
+        engine
+            .core
+            .level0_stop
+            .store(stats.level0_flushes, Ordering::Release);
+        engine.core.fail_compaction.store(true, Ordering::SeqCst);
+        let error = engine.ks().put(b"k", b"v").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+        assert_eq!(engine.engine_stats().last_seq, stats.last_seq);
+        assert_eq!(value(&engine, b"k"), None);
+        engine.core.fail_compaction.store(false, Ordering::SeqCst);
+        engine.ks().put(b"k", b"v").unwrap();
+        assert_eq!(value(&engine, b"k").as_deref(), Some(&b"v"[..]));
     }
 
     #[test]

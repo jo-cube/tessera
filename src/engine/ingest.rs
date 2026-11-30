@@ -217,7 +217,8 @@ impl Core {
         loop {
             if self.level0_full() {
                 drop(guards);
-                self.wait_for_level0_unlocked();
+                self.wait_for_level0_unlocked()
+                    .map_err(UpdateError::Compaction)?;
             } else if guards.iter().any(|part| {
                 part.frozen
                     .iter()

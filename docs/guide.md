@@ -314,6 +314,10 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panicking background worker stops cleanly; the engine falls back to
 synchronous work where needed and `Engine::close` returns `ErrorKind::Background`.
+If a writer waiting at the level-0 stop then compacts level 0 itself and that
+fails, the write returns the compaction's error: `Corruption` for damaged or
+conflicting inputs, `MemoryLimit` for a range over the compaction's output
+allowance. The write used no sequence number.
 
 ### Limits
 
