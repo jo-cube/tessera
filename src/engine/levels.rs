@@ -862,7 +862,9 @@ impl Levels {
             };
             if done {
                 if self.cascade_tail == Some(Tail::Level0) {
-                    self.tail_end = None;
+                    self.tail_end = self
+                        .tail_end
+                        .filter(|&(tail, kind)| tail > end || kind != Tail::Level0);
                 }
                 self.cascade_end = None;
                 self.cascade_tail = None;
@@ -1260,5 +1262,34 @@ mod generation_tests {
             }),
             2
         );
+    }
+
+    #[test]
+    fn newer_level0_tail_request_survives_completing_an_earlier_tail() {
+        let fit = CompactionPolicy::default().fit(1 << 20, 20);
+        let mut levels = Levels::new(10);
+        // A deeper run sets the generation batch to 8.
+        let deep = run();
+        levels.bytes[1] = bytes_of(&deep);
+        levels.levels[1].push(deep);
+
+        levels.push_flush(&[run()], 100);
+        levels.push_flush(&[run()], 100);
+        levels.request_tail(Tail::Level0);
+        levels.prepare_cascade(&fit);
+        let sources = match levels.plan(&fit) {
+            Plan::Tail { sources } => sources,
+            other => panic!("expected Plan::Tail, got {other:?}"),
+        };
+
+        // Newer flushes and a second tail request land while the first tail merges.
+        levels.push_flush(&[run()], 100);
+        levels.push_flush(&[run()], 100);
+        levels.request_tail(Tail::Level0);
+
+        levels.replace(&sources, &[run()], Dest::Level(0)).unwrap();
+        levels.prepare_cascade(&fit);
+        assert_eq!(levels.cascade_tail, Some(Tail::Level0));
+        assert_eq!(levels.cascade_end, Some(3));
     }
 }
