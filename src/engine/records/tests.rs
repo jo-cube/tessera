@@ -134,3 +134,62 @@ fn allocation_charges_cover_size_class_boundaries_and_overflow() {
     assert_eq!(charge(b"k", Some(b"")), charge(b"k", None));
     assert!(charge(b"k", None) >= 1 + 2 * size_of::<usize>() + ENTRY_OVERHEAD);
 }
+
+#[test]
+fn shedding_releases_or_charges_retained_table_capacity() {
+    let cache = RecordCache::new(256 << 10);
+    for i in 0..1_000u32 {
+        let key = i.to_be_bytes();
+        cache.insert(&key, 1, None);
+        cache.insert(&key, 1, None);
+    }
+    let before = cache.charged();
+    assert!(before > 0);
+    cache.shed(before / 2);
+    let check_retained = || {
+        for shard in &cache.shards {
+            let entries = shard.lock();
+            let retained = entries
+                .map
+                .capacity()
+                .saturating_mul(size_of::<(Arc<[u8]>, Entry)>() + 1)
+                .saturating_add(
+                    entries
+                        .queue
+                        .capacity()
+                        .saturating_mul(size_of::<Arc<[u8]>>()),
+                );
+            assert!(
+                retained <= entries.charged,
+                "retained table capacity {retained} exceeds charged {}",
+                entries.charged
+            );
+        }
+    };
+    check_retained();
+    cache.shed(usize::MAX);
+    assert_eq!(cache.charged(), 0);
+    check_retained();
+}
+
+#[test]
+fn miss_table_starts_empty_and_grows_on_demand_within_bound() {
+    let huge = RecordCache::new(usize::MAX / 2);
+    assert_eq!(huge.charged(), 0);
+    assert_eq!(huge.recounted(), 0);
+    for shard in &huge.shards {
+        let entries = shard.lock();
+        assert!(entries.missed.is_empty());
+        assert!(entries.missed_cap <= MAX_MISSED_WORDS);
+    }
+    for i in 0..2_000u32 {
+        huge.insert(&i.to_be_bytes(), 1, Some(b"v"));
+    }
+    assert!(huge.charged() > 0);
+    assert_eq!(huge.recounted(), huge.charged());
+    assert!(
+        huge.shards
+            .iter()
+            .any(|shard| shard.lock().missed.len() > INITIAL_MISSED_WORDS)
+    );
+}

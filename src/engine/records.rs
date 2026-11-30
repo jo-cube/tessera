@@ -191,6 +191,7 @@ impl RecordCache {
                 let before = entries.charged;
                 let target = before.saturating_sub(share);
                 entries.evict_to(target);
+                entries.shrink_tables();
                 if entries.map.is_empty() && entries.charged > target {
                     entries.charged -= size_of_val::<[u64]>(&entries.missed);
                     entries.missed = Box::default();
@@ -248,7 +249,7 @@ impl Entries {
     fn evict_to(&mut self, bytes: usize) {
         while self.charged > bytes {
             let Some(key) = self.queue.pop_front() else {
-                return;
+                break;
             };
             let entry = self.map.get_mut(&key).expect("queued keys are cached");
             if std::mem::take(&mut entry.marked) {
@@ -258,6 +259,21 @@ impl Entries {
             let entry = self.map.remove(&key).expect("queued keys are cached");
             self.charged -= charge(&key, entry.value.as_deref());
         }
+        if self.map.is_empty() {
+            self.shrink_tables();
+        } else {
+            if self.map.capacity() > self.map.len().saturating_mul(4).max(64) {
+                self.map.shrink_to_fit();
+            }
+            if self.queue.capacity() > self.queue.len().saturating_mul(4).max(64) {
+                self.queue.shrink_to_fit();
+            }
+        }
+    }
+
+    fn shrink_tables(&mut self) {
+        self.map.shrink_to_fit();
+        self.queue.shrink_to_fit();
     }
 }
 
