@@ -1,9 +1,10 @@
 //! Direct run ingestion builds once with placeholder sequences. Publication
 //! assigns one effective sequence to the whole batch, after draining earlier
 //! frozen cohorts, flushing an active cohort whose keys fall inside the
-//! batch's `[lo, hi]` range (and any later frozen table sharing a batch key),
-//! and waiting for room in level 0. Compaction materializes the override;
-//! checkpoints preserve it.
+//! batch's `[lo, hi]` range (and any later table sharing a batch key), and
+//! waiting for room in level 0. Keys rewritten after a drain close a gate on
+//! the batch's partitions until publication, so the next drain is the last.
+//! Compaction materializes the override; checkpoints preserve it.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
@@ -42,7 +43,61 @@ struct Ingested {
     logical: usize,
 }
 
+/// Holds writers out of the partitions an ingest touches, from when its
+/// drain has once failed to clear the batch keys until it publishes or
+/// fails. Writers wait in [`Core::wait_for_ingest_gate`].
+struct IngestGate<'a> {
+    core: &'a Core,
+    touched: &'a [usize],
+    held: bool,
+}
+
+impl IngestGate<'_> {
+    fn close(&mut self, guards: &mut [PartWriteGuard<'_>]) {
+        for part in guards {
+            part.ingest_gates += 1;
+        }
+        self.held = true;
+    }
+
+    /// Opens the gate under the caller's locks of the touched partitions.
+    /// Returns whether writers may be waiting, to wake once they are released.
+    fn open(&mut self, guards: &mut [PartWriteGuard<'_>]) -> bool {
+        if !self.held {
+            return false;
+        }
+        for part in guards {
+            part.ingest_gates -= 1;
+        }
+        self.held = false;
+        true
+    }
+}
+
+impl Drop for IngestGate<'_> {
+    /// An ingest that fails or unwinds first releases its partition locks,
+    /// which are declared after the gate.
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        let mut guards = self.core.write_partitions(self.touched);
+        if self.open(&mut guards) {
+            drop(guards);
+            self.core.flush_signal.changed();
+        }
+    }
+}
+
 impl Core {
+    #[cfg(test)]
+    fn after_ingest_drain(&self) {
+        let hook = self.after_ingest_drain.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Waits for the captured rotations, without including later cohorts.
     fn wait_for_ingest_epoch(&self, epoch: u64) {
         #[cfg(test)]
@@ -191,6 +246,11 @@ impl Core {
         let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
         let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
         let touched = batch.partitions();
+        let mut gate = IngestGate {
+            core: self,
+            touched: &touched,
+            held: false,
+        };
         let mut guards = self.write_partitions(&touched);
         batch.check_live()?;
         // Freeze the accepted active cohort before waiting without its locks.
@@ -201,6 +261,7 @@ impl Core {
                 .next()
                 .is_some_and(|record| record.key <= hi)
         });
+        let mut drained = false;
         if may_overlap && self.rotation_epoch() == accepted_epoch {
             drop(guards);
             let mut all = self.write_all_partitions();
@@ -211,32 +272,46 @@ impl Core {
             drop(all);
             if froze {
                 self.wait_for_ingest_epoch(epoch);
+                drained = true;
+                #[cfg(test)]
+                self.after_ingest_drain();
             }
             guards = self.write_partitions(&touched);
         }
+        // Each drain freezes any active copy of a batch key and flushes every
+        // cohort frozen so far. Batch keys found again after a drain were
+        // rewritten meanwhile, so the gate holds writers out of the touched
+        // partitions and the next drain is the last.
         loop {
             if self.level0_full() {
                 drop(guards);
                 self.wait_for_level0_unlocked()
                     .map_err(UpdateError::Compaction)?;
-            } else if guards.iter().any(|part| {
-                part.frozen
+            } else {
+                let frozen = guards.iter().any(|part| {
+                    part.frozen
+                        .iter()
+                        .any(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
+                });
+                let active = guards
                     .iter()
-                    .any(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
-            }) {
-                drop(guards);
-                self.flush_signal.request();
-                self.wait_for_flush_unlocked();
-            } else if guards
-                .iter()
-                .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()))
-            {
+                    .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
+                if !frozen && !active {
+                    break;
+                }
+                if drained && !gate.held {
+                    gate.close(&mut guards);
+                }
                 let seen = self.rotation_epoch();
                 drop(guards);
-                self.rotate_all(Some(seen), 0, true, false);
-            } else {
-                break;
+                if active {
+                    self.rotate_all(Some(seen), 0, true, false);
+                }
+                self.wait_for_ingest_epoch(self.rotation_epoch());
+                drained = true;
             }
+            #[cfg(test)]
+            self.after_ingest_drain();
             guards = self.write_partitions(&touched);
         }
         drop(indexed_keys);
@@ -267,7 +342,11 @@ impl Core {
         self.chunks.ingested(batch.payload_bytes());
         drop(charge);
         drop(shared);
+        let gated = gate.open(&mut guards);
         drop(guards);
+        if gated {
+            self.flush_signal.changed();
+        }
         self.resources.changed();
         self.notify_worker();
         Ok(seq)
@@ -277,7 +356,8 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Barrier, mpsc};
 
     fn settle(engine: &Engine) {
         let options = CompactionPolicy {
@@ -726,6 +806,68 @@ mod tests {
         batch.put(&engine.ks(), b"a", b"ingest");
         batch.put(&engine.ks(), b"c", b"ingest");
         (engine, batch)
+    }
+
+    /// A writer that rewrites a batch key after every drain is held back
+    /// once the first drain has not cleared the key: the ingest publishes
+    /// after a bounded number of drains, and the held write lands after it.
+    #[test]
+    fn ingestion_finishes_while_a_writer_keeps_rewriting_its_key() {
+        const BOUND: usize = 8;
+        let engine = Arc::new(
+            Engine::in_memory(Options {
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap(),
+        );
+        engine.ks().put(b"k", b"old").unwrap();
+        let (command_tx, command_rx) = mpsc::channel::<usize>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_engine = Arc::clone(&engine);
+        let writer = std::thread::spawn(move || {
+            for n in command_rx {
+                let value = format!("w{n}");
+                let seq = writer_engine.ks().put_seq(b"k", value.as_bytes()).unwrap();
+                // The hook may be gone once the ingest has published.
+                let _ = done_tx.send(seq);
+            }
+        });
+        let drains = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&drains);
+        let core = Arc::downgrade(&engine.core);
+        let done_rx = Mutex::new(done_rx);
+        let command_tx = Mutex::new(command_tx);
+        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            if n >= BOUND {
+                return;
+            }
+            let core = core.upgrade().unwrap();
+            let waits = core.ingest_gate_waits.load(Ordering::SeqCst);
+            command_tx.lock().unwrap().send(n).unwrap();
+            // The writer either rewrites the key or waits at the gate.
+            crate::test_support::wait_until(|| {
+                done_rx.lock().unwrap().try_recv().is_ok()
+                    || core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+            });
+        }));
+        let mut batch = WriteBatch::new();
+        batch.put(&engine.ks(), b"k", b"batch");
+        let seq = engine.ingest_sorted(&batch).unwrap();
+        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
+        drop(hook);
+        writer.join().unwrap();
+        let drains = drains.load(Ordering::SeqCst);
+        assert!(drains <= 2, "ingestion drained {drains} times");
+        assert!(engine.core.ingest_gate_waits.load(Ordering::SeqCst) > 0);
+        // The held write follows the batch.
+        let last = format!("w{}", drains - 1);
+        assert_eq!(
+            engine.ks().get(b"k").unwrap().as_deref(),
+            Some(last.as_bytes())
+        );
+        assert!(engine.engine_stats().last_seq > seq);
     }
 
     #[test]

@@ -290,6 +290,9 @@ struct PartState {
     /// taken at. Every write raises `last_seq`, so while it is unchanged the
     /// snapshot still equals the active table and can be shared.
     last_view: Option<(u64, Weak<FrozenMemtable>)>,
+    /// Bulk ingests holding writers out of this partition until they
+    /// publish; see [`Core::wait_for_ingest_gate`].
+    ingest_gates: usize,
 }
 
 fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
@@ -330,6 +333,7 @@ impl Partition {
                 frozen_tickets: Vec::new(),
                 accepted: BTreeMap::new(),
                 last_view: None,
+                ingest_gates: 0,
             }),
             memtable_charged: AtomicUsize::new(0),
             gate: Mutex::new(()),
@@ -543,6 +547,9 @@ struct Core {
     /// Writers that have waited for frozen or published flush tables.
     #[cfg(test)]
     flush_waits: std::sync::atomic::AtomicUsize,
+    /// Writers that have waited at an ingest's gate.
+    #[cfg(test)]
+    ingest_gate_waits: std::sync::atomic::AtomicUsize,
     /// Runs between building a compaction and returning it.
     #[cfg(test)]
     after_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -573,6 +580,9 @@ struct Core {
     after_flush_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs after each wait of an ingest's drain, holding no lock.
+    #[cfg(test)]
+    after_ingest_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_combine: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Runs on each pass of a writer's admission loop, after the pool trim.
@@ -696,6 +706,8 @@ impl Core {
             #[cfg(test)]
             flush_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             after_build: Mutex::new(None),
             #[cfg(test)]
             before_record: Mutex::new(None),
@@ -719,6 +731,8 @@ impl Core {
             after_flush_publish: Mutex::new(None),
             #[cfg(test)]
             after_ingest_build: Mutex::new(None),
+            #[cfg(test)]
+            after_ingest_drain: Mutex::new(None),
             #[cfg(test)]
             before_combine: Mutex::new(None),
             #[cfg(test)]
@@ -1079,6 +1093,19 @@ impl Core {
             }
             return;
         }
+    }
+
+    /// Releases `guards`, a partition held by an ingest's gate among them,
+    /// and waits until something changes: a flush, or an ingest publishing
+    /// or giving up. The caller checks the gate again.
+    fn wait_for_ingest_gate<G>(&self, guards: G) {
+        // Taken before the partition locks are released, as in `rotate_all`,
+        // so that the ingest's release cannot slip in before the wait.
+        let progress = self.flush_signal.lock();
+        drop(guards);
+        #[cfg(test)]
+        self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
+        drop(self.flush_signal.wait(progress));
     }
 
     fn flush_synchronously(&self) {

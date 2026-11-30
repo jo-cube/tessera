@@ -347,26 +347,36 @@ impl Core {
 
     pub(super) fn admit_at<'s>(
         &'s self,
-        part: PartWriteGuard<'s>,
+        mut part: PartWriteGuard<'s>,
         p: usize,
     ) -> Result<PartWriteGuard<'s>, UpdateError> {
-        if !self.level0_full() {
-            let Some(limit) = self.memory_limit else {
-                return Ok(part);
-            };
-            let soft = limit - limit / 10;
-            if self.approx_usage(&self.read_shared()).used < soft {
-                return Ok(part);
-            }
-        }
-        drop(part);
         loop {
-            self.admit_unlocked()?;
-            let part = self.write_partition_at(p);
+            if part.ingest_gates != 0 {
+                self.wait_for_ingest_gate(part);
+                part = self.write_partition_at(p);
+                continue;
+            }
             if !self.level0_full() {
-                return Ok(part);
+                let Some(limit) = self.memory_limit else {
+                    return Ok(part);
+                };
+                let soft = limit - limit / 10;
+                if self.approx_usage(&self.read_shared()).used < soft {
+                    return Ok(part);
+                }
             }
             drop(part);
+            loop {
+                self.admit_unlocked()?;
+                part = self.write_partition_at(p);
+                if !self.level0_full() {
+                    break;
+                }
+                drop(part);
+            }
+            if part.ingest_gates == 0 {
+                return Ok(part);
+            }
         }
     }
 

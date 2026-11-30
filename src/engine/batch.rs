@@ -405,6 +405,10 @@ impl Core {
         loop {
             self.admit_unlocked()?;
             let mut guards = self.write_partitions(&parts);
+            if guards.iter().any(|part| part.ingest_gates != 0) {
+                self.wait_for_ingest_gate(guards);
+                continue;
+            }
             batch.check_live()?;
             let mut local_full = false;
             let mut total_needed = 0usize;

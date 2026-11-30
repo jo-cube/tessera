@@ -46,8 +46,10 @@ large write ─▶ private runs ────────────────
   outside partition locks with placeholder sequences. Before publishing at one
   overridden effective sequence, it drains earlier frozen cohorts, freezes and
   flushes the accepted active cohort whenever any active key falls inside the
-  batch's `[lo, hi]` key range (and drains any later frozen table sharing a
-  batch key), and waits for room below `LEVEL0_STOP`, preserving atomicity.
+  batch's `[lo, hi]` key range (and drains any later table sharing a batch
+  key), and waits for room below `LEVEL0_STOP`, preserving atomicity. If batch
+  keys are rewritten after a drain, writers to the batch's partitions wait from
+  then until it publishes, so one more drain is the last.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
   targets scaled by `level_ratio` (default 10). Level 0 opens a generation
