@@ -26,7 +26,8 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
   stay active.
 - **Level-0 stop peak:** under heavy updates, writers stall when any keyspace's
   level 0 reaches `LEVEL0_STOP` (20 flushes; room for one 8-flush generation
-  compacting, the next accumulating, and deeper cascade steps). Up to 2
+  compacting—4 flushes for the first generation while deeper levels are
+  empty—the next accumulating, and deeper cascade steps). Up to 2
   already-frozen cohorts can still publish while writers wait, bounding peak
   level-0 accumulation at 20 flushes before stall (at most 22 with pending
   flushes)—a bounded multiple of the compressed flush size, not the total

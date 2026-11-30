@@ -104,7 +104,9 @@ engine.drop_keyspace("win-0")?;
 - **Sorted bulk ingestion:** a `WriteBatch` whose keys strictly ascend (by
   keyspace prefix, then key) and whose charge is at least `memtable_size / 2`
   (or any batch charged over `memtable_size`) is built into runs outside
-  partition locks, skipping the memtable and first flush while remaining atomic.
+  partition locks, skipping the memtable and first flush while remaining atomic;
+  before publishing it waits on earlier frozen cohorts, any overlapping active
+  cohort and room in level 0 (see [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
 - **Partition-local batches:** open write-heavy keyspaces with `keyspace_with`
   and keep each batch's keys in one partition so concurrent writers lock
   different partitions instead of serializing across them.
@@ -168,7 +170,9 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 - `Engine::drop_keyspace(name)` removes a keyspace and retires its runs at once
   (snapshots taken before keep reading it); its handles and batches fail with
   `KeyspaceDropped`. Recreating the name starts an empty keyspace with a new
-  internal ID. Creations and drops become durable at the next checkpoint.
+  internal ID. Creations and drops become durable at the next checkpoint that
+  starts after they return (a checkpoint already past its rotation keeps the
+  catalog at its cut).
 - **Overhead:** each keyspace owns its own levels and runs, so a flush touching
   *k* keyspaces publishes at least *k* runs (each with index, filter and
   dictionaries). Prefer key prefixes over thousands of tiny keyspaces.

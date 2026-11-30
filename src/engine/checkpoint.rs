@@ -43,8 +43,9 @@
 //! File names remain unchanged for recovered runs. A checkpoint retains one
 //! structural snapshot, but builds no additional copy of an existing run.
 //! Recovery holds at most one contiguous file per validation thread while packing
-//! frames into pool chunks, or one file with a memory limit. Application metadata
-//! is bounded at 16 MiB.
+//! frames into pool chunks (or one file with a memory limit), plus one merge
+//! workspace per validation thread during parallel copy validation. Application
+//! metadata is bounded at 16 MiB.
 
 use crate::chunk::{ChunkPool, RESERVE_BYTES};
 

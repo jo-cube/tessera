@@ -231,7 +231,8 @@ impl Engine {
     /// Returns the keyspace `name`, creating it if it does not exist. Names
     /// are 1 to [`MAX_KEYSPACE_NAME_LEN`] bytes of ASCII letters, digits,
     /// `_`, `.` and `-`, compared exactly. An engine holds at most 4096 live
-    /// keyspaces. A created keyspace is durable from the next checkpoint.
+    /// keyspaces. A created keyspace is durable from the next checkpoint that
+    /// starts after creation returns.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules, or when
@@ -367,7 +368,9 @@ impl Engine {
     /// Its handles, and batches naming it, then fail with
     /// [`ErrorKind::KeyspaceDropped`]; snapshots taken before keep reading
     /// it. The name can be created again, as a distinct keyspace that
-    /// handles of the dropped one do not reach. Dropping is durable from the next checkpoint.
+    /// handles of the dropped one do not reach. Dropping is durable from the
+    /// next checkpoint that starts after the drop returns (a checkpoint
+    /// already flushing keeps the keyspace at its cut).
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
@@ -782,8 +785,9 @@ impl fmt::Debug for Keyspace {
 #[non_exhaustive]
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
-    /// and indexes, retained snapshot sources, build estimates and pool
-    /// reserve. An admission budget, not a process memory figure.
+    /// and indexes, retained snapshot sources, build estimates, pool reserve
+    /// and record-cache entries. An admission budget, not a process memory
+    /// figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,

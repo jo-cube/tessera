@@ -63,9 +63,15 @@ pub enum PartitionKey {
     /// The whole key. Point writes and lookups spread across partitions;
     /// prefix and range scans merge all partitions.
     WholeKey,
-    /// A function returning the partition key's prefix length, or `None` if
-    /// the key is too short. Return the same length for any prefix containing
-    /// a complete partition key so [`Reader::prefix`] stays on one partition.
+    /// A pure function of the key returning the partition key's prefix length
+    /// (the engine hashes the key's first `n` bytes), or `None` if the key is
+    /// too short. Return the same length for any prefix containing a complete
+    /// partition key so [`Reader::prefix`] stays on one partition.
+    ///
+    /// Rules compare equal by function identity ([`std::ptr::fn_addr_eq`]).
+    /// Pass the same non-generic function each time a keyspace is opened in a
+    /// session; a different function is refused with
+    /// [`ErrorKind::InvalidInput`].
     Custom(fn(&[u8]) -> Option<usize>),
 }
 

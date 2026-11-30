@@ -1,7 +1,9 @@
 //! Direct run ingestion builds once with placeholder sequences. Publication
 //! assigns one effective sequence to the whole batch, after draining earlier
-//! frozen cohorts and later tables sharing a batch key. Compaction materializes
-//! it; checkpoints preserve the override.
+//! frozen cohorts, flushing an active cohort whose keys fall inside the
+//! batch's `[lo, hi]` range (and any later frozen table sharing a batch key),
+//! and waiting for room in level 0. Compaction materializes the override;
+//! checkpoints preserve it.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;

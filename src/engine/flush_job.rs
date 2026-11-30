@@ -6,8 +6,8 @@ use super::*;
 /// staging that lets a flush compress without the state lock.
 ///
 /// Dropping it abandons the flush and keeps the tables frozen. Holding it
-/// blocks other flushes, including a write's that needs room, but not reads,
-/// writes that fit, or snapshots.
+/// blocks other flushes, and writers once the frozen-cohort limit is reached,
+/// but not reads, writes below that limit, or snapshots.
 pub(super) struct FlushJob<'e> {
     pub(super) engine: &'e Core,
     pub(super) _serial: LockGuard<MutexGuard<'e, ()>>,

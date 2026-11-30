@@ -30,8 +30,8 @@ large write ─▶ private runs ────────────────
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
   overhead, and its 1–5 B keyspace prefix. All partitions share one
-  `memtable_size` (default 64 MiB) rotation budget, tracked via coarse 64 KiB
-  atomic rollups.
+  `memtable_size` (default 64 MiB) rotation budget, tracked via atomic rollups
+  with step `min(64 KiB, max(1, memtable_size / (16 * K)))`.
 - **Cohort rotation and flush.** When combined active charge reaches
   `memtable_size` (or one partition fills), `rotate_all` freezes every non-empty
   partition together as one cohort in constant time (writers wait while 2 frozen
@@ -44,8 +44,10 @@ large write ─▶ private runs ────────────────
   strictly ascending keys, or any batch charged over `memtable_size` (sorted by
   operation positions, keeping the last operation per key), builds runs directly
   outside partition locks with placeholder sequences. Before publishing at one
-  overridden effective sequence, it drains earlier frozen cohorts and any active
-  or later frozen tables that share a batch key, preserving atomicity.
+  overridden effective sequence, it drains earlier frozen cohorts, freezes and
+  flushes the accepted active cohort whenever any active key falls inside the
+  batch's `[lo, hi]` key range (and drains any later frozen table sharing a
+  batch key), and waits for room below `LEVEL0_STOP`, preserving atomicity.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
   targets scaled by `level_ratio` (default 10). Level 0 opens a generation
@@ -61,7 +63,8 @@ large write ─▶ private runs ────────────────
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
   `plan_reclaim` runs eagerly (`trigger = 1`) and lets overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
-  source bytes), counting only source bytes against the byte bound. The shared
+  source bytes and the shared parallel workspace allowance), counting only
+  source bytes against the byte bound. The shared
   parallel workspace allowance is 64 MiB per configured builder, capped at
   one eighth of `memory_limit` when set; tight budgets reduce concurrency. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
@@ -93,10 +96,12 @@ allowance and reader buffer pool are shared.
   its own levels from its bottom. The compaction worker scores every keyspace
   (a keyspace at `LEVEL0_STOP` always ranks first; ties go round-robin; under
   memory pressure, highest reclaimable bytes wins).
-- **Drop and recreate.** Dropping takes the flush and compaction locks, removes
-  the keyspace from the catalog and retires its runs (live snapshots keep
-  reading them). Handles and batches carry the ID and atomic live flag, so
-  recreating the name gets a fresh ID unreachable by old handles.
+- **Drop and recreate.** Dropping takes every partition write lock and the
+  shared lock (it does not wait for flushes or compactions; each checks the
+  keyspace when publishing), removes the keyspace from the catalog and retires
+  its runs (live snapshots keep reading them). Handles and batches carry the ID
+  and atomic live flag, so recreating the name gets a fresh ID unreachable by
+  old handles.
 
 ## Runs
 
@@ -238,8 +243,10 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
 - **Single-pass building and non-bottom Bloom filters.** Two-pass segment
   buffering doubled encoding work; bottom-level filters would cost the most
   RAM where lookups usually hit.
-- **Generation cascades (trigger 8, stop 20), piecewise merges, erasure and
-  copy-forward.** Batching 8-flush generations reduces bottom-level rewrites
+- **Generation cascades (4-flush initial generation, trigger 8, stop 20),
+  piecewise merges, erasure and copy-forward.** Batching 8-flush generations
+  (4 flushes for the first generation while deeper levels are empty) reduces
+  bottom-level rewrites
   while `LEVEL0_STOP = 20` leaves room for one compacting generation, one
   accumulating and deeper steps. Piecewise L0 → bottom merges bound transient
   memory. Per-record bottom-level sequence erasure and verbatim copy-forward of

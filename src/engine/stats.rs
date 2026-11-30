@@ -42,7 +42,8 @@ pub struct EngineStats {
     pub last_seq: u64,
     /// Total memory charged to writer admission: the sum of `memtable_bytes`,
     /// `run_bytes`, `held_bytes`, `snapshot_bytes`, `pool_reserve_bytes`,
-    /// `pool_unaccounted_bytes`, `build_output_bytes` and `build_workspace_bytes`.
+    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`
+    /// and the record cache (if enabled).
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,

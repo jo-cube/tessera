@@ -111,8 +111,11 @@ capped by `(memory_limit / 4 MiB).max(1)`).
 - `PartitionKey::Until(delim)`: hash bytes before the first `delim` byte.
 - `PartitionKey::WholeKey`: hash the whole key (all scans merge every
   partition).
-- `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the returned prefix
-  length.
+- `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the key's first `n`
+  bytes when the function returns `Some(n)`. The function must be a pure
+  function of the key. Rules match by function identity (`fn_addr_eq`); pass
+  the same non-generic function each time in a session, or `keyspace_with`
+  refuses it with `ErrorKind::InvalidInput`.
 
 See [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning) for
 session rules, batch locking and scan routing.
