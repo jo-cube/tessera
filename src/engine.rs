@@ -599,7 +599,9 @@ impl Core {
             options
                 .bulk_ingest_min
                 .unwrap_or(options.memtable_size / BULK_INGEST_DIVISOR),
-            policy.with_test_policy(options.background_compaction.unwrap_or_default()),
+            options
+                .background_compaction
+                .map_or(policy, |test| policy.with_test_policy(test)),
             options.background_compaction.map(|_| worker::Signal::new()),
         );
         #[cfg(not(test))]

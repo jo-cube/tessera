@@ -40,9 +40,14 @@ impl CompactionPolicy {
     }
     #[cfg(test)]
     pub(super) fn with_test_policy(self, policy: Self) -> Self {
+        let max_workspace_bytes = if policy.max_workspace_bytes == COMPACTION_WORKSPACE_BYTES {
+            self.max_workspace_bytes
+        } else {
+            self.max_workspace_bytes.min(policy.max_workspace_bytes)
+        };
         Self {
             max_input_bytes: self.max_input_bytes.min(policy.max_input_bytes),
-            max_workspace_bytes: self.max_workspace_bytes.min(policy.max_workspace_bytes),
+            max_workspace_bytes,
             ..policy
         }
     }

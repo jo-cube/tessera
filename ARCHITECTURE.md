@@ -69,9 +69,10 @@ large write ─▶ private runs ────────────────
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0
   (rewriting isolated bottom promotions to drop filters and tombstones).
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
-  built concurrently by up to `background_threads` builders within a shared output
-  allowance; a piece that outgrows its reservation retries alone with a doubled
-  request.
+  built concurrently by up to `background_threads` builders (capped by the
+  shared workspace allowance divided by the largest piece's needed workspace,
+  down to one builder) within a shared output allowance; a piece that outgrows
+  its reservation retries alone with a doubled request.
 
 ## Keyspaces
 

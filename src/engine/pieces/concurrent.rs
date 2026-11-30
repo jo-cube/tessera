@@ -260,7 +260,18 @@ impl CompactionJob<'_> {
                 n => piece.request = n,
             }
         }
-        let workers = self.engine.background_threads.min(tasks.len()).max(1);
+        let max_piece_needed = tasks
+            .iter()
+            .map(|p| crate::run::workspace_estimate(p.inputs.iter().map(|r| r.largest_block)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let workers = self
+            .engine
+            .background_threads
+            .min(tasks.len())
+            .min(self.options.max_workspace_bytes / max_piece_needed)
+            .max(1);
         // Admit up to `workers` pieces at once by sizing the shared output
         // capacity to the sum of the `workers` largest piece allowances,
         // bounded by `memory_limit` when configured. Unpublished output stays

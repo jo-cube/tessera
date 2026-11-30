@@ -1092,3 +1092,60 @@ fn memory_limit_caps_concurrent_piece_reservations() {
         );
     }
 }
+
+#[test]
+fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
+    let limit = 512 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 1 << 20,
+        background_threads: 8,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let keys_per_run = 300u16;
+    let total_keys = keys_per_run * 6;
+    let runs: Vec<_> = (0..6u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 512]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for key in 0..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 600]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(1, Ordering::Relaxed);
+    let allowance = CompactionPolicy::for_threads(Some(limit), 8).max_workspace_bytes;
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    let peak_workspace = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
+    assert!(
+        peak_workspace <= allowance,
+        "peak workspace {peak_workspace} exceeded allowance {allowance}"
+    );
+    let peak_active = engine.core.resources.peak_active.load(Ordering::Relaxed);
+    assert!(
+        peak_active <= 2,
+        "peak active pieces {peak_active} exceeded workspace-capped workers"
+    );
+}

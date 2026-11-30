@@ -49,6 +49,8 @@ pub(super) struct Progress {
     pub(super) peak_reserved: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) peak_active: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) peak_workspace: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "diagnostics")]
     pub(super) piece_retries: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -155,6 +157,9 @@ impl Progress {
         let mut estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
         estimates.output = estimates.output.saturating_add(output);
         estimates.workspace = estimates.workspace.saturating_add(workspace);
+        #[cfg(test)]
+        self.peak_workspace
+            .fetch_max(estimates.workspace, Ordering::Relaxed);
         BuildCharge {
             progress: self,
             output,
