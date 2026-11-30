@@ -996,3 +996,97 @@ fn parallel_workspace_scales_with_workers_within_the_memory_budget() {
         usize::MAX
     );
 }
+
+#[test]
+fn cascade_after_reclaim_keeps_newer_value_and_tombstone_above_skipped_l0_run() {
+    for delete in [false, true] {
+        let engine = Engine::in_memory(Options {
+            memtable_size: 1 << 20,
+            target_run_len: 1 << 20,
+            ..options()
+        })
+        .unwrap();
+        engine.set_split_flushes(false);
+        for index in 0..200 {
+            engine.ks().put(&key(index), &value(index)).unwrap();
+        }
+        engine.flush().unwrap();
+        let eager = CompactionPolicy {
+            max_overlap: 1,
+            ..compaction()
+        };
+        settle_with(&engine, eager, &mut Steps::default());
+
+        // T1: overlaps k0.
+        engine.ks().put(&key(0), b"t1").unwrap();
+        engine.flush().unwrap();
+        // T2, T3: disjoint from k0, so reclaim leaves them in level 0 and the
+        // next cascade opens a 2-ticket generation over them.
+        engine.ks().put(&key(150), b"t2").unwrap();
+        engine.flush().unwrap();
+        engine.ks().put(&key(160), b"t3").unwrap();
+        engine.flush().unwrap();
+        // T4: wide run overlapping k0 with an older value; too large for the
+        // reclaim input byte budget below.
+        engine.ks().put(&key(0), b"old").unwrap();
+        for index in 1..200 {
+            engine.ks().put(&key(index), &value(1_000 + index)).unwrap();
+        }
+        engine.flush().unwrap();
+        // T5: newer update or tombstone for k0, small enough to join T1.
+        if delete {
+            engine.ks().delete(&key(0)).unwrap();
+        } else {
+            engine.ks().put(&key(0), b"new").unwrap();
+        }
+        engine.flush().unwrap();
+
+        let budget = {
+            let state = engine.core.read_state();
+            let runs = state.only().levels.runs();
+            assert_eq!(runs[0].len(), 5);
+            assert_eq!(runs[1].len(), 1);
+            let bytes = |r: &SharedRun| r.run.stored_len() + r.run.held_bytes();
+            assert!(bytes(&runs[0][3]) > bytes(&runs[0][4]));
+            bytes(&runs[0][0]) + bytes(&runs[0][4])
+        };
+
+        let report = engine
+            .core
+            .compact(
+                CompactionPolicy {
+                    reclaim: true,
+                    max_overlap: 1,
+                    max_input_bytes: budget,
+                    ..compaction()
+                },
+                &mut MergeWorkspace::new(),
+            )
+            .unwrap()
+            .unwrap();
+        // T1 + T5 + the bottom level-1 run (skipping T4).
+        assert_eq!(report.inputs, 3);
+
+        let expected = (!delete).then(|| b"new".to_vec());
+        assert_eq!(get(&engine, &key(0)), expected);
+
+        let cascade = CompactionPolicy {
+            max_overlap: 2,
+            ..compaction()
+        };
+        // First cascade merges T2 + T3 into level 1 while T4 is still in level 0.
+        engine
+            .core
+            .compact(cascade, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            get(&engine, &key(0)),
+            expected,
+            "delete={delete} mid-cascade"
+        );
+
+        settle_with(&engine, cascade, &mut Steps::default());
+        assert_eq!(get(&engine, &key(0)), expected, "delete={delete} settled");
+    }
+}

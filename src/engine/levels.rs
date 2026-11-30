@@ -718,21 +718,19 @@ impl Levels {
     }
 
     /// The published runs outside `inputs` whose ranges share a key with
-    /// `lo..=hi`: level-0 runs up to `max_l0_flush` (all if `None`), plus every
-    /// deeper level by search.
+    /// `lo..=hi`: level-0 runs that may hold a record at or below `max_seq`
+    /// (all if `None`), plus every deeper level by search.
     pub(super) fn others(
         &self,
         inputs: &[SharedRun],
         lo: &[u8],
         hi: &[u8],
-        max_l0_flush: Option<u64>,
+        max_seq: Option<u64>,
     ) -> Vec<SharedRun> {
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
         let level0 = self.levels[0]
             .iter()
-            .zip(&self.flushes)
-            .filter(|&(_, &tag)| max_l0_flush.is_none_or(|cutoff| tag <= cutoff))
-            .map(|(run, _)| run)
+            .filter(|run| max_seq.is_none_or(|newest| run.run.min_seq() <= newest))
             .filter(|run| min_of(run) <= hi && lo <= max_of(run));
         let deeper = self.levels[1..]
             .iter()
@@ -1084,8 +1082,10 @@ impl Levels {
         if level == 0 {
             // Other level-0 runs overlapping the job join it, oldest first,
             // with the level-1 runs they add, while it fits: reads go by
-            // sequence, so any subset of level 0 is correct, and each
-            // level-1 range is rewritten once for all the flushes over it.
+            // sequence and `others` filters level 0 by sequence rather than
+            // flush tag, so skipping an older overlapping run stays sound for
+            // later cascades, and each level-1 range is rewritten once for
+            // all the flushes over it.
             let mut changed = true;
             while changed {
                 changed = false;

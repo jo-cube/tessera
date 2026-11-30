@@ -325,9 +325,11 @@ impl<'e> CompactionJob<'e> {
 
     /// Merges the inputs without the state lock.
     ///
-    /// A tombstone is kept if any other run overlapping the inputs has a key
-    /// range covering its key, since that run may hold an older value; runs
-    /// published later come from flushes and hold only newer updates. On an
+    /// A tombstone is kept if any run in `self.others` (overlapping runs
+    /// outside `inputs` that may hold a record at or below the inputs'
+    /// newest sequence) has a key range covering its key, since that run may
+    /// hold an older value; runs with strictly newer sequences, and flushes
+    /// published while the merge builds, hold only newer updates. On an
     /// error nothing is built and the engine is unchanged.
     pub(super) fn build(
         self,

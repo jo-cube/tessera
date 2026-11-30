@@ -1773,7 +1773,7 @@ impl Core {
         let space = state.space_mut(keyspace);
         let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
-        let others = Self::others(space, &inputs, cutoff);
+        let others = Self::others(space, &inputs);
         // Output into the bottom level erases the sequences no unselected
         // run can contest; `build` decides record by record. Snapshots and
         // checkpoints keep the directories, and so the runs, they started from.
@@ -1833,16 +1833,17 @@ impl Core {
         }
     }
 
-    /// The runs of `space` outside `inputs` that overlap their span, for
-    /// the tombstone rule.
-    fn others(space: &KeyspaceState, inputs: &[SharedRun], cutoff: Option<u64>) -> Vec<SharedRun> {
+    /// The runs of `space` outside `inputs` that overlap their span and may
+    /// hold records as old as any input's, for the tombstone and erasure rules.
+    fn others(space: &KeyspaceState, inputs: &[SharedRun]) -> Vec<SharedRun> {
         let ranges = inputs
             .iter()
             .map(|run| run.run.key_range().expect(NOT_EMPTY));
         let min = ranges.clone().map(|range| range.min).min();
         let max = ranges.map(|range| range.max).max();
+        let newest = inputs.iter().map(|run| run.run.max_seq()).max();
         match (min, max) {
-            (Some(min), Some(max)) => space.levels.others(inputs, min, max, cutoff),
+            (Some(min), Some(max)) => space.levels.others(inputs, min, max, newest),
             _ => Vec::new(),
         }
     }
@@ -1871,7 +1872,7 @@ impl Core {
             .filter_map(|run| space.levels.level_of(run))
             .max()
             .unwrap_or(0);
-        let others = Self::others(space, &inputs, None);
+        let others = Self::others(space, &inputs);
         let estimated_run_bytes = space
             .levels
             .segment(&options.fit(self.target_run_len, self.level0_stop()), None);

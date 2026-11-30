@@ -478,8 +478,11 @@ mod compaction {
             .collect();
         let (mut compactions, mut incomplete, mut dropped_tombstones) = (0, 0, 0);
         let (mut snapshots, mut outlived) = (0, 0);
-        // Jobs into the bottom level that an unselected run may contest.
+        // Jobs into the bottom level that an unselected run may contest, and
+        // reclaim compactions (which can leave older level-0 runs behind before
+        // a later cascade).
         let mut contested = 0;
+        let mut reclaimed = 0;
 
         // Then a few seeds again with a background worker compacting beside the
         // staged manual compactions. Counts come from the manual seeds only.
@@ -542,17 +545,29 @@ mod compaction {
                         engine.flush().unwrap();
                     }
                     _ => {
+                        let reclaim = rng.below(5) == 0;
                         let options = CompactionPolicy {
                             max_inputs: 2 + rng.below(4),
                             max_overlap: 1 + rng.below(3),
+                            max_input_bytes: if reclaim && rng.below(2) == 0 {
+                                1 + rng.below(2 << 10)
+                            } else {
+                                CompactionPolicy::default().max_input_bytes
+                            },
+                            reclaim,
                             ..CompactionPolicy::default()
                         };
                         stage = match stage {
                             Stage::Idle => {
                                 match engine.core.begin_compaction(options, None).unwrap() {
                                     Some(Begun::Job(job)) => {
-                                        if !background && !job.seq_floors().is_empty() {
-                                            contested += 1;
+                                        if !background {
+                                            if !job.seq_floors().is_empty() {
+                                                contested += 1;
+                                            }
+                                            if reclaim {
+                                                reclaimed += 1;
+                                            }
                                         }
                                         Stage::Begun(*job)
                                     }
@@ -665,5 +680,6 @@ mod compaction {
         assert!(incomplete > 50, "{incomplete}");
         assert!(dropped_tombstones > 50, "{dropped_tombstones}");
         assert!(contested > 15, "{contested}");
+        assert!(reclaimed > 20, "{reclaimed}");
     }
 }
