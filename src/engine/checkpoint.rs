@@ -1783,13 +1783,20 @@ mod tests {
         let ceiling = engine.engine_stats().last_seq;
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (image_tx, image_rx) = std::sync::mpsc::channel();
         let checkpoint_engine = Arc::clone(&engine);
         let checkpoint_dir = dir.clone();
         let checkpoint = std::thread::spawn(move || {
+            let stats_engine = Arc::clone(&checkpoint_engine);
             AFTER_ROTATION.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     ready_tx.send(()).unwrap();
                     resume_rx.recv().unwrap();
+                }))
+            });
+            AFTER_IMAGE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    image_tx.send(stats_engine.engine_stats()).unwrap();
                 }))
             });
             checkpoint_engine.checkpoint_to(&checkpoint_dir)
@@ -1807,6 +1814,7 @@ mod tests {
         );
         assert!(engine.engine_stats().retained_run_bytes > 0);
         resume_tx.send(()).unwrap();
+        let at_image = image_rx.recv().unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
         assert_eq!(engine.keyspaces(), ["kept"]);
@@ -1815,13 +1823,32 @@ mod tests {
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();
-        let groups: Vec<_> = recovered.core.read_shared().keyspaces[&r_doomed.id()]
-            .levels
-            .checkpoint_runs()
-            .into_iter()
-            .map(|(level, flush, _)| (level, flush))
-            .collect();
+        let (groups, doomed_stored, doomed_held) = {
+            let shared = recovered.core.read_shared();
+            let space = &shared.keyspaces[&r_doomed.id()];
+            let groups: Vec<_> = space
+                .levels
+                .checkpoint_runs()
+                .into_iter()
+                .map(|(level, flush, _)| (level, flush))
+                .collect();
+            let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
+            let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
+            (groups, stored, held)
+        };
         assert_eq!(groups, [(0, 0), (0, 1), (0, 2)]);
+        assert!(
+            at_image.retained_run_bytes >= doomed_stored,
+            "kept runs of dropped keyspace uncharged: retained {} < stored {}",
+            at_image.retained_run_bytes,
+            doomed_stored
+        );
+        assert!(
+            at_image.retained_bytes >= doomed_stored + doomed_held,
+            "kept runs + held of dropped keyspace uncharged: retained {} < {}",
+            at_image.retained_bytes,
+            doomed_stored + doomed_held
+        );
         drop(r_doomed);
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();

@@ -250,6 +250,9 @@ impl<'e> BuiltFlush<'e> {
                 published_ids.push(keyspace);
                 flush
             });
+            if flush.is_none() {
+                shared.retire_runs(keyspace, &runs);
+            }
             if keep {
                 kept.push(Kept {
                     keyspace,
