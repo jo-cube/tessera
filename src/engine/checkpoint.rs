@@ -1743,6 +1743,79 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A checkpoint at the frozen-cohort limit flushes once and then freezes
+    /// its own cohort, even if a writer tries to rotate after that flush.
+    #[test]
+    fn a_checkpoint_at_the_frozen_limit_finishes_while_writers_rotate() {
+        const BOUND: usize = 8;
+        let dir = scratch("frozen-limit-race");
+        let engine = Arc::new(
+            Engine::in_memory(Options {
+                max_frozen_memtables: 1,
+                ..manual()
+            })
+            .unwrap(),
+        );
+        engine.ks().put(b"a", b"base").unwrap();
+        drop(engine.core.begin_flush().unwrap());
+        engine.ks().put(b"b", b"checkpointed").unwrap();
+        let expected = state(&engine);
+        let ceiling = engine.engine_stats().last_seq;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_engine = Arc::clone(&engine);
+        // Rotates and writes again on each command, as a writer blocked at
+        // the frozen limit would right after a flush.
+        let writer = std::thread::spawn(move || {
+            for (n, ()) in command_rx.into_iter().enumerate() {
+                writer_engine.core.rotate_all(None, 0, true, true);
+                writer_engine.ks().put(&n.to_be_bytes(), b"w").unwrap();
+                // The hook may be gone once the checkpoint has finished.
+                let _ = done_tx.send(());
+            }
+        });
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&rounds);
+        let hook_engine = Arc::clone(&engine);
+        let checkpoint_engine = Arc::clone(&engine);
+        let checkpoint_dir = dir.clone();
+        let checkpoint = std::thread::spawn(move || {
+            AT_FROZEN_LIMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if counted.fetch_add(1, Ordering::SeqCst) >= BOUND {
+                        return;
+                    }
+                    let waits = hook_engine.core.flush_waits.load(Ordering::SeqCst);
+                    command_tx.send(()).unwrap();
+                    // The writer either rotates and writes, or waits.
+                    crate::test_support::wait_until(|| {
+                        done_rx.try_recv().is_ok()
+                            || hook_engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                    });
+                }));
+            });
+            let report = checkpoint_engine.checkpoint_to(&checkpoint_dir);
+            AT_FROZEN_LIMIT.with(|hook| drop(hook.borrow_mut().take()));
+            report
+        });
+        let report = checkpoint.join().unwrap().unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            rounds.load(Ordering::SeqCst),
+            1,
+            "flushes at the frozen limit"
+        );
+        assert_eq!(report.last_seq, ceiling);
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(state(&recovered), expected);
+        recovered.close().unwrap();
+        assert_eq!(
+            engine.ks().get(&0usize.to_be_bytes()).unwrap().as_deref(),
+            Some(&b"w"[..])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_drop_during_the_checkpoint_flush_keeps_the_keyspace_at_the_cut() {
         let dir = scratch("drop-during-checkpoint-flush");

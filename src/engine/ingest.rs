@@ -205,7 +205,7 @@ impl Core {
             drop(guards);
             let mut all = self.write_all_partitions();
             let froze = self.rotation_epoch() == accepted_epoch
-                && self.frozen_cohorts.load(Ordering::Acquire) < self.max_frozen_memtables
+                && !self.frozen_full()
                 && self.freeze_cohort(&mut all, false);
             let epoch = self.rotation_epoch();
             drop(all);

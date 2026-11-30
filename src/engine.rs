@@ -484,6 +484,9 @@ struct Core {
     active_charge_step: usize,
     /// Frozen cohorts awaiting flush across all partitions.
     frozen_cohorts: AtomicUsize,
+    /// Set while a checkpoint that found the frozen-cohort limit holds the
+    /// next free slot for its own cohort; see [`Core::frozen_full`].
+    checkpoint_slot: AtomicBool,
     /// Monotonic cohort rotation counter; lets racing writers skip duplicate rotations.
     rotations: AtomicU64,
     shared: RwLock<SharedState>,
@@ -640,6 +643,7 @@ impl Core {
             timing_rotations: AtomicU64::new(0),
             active_charge_step,
             frozen_cohorts: AtomicUsize::new(0),
+            checkpoint_slot: AtomicBool::new(false),
             rotations: AtomicU64::new(0),
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
@@ -842,6 +846,15 @@ impl Core {
         self.level0_stop.load(Ordering::Relaxed)
     }
 
+    /// Whether writers must wait for a flush before freezing another cohort.
+    /// A checkpoint holding a slot counts as one more frozen cohort, so that
+    /// writers cannot take the slot its flush freed and keep it from finishing.
+    /// Read under every partition's write lock, where the slot is also taken.
+    fn frozen_full(&self) -> bool {
+        let reserved = usize::from(self.checkpoint_slot.load(Ordering::Acquire));
+        self.frozen_cohorts.load(Ordering::Acquire) + reserved >= self.max_frozen_memtables
+    }
+
     fn level0_full(&self) -> bool {
         self.level0_flushes.load(Ordering::Acquire) >= self.level0_stop()
     }
@@ -1039,7 +1052,7 @@ impl Core {
             if !force && total_active.saturating_add(need) <= self.memtable_budget {
                 return;
             }
-            if self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables {
+            if self.frozen_full() {
                 let progress = self.flush_signal.lock();
                 if self.flush_signal.failed(&progress) {
                     drop(progress);

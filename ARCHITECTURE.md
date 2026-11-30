@@ -168,7 +168,9 @@ progress.
 ## Checkpoints
 
 A checkpoint pins one structural snapshot at a cohort rotation, flushes those
-tables with the normal builder and writes outside partition locks. Each run is
+tables with the normal builder and writes outside partition locks. At the
+frozen-cohort limit it first flushes one cohort and holds the freed slot, so
+writers cannot rotate into it and the rotation follows after one flush. Each run is
 written once under a stable `u128` ID (exact run bytes + Bloom words + CRC-32)
 and reused by later checkpoints. Commit protocol: sync new run files, `runs/`,
 `MANIFEST`, generation directory and parent; write and sync `CURRENT.tmp`,
