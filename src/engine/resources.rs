@@ -400,6 +400,13 @@ impl Core {
             self.wait_for_level0_unlocked();
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
+            #[cfg(test)]
+            {
+                let hook = self.after_admit_trim.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let (usage, any_active, any_frozen, pending_flush) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
@@ -416,12 +423,16 @@ impl Core {
                     pending_flush,
                 )
             };
-            if usage.used - self.shed_records(usage.used, soft) < limit {
+            // Cleanup can return chunks to the free reserve after the trim
+            // above. That reserve is freed on demand, so it never counts
+            // against the writer, and every pass below either returns,
+            // rotates, or waits on a signal.
+            let held = usage.used.saturating_sub(usage.pool_reserve);
+            if held - self.shed_records(held, soft) < limit {
+                if usage.used >= limit {
+                    self.chunks.trim();
+                }
                 return Ok(());
-            }
-            // Cleanup can return chunks after the trim above.
-            if usage.pool_reserve != 0 {
-                continue;
             }
             if any_active {
                 self.rotate_all(None, 0, true, true);
@@ -656,6 +667,31 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(1));
         assert_eq!(engine.engine_stats().last_seq, before);
         assert_eq!(engine.write_seq(&WriteBatch::new()), Ok(before));
+    }
+
+    /// Chunks returned to the free reserve while a writer is over the limit
+    /// do not send it round its admission loop without waiting.
+    #[test]
+    fn chunks_returned_during_admission_do_not_restart_it() {
+        const BOUND: usize = 64;
+        let core = fixture(1);
+        settle(&core);
+        let limit = core.stats().used;
+        let pool = core.chunks.clone();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&passes);
+        // Each pass returns one chunk after the trim, as a concurrent cleanup
+        // would. Past the bound it stops, so a restarting loop ends and fails.
+        *core.after_admit_trim.lock().unwrap() = Some(Arc::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) < BOUND {
+                drop(pool.take());
+            }
+        }));
+        let engine = start(core, limit);
+        let error = engine.ks().put(b"new", b"value").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+        let passes = passes.load(Ordering::SeqCst);
+        assert!(passes <= 2, "admission restarted {passes} times");
     }
 
     #[test]

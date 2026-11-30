@@ -569,6 +569,9 @@ struct Core {
     after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_combine: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs on each pass of a writer's admission loop, after the pool trim.
+    #[cfg(test)]
+    after_admit_trim: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -709,6 +712,8 @@ impl Core {
             after_ingest_build: Mutex::new(None),
             #[cfg(test)]
             before_combine: Mutex::new(None),
+            #[cfg(test)]
+            after_admit_trim: Mutex::new(None),
             #[cfg(test)]
             after_multi_batch_partition: Mutex::new(None),
             #[cfg(test)]
