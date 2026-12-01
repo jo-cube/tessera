@@ -179,7 +179,9 @@ impl From<ConfigError> for Error {
 
 impl From<UpdateError> for Error {
     fn from(error: UpdateError) -> Self {
-        let kind = match error {
+        let kind = match &error {
+            UpdateError::Compaction(CompactionError::OutputLimit { .. }) => ErrorKind::MemoryLimit,
+            UpdateError::Compaction(_) => ErrorKind::Corruption,
             UpdateError::Rejected(_) => ErrorKind::InvalidInput,
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,

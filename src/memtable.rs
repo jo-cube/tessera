@@ -455,9 +455,9 @@ struct Admitted<'v> {
 }
 
 impl Table {
-    fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool) -> Self {
+    fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
         Self {
-            arena: Arena::new(pool),
+            arena: Arena::with_slot(pool, slot),
             root: Arc::new(Node::Leaf(Leaf { slots: Vec::new() })),
             depth: 1,
             len: 0,
@@ -521,6 +521,16 @@ impl Table {
     }
 
     fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
+        self.write_with(key, value, Some(seq), || seq).map(|_| ())
+    }
+
+    fn write_with(
+        &mut self,
+        key: Key<'_>,
+        value: Value<'_>,
+        check_seq: Option<u64>,
+        alloc_seq: impl FnOnce() -> u64,
+    ) -> Result<u64, TableError> {
         let bytes = match value {
             Value::Bytes(bytes) => Some(bytes),
             Value::Tombstone => None,
@@ -533,7 +543,9 @@ impl Table {
         if value_len > MAX_VALUE_LEN {
             return Err(TableError::ValueTooLong { len: value_len });
         }
-        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
+        if let Some(seq) = check_seq
+            && let Some(last) = self.last_seq.filter(|&last| seq <= last)
+        {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
         // Both lengths are within the limits above, so this cannot overflow.
@@ -552,6 +564,10 @@ impl Table {
         if self.views.is_empty() && Arc::get_mut(&mut self.family).is_some() {
             let used = self.arena.used() + self.len * ENTRY_OVERHEAD;
             if charge <= self.budget.saturating_sub(used) {
+                let seq = alloc_seq();
+                if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
+                    return Err(TableError::SequenceNotIncreasing { seq, last });
+                }
                 let (released, split) =
                     insert_unique(&mut self.root, key, seq, bytes, true, &mut self.arena);
                 if let Some((separator, right)) = split {
@@ -571,12 +587,16 @@ impl Table {
                     }
                 }
                 self.last_seq = Some(seq);
-                return Ok(());
+                return Ok(seq);
             }
         }
         let admitted = self.admit_checked(key, bytes, value_len, charge)?;
+        let seq = alloc_seq();
+        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
+            return Err(TableError::SequenceNotIncreasing { seq, last });
+        }
         self.insert(key, seq, admitted);
-        Ok(())
+        Ok(seq)
     }
 
     fn insert(&mut self, key: Key<'_>, seq: u64, admitted: Admitted<'_>) {
@@ -830,8 +850,18 @@ impl Memtable {
         Self::in_pool(budget, after, &ChunkPool::new(0))
     }
 
+    #[cfg(test)]
     pub(crate) fn in_pool(budget: usize, after: Option<u64>, pool: &ChunkPool) -> Self {
-        Self(Table::new(budget, after, pool))
+        Self::in_pool_slot(budget, after, pool, 0)
+    }
+
+    pub(crate) fn in_pool_slot(
+        budget: usize,
+        after: Option<u64>,
+        pool: &ChunkPool,
+        slot: usize,
+    ) -> Self {
+        Self(Table::new(budget, after, pool, slot))
     }
 
     /// Sets `key` to `value` at sequence number `seq`.
@@ -860,6 +890,17 @@ impl Memtable {
         value: Value<'_>,
     ) -> Result<(), TableError> {
         self.0.write(key, seq, value)
+    }
+
+    /// As [`write`](Self::write), allocating the sequence only after room is
+    /// confirmed so a budget refusal consumes no sequence number.
+    pub(crate) fn write_with(
+        &mut self,
+        key: Key<'_>,
+        value: Value<'_>,
+        alloc_seq: impl FnOnce() -> u64,
+    ) -> Result<u64, TableError> {
+        self.0.write_with(key, value, None, alloc_seq)
     }
 
     /// Returns the latest update of `key`, which may be a tombstone, or `None`
@@ -1119,6 +1160,43 @@ fn locate<'k>(
     Some((at, rest))
 }
 
+/// Min-heap entry for k-way flush merging: smallest key first, newest table wins ties.
+struct HeapEntry<'a>(Record<'a>, usize);
+
+impl PartialEq for HeapEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0.key == other.0.key
+    }
+}
+impl Eq for HeapEntry<'_> {}
+impl Ord for HeapEntry<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .key
+            .cmp(self.0.key)
+            .then_with(|| self.1.cmp(&other.1))
+    }
+}
+impl PartialOrd for HeapEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn pop_and_advance<'a>(
+    heap: &mut std::collections::BinaryHeap<HeapEntry<'a>>,
+    iters: &mut [Records<'a>],
+) -> Option<Record<'a>> {
+    let mut top = heap.peek_mut()?;
+    let HeapEntry(record, table) = *top;
+    match iters[table].next() {
+        Some(next) => *top = HeapEntry(next, table),
+        None => drop(std::collections::binary_heap::PeekMut::pop(top)),
+    }
+    Some(record)
+}
+
 /// Builds runs from several frozen tables as if they were one, a separate
 /// set for each of `spaces`, splitting them as [`FrozenMemtable::flush_with`]
 /// does and at each space's cuts. `tables` is ordered oldest first, and
@@ -1164,7 +1242,13 @@ pub(crate) fn flush_merged(
         }
         rests
     };
-    let mut heads: Vec<_> = tables.iter().map(|table| table.iter().peekable()).collect();
+    let mut iters: Vec<_> = tables.iter().map(|table| table.iter()).collect();
+    let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
+    for (table, iter) in iters.iter_mut().enumerate() {
+        if let Some(record) = iter.next() {
+            heap.push(HeapEntry(record, table));
+        }
+    }
     let mut current = None;
     // The space being built, its next cut, the input in the run being
     // built, in the piece being built and still to come, and the runs
@@ -1172,25 +1256,12 @@ pub(crate) fn flush_merged(
     let mut space = None::<usize>;
     let (mut next_cut, mut input, mut piece, mut rest, mut pieces) = (0, 0, 0, 0, 1);
     let mut builder = None::<RunBuilder>;
-    loop {
-        // The smallest key, and among tables holding it the newest.
-        let mut newest: Option<(usize, &[u8])> = None;
-        for (at, head) in heads.iter_mut().enumerate() {
-            if let Some(record) = head.peek()
-                && newest.is_none_or(|(_, smallest)| record.key <= smallest)
-            {
-                newest = Some((at, record.key));
-            }
-        }
-        let Some((winner, stored)) = newest else {
-            break;
-        };
-        let record = heads[winner].next().expect("the winner has a head");
+    while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
+        let stored = record.key;
         let located = locate(spaces, &mut current, stored);
-        for head in &mut heads {
-            if let Some(older) = head.next_if(|other| other.key == stored)
-                && let Some((at, key)) = located
-            {
+        while heap.peek().is_some_and(|other| other.0.key == stored) {
+            let older = pop_and_advance(&mut heap, &mut iters).expect("peeked entry");
+            if let Some((at, key)) = located {
                 out[at].logical += crate::run::input_len(key, older.value);
             }
         }

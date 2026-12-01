@@ -9,6 +9,8 @@ struct Piece {
     index: usize,
     inputs: Vec<SharedRun>,
     request: usize,
+    #[cfg(feature = "diagnostics")]
+    waited: bool,
 }
 struct Queue {
     pending: VecDeque<Piece>,
@@ -19,6 +21,20 @@ struct Queue {
     report: CompactionReport,
     completed: usize,
     peak_output: usize,
+    #[cfg(any(test, feature = "diagnostics"))]
+    peak_reserved: usize,
+    #[cfg(any(test, feature = "diagnostics"))]
+    peak_running: usize,
+    #[cfg(feature = "diagnostics")]
+    waited_pieces: usize,
+    #[cfg(feature = "diagnostics")]
+    take_wait_ns: u64,
+    #[cfg(feature = "diagnostics")]
+    piece_build_ns: u64,
+    #[cfg(feature = "diagnostics")]
+    thread_busy_ns: u64,
+    #[cfg(feature = "diagnostics")]
+    retries: usize,
 }
 struct Pipeline {
     queue: Mutex<Queue>,
@@ -60,8 +76,16 @@ impl Pipeline {
     }
     fn take(&self) -> Option<(Piece, Lease<'_>)> {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(feature = "diagnostics")]
+        let mut wait_started: Option<std::time::Instant> = None;
         loop {
             if queue.stopped || queue.pending.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                if let Some(started) = wait_started {
+                    queue.take_wait_ns = queue.take_wait_ns.saturating_add(
+                        started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                    );
+                }
                 return None;
             }
             let request = queue.pending[0].request;
@@ -70,11 +94,32 @@ impl Pipeline {
                 let piece = queue.pending.pop_front().unwrap();
                 queue.reserved += piece.request;
                 queue.running += 1;
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    queue.peak_reserved = queue.peak_reserved.max(queue.reserved);
+                    queue.peak_running = queue.peak_running.max(queue.running);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    if piece.waited {
+                        queue.waited_pieces += 1;
+                    }
+                    if let Some(started) = wait_started {
+                        queue.take_wait_ns = queue.take_wait_ns.saturating_add(
+                            started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                        );
+                    }
+                }
                 let lease = Lease {
                     pipeline: self,
                     bytes: piece.request,
                 };
                 return Some((piece, lease));
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                queue.pending[0].waited = true;
+                wait_started.get_or_insert_with(std::time::Instant::now);
             }
             queue = self
                 .changed
@@ -86,6 +131,8 @@ impl Pipeline {
 
 impl CompactionJob<'_> {
     pub(super) fn execute_concurrent(mut self) -> Result<CompactionReport, CompactionError> {
+        #[cfg(feature = "diagnostics")]
+        let job_started = std::time::Instant::now();
         let mut report = self.begin_report();
         let bottom_bytes: usize = self.inputs[self.source_count..]
             .iter()
@@ -103,7 +150,8 @@ impl CompactionJob<'_> {
         let forced = self.engine.piece_output_budget.load(Relaxed);
         #[cfg(test)]
         let output_budget = if forced == 0 { output_budget } else { forced };
-        let capacity = output_budget.saturating_mul(self.engine.background_threads);
+        #[cfg(test)]
+        let forced_capacity = output_budget.saturating_mul(self.engine.background_threads);
         let sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
         let mut bottom: VecDeque<_> = std::mem::take(&mut self.inputs).into();
         let mut groups: Vec<Vec<SharedRun>> = Vec::new();
@@ -111,11 +159,10 @@ impl CompactionJob<'_> {
             let mut bytes = 0usize;
             let mut group = Vec::new();
             while let Some(next) = bottom.front() {
-                let size = next.run.stored_len();
-                if !group.is_empty() && bytes.saturating_add(size) > bottom_budget {
+                if !group.is_empty() && bytes >= bottom_budget {
                     break;
                 }
-                bytes = bytes.saturating_add(size);
+                bytes = bytes.saturating_add(next.run.stored_len());
                 group.push(bottom.pop_front().unwrap());
             }
             groups.push(group);
@@ -125,6 +172,11 @@ impl CompactionJob<'_> {
             .skip(1)
             .map(|g| g[0].run.key_range().unwrap().min.to_vec())
             .collect();
+        #[cfg(test)]
+        self.trace_cuts
+            .lock()
+            .unwrap()
+            .extend(starts.iter().cloned());
         let mut tasks: Vec<_> = groups
             .into_iter()
             .enumerate()
@@ -132,8 +184,13 @@ impl CompactionJob<'_> {
                 index,
                 inputs,
                 request: 0,
+                #[cfg(feature = "diagnostics")]
+                waited: false,
             })
             .collect();
+        if self.dropped() {
+            return Ok(report);
+        }
         let mut split = Vec::with_capacity(sources.len());
         let workspace_charge = self.read_charge(&sources);
         let mut workspace = crate::run::ReadWorkspace::new();
@@ -157,8 +214,10 @@ impl CompactionJob<'_> {
         // Metadata-only publication partitions each source exactly once, so
         // every piece owns its own directory entries and can finish in any order.
         {
-            let mut state = self.engine.write_state();
-            let space = state.space_mut(self.keyspace);
+            let mut state = self.engine.write_shared();
+            let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+                return Ok(report);
+            };
             space
                 .levels
                 .split_sources(&split)
@@ -169,7 +228,11 @@ impl CompactionJob<'_> {
             space
                 .runs
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
-            state.published([self.keyspace]);
+            state.published(
+                [self.keyspace],
+                &self.engine.level0_flushes,
+                &self.engine.dir_version,
+            );
         }
         drop(split);
         drop(starts);
@@ -189,7 +252,7 @@ impl CompactionJob<'_> {
                 .max(output_budget);
             #[cfg(test)]
             if forced != 0 {
-                piece.request = piece.request.min(capacity);
+                piece.request = piece.request.min(forced_capacity);
             }
             #[cfg(test)]
             match self.engine.piece_request.load(Relaxed) {
@@ -197,7 +260,39 @@ impl CompactionJob<'_> {
                 n => piece.request = n,
             }
         }
-        let workers = self.engine.background_threads.min(tasks.len()).max(1);
+        let max_piece_needed = tasks
+            .iter()
+            .map(|p| crate::run::workspace_estimate(p.inputs.iter().map(|r| r.largest_block)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let workers = self
+            .engine
+            .background_threads
+            .min(tasks.len())
+            .min(self.options.max_workspace_bytes / max_piece_needed)
+            .max(1);
+        // Admit up to `workers` pieces at once by sizing the shared output
+        // capacity to the sum of the `workers` largest piece allowances,
+        // bounded by `memory_limit` when configured. Unpublished output stays
+        // within `capacity` because each running piece is capped by its
+        // `OutputBudget` and charged through `resources`.
+        let mut requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
+        requests.sort_unstable_by(|a, b| b.cmp(a));
+        let sum = requests[..workers]
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .max(output_budget.saturating_mul(workers));
+        let capacity = self.engine.memory_limit.map_or(sum, |limit| sum.min(limit));
+        #[cfg(test)]
+        let capacity = if forced != 0 {
+            forced_capacity
+        } else {
+            capacity
+        };
+        #[cfg(feature = "diagnostics")]
+        let initial_requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
         let pipeline = Pipeline {
             queue: Mutex::new(Queue {
                 pending: tasks.into(),
@@ -208,6 +303,20 @@ impl CompactionJob<'_> {
                 report,
                 completed: 0,
                 peak_output: 0,
+                #[cfg(any(test, feature = "diagnostics"))]
+                peak_reserved: 0,
+                #[cfg(any(test, feature = "diagnostics"))]
+                peak_running: 0,
+                #[cfg(feature = "diagnostics")]
+                waited_pieces: 0,
+                #[cfg(feature = "diagnostics")]
+                take_wait_ns: 0,
+                #[cfg(feature = "diagnostics")]
+                piece_build_ns: 0,
+                #[cfg(feature = "diagnostics")]
+                thread_busy_ns: 0,
+                #[cfg(feature = "diagnostics")]
+                retries: 0,
             }),
             changed: Condvar::new(),
             capacity,
@@ -237,17 +346,58 @@ impl CompactionJob<'_> {
             .queue
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self.engine
+                .resources
+                .peak_reserved
+                .fetch_max(queue.peak_reserved, Relaxed);
+            self.engine
+                .resources
+                .peak_active
+                .fetch_max(queue.peak_running, Relaxed);
+        }
         if let Some(error) = queue.error {
             return Err(error);
         }
         report = queue.report;
         #[cfg(feature = "diagnostics")]
-        diagnostics::bottom_job(
-            queue.completed,
-            bottom_bytes,
-            report.output_bytes,
-            queue.peak_output,
-        );
+        {
+            let wall_ns = job_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            self.engine
+                .resources
+                .merge_busy_ns
+                .fetch_add(wall_ns, Relaxed);
+            self.engine
+                .resources
+                .merge_thread_busy_ns
+                .fetch_add(queue.thread_busy_ns, Relaxed);
+            diagnostics::bottom_job(
+                queue.completed,
+                bottom_bytes,
+                report.output_bytes,
+                queue.peak_output,
+            );
+            diagnostics::piece_job(diagnostics::PieceJob {
+                mode: "concurrent",
+                dest_level: dest_level(self.dest),
+                bottom: self.zero_seq,
+                pieces: initial_requests.len(),
+                max_active: queue.peak_running,
+                wall_ns,
+                piece_build_ns: queue.piece_build_ns,
+                waited_pieces: queue.waited_pieces,
+                take_wait_ns: queue.take_wait_ns,
+                capacity,
+                output_budget,
+                requests: initial_requests,
+                retries: queue.retries,
+                input_bytes: report.input_bytes,
+                output_bytes: report.output_bytes,
+            });
+        }
+        #[cfg(test)]
+        self.emit_trace(report.output_bytes);
         let _ = bottom_bytes;
         Ok(report)
     }
@@ -256,6 +406,8 @@ impl CompactionJob<'_> {
         let mut workspace = MergeWorkspace::new();
         while let Some((mut piece, lease)) = pipeline.take() {
             #[cfg(feature = "diagnostics")]
+            let piece_started = std::time::Instant::now();
+            #[cfg(any(test, feature = "diagnostics"))]
             {
                 let queue = pipeline
                     .queue
@@ -264,11 +416,11 @@ impl CompactionJob<'_> {
                 self.engine
                     .resources
                     .peak_reserved
-                    .fetch_max(queue.reserved, Relaxed);
+                    .fetch_max(queue.peak_reserved, Relaxed);
                 self.engine
                     .resources
                     .peak_active
-                    .fetch_max(queue.running, Relaxed);
+                    .fetch_max(queue.peak_running, Relaxed);
             }
             #[cfg(test)]
             {
@@ -277,20 +429,37 @@ impl CompactionJob<'_> {
                     hook(piece.index);
                 }
             }
+            if self.dropped() {
+                // Pieces already building find the queue stopped.
+                pipeline
+                    .queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stopped = true;
+                continue;
+            }
             let budget =
                 crate::run::OutputBudget::new(&self.engine.resources.outputs, piece.request);
+            #[cfg(feature = "diagnostics")]
+            let build_started = std::time::Instant::now();
             let result = self.build_inputs(
                 &piece.inputs,
                 &mut workspace,
-                1,
+                None,
                 self.options.max_workspace_bytes / workers,
                 Some(budget.clone()),
             );
+            #[cfg(feature = "diagnostics")]
+            let build_ns = build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             let mut queue = pipeline
                 .queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !queue.stopped {
+            #[cfg(feature = "diagnostics")]
+            {
+                queue.piece_build_ns = queue.piece_build_ns.saturating_add(build_ns);
+            }
+            if !queue.stopped && !self.dropped() {
                 match result {
                     Err(CompactionError::OutputLimit { .. }) if pipeline.grows(&piece) => {
                         // Drop failed output, then retry with at least the
@@ -298,6 +467,11 @@ impl CompactionJob<'_> {
                         // each time. Output is finite, so this ends. The
                         // shared cap is unchanged, and no partial range was exposed.
                         piece.request = piece.request.saturating_mul(2).max(pipeline.capacity);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            piece.waited = false;
+                            queue.retries += 1;
+                        }
                         queue.pending.push_front(piece);
                         #[cfg(feature = "diagnostics")]
                         self.engine.resources.piece_retries.fetch_add(1, Relaxed);
@@ -313,6 +487,9 @@ impl CompactionJob<'_> {
                                 queue.completed += 1;
                                 queue.peak_output = queue.peak_output.max(bytes);
                                 add_report(&mut queue.report, part);
+                                if self.dropped() {
+                                    queue.stopped = true;
+                                }
                             }
                             Err(error) => {
                                 queue.error = Some(error);
@@ -322,7 +499,14 @@ impl CompactionJob<'_> {
                     }
                 }
             } else {
+                queue.stopped = true;
                 drop(result);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                queue.thread_busy_ns = queue.thread_busy_ns.saturating_add(
+                    piece_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                );
             }
             drop(queue);
             // Release input references and output accounting before admitting

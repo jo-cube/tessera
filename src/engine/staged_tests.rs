@@ -143,14 +143,14 @@ mod flush {
     }
 
     #[test]
-    fn a_full_flush_writes_a_retried_table_and_the_active_one_as_one_set_of_runs() {
+    fn a_full_flush_writes_retried_and_active_cohorts_as_separate_runs() {
         let engine = engine();
         engine.ks().put(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"v").unwrap();
 
         let report = engine.flush().unwrap();
-        assert_eq!((report.tables, report.records, report.runs), (2, 2, 1));
+        assert_eq!((report.tables, report.records, report.runs), (2, 2, 2));
         let stats = engine.engine_stats();
         assert!(no_frozen(stats));
         assert_eq!(stats.active.payload, 0);
@@ -286,7 +286,7 @@ mod snapshot {
 
     fn merge_all() -> CompactionPolicy {
         CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 3,
             ..CompactionPolicy::default()
         }
     }
@@ -407,7 +407,14 @@ mod compaction {
             engine.ks().put(b"b", b"b").unwrap();
             engine.flush().unwrap();
         }
-        let job = engine.core.begin_job(options(8)).unwrap().unwrap();
+        let job = engine
+            .core
+            .begin_job(CompactionPolicy {
+                max_overlap: 3,
+                ..options(8)
+            })
+            .unwrap()
+            .unwrap();
         engine.ks().delete(b"a").unwrap();
         engine.flush().unwrap();
         let built = job.build(&mut MergeWorkspace::new()).unwrap();
@@ -471,8 +478,11 @@ mod compaction {
             .collect();
         let (mut compactions, mut incomplete, mut dropped_tombstones) = (0, 0, 0);
         let (mut snapshots, mut outlived) = (0, 0);
-        // Jobs into the bottom level that an unselected run may contest.
+        // Jobs into the bottom level that an unselected run may contest, and
+        // reclaim compactions (which can leave older level-0 runs behind before
+        // a later cascade).
         let mut contested = 0;
+        let mut reclaimed = 0;
 
         // Then a few seeds again with a background worker compacting beside the
         // staged manual compactions. Counts come from the manual seeds only.
@@ -535,17 +545,29 @@ mod compaction {
                         engine.flush().unwrap();
                     }
                     _ => {
+                        let reclaim = rng.below(5) == 0;
                         let options = CompactionPolicy {
                             max_inputs: 2 + rng.below(4),
                             max_overlap: 1 + rng.below(3),
+                            max_input_bytes: if reclaim && rng.below(2) == 0 {
+                                1 + rng.below(2 << 10)
+                            } else {
+                                CompactionPolicy::default().max_input_bytes
+                            },
+                            reclaim,
                             ..CompactionPolicy::default()
                         };
                         stage = match stage {
                             Stage::Idle => {
                                 match engine.core.begin_compaction(options, None).unwrap() {
                                     Some(Begun::Job(job)) => {
-                                        if !background && !job.seq_floors().is_empty() {
-                                            contested += 1;
+                                        if !background {
+                                            if !job.seq_floors().is_empty() {
+                                                contested += 1;
+                                            }
+                                            if reclaim {
+                                                reclaimed += 1;
+                                            }
                                         }
                                         Stage::Begun(*job)
                                     }
@@ -565,7 +587,8 @@ mod compaction {
                                 assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
                                 // Even manual engines have a flush worker. Keep
                                 // its publications outside this accounting pair.
-                                let _flush = (!background).then(|| engine.core.serialize_flush());
+                                let _flush =
+                                    (!background).then(|| engine.core.flushing.lock().unwrap());
                                 let before = engine.engine_stats();
                                 let report = built.publish().unwrap();
                                 let after = engine.engine_stats();
@@ -656,6 +679,7 @@ mod compaction {
         assert!(compactions > 300, "{compactions}");
         assert!(incomplete > 50, "{incomplete}");
         assert!(dropped_tombstones > 50, "{dropped_tombstones}");
-        assert!(contested > 50, "{contested}");
+        assert!(contested > 15, "{contested}");
+        assert!(reclaimed > 20, "{reclaimed}");
     }
 }

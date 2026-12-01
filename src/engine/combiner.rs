@@ -206,6 +206,7 @@ impl Slot {
 enum Request {
     Single {
         keyspace: u32,
+        live: Arc<AtomicBool>,
         bytes: Vec<u8>,
         key_len: usize,
         tombstone: bool,
@@ -217,7 +218,7 @@ enum Request {
 }
 
 impl Request {
-    fn single(keyspace: u32, key: &[u8], value: Value<'_>) -> Self {
+    fn single(keyspace: u32, live: &Arc<AtomicBool>, key: &[u8], value: Value<'_>) -> Self {
         let (value_bytes, tombstone) = match value {
             Value::Bytes(bytes) => (bytes, false),
             Value::Tombstone => (&[][..], true),
@@ -227,23 +228,47 @@ impl Request {
         bytes.extend_from_slice(value_bytes);
         Self::Single {
             keyspace,
+            live: Arc::clone(live),
             bytes,
             key_len: key.len(),
             tombstone,
         }
     }
 
-    fn payload_bytes(&self) -> usize {
+    fn as_op(&self) -> OpRef<'_> {
         match self {
-            Self::Single { bytes, .. } => bytes.len(),
-            Self::Batch { batch, .. } => batch.payload_bytes(),
+            Self::Single {
+                keyspace,
+                live,
+                bytes,
+                key_len,
+                tombstone,
+            } => OpRef::Single {
+                keyspace: *keyspace,
+                live,
+                key: &bytes[..*key_len],
+                value: if *tombstone {
+                    Value::Tombstone
+                } else {
+                    Value::Bytes(&bytes[*key_len..])
+                },
+            },
+            Self::Batch { batch, charge } => OpRef::Batch {
+                batch,
+                charge: *charge,
+            },
         }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.as_op().payload_bytes()
     }
 }
 
-enum LeaderRequest<'a> {
+enum OpRef<'a> {
     Single {
         keyspace: u32,
+        live: &'a AtomicBool,
         key: &'a [u8],
         value: Value<'a>,
     },
@@ -251,21 +276,68 @@ enum LeaderRequest<'a> {
         batch: &'a WriteBatch,
         charge: usize,
     },
-    Owned(Request),
 }
 
-impl LeaderRequest<'_> {
+impl OpRef<'_> {
     fn payload_bytes(&self) -> usize {
-        match self {
+        match *self {
             Self::Single { key, value, .. } => {
                 key.len()
                     + match value {
-                        Value::Bytes(bytes) => bytes.len(),
+                        Value::Bytes(b) => b.len(),
                         Value::Tombstone => 0,
                     }
             }
             Self::Batch { batch, .. } => batch.payload_bytes(),
-            Self::Owned(request) => request.payload_bytes(),
+        }
+    }
+
+    /// Whether an ingest's gate in `part` holds back any of this request's
+    /// writes.
+    fn gated(&self, part: &PartState) -> bool {
+        match *self {
+            Self::Single { keyspace, key, .. } => part.gated(keyspace, key),
+            Self::Batch { batch, .. } => part.gated_batch(batch),
+        }
+    }
+
+    fn wave_info(&self) -> (bool, usize, u64) {
+        match *self {
+            Self::Single { keyspace, live, .. } => (
+                live.load(Ordering::Acquire),
+                KeyPrefix::new(keyspace).as_bytes().len() + self.payload_bytes() + ENTRY_OVERHEAD,
+                1,
+            ),
+            Self::Batch { batch, charge } => {
+                (batch.check_live().is_ok(), charge, batch.len() as u64)
+            }
+        }
+    }
+}
+
+enum LeaderRequest<'a> {
+    Borrowed(OpRef<'a>),
+    Owned(Request),
+}
+
+impl LeaderRequest<'_> {
+    fn as_op(&self) -> OpRef<'_> {
+        match self {
+            Self::Borrowed(op) => match *op {
+                OpRef::Single {
+                    keyspace,
+                    live,
+                    key,
+                    value,
+                } => OpRef::Single {
+                    keyspace,
+                    live,
+                    key,
+                    value,
+                },
+                OpRef::Batch { batch, charge } => OpRef::Batch { batch, charge },
+            },
+            Self::Owned(req) => req.as_op(),
         }
     }
 }
@@ -528,7 +600,9 @@ impl WriteCombiner {
 impl Core {
     pub(super) fn combine_single(
         &self,
+        p: usize,
         keyspace: u32,
+        live: &Arc<AtomicBool>,
         key: &[u8],
         value: Value<'_>,
     ) -> Result<u64, UpdateError> {
@@ -538,53 +612,62 @@ impl Core {
                 Value::Tombstone => 0,
             };
         if payload > GROUP_MAX_BYTES {
-            return self.update_direct(keyspace, key, value);
+            return self.update_direct(p, keyspace, live, key, value);
         }
-        if let Some(_direct) = self.combiner.try_enter_direct() {
-            return self.update_direct(keyspace, key, value);
+        if let Some(_direct) = self.partition_at(p).combiner.try_enter_direct() {
+            return self.update_direct(p, keyspace, live, key, value);
         }
         self.submit_contended(
-            LeaderRequest::Single {
+            p,
+            LeaderRequest::Borrowed(OpRef::Single {
                 keyspace,
+                live,
                 key,
                 value,
-            },
-            || Request::single(keyspace, key, value),
+            }),
+            || Request::single(keyspace, live, key, value),
         )
     }
 
     pub(super) fn combine_batch(
         &self,
+        p: usize,
         batch: &WriteBatch,
         charge: usize,
     ) -> Result<u64, UpdateError> {
         if charge >= self.bulk_ingest_min || batch.payload_bytes() > GROUP_MAX_BYTES {
-            return self.write_batch_direct(batch, charge);
+            return self.write_batch_direct(p, batch, charge);
         }
-        if let Some(_direct) = self.combiner.try_enter_direct() {
-            return self.write_batch_direct(batch, charge);
+        if let Some(_direct) = self.partition_at(p).combiner.try_enter_direct() {
+            return self.write_batch_direct(p, batch, charge);
         }
-        self.submit_contended(LeaderRequest::Batch { batch, charge }, || Request::Batch {
-            batch: batch.clone(),
-            charge,
-        })
+        self.submit_contended(
+            p,
+            LeaderRequest::Borrowed(OpRef::Batch { batch, charge }),
+            || Request::Batch {
+                batch: batch.clone(),
+                charge,
+            },
+        )
     }
 
     fn submit_contended(
         &self,
+        p: usize,
         borrowed: LeaderRequest<'_>,
         to_owned: impl FnOnce() -> Request,
     ) -> Result<u64, UpdateError> {
-        if self.combiner.try_claim_leader()? {
-            return self.run_leader(borrowed);
+        let combiner = &self.partition_at(p).combiner;
+        if combiner.try_claim_leader()? {
+            return self.run_leader(p, borrowed);
         }
         let request = to_owned();
         let slot = Arc::new(Slot::new());
         let idx = thread_shard();
         let bit = 1u32 << idx;
         {
-            let mut entries = self.combiner.lock_shard(idx);
-            if self.combiner.is_closed() {
+            let mut entries = combiner.lock_shard(idx);
+            if combiner.is_closed() {
                 return Err(UpdateError::Stopped);
             }
             entries.push_back(Entry {
@@ -594,21 +677,22 @@ impl Core {
         }
         // Pairs with `handoff_or_release`'s SeqCst clear of COMBINING and load
         // of `pending_mask` so no enqueued entry is stranded without a leader.
-        self.combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
-        if (self.combiner.mode.load(Ordering::SeqCst) & COMBINING) == 0
-            && matches!(self.combiner.try_claim_leader(), Ok(true))
+        combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
+        if (combiner.mode.load(Ordering::SeqCst) & COMBINING) == 0
+            && matches!(combiner.try_claim_leader(), Ok(true))
         {
-            self.combiner.handoff_or_release();
+            combiner.handoff_or_release();
         }
         match slot.wait() {
             SlotOutcome::Done(result) => result,
-            SlotOutcome::Leader(request) => self.run_leader(LeaderRequest::Owned(request)),
+            SlotOutcome::Leader(request) => self.run_leader(p, LeaderRequest::Owned(request)),
         }
     }
 
-    fn run_leader(&self, first: LeaderRequest<'_>) -> Result<u64, UpdateError> {
-        let mut guard = LeaderGuard::new(&self.combiner);
-        if self.combiner.is_closed() {
+    fn run_leader(&self, p: usize, first: LeaderRequest<'_>) -> Result<u64, UpdateError> {
+        let combiner = &self.partition_at(p).combiner;
+        let mut guard = LeaderGuard::new(combiner);
+        if combiner.is_closed() {
             guard.finish();
             return Err(UpdateError::Stopped);
         }
@@ -619,37 +703,40 @@ impl Core {
                 hook();
             }
         }
-        let state = match self.admit(self.write_state()) {
-            Ok(state) => state,
+        let part = match self.admit_at(self.write_partition_at(p), p) {
+            Ok(part) => part,
             Err(error) => {
                 guard.finish();
                 return Err(error);
             }
         };
         let mut group_requests = 1usize;
-        let mut group_bytes = first.payload_bytes();
-        self.combiner
-            .drain_shards(&mut group_requests, &mut group_bytes, &mut guard.pending);
+        let mut group_bytes = first.as_op().payload_bytes();
+        combiner.drain_shards(&mut group_requests, &mut group_bytes, &mut guard.pending);
 
-        let (leader_result, mut state_opt) = self.apply_leader_request(state, first);
-        let mut abort_error = match (&leader_result, &state_opt) {
+        let (leader_result, mut part_opt) = self.apply_wave(p, part, Some(first), &mut guard);
+        let leader_result = leader_result.expect("leader request produces a result");
+        let mut abort_error = match (&leader_result, &part_opt) {
             (Err(error), None) => Some(error.clone()),
             _ => None,
         };
 
         loop {
+            if let Some(part) = part_opt.take() {
+                part_opt = self.apply_wave(p, part, None, &mut guard).1;
+            }
             while let Some(entry) = guard.pending.pop_front() {
-                let Some(mut state) = state_opt.take() else {
+                let Some(mut part) = part_opt.take() else {
                     let error = abort_error
                         .clone()
-                        .expect("missing state only after an admission failure");
+                        .expect("missing partition lock only after an admission failure");
                     guard.completed.push((entry.slot, Err(error)));
                     continue;
                 };
                 guard.current = Some(entry.slot);
                 if self.memory_limit.is_some() {
-                    match self.admit(state) {
-                        Ok(admitted) => state = admitted,
+                    match self.admit_at(part, p) {
+                        Ok(admitted) => part = admitted,
                         Err(error) => {
                             abort_error = Some(error.clone());
                             let slot = guard.current.take().unwrap();
@@ -658,76 +745,138 @@ impl Core {
                         }
                     }
                 }
-                let (result, next_state) = self.apply_owned_request(state, entry.request);
-                if next_state.is_none()
+                let (result, next_part) = self.apply_op(p, part, entry.request.as_op());
+                if next_part.is_none()
                     && let Err(error) = &result
                 {
                     abort_error = Some(error.clone());
                 }
-                state_opt = next_state;
+                part_opt = next_part;
                 let slot = guard.current.take().unwrap();
                 guard.completed.push((slot, result));
             }
-            if state_opt.is_none()
-                || self.combiner.drain_shards(
-                    &mut group_requests,
-                    &mut group_bytes,
-                    &mut guard.pending,
-                ) == 0
+            if part_opt.is_none()
+                || combiner.drain_shards(&mut group_requests, &mut group_bytes, &mut guard.pending)
+                    == 0
             {
                 break;
             }
         }
-        drop(state_opt);
+        drop(part_opt);
         #[cfg(any(test, feature = "diagnostics"))]
         self.resources.record_write_group(group_requests);
         guard.finish();
         leader_result
     }
 
-    fn apply_leader_request<'s>(
+    /// Allocates one global sequence range for the leader (if present) and all
+    /// queued followers that fit in the active table without rotation. The
+    /// wave stops before a request an ingest's gate holds back; that request
+    /// waits in [`Self::apply_op`], before taking its sequence numbers.
+    fn apply_wave<'s>(
         &'s self,
-        state: RwLockWriteGuard<'s, State>,
-        request: LeaderRequest<'_>,
-    ) -> (
-        Result<u64, UpdateError>,
-        Option<RwLockWriteGuard<'s, State>>,
-    ) {
-        match request {
-            LeaderRequest::Single {
+        p: usize,
+        mut part: PartWriteGuard<'s>,
+        first: Option<LeaderRequest<'_>>,
+        guard: &mut LeaderGuard<'_>,
+    ) -> (Option<Result<u64, UpdateError>>, Option<PartWriteGuard<'s>>) {
+        let mem = part.active.memory();
+        let est = self.est_active_charged(&part);
+        let local_remaining = mem.budget.saturating_sub(mem.charged);
+        let mut remaining = if est > mem.charged {
+            local_remaining.min(self.memtable_budget.saturating_sub(est))
+        } else {
+            local_remaining
+        };
+        let fast = self.memory_limit.is_none() && !part.active.has_shared_storage();
+        let gated = !part.ingest_gates.is_empty();
+        let mut total_ops = 0u64;
+        if let Some(req) = &first {
+            let (live, need, ops) = req.as_op().wave_info();
+            if !fast || !live || need > remaining || gated && req.as_op().gated(&part) {
+                let (res, next) = self.apply_op(p, part, req.as_op());
+                return (Some(res), next);
+            }
+            remaining -= need;
+            total_ops = ops;
+        } else if !fast || guard.pending.is_empty() {
+            return (None, Some(part));
+        }
+        let mut fit = 0usize;
+        for entry in &guard.pending {
+            let (live, need, ops) = entry.request.as_op().wave_info();
+            if !live || need > remaining || gated && entry.request.as_op().gated(&part) {
+                break;
+            }
+            remaining -= need;
+            total_ops += ops;
+            fit += 1;
+        }
+        if total_ops == 0 {
+            return (None, Some(part));
+        }
+        let was_below = est < self.quiet_tail_min();
+        let mut next_seq = self.alloc_seqs(total_ops);
+        let leader =
+            first.map(|req| Ok(self.write_preallocated(p, &mut part, req.as_op(), &mut next_seq)));
+        for _ in 0..fit {
+            let entry = guard.pending.pop_front().unwrap();
+            let end = self.write_preallocated(p, &mut part, entry.request.as_op(), &mut next_seq);
+            guard.completed.push((entry.slot, Ok(end)));
+        }
+        let after = self.note_active_charged(p, &mut part);
+        if was_below && after >= self.quiet_tail_min() {
+            self.arm_quiet_tail();
+        }
+        (leader, Some(part))
+    }
+
+    fn write_preallocated(
+        &self,
+        p: usize,
+        part: &mut PartState,
+        op: OpRef<'_>,
+        next_seq: &mut u64,
+    ) -> u64 {
+        match op {
+            OpRef::Single {
                 keyspace,
                 key,
                 value,
-            } => self.apply_single(state, keyspace, key, value),
-            LeaderRequest::Batch { batch, charge } => self.apply_batch(state, batch, charge),
-            LeaderRequest::Owned(request) => self.apply_owned_request(state, request),
+                ..
+            } => {
+                let seq = *next_seq;
+                *next_seq += 1;
+                part.active
+                    .write(KeyPrefix::new(keyspace).key(key), seq, value)
+                    .expect("preflight admitted combiner write");
+                part.accept(keyspace, key, value);
+                part.last_seq = seq;
+                self.chunks.ingested_in(p, op.payload_bytes());
+                seq
+            }
+            OpRef::Batch { batch, .. } => {
+                let start = *next_seq;
+                *next_seq += batch.len() as u64;
+                self.write_batch_into(p, part, batch, start)
+            }
         }
     }
 
-    fn apply_owned_request<'s>(
+    fn apply_op<'s>(
         &'s self,
-        state: RwLockWriteGuard<'s, State>,
-        request: Request,
-    ) -> (
-        Result<u64, UpdateError>,
-        Option<RwLockWriteGuard<'s, State>>,
-    ) {
-        match request {
-            Request::Single {
+        p: usize,
+        part: PartWriteGuard<'s>,
+        op: OpRef<'_>,
+    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
+        match op {
+            OpRef::Single {
                 keyspace,
-                bytes,
-                key_len,
-                tombstone,
-            } => {
-                let key = &bytes[..key_len];
-                let value = if tombstone {
-                    Value::Tombstone
-                } else {
-                    Value::Bytes(&bytes[key_len..])
-                };
-                self.apply_single(state, keyspace, key, value)
-            }
-            Request::Batch { batch, charge } => self.apply_batch(state, &batch, charge),
+                live,
+                key,
+                value,
+            } => self.apply_single(p, part, keyspace, live, key, value),
+            OpRef::Batch { batch, charge } => self.apply_batch(p, part, batch, charge),
         }
     }
 }
@@ -735,7 +884,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -748,11 +897,11 @@ mod tests {
 
     fn wait_for_queued(core: &Core, expected: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !core.combiner.all_queued_published(expected) {
+        while !core.partition().combiner.all_queued_published(expected) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for {expected} queued followers (saw {})",
-                core.combiner.queued_len()
+                core.partition().combiner.queued_len()
             );
             std::thread::yield_now();
         }
@@ -760,7 +909,7 @@ mod tests {
 
     fn wait_for_combining(core: &Core) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !core.combiner.is_combining() {
+        while !core.partition().combiner.is_combining() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for leader to enter combiner"
@@ -891,7 +1040,7 @@ mod tests {
             let groups_before = engine.core.resources.write_groups.load(Ordering::Relaxed);
             let grouped_before = engine.core.resources.grouped_writes.load(Ordering::Relaxed);
             let (entered_rx, release_tx) = pause_leader(&engine.core);
-            let direct = engine.core.combiner.try_enter_direct().unwrap();
+            let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
             let round_ends: Vec<u64> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(writers);
@@ -985,7 +1134,7 @@ mod tests {
         assert!(engine.drop_keyspace("doomed").unwrap());
 
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| live.put(b"k1", b"v1"));
@@ -1021,6 +1170,84 @@ mod tests {
         );
     }
 
+    /// A group whose follower writes a key an ingest's gate holds waits from
+    /// that follower on: every writer returns after the batch publishes,
+    /// the leader's earlier write precedes the batch and the rest follow it.
+    #[test]
+    fn a_group_holding_a_gated_key_waits_and_orders_around_the_batch() {
+        let engine = Engine::in_memory(manual()).unwrap();
+        engine.ks().put(b"k", b"old").unwrap();
+        let writers = Arc::new(Mutex::new(Vec::new()));
+        let finished_early = Arc::new(AtomicBool::new(true));
+        let drains = AtomicUsize::new(0);
+        let (hook_engine, hook_writers, hook_finished) = (
+            engine.clone(),
+            Arc::clone(&writers),
+            Arc::clone(&finished_early),
+        );
+        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            let engine = &hook_engine;
+            match drains.fetch_add(1, Ordering::SeqCst) {
+                // Rewriting a batch key after the first drain closes the gate.
+                0 => engine.ks().put(b"k", b"again").unwrap(),
+                1 => {
+                    let (entered_rx, release_tx) = pause_leader(&engine.core);
+                    let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
+                    let spawn = |key: &'static [u8]| {
+                        let engine = engine.clone();
+                        std::thread::spawn(move || engine.ks().put_seq(key, b"group").unwrap())
+                    };
+                    let leader = spawn(b"u1");
+                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    wait_for_combining(&engine.core);
+                    let gated = spawn(b"k");
+                    wait_for_queued(&engine.core, 1);
+                    let follower = spawn(b"u2");
+                    wait_for_queued(&engine.core, 2);
+                    let waits = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+                    drop(direct);
+                    release_tx.send(()).unwrap();
+                    crate::test_support::wait_until(|| {
+                        engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+                    });
+                    hook_finished.store(
+                        leader.is_finished() || gated.is_finished() || follower.is_finished(),
+                        Ordering::SeqCst,
+                    );
+                    hook_writers
+                        .lock()
+                        .unwrap()
+                        .extend([leader, gated, follower]);
+                }
+                _ => {}
+            }
+        }));
+        let mut batch = WriteBatch::new();
+        batch.put(&engine.ks(), b"k", b"batch");
+        let seq = engine.ingest_sorted(&batch).unwrap();
+        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
+        drop(hook);
+        assert!(!finished_early.load(Ordering::SeqCst));
+        let seqs: Vec<u64> = std::mem::take(&mut *writers.lock().unwrap())
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
+        assert_eq!(seqs.len(), 3);
+        assert!(seqs[0] < seq, "leader {} vs batch {seq}", seqs[0]);
+        assert!(
+            seq < seqs[1] && seqs[1] < seqs[2],
+            "{seqs:?} vs batch {seq}"
+        );
+        assert_eq!(
+            engine.ks().get(b"k").unwrap().as_deref(),
+            Some(&b"group"[..])
+        );
+        assert_eq!(
+            engine.core.resources.write_groups.load(Ordering::Relaxed),
+            1
+        );
+    }
+
     #[test]
     fn group_hitting_memtable_full_mid_group_rotates_and_loses_nothing() {
         let engine = Engine::in_memory(Options {
@@ -1033,21 +1260,33 @@ mod tests {
         let payload = vec![b'x'; 2048];
 
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let results: Vec<Result<u64, UpdateError>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(writers);
             let (core, ks, payload) = (&engine.core, &ks, &payload);
-            handles.push(
-                scope.spawn(move || core.update(ks.id(), b"k00", Value::Bytes(payload.as_slice()))),
-            );
+            handles.push(scope.spawn(move || {
+                core.update(
+                    0,
+                    ks.id(),
+                    &ks.shared_live(),
+                    b"k00",
+                    Value::Bytes(payload.as_slice()),
+                )
+            }));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             wait_for_combining(core);
 
             for i in 1..writers {
                 let key = format!("k{i:02}");
                 handles.push(scope.spawn(move || {
-                    core.update(ks.id(), key.as_bytes(), Value::Bytes(payload.as_slice()))
+                    core.update(
+                        0,
+                        ks.id(),
+                        &ks.shared_live(),
+                        key.as_bytes(),
+                        Value::Bytes(payload.as_slice()),
+                    )
                 }));
                 wait_for_queued(core, i);
             }
@@ -1116,7 +1355,7 @@ mod tests {
         let live_payload = vec![2u8; 8192];
 
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let (ks, live_payload) = (&ks, &live_payload);
@@ -1160,24 +1399,32 @@ mod tests {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (leader_res, follower_res) = std::thread::scope(|scope| {
             let (core, ks) = (&engine.core, &ks);
-            let leader = scope.spawn(move || core.update(ks.id(), b"l", Value::Bytes(b"v")));
+            let leader = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"l", Value::Bytes(b"v"))
+            });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             wait_for_combining(core);
 
             let mut followers = Vec::new();
             for i in 0..4usize {
                 let key = format!("f{i}");
-                followers.push(
-                    scope.spawn(move || core.update(ks.id(), key.as_bytes(), Value::Bytes(b"v"))),
-                );
+                followers.push(scope.spawn(move || {
+                    core.update(
+                        0,
+                        ks.id(),
+                        &ks.shared_live(),
+                        key.as_bytes(),
+                        Value::Bytes(b"v"),
+                    )
+                }));
                 wait_for_queued(core, i + 1);
             }
 
-            core.combiner.close();
+            core.partition().combiner.close();
             let follower_res: Vec<_> = followers.into_iter().map(|h| h.join().unwrap()).collect();
 
             drop(direct);
@@ -1196,7 +1443,7 @@ mod tests {
         let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine.ks();
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
         let (closing_tx, closing_rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let leader = scope.spawn(|| ks.put(b"l", b"payload"));
@@ -1254,7 +1501,7 @@ mod tests {
         .unwrap();
         let ks = engine.ks();
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| ks.put(b"k1", b"v1"));
@@ -1296,7 +1543,7 @@ mod tests {
                 .unwrap();
             panic!("injected leader failure");
         }));
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| ks.put(b"p1", b"v1"));
@@ -1333,17 +1580,23 @@ mod tests {
         let big_b = vec![b'b'; 600 << 10];
 
         let (entered_rx, release_tx) = pause_leader(&engine.core);
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let (core, ks, big_a, big_b) = (&engine.core, &ks, &big_a, &big_b);
-            let t1 = scope.spawn(move || core.update(ks.id(), b"l0", Value::Bytes(big_a)));
+            let t1 = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"l0", Value::Bytes(big_a))
+            });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             wait_for_combining(core);
 
-            let t2 = scope.spawn(move || core.update(ks.id(), b"f1", Value::Bytes(big_b)));
+            let t2 = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"f1", Value::Bytes(big_b))
+            });
             wait_for_queued(core, 1);
-            let t3 = scope.spawn(move || core.update(ks.id(), b"f2", Value::Bytes(b"tiny")));
+            let t3 = scope.spawn(move || {
+                core.update(0, ks.id(), &ks.shared_live(), b"f2", Value::Bytes(b"tiny"))
+            });
             wait_for_queued(core, 2);
 
             drop(direct);
@@ -1358,7 +1611,7 @@ mod tests {
         let mut seqs = [r1, r2, r3];
         seqs.sort_unstable();
         assert_eq!(seqs, [1, 2, 3]);
-        assert_eq!(engine.core.combiner.queued_len(), 0);
+        assert_eq!(engine.core.partition().combiner.queued_len(), 0);
         assert_eq!(
             engine.core.resources.write_groups.load(Ordering::Relaxed),
             2
@@ -1397,7 +1650,13 @@ mod tests {
         let (drained_tx, drained_rx) = mpsc::channel();
         let (abort_release_tx, abort_release_rx) = mpsc::channel();
         let abort_release_rx = Mutex::new(abort_release_rx);
-        *engine.core.combiner.before_abort_release.lock().unwrap() = Some(Arc::new(move || {
+        *engine
+            .core
+            .partition()
+            .combiner
+            .before_abort_release
+            .lock()
+            .unwrap() = Some(Arc::new(move || {
             drained_tx.send(()).unwrap();
             abort_release_rx
                 .lock()
@@ -1406,7 +1665,7 @@ mod tests {
                 .unwrap();
         }));
 
-        let direct = engine.core.combiner.try_enter_direct().unwrap();
+        let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
         let (r_l1, r_f1, r_s1, r_s2) = std::thread::scope(|scope| {
             let l1 = scope.spawn(|| ks.put(b"l1", b"v1"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1421,7 +1680,7 @@ mod tests {
             // After draining and failing `f1`, `COMBINING` is still held until
             // handoff, so late arrivals are promoted rather than failed or stranded.
             drained_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(engine.core.combiner.is_combining());
+            assert!(engine.core.partition().combiner.is_combining());
             let r_f1 = f1.join().unwrap();
 
             let s1 = scope.spawn(|| ks.put(b"s1", b"ok1"));
@@ -1437,7 +1696,7 @@ mod tests {
         assert_eq!(r_f1.unwrap_err().kind(), ErrorKind::Background);
         assert!(r_s1.is_ok(), "{r_s1:?}");
         assert!(r_s2.is_ok(), "{r_s2:?}");
-        assert_eq!(engine.core.combiner.queued_len(), 0);
+        assert_eq!(engine.core.partition().combiner.queued_len(), 0);
         assert_eq!(ks.get(b"f1").unwrap(), None);
         assert_eq!(ks.get(b"s1").unwrap().as_deref(), Some(&b"ok1"[..]));
         assert_eq!(ks.get(b"s2").unwrap().as_deref(), Some(&b"ok2"[..]));

@@ -3,12 +3,22 @@ use super::*;
 use std::collections::VecDeque;
 mod concurrent;
 
-/// Bottom input bytes per piece, in estimated full stored runs. A single
-/// oversized bottom run is indivisible and is always accepted on its own.
+/// Bottom input bytes a piece reaches, in estimated full stored runs. A
+/// single oversized bottom run is indivisible and is always accepted on its own.
 const PIECE_RUNS: usize = 1;
 /// One ordinary maximum block, a dictionary and ownership/index metadata must
 /// fit even when tiny private test runs make the ratio estimate much smaller.
 const MIN_PIECE_BUDGET: usize = 128 << 10;
+
+#[cfg(feature = "diagnostics")]
+fn dest_level(dest: Dest) -> usize {
+    #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
+    if let Dest::Level(level) = dest {
+        level
+    } else {
+        usize::MAX
+    }
+}
 
 impl<'e> CompactionJob<'e> {
     fn piece_budget(&self) -> usize {
@@ -22,14 +32,7 @@ impl<'e> CompactionJob<'e> {
                 return override_bytes;
             }
         }
-        let minimum = if self.engine.background_threads == 1 {
-            1
-        } else {
-            MIN_PIECE_BUDGET
-        };
-        self.estimated_run_bytes
-            .saturating_mul(PIECE_RUNS)
-            .max(minimum)
+        self.estimated_run_bytes.saturating_mul(PIECE_RUNS).max(1)
     }
 
     /// Charges a read workspace that bounds `runs`, for as long as it is held.
@@ -48,7 +51,44 @@ impl<'e> CompactionJob<'e> {
             .map(|r| r.run.stored_len())
             .sum();
         if self.source_count == 0 || !self.zero_seq || bottom_bytes <= self.piece_budget() {
-            return self.build(workspace)?.publish();
+            #[cfg(feature = "diagnostics")]
+            let (engine, level, bottom, started) = (
+                self.engine,
+                dest_level(self.dest),
+                self.zero_seq,
+                std::time::Instant::now(),
+            );
+            let report = self.build(workspace)?.publish()?;
+            #[cfg(feature = "diagnostics")]
+            {
+                let wall_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                engine
+                    .resources
+                    .merge_busy_ns
+                    .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
+                engine
+                    .resources
+                    .merge_thread_busy_ns
+                    .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
+                diagnostics::piece_job(diagnostics::PieceJob {
+                    mode: "single",
+                    dest_level: level,
+                    bottom,
+                    pieces: 1,
+                    max_active: 1,
+                    wall_ns,
+                    piece_build_ns: wall_ns,
+                    waited_pieces: 0,
+                    take_wait_ns: 0,
+                    capacity: 0,
+                    output_budget: 0,
+                    requests: Vec::new(),
+                    retries: 0,
+                    input_bytes: report.input_bytes,
+                    output_bytes: report.output_bytes,
+                });
+            }
+            return Ok(report);
         }
         if self.engine.background_threads > 1 {
             self.execute_concurrent()
@@ -61,6 +101,12 @@ impl<'e> CompactionJob<'e> {
         mut self,
         workspace: &mut MergeWorkspace,
     ) -> Result<CompactionReport, CompactionError> {
+        #[cfg(feature = "diagnostics")]
+        let job_started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut piece_build_ns = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let mut thread_busy_ns = 0u64;
         let mut report = self.begin_report();
         let budget = self.piece_budget();
         let mut sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
@@ -71,6 +117,10 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
         while !bottom.is_empty() {
+            // A dropped keyspace retired every piece published so far.
+            if self.dropped() {
+                break;
+            }
             #[cfg(test)]
             if self
                 .engine
@@ -83,11 +133,13 @@ impl<'e> CompactionJob<'e> {
             let mut bytes = 0usize;
             let mut selected = Vec::new();
             while let Some(next) = bottom.front() {
-                let size = next.run.stored_len();
-                if !selected.is_empty() && bytes.saturating_add(size) > budget {
+                // A piece takes runs until it holds a full run's bytes, so
+                // that a short run joins its neighbour rather than making a
+                // short piece of its own.
+                if !selected.is_empty() && bytes >= budget {
                     break;
                 }
-                bytes = bytes.saturating_add(size);
+                bytes = bytes.saturating_add(next.run.stored_len());
                 selected.push(bottom.pop_front().unwrap());
             }
             let end = bottom
@@ -119,8 +171,24 @@ impl<'e> CompactionJob<'e> {
             drop(reader);
             drop(reader_charge);
             self.inputs.extend(selected.iter().cloned());
-            let built = self.build_with_threads(workspace, 1)?;
+            #[cfg(test)]
+            self.trace_cuts.lock().unwrap().extend(end.clone());
+            #[cfg(feature = "diagnostics")]
+            let build_started = std::time::Instant::now();
+            let built = self.build_with_threads(workspace, None)?;
+            #[cfg(feature = "diagnostics")]
+            {
+                piece_build_ns = piece_build_ns.saturating_add(
+                    build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                );
+            }
             let (part, mut job) = built.publish_piece(&replacements, &selected)?;
+            #[cfg(feature = "diagnostics")]
+            {
+                thread_busy_ns = thread_busy_ns.saturating_add(
+                    build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                );
+            }
             // Drop every reference to this piece's bottom inputs immediately.
             job.inputs.clear();
             self = job;
@@ -137,12 +205,42 @@ impl<'e> CompactionJob<'e> {
             add_report(&mut report, part);
         }
         #[cfg(feature = "diagnostics")]
-        diagnostics::bottom_job(
-            piece_count,
-            rewritten_bottom,
-            report.output_bytes,
-            peak_output,
-        );
+        {
+            let wall_ns = job_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            self.engine
+                .resources
+                .merge_busy_ns
+                .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
+            self.engine
+                .resources
+                .merge_thread_busy_ns
+                .fetch_add(thread_busy_ns, std::sync::atomic::Ordering::Relaxed);
+            diagnostics::bottom_job(
+                piece_count,
+                rewritten_bottom,
+                report.output_bytes,
+                peak_output,
+            );
+            diagnostics::piece_job(diagnostics::PieceJob {
+                mode: "serial",
+                dest_level: dest_level(self.dest),
+                bottom: self.zero_seq,
+                pieces: piece_count,
+                max_active: usize::from(piece_count > 0),
+                wall_ns,
+                piece_build_ns,
+                waited_pieces: 0,
+                take_wait_ns: 0,
+                capacity: 0,
+                output_budget: 0,
+                requests: Vec::new(),
+                retries: 0,
+                input_bytes: report.input_bytes,
+                output_bytes: report.output_bytes,
+            });
+        }
+        #[cfg(test)]
+        self.emit_trace(report.output_bytes);
         let _ = piece_count;
         Ok(report)
     }
@@ -187,12 +285,23 @@ impl<'e> BuiltCompaction<'e> {
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("piece_before_publish", job.engine.stats());
         let outputs: Vec<_> = published(output.runs).collect();
-        let mut state = job.engine.write_state();
-        let space = state.space_mut(job.keyspace);
+        let mut state = job.engine.write_shared();
+        let Some(space) = state.keyspaces.get_mut(&job.keyspace) else {
+            drop((state, outputs, charge));
+            job.engine.resources.changed();
+            return Ok((CompactionReport::default(), job));
+        };
         space
             .levels
             .replace_piece(sources, bottom, &outputs, job.dest)
             .map_err(|_| CompactionError::Stale)?;
+        #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
+        if let Dest::Level(level) = job.dest {
+            let stored = output.output_bytes + output.held_bytes;
+            space
+                .levels
+                .record_merge(level, output.logical_bytes, stored);
+        }
         let is_removed = |run: &SharedRun| {
             bottom.iter().any(|r| Arc::ptr_eq(r, run))
                 || sources.iter().any(|(r, _)| Arc::ptr_eq(r, run))
@@ -202,7 +311,16 @@ impl<'e> BuiltCompaction<'e> {
             .runs
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
         space.runs.extend(outputs.iter().cloned());
-        state.published([job.keyspace]);
+        #[cfg(test)]
+        job.trace_outputs
+            .lock()
+            .unwrap()
+            .extend(outputs.iter().cloned());
+        state.published(
+            [job.keyspace],
+            &job.engine.level0_flushes,
+            &job.engine.dir_version,
+        );
         let removed: Vec<_> = bottom
             .iter()
             .chain(sources.iter().map(|(r, _)| r))
@@ -236,6 +354,7 @@ impl<'e> BuiltCompaction<'e> {
         }
         drop(charge);
         drop(state);
+        job.engine.evict_reader_caches();
         job.engine.resources.changed();
         job.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]

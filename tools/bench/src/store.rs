@@ -1,5 +1,6 @@
 //! One interface over Tessera and the RocksDB adapter in native.cc.
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
 use tessera::diagnostics::{EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
@@ -168,7 +169,8 @@ fn memtable_metrics(phase: &str, out: &super::Out, stats: tessera::diagnostics::
 }
 
 impl Store {
-    pub fn tessera() -> Self {
+    /// Default options with the bench's `TESSERA_BENCH_*` overrides.
+    pub fn tessera_options() -> Options {
         let mut options = Options::default();
         if let Ok(mib) = std::env::var("TESSERA_BENCH_MEMTABLE_MIB") {
             options.memtable_size = mib
@@ -183,6 +185,13 @@ impl Store {
         if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
             options.background_threads = threads.parse().expect("integer builder count");
         }
+        if let Ok(mib) = std::env::var("TESSERA_BENCH_RECORD_CACHE_MIB") {
+            options.record_cache_size = mib
+                .parse::<usize>()
+                .expect("integer record cache MiB")
+                .checked_mul(1 << 20)
+                .expect("record cache size fits usize");
+        }
         if let Ok(compression) = std::env::var("TESSERA_BENCH_COMPRESSION") {
             options.compression = match compression.as_str() {
                 "zstd" => Compression::Zstd,
@@ -193,13 +202,34 @@ impl Store {
                 }
             };
         }
+        options
+    }
+    pub fn tessera() -> Self {
+        let options = Self::tessera_options();
         eprintln!(
-            "Tessera: level_ratio={}, background_threads={}, compression={:?}",
-            options.level_ratio, options.background_threads, options.compression
+            "Tessera: level_ratio={}, background_threads={}, compression={:?}, record_cache_size={}",
+            options.level_ratio,
+            options.background_threads,
+            options.compression,
+            options.record_cache_size
         );
         let engine = Engine::in_memory(options).unwrap();
         let ks = engine.keyspace("bench").unwrap();
         Self::T(engine, ks)
+    }
+    /// Opens Tessera in `dir`, recovering its latest checkpoint if it has
+    /// one, with `keyspace` as the store's keyspace.
+    pub fn tessera_at(dir: &Path, keyspace: &str) -> Self {
+        let engine = Engine::open(dir, Self::tessera_options()).unwrap();
+        let ks = engine.keyspace(keyspace).unwrap();
+        Self::T(engine, ks)
+    }
+    pub fn engine(&self) -> Option<&Engine> {
+        if let Self::T(e, _) = self {
+            Some(e)
+        } else {
+            None
+        }
     }
     pub fn rocks(dir: &str, cache: u64) -> Self {
         let c = CString::new(dir).unwrap();
@@ -457,47 +487,14 @@ impl Store {
             let bg = engine.background_status().unwrap();
             memtable_metrics(phase, out, stats);
             out.emit(phase, "flushes_total", stats.flushes);
+            let (cohorts, tags, timing) = tessera::diagnostics::flush_ticket_counts(engine);
+            out.emit(phase, "frozen_cohorts_total", cohorts);
+            out.emit(phase, "flush_tags_total", tags);
+            out.emit(phase, "timing_tickets_total", timing);
             out.emit(phase, "compactions_total", bg.compactions);
             let copy = tessera::diagnostics::copy_forward(engine);
             out.emit(phase, "copy_forward_blocks", copy.blocks);
             out.emit(phase, "copy_forward_raw", copy.raw);
-        }
-    }
-    pub fn emit_shape(&self, phase: &str, out: &super::Out) {
-        if let Self::T(engine, _) = self {
-            let shape = tessera::diagnostics::streaming_shape(engine);
-            out.emit(
-                phase,
-                "runs_per_level",
-                shape
-                    .runs_per_level
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            );
-            out.emit(phase, "max_overlap", shape.max_overlap);
-            out.emit(phase, "level0_runs", shape.level0_runs);
-            out.emit(phase, "bottom_runs", shape.bottom_runs);
-            out.emit(
-                phase,
-                "bottom_mean_stored_bytes",
-                shape.bottom_mean_stored_bytes,
-            );
-            out.emit(phase, "bounded_views", shape.bounded_views);
-            out.emit(phase, "stored_bytes", shape.stored_bytes);
-            let m = tessera::diagnostics::maintenance(engine);
-            out.emit(
-                phase,
-                "writer_wait_total_s",
-                format!("{:.3}", m.writer_wait_ns as f64 / 1e9),
-            );
-            out.emit(
-                phase,
-                "level0_wait_total_s",
-                format!("{:.3}", m.level0_wait_ns as f64 / 1e9),
-            );
-            out.emit(phase, "level0_waits_total", m.level0_waits);
         }
     }
     /// Stored runs plus held filters/segment metadata, after a drain.

@@ -20,11 +20,23 @@ pub(super) struct Progress {
     #[cfg(feature = "diagnostics")]
     pub(super) flush_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(feature = "diagnostics")]
+    pub(super) flush_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_thread_busy_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
     pub(super) memory_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) gate_waits: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_locks: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) write_lock_wait_ns: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) read_locks: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) read_lock_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_groups: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -33,12 +45,20 @@ pub(super) struct Progress {
     pub(super) write_group_sizes: [std::sync::atomic::AtomicU64; combiner::GROUP_SIZE_BUCKETS],
     #[cfg(feature = "diagnostics")]
     pub(super) output_limit: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) peak_reserved: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) peak_active: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) peak_workspace: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "diagnostics")]
     pub(super) piece_retries: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) forced_compaction_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) tail_compaction_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) neighbour_merges: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -85,6 +105,20 @@ impl Progress {
         self.write_group_sizes[combiner::group_size_bucket(size)].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one state-lock acquisition and the time from `start` until it
+    /// held the lock, the writer-priority gate included.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn note_lock(&self, exclusive: bool, start: std::time::Instant) {
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let (count, wait) = if exclusive {
+            (&self.write_locks, &self.write_lock_wait_ns)
+        } else {
+            (&self.read_locks, &self.read_lock_wait_ns)
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        wait.fetch_add(ns, Ordering::Relaxed);
+    }
+
     /// Charges one writer wait at the level-0 stop, counted and timed.
     #[cfg(feature = "diagnostics")]
     pub(super) fn level0_waiting(&self) -> Level0Charge<'_> {
@@ -123,6 +157,9 @@ impl Progress {
         let mut estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
         estimates.output = estimates.output.saturating_add(output);
         estimates.workspace = estimates.workspace.saturating_add(workspace);
+        #[cfg(test)]
+        self.peak_workspace
+            .fetch_max(estimates.workspace, Ordering::Relaxed);
         BuildCharge {
             progress: self,
             output,
@@ -192,20 +229,19 @@ pub(super) struct Usage {
 }
 
 impl Core {
-    pub(super) fn usage(&self, state: &State) -> Usage {
-        let memtables = state
-            .frozen
-            .iter()
-            .fold(state.active.memory().charged, |sum, table| {
-                sum.saturating_add(table.memory().charged)
-            });
-        let snapshots = state.retained().bytes;
+    fn usage_with_memtables(&self, memtables: usize, shared: &SharedState) -> Usage {
+        let snapshots = shared.retained().bytes;
         let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
         let (build_output, build_workspace) = self.resources.estimates();
+        let records = self
+            .records
+            .as_ref()
+            .map_or(0, records::RecordCache::charged);
         let used = [
+            records,
             memtables,
-            state.run_bytes,
-            state.held_bytes,
+            shared.run_bytes,
+            shared.held_bytes,
             snapshots,
             pool_reserve,
             pool_unaccounted,
@@ -225,6 +261,34 @@ impl Core {
             build_output,
             build_workspace,
         }
+    }
+
+    pub(super) fn usage_parts<G: std::ops::Deref<Target = PartState>>(
+        &self,
+        parts: &[G],
+        shared: &SharedState,
+    ) -> Usage {
+        let memtables = parts.iter().fold(0usize, |sum, part| {
+            part.frozen
+                .iter()
+                .fold(sum.saturating_add(part.active.memory().charged), |s, t| {
+                    s.saturating_add(t.memory().charged)
+                })
+        });
+        self.usage_with_memtables(memtables, shared)
+    }
+
+    pub(super) fn usage_all(&self) -> Usage {
+        let parts = self.read_all_partitions();
+        let shared = self.read_shared();
+        self.usage_parts(&parts, &shared)
+    }
+
+    fn approx_usage(&self, shared: &SharedState) -> Usage {
+        let memtables = self.partitions.iter().fold(0usize, |sum, part| {
+            sum.saturating_add(part.memtable_charged.load(Ordering::Relaxed))
+        });
+        self.usage_with_memtables(memtables, shared)
     }
 
     pub(super) fn validate_record(
@@ -251,22 +315,15 @@ impl Core {
         error.map_or(Ok(()), |error| Err(UpdateError::Rejected(error)))
     }
 
-    /// State -> notification mutex is the lock order for every publisher.
-    /// Taking it before releasing state closes the check/wait race.
-    fn wait_for_publication<'s>(
-        &'s self,
-        state: RwLockWriteGuard<'s, State>,
-        briefly: bool,
-    ) -> RwLockWriteGuard<'s, State> {
+    fn wait_for_publication_unlocked(&self, briefly: bool) {
         let event = self
             .resources
             .event
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !briefly && event.output == 0 && event.workspace == 0 {
-            return state;
+            return;
         }
-        drop(state);
         #[cfg(feature = "diagnostics")]
         let _waiting = self.resources.waiting();
         #[cfg(feature = "diagnostics")]
@@ -286,50 +343,125 @@ impl Core {
                     .unwrap_or_else(PoisonError::into_inner),
             );
         }
-        self.write_state()
     }
 
-    pub(super) fn admit<'s>(
+    /// Admits a writer to partition `p` for memory and level 0. The caller
+    /// checks ingest gates for its own keys under the returned lock.
+    pub(super) fn admit_at<'s>(
         &'s self,
-        mut state: RwLockWriteGuard<'s, State>,
-    ) -> Result<RwLockWriteGuard<'s, State>, UpdateError> {
-        state = self.wait_for_level0(state);
+        part: PartWriteGuard<'s>,
+        p: usize,
+    ) -> Result<PartWriteGuard<'s>, UpdateError> {
+        if !self.level0_full() {
+            let Some(limit) = self.memory_limit else {
+                return Ok(part);
+            };
+            let soft = limit - limit / 10;
+            if self.approx_usage(&self.read_shared()).used < soft {
+                return Ok(part);
+            }
+        }
+        drop(part);
+        loop {
+            self.admit_unlocked()?;
+            let part = self.write_partition_at(p);
+            if !self.level0_full() {
+                return Ok(part);
+            }
+            drop(part);
+        }
+    }
+
+    /// Evicts cached records worth the usage above `soft`, the first memory
+    /// a waiting writer takes back; returns the bytes freed.
+    fn shed_records(&self, used: usize, soft: usize) -> usize {
+        match &self.records {
+            Some(records) if used >= soft => records.shed(used - soft),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn admit_unlocked(&self) -> Result<(), UpdateError> {
+        self.wait_for_level0_unlocked()
+            .map_err(UpdateError::Compaction)?;
         let Some(limit) = self.memory_limit else {
-            return Ok(state);
+            return Ok(());
         };
         let soft = limit - limit / 10;
-        let used = self.usage(&state).used;
+        let used = self.usage_all().used;
+        let used = used - self.shed_records(used, soft);
         if used < soft {
-            return Ok(state);
+            return Ok(());
         }
         if used < limit {
             if let Some(signal) = &self.background {
                 signal.request();
             }
-            state = self.wait_for_publication(state, true);
+            self.wait_for_publication_unlocked(true);
         }
         loop {
-            state = self.wait_for_level0(state);
+            self.wait_for_level0_unlocked()
+                .map_err(UpdateError::Compaction)?;
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
-            let usage = self.usage(&state);
-            if usage.used < limit {
-                return Ok(state);
+            #[cfg(test)]
+            {
+                let hook = self.after_admit_trim.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
-            if !state.active.is_empty() {
-                state = self.make_room(state);
+            let (usage, any_active, any_frozen, pending_flush) = {
+                let parts = self.read_all_partitions();
+                let shared = self.read_shared();
+                // Sample completion first: cleanup can release retired tables
+                // without taking `shared`, invalidating an earlier usage sample.
+                let pending_flush = self
+                    .flush_signal
+                    .completion_pending(shared.flushes)
+                    .then_some(shared.flushes);
+                (
+                    self.usage_parts(&parts, &shared),
+                    parts.iter().any(|p| !p.active.is_empty()),
+                    parts.iter().any(|p| !p.frozen.is_empty()),
+                    pending_flush,
+                )
+            };
+            // Cleanup can return chunks to the free reserve after the trim
+            // above. That reserve is freed on demand, so it never counts
+            // against the writer, and every pass below either returns,
+            // rotates, or waits on a signal.
+            let held = usage.used.saturating_sub(usage.pool_reserve);
+            if held - self.shed_records(held, soft) < limit {
+                if usage.used >= limit {
+                    self.chunks.trim();
+                }
+                return Ok(());
             }
-            if !state.frozen.is_empty() {
+            if any_active {
+                self.rotate_all(None, 0, true, true);
+            }
+            if any_frozen || any_active {
                 self.flush_signal.request();
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                state = self.wait_for_flush(state);
+                self.wait_for_flush_unlocked();
+                continue;
+            }
+            if let Some(published) = pending_flush {
+                #[cfg(feature = "diagnostics")]
+                let _waiting = self.resources.waiting();
+                #[cfg(feature = "diagnostics")]
+                let _flush = self.resources.flush_waiting();
+                #[cfg(test)]
+                self.flush_waits.fetch_add(1, Ordering::SeqCst);
+                self.flush_signal.wait_completed(published);
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
-                state = self.wait_for_publication(state, false);
+                self.wait_for_publication_unlocked(false);
                 continue;
             }
             let options = CompactionPolicy {
@@ -337,8 +469,9 @@ impl Core {
                 max_overlap: 1,
                 ..self.policy
             };
-            let fit = options.fit(self.target_run_len, state.level0_stop);
-            if state
+            let fit = options.fit(self.target_run_len, self.level0_stop());
+            if self
+                .read_shared()
                 .keyspaces
                 .values()
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle))
@@ -348,7 +481,6 @@ impl Core {
                     limit,
                 });
             }
-            drop(state);
             #[cfg(feature = "diagnostics")]
             let waiting = self.resources.waiting();
             #[cfg(feature = "diagnostics")]
@@ -357,16 +489,15 @@ impl Core {
             let waited = self
                 .background
                 .as_ref()
-                .map(|signal| signal.wait_for(|| self.usage(&self.read_state()).used < limit));
+                .map(|signal| signal.wait_for(|| self.usage_all().used < limit));
             if waited.is_none() || waited.is_some_and(|result| result.is_err()) {
                 // Maintenance can still run after a worker panic. A corrupt
                 // input cannot reclaim memory and must not leave a writer waiting.
                 if self.compact(options, &mut MergeWorkspace::new()).is_err() {
-                    let used = self.usage(&self.read_state()).used;
+                    let used = self.usage_all().used;
                     return Err(UpdateError::MemoryLimit { used, limit });
                 }
             }
-            state = self.write_state();
             #[cfg(feature = "diagnostics")]
             drop((memory_waiting, waiting));
         }
@@ -542,6 +673,31 @@ mod tests {
         assert_eq!(engine.write_seq(&WriteBatch::new()), Ok(before));
     }
 
+    /// Chunks returned to the free reserve while a writer is over the limit
+    /// do not send it round its admission loop without waiting.
+    #[test]
+    fn chunks_returned_during_admission_do_not_restart_it() {
+        const BOUND: usize = 64;
+        let core = fixture(1);
+        settle(&core);
+        let limit = core.stats().used;
+        let pool = core.chunks.clone();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&passes);
+        // Each pass returns one chunk after the trim, as a concurrent cleanup
+        // would. Past the bound it stops, so a restarting loop ends and fails.
+        *core.after_admit_trim.lock().unwrap() = Some(Arc::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) < BOUND {
+                drop(pool.take());
+            }
+        }));
+        let engine = start(core, limit);
+        let error = engine.ks().put(b"new", b"value").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+        let passes = passes.load(Ordering::SeqCst);
+        assert!(passes <= 2, "admission restarted {passes} times");
+    }
+
     #[test]
     fn snapshot_sources_raise_used_and_release_relaxes_writer_pressure() {
         let core = fixture(1);
@@ -576,7 +732,7 @@ mod tests {
     fn a_published_flush_counts_its_tables_until_they_are_freed() {
         let core = fixture(0);
         core.put(b"key", &[1; 4096]).unwrap();
-        let charged = core.read_state().active.memory().charged;
+        let charged = core.read_partition().active.memory().charged;
         let (parked, park) = mpsc::channel();
         let (resume, resumed) = mpsc::channel::<()>();
         let resumed = std::sync::Mutex::new(resumed);
@@ -587,7 +743,7 @@ mod tests {
         let during = std::thread::scope(|scope| {
             let publisher = scope.spawn(|| core.begin_flush().unwrap().build().publish());
             park.recv().unwrap();
-            let usage = core.usage(&core.read_state());
+            let usage = core.usage_all();
             resume.send(()).unwrap();
             publisher.join().unwrap();
             usage
@@ -612,7 +768,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first.tables[0], &reused.tables[0]));
         core.put(b"other", &[2; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
-        let table = Arc::clone(&core.read_state().frozen[0]);
+        let table = Arc::clone(&core.read_partition().frozen[0]);
         assert_eq!(Arc::strong_count(&table), 3, "the state, the job and this");
         let (held, charged) = (table.held_by_snapshots(), table.memory().charged);
         assert!(0 < held && held < charged, "held {held} of {charged}");
@@ -625,7 +781,7 @@ mod tests {
         core.put(b"key", &[3; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
         let whole = core.snapshot();
-        let charged = core.read_state().frozen[0].memory().charged;
+        let charged = core.read_partition().frozen[0].memory().charged;
         job.build().publish();
         assert_eq!(core.stats().snapshot_bytes, charged);
         drop(whole);
@@ -659,7 +815,7 @@ mod tests {
         };
         let job = core.begin_job(policy).unwrap().unwrap();
         let mut workspace = MergeWorkspace::new();
-        let built = job.build_with_threads(&mut workspace, 1).unwrap();
+        let built = job.build_with_threads(&mut workspace, Some(1)).unwrap();
         assert!(built.output.workspace_bytes > 0, "the merge decoded blocks");
         let held = workspace.capacity() + workspace.context_bytes();
         let charged = core.stats().build_workspace_bytes;
@@ -881,6 +1037,59 @@ mod tests {
     }
 
     #[test]
+    fn admit_waits_for_published_flush_to_release_tables() {
+        let core = Core::new(&Options {
+            memtable_size: 64 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Zstd,
+            ..Options::default()
+        });
+        core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
+        core.chunks.trim();
+        let limit = core.stats().used;
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }));
+        let engine = start(core, limit);
+        std::thread::scope(|scope| {
+            // Disconnect the hook on an assertion failure before joining threads.
+            let release = release_tx;
+            let flusher = scope.spawn(|| engine.flush().unwrap());
+            published_rx.recv().unwrap();
+            let stats = engine.engine_stats();
+            assert_eq!(stats.frozen_tables, 0);
+            assert!(stats.retained_bytes > 0 && stats.used >= limit);
+            let before = engine.core.flush_waits.load(Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            let engine_ref = &engine;
+            let writer = scope.spawn(move || {
+                tx.send(engine_ref.ks().put_seq(b"after-flush", b"x"))
+                    .unwrap();
+            });
+            let mut returned = None;
+            crate::test_support::wait_until(|| {
+                returned = rx.try_recv().ok();
+                returned.is_some() || engine.core.flush_waits.load(Ordering::SeqCst) > before
+            });
+            let waited = returned.is_none();
+            release.send(()).unwrap();
+            flusher.join().unwrap();
+            let result = returned.unwrap_or_else(|| rx.recv().unwrap());
+            assert_eq!(result, Ok(2));
+            assert!(waited, "writer returned before flush cleanup");
+            writer.join().unwrap();
+        });
+        assert_eq!(
+            engine.ks().get(b"after-flush").unwrap().as_deref(),
+            Some(&b"x"[..])
+        );
+    }
+
+    #[test]
     fn admit_rechecks_level0_stop_after_wait_for_flush() {
         let core = Core::new(&Options {
             memtable_size: 64 << 10,
@@ -897,17 +1106,28 @@ mod tests {
         core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
         core.chunks.trim();
         let limit = core.stats().used;
-        core.write_state().level0_stop = 4;
+        core.level0_stop.store(4, Ordering::Release);
+        let (build_tx, build_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            build_tx.send(()).unwrap();
+            resume_rx.lock().unwrap().recv().unwrap();
+        }));
         let engine = start(core, limit);
         let ks = engine.ks();
         let compact_hold = engine.core.compacting.lock().unwrap();
 
         std::thread::scope(|scope| {
+            let resume = resume_tx;
             let (tx, rx) = mpsc::channel();
             let ks = &ks;
             let writer = scope.spawn(move || {
                 tx.send(ks.put_seq(b"past-stop", b"x")).unwrap();
             });
+            build_rx.recv().unwrap();
+            crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
+            resume.send(()).unwrap();
             crate::test_support::wait_until(|| {
                 assert!(
                     rx.try_recv().is_err(),
@@ -918,7 +1138,7 @@ mod tests {
             assert_eq!(engine.engine_stats().level0_flushes, 4);
             assert!(rx.try_recv().is_err());
             drop(compact_hold);
-            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+            assert_eq!(rx.recv().unwrap(), Ok(5));
             writer.join().unwrap();
         });
         assert_eq!(ks.get(b"past-stop").unwrap().as_deref(), Some(&b"x"[..]));

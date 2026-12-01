@@ -42,7 +42,8 @@ pub struct EngineStats {
     pub last_seq: u64,
     /// Total memory charged to writer admission: the sum of `memtable_bytes`,
     /// `run_bytes`, `held_bytes`, `snapshot_bytes`, `pool_reserve_bytes`,
-    /// `pool_unaccounted_bytes`, `build_output_bytes` and `build_workspace_bytes`.
+    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`
+    /// and the record cache (if enabled).
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
@@ -97,8 +98,9 @@ pub struct EngineStats {
     pub retained_run_bytes: usize,
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
-    /// Flushes whose runs level 0 holds. Writers wait at 12; pending flushes
-    /// can still publish while they wait.
+    /// Flushes whose runs level 0 holds, a tail run counting as the flushes
+    /// merged into it. Writers wait at 20; pending flushes can still publish
+    /// while they wait.
     pub level0_flushes: usize,
     /// Runs in level 0.
     pub level0_runs: usize,
@@ -140,7 +142,8 @@ pub struct KeyspaceDetail {
     pub block_bytes_live: usize,
     /// The most of its runs whose key ranges share one key.
     pub max_overlap: usize,
-    /// Flushes whose runs its level 0 holds.
+    /// Flushes whose runs its level 0 holds, its tail run counting as the
+    /// flushes merged into it.
     pub level0_flushes: usize,
     /// Runs in its level 0.
     pub level0_runs: usize,

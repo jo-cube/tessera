@@ -5,6 +5,7 @@
 #   scripts/validate.sh deps               resolve and fetch crates (online)
 #   scripts/validate.sh [check]            `just all`, one recipe per step, then a
 #                                          release build (default)
+#   scripts/validate.sh repeat N FILTER... [--load]  repeat library tests
 #   scripts/validate.sh limits             the large-allocation boundary tests
 #   scripts/validate.sh full               check, then limits
 #   scripts/validate.sh msrv-image         add the minimum Rust toolchain (online)
@@ -130,6 +131,7 @@ bounded() {
     ${extra_mounts[@]+"${extra_mounts[@]}"} --workdir /work \
     --env STEP="$label" --env CARGO_HOME=/crates --env CARGO_TARGET_DIR=/cache/target \
     --env CARGO_BUILD_JOBS=2 --env RUST_TEST_THREADS=2 --env CARGO_NET_OFFLINE="$offline" \
+    --env TESSERA_TEST_SEED \
     "$image" sh -c "$INNER" sh "$seconds" "$@"
 }
 
@@ -237,6 +239,11 @@ case "$command" in
   msrv) msrv_check ;;
   deps) fetch_crates ;;
   check) check ;;
+  repeat)
+    count="${1:-}"
+    [[ "$count" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "repeat needs N in 1..999999" >&2; exit 2; }
+    bounded repeat "$((300 + count * 30))" just repeat "$@"
+    ;;
   limits) limits ;;
   full) check; limits ;;
   verify) verify ;;

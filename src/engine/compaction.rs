@@ -30,11 +30,24 @@ impl CompactionPolicy {
             reclaim: false,
         }
     }
+    /// Parallel builders share an allowance capped by the admission budget.
+    pub(super) fn for_threads(limit: Option<usize>, threads: usize) -> Self {
+        let workspace = COMPACTION_WORKSPACE_BYTES.saturating_mul(threads.max(1));
+        Self {
+            max_workspace_bytes: limit.map_or(workspace, |n| (n / 8).clamp(1, workspace)),
+            ..Self::for_memory(limit)
+        }
+    }
     #[cfg(test)]
     pub(super) fn with_test_policy(self, policy: Self) -> Self {
+        let max_workspace_bytes = if policy.max_workspace_bytes == COMPACTION_WORKSPACE_BYTES {
+            self.max_workspace_bytes
+        } else {
+            self.max_workspace_bytes.min(policy.max_workspace_bytes)
+        };
         Self {
             max_input_bytes: self.max_input_bytes.min(policy.max_input_bytes),
-            max_workspace_bytes: self.max_workspace_bytes.min(policy.max_workspace_bytes),
+            max_workspace_bytes,
             ..policy
         }
     }
@@ -164,9 +177,11 @@ pub(crate) struct CompactionReport {
 /// pieces published earlier remain visible.
 pub(super) struct CompactionJob<'e> {
     pub(super) engine: &'e Core,
-    pub(super) _serial: MutexGuard<'e, ()>,
+    pub(super) _serial: LockGuard<MutexGuard<'e, ()>>,
     /// The keyspace whose runs it compacts.
     pub(super) keyspace: u32,
+    /// Cleared when that keyspace is dropped.
+    pub(super) live: Arc<AtomicBool>,
     pub(super) inputs: Vec<SharedRun>,
     /// Unselected runs whose key ranges overlap the inputs' span. They may
     /// hold older versions that the inputs' tombstones hide.
@@ -182,10 +197,19 @@ pub(super) struct CompactionJob<'e> {
     pub(super) cuts: OutputCuts,
     /// The source's largest key to advance the source level's cursor past.
     pub(super) cursor: Option<Vec<u8>>,
-    /// Stored size of a full target-length run, using the planner estimate.
+    /// Stored size of a full target-length run in the destination level.
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
+    /// Whether it is a step of a tail cascade.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) tail: bool,
+    #[cfg(test)]
+    pub(super) trace_inputs: Vec<RunIdentity>,
+    #[cfg(test)]
+    pub(super) trace_outputs: Mutex<Vec<SharedRun>>,
+    #[cfg(test)]
+    pub(super) trace_cuts: Mutex<Vec<Vec<u8>>>,
 }
 
 /// A compaction step chosen under the lock: a job to build or a finished move.
@@ -195,6 +219,12 @@ pub(super) enum Begun<'e> {
 }
 
 impl<'e> CompactionJob<'e> {
+    /// Whether its keyspace was dropped since the job began. Keyspace IDs
+    /// are never reused, so one re-created under the same name is not it.
+    pub(super) fn dropped(&self) -> bool {
+        !self.live.load(Ordering::Acquire)
+    }
+
     pub(super) fn input_bytes(&self) -> usize {
         physical_runs(&self.inputs)
             .map(|run| run.run.stored_len())
@@ -300,22 +330,26 @@ impl<'e> CompactionJob<'e> {
 
     /// Merges the inputs without the state lock.
     ///
-    /// A tombstone is kept if any other run overlapping the inputs has a key
-    /// range covering its key, since that run may hold an older value; runs
-    /// published later come from flushes and hold only newer updates. On an
+    /// A tombstone is kept if any run in `self.others` (overlapping runs
+    /// outside `inputs` that may hold a record at or below the inputs'
+    /// newest sequence) has a key range covering its key, since that run may
+    /// hold an older value; runs with strictly newer sequences, and flushes
+    /// published while the merge builds, hold only newer updates. On an
     /// error nothing is built and the engine is unchanged.
     pub(super) fn build(
         self,
         workspace: &mut MergeWorkspace,
     ) -> Result<BuiltCompaction<'e>, CompactionError> {
         let threads = self.engine.background_threads;
-        self.build_with_threads(workspace, threads)
+        self.build_with_threads(workspace, Some(threads))
     }
 
+    /// Builds the output in pieces from the inputs, `threads` at once, or
+    /// with `None` in one piece.
     pub(super) fn build_with_threads(
         self,
         workspace: &mut MergeWorkspace,
-        threads: usize,
+        threads: Option<usize>,
     ) -> Result<BuiltCompaction<'e>, CompactionError> {
         let (output, charge) = self.build_inputs(
             &self.inputs,
@@ -335,7 +369,7 @@ impl<'e> CompactionJob<'e> {
         &self,
         inputs: &[SharedRun],
         workspace: &mut MergeWorkspace,
-        threads: usize,
+        threads: Option<usize>,
         workspace_allowance: usize,
         budget: Option<Arc<crate::run::OutputBudget>>,
     ) -> Result<(crate::run::Compacted, resources::BuildCharge<'e>), CompactionError> {
@@ -355,10 +389,13 @@ impl<'e> CompactionJob<'e> {
             .iter()
             .map(|run| run.run.key_range().expect(NOT_EMPTY))
             .collect();
+        // A level-0 tail run keeps every tombstone.
+        let tail_run = matches!(self.dest, Dest::Level(0));
         let keep_tombstone = |key: &[u8]| {
-            ranges
-                .iter()
-                .any(|range| range.min <= key && key <= range.max)
+            tail_run
+                || ranges
+                    .iter()
+                    .any(|range| range.min <= key && key <= range.max)
         };
         let floors = self.seq_floors_for(inputs);
         let limits = CompactLimits {
@@ -371,19 +408,20 @@ impl<'e> CompactionJob<'e> {
         };
         #[cfg(feature = "diagnostics")]
         crate::run::copy_audit::set_bottom_inputs(
-            (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0).then(
-                || {
-                    let state = self.engine.read_state();
-                    let space = state
-                        .keyspace(self.keyspace)
-                        .expect("a compacting keyspace");
+            (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0)
+                .then(|| {
+                    let state = self.engine.read_shared();
+                    // A keyspace dropped since the job began is not audited.
+                    let space = state.keyspace(self.keyspace).ok()?;
                     let bottom = space.levels.runs().last().expect("a bottom level");
-                    inputs
-                        .iter()
-                        .map(|run| bottom.iter().any(|b| Arc::ptr_eq(b, run)))
-                        .collect()
-                },
-            ),
+                    Some(
+                        inputs
+                            .iter()
+                            .map(|run| bottom.iter().any(|b| Arc::ptr_eq(b, run)))
+                            .collect(),
+                    )
+                })
+                .flatten(),
         );
         let output = if let Some(budget) = budget {
             crate::run::compact_limited_in(
@@ -401,8 +439,8 @@ impl<'e> CompactionJob<'e> {
                 keep_tombstone,
                 limits,
                 &self.cuts,
-                threads,
-                self.estimated_run_bytes,
+                threads.unwrap_or(1),
+                threads.map_or(usize::MAX, |_| self.estimated_run_bytes),
                 (workspace, &self.engine.chunks, &floors),
             )
             .map_err(CompactionError::from)
@@ -449,12 +487,35 @@ pub(super) struct BuiltCompaction<'e> {
 impl BuiltCompaction<'_> {
     /// Publish an ordinary atomic job through the same path as a range piece.
     pub(super) fn publish(self) -> Result<CompactionReport, CompactionError> {
-        self.job
-            .publish_inputs(&self.job.inputs, self.output, self.charge, true)
+        let report = self
+            .job
+            .publish_inputs(&self.job.inputs, self.output, self.charge, true)?;
+        #[cfg(test)]
+        self.job.emit_trace(report.output_bytes);
+        Ok(report)
     }
 }
 
 impl<'e> CompactionJob<'e> {
+    #[cfg(test)]
+    pub(super) fn emit_trace(&self, output_bytes: usize) {
+        let hook = self.engine.on_compaction_step.lock().unwrap().clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let outputs = std::mem::take(&mut *self.trace_outputs.lock().unwrap());
+        let cuts = std::mem::take(&mut *self.trace_cuts.lock().unwrap());
+        hook(CompactionStepTrace {
+            cuts,
+            keyspace: self.keyspace,
+            level: self.level,
+            kind: self.kind,
+            inputs: self.trace_inputs.clone(),
+            outputs,
+            output_bytes,
+        });
+    }
+
     pub(super) fn publish_inputs(
         &self,
         inputs: &[SharedRun],
@@ -466,9 +527,14 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("job_before_publish", self.engine.stats());
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
-        let mut state = self.engine.write_state();
-        // Dropping a keyspace waits for compactions, so it is live.
-        let space = state.space_mut(self.keyspace);
+        let mut state = self.engine.write_shared();
+        // A keyspace dropped during the build retired the inputs already, and
+        // its ID is never reused: the output is discarded unpublished.
+        let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+            drop((state, output, charge));
+            self.engine.resources.changed();
+            return Ok(CompactionReport::default());
+        };
         if space.runs.iter().filter(|run| is_input(run)).count() != inputs.len() {
             drop(state);
             unreachable!("compactions are serialized, so only this one removes runs");
@@ -496,12 +562,21 @@ impl<'e> CompactionJob<'e> {
         };
         #[cfg(feature = "diagnostics")]
         let copied_raw = output.copied.raw as usize;
+        #[cfg(test)]
+        let output_pieces = output.pieces;
         let outputs: Vec<SharedRun> = published(output.runs).collect();
         if space.levels.replace(inputs, &outputs, self.dest).is_err() {
             return Err(CompactionError::Stale);
         }
         if let Some(key) = &self.cursor {
             space.levels.advance(self.level, key);
+        }
+        #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
+        if let Dest::Level(level) = self.dest {
+            let stored = output.output_bytes + output.held_bytes;
+            space
+                .levels
+                .record_merge(level, output.logical_bytes, stored);
         }
         #[cfg(feature = "diagnostics")]
         #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
@@ -519,11 +594,23 @@ impl<'e> CompactionJob<'e> {
         }
         let space = state.space_mut(self.keyspace);
         space.runs.retain(|run| !is_input(run));
+        #[cfg(test)]
+        self.trace_outputs
+            .lock()
+            .unwrap()
+            .extend(outputs.iter().cloned());
+        #[cfg(test)]
+        self.trace_cuts.lock().unwrap().extend(output_pieces);
         space.runs.extend(outputs);
-        state.published([self.keyspace]);
+        state.published(
+            [self.keyspace],
+            &self.engine.level0_flushes,
+            &self.engine.dir_version,
+        );
         state.retire_runs(self.keyspace, inputs);
         drop(charge);
         drop(state);
+        self.engine.evict_reader_caches();
         self.engine.resources.changed();
         self.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]

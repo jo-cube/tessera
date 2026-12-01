@@ -51,10 +51,7 @@ impl EngineDiagnostics for Engine {
 
     fn wait_for_compaction(&self) -> crate::Result<()> {
         let _open = self.shared.enter()?;
-        match &self.core.background {
-            Some(signal) => Ok(signal.wait()?),
-            None => Ok(()),
-        }
+        Ok(self.core.complete_compaction()?)
     }
 
     fn background_status(&self) -> Option<BackgroundStatus> {
@@ -142,7 +139,7 @@ pub struct LevelMemory {
 /// Every keyspace's runs by level, level 0 first and the bottom level
 /// last: a keyspace with fewer levels adds its levels below level 0 to the
 /// deepest ones, so that every keyspace's bottom level is the last.
-fn aligned_levels(state: &super::State) -> Vec<Vec<super::SharedRun>> {
+fn aligned_levels(state: &super::SharedState) -> Vec<Vec<super::SharedRun>> {
     let depth = state
         .keyspaces
         .values()
@@ -167,7 +164,7 @@ fn aligned_levels(state: &super::State) -> Vec<Vec<super::SharedRun>> {
 /// Memory of each level over every keyspace, level 0 first and the bottom
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     aligned_levels(&state)
         .iter()
         .map(|runs| {
@@ -197,7 +194,7 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
 /// (`0` for level 0 through `depth` for the bottom level), returning
 /// `(depth, map)`.
 pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let depth = levels.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
@@ -209,7 +206,7 @@ pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, u
     (depth, map)
 }
 
-/// Drained run shape for the streaming comparison harness.
+/// Published run shape, aligned at the bottom level.
 #[derive(Clone, Debug, Default)]
 pub struct StreamingShape {
     /// Published run counts, level 0 first and bottom level last.
@@ -232,7 +229,7 @@ pub struct StreamingShape {
 /// engine, over every keyspace: levels align at the bottom, as in
 /// [`levels`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
@@ -300,7 +297,7 @@ pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
 /// physical runs, decoded, with its dictionary and the builder's
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
@@ -317,7 +314,7 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 
 /// Raw block bytes of every keyspace's bottom-level physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
-    let state = engine.core.read_state();
+    let state = engine.core.read_shared();
     let levels = aligned_levels(&state);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     super::physical_runs(bottom)
@@ -369,6 +366,51 @@ pub(super) fn bottom_job(
     }
 }
 
+/// Per-job piece concurrency and admission statistics.
+#[derive(Clone, Debug)]
+pub struct PieceJob {
+    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`.
+    pub mode: &'static str,
+    /// Destination level index, or `usize::MAX` if not a level.
+    pub dest_level: usize,
+    /// Whether the destination is the bottom level.
+    pub bottom: bool,
+    /// Number of pieces in this merge.
+    pub pieces: usize,
+    /// Peak pieces building simultaneously during this merge.
+    pub max_active: usize,
+    /// Total job wall time in nanoseconds.
+    pub wall_ns: u64,
+    /// Sum of individual piece build times in nanoseconds.
+    pub piece_build_ns: u64,
+    /// Pieces that waited in admission for capacity.
+    pub waited_pieces: usize,
+    /// Total worker-thread nanoseconds spent waiting in admission for capacity.
+    pub take_wait_ns: u64,
+    /// Pipeline shared capacity in bytes (`0` outside the concurrent pipeline).
+    pub capacity: usize,
+    /// Per-piece output budget floor in bytes (`0` outside the concurrent pipeline).
+    pub output_budget: usize,
+    /// Initial per-piece output requests in bytes.
+    pub requests: Vec<usize>,
+    /// Piece retries after an output limit was reached.
+    pub retries: usize,
+    /// Stored input bytes of this merge.
+    pub input_bytes: usize,
+    /// Stored output bytes of this merge.
+    pub output_bytes: usize,
+}
+static PIECE_JOB_OBSERVER: std::sync::OnceLock<fn(PieceJob)> = std::sync::OnceLock::new();
+/// Install the repository tool's per-merge piece concurrency sink.
+pub fn set_piece_job_observer(observer: fn(PieceJob)) {
+    assert!(PIECE_JOB_OBSERVER.set(observer).is_ok());
+}
+pub(super) fn piece_job(job: PieceJob) {
+    if let Some(observer) = PIECE_JOB_OBSERVER.get() {
+        observer(job);
+    }
+}
+
 /// Concurrent-piece memory and writer-backpressure counters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Maintenance {
@@ -392,24 +434,51 @@ pub struct Maintenance {
     pub level0_wait_ns: u64,
     /// Writer nanoseconds waiting on frozen memtable flushes.
     pub flush_wait_ns: u64,
+    /// Flush worker nanoseconds spent building and publishing flushes.
+    pub flush_busy_ns: u64,
+    /// Compaction worker nanoseconds spent executing merges.
+    pub merge_busy_ns: u64,
+    /// Sum of merge worker thread nanoseconds spent building and publishing pieces.
+    pub merge_thread_busy_ns: u64,
     /// Writer nanoseconds waiting on memory-limit admission or reclamation.
     pub memory_wait_ns: u64,
     /// Reader acquisitions that entered the writer-priority gate.
     pub gate_waits: u64,
     /// Exclusive state-lock acquisitions.
     pub write_locks: u64,
+    /// Nanoseconds exclusive acquisitions spent from entry until they held
+    /// the state lock, the writer-priority gate included. Timing costs two
+    /// clock reads per acquisition in diagnostics builds.
+    pub write_lock_wait_ns: u64,
+    /// Shared state-lock acquisitions.
+    pub read_locks: u64,
+    /// Nanoseconds shared acquisitions spent from entry until they held the
+    /// state lock, the writer-priority gate included.
+    pub read_lock_wait_ns: u64,
     /// Write groups executed through the combiner.
     pub write_groups: u64,
     /// Write requests applied through the combiner (leaders and followers).
     pub grouped_writes: u64,
     /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
     pub write_group_sizes: [u64; super::combiner::GROUP_SIZE_BUCKETS],
+    /// Output bytes published by timing- or pressure-driven compactions.
+    pub forced_compaction_bytes: u64,
+    /// Output bytes published by the tail cascades of complete passes.
+    pub tail_compaction_bytes: u64,
+    /// Merges of two small neighbouring runs.
+    pub neighbour_merges: u64,
+    /// Record cache lookups that hit and missed, and the bytes it is charged.
+    pub record_cache_hits: u64,
+    pub record_cache_misses: u64,
+    pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &engine.core.resources;
     let (current, peak) = p.outputs.snapshot();
+    let records = engine.core.records.as_ref();
+    let (hits, misses) = records.map_or((0, 0), |records| records.lookups());
     Maintenance {
         unpublished_bytes: current,
         peak_unpublished_bytes: peak,
@@ -421,18 +490,56 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         level0_waits: p.level0_waits.load(Relaxed),
         level0_wait_ns: p.level0_wait_ns.load(Relaxed),
         flush_wait_ns: p.flush_wait_ns.load(Relaxed),
+        flush_busy_ns: p.flush_busy_ns.load(Relaxed),
+        merge_busy_ns: p.merge_busy_ns.load(Relaxed),
+        merge_thread_busy_ns: p.merge_thread_busy_ns.load(Relaxed),
         memory_wait_ns: p.memory_wait_ns.load(Relaxed),
         gate_waits: p.gate_waits.load(Relaxed),
         write_locks: p.write_locks.load(Relaxed),
+        write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
+        read_locks: p.read_locks.load(Relaxed),
+        read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
         write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),
+        forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
+        tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
+        neighbour_merges: p.neighbour_merges.load(Relaxed),
+        record_cache_hits: hits,
+        record_cache_misses: misses,
+        record_cache_bytes: records.map_or(0, |records| records.charged()),
     }
+}
+
+/// Generation cascades every live keyspace has opened.
+pub fn cascades(engine: &Engine) -> u64 {
+    let state = engine.core.read_shared();
+    state
+        .keyspaces
+        .values()
+        .map(|space| space.levels.cascades)
+        .sum()
+}
+
+/// Output bytes published by timing- or pressure-driven compactions.
+pub fn forced_compaction_bytes(engine: &Engine) -> u64 {
+    engine
+        .core
+        .resources
+        .forced_compaction_bytes
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resets the recorded peak level-0 ticket count to the current count and returns it.
+pub fn take_max_level0_flushes(engine: &Engine) -> usize {
+    let mut shared = engine.core.write_shared();
+    let current = shared.level0_flushes;
+    std::mem::replace(&mut shared.max_level0_flushes, current)
 }
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
 pub fn level0_flushes(engine: &Engine) -> usize {
-    engine.core.read_state().level0_flushes
+    engine.core.read_shared().level0_flushes
 }
 
 /// Holds off new compaction jobs until the guard drops, after any job in
@@ -457,6 +564,22 @@ pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
 /// Panics if the state lock is poisoned or a synchronous builder panics.
 pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::Result<bool> {
     Ok(engine.core.compact_step(workspace)?.is_some())
+}
+
+/// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
+/// timing-determined rotations. Flush job count is `EngineStats::flushes`.
+pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
+    let core = &engine.core;
+    (
+        core.rotations.load(std::sync::atomic::Ordering::Relaxed),
+        core.read_shared()
+            .keyspaces
+            .values()
+            .map(|s| s.levels.next_flush())
+            .sum(),
+        core.timing_rotations
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

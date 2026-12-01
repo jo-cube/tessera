@@ -1,243 +1,337 @@
 # Guide
 
-This guide covers what an application needs to know beyond the
-[README](../README.md): how operations behave across keyspaces, how memory is
-budgeted, how to use handles from several threads, what a checkpoint
-guarantees, and the limits. The rustdoc (`cargo doc --open`) states each
-method's contract; [ARCHITECTURE.md](../ARCHITECTURE.md) explains the
-internals.
+Start with the [recipes](#recipes) for your workload, then use the
+[behaviour reference](#behaviour-reference) for exact rules on consistency,
+memory, threading, checkpoints, errors and limits. Every option's default,
+range and trade-off lives in [docs/options.md](options.md); API method
+contracts live in rustdoc (`cargo doc --open`).
 
-## Operations and consistency
+## Recipes
 
-Keys and values are byte strings. Keys compare bytewise, and empty keys and
-values are valid. Every key lives in one [keyspace](#keyspaces); the same key
-in two keyspaces is two records.
+### Materialized view rebuilt from a log
 
-- **Writes.** `Keyspace::put` and `Keyspace::delete` change one key.
-  `Engine::write` applies a `WriteBatch` atomically: a read sees all of it or
-  none of it, and a failed write applies none. A batch may span any number of
-  keyspaces of one engine; later operations on one key win. A batch naming a
-  dropped keyspace fails whole with `KeyspaceDropped`.
-- **Large batches.** A batch charged at least half of `memtable_size` whose
-  keys in one keyspace strictly ascend is built into runs outside the state
-  lock, so reads and other writes continue while it builds. So is any batch
-  charged more than `memtable_size`. Both are still atomic.
-- **Latest-state reads.** `Keyspace::get` copies the value it finds.
-  `Engine::reader` returns a `Reader` whose `get` and `multi_get` each read
-  the state of their moment: one `multi_get` is consistent across its keys,
-  but two calls may see different states. A scan pins the state from the
-  call that starts it until the reader's next call or drop, so it sees no
-  later write.
-- **Snapshots.** `Engine::snapshot` captures every keyspace at one moment.
-  Each read through `Snapshot::reader` sees that moment, so several gets and
-  scans, across keyspaces, agree. Snapshot reads borrow values in place.
-- **Scans** return each live key once, in ascending order. `Reader::prefix`
-  matches raw bytes; `Reader::range` accepts any std range over byte strings,
-  `..` or a pair of `Bound`s. Deleted keys never appear.
+Use this pattern when your process rebuilds queryable state (rows, secondary
+indexes and aggregates) from an upstream log, serves concurrent readers, and
+checkpoints periodically so restarts replay only recent log events. Full
+program: [`examples/materialized_view.rs`](../examples/materialized_view.rs).
+For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-with-exact-resume).
 
-## Keyspaces
+1. **Co-locate related keyspaces by entity partition.** Open keyspaces with
+   [`Engine::keyspace_with`](#keyspaces-and-partitioning) using the same
+   `PartitionKey` so every key for one entity hashes to the same memtable
+   partition across keyspaces. Keep each `WriteBatch` inside one partition:
+   single-partition batches lock only that partition and scale with writers,
+   while multi-partition batches lock every partition they touch.
+2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
+   feed records in sorted batches charged at least `memtable_size / 2` to build
+   runs directly outside partition locks, then call `engine.checkpoint()`.
+3. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
+   decompression buffers are reused. Use `engine.snapshot()` whenever a query
+   must see consistent data across keyspaces (for example, scanning an index
+   and looking up each row).
+4. **Tune for read-heavy views.** Enable `record_cache_size` (start at
+   4–16 MiB) when readers hit hot keys that writers rarely update; consider
+   `Compression::ZstdFastDecode` if point-read CPU matters more than stored
+   bytes. See [docs/options.md](options.md).
 
-`Engine::keyspace(name)` opens a keyspace, creating it if it is missing.
-`Engine::existing_keyspace(name)` opens it only if it exists and returns
-`None` otherwise, which suits code that reopens a directory and expects its
-keyspaces: a misspelt name is reported instead of creating an empty keyspace.
-Names are 1 to 64 bytes of ASCII letters, digits, `_`, `.` and `-`, compared
-exactly. `Engine::keyspaces` lists the live ones in bytewise order.
+```rust,ignore
+let mut opts = Options::default();
+opts.record_cache_size = 8 << 20;
+let engine = Engine::open(&dir, opts)?;
+// On reopen, call keyspace_with before keyspace/existing_keyspace to set the session rule.
+let rows = engine.keyspace_with("rows", PartitionKey::Until(b'/'))?;
+let by_customer = engine.keyspace_with("by_customer", PartitionKey::Until(b'/'))?;
 
-`Engine::drop_keyspace(name)` removes a keyspace and its data and returns
-whether it existed. Afterwards its handles, and batches that name it, fail
-with `KeyspaceDropped`; snapshots taken before the drop still read it. The
-name can be created again: the recreated keyspace starts empty, gets another
-internal ID, and handles of the dropped one never reach it. Through a
-snapshot, a keyspace created after the snapshot reads as empty. Creations and
-drops become durable at the next checkpoint.
+// Single-partition, cross-keyspace atomic upsert for customer "ada":
+let mut batch = WriteBatch::new();
+batch.put(&rows, b"ada/order/0001", b"{\"total\":42}");
+batch.put(&by_customer, b"ada/open/0001", b"");
+engine.write(&batch)?;
 
-Keyspaces are cheap but not free. Each has its own levels and runs, so a
-flush that touches *k* keyspaces publishes at least *k* runs, each with its
-own index, filter and dictionaries. Hundreds of keyspaces are fine; many tiny
-ones cost more stored bytes than one keyspace holding the same records
-with a key prefix.
+// Consistent cross-keyspace read with two readers on one snapshot:
+let snap = engine.snapshot();
+let (mut idx, mut val) = (snap.reader(), snap.reader());
+let mut scan = idx.prefix(&by_customer, b"ada/open/");
+while let Some((k, _)) = scan.next()? {
+    let order = &k[b"ada/open/".len()..];
+    let _row = val.get(&rows, &[b"ada/order/", order].concat())?;
+}
+```
 
-## Memory and admission
+### Stream-processing state with exact resume
 
-`Options::memory_limit` is one writer-admission budget for the whole engine,
-unlimited by default and at least 2 MiB when set, so that the active
-memtable has room to fill one 1 MiB pool chunk. `Stats::memory_used` sums:
+Use this pattern for a partitioned stream consumer (for example, Kafka) that
+maintains keyed state and tumbling windows and must resume without gaps or
+re-applying already-checkpointed offsets. Full program:
+[`examples/stream_state.rs`](../examples/stream_state.rs).
 
-- charged memtables: their arena bytes, including overwritten values, plus
-  80 bytes and the keyspace prefix (1 to 5 bytes) per entry, plus history
-  that snapshots pin;
-- stored runs with their filters, indexes and block counts;
-- sources released by the engine but still held by snapshots and scans
+1. **Store offsets in a keyspace in the same `WriteBatch`.** Write each
+   partition's updated state, window entry and next input offset in one
+   `WriteBatch`. Any checkpoint then commits offsets that match the data
+   exactly, even while other writer threads continue. (Use `checkpoint_with`
+   for offsets only when a single writer or an application barrier guarantees
+   no write happens between choosing the metadata and calling
+   `checkpoint_with`.)
+2. **Use one keyspace per tumbling window and drop closed ones.** Once a window
+   closes and its final scan finishes, call `engine.drop_keyspace(name)` to
+   reclaim its runs immediately (unless held by a live snapshot).
+3. **Checkpoint at most once per `memtable_size` of writes.** Each checkpoint
+   flushes the active memtable into level 0 regardless of how full it is.
+   Count each write as `key + value + 80` bytes and checkpoint after at least
+   about one `memtable_size` of writes; checkpointing much more often
+   multiplies compaction and disk I/O.
+4. **Reopen and resume.** On restart, verify expected keyspaces exist (using
+   `existing_keyspace` for unpartitioned keyspaces, or checking
+   `engine.keyspaces()` before calling `keyspace_with` for partitioned ones),
+   read each partition's recovered offset, and replay from there.
+
+```rust,ignore
+let state = engine.keyspace_with("state", PartitionKey::Until(b'/'))?;
+let offsets = engine.keyspace_with("offsets", PartitionKey::Until(b'/'))?;
+let win = engine.keyspace_with("win-0", PartitionKey::Until(b'/'))?;
+
+let mut batch = WriteBatch::new();
+batch.put(&state, b"p0/user-7", b"count=3");
+batch.put(&win, b"p0/user-7", b"1");
+batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
+engine.write(&batch)?;
+// Checkpoint after ~memtable_size of writes; drop old windows after scanning:
+engine.drop_keyspace("win-0")?;
+```
+
+### Bulk loading and write-heavy tuning
+
+- **Sorted bulk ingestion:** a `WriteBatch` whose keys strictly ascend (by
+  keyspace prefix, then key) and whose charge is at least `memtable_size / 2`
+  (or any batch charged over `memtable_size`) is built into runs outside
+  partition locks, skipping the memtable and first flush while remaining atomic;
+  before publishing it waits on earlier frozen cohorts, any overlapping active
+  cohort and room in level 0; if writers rewrite its keys meanwhile, later
+  writes of those keys wait until it publishes, while other writes proceed (see
+  [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
+- **Partition-local batches:** open write-heavy keyspaces with `keyspace_with`
+  and keep each batch's keys in one partition so concurrent writers lock
+  different partitions instead of serializing across them.
+- **Option levers** (see [docs/options.md](options.md) and
+  [docs/performance.md](performance.md#tuning-trade-offs)):
+  - Raise `block_size` (for example, 4–16 KiB) for faster bulk loads and
+    smaller stored size, trading slower point reads and read-modify-write.
+  - Raise `memtable_size` to write fewer bytes per logical byte, trading higher
+    peak memory, slower loads and more stored space while undrained.
+  - Lower `level_ratio` or raise `background_threads` to absorb heavier update
+    rates; use `Compression::Uncompressed` if data does not compress.
+- **Level-0 stop peak:** under heavy updates, level 0 can accumulate up to 20
+  flushes before writers stall (plus at most 2 pending frozen cohorts finishing
+  their flush), so budget peak RAM for that flush-size multiple.
+
+## Behaviour reference
+
+### Operations and consistency
+
+Keys and values are arbitrary byte strings; empty keys and values are valid.
+Keys compare bytewise. The same key in two keyspaces is two distinct records.
+
+- **Writes:** `Keyspace::put` and `Keyspace::delete` mutate one key.
+  `Engine::write` applies a `WriteBatch` atomically across any number of
+  keyspaces of the same engine; later operations on a key win, and a failed
+  batch applies nothing. A batch referencing a dropped keyspace fails whole
+  with `ErrorKind::KeyspaceDropped`.
+- **Latest-state reads:** `Keyspace::get` copies the latest value. `Engine::reader`
+  returns a `Reader` whose `get` and `multi_get` each see the state of their
+  moment (`multi_get` is consistent across its keys; separate calls may see
+  different states). A scan pins the state at start until the reader's next
+  call or drop.
+- **Snapshots:** `Engine::snapshot` captures every keyspace atomically without
+  holding a lock. All calls through `Snapshot::reader` see that moment and
+  borrow values in place.
+- **Scans:** `Reader::prefix` matches raw key bytes; `Reader::range` accepts
+  any `RangeBounds` over byte slices or `Vec<u8>`. Scans yield live keys once
+  in ascending order and omit tombstones.
+
+### Keyspaces and partitioning
+
+- `Engine::keyspace(name)` opens or creates an unpartitioned keyspace (all keys
+  and scans route to partition 0).
+- `Engine::keyspace_with(name, key)` opens or creates a keyspace routed by a
+  [`PartitionKey`](options.md#keyspace-partitioning-partitionkey). Only the
+  extracted slice is hashed (never the keyspace name or ID), so matching keys
+  co-locate across keyspaces. Keys too short for the rule route to partition 0.
+- **Session scope:** a keyspace's partition rule is fixed on its first handle
+  in an open session and is not persisted in checkpoints. Calling `keyspace` or
+  `existing_keyspace` afterwards reuses the fixed rule; calling `keyspace_with`
+  with a different rule (or after `keyspace`/`existing_keyspace` fixed it as
+  plain) fails with `ErrorKind::InvalidInput`. Reopening starts a fresh session.
+- **Scan routing:** `Reader::prefix` stays on one partition whenever the prefix
+  contains a complete partition key (`Prefix`, `Until`, or prefix-stable
+  `Custom`); shorter prefixes, `WholeKey` and `Reader::range` merge all
+  partitions.
+- `Engine::existing_keyspace(name)` opens a keyspace only if it exists
+  (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
+  order.
+- Names are 1–64 bytes of ASCII `[A-Za-z0-9_.-]`.
+- `Engine::drop_keyspace(name)` removes a keyspace and retires its runs at once
+  (snapshots taken before keep reading it); its handles and batches fail with
+  `KeyspaceDropped`. Recreating the name starts an empty keyspace with a new
+  internal ID. Creations and drops become durable at the next checkpoint that
+  starts after they return (a checkpoint already past its rotation keeps the
+  catalog at its cut).
+- **Overhead:** each keyspace owns its own levels and runs, so a flush touching
+  *k* keyspaces publishes at least *k* runs (each with index, filter and
+  dictionaries). Prefer key prefixes over thousands of tiny keyspaces.
+
+### Memory and admission
+
+`Options::memory_limit` is a shared writer-admission budget across all
+keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
+
+- active and frozen memtables (arena bytes including overwritten payloads, plus
+  80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
+  history);
+- published runs with their filters, indexes and metadata (`Stats::stored_bytes`
+  plus held metadata);
+- retired runs and memtables kept alive by snapshots and scans
   (`Stats::snapshot_bytes`);
-- the chunk pool's free reserve (at most 32 MiB) and unused checked-out
-  capacity;
-- estimates of builds in progress.
+- the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
+- estimates of in-flight flush, ingest and compaction builds;
+- record-cache entries, if enabled.
 
-Below 90% of the limit writers proceed. Above it they wait briefly for a
-flush or compaction to publish. At the limit they request a flush and
-reclamation, and fail with `MemoryLimit` only when live data and held
-snapshots leave nothing to reclaim. Reads, snapshots, checkpoints and
-maintenance never wait on the budget, so maintenance can always finish and
-free memory. Writers also wait, whatever the budget, while two frozen
-memtables await a flush or while any keyspace's level 0 holds twelve
-flushes.
+**Admission thresholds:**
 
-Across keyspaces the budget is shared. The memtables are shared too, so one
-busy keyspace can fill them; runs, filters, retained sources and build
-estimates are summed over keyspaces. `Stats::keyspaces` gives each keyspace's
-`stored_bytes`, which add up to `Stats::stored_bytes`. Memtable bytes are not
-attributed to keyspaces. Dropping a keyspace releases its runs at once
-(unless snapshots hold them); its memtable entries stay charged until the next
-flush discards them.
+- Below 90% of `memory_limit`: writers proceed.
+- 90%–100%: writers evict record-cache entries worth the excess, request
+  compaction and wait briefly (2 ms) for publication.
+- At 100%: writers trim the pool reserve, flush active/frozen memtables, wait
+  for published flushes to release their tables and for in-flight builds, then
+  ask compaction to reclaim. A write fails with
+  `ErrorKind::MemoryLimit` only when live data and held snapshots leave nothing
+  reclaimable.
+- Reads, snapshots, checkpoints and background maintenance never wait on the
+  budget.
+- Regardless of `memory_limit`, writers wait while 2 frozen cohorts await flush
+  or while any keyspace's level 0 holds 20 flushes (`LEVEL0_STOP`).
 
-The budget is not a cap on the process's memory. Reader buffers (up to 1 MiB
-retained per buffer, pooled per engine), queued write-combiner copies (up to
-1 MiB per waiting writer), allocator overhead and native Zstandard contexts
-are outside it. An active memtable plus two frozen ones can charge about
-192 MiB at the default `memtable_size`.
+`Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
+`Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
+Reader buffers (up to 1 MiB retained per buffer in an engine pool of 2 per
+CPU), queued write-combiner copies (up to 1 MiB per waiting writer), allocator overhead
+and native Zstandard contexts sit outside the budget. On Linux with glibc,
+freed buffers may remain resident; see
+[Linux resident memory](performance.md#linux-resident-memory).
 
-### Resident memory on Linux
+### Record cache
 
-With glibc, freed buffers can stay resident, so RSS may remain well above
-`memory_used` after compaction. Setting
-`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288` at process start lets
-large freed allocations return to the operating system, which removes most of
-that gap. It affects every allocation in the process and can change
-throughput, so measure it with the application's workload. Allocators that
-return freed memory, such as mimalloc or jemalloc with default settings,
-avoid the retention too. See
-[performance](performance.md#linux-resident-memory).
+`Options::record_cache_size` (default `0`, off) caches point-read results
+(`Reader::get`, `Reader::multi_get`, `Keyspace::get`) that missed the memtables
+and read the runs—both found values and absent keys. A key enters on its second
+miss.
 
-## Threads and handles
+- **Invalidation:** entries are tagged with the keyspace's run-directory
+  generation. Any flush, large batch or compaction of that keyspace makes its
+  older entries stale; the next read refreshes them. Snapshots skip the cache.
+- **When to use it:** enable when readers repeatedly query keys that writers
+  rarely update (for example, a materialized view). Recently written keys are
+  already answered by memtables, and read-modify-write patterns never hit.
+  Start at 4–16 MiB and measure: a keyspace publishing many times per second
+  refills the cache constantly, and closed-loop readers can increase partition
+  lock contention. At a fixed read demand, hits reduce reader CPU.
+- **Accounting:** each entry charges power-of-two allocator-rounded sizes for
+  the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
+  128 bytes for map/queue slots. Counted in `Stats::memory_used`, capped at
+  `memory_limit / 16`, and evicted first under memory pressure.
 
-`Engine`, `Keyspace` and `Snapshot` are cheap `Clone + Send + Sync` handles:
-clone them into threads, or share references with `std::thread::scope`.
-`WriteBatch`, `Stats` and `Error` are `Send + Sync`.
+### Threads and handles
 
-A `Reader` is `Send` but not `Sync`; take one per thread and keep it. Its
-buffers, decompression contexts and result vector are reused across calls and
-return to a pool in the engine (two per CPU) when it drops. Values a reader
-returns borrow it until its next call, so copy what must outlive that call.
-A `MultiGet` returns its vector to the reader when dropped, so it holds the
-reader's borrow until it is dropped or goes out of scope; drop it explicitly
-before the next call in the same scope. A `Scan` borrows its reader for its
-whole life, so to look keys up while scanning, take a second reader of the
-same snapshot.
+- `Engine`, `Keyspace` and `Snapshot` are cheap `Clone + Send + Sync` handles.
+  `WriteBatch`, `Stats` and `Error` are `Send + Sync`.
+- `Reader` is `Send`, not `Sync`: keep one per thread. Returned values borrow
+  the reader until its next call; `MultiGet` holds that borrow until dropped
+  (returning its result buffer to the reader), and `Scan` holds it for its
+  lifetime (use a second reader on the same snapshot to look up keys while
+  scanning).
+- No public call holds an internal lock after returning.
+- Each engine runs one flush worker and one compaction worker (which fans out
+  across `background_threads` for pieces). `Engine::close` or dropping the last
+  `Engine` and `Keyspace` handle joins both workers and releases `LOCK` without
+  writing to disk. After `close`, remaining handles fail with `Stopped`;
+  existing `Snapshot` handles keep working.
 
-No public call holds a lock when it returns, so there is no lock ordering for
-an application to follow. Each engine runs a flush worker and a compaction
-worker; compaction builds up to `background_threads` pieces at once. The
-engine stops when `Engine::close` is called or when its last `Engine` and
-`Keyspace` handle is dropped: both join the workers and release `LOCK`. After
-`close`, other handles fail with `Stopped`. Snapshots, and readers of them,
-keep working after the engine closes.
+### Durability, checkpoints and recovery
 
-## Durability, checkpoints and metadata
+Nothing is written to disk except by `Engine::checkpoint` and
+`Engine::checkpoint_with`. Closing, dropping or crashing loses all writes since
+the last committed checkpoint.
 
-Nothing reaches disk except a checkpoint. There is no write-ahead log:
-closing, dropping or losing the process discards every write since the last
-committed checkpoint.
-
-`Engine::checkpoint` pins the state at one moment, at a memtable rotation,
-then writes outside the state lock while writes and compactions continue. It
-holds every key live at that moment and nothing later. Run files are written
-once under stable IDs and reused by later checkpoints, so a checkpoint writes
-only runs the previous one lacks. The commit is the rename of `CURRENT`, after
-every file and directory is synced; the previous generation's files are kept
-until the next commit. A failure before the commit leaves the previous
-checkpoint intact. An `Io` error from a checkpoint says through
-`Error::checkpoint_committed` whether the commit had happened; if it had, the
-checkpoint is the one recovery opens.
-
-`Engine::checkpoint_with(metadata)` stores an opaque blob of at most 16 MiB
-in the same commit, and `Engine::metadata` returns the latest committed blob,
-including after reopening. A plain `checkpoint` carries the previous blob
-forward, so periodic checkpoints never erase it.
-
-**Recording a position in an input stream.** A consumer of a log such as a
-Kafka topic must resume exactly where its durable state ends.
-
-- *Exact under concurrency:* keep offsets in a keyspace and write them in the
-  same `WriteBatch` as the records they cover. Any checkpoint then holds
-  offsets that match its data, whatever else is written meanwhile. After
-  reopening, read the offsets keyspace and resume from there.
-  [`examples/offsets.rs`](../examples/offsets.rs) does this.
-- *`checkpoint_with`:* the blob describes the checkpoint only if no write
-  happened between choosing it and the call, because the checkpoint pins the
-  state when the call starts. With a single writer that checkpoints between
-  its own batches, that holds.
-
-## Recovery and the on-disk layout
-
-`Engine::open(dir, options)` creates `dir` if needed, takes `dir/LOCK` for the
-engine's life, and recovers the checkpoint `CURRENT` names, or starts empty
-when there is no `CURRENT`. It never falls back to an older generation.
-Recovery checks lengths, checksums, every frame and record, filter membership,
-sequence bounds and copies across runs before it returns; any failure is
-`Corruption` with a message naming what failed, and no engine starts. Run
-files left by an interrupted first checkpoint are removed by the next commit.
+- **Commit protocol:** a checkpoint pins state at a cohort rotation, flushes
+  those tables and writes files outside partition locks while writes continue.
+  Unchanged run files are reused by stable ID. Every new file and directory is
+  synced before atomically renaming `CURRENT.tmp` over `CURRENT`; the previous
+  generation's files remain until the next commit. A failure before commit
+  leaves the previous checkpoint intact; on `ErrorKind::Io`, check
+  `Error::checkpoint_committed()` to see whether `CURRENT` was already replaced.
+- **Metadata:** `checkpoint_with(blob)` stores up to 16 MiB atomically with the
+  checkpoint; `Engine::metadata()` returns the latest committed blob across
+  reopens. Plain `checkpoint()` carries the previous metadata forward.
+- **Recovery:** `Engine::open(dir, options)` creates `dir` if needed, acquires
+  exclusive advisory `dir/LOCK`, and recovers the generation named by `CURRENT`
+  (or starts empty if no `CURRENT` exists). It never falls back to an older
+  generation. Recovery verifies lengths, checksums, frames, dictionaries,
+  records, Bloom filter membership, sequence bounds and cross-run consistency
+  before returning; any failure returns `ErrorKind::Corruption` without
+  starting workers.
 
 ```text
 dir/
   CURRENT                      names the committed generation
-  LOCK                         advisory lock, held while an engine is open
-  runs/<32 hex digits>         one immutable run: blocks, index, Bloom words, CRC-32
-  ckpt-<20 digits>/MANIFEST    keyspaces, runs by keyspace and level, metadata
+  LOCK                         advisory exclusive lock while open
+  runs/<32 hex digits>         immutable run image + Bloom words + CRC-32
+  ckpt-<20 digits>/MANIFEST    keyspaces, runs by keyspace/level, metadata
 ```
 
-Format version 1 covers the run files, the manifest and `CURRENT`. The
-manifest lists the keyspaces (ID, name, level depth) and the next keyspace ID,
-then each run with its keyspace, level, flush group, bounds and checksum,
-then the metadata. A directory of another version fails to open with
-"unsupported manifest version N". [Releases](releases.md#versioning-and-compatibility)
-states the compatibility policy.
+All three files use **format version 1**; an incompatible manifest fails with
+`"unsupported manifest version N"`. See
+[Versioning and compatibility](releases.md#versioning-and-compatibility).
+Durability requires a local POSIX filesystem with working file/directory
+`fsync` and atomic rename; network filesystems and external writers are
+unsupported, and CRC-32 detects accidental corruption rather than tampering.
 
-Durability assumes a local POSIX filesystem with working file and directory
-`fsync` and atomic rename. CRC-32 detects accidental damage; it does not
-authenticate files. Network filesystems and changes made by other programs
-are unsupported, and `LOCK` excludes only cooperating processes.
+### Errors
 
-## Errors
+Match on `Error::kind()`. `Display` gives details, `Error::path()` returns the
+failing path (if any), `source()` returns the underlying `io::Error`, and
+`From<Error> for io::Error` maps kinds for `?` ergonomics.
 
-Every fallible call returns `tessera::Error`. Match on `Error::kind()`;
-`Display` gives a message with details, `Error::path` the file of a
-filesystem failure, and `source()` the underlying `io::Error`.
-`From<Error> for io::Error` lets `?` work in functions returning `io::Result`.
-
-| Kind | Meaning | Typical response |
+| Kind | Cause | Typical response |
 | --- | --- | --- |
-| `Config` | an option out of range, or a checkpoint of an in-memory engine | fix the configuration |
-| `InvalidInput` | a key, value, record, metadata or keyspace name over its limit, or a keyspace past the limit | reject the input |
-| `MemoryLimit` | admission found nothing to reclaim | drop snapshots, delete data or raise the limit |
-| `KeyspaceDropped` | the keyspace was dropped | open the name again for an empty keyspace |
-| `UnknownKeyspace` | a handle or batch of another engine | a programming error |
-| `Locked` | another engine or process holds `LOCK` | open a different directory, or wait |
-| `Io` | a filesystem call failed or a thread could not start | check `checkpoint_committed`; retry later |
-| `Corruption` | stored data failed a check, or two copies of one update disagree | restore the directory from a backup |
-| `Stopped` | the engine was closed | stop using the handle |
+| `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
+| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded; conflicting session `PartitionKey` | reject or fix the input |
+| `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
+| `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
+| `UnknownKeyspace` | handle or batch from another engine | programming error |
+| `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |
+| `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
+| `Corruption` | stored data failed integrity checks or conflicting copies exist | restore from backup |
+| `Stopped` | engine was closed | stop using the handle |
 | `Background` | a background worker panicked (reported by `close`) | report a bug |
 
-A panic while the state lock is held poisons the engine; later calls that
-take the lock panic. A background worker that panics stops; the engine keeps
-working, building synchronously where needed, and `close` reports
-`Background`.
+A panic while holding an internal state lock poisons that lock (later calls
+panic). A panicking background worker stops cleanly; the engine falls back to
+synchronous work where needed and `Engine::close` returns `ErrorKind::Background`.
+If a writer waiting at the level-0 stop then compacts level 0 itself and that
+fails, the write returns the compaction's error: `Corruption` for damaged or
+conflicting inputs, `MemoryLimit` for a range over the compaction's output
+allowance. The write used no sequence number.
 
-## Limits
+### Limits
 
 | Limit | Value |
 | --- | --- |
 | key length (`MAX_KEY_LEN`) | 64 KiB |
 | value length (`MAX_VALUE_LEN`) | 64 MiB |
-| one record's charge | key + value + 80 bytes + keyspace prefix, at most `memtable_size` |
+| single record charge | `key + value + 80 B + 1..=5 B` prefix, `<= memtable_size` |
 | checkpoint metadata (`MAX_METADATA_LEN`) | 16 MiB |
 | keyspace name (`MAX_KEYSPACE_NAME_LEN`) | 1–64 bytes of `[A-Za-z0-9_.-]` |
 | live keyspaces | 4096 |
-| keyspaces created over an engine's life | 2³², IDs never reused |
-| `memtable_size` | 85 bytes to `usize::MAX / 2` |
-| `level_ratio` | at least 2 |
-| `background_threads` | at least 1 |
-| `block_size` | 1 byte to 64 KiB, stored |
+| keyspaces created over engine lifetime | 2³² − 1 (IDs never reused) |
 
-The dataset must fit in memory. Read/write transactions, replication, a disk
-tier and Windows are outside the design; see [releases](releases.md#limitations).
+For option bounds see [docs/options.md](options.md); for design limits see
+[docs/releases.md](releases.md#limitations).

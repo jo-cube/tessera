@@ -83,6 +83,24 @@ class Versions(Repository):
                                  '[dependencies]\nzstd = { version = "8" }\n')
         self.assertEqual(release.manifest_version(self.root), '0.1.0')
 
+    def test_prerelease_parsing_ordering_and_validation(self):
+        ordered = ['0.3.0', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0']
+        parsed = [release.parse_version(v) for v in ordered]
+        self.assertEqual(parsed, sorted(parsed))
+        self.assertEqual(len(set(parsed)), len(ordered))
+        self.assertFalse(release.is_prerelease('0.3.0'))
+        self.assertTrue(release.is_prerelease('0.4.0-rc.1'))
+        self.assertFalse(release.is_prerelease('0.4.0'))
+        for bad in ['0.4.0-rc.0', '0.4.0-rc.01', '0.4.0-rc', '0.4.0-rc.',
+                    '0.4.0-alpha.1', '0.4.0-beta.1', '0.4.0-rc.1+build.1',
+                    '0.4.0-rc.1.2', '01.4.0-rc.1']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.parse_version(bad)
+            with self.subTest(bad_tag='v' + bad), self.assertRaises(ValueError):
+                release.validate_version(self.root, 'v' + bad)
+        release.bump(self.root, '0.1.0', '0.4.0-rc.1')
+        self.assertEqual(release.validate_version(self.root, 'v0.4.0-rc.1'), '0.4.0-rc.1')
+
 
 class Tags(Repository):
     def setUp(self):
@@ -126,6 +144,17 @@ class Tags(Repository):
         with self.assertRaisesRegex(ValueError, 'checkout'):
             release.check_tag(self.root, 'v0.1.0', main_ref='main')
 
+    def test_a_prerelease_tag_on_main_with_notes_passes(self):
+        release.bump(self.root, '0.1.0', '0.4.0-rc.1')
+        self.write('CHANGELOG.md', '# Changelog\n\n## Unreleased\n\n## 0.4.0-rc.1 - 2026-12-01\n\n- engine: rc\n')
+        self.commit('chore: release 0.4.0-rc.1')
+        head = self.git('rev-parse', 'HEAD')
+        self.git('tag', 'v0.4.0-rc.1')
+        self.assertEqual(release.check_tag(self.root, 'v0.4.0-rc.1', head, 'main'), ('0.4.0-rc.1', head))
+        self.git('tag', 'v0.4.0-alpha.1')
+        with self.assertRaisesRegex(ValueError, 'vX.Y.Z'):
+            release.check_tag(self.root, 'v0.4.0-alpha.1', head, 'main')
+
 
 class Changelog(unittest.TestCase):
     def test_commits_are_grouped_and_housekeeping_is_left_out(self):
@@ -158,11 +187,19 @@ class Changelog(unittest.TestCase):
             release.changelog_entries([('a1', 'test: more'), ('a2', 'ci: faster')], '0.2.0', 'today')
 
     def test_sections_are_found_by_version(self):
-        text = '# Changelog\n\n## Unreleased\n\n## 0.2.0 - d\n\n- two\n\n## 0.1.0 - d\n\n- one\n'
+        text = ('# Changelog\n\n## Unreleased\n\n## 0.4.0 - d\n\n- final\n\n'
+                '## 0.4.0-rc.10 - d\n\n- rc10\n\n## 0.4.0-rc.1 - d\n\n- rc1\n\n'
+                '## 0.2.0 - d\n\n- two\n\n## 0.1.0 - d\n\n- one\n')
+        self.assertEqual(release.changelog_section(text, '0.4.0'), '- final')
+        self.assertEqual(release.changelog_section(text, '0.4.0-rc.10'), '- rc10')
+        self.assertEqual(release.changelog_section(text, '0.4.0-rc.1'), '- rc1')
+        self.assertIsNone(release.changelog_section(text, '0.4.0-rc.2'))
         self.assertEqual(release.changelog_section(text, '0.2.0'), '- two')
         self.assertEqual(release.changelog_section(text, '0.1.0'), '- one')
         self.assertIsNone(release.changelog_section(text, '0.1'))
         self.assertIsNone(release.changelog_section(text, '0.3.0'))
+        rc_only = '# Changelog\n\n## Unreleased\n\n## 0.4.0-rc.1 - d\n\n- rc1\n'
+        self.assertIsNone(release.changelog_section(rc_only, '0.4.0'))
 
     def test_unreleased_notes_move_into_the_new_section(self):
         text = '# Changelog\n\n## Unreleased\n\nHand-written.\n\n## 0.1.0 - d\n\n- one\n'
@@ -234,6 +271,50 @@ class Preparation(Repository):
         self.git('tag', '-a', 'v0.2.0', '-m', 'tessera 0.2.0')
         with self.assertRaisesRegex(ValueError, 'exists'):
             self.prep('0.2.0')
+
+    def test_prerelease_span_ordering_and_history(self):
+        self.git('tag', '-a', 'v0.1.0', '-m', 'tessera 0.1.0')
+        first = self.commit('feat(engine): first change')
+        with self.assertRaisesRegex(ValueError, 'older'):
+            self.prep('0.1.0-rc.1')
+        with self.assertRaisesRegex(ValueError, 'X.Y.Z'):
+            self.prep('0.2.0-alpha.1')
+        with self.assertRaisesRegex(ValueError, 'X.Y.Z'):
+            self.prep('0.2.0-rc.0')
+        rc1, out1 = self.prep('0.2.0-rc.1')
+        self.assertIn(f'- engine: first change ({first})', rc1)
+        self.assertIn('mark it as a pre-release', out1)
+        self.assertEqual(release.validate_version(self.root, 'v0.2.0-rc.1'), '0.2.0-rc.1')
+        with self.assertRaisesRegex(ValueError, 'already has'):
+            self.prep('0.2.0-rc.1')
+        self.git('tag', 'v0.2.0-rc.1')
+        second = self.commit('fix(engine): second change')
+        rc2, _ = self.prep('0.2.0-rc.2')
+        self.assertIn(f'- engine: first change ({first})', rc2)
+        self.assertIn(f'- engine: second change ({second})', rc2)
+        self.assertNotIn('chore: release', rc2)
+        with self.assertRaisesRegex(ValueError, 'older'):
+            self.prep('0.2.0-rc.1')
+        self.git('tag', 'v0.2.0-rc.2')
+        third = self.commit('feat(engine): third change')
+        final, out_final = self.prep('0.2.0')
+        self.assertIn(f'- engine: first change ({first})', final)
+        self.assertIn(f'- engine: second change ({second})', final)
+        self.assertIn(f'- engine: third change ({third})', final)
+        self.assertNotIn('mark it as a pre-release', out_final)
+        changelog = (self.root / 'CHANGELOG.md').read_text()
+        self.assertIsNotNone(release.changelog_section(changelog, '0.2.0'))
+        self.assertIsNotNone(release.changelog_section(changelog, '0.2.0-rc.2'))
+        self.assertIsNotNone(release.changelog_section(changelog, '0.2.0-rc.1'))
+        with self.assertRaisesRegex(ValueError, 'older'):
+            self.prep('0.2.0-rc.3')
+
+    def test_prerelease_without_prior_stable_tag_reads_all_history(self):
+        self.git('tag', 'v0.1.0-rc.1')
+        added = self.commit('feat(engine): added')
+        section, _ = self.prep('0.2.0-rc.1')
+        self.assertIn('- Initial commit', section)
+        self.assertIn(f'- engine: added ({added})', section)
 
 
 class Package(unittest.TestCase):
@@ -409,6 +490,89 @@ class Publication(Repository):
                 digest = hashlib.sha256(b'crate bytes').hexdigest()
                 self.assertEqual(uploads, {'tessera-0.1.0.crate': b'crate bytes',
                                            'SHA256SUMS': f'{digest}  tessera-0.1.0.crate\n'.encode()})
+
+    def setup_prerelease(self, version='0.2.0-rc.1'):
+        release.bump(self.root, '0.1.0', version)
+        self.write('CHANGELOG.md', f'# Changelog\n\n## Unreleased\n\n## {version} - 2026-12-01\n\n- engine: rc\n')
+        self.commit(f'chore: release {version}')
+        tag = f'v{version}'
+        self.git('tag', tag)
+        revision = self.git('rev-parse', 'HEAD')
+        crate = self.root / f'dist/tessera-{version}.crate'
+        self.write(f'dist/tessera-{version}.crate', 'rc crate bytes')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        return tag, revision, crate
+
+    def prerelease_api(self, tag, revision, existing=None, failure=None):
+        state = dict(existing) if existing is not None else {
+            'id': 9, 'draft': True, 'prerelease': True, 'tag_name': tag, 'assets': []}
+        calls = []
+
+        def api(method, url, data=None, content_type='application/json'):
+            calls.append((method, url, data))
+            if method == 'GET' and '/releases?' in url:
+                return [dict(existing)] if existing is not None else []
+            if method == 'POST' and url.endswith('/releases'):
+                self.assertTrue(data['draft'])
+                self.assertTrue(data['prerelease'])
+                self.assertEqual(data['make_latest'], 'false')
+                self.assertEqual(data['target_commitish'], revision)
+                state.update(data)
+            elif method == 'POST':
+                name = parse_qs(urlparse(url).query)['name'][0]
+                state['assets'].append({'name': name, 'state': 'uploaded', 'size': len(data),
+                                        'digest': 'sha256:' + hashlib.sha256(data).hexdigest()})
+            elif method == 'GET':
+                if failure == 'prerelease':
+                    state['prerelease'] = False
+            elif method == 'PATCH':
+                self.assertNotEqual(data.get('make_latest'), 'true')
+                state.update(data)
+            return dict(state)
+
+        return api, calls, state
+
+    def test_prerelease_creation_marks_prerelease_and_never_latest(self):
+        tag, revision, crate = self.setup_prerelease()
+        api, calls, state = self.prerelease_api(tag, revision)
+        with patch.object(release, 'check_remote_tag'), patch.object(release, 'api', side_effect=api):
+            url = release.publish(self.root, tag, revision, crate, self.REPO)
+        self.assertEqual(url, f'https://github.com/owner/tessera/releases/tag/{tag}')
+        self.assertTrue(state['prerelease'])
+        self.assertFalse(state['draft'])
+        self.assertEqual(state['make_latest'], 'false')
+        patches = [d for m, _, d in calls if m == 'PATCH']
+        self.assertEqual(patches, [{'draft': False, 'prerelease': True, 'make_latest': 'false'}])
+        uploads = {parse_qs(urlparse(u).query)['name'][0]: d for m, u, d in calls if 'uploads.' in u}
+        digest = hashlib.sha256(b'rc crate bytes').hexdigest()
+        self.assertEqual(uploads, {'tessera-0.2.0-rc.1.crate': b'rc crate bytes',
+                                   'SHA256SUMS': f'{digest}  tessera-0.2.0-rc.1.crate\n'.encode()})
+
+    def test_adopted_prerelease_enforces_prerelease_flag(self):
+        tag, revision, crate = self.setup_prerelease()
+        for draft in [False, True]:
+            for already_pre in [False, True]:
+                with self.subTest(draft=draft, already_pre=already_pre):
+                    existing = {'id': 9, 'draft': draft, 'prerelease': already_pre, 'tag_name': tag,
+                                'assets': [], 'name': 'Human RC', 'body': 'Human notes'}
+                    api, calls, state = self.prerelease_api(tag, revision, existing=existing)
+                    with patch.object(release, 'check_remote_tag'), patch.object(release, 'api', side_effect=api):
+                        release.publish(self.root, tag, revision, crate, self.REPO)
+                    self.assertTrue(state['prerelease'])
+                    self.assertFalse(state['draft'])
+                    patches = [d for m, _, d in calls if m == 'PATCH']
+                    expected = ([] if already_pre else [{'prerelease': True, 'make_latest': 'false'}])
+                    if draft:
+                        expected.append({'draft': False, 'prerelease': True, 'make_latest': 'false'})
+                    self.assertEqual(patches, expected)
+
+    def test_prerelease_identity_change_fails_before_publish(self):
+        tag, revision, crate = self.setup_prerelease()
+        api, calls, _ = self.prerelease_api(tag, revision, failure='prerelease')
+        with patch.object(release, 'check_remote_tag'), patch.object(release, 'api', side_effect=api):
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                release.publish(self.root, tag, revision, crate, self.REPO)
+        self.assertNotIn('PATCH', [m for m, _, _ in calls])
 
 
 class Pins(unittest.TestCase):

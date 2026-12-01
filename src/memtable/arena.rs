@@ -21,15 +21,22 @@ struct Page {
 #[derive(Clone, Debug)]
 pub(super) struct Arena {
     pool: ChunkPool,
+    slot: usize,
     pages: Vec<Arc<Page>>,
     active: Option<usize>,
     used: usize,
 }
 
 impl Arena {
+    #[cfg(test)]
     pub fn new(pool: &ChunkPool) -> Self {
+        Self::with_slot(pool, 0)
+    }
+
+    pub fn with_slot(pool: &ChunkPool, slot: usize) -> Self {
         Self {
             pool: pool.clone(),
+            slot,
             pages: Vec::new(),
             active: None,
             used: 0,
@@ -78,7 +85,7 @@ impl Arena {
                 _ => {
                     let at = self.pages.len();
                     self.pages.push(Arc::new(Page {
-                        chunk: self.pool.take(),
+                        chunk: self.pool.take_in(self.slot),
                         used: 0,
                     }));
                     self.active = Some(at);

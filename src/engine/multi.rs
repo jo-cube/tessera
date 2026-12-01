@@ -2,6 +2,7 @@
 //! run group. Values and metadata use reusable arenas; no per-key allocation.
 use super::*;
 use crate::run::ReadWorkspace;
+use records::RecordCache;
 use std::ops::Range;
 
 #[derive(Debug, Default, Clone)]
@@ -18,6 +19,8 @@ struct Hit {
 pub(super) struct Workspace {
     order: Vec<usize>,
     probes: Vec<usize>,
+    partitions: Vec<usize>,
+    touched: Vec<usize>,
     hits: Vec<Hit>,
     values: Vec<u8>,
     unresolved: usize,
@@ -73,16 +76,44 @@ impl Workspace {
         self.unresolved = keys.len();
     }
 
+    #[cfg(test)]
     fn table<'a, K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
+        get: impl Fn(&[u8]) -> Option<Version<'a>>,
+    ) {
+        self.table_filtered(keys, None, get);
+    }
+
+    fn route_keys<K: AsRef<[u8]>>(&mut self, keys: &[K], rule: Option<PartitionKey>, count: usize) {
+        self.partitions.clear();
+        self.touched.clear();
+        if let Some(rule) = rule.filter(|_| count > 1) {
+            self.partitions.reserve(keys.len());
+            for key in keys {
+                let p = rule.partition_of(key.as_ref(), count);
+                self.partitions.push(p);
+                if !self.touched.contains(&p) {
+                    self.touched.push(p);
+                }
+            }
+            self.touched.sort_unstable();
+        } else {
+            self.touched.push(0);
+        }
+    }
+
+    fn table_filtered<'a, K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        partition: Option<usize>,
         get: impl Fn(&[u8]) -> Option<Version<'a>>,
     ) {
         if self.unresolved == 0 {
             return;
         }
         for &index in &self.order {
-            if self.hits[index].memory {
+            if self.hits[index].memory || partition.is_some_and(|p| self.partitions[index] != p) {
                 continue;
             }
             if let Some(version) = get(keys[index].as_ref()) {
@@ -230,20 +261,78 @@ impl Workspace {
             .map(|hit| hit.value.as_ref().map(|range| &self.values[range.clone()]))
     }
 
-    /// Looks up `keys` of the keyspace with `prefix` in `tables`, newest
-    /// first, and then `runs`.
     pub(super) fn lookup_view<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
-        tables: &[Arc<FrozenMemtable>],
+        view: &View,
+        partition: Option<PartitionKey>,
         prefix: KeyPrefix,
         runs: &RunDirectory,
     ) -> Result<(), ReadError> {
         self.prepare(keys);
-        for table in tables {
-            self.table(keys, |key| table.get_in(prefix.key(key)));
+        let count = view.part_ranges.as_ref().map_or(1, |r| r.len());
+        self.route_keys(keys, partition, count);
+        let filter = !self.partitions.is_empty();
+        let touched = std::mem::take(&mut self.touched);
+        for &p in &touched {
+            for table in view.tables_for(p) {
+                self.table_filtered(keys, filter.then_some(p), |key| {
+                    table.get_in(prefix.key(key))
+                });
+            }
         }
+        self.touched = touched;
         self.runs(keys, runs)
+    }
+
+    /// Resolves the keys the tables left that the record cache holds for
+    /// the directory with `generation`.
+    fn cached<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        prefix: &KeyPrefix,
+        generation: u64,
+        records: &RecordCache,
+    ) {
+        for (key, hit) in keys.iter().zip(&mut self.hits) {
+            if hit.memory {
+                continue;
+            }
+            let start = self.values.len();
+            self.values.extend_from_slice(prefix.as_bytes());
+            self.values.extend_from_slice(key.as_ref());
+            match records.get(&mut self.values, start, generation) {
+                Some(present) => {
+                    hit.memory = true;
+                    hit.value = present.then_some(start..self.values.len());
+                    self.unresolved -= 1;
+                }
+                None => self.values.truncate(start),
+            }
+        }
+    }
+
+    /// Records in the record cache what the runs gave each key that neither
+    /// the tables nor the cache resolved.
+    fn record<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        prefix: &KeyPrefix,
+        generation: u64,
+        records: &RecordCache,
+    ) {
+        let Self { hits, values, .. } = self;
+        for (key, hit) in keys.iter().zip(hits.iter()) {
+            if hit.memory {
+                continue;
+            }
+            let start = values.len();
+            values.extend_from_slice(prefix.as_bytes());
+            values.extend_from_slice(key.as_ref());
+            let value = hit.value.clone().map(|range| &values[range]);
+            records.insert(&values[start..], generation, value);
+            values.truncate(start);
+        }
     }
 
     /// Releases buffers whose capacity exceeds `bytes`.
@@ -254,11 +343,15 @@ impl Workspace {
         if self.hits.capacity() * size_of::<Hit>() > bytes {
             self.hits = Vec::new();
         }
-        if self.order.capacity() * size_of::<usize>() > bytes {
-            self.order = Vec::new();
-        }
-        if self.probes.capacity() * size_of::<usize>() > bytes {
-            self.probes = Vec::new();
+        for buf in [
+            &mut self.order,
+            &mut self.probes,
+            &mut self.partitions,
+            &mut self.touched,
+        ] {
+            if buf.capacity() * size_of::<usize>() > bytes {
+                *buf = Vec::new();
+            }
         }
         self.read.trim(bytes);
     }
@@ -270,20 +363,72 @@ impl Core {
     pub(super) fn multi_get<K: AsRef<[u8]>>(
         &self,
         keyspace: u32,
+        live: &std::sync::atomic::AtomicBool,
+        partition: Option<PartitionKey>,
         keys: &[K],
+        cache_slot: &mut Option<Arc<ReaderCache>>,
         multi: &mut Workspace,
     ) -> Result<()> {
         multi.prepare(keys);
-        let state = self.read_state();
-        let space = state.keyspace(keyspace)?;
-        let prefix = space.prefix;
-        multi.table(keys, |key| state.active.get_in(prefix.key(key)));
-        for table in state.frozen.iter().rev() {
-            multi.table(keys, |key| table.get_in(prefix.key(key)));
+        if keys.is_empty() {
+            if !live.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            return Ok(());
         }
-        let directory = Arc::clone(&space.directory);
-        drop(state);
-        multi.runs(keys, &directory)?;
+        if cache_slot.is_none() {
+            self.reader_cache(cache_slot);
+        }
+        let cache = cache_slot.as_ref().unwrap();
+        let mut guard;
+        {
+            let prefix = KeyPrefix::new(keyspace);
+            multi.route_keys(keys, partition, self.partitions.len());
+            let filter = !multi.partitions.is_empty();
+            let touched = std::mem::take(&mut multi.touched);
+            let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];
+            let mut overflow = Vec::new();
+            if touched.len() <= inline.len() {
+                for (slot, &p) in inline.iter_mut().zip(&touched) {
+                    *slot = Some(self.read_partition_at(p));
+                }
+            } else {
+                overflow = self.read_partitions(&touched);
+            }
+            let alive = live.load(std::sync::atomic::Ordering::Acquire);
+            if !alive {
+                multi.touched = touched;
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            for (idx, &p) in touched.iter().enumerate() {
+                let part = inline
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .unwrap_or_else(|| &overflow[idx]);
+                let by = filter.then_some(p);
+                multi.table_filtered(keys, by, |key| part.active.get_in(prefix.key(key)));
+                for table in part.frozen.iter().rev() {
+                    multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
+                }
+            }
+            multi.touched = touched;
+            if multi.unresolved == 0 {
+                return Ok(());
+            }
+            guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cached_directories(&mut guard);
+        }
+        let Some(directory) = keyspaces::directory_of(&guard.as_ref().unwrap().1, keyspace) else {
+            return Err(UpdateError::KeyspaceDropped.into());
+        };
+        let (prefix, generation) = (KeyPrefix::new(keyspace), directory.generation());
+        if let Some(records) = &self.records {
+            multi.cached(keys, &prefix, generation, records);
+        }
+        multi.runs(keys, directory)?;
+        if let Some(records) = &self.records {
+            multi.record(keys, &prefix, generation, records);
+        }
         Ok(())
     }
 }

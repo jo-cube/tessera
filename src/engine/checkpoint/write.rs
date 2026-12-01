@@ -1,6 +1,7 @@
 //! Committing checkpoints: run files, manifests, CURRENT and reclamation.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
 /// once, removing nothing.
@@ -213,19 +214,49 @@ impl Core {
     /// Taking a later snapshot of the state would include runs published by
     /// concurrent ingestion, or miss pre-ceiling runs replaced by compaction.
     fn checkpoint_image(&self) -> Image {
+        /// The slot a checkpoint holds at the frozen limit. Released once its
+        /// cohort is frozen, or however the image ends, waking the writers
+        /// that waited for it.
+        struct Slot<'a>(&'a Core);
+        impl Slot<'_> {
+            fn release(&self) {
+                if self.0.checkpoint_slot.swap(false, Ordering::AcqRel) {
+                    self.0.flush_signal.changed();
+                }
+            }
+        }
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+        let slot = Slot(self);
         loop {
             let serial = self.serialize_flush();
-            let mut state = self.write_state();
-            // Respect the ordinary frozen-table bound before rotating active.
-            // This can occur while the background flush is building.
-            if !state.active.is_empty() && state.frozen.len() >= self.max_frozen_memtables {
-                let job = FlushJob::new(self, serial, &state);
-                drop(state);
+            let mut parts = self.write_all_partitions();
+            let shared = self.read_shared();
+            // Respect the ordinary frozen-cohort bound before rotating active.
+            // This can occur while the background flush is building. Holding
+            // the slot this flush frees keeps writers from refilling it, so
+            // the next pass freezes the checkpoint's cohort whatever writers do.
+            if parts.iter().any(|p| !p.active.is_empty())
+                && self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
+            {
+                self.checkpoint_slot.store(true, Ordering::Release);
+                let job = FlushJob::new(self, serial, &parts, &shared);
+                drop(shared);
+                drop(parts);
                 job.build().publish();
+                #[cfg(test)]
+                AT_FROZEN_LIMIT.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook();
+                    }
+                });
                 continue;
             }
             let mut image = Image {
-                keyspaces: state
+                keyspaces: shared
                     .keyspaces
                     .iter()
                     .map(|(&id, space)| ImageKeyspace {
@@ -235,36 +266,60 @@ impl Core {
                         runs: space.levels.checkpoint_runs(),
                     })
                     .collect(),
-                next_keyspace: state.next_keyspace,
-                ceiling: state.last_seq,
+                next_keyspace: shared.next_keyspace,
+                ceiling: self.current_seq(),
                 _live: Arc::clone(&self.snapshots),
             };
-            if !state.active.is_empty() {
-                self.freeze_active(&mut state);
-            }
-            if state.frozen.is_empty() {
+            self.freeze_cohort(&mut parts, false);
+            if parts.iter().all(|p| p.frozen.is_empty()) {
                 return image;
             }
-            let job = FlushJob::new(self, serial, &state);
-            drop(state);
+            let cohorts = self.frozen_cohorts.load(Ordering::Acquire);
+            let mut job = FlushJob::new(self, serial, &parts, &shared);
+            let spaces = job.spaces.clone();
+            drop(shared);
+            drop(parts);
+            slot.release();
             #[cfg(test)]
             AFTER_ROTATION.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
                     hook();
                 }
             });
-            let (_, kept) = job.build().publish_kept();
+            let mut kept = Vec::new();
+            for pending in (0..cohorts).rev() {
+                let (_, flushed, serial) = job.build().publish_kept();
+                kept.extend(flushed);
+                if pending == 0 {
+                    break;
+                }
+                let parts = self.read_all_partitions();
+                let shared = self.read_shared();
+                job = FlushJob::new(self, serial, &parts, &shared);
+                // Keep the ceiling's keyspaces even if a live one was dropped.
+                job.spaces.clone_from(&spaces);
+            }
             for kept in kept {
                 // The flush began in the section the image was taken in, so
-                // its keyspaces are the image's.
+                // its keyspaces are the image's, even if dropped meanwhile.
                 let at = image
                     .keyspaces
                     .binary_search_by_key(&kept.keyspace, |space| space.id)
                     .expect("a flushed keyspace is in the image");
                 let space = &mut image.keyspaces[at];
+                // An unpublished flush follows every level-0 flush in the image.
+                let flush = kept.flush.unwrap_or_else(|| {
+                    space
+                        .runs
+                        .iter()
+                        .filter(|(level, _, _)| *level == 0)
+                        .map(|(_, flush, _)| flush + 1)
+                        .max()
+                        .unwrap_or(0)
+                });
                 space
                     .runs
-                    .extend(kept.runs.into_iter().map(|run| (0, kept.flush, run)));
+                    .extend(kept.runs.into_iter().map(|run| (0, flush, run)));
                 space.runs.sort_by_key(|(level, _, _)| *level);
             }
             return image;
@@ -469,6 +524,12 @@ fn write_runs(
     let path = checkpoint_dir(dir, generation);
     let file = path.join(MANIFEST);
     let manifest = written.manifest.encode().map_err(io_error(&file))?;
+    Manifest::decode(&manifest).map_err(|damage| {
+        io_error(&file)(io::Error::other(OpenError::Corrupt {
+            path: file.clone(),
+            damage,
+        }))
+    })?;
     let total = written.bytes.saturating_add(manifest.len() as u64);
     write_synced(&file, &manifest)?;
     written.bytes = total;
@@ -602,4 +663,6 @@ impl Core {
 thread_local! {
     pub(super) static AFTER_ROTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_IMAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs after each flush a checkpoint makes to get below the frozen limit.
+    pub(super) static AT_FROZEN_LIMIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }

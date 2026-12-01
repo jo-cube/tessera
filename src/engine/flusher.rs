@@ -14,6 +14,8 @@ pub(super) struct Signal {
 pub(super) struct Progress {
     requested: bool,
     stop: bool,
+    /// Flushes whose tables have been dropped after publication.
+    completed: u64,
     failure: Option<BackgroundError>,
 }
 impl Signal {
@@ -37,6 +39,20 @@ impl Signal {
     pub(super) fn request(&self) {
         self.lock().requested = true;
         self.changed.notify_all();
+    }
+    pub(super) fn complete(&self) {
+        self.lock().completed += 1;
+        self.changed.notify_all();
+    }
+    pub(super) fn completion_pending(&self, target: u64) -> bool {
+        let progress = self.lock();
+        progress.completed < target && progress.failure.is_none()
+    }
+    pub(super) fn wait_completed(&self, target: u64) {
+        let mut progress = self.lock();
+        while progress.completed < target && progress.failure.is_none() {
+            progress = self.wait(progress);
+        }
     }
     pub(super) fn changed(&self) {
         drop(self.lock());
@@ -76,19 +92,37 @@ fn run(core: &Core) {
             }
             progress.requested = false;
         }
+        #[cfg(test)]
+        {
+            if core.frozen_cohorts.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let hook = core.before_flush_select.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let serial = core.serialize_flush();
-        let state = core.write_state();
-        if state.frozen.is_empty() {
+        let parts = core.read_all_partitions();
+        if parts.iter().all(|part| part.frozen.is_empty()) {
             continue;
         }
-        let job = FlushJob::new(core, serial, &state);
-        drop(state);
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let shared = core.read_shared();
+        let job = FlushJob::new(core, serial, &parts, &shared);
+        drop(shared);
+        drop(parts);
         #[cfg(test)]
         if let Some(hook) = core.before_flush_build.lock().unwrap().take() {
             hook();
         }
         job.build().publish();
-        core.flush_signal.changed();
+        #[cfg(feature = "diagnostics")]
+        core.resources.flush_busy_ns.fetch_add(
+            started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -160,7 +194,7 @@ mod tests {
                     .load(std::sync::atomic::Ordering::SeqCst)
                     == 1
             });
-            assert_eq!(engine.core.read_state().frozen.len(), 2);
+            assert_eq!(engine.core.read_partition().frozen.len(), 2);
             assert_eq!(engine.engine_stats().last_seq, 3);
             assert!(rx.try_recv().is_err());
             resume.wait();
@@ -190,5 +224,50 @@ mod tests {
         assert_eq!(engine.ks().get(b"a").unwrap().unwrap(), b"vvv");
         assert_eq!(engine.ks().get(b"b").unwrap().unwrap(), b"vvv");
         assert!(engine.close().is_err());
+    }
+
+    #[test]
+    fn flush_waits_until_the_publishing_job_drops_its_tables() {
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.ks().put(b"k", &[7; 1024]).unwrap();
+
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let engine_ref = &engine;
+            let flusher = scope.spawn(move || {
+                let report = engine_ref.flush().unwrap();
+                done_tx.send(report).unwrap();
+            });
+            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Frozen tables are drained, yet `job` still holds them, so
+            // `flush()` must stay blocked until `job` drops them.
+            assert!(engine.core.read_partition().frozen.is_empty());
+            assert!(engine.engine_stats().retained_sources > 0);
+            assert!(done_rx.try_recv().is_err());
+            release_tx.send(()).unwrap();
+            let report = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(report.tables, 1);
+            flusher.join().unwrap();
+        });
+
+        let stats = engine.engine_stats();
+        assert_eq!(stats.retained_sources, 0);
+        assert_eq!(stats.snapshot_bytes, 0);
     }
 }

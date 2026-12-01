@@ -1,4 +1,4 @@
-# Tessera's checks. `just all` is exactly CI's `checks` job; CI and
+# Tessera's complete checks. CI splits these across `checks` and `long`; CI and
 # `scripts/validate.sh check` call these recipes rather than repeat them.
 
 # The minimum supported Rust version, from `rust-version` in Cargo.toml.
@@ -26,12 +26,17 @@ doc:
 examples:
     cargo run --locked --example basic
     cargo run --locked --example keyspaces
-    cargo run --locked --example offsets
     cargo run --locked --example hot_reads
+    cargo run --locked --example materialized_view
+    cargo run --locked --example stream_state
 
-# The ignored long correctness campaigns, one at a time.
+# The ignored long correctness campaigns, on two test threads.
 long:
-    cargo test --locked --lib long_ -- --ignored --test-threads=1
+    cargo test --locked --lib long_ -- --ignored --test-threads=2
+
+# Repeat selected library tests in fresh processes; --load adds CPU ballast.
+repeat +args:
+    python3 scripts/repeat.py {{args}}
 
 build:
     cargo build --locked --release --lib

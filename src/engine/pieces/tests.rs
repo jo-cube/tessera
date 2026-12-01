@@ -45,7 +45,7 @@ fn fixture_with_threads(background_threads: usize) -> Engine {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id]);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
         state.split_flushes = false;
     }
     for key in 0..KEYS {
@@ -113,12 +113,9 @@ fn readers_snapshots_and_checkpoints_cross_piece_publications() {
         let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
         ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let held = engine.snapshot();
-        let guard = engine.core.read_state();
+        let guard = engine.core.read_shared();
         resume_tx.send(()).unwrap();
-        crate::test_support::wait_until(|| {
-            engine.core.waiting_writers.load(Ordering::Acquire) > 0
-                && engine.core.gate.try_lock().is_err()
-        });
+        crate::test_support::wait_until(|| engine.core.shared_waiters.load(Ordering::Acquire) > 0);
         assert!(
             ready_rx.try_recv().is_err(),
             "publication waits for the state lock"
@@ -266,7 +263,7 @@ fn interleaved_skipped_run_contests_erasure_in_every_piece() {
     let mut job = engine
         .core
         .begin_job(CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 3,
             ..CompactionPolicy::default()
         })
         .unwrap()
@@ -374,7 +371,7 @@ fn corruption_in_a_middle_piece_preserves_completed_publications() {
             .unwrap();
         let at = space.runs.iter().position(|r| Arc::ptr_eq(r, old)).unwrap();
         space.runs[at] = new.clone();
-        state.published([id]);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
     };
     replace(&clean, &damaged);
     assert!(matches!(
@@ -783,20 +780,372 @@ fn split_views_count_physical_input_bytes_once() {
         Err(CompactionError::OutputLimit { .. })
     ));
     engine.core.piece_output_budget.store(0, Ordering::Relaxed);
+    let before_second = engine.engine_stats();
     engine.ks().put(&0u16.to_be_bytes(), &[2; 128]).unwrap();
     engine
         .ks()
         .put(&(KEYS - 1).to_be_bytes(), &[2; 128])
         .unwrap();
     engine.flush().unwrap();
-    let stats = engine.engine_stats();
     let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
     assert_eq!(
-        report.input_bytes, stats.run_bytes,
+        report.input_bytes, before_second.run_bytes,
         "split views of one physical run must not be counted repeatedly"
     );
     assert_eq!(
-        report.input_held_bytes, stats.held_bytes,
+        report.input_held_bytes, before_second.held_bytes,
         "split views of one physical run must not count held bytes repeatedly"
+    );
+}
+
+fn piece_retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
+    let shared = engine.core.read_shared();
+    physical_runs(&shared.keyspaces[&id].runs)
+        .map(|run| run.run.retirement())
+        .collect()
+}
+
+/// Dropped between piece publications, a job publishes nothing more, builds
+/// no further piece and ends without an error; the drop retired the pieces
+/// already published, and everything the job held is released when it ends.
+/// `paused` returns once a piece is published and the job is held; `resume`
+/// lets it go on.
+fn assert_drop_between_pieces(
+    engine: &Engine,
+    builds: &AtomicUsize,
+    expected_builds: usize,
+    paused: impl FnOnce(),
+    resume: impl FnOnce(),
+) {
+    let ks = engine.ks();
+    let id = ks.id();
+    let originals = piece_retirements(engine, id);
+    let mut cached = engine.reader();
+    assert_eq!(
+        cached.get(&ks, &0u16.to_be_bytes()).unwrap(),
+        Some(&[1; 128][..])
+    );
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
+        paused();
+        let published = piece_retirements(engine, id);
+        assert!(
+            published
+                .iter()
+                .any(|run| !originals.iter().any(|o| o.ptr_eq(run))),
+            "a piece was published before the drop"
+        );
+        assert!(engine.drop_keyspace("test").unwrap());
+        assert!(!job.is_finished(), "the drop returned before the job ended");
+        let check_gone = |cached: &mut Reader<'_>| {
+            assert_eq!(
+                ks.get(&0u16.to_be_bytes()).unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            assert_eq!(
+                cached.get(&ks, &0u16.to_be_bytes()).unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            assert_eq!(
+                engine
+                    .snapshot()
+                    .reader()
+                    .get(&ks, &0u16.to_be_bytes())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            let shared = engine.core.read_shared();
+            assert!(!shared.keyspaces.contains_key(&id));
+            assert!(keyspaces::directory_of(&shared.directories, id).is_none());
+            assert_eq!(
+                engine.core.level0_flushes.load(Ordering::Acquire),
+                shared.level0_flushes
+            );
+            drop(shared);
+            let scratch = Scratch::new("drop-between-pieces");
+            engine.checkpoint_to(&scratch.0).unwrap();
+            let recovered = Engine::open(&scratch.0, options()).unwrap();
+            assert!(recovered.keyspaces().is_empty());
+        };
+        check_gone(&mut cached);
+        resume();
+        let report = job.join().unwrap().unwrap().unwrap();
+        assert!(report.outputs >= 1, "{report:?}");
+        check_gone(&mut cached);
+        crate::test_support::wait_until(|| {
+            let stats = engine.engine_stats();
+            stats.build_output_bytes == 0
+                && stats.build_workspace_bytes == 0
+                && stats.retained_run_bytes == 0
+                && originals
+                    .iter()
+                    .chain(&published)
+                    .all(|run| run.strong_count() == 0)
+        });
+    });
+    *engine.core.after_build.lock().unwrap() = None;
+    *engine.core.before_piece.lock().unwrap() = None;
+    assert_eq!(builds.load(Ordering::SeqCst), expected_builds);
+}
+
+#[test]
+fn a_drop_between_sequential_pieces_stops_the_job() {
+    let engine = fixture();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let (held, release) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
+    let (count, h, r) = (builds.clone(), held.clone(), release.clone());
+    // The second piece is built after the first is published, and is held
+    // before its own publication.
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            h.wait();
+            r.wait();
+        }
+    }));
+    assert_drop_between_pieces(
+        &engine,
+        &builds,
+        2,
+        || {
+            held.wait();
+        },
+        || {
+            release.wait();
+        },
+    );
+}
+
+#[test]
+fn a_drop_between_concurrent_pieces_stops_the_job() {
+    let engine = fixture_with_threads(4);
+    engine
+        .core
+        .piece_output_budget
+        .store(32 << 10, Ordering::Relaxed);
+    let builds = Arc::new(AtomicUsize::new(0));
+    let count = builds.clone();
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    // Every piece but the first waits for the gate.
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let held = gate.clone();
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        let (open, changed) = &*held;
+        let mut open = open.lock().unwrap();
+        while index != 0 && !*open {
+            open = changed.wait(open).unwrap();
+        }
+    }));
+    assert_drop_between_pieces(
+        &engine,
+        &builds,
+        1,
+        || {
+            crate::test_support::wait_until(|| engine.get_seq(&0u16.to_be_bytes()).unwrap().0 == 0);
+        },
+        || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        },
+    );
+}
+
+#[test]
+fn count_admission_runs_three_large_pieces_together_at_three_threads() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 2 << 20,
+        target_run_len: 64 << 10,
+        background_threads: 3,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Three bottom runs of ~110 KiB each, so each forms its own piece and
+    // each piece's estimate plus L0 updates exceeds MIN_PIECE_BUDGET (128 KiB).
+    let keys_per_run = 400u16;
+    let total_keys = keys_per_run * 3;
+    let runs: Vec<_> = (0..3u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 256]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for round in 1..=2u8 {
+        for key in (0..total_keys).step_by(2) {
+            engine.ks().put(&key.to_be_bytes(), &[round; 256]).unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 3 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, Duration::from_secs(5), |c| *c < 3)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out() && *count >= 3,
+                "all 3 pieces must build at once at 3 threads; saw {count}"
+            );
+        }
+    }));
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    assert!(
+        engine.core.resources.peak_active.load(Ordering::Relaxed) >= 3,
+        "peak active pieces must reach 3"
+    );
+    for key in 0..total_keys {
+        let expected = if key % 2 == 0 { [2; 256] } else { [0; 256] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
+#[test]
+fn memory_limit_caps_concurrent_piece_reservations() {
+    let limit = 4 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 1 << 20,
+        background_threads: 8,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Six bottom runs of ~150 KiB each, forced into separate pieces. After
+    // flushing > 1 MiB, the segment estimate is ~1 MiB, so 6 unconstrained
+    // pieces would reserve ~6 MiB > 4 MiB memory_limit.
+    let keys_per_run = 300u16;
+    let total_keys = keys_per_run * 6;
+    let runs: Vec<_> = (0..6u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 512]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for key in 0..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 600]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(1, Ordering::Relaxed);
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    let peak = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert!(peak > 0, "concurrent pieces must record reservations");
+    assert!(
+        peak <= limit,
+        "peak reserved {peak} exceeded memory_limit {limit}"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    for key in (0..total_keys).step_by(17) {
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&[3; 600][..])
+        );
+    }
+}
+
+#[test]
+fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
+    let limit = 512 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 1 << 20,
+        background_threads: 8,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let keys_per_run = 300u16;
+    let total_keys = keys_per_run * 6;
+    let runs: Vec<_> = (0..6u16)
+        .map(|group| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in group * keys_per_run..(group + 1) * keys_per_run {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 512]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.split_flushes = false;
+    }
+    for key in 0..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 600]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(1, Ordering::Relaxed);
+    let allowance = CompactionPolicy::for_threads(Some(limit), 8).max_workspace_bytes;
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    let peak_workspace = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
+    assert!(
+        peak_workspace <= allowance,
+        "peak workspace {peak_workspace} exceeded allowance {allowance}"
+    );
+    let peak_active = engine.core.resources.peak_active.load(Ordering::Relaxed);
+    assert!(
+        peak_active <= 2,
+        "peak active pieces {peak_active} exceeded workspace-capped workers"
     );
 }

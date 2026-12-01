@@ -16,12 +16,22 @@ struct State {
     limit: usize,
 }
 
+/// Per-partition usage counters, cache-line isolated so writers in different
+/// partitions do not share a write cache line on every record.
+#[repr(align(128))]
+#[derive(Default, Debug)]
+struct UsageSlot {
+    /// Logically charged bytes across checked-out chunks assigned to this slot.
+    used: AtomicUsize,
+    /// Admitted key and value bytes ingested through this slot.
+    ingested: AtomicU64,
+}
+
 #[derive(Debug)]
 struct Pool {
     state: Mutex<State>,
-    /// Logically charged bytes across checked-out chunks. Updated atomically
-    /// on writes without taking `state`.
-    used: AtomicUsize,
+    /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
+    slots: Box<[UsageSlot]>,
     counters: Counters,
 }
 
@@ -51,7 +61,6 @@ struct Counters {
     blocks_compressed: AtomicU64,
     bytes_compressed: AtomicU64,
     raw_bytes_compressed: AtomicU64,
-    raw_bytes_ingested: AtomicU64,
     /// Raw input, raw output and stored output bytes by [`work_slot`].
     #[cfg(feature = "diagnostics")]
     work: [[AtomicU64; 3]; WORK_SLOTS],
@@ -112,14 +121,14 @@ pub(crate) fn work_slot(level: Option<usize>, bottom: bool) -> usize {
 }
 impl Counters {
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn snapshot(&self) -> BuildCounters {
+    fn snapshot(&self, raw_bytes_ingested: u64) -> BuildCounters {
         BuildCounters {
             blocks_reused: self.blocks_reused.load(Ordering::Relaxed),
             bytes_reused: self.bytes_reused.load(Ordering::Relaxed),
             blocks_compressed: self.blocks_compressed.load(Ordering::Relaxed),
             bytes_compressed: self.bytes_compressed.load(Ordering::Relaxed),
             raw_bytes_compressed: self.raw_bytes_compressed.load(Ordering::Relaxed),
-            raw_bytes_ingested: self.raw_bytes_ingested.load(Ordering::Relaxed),
+            raw_bytes_ingested,
         }
     }
 }
@@ -129,24 +138,47 @@ pub(crate) struct ChunkPool(Arc<Pool>);
 
 impl ChunkPool {
     pub(crate) fn new(reserve_bytes: usize) -> Self {
+        Self::with_slots(reserve_bytes, 1)
+    }
+
+    pub(crate) fn with_slots(reserve_bytes: usize, slots: usize) -> Self {
+        let count = slots.max(1);
         Self(Arc::new(Pool {
             state: Mutex::new(State {
                 limit: reserve_bytes / CHUNK_BYTES,
                 ..State::default()
             }),
-            used: AtomicUsize::new(0),
+            slots: (0..count).map(|_| UsageSlot::default()).collect(),
             counters: Counters::default(),
         }))
     }
 
+    fn default_slot(&self) -> usize {
+        self.0.slots.len() - 1
+    }
+
+    fn slot_index(&self, slot: usize) -> usize {
+        slot % self.0.slots.len()
+    }
+
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn counters(&self) -> BuildCounters {
-        self.0.counters.snapshot()
+        let ingested: u64 = self
+            .0
+            .slots
+            .iter()
+            .map(|slot| slot.ingested.load(Ordering::Relaxed))
+            .sum();
+        self.0.counters.snapshot(ingested)
     }
+
     pub(crate) fn ingested(&self, bytes: usize) {
-        self.0
-            .counters
-            .raw_bytes_ingested
+        self.ingested_in(self.default_slot(), bytes);
+    }
+
+    pub(crate) fn ingested_in(&self, slot: usize, bytes: usize) {
+        self.0.slots[self.slot_index(slot)]
+            .ingested
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
     pub(crate) fn reused(&self, stored: usize) {
@@ -266,6 +298,11 @@ impl ChunkPool {
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
     pub(crate) fn take(&self) -> Chunk {
+        self.take_in(self.default_slot())
+    }
+
+    pub(crate) fn take_in(&self, slot: usize) -> Chunk {
+        let slot = self.slot_index(slot);
         let bytes = {
             let mut state = self
                 .0
@@ -279,6 +316,7 @@ impl ChunkPool {
         Chunk {
             bytes,
             used: 0,
+            slot,
             pool: Arc::downgrade(&self.0),
         }
     }
@@ -296,7 +334,12 @@ impl ChunkPool {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let used = self.0.used.load(Ordering::Relaxed);
+        let used: usize = self
+            .0
+            .slots
+            .iter()
+            .map(|slot| slot.used.load(Ordering::Relaxed))
+            .sum();
         (
             state.free.len() * CHUNK_BYTES,
             state.in_use * CHUNK_BYTES,
@@ -321,6 +364,7 @@ pub(crate) struct Chunk {
     bytes: Box<[u8]>,
     pool: Weak<Pool>,
     used: usize,
+    slot: usize,
 }
 
 impl Chunk {
@@ -329,6 +373,7 @@ impl Chunk {
             bytes: bytes.into(),
             pool: Weak::new(),
             used: 0,
+            slot: 0,
         }
     }
 
@@ -338,6 +383,7 @@ impl Chunk {
             bytes,
             pool: Weak::new(),
             used: 0,
+            slot: 0,
         }
     }
 
@@ -347,7 +393,7 @@ impl Chunk {
             return;
         }
         if let Some(pool) = self.pool.upgrade() {
-            Self::update_pool_used(&pool, self.used, used);
+            Self::update_pool_used(&pool, self.slot, self.used, used);
         }
         self.used = used;
     }
@@ -359,15 +405,16 @@ impl Chunk {
             return;
         }
         debug_assert!(self.pool.ptr_eq(&Arc::downgrade(&pool.0)));
-        Self::update_pool_used(&pool.0, self.used, used);
+        Self::update_pool_used(&pool.0, self.slot, self.used, used);
         self.used = used;
     }
 
-    fn update_pool_used(pool: &Pool, old: usize, new: usize) {
+    fn update_pool_used(pool: &Pool, slot: usize, old: usize, new: usize) {
+        let counter = &pool.slots[slot].used;
         if new > old {
-            pool.used.fetch_add(new - old, Ordering::Relaxed);
+            counter.fetch_add(new - old, Ordering::Relaxed);
         } else {
-            pool.used.fetch_sub(old - new, Ordering::Relaxed);
+            counter.fetch_sub(old - new, Ordering::Relaxed);
         }
     }
 
@@ -383,7 +430,7 @@ impl Clone for Chunk {
     fn clone(&self) -> Self {
         if let Some(pool) = self.pool.upgrade() {
             let pool = ChunkPool(pool);
-            let mut copy = pool.take();
+            let mut copy = pool.take_in(self.slot);
             copy.bytes[..self.used].copy_from_slice(&self.bytes[..self.used]);
             copy.set_used_in(&pool, self.used);
             copy
@@ -397,7 +444,9 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
             let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.used.fetch_sub(self.used, Ordering::Relaxed);
+            pool.slots[self.slot]
+                .used
+                .fetch_sub(self.used, Ordering::Relaxed);
             state.in_use -= 1;
             if state.free.len() < state.limit {
                 state.free.push(std::mem::take(&mut self.bytes));
@@ -476,5 +525,97 @@ mod tests {
         assert_eq!(pool.accounting(), (2 * CHUNK_BYTES, 0, 2 * CHUNK_BYTES, 0));
         pool.trim();
         assert_eq!(pool.accounting(), (0, 0, 2 * CHUNK_BYTES, 0));
+    }
+
+    #[test]
+    fn multithreaded_take_clone_update_and_cross_thread_drop_keep_exact_totals() {
+        use std::sync::{Barrier, mpsc};
+
+        const SLOTS: usize = 4;
+        const CHUNKS_PER_SLOT: usize = 6;
+        let pool = ChunkPool::with_slots(SLOTS * CHUNK_BYTES, SLOTS);
+        let mid_barrier = Arc::new(Barrier::new(SLOTS + 1));
+        let release_barrier = Arc::new(Barrier::new(SLOTS + 1));
+
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..SLOTS).map(|_| mpsc::channel::<Chunk>()).unzip();
+        let expected_used_per_slot: usize = (0..CHUNKS_PER_SLOT)
+            .map(|i| {
+                // Each chunk grows, is cloned once, and shrinks slightly on the original.
+                let base = (i + 1) * 4_096;
+                let shrunk = base - 512;
+                shrunk + base
+            })
+            .sum();
+        let expected_chunks = SLOTS * CHUNKS_PER_SLOT * 2;
+        let expected_ingested: u64 = (0..SLOTS).map(|slot| (slot as u64 + 1) * 10_000).sum();
+
+        std::thread::scope(|scope| {
+            // Consumers drop chunks produced on a different thread and slot.
+            let droppers: Vec<_> = rxs
+                .into_iter()
+                .map(|rx| {
+                    scope.spawn(move || {
+                        let mut count = 0;
+                        while let Ok(chunk) = rx.recv() {
+                            drop(chunk);
+                            count += 1;
+                        }
+                        count
+                    })
+                })
+                .collect();
+
+            let mut producers = Vec::with_capacity(SLOTS);
+            for slot in 0..SLOTS {
+                let pool = pool.clone();
+                let mid = Arc::clone(&mid_barrier);
+                let rel = Arc::clone(&release_barrier);
+                // Route every chunk to a different thread for dropping.
+                let tx = txs[(slot + 1) % SLOTS].clone();
+                producers.push(scope.spawn(move || {
+                    let mut held = Vec::with_capacity(CHUNKS_PER_SLOT * 2);
+                    for i in 0..CHUNKS_PER_SLOT {
+                        let mut chunk = pool.take_in(slot);
+                        let base = (i + 1) * 4_096;
+                        chunk.set_used_in(&pool, base);
+                        let copy = chunk.clone();
+                        chunk.set_used_in(&pool, base - 512);
+                        held.push(chunk);
+                        held.push(copy);
+                    }
+                    pool.ingested_in(slot, (slot + 1) * 10_000);
+                    mid.wait();
+                    rel.wait();
+                    for chunk in held {
+                        tx.send(chunk).unwrap();
+                    }
+                }));
+            }
+            drop(txs);
+
+            mid_barrier.wait();
+            let (reserve, in_use, cap, unaccounted) = pool.accounting();
+            assert_eq!(reserve, 0);
+            assert_eq!(in_use, expected_chunks * CHUNK_BYTES);
+            assert_eq!(cap, SLOTS * CHUNK_BYTES);
+            assert_eq!(
+                unaccounted,
+                expected_chunks * CHUNK_BYTES - SLOTS * expected_used_per_slot
+            );
+            assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
+            release_barrier.wait();
+
+            for producer in producers {
+                producer.join().unwrap();
+            }
+            let dropped: usize = droppers.into_iter().map(|d| d.join().unwrap()).sum();
+            assert_eq!(dropped, expected_chunks);
+        });
+
+        assert_eq!(
+            pool.accounting(),
+            (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES, 0)
+        );
+        assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
     }
 }

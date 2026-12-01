@@ -643,6 +643,20 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// Stored block weights at index fence keys, clipped to this run's view.
+    pub(crate) fn block_weights(&self) -> impl Iterator<Item = (Vec<u8>, usize)> + '_ {
+        let view = self.view();
+        (0..view.block_count()).filter_map(move |block| {
+            let range = self.key_range()?;
+            let key = view.last_key(block).expect(VALIDATED);
+            let previous = view.last_key(block.saturating_sub(1)).expect(VALIDATED);
+            let before_end = block == 0 || previous.cmp(range.max).is_le();
+            let admitted = key.cmp(range.min).is_ge() && before_end;
+            let key = key.to_vec().min(range.max.to_vec());
+            admitted.then_some((key, view.block_bytes(block)))
+        })
+    }
+
     /// The lifetime of physical storage, shared by all its bounded views.
     pub(crate) fn retirement(&self) -> Weak<dyn Send + Sync>
     where

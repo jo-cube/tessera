@@ -1,11 +1,52 @@
 //! Opening and validating a committed checkpoint.
 
 use super::*;
+use crate::engine::SessionRule;
 use crate::engine::directory::RunDirectory;
 use crate::run::{MergeCursor, MergeWorkspace, ReadError};
+use std::sync::atomic::Ordering;
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn spawn_validator<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    path: &Path,
+    f: F,
+) -> Result<std::thread::ScopedJoinHandle<'scope, T>, OpenError>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    #[cfg(test)]
+    if FAIL_SPAWN.with(|fail| match fail.get() {
+        Some(0) => {
+            fail.set(None);
+            true
+        }
+        Some(n) => {
+            fail.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }) {
+        return Err(OpenError::Io {
+            path: path.to_owned(),
+            error: io::Error::other("injected spawn failure"),
+        });
+    }
+    std::thread::Builder::new()
+        .spawn_scoped(scope, f)
+        .map_err(|error| OpenError::Io {
+            path: path.to_owned(),
+            error,
+        })
+}
 
 /// Recovers the checkpoint `CURRENT` names in `dir`, which the caller has
 /// locked, without rewriting checkpoint data and with no fallback; sequences
@@ -25,7 +66,7 @@ pub(in crate::engine) fn recover(
             });
         }
     }
-    let mut loaded = load(dir)?;
+    let mut loaded = load(dir, options)?;
     let metadata = loaded.metadata.take();
     Ok(Some((loaded.into_core(options), metadata)))
 }
@@ -70,18 +111,28 @@ impl Loaded {
         }
         let core = Core::with_pool(options, self.pool);
         {
-            let mut state = core.write_state();
-            state.last_seq = self.ceiling;
+            core.last_seq.store(self.ceiling, Ordering::Release);
+            let mut parts = core.write_all_partitions();
+            for (slot, part) in parts.iter_mut().enumerate() {
+                part.last_seq = self.ceiling;
+                part.active = crate::memtable::Memtable::in_pool_slot(
+                    options.memtable_size,
+                    Some(self.ceiling),
+                    &core.chunks,
+                    slot,
+                );
+                core.sync_memtable_charged(slot, part);
+            }
+            let mut state = core.write_shared();
             state.next_keyspace = self.next_keyspace;
-            state.active = crate::memtable::Memtable::in_pool(
-                options.memtable_size,
-                Some(self.ceiling),
-                &core.chunks,
-            );
             for keyspace in self.keyspaces {
                 let name: Arc<str> = Arc::from(keyspace.name);
-                let mut space =
-                    KeyspaceState::new(keyspace.id, Arc::clone(&name), options.level_ratio);
+                let mut space = KeyspaceState::new(
+                    keyspace.id,
+                    Arc::clone(&name),
+                    options.level_ratio,
+                    SessionRule::Unset,
+                );
                 space.runs = keyspace
                     .runs
                     .iter()
@@ -94,8 +145,8 @@ impl Loaded {
                 state.keyspaces.insert(keyspace.id, space);
                 state.account_runs(keyspace.id);
             }
-            state.refresh_directories();
-            state.levels_changed();
+            state.refresh_directories(&core.dir_version);
+            state.levels_changed(&core.level0_flushes);
         }
         core
     }
@@ -194,101 +245,149 @@ pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manife
     Ok((path, manifest_path, manifest))
 }
 
+fn read_run(
+    dir: &Path,
+    entry: &RunEntry,
+    pool: &ChunkPool,
+) -> Result<(Run<Vec<u8>>, u64), OpenError> {
+    let file = dir.join(RUNS).join(run_name(entry.id));
+    let mut data = read_bounded(&file, entry.len)?;
+    if data.len() as u64 != entry.len {
+        return Err(corrupt(
+            &file,
+            Damage::Length {
+                expected: entry.len,
+                found: data.len() as u64,
+            },
+        ));
+    }
+    let filter_at = entry.run_len as usize;
+    let filter_end = data.len() - 4;
+    let filter = &data[filter_at..filter_end];
+    if crc(&[filter]).to_le_bytes() != data[filter_end..] {
+        return Err(corrupt(&file, Damage::FilterChecksum));
+    }
+    if crc(&[&data]) != entry.sum {
+        return Err(corrupt(&file, Damage::Checksum));
+    }
+    let filter = filter.to_vec();
+    data.truncate(filter_at);
+    Run::recover_checkpoint_in(data, &filter, pool)
+        .map_err(|error| corrupt(&file, Damage::Run(error)))
+}
+
+fn validation_threads(options: &Options, cpus: usize) -> usize {
+    if options.memory_limit.is_some() {
+        1
+    } else {
+        options.background_threads.max(cpus.clamp(1, 4))
+    }
+}
+
 /// Reads and checks exactly CURRENT's generation under LOCK.
-pub(super) fn load(dir: &Path) -> Result<Loaded, OpenError> {
+pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let pool = ChunkPool::new(RESERVE_BYTES);
+    let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;
     let mut backings: HashMap<u128, Run<Vec<u8>>> = HashMap::new();
-    for entry in &manifest.runs {
-        let file = dir.join(RUNS).join(run_name(entry.id));
-        // Decoding checked that the keyspace is listed.
-        let at = manifest
-            .keyspaces
-            .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
-            .map_err(|_| {
-                corrupt(
-                    &manifest_path,
-                    Damage::UnknownKeyspace { id: entry.keyspace },
-                )
-            })?;
-        let runs = &mut runs_by_keyspace[at];
-        let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
-            (backing.clone(), backing.max_seq())
+    let threads = validation_threads(
+        options,
+        std::thread::available_parallelism().map_or(1, usize::from),
+    );
+    let mut seen = HashSet::new();
+    // Each batch holds at most one file buffer per worker. Consume results in
+    // manifest order, including errors, before starting the next batch.
+    for entries in manifest.runs.chunks(threads) {
+        let batch = if entries.len() == 1 {
+            let entry = &entries[0];
+            vec![seen.insert(entry.id).then(|| read_run(dir, entry, &pool))]
         } else {
-            let mut data = read_bounded(&file, entry.len)?;
-            if data.len() as u64 != entry.len {
+            std::thread::scope(|scope| -> Result<Vec<_>, OpenError> {
+                let mut handles = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let handle = if seen.insert(entry.id) {
+                        Some(spawn_validator(scope, &manifest_path, || {
+                            read_run(dir, entry, &pool)
+                        })?)
+                    } else {
+                        None
+                    };
+                    handles.push(handle);
+                }
+                Ok(handles
+                    .into_iter()
+                    .map(|handle| handle.map(|h| h.join().unwrap()))
+                    .collect())
+            })?
+        };
+        for (entry, recovered) in entries.iter().zip(batch) {
+            let file = dir.join(RUNS).join(run_name(entry.id));
+            // Decoding checked that the keyspace is listed.
+            let at = manifest
+                .keyspaces
+                .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
+                .map_err(|_| {
+                    corrupt(
+                        &manifest_path,
+                        Damage::UnknownKeyspace { id: entry.keyspace },
+                    )
+                })?;
+            let runs = &mut runs_by_keyspace[at];
+            let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
+                (backing.clone(), backing.max_seq())
+            } else {
+                let (run, max_seq) = recovered.unwrap()?;
+                records += run.len() as u64;
+                backings.insert(entry.id, run.clone());
+                (run, max_seq)
+            };
+            if max_seq > manifest.last_seq
+                || entry
+                    .seq_override
+                    .is_some_and(|seq| seq > manifest.last_seq)
+            {
                 return Err(corrupt(
                     &file,
-                    Damage::Length {
-                        expected: entry.len,
-                        found: data.len() as u64,
+                    Damage::Sequence {
+                        seq: max_seq.max(entry.seq_override.unwrap_or(0)),
+                        ceiling: manifest.last_seq,
                     },
                 ));
             }
-            let filter_at = entry.run_len as usize;
-            let filter_end = data.len() - 4;
-            let filter = &data[filter_at..filter_end];
-            if crc(&[filter]).to_le_bytes() != data[filter_end..] {
-                return Err(corrupt(&file, Damage::FilterChecksum));
+            if let Some(seq) = entry.seq_override {
+                if max_seq != 0 {
+                    return Err(corrupt(&file, Damage::Order));
+                }
+                run.set_seq_override(seq);
             }
-            if crc(&[&data]) != entry.sum {
-                return Err(corrupt(&file, Damage::Checksum));
+            if let Some((min, max)) = &entry.bounds {
+                run.restore_slice(min.clone(), max.clone())
+                    .map_err(|error| corrupt(&file, Damage::Run(error)))?;
             }
-            let filter = filter.to_vec();
-            data.truncate(filter_at);
-            let (run, max_seq) = Run::recover_checkpoint_in(data, &filter, &pool)
-                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-            records += run.len() as u64;
-            backings.insert(entry.id, run.clone());
-            (run, max_seq)
-        };
-        if max_seq > manifest.last_seq
-            || entry
-                .seq_override
-                .is_some_and(|seq| seq > manifest.last_seq)
-        {
-            return Err(corrupt(
-                &file,
-                Damage::Sequence {
-                    seq: max_seq.max(entry.seq_override.unwrap_or(0)),
-                    ceiling: manifest.last_seq,
-                },
-            ));
-        }
-        if let Some(seq) = entry.seq_override {
-            if max_seq != 0 {
+            let Some(range) = run.key_range() else {
+                return Err(corrupt(&file, Damage::Order));
+            };
+            if entry.level > 0
+                && runs.last().is_some_and(|(level, _, previous)| {
+                    *level == entry.level && previous.run.key_range().unwrap().max >= range.min
+                })
+            {
                 return Err(corrupt(&file, Damage::Order));
             }
-            run.set_seq_override(seq);
+            let largest_block = run.largest_block();
+            runs.push((
+                entry.level,
+                entry.flush,
+                Arc::new(Published {
+                    id: entry.id,
+                    checkpoint_crc: OnceLock::from(entry.sum),
+                    run,
+                    largest_block,
+                }),
+            ));
         }
-        if let Some((min, max)) = &entry.bounds {
-            run.restore_slice(min.clone(), max.clone())
-                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-        }
-        let Some(range) = run.key_range() else {
-            return Err(corrupt(&file, Damage::Order));
-        };
-        if entry.level > 0
-            && runs.last().is_some_and(|(level, _, previous)| {
-                *level == entry.level && previous.run.key_range().unwrap().max >= range.min
-            })
-        {
-            return Err(corrupt(&file, Damage::Order));
-        }
-        let largest_block = run.largest_block();
-        runs.push((
-            entry.level,
-            entry.flush,
-            Arc::new(Published {
-                id: entry.id,
-                checkpoint_crc: OnceLock::from(entry.sum),
-                run,
-                largest_block,
-            }),
-        ));
     }
     if records != manifest.records {
         return Err(corrupt(
@@ -304,7 +403,7 @@ pub(super) fn load(dir: &Path) -> Result<Loaded, OpenError> {
     for (keyspace, runs) in manifest.keyspaces.into_iter().zip(runs_by_keyspace) {
         let published: Vec<_> = runs.iter().map(|(_, _, run)| Arc::clone(run)).collect();
         let directory = Arc::new(RunDirectory::build(&published));
-        validate_copies(&directory, &mut workspace, &manifest_path)?;
+        validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
         keyspaces.push(LoadedKeyspace {
             id: keyspace.id,
             name: keyspace.name,
@@ -323,6 +422,33 @@ pub(super) fn load(dir: &Path) -> Result<Loaded, OpenError> {
     })
 }
 
+/// Split only when each worker can receive at least 256 KiB of stored input.
+/// Index fence keys keep every version of a user key in the same range.
+fn copy_cuts(directory: &RunDirectory, threads: usize) -> Vec<Vec<u8>> {
+    let runs = || directory.group_slices().flat_map(|(_, _, runs)| runs);
+    let bytes: usize = runs().map(|r| r.run.range_stored_estimate()).sum();
+    let threads = threads.min(bytes / (256 << 10));
+    if threads <= 1 {
+        return Vec::new();
+    }
+    let mut weights: Vec<_> = runs().flat_map(|r| r.run.block_weights()).collect();
+    weights.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let total: usize = weights.iter().map(|(_, bytes)| bytes).sum();
+    let mut cuts = Vec::new();
+    let mut seen = 0;
+    for (key, bytes) in &weights {
+        seen += bytes;
+        if cuts.len() < threads - 1
+            && seen >= total / threads * (cuts.len() + 1)
+            && *key != weights[0].0
+            && cuts.last() != Some(key)
+        {
+            cuts.push(key.clone());
+        }
+    }
+    cuts
+}
+
 /// Each run has already been validated. A single directory group has
 /// disjoint key ranges, so only overlapping groups can disagree. Check
 /// all versions in the merge, including older ones that compaction may visit.
@@ -330,11 +456,45 @@ fn validate_copies(
     directory: &RunDirectory,
     workspace: &mut MergeWorkspace,
     path: &Path,
+    threads: usize,
 ) -> Result<(), OpenError> {
     if directory.group_count() <= 1 {
         return Ok(());
     }
+    let cuts = copy_cuts(directory, threads);
+    let check = |at: usize, workspace: &mut MergeWorkspace| {
+        let lo = at.checked_sub(1).map_or(&[][..], |i| cuts[i].as_slice());
+        let hi = cuts.get(at).map_or(std::ops::Bound::Unbounded, |k| {
+            std::ops::Bound::Excluded(k.as_slice())
+        });
+        validate_copy_range(directory, workspace, path, lo, hi)
+    };
+    if cuts.is_empty() {
+        return check(0usize, workspace);
+    }
+    std::thread::scope(|scope| -> Result<(), OpenError> {
+        let mut handles = Vec::with_capacity(cuts.len() + 1);
+        for at in 0..=cuts.len() {
+            handles.push(spawn_validator(scope, path, move || {
+                check(at, &mut MergeWorkspace::new())
+            })?);
+        }
+        // Join in key order so the lowest failing range wins.
+        handles.into_iter().try_for_each(|h| h.join().unwrap())
+    })
+}
+
+fn validate_copy_range(
+    directory: &RunDirectory,
+    workspace: &mut MergeWorkspace,
+    path: &Path,
+    lo: &[u8],
+    hi: std::ops::Bound<&[u8]>,
+) -> Result<(), OpenError> {
     let mut cursor = MergeCursor::grouped(directory, directory.groups(), workspace);
+    cursor
+        .seek_range(lo, hi)
+        .map_err(|error| corrupt(path, Damage::Run(error)))?;
     while cursor
         .next_record()
         .map_err(|error| corrupt(path, Damage::Run(error)))?
@@ -350,3 +510,7 @@ fn validate_copies(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "copy_tests.rs"]
+mod copy_tests;

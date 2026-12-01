@@ -25,7 +25,9 @@ pub struct Options {
     /// The size ratio between adjacent levels, at least 2 (default 10).
     pub level_ratio: usize,
     /// Threads building one compaction in parallel, at least 1 (default half
-    /// the CPUs, from 1 to 4).
+    /// the CPUs, from 1 to 4). Checkpoint recovery uses the greater of this
+    /// value and the CPU count capped at 4, or one thread when
+    /// [`Self::memory_limit`] is set.
     pub background_threads: usize,
     /// How new runs store their blocks (default [`Compression::Zstd`]).
     pub compression: Compression,
@@ -34,6 +36,15 @@ pub struct Options {
     /// read and compress worse. [`Compression::Uncompressed`] ignores it and
     /// stores 16 KiB raw blocks.
     pub block_size: usize,
+    /// Bytes of decoded latest values kept for point reads that miss the
+    /// memtables (default 0: no cache). A cached value is used only until its
+    /// keyspace's runs next change: a flush, a large batch or a compaction.
+    /// Each entry charges allocator-rounded key and value buffers plus 128
+    /// bytes toward [`Self::memory_limit`], which caps the cache at a
+    /// sixteenth of the limit; writers waiting for memory evict
+    /// entries first. Worth it when readers' hot keys are not the ones being
+    /// written; see the [guide](crate#record-cache).
+    pub record_cache_size: usize,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -45,6 +56,8 @@ pub struct Options {
     pub(crate) bulk_ingest_min: Option<usize>,
     #[cfg(test)]
     pub(crate) background_compaction: Option<CompactionPolicy>,
+    #[cfg(test)]
+    pub(crate) partitions: Option<usize>,
 }
 
 impl Default for Options {
@@ -57,6 +70,7 @@ impl Default for Options {
                 .map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
             compression: Compression::default(),
             block_size: TARGET_BLOCK_COMPRESSED,
+            record_cache_size: 0,
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]
@@ -67,9 +81,19 @@ impl Default for Options {
             bulk_ingest_min: None,
             #[cfg(test)]
             background_compaction: Some(CompactionPolicy::default()),
+            #[cfg(test)]
+            partitions: None,
         }
     }
 }
+
+/// Upper bound on automatic memtable partitions.
+const MAX_PARTITIONS: usize = 32;
+/// Minimum memory budget per automatic partition.
+const BYTES_PER_PARTITION: usize = 4 << 20;
+
+/// The largest share of `memory_limit` the record cache takes.
+const RECORD_CACHE_SHARE: usize = 16;
 
 /// The least `memory_limit`. The active memtable takes memory in 1 MiB pool
 /// chunks, each counted in full when taken, so a smaller limit leaves no
@@ -77,6 +101,33 @@ impl Default for Options {
 pub(super) const MIN_MEMORY_LIMIT: usize = 2 * crate::chunk::CHUNK_BYTES;
 
 impl Options {
+    /// Fixed memtable partition count chosen at open.
+    pub(super) fn partition_count(&self) -> usize {
+        #[cfg(test)]
+        if let Some(count) = self.partitions {
+            return count.max(1);
+        }
+        #[cfg(test)]
+        if let Ok(raw) = std::env::var("TESSERA_TEST_PARTITIONS")
+            && let Ok(count) = raw.parse::<usize>()
+        {
+            return count.max(1);
+        }
+        let mut count = std::thread::available_parallelism()
+            .map_or(1, |cpus| cpus.get().clamp(1, MAX_PARTITIONS));
+        if let Some(limit) = self.memory_limit {
+            count = count.min((limit / BYTES_PER_PARTITION).max(1));
+        }
+        count
+    }
+    /// The record cache's capacity, or `None` for no cache.
+    pub(super) fn record_cache_bytes(&self) -> Option<usize> {
+        let cap = self
+            .memory_limit
+            .map_or(usize::MAX, |l| l / RECORD_CACHE_SHARE);
+        Some(self.record_cache_size.min(cap)).filter(|&bytes| bytes > 0)
+    }
+
     /// The one check of these options, made before an engine starts a
     /// worker, allocates or touches a file. See [`ConfigError`].
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
@@ -116,6 +167,13 @@ impl Options {
             1,
             RAW_BLOCK_CAP as u64,
             "compressed targets are from 1 byte to the 64 KiB raw cap",
+        )?;
+        ConfigError::check(
+            "Options::record_cache_size",
+            self.record_cache_size as u64,
+            0,
+            (usize::MAX / 2) as u64,
+            "the cache's charges must not overflow the memory usage",
         )?;
         Ok(())
     }

@@ -42,8 +42,10 @@
 //! restart also prevents collisions with abandoned or forked recovery branches.
 //! File names remain unchanged for recovered runs. A checkpoint retains one
 //! structural snapshot, but builds no additional copy of an existing run.
-//! Recovery temporarily holds one contiguous file while packing its frames into
-//! pool chunks. Application metadata is bounded at 16 MiB.
+//! Recovery holds at most one contiguous file per validation thread while packing
+//! frames into pool chunks (or one file with a memory limit), plus one merge
+//! workspace per validation thread during parallel copy validation. Application
+//! metadata is bounded at 16 MiB.
 
 use crate::chunk::{ChunkPool, RESERVE_BYTES};
 
@@ -251,6 +253,7 @@ mod robustness;
 mod tests {
     use super::*;
     use crate::engine::{Engine, ErrorKind};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn an_unsupported_manifest_version_is_rejected_with_a_valid_checksum() {
@@ -317,6 +320,99 @@ mod tests {
             Engine::open(&dir, manual()).unwrap_err().kind(),
             ErrorKind::Corruption
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_matches_with_one_two_and_four_threads() {
+        let dir = scratch("recovery-threads");
+        let engine = Engine::in_memory(manual()).unwrap();
+        let named = engine.keyspace("named").unwrap();
+        for i in 0..8u8 {
+            engine.ks().put(&[i], &[i; 256]).unwrap();
+            named.put(&[i % 3], &[i; 128]).unwrap();
+            engine.flush().unwrap();
+        }
+        engine.ks().delete(&[0]).unwrap();
+        engine.checkpoint_to_with(&dir, Some(b"offsets")).unwrap();
+        let expected = state(&engine);
+        let expected_named = snapshot_state(&engine.snapshot(), &named);
+        drop(named);
+        engine.close().unwrap();
+        assert!(manifest(&dir).runs.len() > 4);
+        for memory_limit in [None, Some(2 << 20)] {
+            for background_threads in [1, 2, 4] {
+                let recovered = Engine::open(
+                    &dir,
+                    Options {
+                        background_threads,
+                        memory_limit,
+                        ..manual()
+                    },
+                )
+                .unwrap();
+                assert_eq!(state(&recovered), expected);
+                let named = recovered.existing_keyspace("named").unwrap().unwrap();
+                assert_eq!(
+                    snapshot_state(&recovered.snapshot(), &named),
+                    expected_named
+                );
+                assert_eq!(recovered.metadata().as_deref(), Some(b"offsets".as_slice()));
+                drop(named);
+                recovered.close().unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
+        let dir = scratch("recovery-error-order");
+        let engine = Engine::in_memory(manual()).unwrap();
+        for i in 0..5u8 {
+            let mut batch = crate::engine::WriteBatch::new();
+            batch.put(&engine.ks(), &[i], &[i; 1024]);
+            engine.ingest_sorted(&batch).unwrap();
+        }
+        engine.checkpoint_to(&dir).unwrap();
+        engine.close().unwrap();
+        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
+        assert_eq!(manifest.runs.len(), 5);
+        let damaged = dir.join(RUNS).join(run_name(manifest.runs[1].id));
+        let mut data = fs::read(&damaged).unwrap();
+        data[0] ^= 1;
+        manifest.runs[1].sum = crc(&[&data]);
+        fs::write(&damaged, data).unwrap();
+        fs::remove_file(dir.join(RUNS).join(run_name(manifest.runs[3].id))).unwrap();
+        fs::write(dir.join(LOCK), []).unwrap();
+        for assembly_error in [false, true] {
+            if assembly_error {
+                manifest.runs[0].seq_override = Some(manifest.last_seq + 1);
+            }
+            fs::write(&path, manifest.encode().unwrap()).unwrap();
+            let before = files(&dir);
+            let expected_path = if assembly_error {
+                dir.join(RUNS).join(run_name(manifest.runs[0].id))
+            } else {
+                damaged.clone()
+            };
+            let mut first = None;
+            for background_threads in [1, 2, 4] {
+                let error = Engine::open(
+                    &dir,
+                    Options {
+                        background_threads,
+                        ..manual()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Corruption);
+                assert_eq!(error.path(), Some(expected_path.as_path()));
+                let message = error.to_string();
+                assert_eq!(first.get_or_insert_with(|| message.clone()), &message);
+                assert_eq!(files(&dir), before);
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -884,7 +980,7 @@ mod tests {
             space.runs = super::super::published(runs).collect();
             let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
             space.levels = Levels::recovered(&bottom, 1, 10);
-            state.published([id]);
+            state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
             state.split_flushes = false;
         }
         for key in 0..256u16 {
@@ -1585,18 +1681,24 @@ mod tests {
     }
 
     #[test]
-    fn writes_during_the_checkpoint_flush_are_excluded_even_if_they_publish_first() {
+    fn writes_during_the_checkpoint_flush_are_excluded_and_ingestion_waits() {
+        for frozen_limit in [1, 2] {
+            checkpoint_flush_ceiling(frozen_limit);
+        }
+    }
+
+    fn checkpoint_flush_ceiling(frozen_limit: usize) {
         let dir = scratch("flush-ceiling");
         let engine = Arc::new(
             Engine::in_memory(Options {
-                max_frozen_memtables: 1,
+                max_frozen_memtables: frozen_limit,
                 ..manual()
             })
             .unwrap(),
         );
         engine.ks().put(b"a", b"base").unwrap();
-        // Leave a full frozen queue and a nonempty successor, as after an
-        // abandoned flush. Checkpoint must drain the queue before rotation.
+        // Leave a frozen cohort and a nonempty successor. The checkpoint
+        // drains first only if the frozen-cohort limit requires it.
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"checkpointed").unwrap();
         let expected = state(&engine);
@@ -1619,20 +1721,243 @@ mod tests {
             .unwrap();
         assert_eq!(
             engine.engine_stats().frozen_tables,
-            1,
+            frozen_limit,
             "checkpoint respects the frozen-table limit"
         );
-        // Both operations finish while checkpoint compression is paused. The
-        // ingestion publishes first, yet its sequence is above the ceiling.
+        // The memtable write finishes while checkpoint compression is paused.
+        // Ingestion must wait for the earlier frozen checkpoint cohorts.
         assert!(engine.ks().put_seq(b"z", b"later").unwrap() > ceiling);
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"zz", b"published-before-checkpoint-flush");
-        assert!(engine.ingest_sorted(&batch).unwrap() > ceiling);
+        let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+        let ingest_engine = Arc::clone(&engine);
+        let ingestion = std::thread::spawn(move || ingest_engine.ingest_sorted(&batch));
+        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > waits);
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
+        assert!(ingestion.join().unwrap().unwrap() > ceiling);
         assert_eq!(report.last_seq, ceiling);
         let recovered = Engine::open(&dir, manual()).unwrap();
         assert_eq!(state(&recovered), expected);
+        recovered.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A checkpoint at the frozen-cohort limit flushes once and then freezes
+    /// its own cohort, even if a writer tries to rotate after that flush.
+    #[test]
+    fn a_checkpoint_at_the_frozen_limit_finishes_while_writers_rotate() {
+        const BOUND: usize = 8;
+        let dir = scratch("frozen-limit-race");
+        let engine = Arc::new(
+            Engine::in_memory(Options {
+                max_frozen_memtables: 1,
+                ..manual()
+            })
+            .unwrap(),
+        );
+        engine.ks().put(b"a", b"base").unwrap();
+        drop(engine.core.begin_flush().unwrap());
+        engine.ks().put(b"b", b"checkpointed").unwrap();
+        let expected = state(&engine);
+        let ceiling = engine.engine_stats().last_seq;
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_engine = Arc::clone(&engine);
+        // Rotates and writes again on each command, as a writer blocked at
+        // the frozen limit would right after a flush.
+        let writer = std::thread::spawn(move || {
+            for (n, ()) in command_rx.into_iter().enumerate() {
+                writer_engine.core.rotate_all(None, 0, true, true);
+                writer_engine.ks().put(&n.to_be_bytes(), b"w").unwrap();
+                // The hook may be gone once the checkpoint has finished.
+                let _ = done_tx.send(());
+            }
+        });
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&rounds);
+        let hook_engine = Arc::clone(&engine);
+        let checkpoint_engine = Arc::clone(&engine);
+        let checkpoint_dir = dir.clone();
+        let checkpoint = std::thread::spawn(move || {
+            AT_FROZEN_LIMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if counted.fetch_add(1, Ordering::SeqCst) >= BOUND {
+                        return;
+                    }
+                    let waits = hook_engine.core.flush_waits.load(Ordering::SeqCst);
+                    command_tx.send(()).unwrap();
+                    // The writer either rotates and writes, or waits.
+                    crate::test_support::wait_until(|| {
+                        done_rx.try_recv().is_ok()
+                            || hook_engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                    });
+                }));
+            });
+            let report = checkpoint_engine.checkpoint_to(&checkpoint_dir);
+            AT_FROZEN_LIMIT.with(|hook| drop(hook.borrow_mut().take()));
+            report
+        });
+        let report = checkpoint.join().unwrap().unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            rounds.load(Ordering::SeqCst),
+            1,
+            "flushes at the frozen limit"
+        );
+        assert_eq!(report.last_seq, ceiling);
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(state(&recovered), expected);
+        recovered.close().unwrap();
+        assert_eq!(
+            engine.ks().get(&0usize.to_be_bytes()).unwrap().as_deref(),
+            Some(&b"w"[..])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_drop_during_the_checkpoint_flush_keeps_the_keyspace_at_the_cut() {
+        let dir = scratch("drop-during-checkpoint-flush");
+        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let kept = engine.keyspace("kept").unwrap();
+        kept.put(b"k", b"kept").unwrap();
+        kept.put(b"k2", b"kept2").unwrap();
+        engine.flush().unwrap();
+        let accounting = || {
+            let stats = engine.engine_stats();
+            (
+                stats.memtable_bytes,
+                stats.run_bytes,
+                stats.held_bytes,
+                stats.retained_bytes,
+                stats.snapshot_bytes,
+                stats.build_output_bytes,
+                stats.build_workspace_bytes,
+            )
+        };
+        crate::test_support::wait_until(|| {
+            let stats = engine.engine_stats();
+            stats.retained_bytes == 0
+                && stats.build_output_bytes == 0
+                && stats.build_workspace_bytes == 0
+        });
+        let baseline = accounting();
+        let doomed = engine.keyspace("doomed").unwrap();
+        doomed.put(b"a", b"flushed").unwrap();
+        doomed.put(b"b", b"old").unwrap();
+        doomed.put(b"c", b"deleted").unwrap();
+        engine.flush().unwrap();
+        doomed.put(b"d", b"second run").unwrap();
+        drop(engine.core.begin_flush().unwrap());
+        doomed.put(b"b", b"in memory").unwrap();
+        doomed.delete(b"c").unwrap();
+        doomed.put(b"e", b"active only").unwrap();
+        let expected = every_keyspace(&engine);
+        let ceiling = engine.engine_stats().last_seq;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (image_tx, image_rx) = std::sync::mpsc::channel();
+        let checkpoint_engine = Arc::clone(&engine);
+        let checkpoint_dir = dir.clone();
+        let checkpoint = std::thread::spawn(move || {
+            let stats_engine = Arc::clone(&checkpoint_engine);
+            AFTER_ROTATION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }))
+            });
+            AFTER_IMAGE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    image_tx.send(stats_engine.engine_stats()).unwrap();
+                }))
+            });
+            checkpoint_engine.checkpoint_to(&checkpoint_dir)
+        });
+        ready_rx.recv().unwrap();
+        assert!(engine.drop_keyspace("doomed").unwrap());
+        assert!(
+            !checkpoint.is_finished(),
+            "the drop returned before the flush"
+        );
+        assert_eq!(engine.keyspaces(), ["kept"]);
+        assert_eq!(
+            doomed.get(b"a").unwrap_err().kind(),
+            ErrorKind::KeyspaceDropped
+        );
+        assert!(engine.engine_stats().retained_run_bytes > 0);
+        resume_tx.send(()).unwrap();
+        let at_image = image_rx.recv().unwrap();
+        let report = checkpoint.join().unwrap().unwrap();
+        assert_eq!(report.last_seq, ceiling);
+        assert_eq!(engine.keyspaces(), ["kept"]);
+        crate::test_support::wait_until(|| accounting() == baseline);
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
+        assert_eq!(every_keyspace(&recovered), expected);
+        let r_doomed = recovered.keyspace("doomed").unwrap();
+        let (groups, doomed_stored, doomed_held) = {
+            let shared = recovered.core.read_shared();
+            let space = &shared.keyspaces[&r_doomed.id()];
+            let groups: Vec<_> = space
+                .levels
+                .checkpoint_runs()
+                .into_iter()
+                .map(|(level, flush, _)| (level, flush))
+                .collect();
+            let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
+            let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
+            (groups, stored, held)
+        };
+        assert_eq!(groups, [(0, 0), (0, 1), (0, 2)]);
+        assert!(
+            at_image.retained_run_bytes >= doomed_stored,
+            "kept runs of dropped keyspace uncharged: retained {} < stored {}",
+            at_image.retained_run_bytes,
+            doomed_stored
+        );
+        assert!(
+            at_image.retained_bytes >= doomed_stored + doomed_held,
+            "kept runs + held of dropped keyspace uncharged: retained {} < {}",
+            at_image.retained_bytes,
+            doomed_stored + doomed_held
+        );
+        drop(r_doomed);
+        recovered.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_refuses_to_commit_an_undecodable_manifest() {
+        let dir = scratch("undecodable-manifest");
+        let engine = Engine::in_memory(manual()).unwrap();
+        engine.ks().put(b"a", b"1").unwrap();
+        engine.flush().unwrap();
+        engine.ks().put(b"b", b"2").unwrap();
+        engine.flush().unwrap();
+        let first = engine.checkpoint_to(&dir).unwrap();
+        assert_eq!(first.generation, 1);
+
+        // Invert level-0 flush tags so the encoded manifest fails Manifest::decode.
+        engine
+            .core
+            .write_shared()
+            .only_mut()
+            .levels
+            .reverse_l0_flushes();
+        let err = engine.checkpoint_to(&dir).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+
+        let recovered = Engine::open(&dir, manual()).unwrap();
+        assert_eq!(
+            recovered.ks().get(b"a").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            recovered.ks().get(b"b").unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

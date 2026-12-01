@@ -4,7 +4,9 @@
 mod data;
 mod scaling;
 mod store;
-mod streaming;
+mod stream;
+mod stream_state;
+mod view;
 mod zipf;
 use data::*;
 use hdrhistogram::Histogram;
@@ -29,19 +31,12 @@ const MOUNT: &str = "/Volumes/tessbench";
 /// Process RSS plus RAM-disk bytes beyond which a child aborts.
 const LIMIT: u64 = 8 << 30;
 const ENGINES: [&str; 3] = ["tessera", "r-small", "r-large"];
-const SCALE_ENGINES: [&str; 3] = ["tessera", "r-small", "r-mid"];
 const MISS: u32 = u32::MAX;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("all") => all(&args[2], &Filter::parse(&args[3..])),
-        Some("case") if args.get(7).is_some_and(|s| s == "streaming") => streaming::run(
-            args[2].chars().next().unwrap(),
-            &args[3],
-            &args[4],
-            &args[6],
-        ),
         Some("case") => case(
             args[2].chars().next().unwrap(),
             &args[3],
@@ -150,26 +145,6 @@ impl MemoryReference {
         );
         self.report(store, out, &phase, live);
         store.emit_levels(&phase, || live_keys, out);
-
-        if case == "update"
-            && let Some(window) = sample_duration("TESSERA_BENCH_IDLE_SAMPLE_MS")
-        {
-            let phase = "update_idle";
-            let (user, system) = cpu();
-            let started = Instant::now();
-            thread::sleep(window);
-            let status = engine.background_status().unwrap();
-            let (end_user, end_system) = cpu();
-            let idle_cpu = end_user - user + end_system - system;
-            out.emit(
-                phase,
-                "wall_s",
-                format!("{:.3}", started.elapsed().as_secs_f64()),
-            );
-            out.emit(phase, "cpu_total_s", format!("{idle_cpu:.6}"));
-            out.emit(phase, "compactions", status.compactions - after.compactions);
-            out.emit(phase, "passes", status.passes - after.passes);
-        }
     }
 
     fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
@@ -301,6 +276,162 @@ pub(crate) fn trace_phase(name: &str) {
     }
 }
 
+const PIECE_PHASES: [&str; 6] = [
+    "other",
+    "load",
+    "load_quiet",
+    "update_heavy",
+    "update_heavy_drained",
+    "update_heavy_quiet",
+];
+static PIECE_PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PIECE_JOBS: OnceLock<std::sync::Mutex<Vec<(&'static str, tessera::diagnostics::PieceJob)>>> =
+    OnceLock::new();
+
+fn init_piece_observer() {
+    let _ = PIECE_JOBS.set(std::sync::Mutex::new(Vec::new()));
+    tessera::diagnostics::set_piece_job_observer(|job| {
+        if let Some(log) = PIECE_JOBS.get() {
+            let phase = PIECE_PHASES[PIECE_PHASE.load(Ordering::Relaxed)];
+            log.lock().unwrap().push((phase, job));
+        }
+    });
+}
+
+fn set_piece_phase(idx: usize) {
+    PIECE_PHASE.store(idx, Ordering::Relaxed);
+}
+
+fn emit_piece_summary(out: &Out, case: &str, phases: &[&str]) {
+    let Some(log) = PIECE_JOBS.get() else {
+        return;
+    };
+    let jobs = log.lock().unwrap();
+    let mut count = 0usize;
+    let mut max_active = 0usize;
+    let mut waited_pieces = 0usize;
+    let mut take_wait_ns = 0u64;
+    for (phase, job) in jobs.iter() {
+        if !phases.contains(phase) {
+            continue;
+        }
+        count += 1;
+        max_active = max_active.max(job.max_active);
+        waited_pieces += job.waited_pieces;
+        take_wait_ns = take_wait_ns.saturating_add(job.take_wait_ns);
+    }
+    out.emit(case, "piece_jobs", count);
+    out.emit(case, "max_active_pieces", max_active);
+    out.emit(case, "piece_waited_total", waited_pieces);
+    out.emit(
+        case,
+        "piece_take_wait_s",
+        format!("{:.6}", take_wait_ns as f64 / 1e9),
+    );
+}
+
+fn write_piece_jobs_csv(outdir: &str, ds: char) {
+    if std::env::var_os("TESSERA_BENCH_LEVEL_DIAG").is_none() {
+        return;
+    }
+    let Some(log) = PIECE_JOBS.get() else {
+        return;
+    };
+    let jobs = log.lock().unwrap();
+    let mut buf = String::from(
+        "phase,job_idx,mode,dest_level,bottom,pieces,max_active,wall_ms,piece_build_ms,\
+         waited_pieces,take_wait_ms,capacity,output_budget,retries,input_bytes,output_bytes,requests\n",
+    );
+    for (idx, (phase, job)) in jobs.iter().enumerate() {
+        let reqs: Vec<String> = job.requests.iter().map(usize::to_string).collect();
+        let _ = writeln!(
+            buf,
+            "{phase},{idx},{},{},{},{},{},{:.3},{:.3},{},{:.3},{},{},{},{},{},{}",
+            job.mode,
+            job.dest_level,
+            usize::from(job.bottom),
+            job.pieces,
+            job.max_active,
+            job.wall_ns as f64 / 1e6,
+            job.piece_build_ns as f64 / 1e6,
+            job.waited_pieces,
+            job.take_wait_ns as f64 / 1e6,
+            job.capacity,
+            job.output_budget,
+            job.retries,
+            job.input_bytes,
+            job.output_bytes,
+            reqs.join(";"),
+        );
+    }
+    fs::write(format!("{outdir}/piece_jobs-{ds}.csv"), buf).unwrap();
+}
+
+struct PhaseTiming {
+    wall_ns: u64,
+    write_call_ns: Option<u64>,
+    drain_ns: Option<u64>,
+    compaction_bytes: u64,
+}
+
+fn emit_busy_and_split(
+    out: &Out,
+    case: &str,
+    timing: PhaseTiming,
+    before: tessera::diagnostics::Maintenance,
+    after: tessera::diagnostics::Maintenance,
+) {
+    let l0_ns = after.level0_wait_ns - before.level0_wait_ns;
+    let flush_wait_ns = after.flush_wait_ns - before.flush_wait_ns;
+    let mem_wait_ns = after.memory_wait_ns - before.memory_wait_ns;
+    let flush_busy_ns = after.flush_busy_ns - before.flush_busy_ns;
+    let merge_busy_ns = after.merge_busy_ns - before.merge_busy_ns;
+    let merge_thread_busy_ns = after.merge_thread_busy_ns - before.merge_thread_busy_ns;
+    if let Some(write_ns) = timing.write_call_ns {
+        let waited_ns = l0_ns
+            .saturating_add(flush_wait_ns)
+            .saturating_add(mem_wait_ns);
+        let writing_ns = write_ns.saturating_sub(waited_ns);
+        let other_ns = timing.wall_ns.saturating_sub(write_ns);
+        out.emit(
+            case,
+            "writer_write_s",
+            format!("{:.6}", writing_ns as f64 / 1e9),
+        );
+        out.emit(
+            case,
+            "writer_other_s",
+            format!("{:.6}", other_ns as f64 / 1e9),
+        );
+        out.emit(
+            case,
+            "memory_wait_s",
+            format!("{:.6}", mem_wait_ns as f64 / 1e9),
+        );
+    }
+    if let Some(drain_ns) = timing.drain_ns {
+        out.emit(case, "drain_s", format!("{:.6}", drain_ns as f64 / 1e9));
+    }
+    out.emit(
+        case,
+        "flush_busy_s",
+        format!("{:.6}", flush_busy_ns as f64 / 1e9),
+    );
+    let merge_busy_s = merge_busy_ns as f64 / 1e9;
+    out.emit(case, "merge_busy_s", format!("{merge_busy_s:.6}"));
+    out.emit(
+        case,
+        "merge_thread_busy_s",
+        format!("{:.6}", merge_thread_busy_ns as f64 / 1e9),
+    );
+    let merge_mib_s = if merge_busy_s > 0.0 {
+        (timing.compaction_bytes as f64 / MIB as f64) / merge_busy_s
+    } else {
+        0.0
+    };
+    out.emit(case, "merge_mib_s", format!("{merge_mib_s:.2}"));
+}
+
 struct Out {
     prefix: String,
 }
@@ -358,15 +489,14 @@ impl Span {
 // ---- orchestrator ----
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
-const ALL_CASES: &str =
-    "load,update,update_heavy,reads,scan,mixed,bulk,bursts,reader_scale,writer_scale,zipf";
+const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
+    stream_state,view";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
     datasets: String,
     engines: String,
     cases: String,
-    streaming: bool,
 }
 impl Filter {
     fn parse(args: &[String]) -> Self {
@@ -374,54 +504,23 @@ impl Filter {
             datasets: "A,B".into(),
             engines: ENGINES.join(","),
             cases: CASES.into(),
-            streaming: false,
         };
         for pair in args.chunks(2) {
             let value = pair.get(1).cloned().expect("a filter needs a value");
             match pair[0].as_str() {
-                "--mode" => {
-                    assert!(value == "memory" || value == "streaming");
-                    f.streaming = value == "streaming";
-                }
+                "--mode" => assert_eq!(value, "memory", "mode must be memory"),
                 "--dataset" => f.datasets = value,
                 "--engine" => f.engines = value,
                 "--case" => f.cases = value,
                 other => panic!("unknown option {other}"),
             }
         }
-        if f.streaming {
-            if !args.iter().any(|a| a == "--engine") {
-                f.engines = SCALE_ENGINES.join(",");
-            }
-            if !args.iter().any(|a| a == "--case") {
-                f.cases = "load,update,reads".into();
-            }
-            assert!(
-                f.engines.split(',').all(|e| SCALE_ENGINES.contains(&e)),
-                "streaming engines: tessera,r-small,r-mid"
-            );
-            assert!(
-                f.cases
-                    .split(',')
-                    .all(|c| ["load", "update", "reads"].contains(&c)),
-                "streaming cases: load,update,reads"
-            );
-            assert!(
-                f.datasets.split(',').all(|d| ["A", "B"].contains(&d)),
-                "streaming datasets: A,B"
-            );
-        } else {
-            assert!(
-                f.datasets.split(',').all(|d| ["A", "B", "C"].contains(&d)),
-                "unknown dataset; datasets are A,B,C"
-            );
-        }
         assert!(
-            f.engines.split(',').all(|e| if f.streaming {
-                SCALE_ENGINES.contains(&e)
-            } else {
-                ENGINES.contains(&e)
-            }),
+            f.datasets.split(',').all(|d| ["A", "B", "C"].contains(&d)),
+            "unknown dataset; datasets are A,B,C"
+        );
+        assert!(
+            f.engines.split(',').all(|e| ENGINES.contains(&e)),
             "unknown engine"
         );
         for c in f.cases.split(',') {
@@ -430,6 +529,15 @@ impl Filter {
                 "unknown case {c}; cases are {ALL_CASES}"
             );
         }
+        assert!(
+            !wants(&f.cases, "stream_state") || (f.datasets == "C" && f.engines == "tessera"),
+            "stream_state runs with --dataset C --engine tessera"
+        );
+        assert!(
+            !wants(&f.cases, "view")
+                || (f.datasets.split(',').all(|d| d != "C") && f.engines == "tessera"),
+            "view runs with --dataset A or B --engine tessera"
+        );
         f
     }
 }
@@ -445,11 +553,7 @@ fn all(outdir: &str, filter: &Filter) {
     writeln!(csv, "dataset,engine,case,metric,value").unwrap();
     let mut rows: Vec<[String; 5]> = Vec::new();
     let mut failed = false;
-    let engines = if filter.streaming {
-        &SCALE_ENGINES
-    } else {
-        &ENGINES
-    };
+    let engines = &ENGINES;
     for ds in ["A", "B", "C"]
         .into_iter()
         .filter(|d| wants(&filter.datasets, d))
@@ -460,61 +564,83 @@ fn all(outdir: &str, filter: &Filter) {
             .copied()
             .filter(|e| wants(&filter.engines, e))
         {
-            eprintln!("[{:>5.0}s] {ds} {engine}", started.elapsed().as_secs_f64());
-            let mut child = Command::new(&exe)
-                .args([
-                    "case",
-                    ds,
-                    engine,
-                    outdir,
-                    &rate.to_string(),
-                    &filter.cases,
-                    if filter.streaming {
-                        "streaming"
-                    } else {
-                        "memory"
-                    },
-                ])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let lines = thread::spawn(move || {
-                BufReader::new(stdout)
-                    .lines()
-                    .map(Result::unwrap)
-                    .collect::<Vec<_>>()
-            });
-            let deadline = Instant::now() + Duration::from_secs(300);
-            let status = loop {
-                if let Some(s) = child.try_wait().unwrap() {
-                    break s.to_string();
-                }
-                if Instant::now() > deadline {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    break "killed: timeout".into();
-                }
-                thread::sleep(Duration::from_millis(100));
-            };
-            let mut lines = lines.join().unwrap();
-            if status != "exit status: 0" {
-                failed = true;
-                lines.push(format!(
-                    "{ds},{engine},process,status,{}",
-                    status.replace(',', ";")
-                ));
+            // Each stream_state and view configuration runs in its own child.
+            let regular: Vec<&str> = filter
+                .cases
+                .split(',')
+                .filter(|c| *c != "stream_state" && *c != "view")
+                .collect();
+            let mut runs: Vec<(String, Vec<(&str, String)>)> = Vec::new();
+            if !regular.is_empty() {
+                runs.push((regular.join(","), Vec::new()));
             }
-            for l in lines {
-                writeln!(csv, "{l}").unwrap();
-                let f: Vec<&str> = l.splitn(5, ',').collect();
-                if f.len() != 5 {
-                    continue;
+            if wants(&filter.cases, "stream_state") {
+                for (t, c) in stream_state::matrix() {
+                    let env = vec![
+                        ("TESSERA_BENCH_SS_THREADS", t.to_string()),
+                        ("TESSERA_BENCH_SS_CADENCE", c),
+                    ];
+                    runs.push(("stream_state".into(), env));
                 }
-                if engine == "tessera" && f[2] == "update" && f[3] == "ops_s" {
-                    rate = 0.7 * f[4].parse::<f64>().unwrap();
+            }
+            if wants(&filter.cases, "view") {
+                for (w, r, c) in view::matrix() {
+                    let env = vec![
+                        ("TESSERA_BENCH_VIEW_THREADS", format!("{w}x{r}")),
+                        ("TESSERA_BENCH_VIEW_CADENCE", c),
+                    ];
+                    runs.push(("view".into(), env));
                 }
-                rows.push(std::array::from_fn(|j| f[j].to_owned()));
+            }
+            for (cases, env) in runs {
+                eprintln!(
+                    "[{:>5.0}s] {ds} {engine} {cases} {env:?}",
+                    started.elapsed().as_secs_f64()
+                );
+                let mut child = Command::new(&exe)
+                    .args(["case", ds, engine, outdir, &rate.to_string(), &cases])
+                    .envs(env.iter().map(|(k, v)| (k, v)))
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let lines = thread::spawn(move || {
+                    BufReader::new(stdout)
+                        .lines()
+                        .map(Result::unwrap)
+                        .collect::<Vec<_>>()
+                });
+                let deadline = Instant::now() + Duration::from_secs(300);
+                let status = loop {
+                    if let Some(s) = child.try_wait().unwrap() {
+                        break s.to_string();
+                    }
+                    if Instant::now() > deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        break "killed: timeout".into();
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                };
+                let mut lines = lines.join().unwrap();
+                if status != "exit status: 0" {
+                    failed = true;
+                    lines.push(format!(
+                        "{ds},{engine},process,status,{}",
+                        status.replace(',', ";")
+                    ));
+                }
+                for l in lines {
+                    writeln!(csv, "{l}").unwrap();
+                    let f: Vec<&str> = l.splitn(5, ',').collect();
+                    if f.len() != 5 {
+                        continue;
+                    }
+                    if engine == "tessera" && f[2] == "update" && f[3] == "ops_s" {
+                        rate = 0.7 * f[4].parse::<f64>().unwrap();
+                    }
+                    rows.push(std::array::from_fn(|j| f[j].to_owned()));
+                }
             }
         }
     }
@@ -615,6 +741,7 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         }
     });
     let dir = if engine == "tessera" {
+        init_piece_observer();
         format!("{outdir}/{ds}-{engine}")
     } else {
         format!("{MOUNT}/{ds}-{engine}")
@@ -639,30 +766,96 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
                 &format!("{outdir}/OPTIONS-{ds}-{engine}"),
             );
         }
+        let load_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let sample_stop = std::sync::Arc::clone(&load_stop);
+        let load_heap = thread::spawn(move || {
+            let mut peak = live_heap();
+            while !sample_stop.load(Ordering::Relaxed) {
+                peak = peak.max(live_heap());
+                thread::sleep(Duration::from_millis(10));
+            }
+            peak.max(live_heap())
+        });
+        let wait_before = store.maintenance();
+        set_piece_phase(1);
         let span = Span::new();
         trace_phase("load");
         let mut b = store.batch();
         let mut writer = hist();
+        let mut write_call_ns = 0u64;
         for chunk in perm.chunks(256) {
             for &i in chunk {
                 b.push(data.recs[i as usize].key(), Some(data.value(i as usize)));
             }
             let started = Instant::now();
             store.write(&mut b);
-            rec(&mut writer, started);
+            let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            write_call_ns = write_call_ns.saturating_add(elapsed);
+            writer.saturating_record(elapsed);
         }
         store.emit_memtables("load_before_drain", &out);
         let quiet_end = engine == "tessera" && std::env::var_os("TESSERA_BENCH_QUIET_MS").is_some();
+        let drain_started = Instant::now();
         if quiet_end {
             store.drain_frozen();
         } else {
             store.drain();
         }
+        let drain_ns = drain_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let load_wall_ns = span.t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         span.finish(&out, "load", n, data.raw);
+        load_stop.store(true, Ordering::Relaxed);
+        out.emit(
+            "load",
+            "peak_heap_bytes",
+            load_heap.join().unwrap().saturating_sub(memory.heap),
+        );
         out.lat("load_writer", &writer);
         let c = store.counters();
         amplification(&out, "load", [0; 3], c);
+        out.emit("load", "compaction_bytes", c[1]);
+        if let Some(engine) = store.engine() {
+            let m = tessera::diagnostics::maintenance(engine);
+            let bg = engine.background_status().unwrap();
+            out.emit(
+                "load",
+                "level0_wait_s",
+                format!("{:.6}", m.level0_wait_ns as f64 / 1e9),
+            );
+            out.emit(
+                "load",
+                "flush_wait_s",
+                format!("{:.6}", m.flush_wait_ns as f64 / 1e9),
+            );
+            if let Some(before) = wait_before {
+                emit_busy_and_split(
+                    &out,
+                    "load",
+                    PhaseTiming {
+                        wall_ns: load_wall_ns,
+                        write_call_ns: Some(write_call_ns),
+                        drain_ns: Some(drain_ns),
+                        compaction_bytes: c[1],
+                    },
+                    before,
+                    m,
+                );
+            }
+            emit_piece_summary(&out, "load", &["load"]);
+            out.emit(
+                "load",
+                "max_level0_flushes",
+                tessera::diagnostics::take_max_level0_flushes(engine),
+            );
+            out.emit("load", "compactions", bg.compactions);
+            out.emit("load", "forced_compaction_bytes", m.forced_compaction_bytes);
+            out.emit("load", "tail_compaction_bytes", m.tail_compaction_bytes);
+            out.emit("load", "neighbour_merges", m.neighbour_merges);
+            out.emit("load", "cascades", tessera::diagnostics::cascades(engine));
+        }
+        set_piece_phase(2);
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
+        set_piece_phase(0);
         gate(&store, &data, &mut rng, &out, "load");
 
         if wants(cases, "update_heavy") {
@@ -744,12 +937,11 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    if engine == "tessera" && wants(cases, "bursts") {
-        data.state.fill(ORIGINAL);
-        let store = open("bursts");
-        bursts(&store, &mut data, &mut rng, &memory, &out);
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
+    if engine == "tessera" && wants(cases, "stream_state") {
+        stream_state::run(&data, outdir, &out);
+    }
+    if engine == "tessera" && wants(cases, "view") {
+        view::run(&data, outdir, &out);
     }
 
     if wants(cases, "writer_scale") {
@@ -782,6 +974,9 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         gate(&store, &data, &mut rng, &out, "bulk");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+    if engine == "tessera" {
+        write_piece_jobs_csv(outdir, ds);
     }
 }
 
@@ -991,9 +1186,7 @@ fn reads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
 }
 
 fn scans(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
-    let count: usize =
-        std::env::var("TESSERA_BENCH_SCAN_COUNT").map_or(20_000, |s| s.parse().unwrap());
-    let picks: Vec<usize> = (0..count)
+    let picks: Vec<usize> = (0..20_000)
         .map(|_| data.scan_groups[rng.n(data.scan_groups.len())])
         .collect();
     let want: Vec<usize> = picks
@@ -1159,10 +1352,28 @@ fn update_heavy(
         });
         let before = store.counters();
         let wait_before = store.maintenance();
+        let bg_before = store
+            .engine()
+            .and_then(|e| e.background_status())
+            .map(|s| s.compactions);
+        let forced_before = wait_before.map(|m| {
+            let cascades = store.engine().map_or(0, tessera::diagnostics::cascades);
+            (
+                m.forced_compaction_bytes,
+                m.tail_compaction_bytes,
+                m.neighbour_merges,
+                cascades,
+            )
+        });
+        if let Some(e) = store.engine() {
+            let _ = tessera::diagnostics::take_max_level0_flushes(e);
+        }
+        set_piece_phase(3);
         let span = Span::new();
         trace_phase("update_heavy");
         let mut batch = store.batch();
         let mut bytes = 0;
+        let mut write_call_ns = 0u64;
         for pass in 0..3 {
             rng.shuffle(perm);
             for chunk in perm.chunks(256) {
@@ -1176,7 +1387,10 @@ fn update_heavy(
                     bytes += data.key_len + value.len();
                     batch.push(data.recs[i].key(), Some(value));
                 }
+                let started = Instant::now();
                 store.write(&mut batch);
+                write_call_ns = write_call_ns
+                    .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
             }
         }
         let ops = 3 * perm.len();
@@ -1190,24 +1404,86 @@ fn update_heavy(
             amplification(out, phase, before, after);
             out.emit(phase, "flush_bytes", after[0] - before[0]);
             out.emit(phase, "compaction_bytes", after[1] - before[1]);
+            after[1] - before[1]
         };
-        finish("update_heavy");
-        if let (Some(before), Some(after)) = (wait_before, store.maintenance()) {
-            let level0 = (after.level0_wait_ns - before.level0_wait_ns) as f64 / 1e9;
-            let flush = (after.flush_wait_ns - before.flush_wait_ns) as f64 / 1e9;
+        let uh_wall_ns = span.t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let uh_compact = finish("update_heavy");
+        if let (Some(before_m), Some(after_m)) = (wait_before, store.maintenance()) {
+            let level0 = (after_m.level0_wait_ns - before_m.level0_wait_ns) as f64 / 1e9;
+            let flush = (after_m.flush_wait_ns - before_m.flush_wait_ns) as f64 / 1e9;
             out.emit("update_heavy", "level0_wait_s", format!("{level0:.6}"));
             out.emit("update_heavy", "flush_wait_s", format!("{flush:.6}"));
+            emit_busy_and_split(
+                out,
+                "update_heavy",
+                PhaseTiming {
+                    wall_ns: uh_wall_ns,
+                    write_call_ns: Some(write_call_ns),
+                    drain_ns: None,
+                    compaction_bytes: uh_compact,
+                },
+                before_m,
+                after_m,
+            );
+            emit_piece_summary(out, "update_heavy", &["update_heavy"]);
         }
+        set_piece_phase(4);
+        let drain_started = Instant::now();
         if matches!(store, Store::T(_, _)) && std::env::var_os("TESSERA_BENCH_QUIET_MS").is_some() {
             store.drain_frozen();
         } else {
             store.drain();
         }
-        finish("update_heavy_drained");
+        let drain_ns = drain_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let drained_wall_ns = span.t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let drained_compact = finish("update_heavy_drained");
+        if let (Some(before_m), Some(after_m)) = (wait_before, store.maintenance()) {
+            emit_busy_and_split(
+                out,
+                "update_heavy_drained",
+                PhaseTiming {
+                    wall_ns: drained_wall_ns,
+                    write_call_ns: None,
+                    drain_ns: Some(drain_ns),
+                    compaction_bytes: drained_compact,
+                },
+                before_m,
+                after_m,
+            );
+            emit_piece_summary(
+                out,
+                "update_heavy_drained",
+                &["update_heavy", "update_heavy_drained"],
+            );
+        }
+        if let Some(e) = store.engine() {
+            let max_l0 = tessera::diagnostics::take_max_level0_flushes(e);
+            out.emit("update_heavy", "max_level0_flushes", max_l0);
+            if let (Some(b0), Some(bg)) = (bg_before, e.background_status()) {
+                out.emit("update_heavy", "compactions", bg.compactions - b0);
+            }
+            if let (Some((f0, t0, n0, c0)), Some(m)) = (forced_before, store.maintenance()) {
+                out.emit(
+                    "update_heavy",
+                    "forced_compaction_bytes",
+                    m.forced_compaction_bytes - f0,
+                );
+                out.emit(
+                    "update_heavy",
+                    "tail_compaction_bytes",
+                    m.tail_compaction_bytes - t0,
+                );
+                out.emit("update_heavy", "neighbour_merges", m.neighbour_merges - n0);
+                let cascades = tessera::diagnostics::cascades(e) - c0;
+                out.emit("update_heavy", "cascades", cascades);
+            }
+        }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {
             *state = if rec.has_update() { UPDATED } else { ORIGINAL };
         }
+        set_piece_phase(5);
         memory.report_end_state(store, out, "update_heavy", data.live_bytes(), perm.len());
+        set_piece_phase(0);
         amplification(out, "update_heavy_settled", before, store.counters());
         stop.store(true, Ordering::Relaxed);
         sampler.join().unwrap()
@@ -1219,72 +1495,6 @@ fn update_heavy(
         format!("{:.2}", peak as f64 / MIB as f64),
     );
     gate(store, data, rng, out, "update_heavy");
-}
-
-/// Four update bursts (each ~1.2 memtables) separated by 6 s quiet gaps on a
-/// settled database, reporting total compaction work, CPU and final memory.
-fn bursts(store: &Store, data: &mut Data, rng: &mut Rng, memory: &MemoryReference, out: &Out) {
-    let Store::T(engine, _) = store else { return };
-    {
-        let mut b = store.batch();
-        let mut bytes = 0;
-        for i in 0..data.recs.len() {
-            let v = data.value(i);
-            bytes += data.key_len + v.len();
-            b.push(data.recs[i].key(), Some(v));
-            if bytes >= 64 * MIB || i + 1 == data.recs.len() {
-                store.ingest(&mut b, "");
-                bytes = 0;
-            }
-        }
-    }
-    store.drain();
-    let mut b = store.batch();
-    let before = store.counters();
-    let before_bg = engine.background_status().unwrap();
-    let span = Span::new();
-    trace_phase("bursts");
-    let (mut next, mut ops, mut written) = (0usize, 0usize, 0usize);
-    let mut after_bg = before_bg.clone();
-    for _ in 0..4 {
-        let mut charge = 0usize;
-        while charge < 76 * MIB {
-            for _ in 0..256 {
-                let i = data.updates[next % data.updates.len()] as usize;
-                let v = data.update(i);
-                let vlen = v.len();
-                b.push(data.recs[i].key(), Some(v));
-                data.state[i] = UPDATED;
-                written += data.key_len + vlen;
-                charge += 1 + data.key_len + vlen + tessera::diagnostics::ENTRY_OVERHEAD;
-                ops += 1;
-                next += 1;
-            }
-            store.write(&mut b);
-        }
-        store.drain_frozen();
-        after_bg = wait_quiet(engine, Duration::from_secs(6), memory.heap).0;
-    }
-    span.finish(out, "bursts", ops, written);
-    out.emit(
-        "bursts",
-        "compaction_input_bytes",
-        after_bg.input_bytes - before_bg.input_bytes,
-    );
-    out.emit(
-        "bursts",
-        "compaction_output_bytes",
-        after_bg.output_bytes - before_bg.output_bytes,
-    );
-    out.emit(
-        "bursts",
-        "compactions",
-        after_bg.compactions - before_bg.compactions,
-    );
-    amplification(out, "bursts", before, store.counters());
-    memory.report(store, out, "bursts", data.live_bytes());
-    store.emit_levels("bursts", || data.recs.len(), out);
-    gate(store, data, rng, out, "bursts");
 }
 
 #[cfg(test)]
@@ -1322,7 +1532,7 @@ mod memory_tests {
                 "1".into(),
             ]
         });
-        let text = summary(&rows, 0.0, &SCALE_ENGINES);
+        let text = summary(&rows, 0.0, &ENGINES);
         assert!(
             text.contains("engine_heap_mib")
                 && text.contains("live_per_heap")

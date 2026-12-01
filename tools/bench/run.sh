@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Runs the full Tessera vs RocksDB comparison on a 4 GiB APFS RAM disk.
-# Results go to target/bench/<date>-<sha>/, which git ignores. See README.md.
+# Results go to target/bench/<date>-<sha>/, which git ignores, or to
+# TESSERA_BENCH_OUT. See README.md.
 set -euo pipefail
+if [[ "${1:-}" == --help ]]; then
+  echo 'usage: run.sh [--dataset A,B,C] [--engine tessera,r-small,r-large] [--case CASE,...]'
+  exit 0
+fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 rocks=$HOME/.cache/tessera-bench/rocksdb-11.13.2
 [ -f "$rocks/librocksdb.a" ] || { echo "missing $rocks/librocksdb.a; see tools/bench/README.md" >&2; exit 1; }
@@ -11,22 +16,27 @@ cargo build --release --locked --quiet --manifest-path "$root/tools/bench/Cargo.
 
 sha=$(git -C "$root" rev-parse --short HEAD)
 out=$root/target/bench/$(date +%Y-%m-%d)-$sha${TESSERA_BENCH_SCALE:+-scale$TESSERA_BENCH_SCALE}${1:+-$(date +%H%M%S)}
+# TESSERA_BENCH_OUT names a fresh output directory instead.
+out=${TESSERA_BENCH_OUT:-$out}
+[ -z "${TESSERA_BENCH_OUT:-}" ] || [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
 mkdir -p "$out"
-# A Tessera-only selection needs no RAM disk or privileged volume setup.
+# A Tessera-only selection needs no RAM disk or privileged volume setup,
+# except stream_state and view, whose engines checkpoint into the RAM disk.
 engine_filter=
+case_filter=
 previous=
 for arg in "$@"; do
   if [[ "$previous" == --engine ]]; then engine_filter=$arg; fi
+  if [[ "$previous" == --case ]]; then case_filter=$arg; fi
   previous=$arg
 done
 disk_gib=0
-if [[ "$engine_filter" == tessera ]]; then
+if [[ "$engine_filter" == tessera && ",$case_filter," != *,stream_state,* && ",$case_filter," != *,view,* ]]; then
   export TESSERA_BENCH_NO_DISK=1
 else
   unset TESSERA_BENCH_NO_DISK
   [ ! -e /Volumes/tessbench ] || { echo "/Volumes/tessbench already exists" >&2; exit 1; }
   disk_gib=4
-  if [[ " $* " == *" --mode streaming "* ]]; then disk_gib=8; fi
   disk_gib=${TESSERA_BENCH_DISK_GIB:-$disk_gib}
   [[ "$disk_gib" =~ ^[1-9][0-9]*$ ]] || { echo "invalid RAM-disk GiB: $disk_gib" >&2; exit 1; }
   sectors=$((disk_gib * 2097152))
@@ -39,6 +49,7 @@ fi
   echo "RAM disk: $disk_gib GiB (0 means none)"
   echo "Tessera level ratio: ${TESSERA_BENCH_LEVEL_RATIO:-default}"
   echo "Tessera compression: ${TESSERA_BENCH_COMPRESSION:-zstd}"
+  echo "Tessera record cache MiB: ${TESSERA_BENCH_RECORD_CACHE_MIB:-0}"
   echo "date: $(date '+%Y-%m-%d %H:%M:%S %z')"
   echo "sha: $(git -C "$root" rev-parse HEAD) (branch $(git -C "$root" branch --show-current), $(git -C "$root" status --porcelain | wc -l | tr -d ' ') uncommitted paths)"
   echo "machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.physicalcpu) cores ($(sysctl -n hw.perflevel0.physicalcpu)P+$(sysctl -n hw.perflevel1.physicalcpu)E), $(( $(sysctl -n hw.memsize) >> 30 )) GiB"
