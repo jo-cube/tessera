@@ -100,6 +100,13 @@ Other Unix platforms are untested.
      server SHA-256 digests, rechecks the tag, and publishes drafts. Never
      overwrites existing assets.
 
+**Release candidates** use the form `X.Y.Z-rc.N` (tag `vX.Y.Z-rc.N`, `N >= 1`)
+with SemVer precedence (`0.3.0 < 0.4.0-rc.1 < 0.4.0`). Both release candidates
+and the final `X.Y.Z` release list commits since the previous stable `vX.Y.Z`
+tag (RC sections stay in `CHANGELOG.md` as history). Tick **Set as a
+pre-release** in the Releases UI; the **publish** job also enforces
+`prerelease: true` and never marks an RC as latest.
+
 Manual workflow dispatch with a `ref` runs only `prepare` and `verify` (never
 publishes). Protect `v*` tags with a repository rule so published tags cannot
 be moved or deleted.

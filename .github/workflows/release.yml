@@ -1,4 +1,4 @@
-# A new `vX.Y.Z` tag attaches assets to its GitHub Release after verification.
+# A new `vX.Y.Z` or `vX.Y.Z-rc.N` tag attaches assets to its GitHub Release after verification.
 # Manual dispatch prepares and verifies a ref without publishing.
 # See docs/releases.md.
 name: release

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Prepare, check and publish Tessera releases. Standard library only (3.9+).
 
-  release-prep X.Y.Z [--dry-run FILE]   bump versions, prepend the changelog, commit
-  check-tag --tag vX.Y.Z                validate a release tag against the tree
-  notes --version X.Y.Z                 print a version's changelog section
+  release-prep VERSION [--dry-run FILE] bump versions, prepend the changelog, commit
+  check-tag --tag vVERSION              validate a release tag against the tree
+  notes --version VERSION               print a version's changelog section
   check-package                         check the .crate holds only consumer files
   publish --tag --revision --crate      attach GitHub Release assets (CI only)
+
+Versions are X.Y.Z or release candidates X.Y.Z-rc.N (N >= 1).
 """
 import argparse
 import datetime
@@ -22,7 +24,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent.parent
 NAME = 'tessera'
 LOCKFILES = ('Cargo.lock', 'tools/bench/Cargo.lock')
-SEMVER = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+STABLE_SEMVER = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+SEMVER = STABLE_SEMVER + r'(?:-rc\.([1-9][0-9]*))?'
 GROUPS = ('Features', 'Fixes', 'Performance', 'API', 'Other')
 # Commit types left out of the changelog unless scoped `api`.
 SKIPPED = {'test', 'ci', 'chore', 'docs'}
@@ -44,8 +47,16 @@ def git(root, *args):
 
 
 def parse_version(version):
-    require(re.fullmatch(SEMVER, version), f'version must be X.Y.Z without leading zeroes: {version}')
-    return tuple(int(part) for part in version.split('.'))
+    match = re.fullmatch(SEMVER, version)
+    require(match, f'version must be X.Y.Z or X.Y.Z-rc.N without leading zeroes: {version}')
+    major, minor, patch, rc = match.groups()
+    if rc is None:
+        return (int(major), int(minor), int(patch), 1, 0)
+    return (int(major), int(minor), int(patch), 0, int(rc))
+
+
+def is_prerelease(version):
+    return parse_version(version)[3] == 0
 
 
 def manifest_version(root):
@@ -66,7 +77,8 @@ def lock_versions(path, name=NAME):
 
 
 def validate_version(root, tag):
-    require(re.fullmatch('v' + SEMVER, tag), f'release tag must be vX.Y.Z without leading zeroes: {tag}')
+    require(re.fullmatch('v' + SEMVER, tag),
+            f'release tag must be vX.Y.Z or vX.Y.Z-rc.N without leading zeroes: {tag}')
     version = tag[1:]
     require(manifest_version(root) == version,
             f'tag {tag} does not match Cargo.toml version {manifest_version(root)}')
@@ -106,10 +118,10 @@ def check_package(listing):
 
 
 def commits_since_tag(root):
-    """(hash, subject) pairs since the previous vX.Y.Z tag, oldest first."""
-    described = subprocess.run(['git', 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*', 'HEAD'],
-                               cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    span = [f'{described.stdout.strip()}..HEAD'] if described.returncode == 0 else ['HEAD']
+    """(hash, subject) pairs since the previous stable vX.Y.Z tag, oldest first."""
+    tags = [tag for tag in git(root, 'tag', '--merged', 'HEAD').splitlines()
+            if re.fullmatch('v' + STABLE_SEMVER, tag)]
+    span = [f'{max(tags, key=lambda tag: parse_version(tag[1:]))}..HEAD'] if tags else ['HEAD']
     log = git(root, 'log', '--reverse', '--no-merges', '--format=%h%x1f%s', *span)
     return [tuple(line.split('\x1f', 1)) for line in log.splitlines() if line]
 
@@ -198,8 +210,9 @@ def release_prep(root, version, dry_run=None, date=None, out=sys.stdout):
     validate_version(root, tag)
     git(root, 'add', 'Cargo.toml', *LOCKFILES, 'CHANGELOG.md')
     git(root, 'commit', '--quiet', '-m', f'chore: release {version}')
+    prerelease_note = ' and mark it as a pre-release' if is_prerelease(version) else ''
     print(f'Committed "chore: release {version}". Review it and merge it to main through the usual pull request.\n'
-          f'Then create the {tag} release in the GitHub Releases UI targeting main.', file=out)
+          f'Then create the {tag} release in the GitHub Releases UI targeting main{prerelease_note}.', file=out)
     return section
 
 
@@ -226,6 +239,7 @@ def check_remote_tag(repository, tag, revision):
 
 def publish(root, tag, revision, crate, repository):
     version, commit = check_tag(root, tag, revision)
+    prerelease = is_prerelease(version)
     crate = Path(crate)
     require(crate.name == f'{NAME}-{version}.crate' and crate.is_file(),
             f'expected {NAME}-{version}.crate, not {crate}')
@@ -250,19 +264,33 @@ def publish(root, tag, revision, crate, repository):
         release = existing[0]
         require(not release.get('assets'), f'release {tag} already has assets; inspect it before retrying')
         was_draft = bool(release['draft'])
+        updates = {}
         if not release.get('body'):
-            api('PATCH', f"{base}/{release['id']}", {'body': notes})
+            updates['body'] = notes
+        if prerelease and not release.get('prerelease'):
+            updates['prerelease'] = True
+            updates['make_latest'] = 'false'
+        if updates:
+            release = api('PATCH', f"{base}/{release['id']}", updates)
+            if prerelease:
+                require(bool(release.get('prerelease')), 'release prerelease flag was not confirmed')
     else:
-        release = api('POST', base, {'tag_name': tag, 'target_commitish': commit, 'name': f'{NAME} {version}',
-                                    'body': f'{notes}\n\nSource revision: `{commit}`.', 'draft': True})
-        require(release['draft'] and release['tag_name'] == tag, 'unexpected draft release identity')
+        payload = {'tag_name': tag, 'target_commitish': commit, 'name': f'{NAME} {version}',
+                   'body': f'{notes}\n\nSource revision: `{commit}`.', 'draft': True}
+        if prerelease:
+            payload.update({'prerelease': True, 'make_latest': 'false'})
+        release = api('POST', base, payload)
+        require(release['draft'] and release['tag_name'] == tag
+                and (not prerelease or bool(release.get('prerelease'))),
+                'unexpected draft release identity')
         was_draft = True
     release_url = f"{base}/{release['id']}"
     uploads = f"https://uploads.github.com/repos/{repository}/releases/{release['id']}/assets?"
     for name, body in assets.items():
         api('POST', uploads + urlencode({'name': name}), body, 'application/octet-stream')
     release = api('GET', release_url)
-    require(release['tag_name'] == tag and bool(release['draft']) == was_draft, 'release identity changed')
+    require(release['tag_name'] == tag and bool(release['draft']) == was_draft
+            and (not prerelease or bool(release.get('prerelease'))), 'release identity changed')
     uploaded = {asset['name']: asset for asset in release['assets']}
     require(len(release['assets']) == len(assets) and set(uploaded) == set(assets),
             'uploaded release assets are incomplete or unexpected')
@@ -273,8 +301,11 @@ def publish(root, tag, revision, crate, repository):
                 f'uploaded asset verification failed: {name}')
     check_remote_tag(repository, tag, commit)
     if was_draft:
-        result = api('PATCH', release_url, {'draft': False})
-        require(not result['draft'] and result['tag_name'] == tag, 'release publication was not confirmed')
+        patch = {'draft': False, 'prerelease': True, 'make_latest': 'false'} if prerelease else {'draft': False}
+        result = api('PATCH', release_url, patch)
+        require(not result['draft'] and result['tag_name'] == tag
+                and (not prerelease or bool(result.get('prerelease'))),
+                'release publication was not confirmed')
     return f'https://github.com/{repository}/releases/tag/{tag}'
 
 
