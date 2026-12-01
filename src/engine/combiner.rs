@@ -292,6 +292,15 @@ impl OpRef<'_> {
         }
     }
 
+    /// Whether an ingest's gate in `part` holds back any of this request's
+    /// writes.
+    fn gated(&self, part: &PartState) -> bool {
+        match *self {
+            Self::Single { keyspace, key, .. } => part.gated(keyspace, key),
+            Self::Batch { batch, .. } => part.gated_batch(batch),
+        }
+    }
+
     fn wave_info(&self) -> (bool, usize, u64) {
         match *self {
             Self::Single { keyspace, live, .. } => (
@@ -761,7 +770,9 @@ impl Core {
     }
 
     /// Allocates one global sequence range for the leader (if present) and all
-    /// queued followers that fit in the active table without rotation.
+    /// queued followers that fit in the active table without rotation. The
+    /// wave stops before a request an ingest's gate holds back; that request
+    /// waits in [`Self::apply_op`], before taking its sequence numbers.
     fn apply_wave<'s>(
         &'s self,
         p: usize,
@@ -778,10 +789,11 @@ impl Core {
             local_remaining
         };
         let fast = self.memory_limit.is_none() && !part.active.has_shared_storage();
+        let gated = !part.ingest_gates.is_empty();
         let mut total_ops = 0u64;
         if let Some(req) = &first {
             let (live, need, ops) = req.as_op().wave_info();
-            if !fast || !live || need > remaining {
+            if !fast || !live || need > remaining || gated && req.as_op().gated(&part) {
                 let (res, next) = self.apply_op(p, part, req.as_op());
                 return (Some(res), next);
             }
@@ -793,7 +805,7 @@ impl Core {
         let mut fit = 0usize;
         for entry in &guard.pending {
             let (live, need, ops) = entry.request.as_op().wave_info();
-            if !live || need > remaining {
+            if !live || need > remaining || gated && entry.request.as_op().gated(&part) {
                 break;
             }
             remaining -= need;
@@ -872,7 +884,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1155,6 +1167,84 @@ mod tests {
         assert_eq!(
             engine.core.resources.grouped_writes.load(Ordering::Relaxed),
             3
+        );
+    }
+
+    /// A group whose follower writes a key an ingest's gate holds waits from
+    /// that follower on: every writer returns after the batch publishes,
+    /// the leader's earlier write precedes the batch and the rest follow it.
+    #[test]
+    fn a_group_holding_a_gated_key_waits_and_orders_around_the_batch() {
+        let engine = Engine::in_memory(manual()).unwrap();
+        engine.ks().put(b"k", b"old").unwrap();
+        let writers = Arc::new(Mutex::new(Vec::new()));
+        let finished_early = Arc::new(AtomicBool::new(true));
+        let drains = AtomicUsize::new(0);
+        let (hook_engine, hook_writers, hook_finished) = (
+            engine.clone(),
+            Arc::clone(&writers),
+            Arc::clone(&finished_early),
+        );
+        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            let engine = &hook_engine;
+            match drains.fetch_add(1, Ordering::SeqCst) {
+                // Rewriting a batch key after the first drain closes the gate.
+                0 => engine.ks().put(b"k", b"again").unwrap(),
+                1 => {
+                    let (entered_rx, release_tx) = pause_leader(&engine.core);
+                    let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
+                    let spawn = |key: &'static [u8]| {
+                        let engine = engine.clone();
+                        std::thread::spawn(move || engine.ks().put_seq(key, b"group").unwrap())
+                    };
+                    let leader = spawn(b"u1");
+                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    wait_for_combining(&engine.core);
+                    let gated = spawn(b"k");
+                    wait_for_queued(&engine.core, 1);
+                    let follower = spawn(b"u2");
+                    wait_for_queued(&engine.core, 2);
+                    let waits = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+                    drop(direct);
+                    release_tx.send(()).unwrap();
+                    crate::test_support::wait_until(|| {
+                        engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+                    });
+                    hook_finished.store(
+                        leader.is_finished() || gated.is_finished() || follower.is_finished(),
+                        Ordering::SeqCst,
+                    );
+                    hook_writers
+                        .lock()
+                        .unwrap()
+                        .extend([leader, gated, follower]);
+                }
+                _ => {}
+            }
+        }));
+        let mut batch = WriteBatch::new();
+        batch.put(&engine.ks(), b"k", b"batch");
+        let seq = engine.ingest_sorted(&batch).unwrap();
+        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
+        drop(hook);
+        assert!(!finished_early.load(Ordering::SeqCst));
+        let seqs: Vec<u64> = std::mem::take(&mut *writers.lock().unwrap())
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
+        assert_eq!(seqs.len(), 3);
+        assert!(seqs[0] < seq, "leader {} vs batch {seq}", seqs[0]);
+        assert!(
+            seq < seqs[1] && seqs[1] < seqs[2],
+            "{seqs:?} vs batch {seq}"
+        );
+        assert_eq!(
+            engine.ks().get(b"k").unwrap().as_deref(),
+            Some(&b"group"[..])
+        );
+        assert_eq!(
+            engine.core.resources.write_groups.load(Ordering::Relaxed),
+            1
         );
     }
 

@@ -48,8 +48,12 @@ large write ─▶ private runs ────────────────
   flushes the accepted active cohort whenever any active key falls inside the
   batch's `[lo, hi]` key range (and drains any later table sharing a batch
   key), and waits for room below `LEVEL0_STOP`, preserving atomicity. If batch
-  keys are rewritten after a drain, writers to the batch's partitions wait from
-  then until it publishes, so one more drain is the last.
+  keys are rewritten after a drain, the batch closes a gate on its own keys
+  until it publishes or fails, so one more drain is the last. Every write path
+  checks the gate under its partition lock before taking sequence numbers: a
+  write, batch or combiner request touching a batch key waits and lands after
+  the batch; writes of other keys proceed. A combiner group stops at the first
+  held request, so its later requests also land after the batch.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
   targets scaled by `level_ratio` (default 10). Level 0 opens a generation

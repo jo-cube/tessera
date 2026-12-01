@@ -290,9 +290,10 @@ struct PartState {
     /// taken at. Every write raises `last_seq`, so while it is unchanged the
     /// snapshot still equals the active table and can be shared.
     last_view: Option<(u64, Weak<FrozenMemtable>)>,
-    /// Bulk ingests holding writers out of this partition until they
-    /// publish; see [`Core::wait_for_ingest_gate`].
-    ingest_gates: usize,
+    /// Keys of bulk ingests that hold their writers in this partition back
+    /// until they publish; see [`Core::wait_for_ingest_gate`]. Nearly always
+    /// empty.
+    ingest_gates: Vec<Arc<ingest::BatchKeys>>,
 }
 
 fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
@@ -306,6 +307,23 @@ fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
 impl PartState {
     fn accept(&mut self, keyspace: u32, key: &[u8], value: Value<'_>) {
         *self.accepted.entry(keyspace).or_default() += accepted_bytes(keyspace, key, value);
+    }
+
+    /// Whether an ingest's gate holds writes of `key` back. With no gate
+    /// closed, this is one length test.
+    fn gated(&self, keyspace: u32, key: &[u8]) -> bool {
+        self.ingest_gates
+            .iter()
+            .any(|keys| keys.contains(keyspace, key))
+    }
+
+    /// Whether an ingest's gate holds back any of `batch`'s writes in this
+    /// partition.
+    fn gated_batch(&self, batch: &WriteBatch) -> bool {
+        !self.ingest_gates.is_empty()
+            && batch
+                .records()
+                .any(|(keyspace, key, _)| self.gated(keyspace, key))
     }
 }
 
@@ -333,7 +351,7 @@ impl Partition {
                 frozen_tickets: Vec::new(),
                 accepted: BTreeMap::new(),
                 last_view: None,
-                ingest_gates: 0,
+                ingest_gates: Vec::new(),
             }),
             memtable_charged: AtomicUsize::new(0),
             gate: Mutex::new(()),
@@ -1029,17 +1047,21 @@ impl Core {
             if !live.load(Ordering::Acquire) {
                 return (Err(UpdateError::KeyspaceDropped), Some(part));
             }
-            match self.write(p, &mut part, keyspace, prefix.key(key), value) {
-                Ok(seq) => return (Ok(seq), Some(part)),
-                Err((need, force, timing)) => {
-                    let seen = self.rotation_epoch();
-                    drop(part);
-                    self.rotate_all(Some(seen), need, force, timing);
-                    match self.admit_at(self.write_partition_at(p), p) {
-                        Ok(next) => part = next,
-                        Err(error) => return (Err(error), None),
+            if part.gated(keyspace, key) {
+                self.wait_for_ingest_gate(part);
+            } else {
+                match self.write(p, &mut part, keyspace, prefix.key(key), value) {
+                    Ok(seq) => return (Ok(seq), Some(part)),
+                    Err((need, force, timing)) => {
+                        let seen = self.rotation_epoch();
+                        drop(part);
+                        self.rotate_all(Some(seen), need, force, timing);
                     }
                 }
+            }
+            match self.admit_at(self.write_partition_at(p), p) {
+                Ok(next) => part = next,
+                Err(error) => return (Err(error), None),
             }
         }
     }
@@ -1095,9 +1117,10 @@ impl Core {
         }
     }
 
-    /// Releases `guards`, a partition held by an ingest's gate among them,
-    /// and waits until something changes: a flush, or an ingest publishing
-    /// or giving up. The caller checks the gate again.
+    /// Releases `guards`, among them a partition whose ingest gate holds one
+    /// of the caller's keys, and waits until something changes: a flush, or
+    /// an ingest publishing or giving up. The caller checks the gate again
+    /// before it takes a sequence number.
     fn wait_for_ingest_gate<G>(&self, guards: G) {
         // Taken before the partition locks are released, as in `rotate_all`,
         // so that the ingest's release cannot slip in before the wait.

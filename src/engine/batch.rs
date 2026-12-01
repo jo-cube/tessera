@@ -331,26 +331,30 @@ impl Core {
             if let Err(error) = batch.check_live() {
                 return (Err(error), Some(part));
             }
-            let needed = Self::batch_needed_for(&mut part, batch, None, charge);
-            let memory = part.active.memory();
-            let est = self.est_active_charged(&part);
-            let local_fits = needed <= memory.budget.saturating_sub(memory.charged);
-            let global_fits =
-                est <= memory.charged || needed <= self.memtable_budget.saturating_sub(est);
-            if local_fits && global_fits {
-                let was_below = est < self.quiet_tail_min();
-                let start = self.alloc_seqs(batch.len() as u64);
-                let end = self.write_batch_into(p, &mut part, batch, start);
-                let after = self.note_active_charged(p, &mut part);
-                if was_below && after >= self.quiet_tail_min() {
-                    self.arm_quiet_tail();
+            if part.gated_batch(batch) {
+                self.wait_for_ingest_gate(part);
+            } else {
+                let needed = Self::batch_needed_for(&mut part, batch, None, charge);
+                let memory = part.active.memory();
+                let est = self.est_active_charged(&part);
+                let local_fits = needed <= memory.budget.saturating_sub(memory.charged);
+                let global_fits =
+                    est <= memory.charged || needed <= self.memtable_budget.saturating_sub(est);
+                if local_fits && global_fits {
+                    let was_below = est < self.quiet_tail_min();
+                    let start = self.alloc_seqs(batch.len() as u64);
+                    let end = self.write_batch_into(p, &mut part, batch, start);
+                    let after = self.note_active_charged(p, &mut part);
+                    if was_below && after >= self.quiet_tail_min() {
+                        self.arm_quiet_tail();
+                    }
+                    return (Ok(end), Some(part));
                 }
-                return (Ok(end), Some(part));
+                let seen = self.rotation_epoch();
+                let timing = part.active.has_shared_storage();
+                drop(part);
+                self.rotate_all(Some(seen), needed, !local_fits, timing);
             }
-            let seen = self.rotation_epoch();
-            let timing = part.active.has_shared_storage();
-            drop(part);
-            self.rotate_all(Some(seen), needed, !local_fits, timing);
             match self.admit_at(self.write_partition_at(p), p) {
                 Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
@@ -405,7 +409,13 @@ impl Core {
         loop {
             self.admit_unlocked()?;
             let mut guards = self.write_partitions(&parts);
-            if guards.iter().any(|part| part.ingest_gates != 0) {
+            if guards.iter().any(|part| !part.ingest_gates.is_empty())
+                && batch.operations.iter().any(|op| {
+                    let idx = parts.binary_search(&usize::from(op.partition)).unwrap();
+                    let (keyspace, key, _) = batch.operation_record(op);
+                    guards[idx].gated(keyspace, key)
+                })
+            {
                 self.wait_for_ingest_gate(guards);
                 continue;
             }

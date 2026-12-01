@@ -106,8 +106,8 @@ engine.drop_keyspace("win-0")?;
   (or any batch charged over `memtable_size`) is built into runs outside
   partition locks, skipping the memtable and first flush while remaining atomic;
   before publishing it waits on earlier frozen cohorts, any overlapping active
-  cohort and room in level 0; if writers rewrite its keys meanwhile, writes to
-  its partitions wait until it publishes (see
+  cohort and room in level 0; if writers rewrite its keys meanwhile, later
+  writes of those keys wait until it publishes, while other writes proceed (see
   [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
 - **Partition-local batches:** open write-heavy keyspaces with `keyspace_with`
   and keep each batch's keys in one partition so concurrent writers lock

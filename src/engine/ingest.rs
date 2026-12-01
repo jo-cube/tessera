@@ -3,7 +3,7 @@
 //! frozen cohorts, flushing an active cohort whose keys fall inside the
 //! batch's `[lo, hi]` range (and any later table sharing a batch key), and
 //! waiting for room in level 0. Keys rewritten after a drain close a gate on
-//! the batch's partitions until publication, so the next drain is the last.
+//! the batch's keys until publication, so the next drain is the last.
 //! Compaction materializes the override; checkpoints preserve it.
 use super::batch::BatchSize;
 use super::*;
@@ -36,6 +36,42 @@ struct IndexedKey {
     span: Range<usize>,
 }
 
+/// A batch's prefixed keys, sorted and unique, in the ingest's key scratch.
+/// Its gate shares them with the partitions it holds.
+pub(super) struct BatchKeys {
+    stored: Vec<u8>,
+    indexed: Vec<IndexedKey>,
+}
+
+impl BatchKeys {
+    fn key(&self, entry: &IndexedKey) -> &[u8] {
+        &self.stored[entry.span.clone()]
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.indexed.iter().map(|entry| self.key(entry))
+    }
+
+    /// Whether the batch writes `key` in `keyspace`.
+    pub(super) fn contains(&self, keyspace: u32, key: &[u8]) -> bool {
+        let prefix = KeyPrefix::new(keyspace);
+        let prefix = prefix.as_bytes();
+        self.indexed
+            .binary_search_by(|entry| {
+                let stored = self.key(entry);
+                let (head, tail) = stored.split_at(prefix.len().min(stored.len()));
+                head.cmp(&prefix[..head.len()]).then_with(|| {
+                    if head.len() < prefix.len() {
+                        std::cmp::Ordering::Less
+                    } else {
+                        tail.cmp(key)
+                    }
+                })
+            })
+            .is_ok()
+    }
+}
+
 /// One keyspace's part of an ingested batch: its runs and their input.
 struct Ingested {
     keyspace: u32,
@@ -43,19 +79,20 @@ struct Ingested {
     logical: usize,
 }
 
-/// Holds writers out of the partitions an ingest touches, from when its
-/// drain has once failed to clear the batch keys until it publishes or
-/// fails. Writers wait in [`Core::wait_for_ingest_gate`].
+/// Holds back writes of an ingest's keys, from when its drain has once
+/// failed to clear them until it publishes or fails. Writes of other keys
+/// proceed; held writers wait in [`Core::wait_for_ingest_gate`].
 struct IngestGate<'a> {
     core: &'a Core,
     touched: &'a [usize],
+    keys: &'a Arc<BatchKeys>,
     held: bool,
 }
 
 impl IngestGate<'_> {
     fn close(&mut self, guards: &mut [PartWriteGuard<'_>]) {
         for part in guards {
-            part.ingest_gates += 1;
+            part.ingest_gates.push(Arc::clone(self.keys));
         }
         self.held = true;
     }
@@ -67,7 +104,8 @@ impl IngestGate<'_> {
             return false;
         }
         for part in guards {
-            part.ingest_gates -= 1;
+            part.ingest_gates
+                .retain(|keys| !Arc::ptr_eq(keys, self.keys));
         }
         self.held = false;
         true
@@ -199,8 +237,8 @@ impl Core {
             });
             *logical.entry(keyspace).or_default() += crate::run::input_len(key, value);
         }
-        let stored_key = |entry: &IndexedKey| &stored[entry.span.clone()];
         if !sorted {
+            let stored_key = |entry: &IndexedKey| &stored[entry.span.clone()];
             indexed_keys.sort_unstable_by(|a, b| {
                 stored_key(a)
                     .cmp(stored_key(b))
@@ -208,8 +246,14 @@ impl Core {
             });
             indexed_keys.dedup_by(|a, b| stored_key(a) == stored_key(b));
         }
+        // A closed gate shares the key scratch with writers, still charged.
+        let batch_keys = Arc::new(BatchKeys {
+            stored,
+            indexed: indexed_keys,
+        });
         let mut built = self.build_ingestion(
-            indexed_keys
+            batch_keys
+                .indexed
                 .iter()
                 .map(|entry| batch.record(entry.operation)),
         );
@@ -242,13 +286,14 @@ impl Core {
             })
             .collect();
         self.wait_for_ingest_epoch(accepted_epoch);
-        let keys = || indexed_keys.iter().map(stored_key);
-        let lo = stored_key(indexed_keys.first().expect("a nonempty batch"));
-        let hi = stored_key(indexed_keys.last().expect("a nonempty batch"));
+        let keys = || batch_keys.keys();
+        let lo = keys().next().expect("a nonempty batch");
+        let hi = keys().last().expect("a nonempty batch");
         let touched = batch.partitions();
         let mut gate = IngestGate {
             core: self,
             touched: &touched,
+            keys: &batch_keys,
             held: false,
         };
         let mut guards = self.write_partitions(&touched);
@@ -280,8 +325,8 @@ impl Core {
         }
         // Each drain freezes any active copy of a batch key and flushes every
         // cohort frozen so far. Batch keys found again after a drain were
-        // rewritten meanwhile, so the gate holds writers out of the touched
-        // partitions and the next drain is the last.
+        // rewritten meanwhile, so the gate holds back writes of the batch
+        // keys and the next drain is the last.
         loop {
             if self.level0_full() {
                 drop(guards);
@@ -314,8 +359,6 @@ impl Core {
             self.after_ingest_drain();
             guards = self.write_partitions(&touched);
         }
-        drop(indexed_keys);
-        drop(stored);
         // A keyspace dropped while the runs were built fails the batch.
         batch.check_live()?;
         let mut shared = self.write_shared();
@@ -340,9 +383,12 @@ impl Core {
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
+        // The gate's partitions release the key scratch before its charge.
+        let gated = gate.open(&mut guards);
+        drop(gate);
+        drop(batch_keys);
         drop(charge);
         drop(shared);
-        let gated = gate.open(&mut guards);
         drop(guards);
         if gated {
             self.flush_signal.changed();
@@ -868,6 +914,226 @@ mod tests {
             Some(last.as_bytes())
         );
         assert!(engine.engine_stats().last_seq > seq);
+    }
+
+    /// What became of a write started while an ingest's gate was closed.
+    enum Probe {
+        /// It completed with this sequence number.
+        Done(u64),
+        /// It waited at the gate; joining returns its sequence number.
+        Held(std::thread::JoinHandle<u64>),
+    }
+
+    impl Probe {
+        fn done(self) -> u64 {
+            match self {
+                Self::Done(seq) => seq,
+                Self::Held(_) => panic!("a write of another key waited at the gate"),
+            }
+        }
+
+        fn held(self) -> std::thread::JoinHandle<u64> {
+            match self {
+                Self::Held(writer) => writer,
+                Self::Done(seq) => panic!("a write of a batch key took sequence {seq}"),
+            }
+        }
+    }
+
+    /// Starts `write` on its own thread and returns once it has either
+    /// completed or waited at an ingest's gate.
+    fn probe(engine: &Engine, write: impl FnOnce(&Engine) -> u64 + Send + 'static) -> Probe {
+        let waits = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_engine = engine.clone();
+        let writer = std::thread::spawn(move || {
+            let seq = write(&writer_engine);
+            let _ = done_tx.send(seq);
+            seq
+        });
+        let mut done = None;
+        crate::test_support::wait_until(|| {
+            done = done_rx.try_recv().ok();
+            done.is_some() || engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+        });
+        match done {
+            Some(seq) => {
+                writer.join().unwrap();
+                Probe::Done(seq)
+            }
+            None => Probe::Held(writer),
+        }
+    }
+
+    /// Ingests `batch`, running `rewrite` after the first drain so that a
+    /// batch key is found again and the gate closes, then `during` while the
+    /// gate is closed. Returns the batch's sequence and `during`'s result.
+    fn ingest_with_gate_closed<T: Send + 'static>(
+        engine: &Engine,
+        batch: &WriteBatch,
+        rewrite: impl FnOnce(&Engine) + Send + 'static,
+        during: impl FnOnce(&Engine) -> T + Send + 'static,
+    ) -> (u64, T) {
+        type Step = Box<dyn FnOnce(&Engine) + Send>;
+        let result = Arc::new(Mutex::new(None));
+        let output = Arc::clone(&result);
+        let steps: Mutex<Vec<Step>> = Mutex::new(vec![
+            Box::new(move |engine: &Engine| {
+                let gated = (0..engine.core.partitions.len())
+                    .any(|p| !engine.core.write_partition_at(p).ingest_gates.is_empty());
+                let value = gated.then(|| during(engine));
+                *output.lock().unwrap() = Some(value);
+            }),
+            Box::new(rewrite),
+        ]);
+        let hook_engine = engine.clone();
+        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            let step = steps.lock().unwrap().pop();
+            if let Some(step) = step {
+                step(&hook_engine);
+            }
+        }));
+        let seq = engine.ingest_sorted(batch).unwrap();
+        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
+        drop(hook);
+        let value = result.lock().unwrap().take().expect("a second drain");
+        (seq, value.expect("the gate closed after the first drain"))
+    }
+
+    fn gate_engine(partitions: usize) -> Engine {
+        Engine::in_memory(Options {
+            background_compaction: None,
+            partitions: Some(partitions),
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    /// Writes of keys outside the batch, in the gated partition and inside
+    /// the batch's key range, proceed and land before the batch.
+    #[test]
+    fn writes_of_other_keys_proceed_while_the_gate_is_closed() {
+        let engine = gate_engine(1);
+        let ks = engine.ks();
+        ks.put(b"b", b"old").unwrap();
+        let mut batch = WriteBatch::new();
+        for key in [b"a", b"b", b"c"] {
+            batch.put(&ks, key, b"batch");
+        }
+        let (seq, seqs) = ingest_with_gate_closed(
+            &engine,
+            &batch,
+            |engine| engine.ks().put(b"b", b"again").unwrap(),
+            |engine| {
+                [
+                    probe(engine, |engine| engine.ks().put_seq(b"bb", b"put").unwrap()).done(),
+                    probe(engine, |engine| engine.ks().delete_seq(b"a0").unwrap()).done(),
+                    probe(engine, |engine| {
+                        let mut writes = WriteBatch::new();
+                        writes.put(&engine.ks(), b"0", b"batched");
+                        writes.put(&engine.ks(), b"z", b"batched");
+                        engine.write_seq(&writes).unwrap()
+                    })
+                    .done(),
+                ]
+            },
+        );
+        for written in seqs {
+            assert!(written < seq);
+        }
+        assert_eq!(ks.get(b"bb").unwrap().as_deref(), Some(&b"put"[..]));
+        assert_eq!(ks.get(b"z").unwrap().as_deref(), Some(&b"batched"[..]));
+        assert_eq!(engine.core.ingest_gate_waits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Writes touching a batch key wait at the gate and land after the
+    /// batch, whole batches included.
+    #[test]
+    fn writes_of_batch_keys_wait_and_land_after_the_batch() {
+        let engine = gate_engine(1);
+        let ks = engine.ks();
+        ks.put(b"b", b"old").unwrap();
+        let mut batch = WriteBatch::new();
+        for key in [b"a", b"b", b"c"] {
+            batch.put(&ks, key, b"batch");
+        }
+        let (seq, probes) = ingest_with_gate_closed(
+            &engine,
+            &batch,
+            |engine| engine.ks().put(b"b", b"again").unwrap(),
+            |engine| {
+                [
+                    probe(engine, |engine| engine.ks().put_seq(b"c", b"put").unwrap()),
+                    probe(engine, |engine| {
+                        let mut writes = WriteBatch::new();
+                        writes.put(&engine.ks(), b"0", b"batched");
+                        writes.put(&engine.ks(), b"a", b"batched");
+                        engine.write_seq(&writes).unwrap()
+                    }),
+                ]
+            },
+        );
+        for probe in probes {
+            assert!(probe.held().join().unwrap() > seq);
+        }
+        assert_eq!(ks.get(b"a").unwrap().as_deref(), Some(&b"batched"[..]));
+        assert_eq!(ks.get(b"b").unwrap().as_deref(), Some(&b"batch"[..]));
+        assert_eq!(ks.get(b"c").unwrap().as_deref(), Some(&b"put"[..]));
+    }
+
+    /// A batch spanning partitions proceeds unless it touches a batch key,
+    /// in which case all of it lands after the ingested batch.
+    #[test]
+    fn partition_spanning_writes_wait_only_for_batch_keys() {
+        let engine = gate_engine(2);
+        let ks = engine
+            .keyspace_with("spread", PartitionKey::WholeKey)
+            .unwrap();
+        let mut by_partition = [Vec::new(), Vec::new()];
+        for n in 0..64u8 {
+            let key = vec![b'k', n];
+            by_partition[ks.partition_of(&key)].push(key);
+        }
+        let [left, right] = by_partition;
+        let mut batch = WriteBatch::new();
+        let mut ingested = vec![left[0].clone(), right[0].clone()];
+        ingested.sort();
+        for key in &ingested {
+            batch.put(&ks, key, b"batch");
+        }
+        ks.put(&left[0], b"old").unwrap();
+        let rewrite = (ks.clone(), left[0].clone());
+        let (writer_ks, other, held) = (
+            ks.clone(),
+            [left[1].clone(), right[1].clone()],
+            [left[2].clone(), right[0].clone()],
+        );
+        let (seq, (free, gated)) = ingest_with_gate_closed(
+            &engine,
+            &batch,
+            move |_| rewrite.0.put(&rewrite.1, b"again").unwrap(),
+            move |engine| {
+                let ks = writer_ks.clone();
+                let free = probe(engine, move |engine| {
+                    let mut writes = WriteBatch::new();
+                    writes.put(&ks, &other[0], b"spread");
+                    writes.put(&ks, &other[1], b"spread");
+                    engine.write_seq(&writes).unwrap()
+                });
+                let ks = writer_ks;
+                let gated = probe(engine, move |engine| {
+                    let mut writes = WriteBatch::new();
+                    writes.put(&ks, &held[0], b"spread");
+                    writes.put(&ks, &held[1], b"spread");
+                    engine.write_seq(&writes).unwrap()
+                });
+                (free, gated)
+            },
+        );
+        assert!(free.done() < seq);
+        assert!(gated.held().join().unwrap() > seq);
+        assert_eq!(ks.get(&right[0]).unwrap().as_deref(), Some(&b"spread"[..]));
+        assert_eq!(ks.get(&left[0]).unwrap().as_deref(), Some(&b"batch"[..]));
     }
 
     #[test]
