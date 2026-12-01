@@ -2,6 +2,145 @@
 
 ## Unreleased
 
+## 0.4.0-rc.1 - 2026-12-01
+
+This is a release candidate for evaluation. Performance is being re-measured
+before 0.4.0, so this release makes no performance claims. Tessera is pre-1.0
+and promises no compatibility with 0.3 checkpoints or API.
+
+### Highlights
+
+- **Partitioned memtables and keyspace routing:** `Engine::keyspace_with` and
+  `PartitionKey` (`Prefix`, `Until`, `WholeKey`, `Custom`) route memtable
+  writes and qualifying prefix scans across per-engine partitions while
+  rotating all partitions together as one cohort (`53d0139`, `0fb8dc5`,
+  `5331c1b`). `Engine::drop_keyspace` detaches keyspaces without waiting for
+  in-flight flushes or compactions (`f98afab`, `f055ba1`).
+- **Opt-in record cache:** `Options::record_cache_size` (default `0`) caches
+  latest-state point-read results and absences on their second miss, tagged
+  with the keyspace's run-directory generation and evicted first under
+  `memory_limit` (`60a6379`, `d9b8454`, `8fae577`, `1441693`).
+- **Parallel checkpoint recovery:** `Engine::open` validates run backings and
+  overlapping cross-run copies across `max(background_threads, min(4, CPUs))`
+  threads when `memory_limit` is unset (`0dc4f0d`, `5859700`, `3d3d3e8`,
+  `ec7ecef`).
+- **Generation compaction:** level-0 compaction plans merges by exact flush
+  generations (4 flushes while deeper levels are empty, 8 otherwise), allows
+  up to 20 flushes before writers wait, cuts merge pieces independent of
+  thread count, and retains level-0 tails in level 0 on complete passes
+  (`f865c85`, `e2e6354`, `b57ae9f`, `dd5e46b`, `711f6bb`, `0342442`).
+- **Bulk-ingest ordering and gating:** large sorted batches order against
+  earlier flush cohorts and rotation epochs, avoid admission lock cycles, and
+  hold back only conflicting writes to the batch's own keys after a retry
+  (`c0bb4f7`, `d73f13a`, `174ece2`, `3a6d052`, `ba2247a`).
+
+### Breaking changes
+
+No public Rust types, methods, fields or constants from `0.3.0` were removed
+or had their signatures changed (public additions are `PartitionKey`,
+`Engine::keyspace_with`, and `Options::record_cache_size`; `Options` remains
+`#[non_exhaustive]`). Behaviour changes to note:
+
+- Write calls (`Keyspace::put`, `Keyspace::delete`, `Engine::write`) can now
+  return `ErrorKind::Corruption` or `ErrorKind::MemoryLimit` if a writer
+  waiting at the level-0 stop runs fallback compaction and that compaction
+  fails (`c49ab0e`).
+- `Engine::open` can now return `ErrorKind::Io` if spawning a recovery
+  validation thread fails (`ec7ecef`).
+- Calling `Engine::keyspace_with` with a rule that differs from the session's
+  existing rule for that keyspace returns `ErrorKind::InvalidInput`
+  (`53d0139`).
+- Pre-1.0 releases carry no backward-compatibility guarantee for checkpoints
+  or API across minor versions; `0.4.0` may change further before release.
+
+### Features
+
+- bench: add a stream_state case with checkpoints and replay (f66b61b)
+- tools: attach the ram disk when stream_state is selected (49592a6)
+- bench: add a view case with readers, checkpoints and replay (c1d2d78)
+- tools: attach the ram disk when view is selected (2cf90b5)
+- bench: let TESSERA_BENCH_OUT name the run's output directory (b650f4d)
+- bench: add an interleaved a/b driver with fixed verdict rules (66ec205)
+- engine: time state-lock waits in diagnostics builds (031609c)
+- bench: report state-lock waits per event and per read (e122823)
+- bench: mark the stream steady phase for profilers (b9f4bf9)
+- engine: rotate all partitions together into one flush (0fb8dc5)
+- engine: preserve flush cohorts and their accepted charge across rotations (5331c1b)
+- bench: sample peak heap during load (84b5b1a)
+- compaction: plan merges by exact flush generations (f865c85)
+- bench: report level-0 waits and forced compaction bytes (dae5aca)
+- compaction: merge level 0's tail on a complete pass (4f17620)
+- bench: report tail bytes, cascades and neighbour merges (dd8629c)
+- compaction: keep level 0's tail in level 0 on a complete pass (dd5e46b)
+- compaction: add piece-overlap and worker-busy diagnostics (e91a113)
+- bench: report piece overlap, busy times and writer split (2820cff)
+- bench: split view reader cpu between gets and scans (18ed4af)
+- bench: pace view readers at a fixed total read rate (a766a58)
+- read: add an opt-in record cache for latest-state reads (60a6379)
+- engine: report record cache lookups and charge in diagnostics (826ceab)
+- bench: add a record cache size switch and report its hit rate (a2a42ba)
+- tools: support release candidates in release tooling (4650cbf)
+
+### Fixes
+
+- bench: record inherited bench variables in the a/b command (e1a35d4)
+- engine: drop flush job before notifying waiters (5ae8d6c)
+- engine: wait for the flushed tables to be freed in flush() (54b143d)
+- read: avoid allocating partition guards in multi_get (2d28e31)
+- checkpoint: retain keyspaces dropped during checkpoint flush (f055ba1)
+- engine: satisfy lint checks for flush-ticket diagnostics (4f3895e)
+- engine: order ingestion after earlier flush cohorts (c0bb4f7)
+- engine: avoid ingestion admission lock cycles (d73f13a)
+- engine: bound ingestion by its accepted rotation epoch (174ece2)
+- compaction: size runs from their own level's merges (55eccef)
+- compaction: cut merge pieces independent of thread count (b57ae9f)
+- memory: charge record buffers for allocator rounding (d9b8454)
+- read: simplify reader cache version check for msrv (7367a7b)
+- engine: wait for published flush cleanup before refusing writes (65fb299)
+- compaction: size parallel workspace for configured builders (f5ec1f1)
+- checkpoint: validate recovery independently of compaction threads (3d3d3e8)
+- compaction: filter overlapping level-0 runs by sequence during selection (7734f1a)
+- memory: grow record cache miss table on demand (8fae577)
+- memory: release record cache table capacity on eviction (1441693)
+- compaction: cap concurrent piece workers by workspace (94b2cad)
+- compaction: keep newer level-0 tail request after tail merge (517a863)
+- checkpoint: charge kept runs of dropped keyspace during flush (d802b2a)
+- checkpoint: return io error on recovery thread spawn failure (ec7ecef)
+- checkpoint: verify encoded manifest decodes before commit (8dc8fda)
+- memory: wait instead of restarting admission on returned chunks (d030029)
+- engine: return level-0 fallback compaction errors to writers (c49ab0e)
+- checkpoint: hold the freed frozen slot until the checkpoint rotates (38c8ee7)
+- engine: gate rewrites of ingested keys after one failed drain (3a6d052)
+- engine: hold back only writes of an ingest's own keys (ba2247a)
+
+### Performance
+
+- read: cache the run directory on readers by version (983dcda)
+- memory: count pool usage per partition (e2290c0)
+- engine: drop keyspaces without waiting for flush or compaction (f98afab)
+- checkpoint: validate run backings in parallel (0dc4f0d)
+- checkpoint: validate overlapping copies in parallel (5859700)
+- engine: let level 0 hold two generations before writers wait (e2e6354)
+- compaction: admit concurrent pieces by thread count (711f6bb)
+- compaction: merge four flushes when deeper levels are empty (0342442)
+
+### API
+
+- api: add partition keys and route writes and reads by them (53d0139)
+- api: document partition keys (9c16b70)
+- api: name large batches among record cache invalidations (f85ed67)
+- api: correct the record cache charge description (310e3dd)
+- api: trim crate root docs into a short tour (2e92391)
+
+### Other
+
+- bench: share stream reporting and crash replay in stream.rs (e3c94e5)
+- engine: split State into shared state and one partition (a3c76bf)
+- bench: remove streaming comparison mode (21080d2)
+- bench: remove burst update case (488ea54)
+- bench: remove optional idle sampling window (b14d993)
+- bench: use the fixed scan workload size (1ffc689)
+
 ## 0.3.0 - 2026-11-25
 
 ### Features
