@@ -26,7 +26,7 @@ Zstandard).
 
 ```toml
 [dependencies]
-tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.3.0" }
+tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.4.0-rc.1" }
 ```
 
 Requires Rust 1.89+ and a C compiler (for bundled Zstandard) on Linux or macOS

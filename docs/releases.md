@@ -30,9 +30,10 @@ part of the public API.
 
 ### Checkpoint format
 
-Tessera 0.3 writes **format version 1** across run files, `MANIFEST` and
-`CURRENT` (unchanged since 0.1; layout in
+Tessera 0.4 writes **format version 1** across run files, `MANIFEST` and
+`CURRENT` (layout in
 [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
+No cross-version checkpoint compatibility is promised before 1.0.
 
 - Patch releases read and write the exact format of their minor release.
 - A minor release that changes any file bumps its version and notes it in
