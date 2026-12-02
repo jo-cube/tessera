@@ -10,7 +10,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `memory_limit` | `None` (unlimited) | `>= 2 MiB` | Earlier writer backpressure vs higher peak admitted memory |
 | `memtable_size` | `64 MiB` | `85 B..=usize::MAX / 2` | Fewer bytes written per logical byte vs peak memory and slower loads |
 | `level_ratio` | `10` | `>= 2` | Fewer levels, less memory and faster reads vs more write amplification |
-| `background_threads` | half of CPUs, clamped to `1..=4` | `>= 1` | Faster compaction and recovery vs CPU and transient memory |
+| `background_threads` | half of CPUs, at least 1 | `>= 1` | Faster compaction and recovery vs CPU and transient memory |
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
 | `block_size` | `1 KiB` (stored) | `1 B..=64 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
@@ -61,7 +61,10 @@ Number of worker threads building compaction pieces in parallel. During
 `min(4, available CPUs)`; with `memory_limit` set, it uses one thread.
 
 - **Raising it** drains compaction and recovers checkpoints sooner, using more
-  CPU and transient build memory at once.
+  CPU and transient build memory at once. Each builder beyond the first can
+  hold up to 64 MiB more merge workspace (all builders together hold at most
+  `memory_limit / 8` when it is set) and the unpublished output of one piece,
+  about one target bottom run; both count against `memory_limit`.
 - **Lowering it** leaves more CPU for application threads.
 
 ### `compression`

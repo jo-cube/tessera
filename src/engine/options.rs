@@ -25,7 +25,8 @@ pub struct Options {
     /// The size ratio between adjacent levels, at least 2 (default 10).
     pub level_ratio: usize,
     /// Threads building one compaction in parallel, at least 1 (default half
-    /// the CPUs, from 1 to 4). Checkpoint recovery uses the greater of this
+    /// the CPUs, at least 1). Each can hold a piece's merge workspace and
+    /// output; see `docs/options.md`. Checkpoint recovery uses the greater of this
     /// value and the CPU count capped at 4, or one thread when
     /// [`Self::memory_limit`] is set.
     pub background_threads: usize,
@@ -67,7 +68,7 @@ impl Default for Options {
             memtable_size: 64 << 20,
             level_ratio: 10,
             background_threads: std::thread::available_parallelism()
-                .map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
+                .map_or(1, |cpus| (cpus.get() / 2).max(1)),
             compression: Compression::default(),
             block_size: TARGET_BLOCK_COMPRESSED,
             record_cache_size: 0,
