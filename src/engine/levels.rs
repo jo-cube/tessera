@@ -728,8 +728,8 @@ impl Levels {
     }
 
     /// The published runs outside `inputs` whose ranges share a key with
-    /// `lo..=hi`: level-0 runs that may hold a record at or below `max_seq`
-    /// (all if `None`), plus every deeper level by search.
+    /// `lo..=hi` and may hold a record at or below `max_seq` (all if `None`):
+    /// level 0 by scan, plus every deeper level by search.
     pub(super) fn others(
         &self,
         inputs: &[SharedRun],
@@ -740,13 +740,13 @@ impl Levels {
         let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
         let level0 = self.levels[0]
             .iter()
-            .filter(|run| max_seq.is_none_or(|newest| run.run.min_seq() <= newest))
             .filter(|run| min_of(run) <= hi && lo <= max_of(run));
         let deeper = self.levels[1..]
             .iter()
             .flat_map(|runs| runs[overlapping(runs, lo, hi)].iter());
         level0
             .chain(deeper)
+            .filter(|run| max_seq.is_none_or(|newest| run.run.min_seq() <= newest))
             .filter(|run| !is_input(run))
             .cloned()
             .collect()
@@ -866,7 +866,9 @@ impl Levels {
             } else if self.generation_l0_len(end) == 0 {
                 self.insert_levels(fit, Some(end));
                 let base = self.base(fit, Some(end));
-                self.due_deeper(base).is_none() && self.plan_neighbours(fit, Some(end)).is_none()
+                self.due_deeper(base).is_none()
+                    && self.plan_clean_bottom().is_none()
+                    && self.plan_neighbours(fit, Some(end)).is_none()
             } else {
                 false
             };
@@ -906,57 +908,109 @@ impl Levels {
     }
 
     /// The next cascade step: the active generation's level-0 merge, then
-    /// deeper due levels and small neighbours until idle. A level-0 tail
-    /// merges its tickets with each other only.
+    /// deeper due levels, uncontested bottom normalisation and small
+    /// neighbours until idle. A level-0 tail merges its tickets with each
+    /// other only. Outside a cascade, uncontested bottom runs that need
+    /// normalisation are still cleaned as ordinary work.
     pub(super) fn plan(&self, fit: &Fit) -> Plan {
         let batch = self.generation_batch(fit);
-        let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) else {
-            return Plan::Idle;
-        };
-        let gen_len = self.generation_l0_len(end);
-        let tail = self.cascade_end.and(self.cascade_tail);
-        if tail == Some(Tail::Level0) {
-            if self.one_flush(end) {
-                return Plan::Idle;
+        if let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) {
+            let gen_len = self.generation_l0_len(end);
+            let tail = self.cascade_end.and(self.cascade_tail);
+            if tail == Some(Tail::Level0) {
+                if self.one_flush(end) {
+                    return Plan::Idle;
+                }
+                let sources = self.levels[0][..gen_len].to_vec();
+                return Plan::Tail { sources };
             }
-            let sources = self.levels[0][..gen_len].to_vec();
-            return Plan::Tail { sources };
+            if gen_len > 0 {
+                return self.plan_generation_l0(gen_len);
+            }
+            if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
+                return self.plan_level(level, fit);
+            }
+            if let Some(plan) = self.plan_clean_bottom() {
+                return plan;
+            }
+            return self.plan_neighbours(fit, Some(end)).unwrap_or(Plan::Idle);
         }
-        if gen_len > 0 {
-            return self.plan_generation_l0(gen_len);
-        }
-        if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
-            return self.plan_level(level, fit);
-        }
-        self.plan_neighbours(fit, Some(end)).unwrap_or(Plan::Idle)
+        self.plan_clean_bottom().unwrap_or(Plan::Idle)
     }
 
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
     pub(super) fn score(&self, fit: &Fit) -> Option<Score> {
         let batch = self.generation_batch(fit);
-        let end = self.cascade_end.or_else(|| self.nth_flush_tag(batch))?;
-        if self.level0_flushes() >= fit.level0_stop {
-            return Some(Score::new(2, 1, 1));
+        if let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) {
+            if self.level0_flushes() >= fit.level0_stop {
+                return Some(Score::new(3, 1, 1));
+            }
+            if self.generation_l0_len(end) > 0 {
+                return Some(Score::new(2, 1, 1));
+            }
+            if let Some((_, numerator, denominator)) = self.due_deeper(self.base(fit, Some(end))) {
+                return Some(Score::new(2, numerator, denominator));
+            }
+            let clean = self.unnormalised_bottom_bytes();
+            if clean > 0 {
+                return Some(Score::new(1, clean, 1));
+            }
+            return self
+                .plan_neighbours(fit, Some(end))
+                .map(|_| Score::new(0, 1, 1));
         }
-        if self.generation_l0_len(end) > 0 {
-            return Some(Score::new(1, 1, 1));
+        let clean = self.unnormalised_bottom_bytes();
+        (clean > 0).then(|| Score::new(1, clean, 1))
+    }
+
+    /// Whether `run` in the bottom level is contested by any overlapping run
+    /// that may hold an older or equal sequence.
+    fn bottom_contested(&self, run: &SharedRun) -> bool {
+        !self
+            .others(
+                std::slice::from_ref(run),
+                min_of(run),
+                max_of(run),
+                Some(run.run.max_seq()),
+            )
+            .is_empty()
+    }
+
+    /// An uncontested bottom run that still holds sequence numbers, a key
+    /// filter, tombstones or dead versions.
+    fn plan_clean_bottom(&self) -> Option<Plan> {
+        let last = self.levels.len() - 1;
+        for run in &self.levels[last] {
+            if unnormalised_bottom(run) && !self.bottom_contested(run) {
+                return Some(Plan::Clean {
+                    level: last,
+                    run: Arc::clone(run),
+                });
+            }
         }
-        if let Some((_, numerator, denominator)) = self.due_deeper(self.base(fit, Some(end))) {
-            return Some(Score::new(1, numerator, denominator));
-        }
-        self.plan_neighbours(fit, Some(end))
-            .map(|_| Score::new(0, 1, 1))
+        None
+    }
+
+    /// Stored and held bytes of uncontested unnormalised bottom runs, for
+    /// debt-ordered scheduling across keyspaces.
+    fn unnormalised_bottom_bytes(&self) -> usize {
+        let last = self.levels.len() - 1;
+        self.levels[last]
+            .iter()
+            .filter(|run| unnormalised_bottom(run) && !self.bottom_contested(run))
+            .map(bytes_of)
+            .sum()
     }
 
     /// Bytes a reclaiming compaction could free at most: every level above
     /// the last, whose versions merging may discard, and the runs of the
-    /// last level holding versions or tombstones to discard.
+    /// last level holding versions, tombstones, filters or sequences to drop.
     pub(super) fn reclaimable_bytes(&self) -> usize {
         let last = self.levels.len() - 1;
         let above: usize = self.bytes[..last].iter().sum();
         let below: usize = self.levels[last]
             .iter()
-            .filter(|run| run.run.reclaimable())
+            .filter(|run| unnormalised_bottom(run))
             .map(bytes_of)
             .sum();
         above + below
@@ -1056,11 +1110,15 @@ impl Levels {
         }
         for level in 1..=last {
             for run in &self.levels[level] {
-                // Bottom runs need no key filter; one moved there kept its own.
-                let filtered = level == last && run.run.filter_bytes() != 0;
-                if (run.run.reclaimable() || filtered)
+                let unnormalised = level == last && unnormalised_bottom(run);
+                if (run.run.reclaimable() || unnormalised)
                     && self
-                        .others(std::slice::from_ref(run), min_of(run), max_of(run), None)
+                        .others(
+                            std::slice::from_ref(run),
+                            min_of(run),
+                            max_of(run),
+                            Some(run.run.max_seq()),
+                        )
                         .is_empty()
                 {
                     return Plan::Clean {

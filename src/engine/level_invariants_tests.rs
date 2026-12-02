@@ -1226,3 +1226,168 @@ fn delete_heavy_small_keyspace_drops_tombstones_without_reclaim() {
     );
     assert_eq!(scan(&engine.snapshot()).len(), 100);
 }
+
+#[test]
+fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
+    let opts = || Options {
+        memtable_size: 1 << 20,
+        target_run_len: 1 << 20,
+        background_compaction: None,
+        ..Options::default()
+    };
+
+    // Build a run carrying non-zero sequences, a tombstone, and a Bloom filter,
+    // and place it in the bottom level via recovery metadata.
+    let build_dirty = |pool: &crate::chunk::ChunkPool| -> SharedRun {
+        let mut builder = crate::run::RunBuilder::in_pool(crate::run::Codec::Zstd, 1024, pool);
+        builder
+            .add(b"a", 10, crate::block::Value::Bytes(b"live-a"))
+            .unwrap();
+        builder
+            .add(b"b", 11, crate::block::Value::Tombstone)
+            .unwrap();
+        builder
+            .add(b"c", 12, crate::block::Value::Bytes(b"live-c"))
+            .unwrap();
+        let run = builder.finish();
+        assert!(run.max_seq() > 0 && run.filter_bytes() > 0 && run.reclaimable());
+        Arc::new(Published {
+            id: 1,
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: std::sync::OnceLock::new(),
+        })
+    };
+
+    // Subcase 1: uncontested bottom run is cleaned under default policy with 0 L0 flushes.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let dirty = build_dirty(&engine.core.chunks);
+        space.runs = vec![Arc::clone(&dirty)];
+        space.levels = Levels::recovered(&[(1, 0, dirty)], 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    settle_with(&engine, CompactionPolicy::default(), &mut Steps::default());
+    assert_bottom_normalised(&engine, "uncontested-recovered");
+    assert_eq!(get(&engine, b"a"), Some(b"live-a".to_vec()));
+    assert_eq!(get(&engine, b"b"), None);
+    assert_eq!(get(&engine, b"c"), Some(b"live-c".to_vec()));
+
+    // Subcase 2: a strictly newer overlapping L0 run does not block cleaning the bottom run.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let dirty = build_dirty(&engine.core.chunks);
+        space.runs = vec![Arc::clone(&dirty)];
+        space.levels = Levels::recovered(&[(1, 0, dirty)], 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    engine.core.alloc_seqs(100);
+    engine.ks().put(b"a", b"newer-a").unwrap();
+    engine.flush().unwrap();
+    assert_eq!(engine.engine_stats().level0_flushes, 1);
+    settle_with(&engine, CompactionPolicy::default(), &mut Steps::default());
+    assert_bottom_normalised(&engine, "newer-l0-present");
+    assert_eq!(engine.engine_stats().level0_flushes, 1);
+    assert_eq!(get(&engine, b"a"), Some(b"newer-a".to_vec()));
+    assert_eq!(get(&engine, b"b"), None);
+    assert_eq!(get(&engine, b"c"), Some(b"live-c".to_vec()));
+
+    // Subcase 3: an overlapping older L0 run contests the bottom run (no infinite loop);
+    // once that L0 run merges, the bottom run is normalised.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let dirty = build_dirty(&engine.core.chunks);
+        let mut older =
+            crate::run::RunBuilder::in_pool(crate::run::Codec::Zstd, 1024, &engine.core.chunks);
+        older
+            .add(b"b", 5, crate::block::Value::Bytes(b"old-b"))
+            .unwrap();
+        let older_run = older.finish();
+        let older = Arc::new(Published {
+            id: 2,
+            largest_block: older_run.largest_block(),
+            run: older_run,
+            checkpoint_crc: std::sync::OnceLock::new(),
+        });
+        space.runs = vec![Arc::clone(&older), Arc::clone(&dirty)];
+        space.levels = Levels::recovered(&[(0, 0, older), (1, 0, dirty)], 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    // Under default policy (trigger=8), 1 older L0 run stays in L0 and contests the bottom run.
+    let mut steps = Steps::default();
+    settle_with(&engine, CompactionPolicy::default(), &mut steps);
+    assert_eq!(steps.written, 0, "contested bottom run must not spin");
+    assert_eq!(get(&engine, b"b"), None, "tombstone still hides old-b");
+    // Once L0 merges, the tombstone drops and the bottom run normalises.
+    settle_with(
+        &engine,
+        CompactionPolicy {
+            max_overlap: 1,
+            ..CompactionPolicy::default()
+        },
+        &mut Steps::default(),
+    );
+    assert_bottom_normalised(&engine, "after-contest-cleared");
+    assert_eq!(get(&engine, b"a"), Some(b"live-a".to_vec()));
+    assert_eq!(get(&engine, b"b"), None);
+    assert_eq!(get(&engine, b"c"), Some(b"live-c".to_vec()));
+
+    // Subcase 4: a strictly newer overlapping run in level 1 (depth == 2) does not
+    // block cleaning an uncontested bottom run in level 2.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let dirty = build_dirty(&engine.core.chunks);
+        let mut newer_l1 =
+            crate::run::RunBuilder::in_pool(crate::run::Codec::Zstd, 1024, &engine.core.chunks);
+        newer_l1
+            .add(b"a", 50, crate::block::Value::Bytes(b"l1-a"))
+            .unwrap();
+        let newer_l1_run = newer_l1.finish();
+        let newer_l1 = Arc::new(Published {
+            id: 2,
+            largest_block: newer_l1_run.largest_block(),
+            run: newer_l1_run,
+            checkpoint_crc: std::sync::OnceLock::new(),
+        });
+        space.runs = vec![Arc::clone(&newer_l1), Arc::clone(&dirty)];
+        space.levels = Levels::recovered(&[(1, 0, newer_l1), (2, 0, dirty)], 2, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    settle_with(&engine, CompactionPolicy::default(), &mut Steps::default());
+    assert_bottom_normalised(&engine, "newer-l1-present");
+    assert_eq!(get(&engine, b"a"), Some(b"l1-a".to_vec()));
+    assert_eq!(get(&engine, b"b"), None);
+    assert_eq!(get(&engine, b"c"), Some(b"live-c".to_vec()));
+}
