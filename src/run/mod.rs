@@ -133,6 +133,7 @@ pub use reader::{Run, RunView};
 // Used beyond this module only by its tests.
 #[cfg(test)]
 pub use compact::{CONTEXT_ALLOWANCE, compact};
+pub(crate) use dictionary::SEGMENT_RAW_LEN;
 #[cfg(test)]
 pub use logical::RunSet;
 pub(crate) use reader::ReadWorkspace;

@@ -69,7 +69,7 @@ large write ─▶ private runs ────────────────
   level only when already normalised; unnormalised disjoint level-0 runs
   entering the bottom level rewrite directly and absorb adjacent under-full
   bottom runs whose combined logical length fits one target run (re-packing
-  their segments rather than copying forward), while overlapping generations
+  sub-segment runs rather than copying them forward), while overlapping generations
   merge with overlapping level-1 runs. It then compacts overfull deeper levels
   (`1..last`, highest `bytes / target` score first), cleans uncontested
   unnormalised bottom runs, and coalesces contiguous adjacent runs whose
@@ -285,10 +285,10 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   while `LEVEL0_STOP = 20` leaves room for one compacting generation, one
   accumulating and deeper steps. Piecewise L0 → bottom merges bound transient
   memory. Per-record bottom-level sequence erasure, debt-scheduled bottom
-  normalisation and verbatim copy-forward of settled blocks on overlapping
-  merges keep settled size tied to live data rather than write history while
-  avoiding recompressing untouched key ranges without cross-run chunk sharing.
-  Quiet flushes require `memtable_size / 8` so small write trickles do not
+  normalisation and verbatim copy-forward of settled blocks (on overlapping
+  merges and segment-sized adjacent bottom absorptions) keep settled size tied
+  to live data rather than write history while avoiding recompressing untouched
+  key ranges without cross-run chunk sharing. Quiet flushes require `memtable_size / 8` so small write trickles do not
   rewrite bottom runs.
 - **One memory budget, 80 B/entry charge, external allocator tuning.** Charging
   80 B bounds worst-case half-full leaf occupancy; glibc retention is handled

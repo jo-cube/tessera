@@ -1908,7 +1908,7 @@ impl Core {
         #[cfg(any(test, feature = "diagnostics"))]
         let tail = cutoff.is_some() && space.levels.cascade_tail.is_some();
         let mut source_count = 0;
-        let mut overlapping_dests = false;
+        let mut copy_forward_dests = false;
         #[cfg(test)]
         let kind = match &plan {
             Plan::Neighbours { .. } => CompactionKind::Neighbours,
@@ -1965,13 +1965,17 @@ impl Core {
                 };
                 if level == 0 {
                     source_count = sources.len();
-                    overlapping_dests = sources.iter().any(|s| {
+                    let overlaps = sources.iter().any(|s| {
                         let sr = s.run.key_range().expect(NOT_EMPTY);
                         dests.iter().any(|d| {
                             let dr = d.run.key_range().expect(NOT_EMPTY);
                             sr.min <= dr.max && dr.min <= sr.max
                         })
                     });
+                    copy_forward_dests = overlaps
+                        || dests
+                            .iter()
+                            .any(|d| d.run.logical_len() >= crate::run::SEGMENT_RAW_LEN);
                 }
                 let inputs = sources.into_iter().chain(dests).collect();
                 let dest = Dest::Level(level + 1);
@@ -2026,7 +2030,7 @@ impl Core {
             cursor,
             estimated_run_bytes,
             source_count,
-            overlapping_dests,
+            copy_forward_dests,
             #[cfg(any(test, feature = "diagnostics"))]
             tail,
             #[cfg(test)]
@@ -2118,7 +2122,7 @@ impl Core {
             cursor: None,
             estimated_run_bytes,
             source_count: 0,
-            overlapping_dests: false,
+            copy_forward_dests: false,
             tail: false,
             trace_inputs: Vec::new(),
             trace_outputs: Mutex::new(Vec::new()),

@@ -4,7 +4,7 @@
 
 use crate::block::{BlockPosition, BlockView, RESTART_INTERVAL, Record, Value};
 
-pub(super) const SEGMENT_RAW_LEN: usize = 4 << 20;
+pub(crate) const SEGMENT_RAW_LEN: usize = 4 << 20;
 pub(super) const DICTIONARY_LEN: usize = 16 << 10;
 pub(super) const SAMPLE_LEN: usize = 64 << 10;
 /// Stored frame bytes per sampled segment before closing its dictionary scope,

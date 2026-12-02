@@ -201,9 +201,10 @@ pub(super) struct CompactionJob<'e> {
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
-    /// Whether any level-0 source overlaps a destination run; disjoint
-    /// adjacent-bottom merges re-pack segments instead of copying forward.
-    pub(super) overlapping_dests: bool,
+    /// Whether settled destination blocks may be copied forward: overlapping
+    /// level-0 merges always do, and disjoint adjacent-bottom merges do once
+    /// an absorbed bottom run fills at least one dictionary segment.
+    pub(super) copy_forward_dests: bool,
     /// Whether it is a step of a tail cascade.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) tail: bool,
@@ -292,9 +293,10 @@ impl<'e> CompactionJob<'e> {
     }
 
     /// Whether the merge copies settled bottom blocks forward: it merges
-    /// level 0 into overlapping bottom runs. Disjoint merges that absorb
-    /// adjacent under-full bottom runs re-pack their segments together so
-    /// small flushes do not accumulate per-flush dictionaries.
+    /// level 0 into overlapping bottom runs or into absorbed adjacent bottom
+    /// runs holding at least one dictionary segment. Smaller disjoint merges
+    /// re-pack segments together so small flushes do not accumulate per-flush
+    /// dictionaries.
     pub(super) fn copy_forward(&self) -> bool {
         #[cfg(test)]
         if !self
@@ -304,7 +306,7 @@ impl<'e> CompactionJob<'e> {
         {
             return false;
         }
-        self.zero_seq && self.source_count > 0 && self.overlapping_dests
+        self.zero_seq && self.source_count > 0 && self.copy_forward_dests
     }
 
     /// The unselected runs that may contest erasing an output sequence,
