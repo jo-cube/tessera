@@ -194,7 +194,7 @@ fn a_merge_replaces_only_its_range_and_a_move_keeps_its_run() {
     };
     let mut steps = Steps::default();
     settle_with(&engine, eager, &mut steps);
-    assert_eq!(steps.written, 0, "ascending flushes only move");
+    assert_bottom_normalised(&engine, "ascending");
     let before = level_ids(&engine);
     assert_eq!(before.len(), 2);
     assert!(before[1].len() > 8, "{before:?}");
@@ -583,7 +583,7 @@ fn settled_sequences_are_zero_and_a_snapshot_during_build_keeps_its_sequences() 
     assert_eq!(engine.get_seq(b"stable").unwrap().0, 0);
     assert_eq!(engine.ks().get(b"deleted").unwrap(), None);
     assert_eq!(snapshot.get_seq(b"a"), Some((original, b"second".to_vec())));
-    assert_eq!(snapshot.get_seq(b"stable").unwrap().0, 2);
+    assert_eq!(snapshot.get_seq(b"stable").unwrap().0, 0);
     assert_eq!(snapshot.last_seq(), ceiling);
     drop(snapshot);
     let dir = std::env::temp_dir().join(format!("tessera-seq-zero-{}", std::process::id()));
@@ -611,14 +611,16 @@ fn snapshots_before_compaction_and_snapshots_of_seq_zero_data_stay_visible() {
     let drain = || settle_with(&engine, limits, &mut Steps::default());
     engine.ks().put(b"key", b"one").unwrap();
     engine.flush().unwrap();
+    let flushed = engine.snapshot();
     drain();
     let before = engine.snapshot();
     engine.ks().put(b"key", b"two").unwrap();
     engine.flush().unwrap();
     drain();
-    assert_eq!(before.get_seq(b"key"), Some((1, b"one".to_vec())));
+    assert_eq!(flushed.get_seq(b"key"), Some((1, b"one".to_vec())));
+    assert_eq!(before.get_seq(b"key"), Some((0, b"one".to_vec())));
     assert_eq!(engine.get_seq(b"key").unwrap().0, 0);
-    drop(before);
+    drop((flushed, before));
     engine.ks().put(b"key", b"three").unwrap();
     engine.flush().unwrap();
     drain();
@@ -756,15 +758,15 @@ fn a_skipped_interleaved_run_keeps_only_the_sequences_it_may_contest() {
     engine.checkpoint_to(&base.join("across")).unwrap();
     built.publish().unwrap();
     // Only `e` keeps its sequence: the skipped run holds an older `e`. Its
-    // `c` is newer than the output's, and it does not cover `b` or `f`.
+    // `c` is newer than the output's, it does not cover `b` or `f`, and the
+    // untouched bottom run was already normalised to sequence 0.
     let seqs = bottom_seqs(&engine);
-    // The other bottom run was not rewritten.
     let kept: Vec<&[u8]> = seqs
         .iter()
         .filter(|&(_, &seq)| seq != 0)
         .map(|(key, _)| key.as_slice())
         .collect();
-    assert_eq!(kept, [&b"e"[..], b"p", b"q", b"z"]);
+    assert_eq!(kept, [&b"e"[..]]);
     assert_eq!(seqs[&b"e"[..]], newest);
     assert_eq!(seqs[&b"a"[..]], 0);
     assert_eq!(scan(&engine.snapshot()), model);
@@ -1089,4 +1091,138 @@ fn cascade_after_reclaim_keeps_newer_value_and_tombstone_above_skipped_l0_run() 
         settle_with(&engine, cascade, &mut Steps::default());
         assert_eq!(get(&engine, &key(0)), expected, "delete={delete} settled");
     }
+}
+
+/// Checks that every bottom run of the sole keyspace is fully normalised:
+/// zero sequences, no key filter, and no tombstones or duplicate versions.
+fn assert_bottom_normalised(engine: &Engine, label: &str) {
+    let state = engine.core.read_state();
+    let bottom = state.only().levels.runs().last().unwrap();
+    for (at, run) in bottom.iter().enumerate() {
+        assert_eq!(
+            run.run.max_seq(),
+            0,
+            "{label}: bottom run {at} kept non-zero sequence {}",
+            run.run.max_seq()
+        );
+        assert_eq!(
+            run.run.filter_bytes(),
+            0,
+            "{label}: bottom run {at} kept filter ({} B)",
+            run.run.filter_bytes()
+        );
+        assert!(
+            !run.run.reclaimable(),
+            "{label}: bottom run {at} remained reclaimable"
+        );
+    }
+}
+
+#[test]
+fn histories_settle_to_normalised_bottom_runs_with_matching_stored_bytes() {
+    let count = 2_000u64;
+    let payload = |i: u64| format!("val-{:04}", i % 64).into_bytes();
+    let opts = || Options {
+        memtable_size: 16 << 10,
+        target_run_len: 16 << 10,
+        background_compaction: None,
+        ..Options::default()
+    };
+    let eager = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+
+    // History 1: strictly ascending puts flushed in chunks.
+    let ordered = Engine::in_memory(opts()).unwrap();
+    for i in 0..count {
+        ordered.ks().put(&key(i), &payload(i)).unwrap();
+        if i % 250 == 249 {
+            ordered.flush().unwrap();
+        }
+    }
+    ordered.flush().unwrap();
+    settle_with(&ordered, eager, &mut Steps::default());
+
+    // History 2: puts followed by overwrites to the same final values.
+    let overwritten = Engine::in_memory(opts()).unwrap();
+    for i in 0..count {
+        overwritten.ks().put(&key(i), b"initial-value").unwrap();
+    }
+    overwritten.flush().unwrap();
+    for i in (0..count).rev() {
+        overwritten.ks().put(&key(i), &payload(i)).unwrap();
+    }
+    overwritten.flush().unwrap();
+    settle_with(&overwritten, eager, &mut Steps::default());
+
+    // History 3: sorted bulk batch ingestion.
+    let bulk = Engine::in_memory(opts()).unwrap();
+    let mut batch = WriteBatch::new();
+    let ks = bulk.ks();
+    for i in 0..count {
+        batch.put(&ks, &key(i), &payload(i));
+    }
+    bulk.write(&batch).unwrap();
+    bulk.flush().unwrap();
+    settle_with(&bulk, eager, &mut Steps::default());
+
+    let expected = scan(&overwritten.snapshot());
+    assert_eq!(scan(&ordered.snapshot()), expected);
+    assert_eq!(scan(&bulk.snapshot()), expected);
+
+    assert_bottom_normalised(&overwritten, "overwritten");
+    assert_bottom_normalised(&ordered, "ordered");
+    assert_bottom_normalised(&bulk, "bulk");
+
+    let total = |e: &Engine| {
+        let s = e.engine_stats();
+        s.run_bytes + s.held_bytes
+    };
+    let base = total(&overwritten);
+    for (name, engine) in [("ordered", &ordered), ("bulk", &bulk)] {
+        let got = total(engine);
+        let diff = got.abs_diff(base);
+        assert!(
+            diff * 50 <= base,
+            "{name} stored bytes ({got}) diverged from overwritten ({base}) by {:.2}%",
+            diff as f64 * 100.0 / base as f64
+        );
+    }
+}
+
+#[test]
+fn delete_heavy_small_keyspace_drops_tombstones_without_reclaim() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 1 << 20,
+        target_run_len: 1 << 20,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    for i in 0..1_000u64 {
+        ks.put(&key(i), &value(i)).unwrap();
+    }
+    for i in 0..900u64 {
+        ks.delete(&key(i)).unwrap();
+    }
+    engine.flush().unwrap();
+    let eager = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+    settle_with(&engine, eager, &mut Steps::default());
+
+    assert_bottom_normalised(&engine, "delete-heavy");
+    let physical_records: usize = {
+        let state = engine.core.read_state();
+        let bottom = state.only().levels.runs().last().unwrap();
+        bottom.iter().map(|r| bottom_seqs_of(&r.run).len()).sum()
+    };
+    assert_eq!(
+        physical_records, 100,
+        "tombstones must be dropped from the bottom run"
+    );
+    assert_eq!(scan(&engine.snapshot()).len(), 100);
 }

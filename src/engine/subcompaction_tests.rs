@@ -54,7 +54,7 @@ fn parallel_jobs_match_serial_and_preserve_snapshots_and_settled_sequences() {
         }
         engine.flush().unwrap();
         let options = CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 2,
             ..CompactionPolicy::default()
         };
         let job = engine.core.begin_job(options).unwrap().unwrap();

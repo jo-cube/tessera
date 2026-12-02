@@ -866,7 +866,7 @@ mod tests {
         let core = fixture(0);
         core.delete(b"deleted").unwrap();
         core.begin_flush().unwrap().build().publish();
-        compact_all(&core, false);
+        core.chunks.trim();
         assert_eq!(core.stats().runs, 1);
         let limit = core.stats().used;
         let engine = start(core, limit);
@@ -882,7 +882,7 @@ mod tests {
         let core = fixture(0);
         core.delete(b"deleted").unwrap();
         core.begin_flush().unwrap().build().publish();
-        compact_all(&core, false);
+        core.chunks.trim();
         let limit = core.stats().used;
         core.panic_worker.store(true, Ordering::Relaxed);
         core.fail_compaction.store(true, Ordering::SeqCst);
@@ -893,9 +893,9 @@ mod tests {
         assert_eq!(engine.engine_stats().last_seq, last_seq);
     }
 
-    /// A run moved unchanged into the bottom level keeps its key filter,
-    /// which bottom runs do not need; pressure rewrites the run without it
-    /// before refusing a write.
+    /// A bottom run carrying a key filter (for example from a recovered
+    /// checkpoint) is rewritten without it under pressure before refusing a
+    /// write.
     #[test]
     fn pressure_drops_key_filters_of_runs_moved_to_the_bottom() {
         let core = fixture(0);
@@ -905,7 +905,15 @@ mod tests {
         while let Some(flush) = core.begin_flush() {
             flush.build().publish();
         }
-        compact_all(&core, false);
+        core.chunks.trim();
+        {
+            let mut state = core.write_shared();
+            let id = state.only_id();
+            let space = state.only_mut();
+            let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, Arc::clone(r))).collect();
+            space.levels = Levels::recovered(&bottom, 1, 10);
+            state.published([id], &core.gates.level0_flushes, &core.gates.dir_version);
+        }
         let stats = core.stats();
         assert!(stats.filter_bytes > 0);
         // Only the filters leave room for the write.

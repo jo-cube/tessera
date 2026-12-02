@@ -503,14 +503,15 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     engine.flush().unwrap();
     let plain_stats = engine.engine_stats();
     let reports = compact_reports(&engine);
-    assert_eq!(reports.len(), 1);
+    assert_eq!(reports.len(), 2);
     assert_eq!(contents(&engine, b""), model);
     assert_eq!(get(&engine, b"user/000003"), Some(profile(3, 1)));
     assert_eq!(get(&engine, b"user/000001"), None);
     let stats = engine.engine_stats();
+    let last_held = reports.last().unwrap().output_held_bytes;
     // Filters and physical segment metadata are held beside stored bytes.
-    assert!(stats.held_bytes > reports[0].output_held_bytes / 2);
-    assert_eq!(stats.held_bytes, reports[0].output_held_bytes);
+    assert!(stats.held_bytes > last_held / 2);
+    assert_eq!(stats.held_bytes, last_held);
     assert!(stats.run_bytes < plain_stats.run_bytes);
 
     // Oversized records remain readable and can be compacted.
@@ -607,7 +608,7 @@ fn segment_dictionaries_round_trip_sensor_records() {
     let reports = compact_reports(&engine);
     assert_eq!(
         engine.engine_stats().held_bytes,
-        reports[0].output_held_bytes
+        reports.last().unwrap().output_held_bytes
     );
     assert_eq!(get(&engine, &7u32.to_be_bytes()), Some(reading(7, 1)));
 }

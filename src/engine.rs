@@ -2850,7 +2850,7 @@ mod tests {
             .unwrap()
             .build(&mut MergeWorkspace::new())
             .unwrap();
-        engine.core.write_state().only_mut().runs.remove(1);
+        engine.core.write_state().only_mut().runs.remove(0);
         let _ = built.publish();
     }
 

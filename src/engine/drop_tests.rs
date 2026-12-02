@@ -226,7 +226,14 @@ fn a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
     *engine.core.after_build.lock().unwrap() = Some(hook);
     std::thread::scope(|scope| {
         let job = scope.spawn(|| {
-            let job = engine.core.begin_job(policy()).unwrap().unwrap();
+            let job = engine
+                .core
+                .begin_job(CompactionPolicy {
+                    max_overlap: 2,
+                    ..policy()
+                })
+                .unwrap()
+                .unwrap();
             assert_eq!(job.keyspace, doomed.id());
             job.execute(&mut MergeWorkspace::new())
         });

@@ -197,6 +197,12 @@ fn bytes_of(run: &SharedRun) -> usize {
     run.run.stored_len() + run.run.held_bytes()
 }
 
+/// Whether `run` carries state that the bottom level must not retain:
+/// non-zero sequence numbers, a key filter, tombstones or dead versions.
+fn unnormalised_bottom(run: &SharedRun) -> bool {
+    run.run.max_seq() != 0 || run.run.filter_bytes() != 0 || run.run.reclaimable()
+}
+
 fn total_bytes(runs: &[SharedRun]) -> usize {
     physical_runs(runs).map(bytes_of).sum()
 }
@@ -917,7 +923,7 @@ impl Levels {
             return Plan::Tail { sources };
         }
         if gen_len > 0 {
-            return self.plan_generation_l0(gen_len, tail == Some(Tail::Promote));
+            return self.plan_generation_l0(gen_len);
         }
         if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
             return self.plan_level(level, fit);
@@ -976,22 +982,32 @@ impl Levels {
     }
 
     /// Plans the level-0 step for the oldest generation's `gen_len` runs:
-    /// moves disjoint non-overlapping runs without rebuilding, otherwise merges
-    /// all of the generation's runs with the level-1 runs they overlap. A
-    /// tail promoted into the bottom is rewritten if that discards filters or
-    /// tombstones and old versions.
-    fn plan_generation_l0(&self, gen_len: usize, tail: bool) -> Plan {
+    /// moves disjoint non-overlapping runs without rebuilding unless moving
+    /// into the bottom level would retain sequence numbers, filters,
+    /// tombstones or dead versions; otherwise merges with overlapping level-1
+    /// runs.
+    fn plan_generation_l0(&self, gen_len: usize) -> Plan {
         let sources = &self.levels[0][..gen_len];
         let below = &self.levels[1];
-        let clean = tail
-            && self.depth() == 1
-            && sources
-                .iter()
-                .any(|run| run.run.reclaimable() || run.run.filter_bytes() != 0);
-        if !clean && all_disjoint(sources, below) {
-            return Plan::Move {
+        if all_disjoint(sources, below) {
+            if self.depth() > 1 || !unnormalised_bottom(&sources[0]) {
+                return Plan::Move {
+                    level: 0,
+                    run: Arc::clone(&sources[0]),
+                };
+            }
+            let lo = sources.iter().map(min_of).min().unwrap();
+            let hi = sources.iter().map(max_of).max().unwrap();
+            let sources = if overlapping(below, lo, hi).is_empty() {
+                sources.to_vec()
+            } else {
+                vec![Arc::clone(&sources[0])]
+            };
+            return Plan::Merge {
                 level: 0,
-                run: Arc::clone(&sources[0]),
+                sources,
+                dests: Vec::new(),
+                below: Vec::new(),
             };
         }
         let lo = sources.iter().map(min_of).min().unwrap();
@@ -1068,7 +1084,8 @@ impl Levels {
         let source = &here[at];
         let below = &self.levels[level + 1];
         let dests = overlapping(below, min_of(source), max_of(source));
-        if dests.is_empty() {
+        let to_bottom = level + 1 == self.depth();
+        if dests.is_empty() && !(to_bottom && unnormalised_bottom(source)) {
             return Plan::Move {
                 level,
                 run: Arc::clone(source),
