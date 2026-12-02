@@ -555,7 +555,7 @@ struct Core {
     /// before it takes the state lock.
     #[cfg(test)]
     panic_step: std::sync::atomic::AtomicBool,
-    /// Makes a writer's own level-0 compaction fail while set.
+    /// Makes every compaction fail as stale while set.
     #[cfg(test)]
     fail_compaction: std::sync::atomic::AtomicBool,
     /// Flushes that have waited for level 0, so that tests can tell when a
@@ -1180,10 +1180,6 @@ impl Core {
             let signal = self.background.as_ref().expect(WORKER);
             if signal.wait_for(|| !self.level0_full()).is_err() {
                 // A worker panic does not prevent synchronous maintenance.
-                #[cfg(test)]
-                if self.fail_compaction.load(Ordering::SeqCst) {
-                    return Err(CompactionError::Stale);
-                }
                 self.compact(self.policy, &mut MergeWorkspace::new())?;
             }
         }
@@ -1644,6 +1640,10 @@ impl Core {
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
+        #[cfg(test)]
+        if self.fail_compaction.load(Ordering::SeqCst) {
+            return Err(CompactionError::Stale);
+        }
         #[cfg(any(test, feature = "diagnostics"))]
         let forced = options.reclaim || quiet.is_some();
         let begun = self.begin_compaction(options, quiet)?;

@@ -492,11 +492,10 @@ impl Core {
                 .map(|signal| signal.wait_for(|| self.usage_all().used < limit));
             if waited.is_none() || waited.is_some_and(|result| result.is_err()) {
                 // Maintenance can still run after a worker panic. A corrupt
-                // input cannot reclaim memory and must not leave a writer waiting.
-                if self.compact(options, &mut MergeWorkspace::new()).is_err() {
-                    let used = self.usage_all().used;
-                    return Err(UpdateError::MemoryLimit { used, limit });
-                }
+                // input cannot reclaim memory and must not leave a writer
+                // waiting; the writer learns what failed.
+                self.compact(options, &mut MergeWorkspace::new())
+                    .map_err(UpdateError::Compaction)?;
             }
             #[cfg(feature = "diagnostics")]
             drop((memory_waiting, waiting));
@@ -861,6 +860,25 @@ mod tests {
         let engine = start(core, limit);
         assert_eq!(engine.ks().put_seq(b"live", b"value"), Ok(2));
         assert_eq!(engine.engine_stats().runs, 0);
+    }
+
+    /// When the worker has panicked, a writer's own reclaiming compaction
+    /// that meets damaged input fails the write as corruption, not as a
+    /// memory limit, and uses no sequence number.
+    #[test]
+    fn a_failed_reclaim_after_a_worker_panic_reports_corruption() {
+        let core = fixture(0);
+        core.delete(b"deleted").unwrap();
+        core.begin_flush().unwrap().build().publish();
+        settle(&core);
+        let limit = core.stats().used;
+        core.panic_worker.store(true, Ordering::Relaxed);
+        core.fail_compaction.store(true, Ordering::SeqCst);
+        let engine = start(core, limit);
+        let last_seq = engine.engine_stats().last_seq;
+        let error = engine.ks().put(b"live", b"value").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
+        assert_eq!(engine.engine_stats().last_seq, last_seq);
     }
 
     #[test]

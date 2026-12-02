@@ -77,8 +77,8 @@ pub(crate) enum UpdateError {
     Stopped,
     /// The write-group leader panicked before completing this request.
     LeaderPanicked,
-    /// The writer's own compaction of a full level 0, after the background
-    /// worker failed or stopped, failed too.
+    /// The writer's own compaction of a full level 0 or under memory
+    /// pressure, after the background worker failed or stopped, failed too.
     Compaction(CompactionError),
 }
 
