@@ -1583,9 +1583,11 @@ impl Core {
                 }
                 continue;
             }
-            break has_active
-                .then(|| self.freeze_cohort(&mut parts, false, None).unwrap())
-                .unwrap_or_else(|| self.cohorts.current_epoch());
+            break if has_active {
+                self.freeze_cohort(&mut parts, false, None).unwrap()
+            } else {
+                self.cohorts.current_epoch()
+            };
         };
         if !self.cohorts.wait_released(target) {
             return Err(self.cohorts.failure().expect("worker failed"));
