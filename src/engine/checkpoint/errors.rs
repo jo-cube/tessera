@@ -23,6 +23,8 @@ pub(crate) enum CheckpointError {
         /// sync failed) and both were kept.
         committed: Option<Box<CheckpointReport>>,
     },
+    /// The committed checkpoint the new one would follow could not be read.
+    Previous(OpenError),
 }
 
 impl fmt::Display for CheckpointError {
@@ -46,6 +48,7 @@ impl fmt::Display for CheckpointError {
                     ""
                 }
             ),
+            Self::Previous(error) => write!(f, "checkpoint failed: {error}"),
         }
     }
 }

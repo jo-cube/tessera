@@ -1349,6 +1349,22 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A damaged `CURRENT` found by the next checkpoint is reported as
+    /// corruption, not as a failed filesystem operation, and nothing is written.
+    #[test]
+    fn a_damaged_current_fails_the_next_checkpoint_as_corruption() {
+        let dir = scratch("damaged-current");
+        let engine = Engine::in_memory(manual()).unwrap();
+        engine.ks().put(b"a", b"1").unwrap();
+        engine.checkpoint_to(&dir).unwrap();
+        fs::write(dir.join(CURRENT), b"not a CURRENT file").unwrap();
+        let error = engine.checkpoint_to(&dir).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
+        assert_eq!(error.path(), Some(dir.join(CURRENT).as_path()));
+        assert!(!checkpoint_dir(&dir, 2).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn metadata_commits_with_its_checkpoint_and_carries_forward() {
         let dir = scratch("metadata");

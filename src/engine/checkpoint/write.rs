@@ -558,7 +558,7 @@ impl Core {
                 path,
                 damage: Damage::Missing,
             }) if path == dir.join(CURRENT) => None,
-            Err(error) => return Err(io_error(dir)(io::Error::other(error))),
+            Err(error) => return Err(CheckpointError::Previous(error)),
         };
         let found = generations(dir)?;
         let generation = found

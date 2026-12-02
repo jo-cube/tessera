@@ -246,6 +246,7 @@ impl From<CheckpointError> for Error {
                 error.inner.committed = committed.is_some();
                 error
             }
+            CheckpointError::Previous(error) => Self::from(error),
         }
     }
 }
