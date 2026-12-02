@@ -1986,4 +1986,68 @@ mod tests {
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn explicit_flush_respects_reserved_checkpoint_slot() {
+        let dir = scratch("flush-respects-checkpoint-slot");
+        let engine = Arc::new(
+            Engine::in_memory(Options {
+                max_frozen_memtables: 1,
+                ..manual()
+            })
+            .unwrap(),
+        );
+        let pause = engine.core.cohorts.pause_worker();
+        engine.ks().put(b"a", b"base").unwrap();
+        drop(engine.core.begin_flush().unwrap());
+        engine.ks().put(b"b", b"checkpointed").unwrap();
+
+        let stolen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (flusher_tx, flusher_rx) = std::sync::mpsc::channel();
+        let hook_engine = Arc::clone(&engine);
+        let hook_stolen = Arc::clone(&stolen);
+        let hook_rounds = Arc::clone(&rounds);
+        let checkpoint_engine = Arc::clone(&engine);
+        let checkpoint_dir = dir.clone();
+
+        let checkpoint = std::thread::spawn(move || {
+            AT_FROZEN_LIMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if hook_rounds.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    let rot_before = hook_engine.core.cohorts.current_epoch();
+                    let waits_before = hook_engine.core.cohorts.waits.load(Ordering::SeqCst);
+                    let flush_engine = Arc::clone(&hook_engine);
+                    let handle = std::thread::spawn(move || flush_engine.flush());
+                    flusher_tx.send(handle).unwrap();
+                    crate::test_support::wait_until(|| {
+                        hook_engine.core.cohorts.current_epoch() > rot_before
+                            || hook_engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
+                    });
+                    if hook_engine.core.cohorts.current_epoch() > rot_before {
+                        hook_stolen.store(true, Ordering::SeqCst);
+                    }
+                }));
+            });
+            let report = checkpoint_engine.checkpoint_to(&checkpoint_dir);
+            AT_FROZEN_LIMIT.with(|hook| drop(hook.borrow_mut().take()));
+            report
+        });
+
+        let report = checkpoint.join().unwrap().unwrap();
+        drop(pause);
+        let flush_handle = flusher_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        flush_handle.join().unwrap().unwrap();
+        assert!(
+            !stolen.load(Ordering::SeqCst),
+            "explicit flush stole the reserved checkpoint slot"
+        );
+        assert_eq!(rounds.load(Ordering::SeqCst), 1);
+        assert!(report.last_seq >= 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

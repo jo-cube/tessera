@@ -704,3 +704,48 @@ fn rotation_during_quiet_tail_flush_re_signals_flusher_and_loses_nothing() {
     }
     engine.close().unwrap();
 }
+
+#[test]
+fn rotate_all_progresses_after_quiet_tail_flush_panic() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 4 << 10,
+        max_frozen_memtables: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    let signal = signal_for(&engine);
+
+    let quiet_val = vec![b'q'; 600];
+    ks.put(b"q1", &quiet_val).unwrap();
+    assert!(signal.lock().quiet.is_some());
+
+    *engine.core.before_flush_build.lock().unwrap() =
+        Some(Arc::new(|| panic!("injected quiet flush panic")));
+    advance_clock(signal, QUIET_PERIOD);
+    wait_for(signal, |progress| progress.status.panic.is_some());
+
+    // Fill active until rotation must free the frozen slot left behind by the
+    // panicked quiet tail flush.
+    let (done_tx, done_rx) = mpsc::channel();
+    let val = vec![b'w'; 1200];
+    std::thread::scope(|scope| {
+        let ks_ref = &ks;
+        let val_ref = &val;
+        scope.spawn(move || {
+            for i in 0..5u8 {
+                ks_ref.put(format!("k{i}").as_bytes(), val_ref).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(TEST_TIMEOUT).is_ok(),
+            "writer deadlocked in rotate_all after quiet tail flush panic"
+        );
+    });
+    assert_eq!(
+        ks.get(b"q1").unwrap().as_deref(),
+        Some(quiet_val.as_slice())
+    );
+    let _ = engine.close();
+}

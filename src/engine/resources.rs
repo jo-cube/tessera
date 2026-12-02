@@ -1216,4 +1216,152 @@ mod tests {
         });
         assert_eq!(ks.get(b"past-stop").unwrap().as_deref(), Some(&b"x"[..]));
     }
+
+    #[test]
+    fn admission_waits_for_published_tables_to_drop_after_flusher_panic() {
+        let core = Core::new(&Options {
+            memtable_size: 64 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Zstd,
+            ..Options::default()
+        });
+        core.put(b"p", b"1").unwrap();
+        drop(core.begin_flush().unwrap());
+        core.put(b"big", &[0u8; 48 << 10]).unwrap();
+        core.chunks.trim();
+        let limit = 512 << 10;
+        *core.before_flush_build.lock().unwrap() =
+            Some(Arc::new(|| panic!("injected flusher panic")));
+        let engine = start(core, limit);
+        crate::test_support::wait_until(|| engine.core.cohorts.failure().is_some());
+        engine.core.flush_synchronously_up_to(u64::MAX);
+        engine.core.chunks.trim();
+
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+
+        let ks = engine.ks();
+        let result = std::thread::scope(|scope| {
+            let engine_ref = &engine;
+            let publisher = scope.spawn(move || {
+                engine_ref.core.begin_flush().unwrap().build().publish();
+            });
+            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let ks_ref = &ks;
+            let waits_before = engine.core.cohorts.waits.load(Ordering::SeqCst);
+            let writer = scope.spawn(move || {
+                done_tx.send(ks_ref.put(b"after", b"ok")).unwrap();
+            });
+            let mut early = None;
+            crate::test_support::wait_until(|| {
+                if let Ok(res) = done_rx.try_recv() {
+                    early = Some(res);
+                    return true;
+                }
+                engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
+            });
+            release_tx.send(()).unwrap();
+            publisher.join().unwrap();
+            let res =
+                early.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            writer.join().unwrap();
+            res
+        });
+        assert!(
+            result.is_ok(),
+            "writer failed instead of waiting for published tables to drop: {result:?}"
+        );
+        assert_eq!(ks.get(b"after").unwrap().as_deref(), Some(&b"ok"[..]));
+        let _ = engine.close();
+    }
+
+    #[test]
+    fn admission_does_not_force_tiny_rotation_while_flush_in_flight() {
+        let core = Core::new(&Options {
+            memtable_size: 64 << 10,
+            max_frozen_memtables: 2,
+            target_run_len: 8 << 10,
+            compression: Compression::Zstd,
+            ..Options::default()
+        });
+        core.put(b"big", &[0u8; 48 << 10]).unwrap();
+        drop(core.begin_flush().unwrap());
+        core.put(b"tiny", b"1").unwrap();
+        core.chunks.trim();
+        let used_now = core.usage_all().used;
+        let limit = used_now - 1024;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        let engine = start(core, limit);
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let ks = engine.ks();
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let ks_ref = &ks;
+            let writer = scope.spawn(move || {
+                ks_ref.put(b"next", b"2").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            crate::test_support::wait_until(|| {
+                engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
+            });
+            release_tx.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            writer.join().unwrap();
+        });
+        assert_eq!(
+            engine.core.cohorts.current_epoch(),
+            1,
+            "admission waiter forced a tiny rotation while a flush was already in flight"
+        );
+        assert_eq!(ks.get(b"tiny").unwrap().as_deref(), Some(&b"1"[..]));
+        assert_eq!(ks.get(b"next").unwrap().as_deref(), Some(&b"2"[..]));
+        engine.close().unwrap();
+    }
+
+    #[test]
+    fn admission_reclaims_runs_before_rotating_a_tiny_active_table() {
+        let core = fixture(3);
+        core.put(b"tiny", b"1").unwrap();
+        core.chunks.trim();
+        let limit = core.usage_all().used - 1024;
+        let rotations_before = core.cohorts.current_epoch();
+        let engine = start(core, limit);
+        engine.ks().put(b"after", b"2").unwrap();
+        assert_eq!(
+            engine.core.cohorts.current_epoch(),
+            rotations_before,
+            "reclaimable runs should free space without rotating a tiny active table"
+        );
+        assert_eq!(
+            engine.ks().get(b"tiny").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            engine.ks().get(b"after").unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
+        engine.close().unwrap();
+    }
 }

@@ -377,3 +377,98 @@ impl Drop for WorkerPause<'_> {
         self.0.work_cv.notify_all();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn empty_cohort(q: &CohortQueue, slot: Option<SlotGuard<'_>>) -> u64 {
+        q.freeze(Box::new([]), BTreeMap::new(), false, slot)
+    }
+
+    #[test]
+    fn abandoned_claim_requeues_cohort_and_wakes_worker() {
+        let q = CohortQueue::new(1);
+        assert_eq!(empty_cohort(&q, None), 1);
+        let claim = q.claim(u64::MAX, false).expect("oldest frozen");
+        assert!(q.claim(u64::MAX, false).is_none());
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let q_ref = &q;
+            scope.spawn(move || {
+                tx.send(q_ref.wait_for_frozen()).unwrap();
+            });
+            drop(claim);
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        assert!(q.claim(u64::MAX, false).is_some());
+    }
+
+    #[test]
+    fn slot_guard_blocks_room_until_consumed_or_dropped() {
+        let q = CohortQueue::new(1);
+        let e1 = empty_cohort(&q, None);
+        let mut slot = None;
+        assert!(q.reserve_if_at_limit(&mut slot));
+        assert!(slot.is_some());
+        let (_cohort, release) = q.claim(e1, false).unwrap().publish();
+        drop(release);
+        // Queue is empty, yet the reserved checkpoint slot keeps `has_room()` false.
+        assert!(!q.has_room());
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let q_ref = &q;
+            scope.spawn(move || {
+                tx.send(q_ref.wait_room(None)).unwrap();
+            });
+            crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
+            assert!(rx.try_recv().is_err());
+            drop(slot);
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        assert!(q.has_room());
+    }
+
+    #[test]
+    fn wait_released_waits_for_published_tables_even_after_worker_failure() {
+        let q = CohortQueue::new(2);
+        let e1 = empty_cohort(&q, None);
+        let (_cohort, release) = q.claim(e1, false).unwrap().publish();
+        q.mark_failed(BackgroundError::Panicked("boom".into()));
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let q_ref = &q;
+            scope.spawn(move || {
+                tx.send(q_ref.wait_released(e1)).unwrap();
+            });
+            crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
+            assert!(rx.try_recv().is_err());
+            drop(release);
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+    }
+
+    #[test]
+    fn out_of_order_releases_advance_watermark_monotonically() {
+        let q = CohortQueue::new(2);
+        let e1 = empty_cohort(&q, None);
+        let e2 = empty_cohort(&q, None);
+        let (_c1, r1) = q.claim(e1, false).unwrap().publish();
+        let (_c2, r2) = q.claim(e2, false).unwrap().publish();
+        // Dropping r2 first leaves e1 unreleased, so wait_released(e2) still waits.
+        drop(r2);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let q_ref = &q;
+            scope.spawn(move || {
+                tx.send(q_ref.wait_released(e2)).unwrap();
+            });
+            crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
+            assert!(rx.try_recv().is_err());
+            drop(r1);
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+    }
+}
