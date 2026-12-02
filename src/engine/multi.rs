@@ -380,7 +380,7 @@ impl Core {
             self.reader_cache(cache_slot);
         }
         let cache = cache_slot.as_ref().unwrap();
-        let mut guard;
+        let taken;
         {
             let prefix = KeyPrefix::new(keyspace);
             multi.route_keys(keys, partition, self.partitions.len());
@@ -415,10 +415,9 @@ impl Core {
             if multi.unresolved == 0 {
                 return Ok(());
             }
-            guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
-            self.cached_directories(&mut guard);
+            taken = self.take_directories(cache);
         }
-        let Some(directory) = keyspaces::directory_of(&guard.as_ref().unwrap().1, keyspace) else {
+        let Some(directory) = keyspaces::directory_of(taken.directories(), keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
         let (prefix, generation) = (KeyPrefix::new(keyspace), directory.generation());

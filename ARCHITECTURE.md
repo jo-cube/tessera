@@ -142,7 +142,9 @@ one pass.
   greedy interval partitioning splits published runs into the fewest strictly
   disjoint key-range groups, ordered by descending `max_seq`. Each directory
   gets a unique process-wide `generation`. Per-reader `ReaderCache` slots cache
-  the shared `Directories` list and clear when runs retire.
+  the shared `Directories` list and clear when runs retire. A read moves the
+  list out of its slot while it decodes and puts it back only if still
+  current, so clearing never waits for a read.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe active and frozen memtables, then releases the
   lock and searches the keyspace's `RunDirectory` (at most one candidate per

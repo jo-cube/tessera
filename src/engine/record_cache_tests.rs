@@ -304,3 +304,29 @@ fn dropping_a_keyspace_frees_its_cached_records() {
     engine.reader().get(&kept, b"k").unwrap();
     assert_eq!(hits(&engine), kept_hits + 1);
 }
+
+/// A compaction's publication does not wait for a get that is reading the
+/// runs, and the get's reader, once idle, holds none of the replaced runs.
+#[test]
+fn publication_does_not_wait_for_a_reading_get() {
+    let engine = Engine::in_memory(cached()).unwrap();
+    let ks = engine.ks();
+    for value in [&b"old"[..], b"new"] {
+        ks.put(b"k", value).unwrap();
+        engine.flush().unwrap();
+    }
+    // The first miss is remembered, so the paused get's read is admitted.
+    let mut reader = engine.reader();
+    assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"new"[..]));
+    let (reached, release) = pause_before_record(&engine);
+    thread::scope(|scope| {
+        let paused = scope.spawn(|| reader.get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
+        reached.recv().unwrap();
+        *engine.core.before_record.lock().unwrap() = None;
+        compact_all(&engine);
+        release.send(()).unwrap();
+        assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));
+    });
+    assert!(!reader.has_cached_dirs());
+    assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+}

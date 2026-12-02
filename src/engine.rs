@@ -492,6 +492,41 @@ impl ReaderCache {
     }
 }
 
+/// A reader's directories, moved out of its [`ReaderCache`] for one read so
+/// that eviction never waits for a decode. Dropping it puts them back unless
+/// a publication replaced them meanwhile: one that evicted while they were
+/// out found the cache empty, and the version check, under the same lock,
+/// catches it.
+pub(in crate::engine) struct TakenDirectories<'a> {
+    core: &'a Core,
+    cache: &'a ReaderCache,
+    entry: Option<(u64, Directories)>,
+}
+
+impl TakenDirectories<'_> {
+    pub(in crate::engine) fn directories(&self) -> &Directories {
+        &self.entry.as_ref().expect("taken until dropped").1
+    }
+}
+
+impl Drop for TakenDirectories<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .cache
+            .cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|(version, _)| *version == self.core.dir_version())
+        {
+            *guard = self.entry.take();
+        }
+        // Stale directories, and the runs only they hold, drop after the lock.
+    }
+}
+
 /// Everything an engine shares with its background worker.
 struct Core {
     chunks: ChunkPool,
@@ -944,6 +979,24 @@ impl Core {
         }
     }
 
+    /// The current directories, taken out of `cache` for one read.
+    pub(in crate::engine) fn take_directories<'a>(
+        &'a self,
+        cache: &'a ReaderCache,
+    ) -> TakenDirectories<'a> {
+        let mut entry = cache
+            .cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.cached_directories(&mut entry);
+        TakenDirectories {
+            core: self,
+            cache,
+            entry,
+        }
+    }
+
     pub(super) fn cached_directories<'c>(
         &self,
         cache: &'c mut Option<(u64, Directories)>,
@@ -1333,10 +1386,8 @@ impl Core {
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
         // lookup, not for decoding.
-        let cache = self.reader_cache(cache_slot);
-        let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        let dirs = self.cached_directories(&mut guard);
-        let Some(directory) = keyspaces::directory_of(dirs, keyspace) else {
+        let taken = self.take_directories(self.reader_cache(cache_slot));
+        let Some(directory) = keyspaces::directory_of(taken.directories(), keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
         // The cache key, the keyspace prefix and `key`, stays in `value`
