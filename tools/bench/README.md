@@ -68,6 +68,8 @@ Repeat `--oplog` to run several workloads. Each is decompressed and hashed
 before measurement. A fixed FNV-1a hash of keyspace and key assigns every
 operation for a key to one writer; its complete history stays in file order.
 Different keys may run ahead independently, including across time windows.
+The decompressed log and operation queues stay in RAM; the oracle adds a
+final-state map. Provision memory for this input baseline as well as the store.
 Scale selects whole key histories by hash, rather than truncating the log.
 `TESSERA_BENCH_REPLAY_CYCLES` (default 1) repeats each writer's complete
 history without duplicating input in memory. This is a storage stress horizon:
@@ -89,6 +91,8 @@ the public minimum of 2 MiB. Refusals remain failed cells; limits never rise
 in response. Default cells use 1/4 writers, both partition and memory modes,
 and three replicates in alternating forward/reverse cell order. Calibration
 is excluded from replicate statistics. `--timeout` bounds each child (seconds).
+`TESSERA_BENCH_REPLAY_LIMIT` fixes the tight limit in bytes after calibration;
+use the same value on both sides when comparing builds at a fixed budget.
 The limit also affects the engine's automatic partition count; see the
 [engine options](../../docs/options.md). Compare both the rules and the limit.
 
@@ -115,6 +119,9 @@ writer waits, not total admission time or time spent in each admission state.
 Do not add overlapping waits or interpret lock acquisition time as hold time.
 `--delete-probe` separately fills a minimal admission budget with live data
 and records whether deleting an existing key succeeds at refusal.
+`results.csv` also exports non-calibration metrics in the regular A/B format,
+with the input hash in the dataset identity. With `ab.py`, pass replay
+`--reps 1` after `--` and let the outer harness interleave the replicates.
 
 `TESSERA_BENCH_OUT` names the output directory instead; it must not exist.
 

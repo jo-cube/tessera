@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Portable oplog staging and interleaved, process-isolated replay matrix."""
 import argparse
+import csv
 import hashlib
 import itertools
 import json
@@ -121,7 +122,8 @@ def main():
                     if calibration["status"] != "ok":
                         raise RuntimeError("unlimited calibration failed")
                     stored = int(calibration["metrics"]["stored"])
-                    limits[partition] = max(2 << 20, (3 * stored + 1) // 2)
+                    limits[partition] = int(os.environ.get("TESSERA_BENCH_REPLAY_LIMIT", max(2 << 20, (3 * stored + 1) // 2)))
+                    if limits[partition] < 2 << 20: raise ValueError("replay limit must be at least 2 MiB")
             (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
             cells = list(itertools.product(partitions, threads, memories))
             for rep in range(args.reps):
@@ -134,6 +136,15 @@ def main():
                                  0 if memory == "off" else limits[partition], scale,
                                  rules, args.oracle, args.timeout)
                     failures += result["status"] != "ok"
+                    with (out / "results.csv").open("a", newline="") as f:
+                        writer = csv.writer(f)
+                        if not f.tell():
+                            writer.writerow(["dataset", "engine", "case", "metric", "value"])
+                        rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
+                        for metric, value in result["metrics"].items():
+                            writer.writerow([f"{header['workload']}.{header['variant']}.{digest.hexdigest()[:16]}",
+                                             "tessera", f"replay_{partition}_t{thread}_{memory}",
+                                             rename.get(metric, metric), value])
     if args.delete_probe:
         with (out / "delete-probe.csv").open("w") as f:
             subprocess.run([str(binary), "delete-probe"], stdout=f, check=True, timeout=args.timeout)
