@@ -955,7 +955,7 @@ impl Levels {
                 return Plan::Tail { sources };
             }
             if gen_len > 0 {
-                return self.plan_generation_l0(gen_len);
+                return self.plan_generation_l0(gen_len, fit);
             }
             if let Some((level, _, _)) = self.due_deeper(self.base(fit, Some(end))) {
                 return self.plan_level(level, fit);
@@ -1078,8 +1078,9 @@ impl Levels {
     /// moves disjoint non-overlapping runs without rebuilding unless moving
     /// into the bottom level would retain sequence numbers, filters,
     /// tombstones or dead versions; otherwise merges with overlapping level-1
-    /// runs.
-    fn plan_generation_l0(&self, gen_len: usize) -> Plan {
+    /// runs (or adjacent bottom runs that fit one target run alongside a
+    /// disjoint bottom normalisation).
+    fn plan_generation_l0(&self, gen_len: usize, fit: &Fit) -> Plan {
         let sources = &self.levels[0][..gen_len];
         let below = &self.levels[1];
         if all_disjoint(sources, below) {
@@ -1096,10 +1097,37 @@ impl Levels {
             } else {
                 vec![Arc::clone(&sources[0])]
             };
+            let lo = sources.iter().map(min_of).min().unwrap();
+            let target = fit.target_run_len.max(1);
+            let mut logical: usize = sources.iter().map(|r| r.run.logical_len()).sum();
+            let mut dests: Vec<&SharedRun> = Vec::new();
+            let fits_with = |cand: &SharedRun, dests: &[&SharedRun]| -> bool {
+                let mut all: Vec<&SharedRun> =
+                    sources.iter().chain(dests.iter().copied()).collect();
+                all.push(cand);
+                let bytes: usize = all.iter().map(|r| bytes_of(r)).sum();
+                fit.fits(all.len(), bytes, workspace(&all))
+            };
+            if logical < target {
+                let pos = below.partition_point(|r| max_of(r) < lo);
+                if let Some(prev) = pos.checked_sub(1).and_then(|i| below.get(i))
+                    && logical.saturating_add(prev.run.logical_len()) <= target
+                    && fits_with(prev, &dests)
+                {
+                    logical += prev.run.logical_len();
+                    dests.push(prev);
+                }
+                if let Some(next) = below.get(pos)
+                    && logical.saturating_add(next.run.logical_len()) <= target
+                    && fits_with(next, &dests)
+                {
+                    dests.push(next);
+                }
+            }
             return Plan::Merge {
                 level: 0,
                 sources,
-                dests: Vec::new(),
+                dests: dests.into_iter().cloned().collect(),
                 below: Vec::new(),
             };
         }
@@ -1472,5 +1500,62 @@ mod generation_tests {
         let expected = ((target as u128 * stored as u128) / (logical as u128 * 2)) as usize;
         assert_eq!(est, expected.clamp(1, target));
         assert!(est > stored * 4, "est={est}, stored={stored}");
+    }
+
+    #[test]
+    fn level0_bottom_normalisation_absorbs_adjacent_bottom_runs_within_target() {
+        let make = |id: u128, start: u32, count: u32, seq: u64| -> SharedRun {
+            let mut builder = RunBuilder::new(Codec::None);
+            for i in start..start + count {
+                builder
+                    .add(&i.to_be_bytes(), seq, Value::Bytes(&[b'v'; 64]))
+                    .unwrap();
+            }
+            let r = builder.finish();
+            Arc::new(Published {
+                id,
+                largest_block: r.largest_block(),
+                run: r,
+                checkpoint_crc: OnceLock::new(),
+            })
+        };
+        let left = make(1, 0, 40, 0);
+        let right = make(2, 200, 40, 0);
+        let incoming = make(3, 100, 40, 5);
+        let per = incoming.run.logical_len();
+
+        // Target fits incoming + left (2 * per) but not all three (3 * per).
+        let fit = CompactionPolicy::default().fit(per * 2 + 16, 20);
+        let mut levels = Levels::recovered(
+            &[
+                (0, 0, Arc::clone(&incoming)),
+                (1, 0, Arc::clone(&left)),
+                (1, 0, Arc::clone(&right)),
+            ],
+            1,
+            10,
+        );
+        levels.prepare_cascade(&fit);
+        match levels.plan_generation_l0(1, &fit) {
+            Plan::Merge {
+                level,
+                sources,
+                dests,
+                ..
+            } => {
+                assert_eq!(level, 0);
+                assert_eq!(sources.len(), 1);
+                assert_eq!(dests.len(), 1);
+                assert!(Arc::ptr_eq(&dests[0], &left));
+            }
+            other => panic!("expected Merge absorbing left neighbour, got {other:?}"),
+        }
+
+        // Target too small to hold incoming + left absorbs neither.
+        let tight = CompactionPolicy::default().fit(per + 1, 20);
+        match levels.plan_generation_l0(1, &tight) {
+            Plan::Merge { dests, .. } => assert!(dests.is_empty()),
+            other => panic!("expected Merge with no dests, got {other:?}"),
+        }
     }
 }

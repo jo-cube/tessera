@@ -201,6 +201,9 @@ pub(super) struct CompactionJob<'e> {
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
+    /// Whether any level-0 source overlaps a destination run; disjoint
+    /// adjacent-bottom merges re-pack segments instead of copying forward.
+    pub(super) overlapping_dests: bool,
     /// Whether it is a step of a tail cascade.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) tail: bool,
@@ -289,7 +292,9 @@ impl<'e> CompactionJob<'e> {
     }
 
     /// Whether the merge copies settled bottom blocks forward: it merges
-    /// level 0 into the bottom level.
+    /// level 0 into overlapping bottom runs. Disjoint merges that absorb
+    /// adjacent under-full bottom runs re-pack their segments together so
+    /// small flushes do not accumulate per-flush dictionaries.
     pub(super) fn copy_forward(&self) -> bool {
         #[cfg(test)]
         if !self
@@ -299,7 +304,7 @@ impl<'e> CompactionJob<'e> {
         {
             return false;
         }
-        self.zero_seq && self.source_count > 0
+        self.zero_seq && self.source_count > 0 && self.overlapping_dests
     }
 
     /// The unselected runs that may contest erasing an output sequence,
@@ -408,7 +413,7 @@ impl<'e> CompactionJob<'e> {
         };
         #[cfg(feature = "diagnostics")]
         crate::run::copy_audit::set_bottom_inputs(
-            (crate::run::copy_audit::enabled() && self.zero_seq && self.source_count > 0)
+            (crate::run::copy_audit::enabled() && self.copy_forward())
                 .then(|| {
                     let state = self.engine.read_shared();
                     // A keyspace dropped since the job began is not audited.
