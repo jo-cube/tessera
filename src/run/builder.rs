@@ -67,6 +67,7 @@ pub struct RunBuilder {
     record_count: usize,
     reclaimable: bool,
     build_estimate: usize,
+    logical_len: usize,
     largest_block: usize,
     min_seq: u64,
     max_seq: u64,
@@ -159,6 +160,7 @@ impl RunBuilder {
             record_count: 0,
             reclaimable: false,
             build_estimate: 0,
+            logical_len: 0,
             largest_block: 0,
             min_seq: 0,
             max_seq: 0,
@@ -286,6 +288,9 @@ impl RunBuilder {
                 .saturating_mul(4)
                 .saturating_add(256),
         );
+        self.logical_len = self
+            .logical_len
+            .saturating_add(super::input_len(key, value));
         self.reclaimable |= value == Value::Tombstone || duplicate;
         self.open_settled &= seq == 0 && value != Value::Tombstone;
         self.last_seq = seq;
@@ -493,6 +498,11 @@ impl RunBuilder {
                 .saturating_mul(4)
                 .saturating_add(records.saturating_mul(256)),
         );
+        self.logical_len = self.logical_len.saturating_add(
+            frame
+                .decoded_len
+                .saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
+        );
         if let Some(open) = &mut self.open {
             open.raw += frame.decoded_len;
         }
@@ -630,6 +640,7 @@ impl RunBuilder {
             self.reclaimable,
             BlockSizes {
                 build_estimate: self.build_estimate,
+                logical_len: self.logical_len,
                 largest_block: self.largest_block,
                 settled: SettledCounts::from_blocks(&self.settled),
             },

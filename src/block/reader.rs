@@ -507,6 +507,8 @@ pub(crate) struct RecordWalk {
     pub(crate) reclaimable: bool,
     /// Logical output estimate for a run rebuilt with different block cuts.
     pub(crate) build_estimate: usize,
+    /// Total key and value payload bytes walked so far.
+    pub(crate) payload_bytes: usize,
     /// Whether every record of the last block walked has sequence 0 and a
     /// value.
     pub(crate) block_settled: bool,
@@ -574,11 +576,11 @@ impl RecordWalk {
                 Value::Bytes(bytes) => bytes.len(),
                 Value::Tombstone => 0,
             };
-            self.build_estimate = self.build_estimate.saturating_add(
-                (self.key.len() + value_bytes)
-                    .saturating_mul(4)
-                    .saturating_add(256),
-            );
+            let payload = self.key.len() + value_bytes;
+            self.payload_bytes = self.payload_bytes.saturating_add(payload);
+            self.build_estimate = self
+                .build_estimate
+                .saturating_add(payload.saturating_mul(4).saturating_add(256));
             self.seq = record.seq;
             self.min_seq = if self.record_count == 0 {
                 record.seq

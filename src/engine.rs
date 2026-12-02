@@ -1982,8 +1982,7 @@ impl Core {
                     single: true,
                     ..OutputCuts::default()
                 };
-                let inputs = runs.into_iter().collect();
-                (level, inputs, Dest::Level(level), cuts, None)
+                (level, runs, Dest::Level(level), cuts, None)
             }
         };
         let space = state.space_mut(keyspace);

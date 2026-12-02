@@ -1391,3 +1391,91 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
     assert_eq!(get(&engine, b"b"), None);
     assert_eq!(get(&engine, b"c"), Some(b"live-c".to_vec()));
 }
+
+#[test]
+fn fragmented_neighbours_coalesce_when_their_sum_fits_one_target_run() {
+    let target = 8 << 10;
+    let opts = || Options {
+        memtable_size: 1 << 20,
+        target_run_len: target,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    };
+    let build_clean = |pool: &crate::chunk::ChunkPool, id: u128, range: std::ops::Range<u64>| {
+        let mut builder = crate::run::RunBuilder::in_pool(crate::run::Codec::None, 1024, pool);
+        builder.limit_filter_build_bytes(0);
+        for i in range {
+            builder
+                .add(&key(i), 0, crate::block::Value::Bytes(&[b'v'; 80]))
+                .unwrap();
+        }
+        let run = builder.finish();
+        Arc::new(Published {
+            id,
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: std::sync::OnceLock::new(),
+        })
+    };
+
+    // Subcase A: [large (~5.5 KiB > target/2), small (~1.5 KiB)], sum ~7 KiB <= 8 KiB.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let r1 = build_clean(&engine.core.chunks, 1, 0..50); // ~5.4 KiB logical
+        let r2 = build_clean(&engine.core.chunks, 2, 50..64); // ~1.5 KiB logical
+        space.runs = vec![Arc::clone(&r1), Arc::clone(&r2)];
+        space.levels = Levels::recovered(&[(1, 0, r1), (1, 0, r2)], 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    let mut steps = Steps::default();
+    settle_with(&engine, CompactionPolicy::default(), &mut steps);
+    assert_eq!(
+        engine.engine_stats().runs,
+        1,
+        "large + small fitting one target run must coalesce: {steps:?}"
+    );
+    assert_eq!(scan(&engine.snapshot()).len(), 64);
+
+    // Subcase B: six tiny adjacent runs in a small keyspace (< target_run_len total)
+    // coalesce into one run in a single neighbour step.
+    let engine = Engine::in_memory(opts()).unwrap();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        let runs: Vec<_> = (0..6u64)
+            .map(|g| build_clean(&engine.core.chunks, g as u128 + 1, g * 8..(g + 1) * 8))
+            .collect();
+        let layout: Vec<_> = runs.iter().map(|r| (1, 0, Arc::clone(r))).collect();
+        space.runs = runs;
+        space.levels = Levels::recovered(&layout, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+    }
+    let mut steps = Steps::default();
+    settle_with(&engine, CompactionPolicy::default(), &mut steps);
+    assert_eq!(
+        engine.engine_stats().runs,
+        1,
+        "six small neighbours fitting one target run must coalesce: {steps:?}"
+    );
+    assert_eq!(
+        steps.kinds.get("Neighbours").copied().unwrap_or(0),
+        1,
+        "contiguous small neighbours fitting one target run should coalesce in one step: {steps:?}"
+    );
+    assert_eq!(scan(&engine.snapshot()).len(), 48);
+}

@@ -152,6 +152,9 @@ struct RunBacking<B> {
     /// The decoded length of the largest block, recorded when the run was
     /// built or validated.
     largest_block: usize,
+    /// Logical record bytes (keys, values and per-record input overhead),
+    /// matching the metric run builders cut against `target_run_len`.
+    logical_len: usize,
     /// Which blocks are settled, recorded when the run was built or
     /// validated; `None` if none is.
     settled: Option<SettledCounts>,
@@ -222,6 +225,7 @@ impl RunLayout {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BlockSizes {
     pub build_estimate: usize,
+    pub logical_len: usize,
     pub largest_block: usize,
     pub settled: Option<SettledCounts>,
 }
@@ -284,6 +288,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: None,
                 bounds,
                 largest_block: sizes.largest_block,
+                logical_len: sizes.logical_len,
                 settled: sizes.settled,
             }),
             slice: None,
@@ -313,6 +318,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: filter.map(Box::new),
                 bounds,
                 largest_block: sizes.largest_block,
+                logical_len: sizes.logical_len,
                 settled: sizes.settled,
             }),
             slice: None,
@@ -338,6 +344,12 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// reader of this run must hold for one block. Reads nothing.
     pub(crate) fn largest_block(&self) -> usize {
         self.backing.largest_block
+    }
+
+    /// Logical record bytes of the physical run (keys, values and per-record
+    /// input overhead), matching the length runs are cut against.
+    pub(crate) fn logical_len(&self) -> usize {
+        self.backing.logical_len
     }
 
     pub(crate) fn reclaimable(&self) -> bool {
@@ -418,6 +430,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: self.backing.filter.clone(),
                 bounds: self.backing.bounds.clone(),
                 largest_block: self.backing.largest_block,
+                logical_len: self.backing.logical_len,
                 settled: self.backing.settled.clone(),
             }),
             slice: self.slice.clone(),
@@ -2159,6 +2172,10 @@ fn validate(
         max: walk.max_seq,
     };
     sizes.build_estimate = walk.build_estimate;
+    sizes.logical_len = walk.payload_bytes.saturating_add(
+        walk.record_count
+            .saturating_mul(super::RECORD_INPUT_OVERHEAD),
+    );
     sizes.settled = SettledCounts::from_blocks(&settled);
     Ok((seqs, walk.reclaimable, sizes))
 }

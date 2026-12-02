@@ -49,8 +49,8 @@ pub(super) enum Plan {
         /// job's range, at which outputs are cut to bound their next job.
         below: Vec<Vec<u8>>,
     },
-    /// Merge two adjacent small runs of `level` into one.
-    Neighbours { level: usize, runs: [SharedRun; 2] },
+    /// Merge adjacent small runs of `level` whose sum fits one target run.
+    Neighbours { level: usize, runs: Vec<SharedRun> },
     /// Rewrite an isolated run to discard its tombstones or old versions.
     Clean { level: usize, run: SharedRun },
 }
@@ -799,6 +799,30 @@ impl Levels {
         }
     }
 
+    /// Full-run stored estimate for `level` using only flushes already folded
+    /// into past cascades, ignoring uncommitted level-0 arrivals.
+    fn committed_level_segment(&self, level: usize, fit: &Fit) -> usize {
+        let target = fit.target_run_len.max(1);
+        if let Some(&(logical, stored)) = self.merged.get(level)
+            && level > 0
+            && logical >= target as u64
+        {
+            let scaled = target as u128 * stored as u128 / logical as u128;
+            return (scaled as usize).clamp(1, target);
+        }
+        if self.flushed_logical >= target as u64 {
+            let scaled =
+                target as u128 * self.flushed_stored as u128 / self.flushed_logical as u128;
+            return (scaled as usize).clamp(1, target);
+        }
+        self.levels[1..]
+            .iter()
+            .filter_map(|runs| runs.iter().map(bytes_of).max())
+            .max()
+            .unwrap_or(target)
+            .clamp(1, target)
+    }
+
     /// Level 1's least target: [`BASE_SEGMENTS`] of its full runs.
     fn base(&self, fit: &Fit, cutoff: Option<u64>) -> usize {
         BASE_SEGMENTS.saturating_mul(self.level_segment(1, fit, cutoff))
@@ -868,7 +892,7 @@ impl Levels {
                 let base = self.base(fit, Some(end));
                 self.due_deeper(base).is_none()
                     && self.plan_clean_bottom().is_none()
-                    && self.plan_neighbours(fit, Some(end)).is_none()
+                    && self.plan_neighbours(fit, Some(end), false).is_none()
             } else {
                 false
             };
@@ -933,9 +957,14 @@ impl Levels {
             if let Some(plan) = self.plan_clean_bottom() {
                 return plan;
             }
-            return self.plan_neighbours(fit, Some(end)).unwrap_or(Plan::Idle);
+            return self
+                .plan_neighbours(fit, Some(end), false)
+                .unwrap_or(Plan::Idle);
         }
-        self.plan_clean_bottom().unwrap_or(Plan::Idle)
+        if let Some(plan) = self.plan_clean_bottom() {
+            return plan;
+        }
+        self.plan_neighbours(fit, None, true).unwrap_or(Plan::Idle)
     }
 
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
@@ -956,11 +985,15 @@ impl Levels {
                 return Some(Score::new(1, clean, 1));
             }
             return self
-                .plan_neighbours(fit, Some(end))
+                .plan_neighbours(fit, Some(end), false)
                 .map(|_| Score::new(0, 1, 1));
         }
         let clean = self.unnormalised_bottom_bytes();
-        (clean > 0).then(|| Score::new(1, clean, 1))
+        if clean > 0 {
+            return Some(Score::new(1, clean, 1));
+        }
+        self.plan_neighbours(fit, None, true)
+            .map(|_| Score::new(0, 1, 1))
     }
 
     /// Whether `run` in the bottom level is contested by any overlapping run
@@ -1092,7 +1125,7 @@ impl Levels {
         if self.has_level0() {
             return self.plan_level(0, &eager);
         }
-        if let Some(plan) = self.plan_neighbours(&eager, None) {
+        if let Some(plan) = self.plan_neighbours(&eager, None, false) {
             return plan;
         }
         let last = self.levels.len() - 1;
@@ -1207,33 +1240,60 @@ impl Levels {
         }
     }
 
-    /// Two adjacent runs of a level below 0, both under half a full run of
-    /// that level, whose merged range overlaps at most `ratio` full runs'
-    /// bytes below.
-    fn plan_neighbours(&self, fit: &Fit, cutoff: Option<u64>) -> Option<Plan> {
+    /// Adjacent runs of a level below 0 whose combined logical length fits
+    /// within one target run (and, above the bottom, whose merged range
+    /// overlaps at most `ratio` full runs' bytes below).
+    fn plan_neighbours(&self, fit: &Fit, cutoff: Option<u64>, committed: bool) -> Option<Plan> {
         let last = self.levels.len() - 1;
+        let target = fit.target_run_len.max(1);
         for level in 1..=last {
-            let small = self.level_segment(level, fit, cutoff) / 2;
             let here = &self.levels[level];
-            for pair in here.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if bytes_of(a) >= small || bytes_of(b) >= small {
+            if here.len() < 2 {
+                continue;
+            }
+            let below_limit = (level < last).then(|| {
+                let seg = if committed {
+                    self.committed_level_segment(level + 1, fit)
+                } else {
+                    self.level_segment(level + 1, fit, cutoff)
+                };
+                self.ratio.saturating_mul(seg)
+            });
+            let bounded = |first: &SharedRun, last_run: &SharedRun| -> bool {
+                let Some(limit) = below_limit else {
+                    return true;
+                };
+                let below = &self.levels[level + 1];
+                let range = overlapping(below, min_of(first), max_of(last_run));
+                below[range].iter().map(bytes_of).sum::<usize>() <= limit
+            };
+            for start in 0..here.len() - 1 {
+                let (a, b) = (&here[start], &here[start + 1]);
+                let mut logical = a.run.logical_len().saturating_add(b.run.logical_len());
+                if logical > target || !bounded(a, b) {
                     continue;
                 }
-                let bounded = level == last || {
-                    let below = &self.levels[level + 1];
-                    let range = overlapping(below, min_of(a), max_of(b));
-                    below[range].iter().map(bytes_of).sum::<usize>()
-                        <= self
-                            .ratio
-                            .saturating_mul(self.level_segment(level + 1, fit, cutoff))
-                };
-                if bounded {
-                    return Some(Plan::Neighbours {
-                        level,
-                        runs: [Arc::clone(a), Arc::clone(b)],
-                    });
+                let mut group = vec![a, b];
+                let mut bytes = bytes_of(a).saturating_add(bytes_of(b));
+                for next in &here[start + 2..] {
+                    let next_logical = logical.saturating_add(next.run.logical_len());
+                    let next_bytes = bytes.saturating_add(bytes_of(next));
+                    if next_logical > target || !bounded(a, next) {
+                        break;
+                    }
+                    group.push(next);
+                    if fit.fits(group.len(), next_bytes, workspace(&group)) {
+                        logical = next_logical;
+                        bytes = next_bytes;
+                    } else {
+                        group.pop();
+                        break;
+                    }
                 }
+                return Some(Plan::Neighbours {
+                    level,
+                    runs: group.into_iter().cloned().collect(),
+                });
             }
         }
         None
