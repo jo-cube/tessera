@@ -91,13 +91,14 @@ impl Shared {
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         self.core.cohorts.stop();
+        if let Some(signal) = &self.core.background {
+            signal.stop();
+        }
         if let Some(handle) = workers.flush.take() {
             let _ = handle.join();
         }
         let flush_error = self.core.cohorts.failure();
         if let Some(handle) = workers.compaction.take() {
-            let signal = self.core.background.as_ref().expect(WORKER);
-            signal.stop();
             // The thread catches its own panics, so joining cannot fail.
             let _ = handle.join();
         }
@@ -1106,7 +1107,7 @@ mod close_tests {
         }));
         {
             let mut parts = engine.core.write_all_partitions();
-            engine.core.freeze_cohort(&mut parts, false, None);
+            engine.core.freeze_cohort(&mut parts, false, None, false);
         }
         flush_started_rx.recv().unwrap();
 

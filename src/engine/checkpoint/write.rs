@@ -257,7 +257,7 @@ impl Core {
                 _live: Arc::clone(&self.snapshots),
             };
             if has_active {
-                self.freeze_cohort(&mut parts, false, slot.take());
+                self.freeze_cohort(&mut parts, false, slot.take(), false);
             } else {
                 drop(slot.take());
             }

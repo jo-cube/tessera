@@ -177,15 +177,17 @@ impl CohortQueue {
         true
     }
 
-    /// Freezes tables into a new cohort, consuming any checkpoint `slot`, and
-    /// wakes the flush worker.
+    /// Freezes tables into a new cohort, consuming any checkpoint `slot`. When
+    /// `claim_now` is true and the queue is empty, claims it immediately in
+    /// `Building`; otherwise wakes the flush worker if oldest is `Frozen`.
     pub(super) fn freeze(
         &self,
         tables: Box<[Option<Arc<FrozenMemtable>>]>,
         accepted: BTreeMap<u32, usize>,
         timing: bool,
         mut slot: Option<SlotGuard<'_>>,
-    ) -> u64 {
+        claim_now: bool,
+    ) -> (u64, Option<FlushClaim<'_>>) {
         let charged = tables
             .iter()
             .flatten()
@@ -200,19 +202,24 @@ impl CohortQueue {
         s.timing_rotations += u64::from(timing);
         let epoch = s.frozen_epoch;
         s.frozen_charged = s.frozen_charged.saturating_add(charged);
-        let cohort = Cohort {
+        let cohort = Arc::new(Cohort {
             epoch,
             tables,
             accepted,
             charged,
             timing,
-        };
-        s.entries.push_back((Arc::new(cohort), false));
+        });
+        let claimed = claim_now && s.entries.is_empty();
+        let claim = claimed.then(|| FlushClaim(self, Some(Arc::clone(&cohort))));
+        s.entries.push_back((cohort, claimed));
         self.sync_visible(&mut s);
+        let wake_work = s.entries.front().is_some_and(|(_, b)| !*b);
         drop(s);
-        self.work_cv.notify_one();
+        if wake_work {
+            self.work_cv.notify_one();
+        }
         self.room_cv.notify_all();
-        epoch
+        (epoch, claim)
     }
 
     /// Blocks the flush worker until the oldest cohort is `Frozen` or stopped.
@@ -269,15 +276,16 @@ impl CohortQueue {
         })
     }
 
-    /// Returns `(frozen_charged, frozen_epoch, oldest_frozen, pending_release)`.
-    pub(super) fn admission_state(&self) -> (usize, u64, Option<u64>, Option<u64>) {
+    /// Returns `(frozen_charged, frozen_epoch, pending_cohort)` where
+    /// `pending_cohort` is the oldest queued cohort or an unreleased published one.
+    pub(super) fn admission_state(&self) -> (usize, u64, Option<u64>) {
         let s = self.lock();
-        (
-            s.frozen_charged,
-            s.frozen_epoch,
-            s.entries.front().map(|(c, _)| c.epoch),
-            (!s.in_release.is_empty()).then_some(s.published_epoch),
-        )
+        let pending = s
+            .entries
+            .front()
+            .map(|(c, _)| c.epoch)
+            .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch));
+        (s.frozen_charged, s.frozen_epoch, pending)
     }
 
     pub(super) fn stop(&self) {
@@ -385,7 +393,8 @@ mod tests {
     use std::time::Duration;
 
     fn empty_cohort(q: &CohortQueue, slot: Option<SlotGuard<'_>>) -> u64 {
-        q.freeze(Box::new([]), BTreeMap::new(), false, slot)
+        q.freeze(Box::new([]), BTreeMap::new(), false, slot, false)
+            .0
     }
 
     #[test]

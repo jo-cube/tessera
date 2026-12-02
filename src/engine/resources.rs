@@ -415,13 +415,12 @@ impl Core {
                     hook();
                 }
             }
-            let (usage, active_charged, epoch, oldest_frozen, pending_release) = {
+            let (usage, active_charged, epoch, pending_cohort) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
                 // Sample cohort state first: cleanup can release retired tables
                 // without taking `shared`, invalidating an earlier usage sample.
-                let (frozen_charged, epoch, oldest_frozen, pending_release) =
-                    self.cohorts.admission_state();
+                let (frozen_charged, epoch, pending_cohort) = self.cohorts.admission_state();
                 let active_charged = parts.iter().fold(0usize, |sum, part| {
                     sum.saturating_add(part.active.memory().charged)
                 });
@@ -432,8 +431,7 @@ impl Core {
                     ),
                     active_charged,
                     epoch,
-                    oldest_frozen,
-                    pending_release,
+                    pending_cohort,
                 )
             };
             // Cleanup can return chunks to the free reserve after the trim
@@ -447,20 +445,10 @@ impl Core {
                 }
                 return Ok(());
             }
-            if let Some(target) = oldest_frozen {
+            if let Some(target) = pending_cohort {
                 #[cfg(feature = "diagnostics")]
-                let _waiting = self.resources.waiting();
-                #[cfg(feature = "diagnostics")]
-                let _flush = self.resources.flush_waiting();
+                let (_waiting, _flush) = (self.resources.waiting(), self.resources.flush_waiting());
                 self.wait_for_cohort(target);
-                continue;
-            }
-            if let Some(published) = pending_release {
-                #[cfg(feature = "diagnostics")]
-                let _waiting = self.resources.waiting();
-                #[cfg(feature = "diagnostics")]
-                let _flush = self.resources.flush_waiting();
-                let _ = self.cohorts.wait_released(published);
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
@@ -480,13 +468,6 @@ impl Core {
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle));
             if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
                 self.rotate_all(Some(epoch), 0, true, true);
-                if let Some(target) = self.cohorts.admission_state().2 {
-                    #[cfg(feature = "diagnostics")]
-                    let _waiting = self.resources.waiting();
-                    #[cfg(feature = "diagnostics")]
-                    let _flush = self.resources.flush_waiting();
-                    self.wait_for_cohort(target);
-                }
                 continue;
             }
             if reclaim_idle {

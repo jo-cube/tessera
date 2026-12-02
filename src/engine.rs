@@ -1169,7 +1169,7 @@ impl Core {
             }
             let timing =
                 timing || seen.is_none() || parts.iter_mut().any(|p| p.active.has_shared_storage());
-            self.freeze_cohort(&mut parts, timing, None);
+            self.freeze_cohort(&mut parts, timing, None, false);
             return;
         }
     }
@@ -1306,7 +1306,8 @@ impl Core {
         parts: &mut [PartWriteGuard<'_>],
         timing: bool,
         slot: Option<cohorts::SlotGuard<'_>>,
-    ) -> Option<u64> {
+        claim_now: bool,
+    ) -> Option<(u64, Option<cohorts::FlushClaim<'_>>)> {
         let mut tables: Vec<Option<Arc<FrozenMemtable>>> = Vec::with_capacity(parts.len());
         let mut accepted: BTreeMap<u32, usize> = BTreeMap::new();
         let mut any = false;
@@ -1331,9 +1332,9 @@ impl Core {
         }
         // Push the cohort before zeroing per-partition mirrors so lock-free
         // admission never under-counts during the swap.
-        let epoch = self
-            .cohorts
-            .freeze(tables.into_boxed_slice(), accepted, timing, slot);
+        let frozen =
+            self.cohorts
+                .freeze(tables.into_boxed_slice(), accepted, timing, slot, claim_now);
         for (p, part) in parts.iter().enumerate() {
             if self.partitions[p].memtable_charged.load(Ordering::Relaxed) != 0 {
                 self.sync_memtable_charged(p, part);
@@ -1341,7 +1342,7 @@ impl Core {
         }
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
-        Some(epoch)
+        Some(frozen)
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
@@ -1584,7 +1585,9 @@ impl Core {
                 continue;
             }
             break if has_active {
-                self.freeze_cohort(&mut parts, false, None).unwrap()
+                self.freeze_cohort(&mut parts, false, None, false)
+                    .unwrap()
+                    .0
             } else {
                 self.cohorts.current_epoch()
             };
@@ -1604,8 +1607,10 @@ impl Core {
         let serial = self.serialize_flush();
         self.wait_for_level0_unlocked().unwrap();
         let mut parts = self.write_all_partitions();
-        self.freeze_cohort(&mut parts, false, None);
-        let claim = self.cohorts.claim(u64::MAX, false)?;
+        let claim = self
+            .freeze_cohort(&mut parts, false, None, true)
+            .and_then(|(_, claim)| claim)
+            .or_else(|| self.cohorts.claim(u64::MAX, false))?;
         let shared = self.read_shared();
         let job = FlushJob::new(self, serial, claim, &shared, false);
         drop(shared);
@@ -1681,11 +1686,8 @@ impl Core {
         if !self.cohorts.has_room() {
             return None;
         }
-        self.freeze_cohort(&mut parts, true, None)?;
-        let claim = self
-            .cohorts
-            .claim(u64::MAX, false)
-            .expect("just froze quiet tail");
+        let (_, claim) = self.freeze_cohort(&mut parts, true, None, true)?;
+        let claim = claim.expect("just froze quiet tail");
         let job = FlushJob::new(self, serial, claim, &shared, true);
         drop((shared, parts));
         #[cfg(test)]
