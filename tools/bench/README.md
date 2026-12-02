@@ -69,6 +69,12 @@ before measurement. A fixed FNV-1a hash of keyspace and key assigns every
 operation for a key to one writer; its complete history stays in file order.
 Different keys may run ahead independently, including across time windows.
 Scale selects whole key histories by hash, rather than truncating the log.
+`TESSERA_BENCH_REPLAY_CYCLES` (default 1) repeats each writer's complete
+history without duplicating input in memory. This is a storage stress horizon:
+timestamps wrap, and keys can advance across cycles independently. Since
+read-then-put uses the supplied value, the final oracle stays the same.
+Use single-cycle results for source-log replay and label repeated horizons
+separately when investigating whether run growth and memory flatten.
 `--oracle` builds a sequential reference before timing, then checks every
 written/deleted key and the total live-key count after draining.
 

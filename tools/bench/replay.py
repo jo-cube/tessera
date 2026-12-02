@@ -66,7 +66,8 @@ def main():
     memories = args.memory.split(",")
     partitions = args.partition.split(",")
     scale = int(os.environ.get("TESSERA_BENCH_SCALE", "1"))
-    if min(threads) < 1 or scale < 1 or args.reps < 1 or args.timeout <= 0:
+    cycles = int(os.environ.get("TESSERA_BENCH_REPLAY_CYCLES", "1"))
+    if min(threads) < 1 or min(scale, cycles) < 1 or args.reps < 1 or args.timeout <= 0:
         parser.error("threads, scale, reps and timeout must be positive")
     if set(memories) - {"off", "tight"} or set(partitions) - {"plain", "partitioned"}:
         parser.error("memory is off,tight; partition is plain,partitioned")
@@ -78,7 +79,7 @@ def main():
     rule_map = json.loads(args.rules.read_text()) if args.rules else {}
     (out / "environment.json").write_text(json.dumps(dict(
         commit=sha, dirty=bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])),
-        cores=os.cpu_count(), threads=threads, scale=scale, reps=args.reps,
+        cores=os.cpu_count(), threads=threads, scale=scale, cycles=cycles, reps=args.reps,
         toolchain=subprocess.check_output(["rustc", "--version"], text=True).strip(),
         heap="requested Rust allocations; excludes native Zstd and allocator metadata",
         latency="all write operations including RMW get; stall and write_wall exclude get",

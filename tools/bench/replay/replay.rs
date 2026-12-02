@@ -119,6 +119,11 @@ pub fn run() {
     let scale: u64 = args[4].parse().unwrap();
     assert!(scale > 0);
     let check = args[5] == "1";
+    let cycles: usize = std::env::var("TESSERA_BENCH_REPLAY_CYCLES")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    assert!(cycles > 0);
     let specs: Vec<_> = args[6..]
         .iter()
         .map(|s| s.split_once('=').unwrap())
@@ -168,7 +173,8 @@ pub fn run() {
                 let mut reader = engine.reader();
                 ready.wait();
                 go.wait();
-                for (i, &op) in queue.iter().enumerate() {
+                let count = queue.len().checked_mul(cycles).unwrap();
+                for (i, &op) in queue.iter().cycle().take(count).enumerate() {
                     let (key, value) = op.slices(data);
                     let ks = &spaces[usize::from(op.ks)];
                     let began = Instant::now();
@@ -197,7 +203,7 @@ pub fn run() {
                         progress[id].0.store((i + 1) as u64, Relaxed);
                     }
                 }
-                progress[id].0.store(queue.len() as u64, Relaxed);
+                progress[id].0.store(count as u64, Relaxed);
                 Ok(())
             }));
         }
