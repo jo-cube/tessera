@@ -51,7 +51,7 @@ fn drain_group(
         ready.recv().unwrap();
         release.send(()).unwrap();
     }
-    let _ = core.cohorts.wait_released(to, &core.flush_waits);
+    let _ = core.cohorts.wait_released(to);
 }
 
 fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
@@ -220,10 +220,7 @@ fn timing_determined_rotations_are_flagged() {
     assert!(engine.core.flush_quiet_tail(activity).is_some());
     ks.put(b"key", b"pressure").unwrap();
     engine.core.rotate_all(None, 0, true, true);
-    let _ = engine
-        .core
-        .cohorts
-        .wait_released(2, &engine.core.flush_waits);
+    let _ = engine.core.cohorts.wait_released(2);
     ks.delete(b"key").unwrap();
     engine.flush().unwrap();
     let shared = engine.core.read_shared();
@@ -369,7 +366,7 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
             let writer = scope.spawn(|| engine.write(&batch).unwrap());
             if delayed {
                 crate::test_support::wait_until(|| {
-                    engine.core.flush_waits.load(Ordering::SeqCst) > 0
+                    engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
                 });
                 assert_eq!(engine.core.current_seq(), pending + 1);
                 drain_group(&engine.core, &ready_rx, &release_tx, 0, pending);
@@ -439,7 +436,7 @@ fn ingestion_drains_cohorts_outside_its_partitions() {
     batch.put(&ks, &ingested, &[2; 300]);
     std::thread::scope(|scope| {
         let ingest = scope.spawn(|| engine.write_seq(&batch).unwrap());
-        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
+        crate::test_support::wait_until(|| engine.core.cohorts.waits.load(Ordering::SeqCst) > 0);
         let later = ks.put_seq(&earlier, b"later").unwrap();
         release_tx.send(()).unwrap();
         assert!(later < ingest.join().unwrap());
@@ -545,10 +542,10 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                         writes
                     }));
                 }
-                let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+                let waits = engine.core.cohorts.waits.load(Ordering::SeqCst);
                 let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
                 crate::test_support::wait_until(|| {
-                    engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                    engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
                 });
                 start.wait();
                 // This write completes while an accepted cohort is still held.
@@ -569,7 +566,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                     engine
                         .core
                         .cohorts
-                        .visible_snapshot()
+                        .visible()
                         .iter()
                         .any(|cohort| cohort.epoch > accepted)
                 );

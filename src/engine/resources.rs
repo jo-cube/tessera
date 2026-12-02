@@ -415,22 +415,24 @@ impl Core {
                     hook();
                 }
             }
-            let (usage, any_active, snap) = {
+            let (usage, any_active, oldest_frozen, pending_release) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
                 // Sample cohort state first: cleanup can release retired tables
                 // without taking `shared`, invalidating an earlier usage sample.
-                let snap = self.cohorts.admission_snapshot();
+                let (frozen_charged, oldest_frozen, pending_release) =
+                    self.cohorts.admission_state();
                 let active_charged = parts.iter().fold(0usize, |sum, part| {
                     sum.saturating_add(part.active.memory().charged)
                 });
                 (
                     self.usage_with_memtables(
-                        active_charged.saturating_add(snap.frozen_charged),
+                        active_charged.saturating_add(frozen_charged),
                         &shared,
                     ),
                     active_charged > 0,
-                    snap,
+                    oldest_frozen,
+                    pending_release,
                 )
             };
             // Cleanup can return chunks to the free reserve after the trim
@@ -447,28 +449,24 @@ impl Core {
             if any_active {
                 self.rotate_all(None, 0, true, true);
             }
-            if let Some(target) = snap.oldest_frozen_epoch.or_else(|| {
+            if let Some(target) = oldest_frozen.or_else(|| {
                 any_active
-                    .then(|| self.cohorts.admission_snapshot().oldest_frozen_epoch)
+                    .then(|| self.cohorts.admission_state().1)
                     .flatten()
             }) {
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                self.wait_for_cohort_release_or_sync(target);
+                self.wait_for_cohort(target);
                 continue;
             }
-            if let Some(published) = snap.pending_release_epoch {
+            if let Some(published) = pending_release {
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                let _ = self.cohorts.wait_released(
-                    published,
-                    #[cfg(test)]
-                    &self.flush_waits,
-                );
+                let _ = self.cohorts.wait_released(published);
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
@@ -1131,7 +1129,7 @@ mod tests {
             let stats = engine.engine_stats();
             assert_eq!(stats.frozen_tables, 0);
             assert!(stats.retained_bytes > 0 && stats.used >= limit);
-            let before = engine.core.flush_waits.load(Ordering::SeqCst);
+            let before = engine.core.cohorts.waits.load(Ordering::SeqCst);
             let (tx, rx) = mpsc::channel();
             let engine_ref = &engine;
             let writer = scope.spawn(move || {
@@ -1141,7 +1139,7 @@ mod tests {
             let mut returned = None;
             crate::test_support::wait_until(|| {
                 returned = rx.try_recv().ok();
-                returned.is_some() || engine.core.flush_waits.load(Ordering::SeqCst) > before
+                returned.is_some() || engine.core.cohorts.waits.load(Ordering::SeqCst) > before
             });
             let waited = returned.is_none();
             release.send(()).unwrap();
@@ -1194,7 +1192,9 @@ mod tests {
                 tx.send(ks.put_seq(b"past-stop", b"x")).unwrap();
             });
             build_rx.recv().unwrap();
-            crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
+            crate::test_support::wait_until(|| {
+                engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
+            });
             resume.send(()).unwrap();
             crate::test_support::wait_until(|| {
                 assert!(

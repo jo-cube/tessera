@@ -1052,7 +1052,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
         put_next(&ks);
     }
     started.wait();
-    assert_eq!(engine.core.cohorts.frozen_count(), 1);
+    assert_eq!(engine.core.cohorts.visible().len(), 1);
     assert!(
         engine.engine_stats().frozen_tables > 1,
         "cohort 1 should freeze multiple partitions together"
@@ -1063,7 +1063,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     while engine.core.cohorts.current_epoch() < 2 {
         put_next(&ks);
     }
-    assert_eq!(engine.core.cohorts.frozen_count(), 2);
+    assert_eq!(engine.core.cohorts.visible().len(), 2);
     assert!(engine.engine_stats().frozen_tables >= 4);
 
     // Spawn a writer that writes enough records to require cohort 3 and must block.
@@ -1082,8 +1082,8 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
             }
             done_tx.send(()).unwrap();
         });
-        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) >= 1);
-        assert_eq!(engine.core.cohorts.frozen_count(), 2);
+        crate::test_support::wait_until(|| engine.core.cohorts.waits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(engine.core.cohorts.visible().len(), 2);
         assert!(done_rx.try_recv().is_err());
 
         resume.wait();
@@ -1093,7 +1093,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     next_id += 20;
 
     engine.flush().unwrap();
-    assert_eq!(engine.core.cohorts.frozen_count(), 0);
+    assert_eq!(engine.core.cohorts.visible().len(), 0);
     assert_eq!(engine.engine_stats().frozen_tables, 0);
     for id in 0..next_id {
         let (_, prefix) = &groups[(id as usize) % groups.len()];
@@ -1124,7 +1124,7 @@ fn idle_engine_freezes_and_flushes_nothing() {
     assert_eq!(stats.runs, 0);
     assert_eq!(stats.active.charged, 0);
     assert_eq!(stats.pool_in_use_bytes, 0);
-    assert_eq!(engine.core.cohorts.frozen_count(), 0);
+    assert_eq!(engine.core.cohorts.visible().len(), 0);
     assert_eq!(engine.core.cohorts.current_epoch(), 0);
 }
 

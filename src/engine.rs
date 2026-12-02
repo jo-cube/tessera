@@ -464,28 +464,24 @@ struct CompactionStepTrace {
 #[cfg(test)]
 type StepHook = Arc<dyn Fn(CompactionStepTrace) + Send + Sync>;
 
-#[derive(Default)]
-struct CachedEntries {
-    dirs: Option<(u64, Directories)>,
-    cohorts: Option<(u64, Arc<[Arc<cohorts::Cohort>]>)>,
-}
-
-/// Per-reader cached run directories and frozen cohorts, invalidated when runs
-/// or cohorts retire so idle readers never keep replaced sources alive.
+/// Per-reader cached run directories, invalidated when runs are retired so
+/// idle readers never keep replaced runs alive.
 #[repr(align(128))]
 pub(super) struct ReaderCache {
-    cached: Mutex<CachedEntries>,
+    cached: Mutex<Option<(u64, Directories)>>,
 }
 
 impl ReaderCache {
     pub(super) fn clear(&self) {
-        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = CachedEntries::default();
+        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     #[cfg(test)]
     pub(super) fn is_populated(&self) -> bool {
-        let guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.dirs.is_some() || guard.cohorts.is_some()
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -518,40 +514,9 @@ impl Drop for TakenDirectories<'_> {
             .as_ref()
             .is_some_and(|(version, _)| *version == self.core.dir_version())
         {
-            guard.dirs = self.entry.take();
+            *guard = self.entry.take();
         }
         // Stale directories, and the runs only they hold, drop after the lock.
-    }
-}
-
-/// A reader's visible frozen cohorts, moved out of its [`ReaderCache`] for one
-/// probe and returned only if still current.
-pub(in crate::engine) struct TakenCohorts<'a> {
-    core: &'a Core,
-    cache: &'a ReaderCache,
-    entry: Option<(u64, Arc<[Arc<cohorts::Cohort>]>)>,
-}
-
-impl TakenCohorts<'_> {
-    pub(in crate::engine) fn cohorts(&self) -> &[Arc<cohorts::Cohort>] {
-        &self.entry.as_ref().expect("taken until dropped").1
-    }
-}
-
-impl Drop for TakenCohorts<'_> {
-    fn drop(&mut self) {
-        let mut guard = self
-            .cache
-            .cached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self
-            .entry
-            .as_ref()
-            .is_some_and(|(version, _)| *version == self.core.cohorts.visible_version())
-        {
-            guard.cohorts = self.entry.take();
-        }
     }
 }
 
@@ -651,9 +616,6 @@ struct Core {
     /// writer is blocked.
     #[cfg(test)]
     level0_waits: std::sync::atomic::AtomicUsize,
-    /// Writers that have waited for frozen or published flush tables.
-    #[cfg(test)]
-    flush_waits: std::sync::atomic::AtomicUsize,
     /// Writers that have waited at an ingest's gate.
     #[cfg(test)]
     ingest_gate_waits: std::sync::atomic::AtomicUsize,
@@ -810,8 +772,6 @@ impl Core {
             fail_compaction: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             level0_waits: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            flush_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -981,7 +941,7 @@ impl Core {
     ) -> &'c Arc<ReaderCache> {
         slot.get_or_insert_with(|| {
             let cache = Arc::new(ReaderCache {
-                cached: Mutex::new(CachedEntries::default()),
+                cached: Mutex::new(None),
             });
             shared_writes::note(Scope::Global, 1);
             let mut caches = self
@@ -994,12 +954,11 @@ impl Core {
         })
     }
 
-    /// Clears stale directory and cohort caches on live readers so retired
-    /// runs and tables are freed promptly without waiting for idle readers to
-    /// make another call. Must be called outside engine state locks.
+    /// Clears stale directory caches on live readers so retired runs are freed
+    /// promptly without waiting for idle readers to make another call. Must be
+    /// called outside engine state locks.
     pub(super) fn evict_reader_caches(&self) {
-        let current_dir = self.dir_version();
-        let current_cohorts = self.cohorts.visible_version();
+        let current = self.dir_version();
         let live: Vec<Arc<ReaderCache>> = {
             let mut caches = self
                 .reader_caches
@@ -1018,18 +977,10 @@ impl Core {
         for cache in live {
             let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
             if guard
-                .dirs
                 .as_ref()
-                .is_some_and(|(version, _)| *version != current_dir)
+                .is_some_and(|(version, _)| *version != current)
             {
-                guard.dirs = None;
-            }
-            if guard
-                .cohorts
-                .as_ref()
-                .is_some_and(|(version, _)| *version != current_cohorts)
-            {
-                guard.cohorts = None;
+                *guard = None;
             }
         }
     }
@@ -1043,32 +994,9 @@ impl Core {
             .cached
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .dirs
             .take();
         self.cached_directories(&mut entry);
         TakenDirectories {
-            core: self,
-            cache,
-            entry,
-        }
-    }
-
-    /// The visible frozen cohorts, taken out of `cache` for one probe.
-    pub(in crate::engine) fn take_cohorts<'a>(
-        &'a self,
-        cache: &'a ReaderCache,
-        version: u64,
-    ) -> TakenCohorts<'a> {
-        let mut entry = cache
-            .cached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cohorts
-            .take();
-        if entry.as_ref().is_none_or(|(cached, _)| *cached != version) {
-            entry = Some(self.cohorts.visible_with_version());
-        }
-        TakenCohorts {
             core: self,
             cache,
             entry,
@@ -1234,13 +1162,8 @@ impl Core {
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                if self.cohorts.wait_room(
-                    seen,
-                    #[cfg(test)]
-                    &self.flush_waits,
-                ) == cohorts::RoomWait::WorkerFailed
-                {
-                    self.flush_synchronously();
+                if !self.cohorts.wait_room(seen) {
+                    self.flush_synchronously_up_to(u64::MAX);
                 }
                 continue;
             }
@@ -1265,9 +1188,9 @@ impl Core {
         self.ingest_gate.wait(gate);
     }
 
-    fn flush_synchronously(&self) -> bool {
+    fn flush_synchronously_up_to(&self, max_epoch: u64) -> bool {
         let serial = self.serialize_flush();
-        let Some(claim) = self.cohorts.claim_oldest() else {
+        let Some(claim) = self.cohorts.claim(max_epoch, false) else {
             return false;
         };
         let shared = self.read_shared();
@@ -1277,20 +1200,11 @@ impl Core {
         true
     }
 
-    fn wait_for_cohort_release_or_sync(&self, target: u64) {
-        loop {
-            match self.cohorts.wait_released(
-                target,
-                #[cfg(test)]
-                &self.flush_waits,
-            ) {
-                cohorts::ReleaseWait::Released => return,
-                cohorts::ReleaseWait::WorkerFailed => {
-                    if !self.flush_synchronously() {
-                        continue;
-                    }
-                }
-            }
+    /// Waits until every cohort `<= target` is published and its tables dropped,
+    /// running synchronous flushes if the background flusher panicked.
+    pub(super) fn wait_for_cohort(&self, target: u64) {
+        while !self.cohorts.wait_released(target) {
+            while self.flush_synchronously_up_to(target) {}
         }
     }
 
@@ -1417,8 +1331,9 @@ impl Core {
         }
         // Push the cohort before zeroing per-partition mirrors so lock-free
         // admission never under-counts during the swap.
-        let cohort = cohorts::Cohort::new(tables.into_boxed_slice(), accepted, timing);
-        let epoch = self.cohorts.freeze(cohort, slot);
+        let epoch = self
+            .cohorts
+            .freeze(tables.into_boxed_slice(), accepted, timing, slot);
         for (p, part) in parts.iter().enumerate() {
             if self.partitions[p].memtable_charged.load(Ordering::Relaxed) != 0 {
                 self.sync_memtable_charged(p, part);
@@ -1441,41 +1356,36 @@ impl Core {
         logical: &'w mut LogicalWorkspace,
         value: &'w mut Vec<u8>,
     ) -> Result<Option<&'w [u8]>> {
-        {
+        let stored = KeyPrefix::new(keyspace);
+        let stored = stored.key(key);
+        let mut copy = |v: Version<'_>| match v.value {
+            Value::Bytes(bytes) => {
+                value.clear();
+                value.extend_from_slice(bytes);
+                true
+            }
+            Value::Tombstone => false,
+        };
+        let in_memory = {
             let part = self.read_partition_at(partition);
             if !live.load(Ordering::Acquire) {
                 return Err(UpdateError::KeyspaceDropped.into());
             }
-            let stored = KeyPrefix::new(keyspace);
-            let stored = stored.key(key);
-            if let Some(version) = part.active.get_in(stored) {
-                let Value::Bytes(bytes) = version.value else {
-                    return Ok(None);
-                };
-                value.clear();
-                value.extend_from_slice(bytes);
-                return Ok(Some(value));
-            }
+            part.active.get_in(stored).map(&mut copy)
         }
-        let version = self.cohorts.visible_version();
-        if version & 1 != 0 {
-            let stored = KeyPrefix::new(keyspace);
-            let stored = stored.key(key);
-            let taken_cohorts = self.take_cohorts(self.reader_cache(cache_slot), version);
-            let in_frozen = taken_cohorts
-                .cohorts()
-                .iter()
-                .rev()
-                .filter_map(|cohort| cohort.table(partition))
-                .find_map(|table| table.get_in(stored));
-            if let Some(version) = in_frozen {
-                let Value::Bytes(bytes) = version.value else {
-                    return Ok(None);
-                };
-                value.clear();
-                value.extend_from_slice(bytes);
-                return Ok(Some(value));
-            }
+        .or_else(|| {
+            self.cohorts.has_frozen().then(|| {
+                self.cohorts
+                    .visible()
+                    .iter()
+                    .rev()
+                    .filter_map(|c| c.table(partition))
+                    .find_map(|t| t.get_in(stored))
+                    .map(&mut copy)
+            })?
+        });
+        if let Some(present) = in_memory {
+            return Ok(present.then_some(&value[..]));
         }
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
@@ -1590,7 +1500,7 @@ impl Core {
             // Clone frozen table Arcs while holding `shared.read()` so every
             // snapshot sees a consistent cut with `shared.directories` and
             // publication sees accurate `Arc::strong_count` on retired tables.
-            let frozen = self.cohorts.visible_snapshot();
+            let frozen = self.cohorts.visible();
             let mut tables = Vec::new();
             let mut ranges = track_ranges.then(|| Vec::with_capacity(len));
             for (idx, active) in actives.into_iter().enumerate() {
@@ -1668,36 +1578,22 @@ impl Core {
             let has_active = parts.iter().any(|p| !p.active.is_empty());
             if has_active && !self.cohorts.has_room() {
                 drop(parts);
-                if self.cohorts.wait_room(
-                    None,
-                    #[cfg(test)]
-                    &self.flush_waits,
-                ) == cohorts::RoomWait::WorkerFailed
-                {
+                if !self.cohorts.wait_room(None) {
                     return Err(self.cohorts.failure().expect("worker failed"));
                 }
                 continue;
             }
-            if has_active {
-                break self
-                    .freeze_cohort(&mut parts, false, None)
-                    .expect("non-empty active");
-            }
-            break self.cohorts.current_epoch();
+            break has_active
+                .then(|| self.freeze_cohort(&mut parts, false, None).unwrap())
+                .unwrap_or_else(|| self.cohorts.current_epoch());
         };
-        if self.cohorts.wait_released(
-            target,
-            #[cfg(test)]
-            &self.flush_waits,
-        ) == cohorts::ReleaseWait::WorkerFailed
-        {
+        if !self.cohorts.wait_released(target) {
             return Err(self.cohorts.failure().expect("worker failed"));
         }
         if let Some(error) = self.cohorts.failure() {
             return Err(error);
         }
-        let after = self.read_shared().flush_totals;
-        Ok(after.since(before))
+        Ok(self.read_shared().flush_totals.since(before))
     }
 
     /// Freezes every non-empty active table and starts its oldest frozen cohort. Returns `None` if there is nothing to flush.
@@ -1707,7 +1603,7 @@ impl Core {
         self.wait_for_level0_unlocked().unwrap();
         let mut parts = self.write_all_partitions();
         self.freeze_cohort(&mut parts, false, None);
-        let claim = self.cohorts.claim_oldest()?;
+        let claim = self.cohorts.claim(u64::MAX, false)?;
         let shared = self.read_shared();
         let job = FlushJob::new(self, serial, claim, &shared, false);
         drop(shared);
@@ -1755,38 +1651,44 @@ impl Core {
     /// Returns the activity for the settle that follows, or `None` if writes
     /// or frozen tables intervened.
     fn flush_quiet_tail(&self, activity: WriteActivity) -> Option<WriteActivity> {
+        let ready = |parts: &[&PartState], shared: &SharedState| {
+            if self.cohorts.has_frozen() || activity != self.write_activity(shared) {
+                Err(None)
+            } else if !self.quiet_tail_ready_parts(parts)
+                || shared.level0_flushes >= self.level0_stop()
+            {
+                Err(Some(activity))
+            } else {
+                Ok(())
+            }
+        };
         {
             let parts = self.read_all_partitions();
-            let shared = self.read_shared();
-            if self.cohorts.has_frozen() || activity != self.write_activity(&shared) {
-                return None;
-            }
-            if !self.quiet_tail_ready_parts(&parts) || shared.level0_flushes >= self.level0_stop() {
-                return Some(activity);
+            let refs: Vec<&PartState> = parts.iter().map(|p| &**p).collect();
+            if let Err(early) = ready(&refs, &self.read_shared()) {
+                return early;
             }
         }
         let serial = self.serialize_flush();
         let mut parts = self.write_all_partitions();
         let shared = self.read_shared();
-        if self.cohorts.has_frozen() || activity != self.write_activity(&shared) {
-            return None;
-        }
-        if !self.quiet_tail_ready_parts(&parts) || shared.level0_flushes >= self.level0_stop() {
-            return Some(activity);
+        let refs: Vec<&PartState> = parts.iter().map(|p| &**p).collect();
+        if let Err(early) = ready(&refs, &shared) {
+            return early;
         }
         if !self.cohorts.has_room() {
             return None;
         }
         self.freeze_cohort(&mut parts, true, None)?;
-        let claim = self.cohorts.claim_oldest().expect("just froze quiet tail");
+        let claim = self
+            .cohorts
+            .claim(u64::MAX, false)
+            .expect("just froze quiet tail");
         let job = FlushJob::new(self, serial, claim, &shared, true);
         drop((shared, parts));
         #[cfg(test)]
-        {
-            let hook = self.before_flush_build.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+        if let Some(hook) = { self.before_flush_build.lock().unwrap().take() } {
+            hook();
         }
         job.build().publish_quiet();
         Some(WriteActivity {
@@ -2196,23 +2098,33 @@ impl Core {
         let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
         let most =
             |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
+        let sum_usage = |a: MemoryUsage, b: MemoryUsage| MemoryUsage {
+            payload: a.payload + b.payload,
+            arena_bytes: a.arena_bytes + b.arena_bytes,
+            charged: a.charged + b.charged,
+            pinned: a.pinned + b.pinned,
+            budget: a.budget + b.budget,
+        };
         let active = parts.iter().fold(
             MemoryUsage {
                 budget: self.memtable_budget,
                 ..MemoryUsage::default()
             },
-            |acc, part| {
-                let m = part.active.memory();
-                MemoryUsage {
-                    payload: acc.payload + m.payload,
-                    arena_bytes: acc.arena_bytes + m.arena_bytes,
-                    charged: acc.charged + m.charged,
-                    pinned: acc.pinned + m.pinned,
-                    budget: acc.budget,
-                }
+            |acc, part| MemoryUsage {
+                budget: acc.budget,
+                ..sum_usage(acc, part.active.memory())
             },
         );
-        let (frozen, frozen_tables) = self.cohorts.frozen_stats();
+        let visible = self.cohorts.visible();
+        let mut frozen_tables = 0usize;
+        let frozen = visible
+            .iter()
+            .flat_map(|c| c.tables())
+            .map(|t| {
+                frozen_tables += 1;
+                t.memory()
+            })
+            .reduce(sum_usage);
 
         EngineStats {
             build: self.chunks.counters(),
@@ -2533,7 +2445,7 @@ mod tests {
     }
 
     fn frozen_handle(engine: &Engine) -> Arc<FrozenMemtable> {
-        let visible = engine.core.cohorts.visible_snapshot();
+        let visible = engine.core.cohorts.visible();
         assert_eq!(visible.len(), 1);
         Arc::clone(visible[0].table(0).unwrap())
     }

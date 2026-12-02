@@ -11,38 +11,25 @@ use crate::run::RunBuilder;
 use std::ops::Range;
 use std::sync::Condvar;
 
-/// Condition variable waking writers held at an ingest's key gate when the
-/// gate opens or a keyspace is dropped.
+/// Condition variable waking writers held at an ingest key gate when the gate
+/// opens or a keyspace is dropped.
 #[repr(align(128))]
-pub(super) struct GateSignal {
-    mutex: Mutex<()>,
-    changed: Condvar,
-}
+pub(super) struct GateSignal(Mutex<()>, Condvar);
 
 impl GateSignal {
     pub(super) fn new() -> Self {
-        Self {
-            mutex: Mutex::new(()),
-            changed: Condvar::new(),
-        }
+        Self(Mutex::new(()), Condvar::new())
     }
-
     pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
         super::shared_writes::note(super::Scope::Global, 1);
-        self.mutex.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
     pub(super) fn wait(&self, guard: MutexGuard<'_, ()>) {
-        drop(
-            self.changed
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
     }
-
     pub(super) fn notify(&self) {
         drop(self.lock());
-        self.changed.notify_all();
+        self.1.notify_all();
     }
 }
 
@@ -172,28 +159,6 @@ impl Core {
         }
     }
 
-    /// Waits for cohorts up to `epoch` to publish and release their tables,
-    /// without including later cohorts.
-    fn wait_for_cohorts(&self, epoch: u64) {
-        loop {
-            match self.cohorts.wait_released(
-                epoch,
-                #[cfg(test)]
-                &self.flush_waits,
-            ) {
-                cohorts::ReleaseWait::Released => return,
-                cohorts::ReleaseWait::WorkerFailed => {
-                    // A failed worker leaves unpublished cohorts <= epoch for synchronous flushes.
-                    while self.cohorts.published_epoch() < epoch {
-                        if !self.flush_synchronously() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Builds sorted, unique records into runs of their own keyspace, with
     /// placeholder sequences.
     fn build_ingestion<'a>(
@@ -316,7 +281,7 @@ impl Core {
                 )
             })
             .collect();
-        self.wait_for_cohorts(accepted_epoch);
+        self.wait_for_cohort(accepted_epoch);
         let keys = || batch_keys.keys();
         let lo = keys().next().expect("a nonempty batch");
         let hi = keys().last().expect("a nonempty batch");
@@ -347,7 +312,7 @@ impl Core {
             .flatten();
             drop(all);
             if let Some(epoch) = frozen_epoch {
-                self.wait_for_cohorts(epoch);
+                self.wait_for_cohort(epoch);
                 drained = true;
                 #[cfg(test)]
                 self.after_ingest_drain();
@@ -364,7 +329,7 @@ impl Core {
                 self.wait_for_level0_unlocked()
                     .map_err(UpdateError::Compaction)?;
             } else {
-                let visible = self.cohorts.visible_snapshot();
+                let visible = self.cohorts.visible();
                 let frozen_epoch = visible
                     .iter()
                     .rev()
@@ -395,7 +360,7 @@ impl Core {
                 } else {
                     frozen_epoch.unwrap_or(seen)
                 };
-                self.wait_for_cohorts(target);
+                self.wait_for_cohort(target);
                 drained = true;
             }
             #[cfg(test)]

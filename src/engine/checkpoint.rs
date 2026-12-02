@@ -1750,10 +1750,12 @@ mod tests {
         assert!(engine.ks().put_seq(b"z", b"later").unwrap() > ceiling);
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"zz", b"published-before-checkpoint-flush");
-        let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+        let waits = engine.core.cohorts.waits.load(Ordering::SeqCst);
         let ingest_engine = Arc::clone(&engine);
         let ingestion = std::thread::spawn(move || ingest_engine.ingest_sorted(&batch));
-        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > waits);
+        crate::test_support::wait_until(|| {
+            engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
+        });
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert!(ingestion.join().unwrap().unwrap() > ceiling);
@@ -1807,12 +1809,12 @@ mod tests {
                     if counted.fetch_add(1, Ordering::SeqCst) >= BOUND {
                         return;
                     }
-                    let waits = hook_engine.core.flush_waits.load(Ordering::SeqCst);
+                    let waits = hook_engine.core.cohorts.waits.load(Ordering::SeqCst);
                     command_tx.send(()).unwrap();
                     // The writer either rotates and writes, or waits.
                     crate::test_support::wait_until(|| {
                         done_rx.try_recv().is_ok()
-                            || hook_engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                            || hook_engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
                     });
                 }));
             });

@@ -125,7 +125,7 @@ fn drain_flushes(
         ready.recv().unwrap();
         release.send(()).unwrap();
     }
-    let _ = core.cohorts.wait_released(to, &core.flush_waits);
+    let _ = core.cohorts.wait_released(to);
 }
 
 /// One background pass without a tail: a hold, not a complete pass.

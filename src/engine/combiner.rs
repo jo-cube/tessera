@@ -1045,7 +1045,7 @@ mod tests {
                     .expect("flush release");
             }));
 
-            let waits_before = engine.core.flush_waits.load(Ordering::SeqCst);
+            let waits_before = engine.core.cohorts.waits.load(Ordering::SeqCst);
             let groups_before = engine.core.resources.write_groups.load(Ordering::Relaxed);
             let grouped_before = engine.core.resources.grouped_writes.load(Ordering::Relaxed);
             let (entered_rx, release_tx) = pause_leader(&engine.core);
@@ -1078,7 +1078,7 @@ mod tests {
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
                 crate::test_support::wait_until(|| {
-                    engine.core.flush_waits.load(Ordering::SeqCst) > waits_before
+                    engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
                 });
                 let mid = engine.snapshot();
                 check_oracle(&mid, &payload, prev_payload.as_ref().map(|p| &p[..]), true);

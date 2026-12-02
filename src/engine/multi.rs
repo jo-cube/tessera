@@ -408,16 +408,12 @@ impl Core {
                 let by = filter.then_some(p);
                 multi.table_filtered(keys, by, |key| part.active.get_in(prefix.key(key)));
             }
-            if multi.unresolved > 0 {
-                let version = self.cohorts.visible_version();
-                if version & 1 != 0 {
-                    let taken_cohorts = self.take_cohorts(cache, version);
-                    for cohort in taken_cohorts.cohorts().iter().rev() {
-                        for &p in &touched {
-                            if let Some(table) = cohort.table(p) {
-                                let by = filter.then_some(p);
-                                multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
-                            }
+            if multi.unresolved > 0 && self.cohorts.has_frozen() {
+                for cohort in self.cohorts.visible().iter().rev() {
+                    for &p in &touched {
+                        if let Some(table) = cohort.table(p) {
+                            let by = filter.then_some(p);
+                            multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
                         }
                     }
                 }

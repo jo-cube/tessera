@@ -117,7 +117,10 @@ mod flush {
         engine.ks().put(b"a", b"frozen").unwrap();
         let job = engine.core.begin_flush().unwrap();
         engine.ks().put(b"a", b"during").unwrap();
-        assert_eq!(job.records(), 1);
+        assert_eq!(
+            job.claim.cohort().tables().map(|t| t.len()).sum::<usize>(),
+            1
+        );
         let built = job.build();
         assert_eq!(built.runs().next().unwrap().len(), 1);
         built.publish();

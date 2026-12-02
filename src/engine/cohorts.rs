@@ -1,17 +1,15 @@
-//! Single owner of frozen cohorts, flush scheduling state, checkpoint slot
+//! Single owner of frozen cohorts, flush scheduling, checkpoint slot
 //! reservation and cohort-level waits.
 //!
-//! Cohort lifecycle:
-//! `Active (in partitions) -> Frozen -> Building -> Published -> Released`.
+//! Lifecycle: `Active -> Frozen -> Building -> Published -> Released`.
 //!
 //! Invariants:
 //! - `0 <= released_epoch <= published_epoch <= frozen_epoch`, and `entries`
-//!   holds exactly epochs `published_epoch + 1 ..= frozen_epoch` oldest first.
+//!   holds epochs `published_epoch + 1 ..= frozen_epoch` oldest first.
 //! - Non-checkpoint freezes require `entries.len() + reserved < max_frozen`;
-//!   a checkpoint holding a [`SlotGuard`] consumes its reservation atomically
-//!   on freeze.
+//!   a checkpoint holding [`SlotGuard`] consumes its reservation on freeze.
 //! - Every entry into `Frozen` (`freeze` or unpublished [`FlushClaim::drop`])
-//!   notifies `work_cv`; publication notifies `work_cv` if another entry waits.
+//!   wakes `work_cv`; publication wakes `work_cv` if another entry waits.
 //! - Publication pops `entries.front()` (`epoch == published_epoch + 1`) under
 //!   `shared.write()` after installing runs and bumping `dir_version`.
 //! - `in_release` and `released_epoch` track table drops via [`ReleaseGuard`]
@@ -21,10 +19,8 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
 
-/// One frozen cohort of memtables across all partitions.
-///
-/// Immutable once frozen; shared by [`CohortQueue`], [`FlushJob`], and
-/// per-reader cohort caches without cloning the inner table `Arc`s.
+/// One frozen cohort of memtables across all partitions, shared without
+/// cloning the inner `Arc<FrozenMemtable>`s.
 pub(super) struct Cohort {
     pub(super) epoch: u64,
     tables: Box<[Option<Arc<FrozenMemtable>>]>,
@@ -34,89 +30,23 @@ pub(super) struct Cohort {
 }
 
 impl Cohort {
-    pub(super) fn new(
-        tables: Box<[Option<Arc<FrozenMemtable>>]>,
-        accepted: BTreeMap<u32, usize>,
-        timing: bool,
-    ) -> Self {
-        let charged = tables.iter().flatten().fold(0usize, |sum, table| {
-            sum.saturating_add(table.memory().charged)
-        });
-        Self {
-            epoch: 0,
-            tables,
-            accepted,
-            charged,
-            timing,
-        }
+    pub(super) fn table(&self, p: usize) -> Option<&Arc<FrozenMemtable>> {
+        self.tables[p].as_ref()
     }
-
-    pub(super) fn table(&self, partition: usize) -> Option<&Arc<FrozenMemtable>> {
-        self.tables[partition].as_ref()
-    }
-
     pub(super) fn tables(&self) -> impl Iterator<Item = &Arc<FrozenMemtable>> {
         self.tables.iter().flatten()
     }
-
-    pub(super) fn table_count(&self) -> usize {
-        self.tables.iter().filter(|slot| slot.is_some()).count()
-    }
-
-    pub(super) fn records(&self) -> usize {
-        self.tables().map(|table| table.len()).sum()
-    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EntryState {
-    Frozen,
-    Building,
-}
-
-struct Entry {
-    cohort: Arc<Cohort>,
-    state: EntryState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RoomWait {
-    Ready,
-    WorkerFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReleaseWait {
-    Released,
-    WorkerFailed,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct AdmissionSnapshot {
-    pub(super) frozen_charged: usize,
-    pub(super) oldest_frozen_epoch: Option<u64>,
-    pub(super) pending_release_epoch: Option<u64>,
-}
-
-/// Padded so reader-side atomic loads of `visible_version` share no cache line
-/// with `CohortQueue`'s mutex or condvars.
-#[repr(align(128))]
-struct VisibleAtomics {
-    /// `(visible_seq << 1) | u64::from(!entries.is_empty())`.
-    visible_version: AtomicU64,
-    /// Mirrors `QueueState::frozen_charged` for lock-free admission checks.
-    frozen_charged: AtomicUsize,
-}
-
+#[derive(Default)]
 struct QueueState {
-    entries: VecDeque<Entry>,
+    /// `(cohort, building)` oldest first.
+    entries: VecDeque<(Arc<Cohort>, bool)>,
     visible: Arc<[Arc<Cohort>]>,
-    visible_seq: u64,
     frozen_charged: usize,
     frozen_epoch: u64,
     timing_rotations: u64,
     published_epoch: u64,
-    /// Published cohorts whose tables are still being dropped, ascending.
     in_release: Vec<u64>,
     released_epoch: u64,
     checkpoint_reserved: bool,
@@ -126,355 +56,238 @@ struct QueueState {
     worker_paused: bool,
 }
 
-impl QueueState {
-    fn occupied(&self) -> usize {
-        self.entries.len() + usize::from(self.checkpoint_reserved)
-    }
+/// Padded so queue locking shares no line with reader loads of `has_frozen`.
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedState(Mutex<QueueState>);
 
-    fn has_room(&self, max_frozen: usize) -> bool {
-        self.occupied() < max_frozen
-    }
-}
-
-/// Aligned so that queue locking and notifications share no cache line with
-/// read-only engine settings.
+/// Single owner of frozen cohorts and their waits; aligned to its own lines.
 #[repr(align(128))]
 pub(super) struct CohortQueue {
-    atomics: VisibleAtomics,
+    has_frozen: AtomicBool,
+    frozen_charged: AtomicUsize,
     max_frozen: usize,
-    state: Mutex<QueueState>,
+    state: PaddedState,
     work_cv: Condvar,
     room_cv: Condvar,
     released_cv: Condvar,
+    #[cfg(test)]
+    pub(super) waits: AtomicUsize,
 }
 
 impl CohortQueue {
     pub(super) fn new(max_frozen: usize) -> Self {
         Self {
-            atomics: VisibleAtomics {
-                visible_version: AtomicU64::new(0),
-                frozen_charged: AtomicUsize::new(0),
-            },
+            has_frozen: AtomicBool::new(false),
+            frozen_charged: AtomicUsize::new(0),
             max_frozen,
-            state: Mutex::new(QueueState {
-                entries: VecDeque::new(),
-                visible: Arc::from([]),
-                visible_seq: 0,
-                frozen_charged: 0,
-                frozen_epoch: 0,
-                timing_rotations: 0,
-                published_epoch: 0,
-                in_release: Vec::new(),
-                released_epoch: 0,
-                checkpoint_reserved: false,
-                stop: false,
-                failure: None,
-                #[cfg(test)]
-                worker_paused: false,
-            }),
+            state: PaddedState::default(),
             work_cv: Condvar::new(),
             room_cv: Condvar::new(),
             released_cv: Condvar::new(),
+            #[cfg(test)]
+            waits: AtomicUsize::new(0),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
         super::shared_writes::note(super::Scope::Global, 1);
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sync_visible(&self, state: &mut QueueState) {
-        state.visible = state
+    fn sync_visible(&self, s: &mut QueueState) {
+        s.visible = s
             .entries
             .iter()
-            .map(|entry| Arc::clone(&entry.cohort))
+            .map(|(c, _)| Arc::clone(c))
             .collect::<Vec<_>>()
             .into();
-        state.visible_seq += 1;
-        let version = (state.visible_seq << 1) | u64::from(!state.entries.is_empty());
-        self.atomics
-            .frozen_charged
-            .store(state.frozen_charged, Ordering::Release);
-        self.atomics
-            .visible_version
-            .store(version, Ordering::Release);
-        debug_assert!(state.released_epoch <= state.published_epoch);
-        debug_assert!(state.published_epoch <= state.frozen_epoch);
-        debug_assert_eq!(
-            state.entries.len() as u64,
-            state.frozen_epoch - state.published_epoch
-        );
+        self.frozen_charged
+            .store(s.frozen_charged, Ordering::Release);
+        self.has_frozen
+            .store(!s.entries.is_empty(), Ordering::Release);
+        debug_assert!(s.released_epoch <= s.published_epoch && s.published_epoch <= s.frozen_epoch);
+        debug_assert_eq!(s.entries.len() as u64, s.frozen_epoch - s.published_epoch);
     }
 
-    /// Packed `(seq << 1) | has_frozen` version for lock-free reader checks.
-    pub(super) fn visible_version(&self) -> u64 {
-        self.atomics.visible_version.load(Ordering::Acquire)
+    fn wait_while(
+        &self,
+        cv: &Condvar,
+        count: bool,
+        mut check: impl FnMut(&QueueState) -> Option<bool>,
+    ) -> bool {
+        let mut s = self.lock();
+        #[cfg(test)]
+        let mut counted = !count;
+        let _ = count;
+        loop {
+            if let Some(done) = check(&s) {
+                return done;
+            }
+            #[cfg(test)]
+            if !counted {
+                counted = true;
+                self.waits.fetch_add(1, Ordering::SeqCst);
+            }
+            s = cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub(super) fn has_frozen(&self) -> bool {
-        self.visible_version() & 1 != 0
+        self.has_frozen.load(Ordering::Acquire)
     }
-
     pub(super) fn frozen_charged(&self) -> usize {
-        self.atomics.frozen_charged.load(Ordering::Acquire)
+        self.frozen_charged.load(Ordering::Acquire)
     }
-
-    /// Current visible cohorts (oldest first) and their version.
-    pub(super) fn visible_with_version(&self) -> (u64, Arc<[Arc<Cohort>]>) {
-        let state = self.lock();
-        let version = (state.visible_seq << 1) | u64::from(!state.entries.is_empty());
-        (version, Arc::clone(&state.visible))
-    }
-
-    /// Current visible cohorts (oldest first); avoids locking when empty.
-    pub(super) fn visible_snapshot(&self) -> Arc<[Arc<Cohort>]> {
-        if !self.has_frozen() {
-            return Arc::from([]);
+    pub(super) fn visible(&self) -> Arc<[Arc<Cohort>]> {
+        if self.has_frozen() {
+            Arc::clone(&self.lock().visible)
+        } else {
+            Arc::default()
         }
-        Arc::clone(&self.lock().visible)
     }
-
     pub(super) fn current_epoch(&self) -> u64 {
         self.lock().frozen_epoch
     }
-
-    pub(super) fn published_epoch(&self) -> u64 {
-        self.lock().published_epoch
+    pub(super) fn has_room(&self) -> bool {
+        let s = self.lock();
+        s.entries.len() + usize::from(s.checkpoint_reserved) < self.max_frozen
     }
-
+    pub(super) fn failure(&self) -> Option<BackgroundError> {
+        self.lock().failure.clone()
+    }
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn counts(&self) -> (u64, u64) {
-        let state = self.lock();
-        (state.frozen_epoch, state.timing_rotations)
+        let s = self.lock();
+        (s.frozen_epoch, s.timing_rotations)
     }
 
-    #[cfg(test)]
-    pub(super) fn frozen_count(&self) -> usize {
-        self.lock().entries.len()
-    }
-
-    pub(super) fn has_room(&self) -> bool {
-        self.lock().has_room(self.max_frozen)
-    }
-
-    /// Whether the queue is at `max_frozen` cohorts (ignoring the caller's own
-    /// checkpoint reservation).
-    pub(super) fn at_limit(&self) -> bool {
-        self.lock().entries.len() >= self.max_frozen
-    }
-
-    /// Reserves one frozen slot for a checkpoint at the frozen limit.
-    pub(super) fn reserve_slot(&self) -> SlotGuard<'_> {
-        let mut state = self.lock();
-        debug_assert!(!state.checkpoint_reserved);
-        state.checkpoint_reserved = true;
-        SlotGuard {
-            queue: self,
-            active: true,
+    /// If at `max_frozen` cohorts, ensures `slot` holds a checkpoint
+    /// reservation and returns `true`.
+    pub(super) fn reserve_if_at_limit<'a>(&'a self, slot: &mut Option<SlotGuard<'a>>) -> bool {
+        let mut s = self.lock();
+        if s.entries.len() < self.max_frozen {
+            return false;
         }
+        if slot.is_none() {
+            debug_assert!(!s.checkpoint_reserved);
+            s.checkpoint_reserved = true;
+            *slot = Some(SlotGuard(Some(self)));
+        }
+        true
     }
 
-    /// Appends a newly frozen cohort, consuming any checkpoint `slot`
-    /// atomically, and always wakes the flush worker.
-    pub(super) fn freeze(&self, mut cohort: Cohort, mut slot: Option<SlotGuard<'_>>) -> u64 {
-        let mut state = self.lock();
+    /// Freezes tables into a new cohort, consuming any checkpoint `slot`, and
+    /// wakes the flush worker.
+    pub(super) fn freeze(
+        &self,
+        tables: Box<[Option<Arc<FrozenMemtable>>]>,
+        accepted: BTreeMap<u32, usize>,
+        timing: bool,
+        mut slot: Option<SlotGuard<'_>>,
+    ) -> u64 {
+        let charged = tables
+            .iter()
+            .flatten()
+            .fold(0usize, |sum, t| sum.saturating_add(t.memory().charged));
+        let mut s = self.lock();
         if let Some(guard) = slot.as_mut() {
-            debug_assert!(state.checkpoint_reserved);
-            state.checkpoint_reserved = false;
-            guard.disarm();
+            debug_assert!(s.checkpoint_reserved);
+            s.checkpoint_reserved = false;
+            guard.0 = None;
         }
-        state.frozen_epoch += 1;
-        if cohort.timing {
-            state.timing_rotations += 1;
-        }
-        let epoch = state.frozen_epoch;
-        cohort.epoch = epoch;
-        state.frozen_charged = state.frozen_charged.saturating_add(cohort.charged);
-        state.entries.push_back(Entry {
-            cohort: Arc::new(cohort),
-            state: EntryState::Frozen,
-        });
-        self.sync_visible(&mut state);
-        drop(state);
+        s.frozen_epoch += 1;
+        s.timing_rotations += u64::from(timing);
+        let epoch = s.frozen_epoch;
+        s.frozen_charged = s.frozen_charged.saturating_add(charged);
+        let cohort = Cohort {
+            epoch,
+            tables,
+            accepted,
+            charged,
+            timing,
+        };
+        s.entries.push_back((Arc::new(cohort), false));
+        self.sync_visible(&mut s);
+        drop(s);
         self.work_cv.notify_one();
         self.room_cv.notify_all();
         epoch
     }
 
-    /// Blocks the flush worker until the oldest cohort is `Frozen` (and not
-    /// paused in tests) or stop is requested. Returns `false` when stopping.
+    /// Blocks the flush worker until the oldest cohort is `Frozen` or stopped.
     pub(super) fn wait_for_frozen(&self) -> bool {
-        let mut state = self.lock();
-        loop {
-            if state.stop {
-                return false;
+        self.wait_while(&self.work_cv, false, |s| {
+            if s.stop {
+                return Some(false);
             }
-            let ready = state
-                .entries
-                .front()
-                .is_some_and(|entry| entry.state == EntryState::Frozen);
+            let ready = s.entries.front().is_some_and(|(_, b)| !*b);
             #[cfg(test)]
-            let ready = ready && !state.worker_paused;
-            if ready {
-                return true;
-            }
-            state = self
-                .work_cv
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Claims the oldest `Frozen` cohort for the background flush worker.
-    pub(super) fn claim_for_worker(&self) -> Option<FlushClaim<'_>> {
-        let mut state = self.lock();
-        #[cfg(test)]
-        if state.worker_paused {
-            return None;
-        }
-        Self::claim_front(self, &mut state, u64::MAX)
-    }
-
-    /// Claims the oldest `Frozen` cohort for a synchronous flush caller.
-    pub(super) fn claim_oldest(&self) -> Option<FlushClaim<'_>> {
-        self.claim_oldest_up_to(u64::MAX)
-    }
-
-    /// Claims the oldest `Frozen` cohort if its epoch is at most `max_epoch`.
-    pub(super) fn claim_oldest_up_to(&self, max_epoch: u64) -> Option<FlushClaim<'_>> {
-        let mut state = self.lock();
-        Self::claim_front(self, &mut state, max_epoch)
-    }
-
-    fn claim_front<'a>(
-        queue: &'a CohortQueue,
-        state: &mut QueueState,
-        max_epoch: u64,
-    ) -> Option<FlushClaim<'a>> {
-        let front = state.entries.front_mut()?;
-        if front.cohort.epoch > max_epoch || front.state != EntryState::Frozen {
-            return None;
-        }
-        front.state = EntryState::Building;
-        Some(FlushClaim {
-            queue,
-            cohort: Some(Arc::clone(&front.cohort)),
+            let ready = ready && !s.worker_paused;
+            ready.then_some(true)
         })
     }
 
-    /// Waits until frozen room opens, `seen` epoch advances, or the flush
-    /// worker has failed with a frozen cohort still queued.
-    pub(super) fn wait_room(
-        &self,
-        seen: Option<u64>,
-        #[cfg(test)] waits: &AtomicUsize,
-    ) -> RoomWait {
-        let mut state = self.lock();
+    /// Claims the oldest `Frozen` cohort with `epoch <= max_epoch`.
+    pub(super) fn claim(&self, max_epoch: u64, worker: bool) -> Option<FlushClaim<'_>> {
+        let mut s = self.lock();
         #[cfg(test)]
-        let mut counted = false;
-        loop {
-            if seen.is_some_and(|epoch| state.frozen_epoch != epoch) {
-                return RoomWait::Ready;
-            }
-            if state.has_room(self.max_frozen) {
-                return RoomWait::Ready;
-            }
-            if state.failure.is_some() && !state.entries.is_empty() {
-                return RoomWait::WorkerFailed;
-            }
-            #[cfg(test)]
-            if !counted {
-                counted = true;
-                waits.fetch_add(1, Ordering::SeqCst);
-            }
-            state = self
-                .room_cv
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        if worker && s.worker_paused {
+            return None;
         }
+        let _ = worker;
+        let (cohort, building) = s.entries.front_mut()?;
+        if cohort.epoch > max_epoch || *building {
+            return None;
+        }
+        *building = true;
+        Some(FlushClaim(self, Some(Arc::clone(cohort))))
     }
 
-    /// Waits until every cohort `<= target` is published and its tables have
-    /// been dropped. Returns [`ReleaseWait::WorkerFailed`] only if an
-    /// unpublished cohort `<= target` remains after a flush worker panic;
-    /// already-published cohorts still wait for their [`ReleaseGuard`] drops.
-    pub(super) fn wait_released(
-        &self,
-        target: u64,
-        #[cfg(test)] waits: &AtomicUsize,
-    ) -> ReleaseWait {
-        let mut state = self.lock();
-        #[cfg(test)]
-        let mut counted = false;
-        loop {
-            if state.released_epoch >= target {
-                return ReleaseWait::Released;
+    /// Waits for room or `seen` epoch advance; returns `false` if the worker
+    /// failed with a frozen cohort still queued.
+    pub(super) fn wait_room(&self, seen: Option<u64>) -> bool {
+        self.wait_while(&self.room_cv, true, |s| {
+            let room = s.entries.len() + usize::from(s.checkpoint_reserved) < self.max_frozen;
+            if seen.is_some_and(|e| s.frozen_epoch != e) || room {
+                Some(true)
+            } else {
+                (s.failure.is_some() && !s.entries.is_empty()).then_some(false)
             }
-            if state.published_epoch < target && state.failure.is_some() {
-                return ReleaseWait::WorkerFailed;
-            }
-            #[cfg(test)]
-            if !counted {
-                counted = true;
-                waits.fetch_add(1, Ordering::SeqCst);
-            }
-            state = self
-                .released_cv
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        })
     }
 
-    /// Consistent snapshot of cohort state for admission decisions.
-    pub(super) fn admission_snapshot(&self) -> AdmissionSnapshot {
-        let state = self.lock();
-        let oldest_frozen_epoch = state.entries.front().map(|entry| entry.cohort.epoch);
-        let pending_release_epoch = (!state.in_release.is_empty()).then_some(state.published_epoch);
-        AdmissionSnapshot {
-            frozen_charged: state.frozen_charged,
-            oldest_frozen_epoch,
-            pending_release_epoch,
-        }
+    /// Waits until every cohort `<= target` is published and its tables drop;
+    /// returns `false` only if an unpublished cohort remains after worker panic.
+    pub(super) fn wait_released(&self, target: u64) -> bool {
+        self.wait_while(&self.released_cv, true, |s| {
+            if s.released_epoch >= target {
+                Some(true)
+            } else {
+                (s.published_epoch < target && s.failure.is_some()).then_some(false)
+            }
+        })
     }
 
-    /// Aggregated frozen memtable usage and table count for engine stats.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    pub(super) fn frozen_stats(&self) -> (Option<MemoryUsage>, usize) {
-        let state = self.lock();
-        let mut tables = 0usize;
-        let usage = state
-            .entries
-            .iter()
-            .flat_map(|entry| entry.cohort.tables())
-            .map(|table| {
-                tables += 1;
-                table.memory()
-            })
-            .reduce(|sum, table| MemoryUsage {
-                payload: sum.payload + table.payload,
-                arena_bytes: sum.arena_bytes + table.arena_bytes,
-                charged: sum.charged + table.charged,
-                pinned: sum.pinned + table.pinned,
-                budget: sum.budget + table.budget,
-            });
-        (usage, tables)
+    /// Returns `(frozen_charged, oldest_frozen_epoch, pending_release_epoch)`.
+    pub(super) fn admission_state(&self) -> (usize, Option<u64>, Option<u64>) {
+        let s = self.lock();
+        (
+            s.frozen_charged,
+            s.entries.front().map(|(c, _)| c.epoch),
+            (!s.in_release.is_empty()).then_some(s.published_epoch),
+        )
     }
 
     pub(super) fn stop(&self) {
         self.lock().stop = true;
         self.work_cv.notify_all();
     }
-
     pub(super) fn mark_failed(&self, error: BackgroundError) {
         self.lock().failure = Some(error);
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
-
-    pub(super) fn failure(&self) -> Option<BackgroundError> {
-        self.lock().failure.clone()
-    }
-
     #[cfg(test)]
     pub(super) fn pause_worker(&self) -> WorkerPause<'_> {
         self.lock().worker_paused = true;
@@ -482,137 +295,84 @@ impl CohortQueue {
     }
 }
 
-/// Reserves one frozen cohort slot for a checkpoint at the frozen limit.
-///
-/// Consumed atomically by [`CohortQueue::freeze`] or released on drop, waking
-/// writers waiting for frozen room.
-pub(super) struct SlotGuard<'a> {
-    queue: &'a CohortQueue,
-    active: bool,
-}
-
-impl SlotGuard<'_> {
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
+/// Reserves one frozen cohort slot for a checkpoint; cleared on freeze or drop.
+pub(super) struct SlotGuard<'a>(Option<&'a CohortQueue>);
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if let Some(queue) = self.0.take() {
+            queue.lock().checkpoint_reserved = false;
+            queue.room_cv.notify_all();
         }
-        let mut state = self.queue.lock();
-        state.checkpoint_reserved = false;
-        drop(state);
-        self.queue.room_cv.notify_all();
     }
 }
 
-/// Ownership of the oldest cohort while its flush runs are built.
-///
-/// Dropping it without calling [`Self::publish`] transitions the cohort from
-/// `Building` back to `Frozen` and wakes the flush worker.
-pub(super) struct FlushClaim<'a> {
-    queue: &'a CohortQueue,
-    cohort: Option<Arc<Cohort>>,
-}
-
+/// Ownership of the oldest cohort while building; dropping unpublished returns
+/// it to `Frozen` and wakes the flush worker.
+pub(super) struct FlushClaim<'a>(&'a CohortQueue, Option<Arc<Cohort>>);
 impl<'a> FlushClaim<'a> {
     pub(super) fn cohort(&self) -> &Arc<Cohort> {
-        self.cohort
-            .as_ref()
-            .expect("claim holds cohort until publish or drop")
+        self.1.as_ref().expect("claim holds cohort")
     }
-
-    /// Transitions `Building -> Published`, removing the cohort from visible
-    /// cohorts and waking room waiters. Must be called under `shared.write()`
-    /// after installing runs and bumping `dir_version`.
+    /// Transitions `Building -> Published` under `shared.write()` after
+    /// installing runs and bumping `dir_version`.
     pub(super) fn publish(mut self) -> (Arc<Cohort>, ReleaseGuard<'a>) {
-        let cohort = self.cohort.take().expect("published once");
+        let cohort = self.1.take().expect("published once");
         let epoch = cohort.epoch;
         let wake_work = {
-            let mut state = self.queue.lock();
-            let front = state.entries.pop_front().expect("claimed cohort is oldest");
-            debug_assert!(Arc::ptr_eq(&front.cohort, &cohort));
-            debug_assert_eq!(front.state, EntryState::Building);
-            assert_eq!(
-                epoch,
-                state.published_epoch + 1,
-                "cohorts publish strictly oldest first"
-            );
-            state.published_epoch = epoch;
-            state.in_release.push(epoch);
-            state.frozen_charged = state.frozen_charged.saturating_sub(cohort.charged);
-            self.queue.sync_visible(&mut state);
-            state
-                .entries
-                .front()
-                .is_some_and(|entry| entry.state == EntryState::Frozen)
+            let mut s = self.0.lock();
+            let (front, building) = s.entries.pop_front().expect("claimed cohort is oldest");
+            debug_assert!(Arc::ptr_eq(&front, &cohort) && building);
+            assert_eq!(epoch, s.published_epoch + 1, "cohorts publish oldest first");
+            s.published_epoch = epoch;
+            s.in_release.push(epoch);
+            s.frozen_charged = s.frozen_charged.saturating_sub(cohort.charged);
+            self.0.sync_visible(&mut s);
+            s.entries.front().is_some_and(|(_, b)| !*b)
         };
-        self.queue.room_cv.notify_all();
+        self.0.room_cv.notify_all();
         if wake_work {
-            self.queue.work_cv.notify_one();
+            self.0.work_cv.notify_one();
         }
-        (
-            cohort,
-            ReleaseGuard {
-                queue: self.queue,
-                epoch,
-            },
-        )
+        (cohort, ReleaseGuard(self.0, epoch))
     }
 }
-
 impl Drop for FlushClaim<'_> {
     fn drop(&mut self) {
-        let Some(cohort) = self.cohort.take() else {
-            return;
-        };
-        let mut state = self.queue.lock();
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.cohort, &cohort))
-        {
-            debug_assert_eq!(entry.state, EntryState::Building);
-            entry.state = EntryState::Frozen;
+        if let Some(cohort) = self.1.take() {
+            let mut s = self.0.lock();
+            if let Some((_, b)) = s.entries.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &cohort)) {
+                debug_assert!(*b);
+                *b = false;
+            }
+            drop(s);
+            self.0.work_cv.notify_all();
         }
-        drop(state);
-        self.queue.work_cv.notify_all();
     }
 }
 
-/// Marks a published cohort `Released` once its tables have been dropped.
-pub(super) struct ReleaseGuard<'a> {
-    queue: &'a CohortQueue,
-    epoch: u64,
-}
-
+/// Marks a published cohort `Released` once its tables drop.
+pub(super) struct ReleaseGuard<'a>(&'a CohortQueue, u64);
 impl Drop for ReleaseGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.queue.lock();
-        if let Some(pos) = state.in_release.iter().position(|&e| e == self.epoch) {
-            state.in_release.remove(pos);
+        let mut s = self.0.lock();
+        if let Some(pos) = s.in_release.iter().position(|&e| e == self.1) {
+            s.in_release.remove(pos);
         }
-        state.released_epoch = state
+        s.released_epoch = s
             .in_release
             .first()
-            .map_or(state.published_epoch, |&first| first - 1);
-        drop(state);
-        self.queue.released_cv.notify_all();
+            .map_or(s.published_epoch, |&first| first - 1);
+        drop(s);
+        self.0.released_cv.notify_all();
     }
 }
 
 #[cfg(test)]
 pub(super) struct WorkerPause<'a>(&'a CohortQueue);
-
 #[cfg(test)]
 impl Drop for WorkerPause<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.worker_paused = false;
-        drop(state);
+        self.0.lock().worker_paused = false;
         self.0.work_cv.notify_all();
     }
 }

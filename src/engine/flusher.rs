@@ -28,7 +28,7 @@ fn run(core: &Core) {
             }
         }
         let serial = core.serialize_flush();
-        let Some(claim) = core.cohorts.claim_for_worker() else {
+        let Some(claim) = core.cohorts.claim(u64::MAX, true) else {
             continue;
         };
         #[cfg(feature = "diagnostics")]
@@ -116,11 +116,12 @@ mod tests {
             crate::test_support::wait_until(|| {
                 engine
                     .core
-                    .flush_waits
+                    .cohorts
+                    .waits
                     .load(std::sync::atomic::Ordering::SeqCst)
                     == 1
             });
-            assert_eq!(engine.core.cohorts.frozen_count(), 2);
+            assert_eq!(engine.core.cohorts.visible().len(), 2);
             assert_eq!(engine.engine_stats().last_seq, 3);
             assert!(rx.try_recv().is_err());
             resume.wait();

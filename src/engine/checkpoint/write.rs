@@ -224,11 +224,11 @@ impl Core {
             // Holding a `SlotGuard` keeps writers and explicit flushes from
             // refilling the slot this flush frees, so the next pass freezes
             // the checkpoint's cohort whatever writers do.
-            if has_active && self.cohorts.at_limit() {
-                if slot.is_none() {
-                    slot = Some(self.cohorts.reserve_slot());
-                }
-                let claim = self.cohorts.claim_oldest().expect("at frozen limit");
+            if has_active && self.cohorts.reserve_if_at_limit(&mut slot) {
+                let claim = self
+                    .cohorts
+                    .claim(u64::MAX, false)
+                    .expect("at frozen limit");
                 let job = FlushJob::new(self, serial, claim, &shared, false);
                 drop(shared);
                 drop(parts);
@@ -262,7 +262,7 @@ impl Core {
                 drop(slot.take());
             }
             let target = self.cohorts.current_epoch();
-            let Some(claim) = self.cohorts.claim_oldest_up_to(target) else {
+            let Some(claim) = self.cohorts.claim(target, false) else {
                 return image;
             };
             let mut job = FlushJob::new(self, serial, claim, &shared, false);
@@ -279,7 +279,7 @@ impl Core {
             loop {
                 let (_, flushed, serial) = job.build().publish_kept();
                 kept.extend(flushed);
-                let Some(claim) = self.cohorts.claim_oldest_up_to(target) else {
+                let Some(claim) = self.cohorts.claim(target, false) else {
                     break;
                 };
                 let shared = self.read_shared();

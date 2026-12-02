@@ -88,18 +88,12 @@ impl<'e> FlushJob<'e> {
             charge,
         }
     }
-
-    /// The records in the cohort's tables.
-    pub(super) fn records(&self) -> usize {
-        self.claim.cohort().records()
-    }
 }
 
 impl fmt::Debug for FlushJob<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlushJob")
-            .field("tables", &self.claim.cohort().table_count())
-            .field("records", &self.records())
+            .field("tables", &self.claim.cohort().tables().count())
             .finish_non_exhaustive()
     }
 }
@@ -162,8 +156,8 @@ impl<'e> BuiltFlush<'e> {
         } = job;
         let runs = || spaces.iter().flat_map(|(_, space)| &space.runs);
         let report = FlushReport {
-            tables: claim.cohort().table_count(),
-            records: claim.cohort().records(),
+            tables: claim.cohort().tables().count(),
+            records: claim.cohort().tables().map(|t| t.len()).sum(),
             runs: runs().count(),
             run_bytes: runs().map(Run::stored_len).sum(),
             held_bytes: runs().map(Run::held_bytes).sum(),
@@ -246,10 +240,9 @@ impl<'e> BuiltFlush<'e> {
             // the compaction request.
             engine.notify_worker();
         }
-        // Release the lock, clear stale reader cohort caches, then drop the
-        // cohort so its tables free before `_release` marks it `Released`.
+        // Release the lock, then drop the cohort so its tables free before
+        // `_release` marks it `Released`.
         drop(shared);
-        engine.evict_reader_caches();
         let _cohort = cohort;
         #[cfg(test)]
         {
