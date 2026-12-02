@@ -648,14 +648,22 @@ fn close_stops_every_handle_but_snapshots_keep_reading() {
         reader.multi_get(&ks, &[b"k"]).unwrap_err().kind(),
         ErrorKind::Stopped
     );
-    assert_eq!(
-        reader.range(&ks, ..).next().unwrap_err().kind(),
-        ErrorKind::Stopped
-    );
+    let mut scan = reader.range(&ks, ..);
+    for _ in 0..2 {
+        assert_eq!(scan.next().unwrap_err().kind(), ErrorKind::Stopped);
+    }
+    drop(scan);
     drop(reader);
 
     assert_eq!(snapshot.reader().get(&ks, b"k").unwrap(), Some(&b"v"[..]));
     assert_eq!(collect(snapshot.reader().prefix(&ks, b"")).len(), 1);
+    // Calls that only describe the state keep answering: a snapshot taken
+    // now reads the state at close.
+    assert_eq!(other.keyspaces(), ["data"]);
+    assert_eq!(other.stats().keyspaces.len(), 1);
+    assert_eq!(other.metadata(), None);
+    let late = other.snapshot();
+    assert_eq!(late.reader().get(&ks, b"k").unwrap(), Some(&b"v"[..]));
     // Closing again does nothing; the lock is free.
     other.close().unwrap();
     drop(Engine::open(&scratch.0, manual()).unwrap());

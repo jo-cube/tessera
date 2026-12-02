@@ -252,8 +252,10 @@ miss.
 - Each engine runs one flush worker and one compaction worker (which fans out
   across `background_threads` for pieces). `Engine::close` or dropping the last
   `Engine` and `Keyspace` handle joins both workers and releases `LOCK` without
-  writing to disk. After `close`, remaining handles fail with `Stopped`;
-  existing `Snapshot` handles keep working.
+  writing to disk. After `close`, writes, latest-state reads (including every
+  step of a scan), keyspace changes and checkpoints fail with `Stopped`.
+  `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
+  `keyspaces` and `metadata` keep answering with the state at close.
 
 ### Durability, checkpoints and recovery
 

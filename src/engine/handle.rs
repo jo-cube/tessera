@@ -543,8 +543,11 @@ impl Engine {
     }
 
     /// Closes the engine: waits for operations in progress, stops both
-    /// workers and releases the directory lock. Other handles then fail with
-    /// [`ErrorKind::Stopped`]; snapshots, and readers of them, keep working.
+    /// workers and releases the directory lock. Writes, latest-state reads,
+    /// keyspace changes and checkpoints through other handles then fail with
+    /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
+    /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
+    /// [`Engine::metadata`] keep answering with the state at close.
     /// It writes nothing, so writes since the last checkpoint are lost.
     /// Closing a closed engine does nothing.
     ///

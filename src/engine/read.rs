@@ -1020,7 +1020,7 @@ pub struct Scan<'r> {
     limit: Limit<'r>,
     /// An excluded start the runs have not passed yet.
     skip: Option<&'r [u8]>,
-    /// A failure found before the first step, returned by it.
+    /// A failure found before the first step, returned by every step.
     error: Option<Error>,
 }
 
@@ -1068,12 +1068,12 @@ impl<'r> Scan<'r> {
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the scan touches;
     /// [`ErrorKind::KeyspaceDropped`], [`ErrorKind::UnknownKeyspace`] or
-    /// [`ErrorKind::Stopped`] as for [`Reader::get`], from the first step.
+    /// [`ErrorKind::Stopped`] as for [`Reader::get`], from every step.
     /// Discard the scan after an error.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
+        if let Some(error) = &self.error {
+            return Err(Error::new(error.kind(), error.to_string()));
         }
         Ok(self.next_record()?.map(|record| (record.key, record.value)))
     }

@@ -345,6 +345,30 @@ fn a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
     assert_eq!(engine.core.level0_flushes.load(Ordering::Acquire), 0);
 }
 
+/// A scan that cannot start returns its error at every step, never an end.
+#[test]
+fn a_scan_of_a_dropped_keyspace_fails_at_every_step() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let (doomed, _kept) = fill_runs(&engine);
+    let snapshot = engine.snapshot();
+    assert!(engine.drop_keyspace("doomed").unwrap());
+    let later = engine.snapshot();
+    let (mut latest, mut before, mut after) = (engine.reader(), snapshot.reader(), later.reader());
+    let mut latest = latest.range(&doomed, ..);
+    let mut after = after.range(&doomed, ..);
+    for _ in 0..3 {
+        for scan in [&mut latest, &mut after] {
+            let error = scan.next().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::KeyspaceDropped, "{error}");
+        }
+    }
+    // A snapshot taken before the drop keeps reading the keyspace.
+    assert_eq!(
+        before.range(&doomed, ..).next().unwrap(),
+        Some((&b"a"[..], &b"3"[..]))
+    );
+}
+
 /// A scan that fails because its keyspace was dropped holds no view, so an
 /// idle reader does not keep sources the engine has since replaced.
 #[test]
