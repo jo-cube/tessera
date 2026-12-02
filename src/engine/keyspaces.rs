@@ -323,6 +323,7 @@ impl SharedState {
             .max()
             .unwrap_or(0);
         self.max_level0_flushes = self.max_level0_flushes.max(self.level0_flushes);
+        super::shared_writes::note(super::Scope::Global, 1);
         mirror.store(self.level0_flushes, Ordering::Release);
     }
 
@@ -332,6 +333,7 @@ impl SharedState {
             .iter()
             .map(|(&id, space)| (id, Arc::clone(&space.directory)))
             .collect();
+        super::shared_writes::note(super::Scope::Global, 1);
         dir_version.fetch_add(1, Ordering::Release);
     }
 

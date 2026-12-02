@@ -26,6 +26,7 @@ impl Signal {
         }
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Progress> {
+        super::shared_writes::note(super::Scope::Global, 1);
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub(super) fn failed(&self, progress: &Progress) -> bool {

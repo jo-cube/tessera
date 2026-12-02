@@ -4,12 +4,19 @@
 
 pub use super::checkpoint::CheckpointReport;
 pub use super::read::ReaderCounters;
+pub use super::shared_writes::SharedWrites;
 pub use super::stats::{EngineStats, FlushReport, KeyspaceDetail};
 pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
 pub use crate::chunk::{BuildCounters, Erasure};
 pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
 pub use crate::run::{BlockDecode, MergeWorkspace, with_block_observer};
+
+/// Writes the calling thread has made so far to memory the engine's other
+/// threads also use; see [`SharedWrites`].
+pub fn shared_writes() -> SharedWrites {
+    super::shared_writes::this_thread()
+}
 
 /// Engine operations for tools and tests.
 pub trait EngineDiagnostics {

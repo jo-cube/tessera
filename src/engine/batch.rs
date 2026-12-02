@@ -389,6 +389,7 @@ impl Core {
             seq += 1;
         }
         self.chunks.ingested_in(p, batch.bytes.len());
+        shared_writes::note(Scope::Partition, 1);
         seq - 1
     }
 
@@ -472,6 +473,7 @@ impl Core {
             for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
                 self.note_active_charged(p, guard);
                 self.chunks.ingested_in(p, payload_bytes[idx]);
+                shared_writes::note(Scope::Partition, 1);
             }
             if was_below && self.est_active_charged_multi(&guards) >= self.quiet_tail_min() {
                 self.arm_quiet_tail();

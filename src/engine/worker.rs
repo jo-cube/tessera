@@ -287,6 +287,7 @@ impl Signal {
     fn lock(&self) -> MutexGuard<'_, Progress> {
         // Every update to the progress is a few assignments that cannot panic
         // part way, so a poisoned lock still holds consistent counters.
+        super::shared_writes::note(super::Scope::Global, 1);
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

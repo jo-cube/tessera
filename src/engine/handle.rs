@@ -75,6 +75,7 @@ impl Shared {
 
     /// Admits an operation while the engine is open, until the guard drops.
     pub(super) fn enter(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        super::shared_writes::note(super::Scope::Striped, 1);
         let open = self.open[open_stripe()]
             .0
             .read()

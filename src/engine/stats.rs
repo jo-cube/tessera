@@ -107,6 +107,8 @@ pub struct EngineStats {
     /// Levels below level 0, including empty ones, which compaction adds
     /// as the data grows.
     pub levels: usize,
+    /// Memtable partitions, fixed at open.
+    pub partitions: usize,
     /// Flushes published since the engine started, whether a write or the
     /// caller started them.
     pub flushes: u64,

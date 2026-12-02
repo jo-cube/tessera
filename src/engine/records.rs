@@ -239,6 +239,7 @@ impl RecordCache {
 
 impl Shard {
     fn lock(&self) -> MutexGuard<'_, Entries> {
+        super::shared_writes::note(super::Scope::Striped, 1);
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

@@ -39,6 +39,7 @@ mod pieces;
 mod read;
 mod records;
 mod resources;
+mod shared_writes;
 mod stats;
 mod worker;
 
@@ -84,6 +85,7 @@ use options::ConfigError;
 pub use options::{Compression, Options};
 use read::View;
 pub use read::{KeyRange, MultiGet, Reader, Scan, Snapshot};
+use shared_writes::Scope;
 pub(crate) use stats::{EngineStats, FlushReport, KeyspaceDetail};
 use worker::BackgroundError;
 #[cfg(test)]
@@ -815,6 +817,7 @@ impl Core {
         if self.last_seq.load(Ordering::Relaxed) > u64::MAX - count {
             panic!("{SEQUENCES}");
         }
+        shared_writes::note(Scope::Global, 1);
         let prev = self.last_seq.fetch_add(count, Ordering::AcqRel);
         assert!(prev <= u64::MAX - count, "{SEQUENCES}");
         prev + 1
@@ -831,6 +834,7 @@ impl Core {
             .fold(part.active.memory().charged, |sum, table| {
                 sum.saturating_add(table.memory().charged)
             });
+        shared_writes::note(Scope::Partition, 1);
         self.partitions[slot]
             .memtable_charged
             .store(charged, Ordering::Relaxed);
@@ -879,11 +883,13 @@ impl Core {
         if active >= part.reported_active.saturating_add(step) {
             let delta = active - part.reported_active;
             part.reported_active = active;
+            shared_writes::note(Scope::Global, 1);
             return self.active_charged.fetch_add(delta, Ordering::AcqRel) + delta;
         }
         if part.reported_active > active && (active == 0 || part.reported_active - active >= step) {
             let delta = part.reported_active - active;
             part.reported_active = active;
+            shared_writes::note(Scope::Global, 1);
             return self
                 .active_charged
                 .fetch_sub(delta, Ordering::AcqRel)
@@ -899,6 +905,7 @@ impl Core {
             part.reported_active = active;
             total = total.saturating_add(active);
         }
+        shared_writes::note(Scope::Global, 1);
         self.active_charged.store(total, Ordering::Release);
         total
     }
@@ -938,6 +945,7 @@ impl Core {
             let cache = Arc::new(ReaderCache {
                 cached: Mutex::new(None),
             });
+            shared_writes::note(Scope::Global, 1);
             let mut caches = self
                 .reader_caches
                 .lock()
@@ -1018,6 +1026,15 @@ impl Core {
     }
 
     fn lock<G>(&self, level: u16, acquire: impl FnOnce() -> G) -> LockGuard<G> {
+        let per_partition = (LOCK_PARTITION_BASE..LOCK_SHARED).contains(&level);
+        shared_writes::note(
+            if per_partition {
+                Scope::Partition
+            } else {
+                Scope::Global
+            },
+            1,
+        );
         #[cfg(any(test, debug_assertions))]
         let _order = Some(lock_order::enter(self, level));
         let _ = level;
@@ -1296,6 +1313,7 @@ impl Core {
         part.last_seq = seq;
         let after = self.note_active_charged(p, part);
         self.chunks.ingested_in(p, key.key.len() + val_len);
+        shared_writes::note(Scope::Partition, 1);
         if was_below && after >= self.quiet_tail_min() {
             self.arm_quiet_tail();
         }
@@ -1328,6 +1346,7 @@ impl Core {
             }
         }
         if froze {
+            shared_writes::note(Scope::Global, 3 + u64::from(timing));
             if timing {
                 self.timing_rotations.fetch_add(1, Ordering::Relaxed);
             }
@@ -1501,6 +1520,10 @@ impl Core {
                 }
             }
             let shared = self.read_shared();
+            // Each table's reference count, and the directories' and live
+            // snapshots' counts.
+            shared_writes::note(Scope::Partition, tables.len() as u64);
+            shared_writes::note(Scope::Global, 2);
             return View {
                 tables,
                 part_ranges: ranges.map(Vec::into_boxed_slice),
@@ -2144,6 +2167,7 @@ impl Core {
             level0_flushes: shared.level0_flushes,
             level0_runs: sum(|space| space.level0_runs),
             levels: most(|space| space.levels),
+            partitions: self.partitions.len(),
             flushes: shared.flushes,
             flushed_bytes: shared.flushed_bytes,
             keyspaces: spaces.len(),
@@ -2210,6 +2234,7 @@ impl Core {
             let part = self.partition_at(slot);
             #[cfg(any(test, feature = "diagnostics"))]
             let start = std::time::Instant::now();
+            shared_writes::note(Scope::Partition, 2);
             part.waiting_writers.fetch_add(1, Ordering::AcqRel);
             let _waiting = WaitingWriter(&part.waiting_writers);
             let _gate = part.pass_gate();

@@ -7,7 +7,11 @@
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT] [--copy-audit]
 //! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [SCENARIO...]`
+//! [--shared-writes] [SCENARIO...]`
+//!
+//! `--shared-writes` prints only the writes one operation makes, on an idle
+//! engine, to memory other threads share: engine-wide, per partition and
+//! striped (`shared_writes` rows, means over repeated operations).
 //!
 //! With `--keyspaces N`, record `i` goes to keyspace `i % N`, so the same
 //! records spread over N keyspaces; every read is checked in its keyspace.
@@ -17,7 +21,7 @@ use std::time::Instant;
 use tessera::diagnostics::{
     self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics, SegmentSample,
 };
-use tessera::{Compression, Engine, Keyspace, Options};
+use tessera::{Compression, Engine, Keyspace, Options, PartitionKey, WriteBatch};
 
 pub(crate) mod c2;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
@@ -1220,6 +1224,62 @@ fn main() {
     entry(None);
 }
 
+/// The mean shared-memory writes of each kind of operation, on this thread,
+/// with the record cache on and no background work pending.
+fn shared_writes() {
+    const OPS: u32 = 256;
+    let mut options = Options::default();
+    options.record_cache_size = 1 << 20;
+    let engine = Engine::in_memory(options).unwrap();
+    let ks = engine
+        .keyspace_with("rows", PartitionKey::WholeKey)
+        .unwrap();
+    for i in 0..OPS {
+        ks.put(&i.to_be_bytes(), b"stored").unwrap();
+    }
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let partitions = engine.engine_stats().partitions;
+    println!("shared_writes,operation,partitions,global,partition,striped");
+    let row = |name: &str, op: &mut dyn FnMut(u32)| {
+        let before = diagnostics::shared_writes();
+        for i in 0..OPS {
+            op(i);
+        }
+        let used = diagnostics::shared_writes() - before;
+        let mean = |count: u64| count as f64 / f64::from(OPS);
+        println!(
+            "shared_writes,{name},{partitions},{:.2},{:.2},{:.2}",
+            mean(used.global),
+            mean(used.partition),
+            mean(used.striped)
+        );
+    };
+    row("put", &mut |i| {
+        ks.put(&(OPS + i).to_be_bytes(), b"new").unwrap()
+    });
+    row("batch_8_keys", &mut |i| {
+        let mut batch = WriteBatch::new();
+        for k in 0..8 {
+            batch.put(&ks, &(OPS * (2 + k) + i).to_be_bytes(), b"batched");
+        }
+        engine.write(&batch).unwrap();
+    });
+    let mut reader = engine.reader();
+    row("get_memtable", &mut |i| {
+        assert!(reader.get(&ks, &(OPS + i).to_be_bytes()).unwrap().is_some());
+    });
+    row("get_run", &mut |i| {
+        assert!(reader.get(&ks, &i.to_be_bytes()).unwrap().is_some());
+    });
+    row("scan_10", &mut |i| {
+        let mut scan = reader.range(&ks, i.to_be_bytes().as_slice()..);
+        for _ in 0..10 {
+            scan.next().unwrap();
+        }
+    });
+}
+
 pub fn entry(sample_probe: Option<SampleProbe>) {
     diagnostics::set_bottom_job_observer(|job| {
         BOTTOM_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1262,6 +1322,10 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "--zipf" => flags.zipf = true,
             "--read-shapes" => flags.read_shapes = true,
             "--reuse" => flags.reuse = true,
+            "--shared-writes" => {
+                shared_writes();
+                return;
+            }
             "--keyspaces" => {
                 flags.keyspaces = args.next().expect("N").parse().expect("positive N");
                 assert!(flags.keyspaces > 0, "--keyspaces needs at least 1");

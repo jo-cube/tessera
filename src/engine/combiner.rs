@@ -407,6 +407,8 @@ impl WriteCombiner {
             .compare_exchange(0, DIRECT_STEP, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            // Entering, and leaving when the guard drops.
+            shared_writes::note(Scope::Partition, 2);
             Some(DirectGuard { combiner: self })
         } else {
             None
@@ -428,7 +430,10 @@ impl WriteCombiner {
                 Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(true),
+                Ok(_) => {
+                    shared_writes::note(Scope::Partition, 1);
+                    return Ok(true);
+                }
                 Err(observed) => current = observed,
             }
         }
@@ -444,6 +449,7 @@ impl WriteCombiner {
     }
 
     fn lock_shard(&self, index: usize) -> MutexGuard<'_, VecDeque<Entry>> {
+        shared_writes::note(Scope::Partition, 1);
         self.shards[index]
             .entries
             .lock()
@@ -523,6 +529,7 @@ impl WriteCombiner {
                 return;
             }
             self.mode.fetch_and(!COMBINING, Ordering::SeqCst);
+            shared_writes::note(Scope::Partition, 1);
             if self.pending_mask.load(Ordering::SeqCst) == 0 {
                 return;
             }
@@ -678,6 +685,7 @@ impl Core {
         // Pairs with `handoff_or_release`'s SeqCst clear of COMBINING and load
         // of `pending_mask` so no enqueued entry is stranded without a leader.
         combiner.pending_mask.fetch_or(bit, Ordering::SeqCst);
+        shared_writes::note(Scope::Partition, 1);
         if (combiner.mode.load(Ordering::SeqCst) & COMBINING) == 0
             && matches!(combiner.try_claim_leader(), Ok(true))
         {
@@ -853,6 +861,7 @@ impl Core {
                 part.accept(keyspace, key, value);
                 part.last_seq = seq;
                 self.chunks.ingested_in(p, op.payload_bytes());
+                shared_writes::note(Scope::Partition, 1);
                 seq
             }
             OpRef::Batch { batch, .. } => {

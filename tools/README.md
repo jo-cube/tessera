@@ -42,6 +42,13 @@ whole-block cache charged decoded bytes, a record cache charged key + value +
 record) and a negative cache charged key + 64 B. Reuse streams are ten times
 the 64 MiB record count long; the first half warms the caches.
 
+`--shared-writes` runs alone: on one thread of an idle engine it prints, per
+put, 8-key batch, memtable get, run get and 10-record scan, the mean writes to
+memory other threads share (engine-wide atomics, lock words and reference
+counts; per-partition ones; striped ones), as `diagnostics::shared_writes`
+counts them. Each lock acquisition counts once. Fewer engine-wide writes per
+operation is what lets an operation scale across cores.
+
 Audit flags: `--copy-audit` prints, per bottom input segment of every level-0
 → bottom merge, how many blocks could be copied verbatim (no other input's key
 in range, all sequences 0, no tombstone), and the level-0 block bytes those
