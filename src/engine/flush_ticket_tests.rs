@@ -228,7 +228,10 @@ fn timing_determined_rotations_are_flagged() {
     assert!(tickets[&0].timing);
     assert!(tickets[&1].timing);
     assert!(!tickets[&2].timing);
-    assert_eq!(engine.core.timing_rotations.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        engine.core.gates.timing_rotations.load(Ordering::Relaxed),
+        2
+    );
 }
 
 #[test]

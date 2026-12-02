@@ -6,6 +6,9 @@ use super::*;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Condvar;
 
+/// Aligned so that the flusher's and waiters' locking shares no line with
+/// the engine's read-only settings.
+#[repr(align(128))]
 pub(super) struct Signal {
     progress: Mutex<Progress>,
     changed: Condvar,
@@ -95,7 +98,7 @@ fn run(core: &Core) {
         }
         #[cfg(test)]
         {
-            if core.frozen_cohorts.load(Ordering::Acquire) == 0 {
+            if core.gates.frozen_cohorts.load(Ordering::Acquire) == 0 {
                 continue;
             }
             let hook = core.before_flush_select.lock().unwrap().clone();

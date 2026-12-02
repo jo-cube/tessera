@@ -318,8 +318,8 @@ impl<'e> BuiltCompaction<'e> {
             .extend(outputs.iter().cloned());
         state.published(
             [job.keyspace],
-            &job.engine.level0_flushes,
-            &job.engine.dir_version,
+            &job.engine.gates.level0_flushes,
+            &job.engine.gates.dir_version,
         );
         let removed: Vec<_> = bottom
             .iter()

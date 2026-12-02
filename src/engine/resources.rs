@@ -6,7 +6,10 @@ use super::*;
 use std::sync::Condvar;
 use std::sync::atomic::Ordering;
 
+/// Aligned so that waits and background builds, which write it, share no
+/// line with the engine's read-only settings.
 #[derive(Default)]
+#[repr(align(128))]
 pub(super) struct Progress {
     event: Mutex<Estimates>,
     changed: Condvar,
@@ -1155,7 +1158,7 @@ mod tests {
         core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
         core.chunks.trim();
         let limit = core.stats().used;
-        core.level0_stop.store(4, Ordering::Release);
+        core.gates.level0_stop.store(4, Ordering::Release);
         let (build_tx, build_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel::<()>();
         let resume_rx = Mutex::new(resume_rx);

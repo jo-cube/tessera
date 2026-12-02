@@ -362,7 +362,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         "no quiet or pressure compaction may fire during steady writes"
     );
     assert_eq!(
-        engine.core.timing_rotations.load(Ordering::Relaxed),
+        engine.core.gates.timing_rotations.load(Ordering::Relaxed),
         0,
         "no timing rotation may fire during steady writes"
     );

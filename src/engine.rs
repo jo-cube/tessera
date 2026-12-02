@@ -368,6 +368,9 @@ impl Partition {
     }
 }
 
+/// Aligned so that its lock word, written by every scan, snapshot and
+/// publication, shares no line with fields that are only read.
+#[repr(align(128))]
 struct SharedState {
     /// The live keyspaces by ID. Created and dropped under this lock, so
     /// every write, read and snapshot agrees on them.
@@ -529,18 +532,27 @@ impl Drop for TakenDirectories<'_> {
     }
 }
 
-/// Everything an engine shares with its background worker.
-struct Core {
-    chunks: ChunkPool,
-    /// Per-partition memtable state, lock, writer-priority gate and combiner.
-    partitions: Box<[Partition]>,
+/// The engine-wide counters every write changes. 128 bytes covers the
+/// 64-byte cache lines of most cores and the 128-byte lines (or adjacent-line
+/// prefetch) of others. Each write moves this line
+/// to its core; keeping it apart from [`Gates`] and the settings means that
+/// move does not also take lines that other cores only read.
+#[repr(align(128))]
+struct WriteCounters {
     /// Global sequence counter; allocated under partition write locks.
     last_seq: AtomicU64,
-    /// Coarse sum of active memtable charges across partitions.
+    /// Coarse sum of active memtable charges across partitions, folded in
+    /// once a partition's charge moves by `active_charge_step`.
     active_charged: AtomicUsize,
-    timing_rotations: AtomicU64,
-    /// Per-partition delta before updating `active_charged`.
-    active_charge_step: usize,
+}
+
+/// What every write checks before it proceeds (cohort, checkpoint and
+/// level-0 limits) and every latest-state read checks (`dir_version`). Each
+/// changes about once per memtable's worth of writes, at a rotation, flush or
+/// publication, so the line stays shared in every core's cache between
+/// those, and one line serves all the checks.
+#[repr(align(128))]
+struct Gates {
     /// Frozen cohorts awaiting flush across all partitions.
     frozen_cohorts: AtomicUsize,
     /// Set while a checkpoint that found the frozen-cohort limit holds the
@@ -548,15 +560,40 @@ struct Core {
     checkpoint_slot: AtomicBool,
     /// Monotonic cohort rotation counter; lets racing writers skip duplicate rotations.
     rotations: AtomicU64,
-    shared: RwLock<SharedState>,
-    /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
-    dir_version: AtomicU64,
-    /// Active readers' directory caches, cleared after runs are retired.
-    reader_caches: Mutex<Vec<Weak<ReaderCache>>>,
+    timing_rotations: AtomicU64,
     /// Mirrors `SharedState::level0_flushes` for lock-free admission checks.
     level0_flushes: AtomicUsize,
     /// Level-0 writer stop; deterministic tests may change it.
     level0_stop: AtomicUsize,
+    /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
+    dir_version: AtomicU64,
+}
+
+/// Everything an engine shares with its background worker.
+///
+/// Fields are grouped by who writes them and how often, because Rust lays out
+/// fields in any order and a line written by one core is lost from every
+/// other core's cache. [`WriteCounters`] are written by every write and
+/// [`Gates`] read by every operation, each on lines of its own. The state
+/// lock ([`SharedState`]), the flush and compaction signals and the resource
+/// progress are written by scans, waits or background work, so their types
+/// are aligned to sit on lines of their own too. The rest is set at open and read by every operation, or written only
+/// by rare events (a reader's creation, a background job's start, pressure);
+/// these may share lines.
+struct Core {
+    chunks: ChunkPool,
+    /// Per-partition memtable state, lock, writer-priority gate and combiner.
+    partitions: Box<[Partition]>,
+    /// Written by every write.
+    writes: WriteCounters,
+    /// Read by every operation, written once per memtable's worth of writes.
+    gates: Gates,
+    /// Its lock word is written by every scan, snapshot and publication.
+    shared: RwLock<SharedState>,
+    /// Per-partition delta before updating `active_charged`.
+    active_charge_step: usize,
+    /// Active readers' directory caches, cleared after runs are retired.
+    reader_caches: Mutex<Vec<Weak<ReaderCache>>>,
     /// Held by a flush from start to end, so that flushes run one at a time.
     flushing: Mutex<()>,
     /// Held by a compaction from selection to publication, so that runs are
@@ -703,13 +740,20 @@ impl Core {
         Self {
             chunks,
             partitions,
-            last_seq: AtomicU64::new(last_seq),
-            active_charged: AtomicUsize::new(0),
-            timing_rotations: AtomicU64::new(0),
+            writes: WriteCounters {
+                last_seq: AtomicU64::new(last_seq),
+                active_charged: AtomicUsize::new(0),
+            },
+            gates: Gates {
+                frozen_cohorts: AtomicUsize::new(0),
+                checkpoint_slot: AtomicBool::new(false),
+                rotations: AtomicU64::new(0),
+                timing_rotations: AtomicU64::new(0),
+                level0_flushes: AtomicUsize::new(0),
+                level0_stop: AtomicUsize::new(level0_stop),
+                dir_version: AtomicU64::new(0),
+            },
             active_charge_step,
-            frozen_cohorts: AtomicUsize::new(0),
-            checkpoint_slot: AtomicBool::new(false),
-            rotations: AtomicU64::new(0),
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
@@ -727,10 +771,7 @@ impl Core {
                 flushed_bytes: 0,
                 flush_totals: FlushReport::default(),
             }),
-            dir_version: AtomicU64::new(0),
             reader_caches: Mutex::new(Vec::new()),
-            level0_flushes: AtomicUsize::new(0),
-            level0_stop: AtomicUsize::new(level0_stop),
             flushing: Mutex::new(()),
             compacting: Mutex::new(()),
             background_threads: options.background_threads,
@@ -814,17 +855,17 @@ impl Core {
 
     fn alloc_seqs(&self, count: u64) -> u64 {
         debug_assert!(count > 0);
-        if self.last_seq.load(Ordering::Relaxed) > u64::MAX - count {
+        if self.writes.last_seq.load(Ordering::Relaxed) > u64::MAX - count {
             panic!("{SEQUENCES}");
         }
         shared_writes::note(Scope::Global, 1);
-        let prev = self.last_seq.fetch_add(count, Ordering::AcqRel);
+        let prev = self.writes.last_seq.fetch_add(count, Ordering::AcqRel);
         assert!(prev <= u64::MAX - count, "{SEQUENCES}");
         prev + 1
     }
 
     fn current_seq(&self) -> u64 {
-        self.last_seq.load(Ordering::Acquire)
+        self.writes.last_seq.load(Ordering::Acquire)
     }
 
     fn sync_memtable_charged(&self, slot: usize, part: &PartState) {
@@ -841,7 +882,7 @@ impl Core {
     }
 
     fn rotation_epoch(&self) -> u64 {
-        self.rotations.load(Ordering::Acquire)
+        self.gates.rotations.load(Ordering::Acquire)
     }
 
     fn add_unreported(base: usize, part: &PartState) -> usize {
@@ -857,18 +898,17 @@ impl Core {
         if self.partitions.len() == 1 {
             return part.active.memory().charged;
         }
-        Self::add_unreported(self.active_charged.load(Ordering::Relaxed), part)
+        Self::add_unreported(self.writes.active_charged.load(Ordering::Relaxed), part)
     }
 
     fn est_active_charged_multi(&self, guards: &[PartWriteGuard<'_>]) -> usize {
         if self.partitions.len() == 1 {
             return guards[0].active.memory().charged;
         }
-        guards
-            .iter()
-            .fold(self.active_charged.load(Ordering::Relaxed), |est, g| {
-                Self::add_unreported(est, g)
-            })
+        guards.iter().fold(
+            self.writes.active_charged.load(Ordering::Relaxed),
+            |est, g| Self::add_unreported(est, g),
+        )
     }
 
     /// Updates partition `p`'s charge mirror and folds coarse active deltas
@@ -884,13 +924,18 @@ impl Core {
             let delta = active - part.reported_active;
             part.reported_active = active;
             shared_writes::note(Scope::Global, 1);
-            return self.active_charged.fetch_add(delta, Ordering::AcqRel) + delta;
+            return self
+                .writes
+                .active_charged
+                .fetch_add(delta, Ordering::AcqRel)
+                + delta;
         }
         if part.reported_active > active && (active == 0 || part.reported_active - active >= step) {
             let delta = part.reported_active - active;
             part.reported_active = active;
             shared_writes::note(Scope::Global, 1);
             return self
+                .writes
                 .active_charged
                 .fetch_sub(delta, Ordering::AcqRel)
                 .saturating_sub(delta);
@@ -906,7 +951,7 @@ impl Core {
             total = total.saturating_add(active);
         }
         shared_writes::note(Scope::Global, 1);
-        self.active_charged.store(total, Ordering::Release);
+        self.writes.active_charged.store(total, Ordering::Release);
         total
     }
 
@@ -917,7 +962,7 @@ impl Core {
     }
 
     fn level0_stop(&self) -> usize {
-        self.level0_stop.load(Ordering::Relaxed)
+        self.gates.level0_stop.load(Ordering::Relaxed)
     }
 
     /// Whether writers must wait for a flush before freezing another cohort.
@@ -925,16 +970,16 @@ impl Core {
     /// writers cannot take the slot its flush freed and keep it from finishing.
     /// Read under every partition's write lock, where the slot is also taken.
     fn frozen_full(&self) -> bool {
-        let reserved = usize::from(self.checkpoint_slot.load(Ordering::Acquire));
-        self.frozen_cohorts.load(Ordering::Acquire) + reserved >= self.max_frozen_memtables
+        let reserved = usize::from(self.gates.checkpoint_slot.load(Ordering::Acquire));
+        self.gates.frozen_cohorts.load(Ordering::Acquire) + reserved >= self.max_frozen_memtables
     }
 
     fn level0_full(&self) -> bool {
-        self.level0_flushes.load(Ordering::Acquire) >= self.level0_stop()
+        self.gates.level0_flushes.load(Ordering::Acquire) >= self.level0_stop()
     }
 
     pub(super) fn dir_version(&self) -> u64 {
-        self.dir_version.load(Ordering::Acquire)
+        self.gates.dir_version.load(Ordering::Acquire)
     }
 
     pub(super) fn reader_cache<'c>(
@@ -1070,7 +1115,7 @@ impl Core {
                     "test",
                     self.level_ratio,
                     SessionRule::Plain,
-                    &self.dir_version,
+                    &self.gates.dir_version,
                 )
                 .unwrap(),
         };
@@ -1348,11 +1393,11 @@ impl Core {
         if froze {
             shared_writes::note(Scope::Global, 3 + u64::from(timing));
             if timing {
-                self.timing_rotations.fetch_add(1, Ordering::Relaxed);
+                self.gates.timing_rotations.fetch_add(1, Ordering::Relaxed);
             }
-            self.active_charged.store(0, Ordering::Release);
-            self.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
-            self.rotations.fetch_add(1, Ordering::AcqRel);
+            self.writes.active_charged.store(0, Ordering::Release);
+            self.gates.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
+            self.gates.rotations.fetch_add(1, Ordering::AcqRel);
         }
         froze
     }
@@ -1362,10 +1407,12 @@ impl Core {
         let reported = part.reported_active;
         self.freeze_active_at(0, part, false);
         if reported > 0 {
-            self.active_charged.fetch_sub(reported, Ordering::AcqRel);
+            self.writes
+                .active_charged
+                .fetch_sub(reported, Ordering::AcqRel);
         }
-        self.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
-        self.rotations.fetch_add(1, Ordering::AcqRel);
+        self.gates.frozen_cohorts.fetch_add(1, Ordering::AcqRel);
+        self.gates.rotations.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
@@ -1554,7 +1601,7 @@ impl Core {
         let Some(&id) = shared.names.get(name) else {
             return false;
         };
-        if !shared.remove_keyspace(name, &self.level0_flushes, &self.dir_version) {
+        if !shared.remove_keyspace(name, &self.gates.level0_flushes, &self.gates.dir_version) {
             return false;
         }
         drop(shared);
@@ -1577,7 +1624,7 @@ impl Core {
             return Err(error);
         }
         while parts.iter().any(|p| !p.active.is_empty())
-            && self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
+            && self.gates.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
         {
             drop(parts);
             self.flush_signal.request();
@@ -1658,7 +1705,7 @@ impl Core {
     }
 
     fn arm_quiet_tail(&self) {
-        if self.frozen_cohorts.load(Ordering::Acquire) == 0
+        if self.gates.frozen_cohorts.load(Ordering::Acquire) == 0
             && let Some(signal) = &self.background
         {
             signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
@@ -1877,7 +1924,7 @@ impl Core {
                 if cfg!(any(test, debug_assertions)) {
                     space.levels.check(&space.runs);
                 }
-                state.levels_changed(&self.level0_flushes);
+                state.levels_changed(&self.gates.level0_flushes);
                 self.flush_signal.request();
                 drop(state);
                 #[cfg(test)]
@@ -2397,6 +2444,7 @@ impl Engine {
     /// Changes the level-0 stop for backpressure correctness tests.
     pub(crate) fn set_level0_stop(&self, stop: usize) {
         self.core
+            .gates
             .level0_stop
             .store(stop, std::sync::atomic::Ordering::Release);
     }
@@ -3133,6 +3181,7 @@ mod tests {
         assert!(stats.level0_flushes > 0);
         engine
             .core
+            .gates
             .level0_stop
             .store(stats.level0_flushes, Ordering::Release);
         engine.core.fail_compaction.store(true, Ordering::SeqCst);

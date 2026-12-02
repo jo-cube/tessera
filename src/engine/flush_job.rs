@@ -264,8 +264,8 @@ impl<'e> BuiltFlush<'e> {
         if !published_ids.is_empty() {
             shared.published(
                 published_ids,
-                &job.engine.level0_flushes,
-                &job.engine.dir_version,
+                &job.engine.gates.level0_flushes,
+                &job.engine.gates.dir_version,
             );
         }
         #[cfg(feature = "diagnostics")]
@@ -304,6 +304,7 @@ impl<'e> BuiltFlush<'e> {
         }
         let remaining_cohorts = job
             .engine
+            .gates
             .frozen_cohorts
             .fetch_sub(job.cohorts, Ordering::AcqRel)
             - job.cohorts;

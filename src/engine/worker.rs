@@ -71,7 +71,10 @@ impl fmt::Display for BackgroundError {
 
 impl std::error::Error for BackgroundError {}
 
-/// The worker's mailbox, shared through the engine's core.
+/// The worker's mailbox, shared through the engine's core. Aligned so that
+/// the worker's and waiters' locking shares no line with the engine's
+/// read-only settings.
+#[repr(align(128))]
 pub(super) struct Signal {
     progress: Mutex<Progress>,
     changed: Condvar,

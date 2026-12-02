@@ -91,7 +91,7 @@ fn assert_invisible(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>)
     assert!(!shared.keyspaces.contains_key(&handle.id()));
     assert!(keyspaces::directory_of(&shared.directories, handle.id()).is_none());
     assert_eq!(
-        engine.core.level0_flushes.load(Ordering::Acquire),
+        engine.core.gates.level0_flushes.load(Ordering::Acquire),
         shared.level0_flushes
     );
 }
@@ -342,7 +342,7 @@ fn a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
         assert_eq!(settle.join().unwrap(), None);
     });
     assert_settled(&engine, &[]);
-    assert_eq!(engine.core.level0_flushes.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.gates.level0_flushes.load(Ordering::Acquire), 0);
 }
 
 /// A scan that cannot start returns its error at every step, never an end.

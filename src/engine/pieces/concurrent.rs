@@ -230,8 +230,8 @@ impl CompactionJob<'_> {
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
             state.published(
                 [self.keyspace],
-                &self.engine.level0_flushes,
-                &self.engine.dir_version,
+                &self.engine.gates.level0_flushes,
+                &self.engine.gates.dir_version,
             );
         }
         drop(split);

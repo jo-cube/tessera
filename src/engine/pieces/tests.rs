@@ -45,7 +45,11 @@ fn fixture_with_threads(background_threads: usize) -> Engine {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for key in 0..KEYS {
@@ -371,7 +375,11 @@ fn corruption_in_a_middle_piece_preserves_completed_publications() {
             .unwrap();
         let at = space.runs.iter().position(|r| Arc::ptr_eq(r, old)).unwrap();
         space.runs[at] = new.clone();
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
     };
     replace(&clean, &damaged);
     assert!(matches!(
@@ -859,7 +867,7 @@ fn assert_drop_between_pieces(
             assert!(!shared.keyspaces.contains_key(&id));
             assert!(keyspaces::directory_of(&shared.directories, id).is_none());
             assert_eq!(
-                engine.core.level0_flushes.load(Ordering::Acquire),
+                engine.core.gates.level0_flushes.load(Ordering::Acquire),
                 shared.level0_flushes
             );
             drop(shared);
@@ -990,7 +998,11 @@ fn count_admission_runs_three_large_pieces_together_at_three_threads() {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for round in 1..=2u8 {
@@ -1069,7 +1081,11 @@ fn memory_limit_caps_concurrent_piece_reservations() {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for key in 0..total_keys {
@@ -1128,7 +1144,11 @@ fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for key in 0..total_keys {

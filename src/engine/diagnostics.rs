@@ -578,13 +578,16 @@ pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::R
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
     (
-        core.rotations.load(std::sync::atomic::Ordering::Relaxed),
+        core.gates
+            .rotations
+            .load(std::sync::atomic::Ordering::Relaxed),
         core.read_shared()
             .keyspaces
             .values()
             .map(|s| s.levels.next_flush())
             .sum(),
-        core.timing_rotations
+        core.gates
+            .timing_rotations
             .load(std::sync::atomic::Ordering::Relaxed),
     )
 }

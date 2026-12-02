@@ -377,8 +377,8 @@ impl Core {
         }
         shared.published(
             built.iter().map(|(keyspace, _, _)| *keyspace),
-            &self.level0_flushes,
-            &self.dir_version,
+            &self.gates.level0_flushes,
+            &self.gates.dir_version,
         );
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);

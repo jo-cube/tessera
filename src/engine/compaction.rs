@@ -604,8 +604,8 @@ impl<'e> CompactionJob<'e> {
         space.runs.extend(outputs);
         state.published(
             [self.keyspace],
-            &self.engine.level0_flushes,
-            &self.engine.dir_version,
+            &self.engine.gates.level0_flushes,
+            &self.engine.gates.dir_version,
         );
         state.retire_runs(self.keyspace, inputs);
         drop(charge);

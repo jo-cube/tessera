@@ -221,6 +221,15 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   to 64 requests or 1 MiB payload per lock acquisition and hands off leadership
   to waiting writers. Followers spin for at most 20 µs elapsed before parking
   on a per-request condvar.
+- **Shared-line layout.** Data written by one core leaves every other core's
+  cache, so the engine's shared state is grouped by writer and rate, each
+  group on 128-byte-aligned lines: per-partition state; the sequence counter
+  and coarse active charge (written by every write); the cohort, checkpoint,
+  level-0 and directory-version gates (read by every operation, written about
+  once per memtable); the state lock, the flush and compaction signals and
+  resource progress (written by scans, waits or background work); and the
+  settings, which are only read. The `diagnostics` feature counts each
+  operation's writes to shared memory (`diagnostics::shared_writes`).
 - **Batches and shutdown.** Single-partition batches use the partition's
   combiner; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let

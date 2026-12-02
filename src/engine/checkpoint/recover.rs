@@ -111,7 +111,7 @@ impl Loaded {
         }
         let core = Core::with_pool(options, self.pool);
         {
-            core.last_seq.store(self.ceiling, Ordering::Release);
+            core.writes.last_seq.store(self.ceiling, Ordering::Release);
             let mut parts = core.write_all_partitions();
             for (slot, part) in parts.iter_mut().enumerate() {
                 part.last_seq = self.ceiling;
@@ -145,8 +145,8 @@ impl Loaded {
                 state.keyspaces.insert(keyspace.id, space);
                 state.account_runs(keyspace.id);
             }
-            state.refresh_directories(&core.dir_version);
-            state.levels_changed(&core.level0_flushes);
+            state.refresh_directories(&core.gates.dir_version);
+            state.levels_changed(&core.gates.level0_flushes);
         }
         core
     }

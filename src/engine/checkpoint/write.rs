@@ -220,7 +220,7 @@ impl Core {
         struct Slot<'a>(&'a Core);
         impl Slot<'_> {
             fn release(&self) {
-                if self.0.checkpoint_slot.swap(false, Ordering::AcqRel) {
+                if self.0.gates.checkpoint_slot.swap(false, Ordering::AcqRel) {
                     self.0.flush_signal.changed();
                 }
             }
@@ -240,9 +240,9 @@ impl Core {
             // the slot this flush frees keeps writers from refilling it, so
             // the next pass freezes the checkpoint's cohort whatever writers do.
             if parts.iter().any(|p| !p.active.is_empty())
-                && self.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
+                && self.gates.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
             {
-                self.checkpoint_slot.store(true, Ordering::Release);
+                self.gates.checkpoint_slot.store(true, Ordering::Release);
                 let job = FlushJob::new(self, serial, &parts, &shared);
                 drop(shared);
                 drop(parts);
@@ -274,7 +274,7 @@ impl Core {
             if parts.iter().all(|p| p.frozen.is_empty()) {
                 return image;
             }
-            let cohorts = self.frozen_cohorts.load(Ordering::Acquire);
+            let cohorts = self.gates.frozen_cohorts.load(Ordering::Acquire);
             let mut job = FlushJob::new(self, serial, &parts, &shared);
             let spaces = job.spaces.clone();
             drop(shared);

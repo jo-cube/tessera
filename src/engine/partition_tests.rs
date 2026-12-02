@@ -668,7 +668,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
 
     for op in 0..240 {
         step += 1;
-        let rot_before = engine.core.rotations.load(Ordering::Acquire);
+        let rot_before = engine.core.gates.rotations.load(Ordering::Acquire);
         match rng.below(100) {
             0..=34 => {
                 // Single put
@@ -682,14 +682,14 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     main_ks.put(key, &val).unwrap();
                     main_model.insert(key.clone(), val);
                 }
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.gates.rotations.load(Ordering::Acquire) - rot_before;
             }
             35..=49 => {
                 // Single delete
                 let key = &keys[rng.below(keys.len())];
                 main_ks.delete(key).unwrap();
                 main_model.remove(key);
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.gates.rotations.load(Ordering::Acquire) - rot_before;
             }
             50..=64 => {
                 // Single-partition cross-keyspace batch (same key in main & aux)
@@ -708,7 +708,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                 main_model.insert(key.clone(), v1);
                 assert_eq!(batch.partitions().len(), 1);
                 engine.write(&batch).unwrap();
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.gates.rotations.load(Ordering::Acquire) - rot_before;
             }
             65..=79 => {
                 // Multi-partition batch (mixed puts/deletes across random keys & keyspaces)
@@ -744,7 +744,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     ephem_model.insert(key.clone(), val);
                 }
                 engine.write(&batch).unwrap();
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.gates.rotations.load(Ordering::Acquire) - rot_before;
             }
             80..=84 => {
                 // Snapshot
@@ -755,7 +755,8 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
             85..=89 => {
                 // Flush
                 engine.flush().unwrap();
-                explicit_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                explicit_rotations +=
+                    engine.core.gates.rotations.load(Ordering::Acquire) - rot_before;
             }
             90..=93 => {
                 // Compact
@@ -925,19 +926,19 @@ fn skewed_single_partition_flushes_at_memtable_size() {
     }
     // Exactly 16 KiB charged on one partition must not have rotated early.
     assert_eq!(engine.engine_stats().flushes, 0);
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.gates.rotations.load(Ordering::Acquire), 0);
     assert_eq!(engine.engine_stats().active.charged, budget);
 
     // One more record crosses `memtable_size` and triggers the first rotation.
     ks.put(b"hot:k0064", &val).unwrap();
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core.gates.rotations.load(Ordering::Acquire), 1);
 
     // Write 3 full memtables total plus a small tail.
     for i in 65..200u32 {
         let key = format!("hot:k{i:04}");
         ks.put(key.as_bytes(), &val).unwrap();
     }
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 3);
+    assert_eq!(engine.core.gates.rotations.load(Ordering::Acquire), 3);
     engine.flush().unwrap();
     // The flusher may take two frozen tables in one job, so count tables:
     // three rotated at `memtable_size`, then the tail.
@@ -981,11 +982,13 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
             next_id += 1;
         }
         assert_eq!(
-            engine.core.rotations.load(Ordering::Acquire),
+            engine.core.gates.rotations.load(Ordering::Acquire),
             round,
             "round {round} should trigger one coordinated rotation across 8 partitions"
         );
-        crate::test_support::wait_until(|| engine.core.frozen_cohorts.load(Ordering::Acquire) == 0);
+        crate::test_support::wait_until(|| {
+            engine.core.gates.frozen_cohorts.load(Ordering::Acquire) == 0
+        });
         assert_eq!(engine.engine_stats().flushes, round);
     }
     engine.flush().unwrap();
@@ -1048,11 +1051,11 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     };
 
     // Fill until cohort 1 freezes; flusher pauses inside `before_flush_build`.
-    while engine.core.rotations.load(Ordering::Acquire) < 1 {
+    while engine.core.gates.rotations.load(Ordering::Acquire) < 1 {
         put_next(&ks);
     }
     started.wait();
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core.gates.frozen_cohorts.load(Ordering::Acquire), 1);
     assert!(
         engine.engine_stats().frozen_tables > 1,
         "cohort 1 should freeze multiple partitions together"
@@ -1060,10 +1063,10 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
 
     // Fill until cohort 2 freezes: allowed because MAX_FROZEN_MEMTABLES counts
     // cohorts (2), not individual frozen tables (up to 16).
-    while engine.core.rotations.load(Ordering::Acquire) < 2 {
+    while engine.core.gates.rotations.load(Ordering::Acquire) < 2 {
         put_next(&ks);
     }
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+    assert_eq!(engine.core.gates.frozen_cohorts.load(Ordering::Acquire), 2);
     assert!(engine.engine_stats().frozen_tables >= 4);
 
     // Spawn a writer that writes enough records to require cohort 3 and must block.
@@ -1083,7 +1086,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
             done_tx.send(()).unwrap();
         });
         crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) >= 1);
-        assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+        assert_eq!(engine.core.gates.frozen_cohorts.load(Ordering::Acquire), 2);
         assert!(done_rx.try_recv().is_err());
 
         resume.wait();
@@ -1093,7 +1096,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     next_id += 20;
 
     engine.flush().unwrap();
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.gates.frozen_cohorts.load(Ordering::Acquire), 0);
     assert_eq!(engine.engine_stats().frozen_tables, 0);
     for id in 0..next_id {
         let (_, prefix) = &groups[(id as usize) % groups.len()];
@@ -1124,8 +1127,8 @@ fn idle_engine_freezes_and_flushes_nothing() {
     assert_eq!(stats.runs, 0);
     assert_eq!(stats.active.charged, 0);
     assert_eq!(stats.pool_in_use_bytes, 0);
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.gates.frozen_cohorts.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.gates.rotations.load(Ordering::Acquire), 0);
 }
 
 #[test]

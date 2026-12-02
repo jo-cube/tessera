@@ -322,8 +322,12 @@ impl Engine {
         if !create {
             return Ok(None);
         }
-        let id =
-            state.create_keyspace(name, self.core.level_ratio, rule, &self.core.dir_version)?;
+        let id = state.create_keyspace(
+            name,
+            self.core.level_ratio,
+            rule,
+            &self.core.gates.dir_version,
+        )?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
