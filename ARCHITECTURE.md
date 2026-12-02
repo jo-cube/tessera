@@ -26,7 +26,7 @@ large write ─▶ private runs ────────────────
 - **Partitioned memtables.** At open, the engine creates `K` partitions
   (`available_parallelism().clamp(1, 32)`, capped by `(memory_limit / 4 MiB).max(1)`).
   Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
-  chunk pool and a list of frozen tables. Each tree holds only the newest update
+  chunk pool. Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
   overhead, and its 1–5 B keyspace prefix. All partitions share one
@@ -34,12 +34,21 @@ large write ─▶ private runs ────────────────
   with step `min(64 KiB, max(1, memtable_size / (16 * K)))`.
 - **Cohort rotation and flush.** When combined active charge reaches
   `memtable_size` (or one partition fills), `rotate_all` freezes every non-empty
-  partition together as one cohort in constant time (writers wait while 2 frozen
-  cohorts await flush). A dedicated flush worker merges the oldest frozen cohort
-  across partitions outside partition locks, splits output by keyspace and
-  `TARGET_RUN_LEN` (64 MiB), strips keyspace prefixes and publishes into each
-  keyspace's level 0. Ordinary flushes do not cut at level-1 boundaries so flush
-  output stays independent of compaction timing.
+  partition together into one immutable `Cohort` owned by `CohortQueue`
+  (`src/engine/cohorts.rs`). Each cohort progresses through
+  `Frozen → Building → Published → Released`, with dedicated condition variables
+  for flush work, frozen-slot room (at most 2 cohorts awaiting flush, including
+  any checkpoint `SlotGuard` reservation) and post-publication table release.
+  Freezing always enqueues the cohort for the flush worker, and dropping an
+  unpublished `FlushClaim` returns it to `Frozen` and wakes the worker. A
+  dedicated flush worker merges the oldest cohort outside partition locks,
+  splits output by keyspace and `TARGET_RUN_LEN` (64 MiB), strips keyspace
+  prefixes and publishes into each keyspace's level 0 under `shared.write()`
+  without taking partition locks. Runs are installed and `dir_version` bumped
+  before removing the cohort from visible frozen cohorts; a `ReleaseGuard` marks
+  the cohort `Released` only after its tables drop, independent of worker
+  health. Ordinary flushes do not cut at level-1 boundaries so flush output
+  stays independent of compaction timing.
 - **Large writes.** A `WriteBatch` charged at least `memtable_size / 2` with
   strictly ascending keys, or any batch charged over `memtable_size` (sorted by
   operation positions, keeping the last operation per key), builds runs directly
@@ -160,11 +169,13 @@ one pass.
   list out of its slot while it decodes and puts it back only if still
   current, so clearing never waits for a read.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
-  partition read lock to probe active and frozen memtables, then releases the
-  lock and searches the keyspace's `RunDirectory` (at most one candidate per
-  group by binary search, pruned by key range, Bloom filter and sequence floor
-  before decoding one block into pooled reusable buffers). `multi_get` routes
-  keys by partition, sorts them and decodes each block once per call.
+  partition read lock to probe the active memtable, releases the lock, checks
+  any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
+  none are frozen), and searches the keyspace's `RunDirectory` (at most one
+  candidate per group by binary search, pruned by key range, Bloom filter and
+  sequence floor before decoding one block into pooled reusable buffers).
+  `multi_get` routes keys by partition, sorts them and decodes each block once
+  per call.
 - **Record cache.** Opt-in (`record_cache_size`), 16 mutex-sharded maps with a
   second-chance eviction queue and second-miss admission filter. A latest-state
   get or multi-get that misses memtables probes the cache with the exact
@@ -238,10 +249,11 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
 - **Shared-line layout.** Data written by one core leaves every other core's
   cache, so the engine's shared state is grouped by writer and rate, each
   group on 128-byte-aligned lines: per-partition state; the sequence counter
-  and coarse active charge (written by every write); the cohort, checkpoint,
-  level-0 and directory-version gates (read by every operation, written about
-  once per memtable); the state lock, the flush and compaction signals and
-  resource progress (written by scans, waits or background work); and the
+  and coarse active charge (written by every write); the level-0 and
+  directory-version gates (read by every operation, written about once per
+  memtable); `CohortQueue` (with its reader-side frozen flag separated from its
+  queue lock and waits); the state lock, the compaction and ingest-gate signals
+  and resource progress (written by scans, waits or background work); and the
   settings, which are only read. The `diagnostics` feature counts each
   operation's writes to shared memory (`diagnostics::shared_writes`).
 - **Batches and shutdown.** Single-partition batches use the partition's
