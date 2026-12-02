@@ -140,7 +140,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   returns a `Reader` whose `get` and `multi_get` each see the state of their
   moment (`multi_get` is consistent across its keys; separate calls may see
   different states). A scan pins the state at start until the reader's next
-  call or drop.
+  call or drop; a scan that fails to start pins nothing.
 - **Snapshots:** `Engine::snapshot` captures every keyspace atomically without
   holding a lock. All calls through `Snapshot::reader` see that moment and
   borrow values in place.

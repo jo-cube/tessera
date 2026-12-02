@@ -344,3 +344,19 @@ fn a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
     assert_settled(&engine, &[]);
     assert_eq!(engine.core.level0_flushes.load(Ordering::Acquire), 0);
 }
+
+/// A scan that fails because its keyspace was dropped holds no view, so an
+/// idle reader does not keep sources the engine has since replaced.
+#[test]
+fn a_failed_scan_pins_nothing() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let (doomed, kept) = fill_runs(&engine);
+    kept.put(b"m", &[7; 4096]).unwrap();
+    let mut reader = engine.reader();
+    assert!(engine.drop_keyspace("doomed").unwrap());
+    let error = reader.range(&doomed, ..).next().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
+    engine.flush().unwrap();
+    assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+    drop(reader);
+}

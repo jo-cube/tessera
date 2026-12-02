@@ -596,13 +596,18 @@ impl<'a> Reader<'a> {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
                 own(shared.id, keyspace)?;
                 let view = match single_part {
-                    Some(p) => pinned.insert(shared.core.snapshot_partition(p)),
-                    None => pinned.insert(shared.core.snapshot()),
+                    Some(p) => shared.core.snapshot_partition(p),
+                    None => shared.core.snapshot(),
                 };
-                match view.visible(keyspace.id()) {
-                    Visible::Live(runs) => Ok(Some((&view.tables[..], runs))),
-                    _ => Err(Error::keyspace_dropped(keyspace.name())),
+                // Pin the view only for a scan that will read it.
+                if !matches!(view.visible(keyspace.id()), Visible::Live(_)) {
+                    return Err(Error::keyspace_dropped(keyspace.name()));
                 }
+                let view = pinned.insert(view);
+                let Visible::Live(runs) = view.visible(keyspace.id()) else {
+                    unreachable!("checked above")
+                };
+                Ok(Some((&view.tables[..], runs)))
             }),
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
