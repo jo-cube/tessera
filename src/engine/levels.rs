@@ -765,7 +765,9 @@ impl Levels {
             let (logical, stored) = runs.fold((0u128, 0u128), |(l, s), r| {
                 (l + r.run.logical_len() as u128, s + bytes_of(r) as u128)
             });
-            (logical > 0).then(|| ((target as u128 * stored / logical) as usize).clamp(1, target))
+            (target as u128 * stored)
+                .checked_div(logical)
+                .map(|scaled| (scaled as usize).clamp(1, target))
         };
         let l0 = match cutoff {
             Some(end) => &self.levels[0][..self.generation_l0_len(end)],
@@ -823,10 +825,9 @@ impl Levels {
             .fold((0u128, 0u128), |(l, s), r| {
                 (l + r.run.logical_len() as u128, s + bytes_of(r) as u128)
             });
-        if logical > 0 {
-            return ((target as u128 * stored / logical) as usize).clamp(1, target);
-        }
-        target
+        (target as u128 * stored)
+            .checked_div(logical)
+            .map_or(target, |scaled| (scaled as usize).clamp(1, target))
     }
 
     /// Level 1's least target: [`BASE_SEGMENTS`] of its full runs.
