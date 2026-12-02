@@ -757,20 +757,22 @@ impl Levels {
     pub(super) fn segment(&self, fit: &Fit, cutoff: Option<u64>) -> usize {
         let target = fit.target_run_len.max(1);
         let (flushed_logical, flushed_stored) = self.flushed_totals(cutoff);
-        if flushed_logical >= target as u64 {
+        if flushed_logical > 0 {
             let scaled = target as u128 * flushed_stored as u128 / flushed_logical as u128;
             return (scaled as usize).clamp(1, target);
         }
-        let largest = |runs: &[SharedRun]| runs.iter().map(bytes_of).max();
+        let ratio_of = |runs: &mut dyn Iterator<Item = &SharedRun>| -> Option<usize> {
+            let (logical, stored) = runs.fold((0u128, 0u128), |(l, s), r| {
+                (l + r.run.logical_len() as u128, s + bytes_of(r) as u128)
+            });
+            (logical > 0).then(|| ((target as u128 * stored / logical) as usize).clamp(1, target))
+        };
         let l0 = match cutoff {
             Some(end) => &self.levels[0][..self.generation_l0_len(end)],
             None => &self.levels[0],
         };
-        self.levels[1..]
-            .iter()
-            .filter_map(|runs| largest(runs))
-            .max()
-            .or_else(|| largest(l0))
+        ratio_of(&mut self.levels[1..].iter().flatten())
+            .or_else(|| ratio_of(&mut l0.iter()))
             .unwrap_or(target)
             .clamp(1, target)
     }
@@ -810,17 +812,21 @@ impl Levels {
             let scaled = target as u128 * stored as u128 / logical as u128;
             return (scaled as usize).clamp(1, target);
         }
-        if self.flushed_logical >= target as u64 {
+        if self.flushed_logical > 0 {
             let scaled =
                 target as u128 * self.flushed_stored as u128 / self.flushed_logical as u128;
             return (scaled as usize).clamp(1, target);
         }
-        self.levels[1..]
+        let (logical, stored) = self.levels[1..]
             .iter()
-            .filter_map(|runs| runs.iter().map(bytes_of).max())
-            .max()
-            .unwrap_or(target)
-            .clamp(1, target)
+            .flatten()
+            .fold((0u128, 0u128), |(l, s), r| {
+                (l + r.run.logical_len() as u128, s + bytes_of(r) as u128)
+            });
+        if logical > 0 {
+            return ((target as u128 * stored / logical) as usize).clamp(1, target);
+        }
+        target
     }
 
     /// Level 1's least target: [`BASE_SEGMENTS`] of its full runs.
@@ -1437,5 +1443,34 @@ mod generation_tests {
         levels.prepare_cascade(&fit);
         assert_eq!(levels.cascade_tail, Some(Tail::Level0));
         assert_eq!(levels.cascade_end, Some(3));
+    }
+
+    #[test]
+    fn segment_estimate_scales_ratio_below_one_target_run() {
+        let target = 1 << 20;
+        let fit = CompactionPolicy::default().fit(target, 20);
+        let mut levels = Levels::new(10);
+        // One small flush of 64 KiB logical stored in 32 KiB (0.5x ratio) scales
+        // to ~512 KiB for a 1 MiB target run rather than clamping to the 32 KiB run.
+        let mut builder = RunBuilder::new(Codec::None);
+        for i in 0..512u32 {
+            builder
+                .add(&i.to_be_bytes(), 1, Value::Bytes(&[b'x'; 100]))
+                .unwrap();
+        }
+        let r = builder.finish();
+        let logical = r.logical_len();
+        let stored = r.stored_len() + r.held_bytes();
+        let shared = Arc::new(Published {
+            id: 1,
+            largest_block: r.largest_block(),
+            run: r,
+            checkpoint_crc: OnceLock::new(),
+        });
+        levels.push_flush(&[shared], logical * 2);
+        let est = levels.segment(&fit, None);
+        let expected = ((target as u128 * stored as u128) / (logical as u128 * 2)) as usize;
+        assert_eq!(est, expected.clamp(1, target));
+        assert!(est > stored * 4, "est={est}, stored={stored}");
     }
 }
