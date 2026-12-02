@@ -5,9 +5,22 @@
 set -euo pipefail
 if [[ "${1:-}" == --help ]]; then
   echo 'usage: run.sh [--dataset A,B,C] [--engine tessera,r-small,r-large] [--case CASE,...]'
+  echo 'replay: run.sh --case replay --oplog PATH [--oracle] [--threads 1,4] [--reps 3]'
   exit 0
 fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# The portable replay runner needs neither RocksDB nor a RAM disk.
+replay_case=0
+previous=
+for arg in "$@"; do
+  if [[ "$previous" == --case && "$arg" == replay ]]; then replay_case=1; fi
+  previous=$arg
+done
+if [[ "$replay_case" == 1 ]]; then
+  export CARGO_TARGET_DIR=$root/target
+  cargo build --release --locked --quiet --manifest-path "$root/tools/bench/replay/Cargo.toml"
+  exec python3 "$root/tools/bench/replay.py" "$@"
+fi
 rocks=$HOME/.cache/tessera-bench/rocksdb-11.13.2
 [ -f "$rocks/librocksdb.a" ] || { echo "missing $rocks/librocksdb.a; see tools/bench/README.md" >&2; exit 1; }
 export ROCKSDB_DIR=$rocks CARGO_TARGET_DIR=$root/target

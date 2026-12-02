@@ -41,6 +41,75 @@ Tessera-only selections skip RAM-disk setup unless they include
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
 for the regular suite.
 
+## Real operation-log replay
+
+`replay` is a separate, portable Tessera-only case. It needs Rust, Python 3
+and the `zstd` CLI, without RocksDB or a RAM disk. Run it through `run.sh`:
+
+```sh
+TESSERA_BENCH_OPLOG="$OPLOG" tools/bench/run.sh --case replay --oracle
+tools/bench/run.sh --case replay --oplog "$OPLOG" --threads 1,4 \
+  --partition plain,partitioned --memory off,tight --reps 3 --rules "$RULES"
+TESSERA_BENCH_SCALE=32 tools/bench/run.sh --case replay --oplog "$OPLOG" \
+  --memory off --reps 1 --oracle --delete-probe
+```
+
+The input is a zstd-compressed version-1 `TSOPLOG1` operation log: an 8-byte
+magic, a little-endian u32 JSON-header length, that header, then records
+`op:u8, keyspace:u8, flags:u8, key_len:u32, value_len:u32`, optional u64
+timestamp when flags bit 0 is set, and key/value bytes. Operations are end,
+put, delete, read-then-put of the supplied result, and get (0 through 4).
+The end record carries an 8-byte preceding-record count; truncation, unknown
+flags and trailing bytes are rejected. The header supplies format/version,
+workload, variant and keyspace names. Timestamps are metadata: replay is
+closed-loop and does not reproduce original pacing or cross-key transactions.
+
+Repeat `--oplog` to run several workloads. Each is decompressed and hashed
+before measurement. A fixed FNV-1a hash of keyspace and key assigns every
+operation for a key to one writer; its complete history stays in file order.
+Different keys may run ahead independently, including across time windows.
+Scale selects whole key histories by hash, rather than truncating the log.
+`--oracle` builds a sequential reference before timing, then checks every
+written/deleted key and the total live-key count after draining.
+
+Plain uses `keyspace`; partitioned uses `keyspace_with(WholeKey)` unless
+`--rules` supplies a JSON object mapping workload names to keyspace/rule
+objects. Rules are `whole`, `prefix:N`, `until:BYTE` (decimal byte), or
+`plain`. Choose prefixes for the application's access pattern; a low-cardinality
+prefix can concentrate work. All engine options otherwise remain defaults.
+For each partition configuration, tight first calibrates with one unlimited
+writer, then fixes `memory_limit` to ceil(1.5 × drained stored bytes), with
+the public minimum of 2 MiB. Refusals remain failed cells; limits never rise
+in response. Default cells use 1/4 writers, both partition and memory modes,
+and three replicates in alternating forward/reverse cell order. Calibration
+is excluded from replicate statistics. `--timeout` bounds each child (seconds).
+The limit also affects the engine's automatic partition count; see the
+[engine options](../../docs/options.md). Compare both the rules and the limit.
+
+Each cell runs in a fresh process. `TESSERA_BENCH_OUT` selects a fresh output
+directory. JSON records input SHA-256, full header, commit, core count,
+threads, rules, limit, run windows and completion status; CSV records actual
+options, write-window and drain-inclusive throughput (excluding the subsequent
+stability wait), write p50/p99/p99.9/max, longest write-call stall,
+summed write-call wall time, diagnostic wait causes and state-lock counts
+and acquisition times. Write latency includes the read in read-then-put;
+write-call wall and stall exclude that read. One-second samples include
+completed operations, interval throughput, run count, L0 flush depth, charged
+memory, stored bytes and Rust heap through replay and drain. Progress updates
+once per 1,024 operations per writer; final totals are exact. Drain flushes,
+compacts and waits for stable accounting, with a bounded settling interval.
+
+Heap uses the existing counters tool's counting allocator: requested live
+Rust allocations relative to input/oracle/queues/histograms prepared before
+opening the engine. It excludes native Zstd allocations, allocator metadata
+and retained free pages, and adds allocator counter traffic. Peak heap is
+sampled, so short peaks can be missed. Diagnostics add clocks and counter
+traffic; state sampling takes engine locks. Wait counters measure summed
+writer waits, not total admission time or time spent in each admission state.
+Do not add overlapping waits or interpret lock acquisition time as hold time.
+`--delete-probe` separately fills a minimal admission budget with live data
+and records whether deleting an existing key succeeds at refusal.
+
 `TESSERA_BENCH_OUT` names the output directory instead; it must not exist.
 
 ## A/B comparisons
