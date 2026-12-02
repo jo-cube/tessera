@@ -269,11 +269,12 @@ impl CohortQueue {
         })
     }
 
-    /// Returns `(frozen_charged, oldest_frozen_epoch, pending_release_epoch)`.
-    pub(super) fn admission_state(&self) -> (usize, Option<u64>, Option<u64>) {
+    /// Returns `(frozen_charged, frozen_epoch, oldest_frozen, pending_release)`.
+    pub(super) fn admission_state(&self) -> (usize, u64, Option<u64>, Option<u64>) {
         let s = self.lock();
         (
             s.frozen_charged,
+            s.frozen_epoch,
             s.entries.front().map(|(c, _)| c.epoch),
             (!s.in_release.is_empty()).then_some(s.published_epoch),
         )

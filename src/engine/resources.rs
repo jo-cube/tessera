@@ -415,12 +415,12 @@ impl Core {
                     hook();
                 }
             }
-            let (usage, any_active, oldest_frozen, pending_release) = {
+            let (usage, active_charged, epoch, oldest_frozen, pending_release) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
                 // Sample cohort state first: cleanup can release retired tables
                 // without taking `shared`, invalidating an earlier usage sample.
-                let (frozen_charged, oldest_frozen, pending_release) =
+                let (frozen_charged, epoch, oldest_frozen, pending_release) =
                     self.cohorts.admission_state();
                 let active_charged = parts.iter().fold(0usize, |sum, part| {
                     sum.saturating_add(part.active.memory().charged)
@@ -430,7 +430,8 @@ impl Core {
                         active_charged.saturating_add(frozen_charged),
                         &shared,
                     ),
-                    active_charged > 0,
+                    active_charged,
+                    epoch,
                     oldest_frozen,
                     pending_release,
                 )
@@ -446,14 +447,7 @@ impl Core {
                 }
                 return Ok(());
             }
-            if any_active {
-                self.rotate_all(None, 0, true, true);
-            }
-            if let Some(target) = oldest_frozen.or_else(|| {
-                any_active
-                    .then(|| self.cohorts.admission_state().1)
-                    .flatten()
-            }) {
+            if let Some(target) = oldest_frozen {
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
@@ -479,12 +473,23 @@ impl Core {
                 ..self.policy
             };
             let fit = options.fit(self.target_run_len, self.level0_stop());
-            if self
+            let reclaim_idle = self
                 .read_shared()
                 .keyspaces
                 .values()
-                .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle))
-            {
+                .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle));
+            if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
+                self.rotate_all(Some(epoch), 0, true, true);
+                if let Some(target) = self.cohorts.admission_state().2 {
+                    #[cfg(feature = "diagnostics")]
+                    let _waiting = self.resources.waiting();
+                    #[cfg(feature = "diagnostics")]
+                    let _flush = self.resources.flush_waiting();
+                    self.wait_for_cohort(target);
+                }
+                continue;
+            }
+            if reclaim_idle {
                 return Err(UpdateError::MemoryLimit {
                     used: usage.used,
                     limit,
