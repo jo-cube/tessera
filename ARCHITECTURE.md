@@ -56,19 +56,31 @@ large write ─▶ private runs ────────────────
   held request, so its later requests also land after the batch.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
-  targets scaled by `level_ratio` (default 10). Level 0 opens a generation
+  targets scaled by `level_ratio` (default 10). Bottom runs obey a
+  normalisation invariant: every bottom run that no older overlapping run
+  contests holds zero sequence numbers, no Bloom filter, no tombstones and no
+  dead versions, however its records arrived. Level 0 opens a generation
   cascade at 4 flush tickets when every deeper level is empty, otherwise at
   `COMPACTION_TRIGGER = 8`; writers stall at
   `LEVEL0_STOP = 2 * 8 + 4 = 20` (room for one generation compacting, the next
   accumulating, and deeper cascade steps; up to 22 with 2 pending frozen
-  cohorts). A cascade first processes its generation's level-0 runs (moving
-  disjoint runs by relabelling, or merging all generation runs with overlapping
-  level-1 runs), then compacts overfull deeper levels (`1..last`, highest
-  `bytes / target` score first), then merges small adjacent neighbours (both
-  under half a full run), until idle.
+  cohorts). A cascade first processes its generation's level-0 runs — moving
+  disjoint runs by relabelling into intermediate levels, or into the bottom
+  level only when already normalised; unnormalised disjoint level-0 runs
+  entering the bottom level rewrite directly and absorb adjacent under-full
+  bottom runs whose combined logical length fits one target run (re-packing
+  their segments rather than copying forward), while overlapping generations
+  merge with overlapping level-1 runs. It then compacts overfull deeper levels
+  (`1..last`, highest `bytes / target` score first), cleans uncontested
+  unnormalised bottom runs, and coalesces contiguous adjacent runs whose
+  combined logical length fits one target run (bounded by `level_ratio` full
+  runs overlapped below when above the bottom), until idle. Uncontested
+  unnormalised bottom runs and fitting neighbours are also scheduled outside
+  cascades as ordinary compaction work, so normalisation does not depend on
+  idle periods.
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
   `plan_reclaim` runs eagerly (`trigger = 1`), rewrites isolated runs that hold
-  tombstones or old versions, or (in the bottom level) a key filter, and lets
+  tombstones or old versions (or any unnormalised bottom run), and lets
   overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
@@ -77,8 +89,8 @@ large write ─▶ private runs ────────────────
   one eighth of `memory_limit` when set; tight budgets reduce concurrency. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
   seconds, then flushes the active cohort (aligned to the oldest level-0 group's
-  level-1 cuts so tail slices coalesce in one settle) and promotes level 0
-  (rewriting isolated bottom promotions to drop filters and tombstones).
+  level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
+  the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
   built concurrently by up to `background_threads` builders (capped by the
   shared workspace allowance divided by the largest piece's needed workspace,
@@ -102,8 +114,10 @@ allowance and reader buffer pool are shared.
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
-  (a keyspace at `LEVEL0_STOP` always ranks first; ties go round-robin; under
-  memory pressure, highest reclaimable bytes wins).
+  (priority classes: `LEVEL0_STOP`, then cascades and overfull levels, then
+  uncontested bottom normalisation weighted by bytes, then neighbour
+  coalescing; ties go round-robin; under memory pressure, highest reclaimable
+  bytes wins).
 - **Drop and recreate.** Dropping takes every partition write lock and the
   shared lock (it does not wait for flushes or compactions; each checks the
   keyspace when publishing), removes the keyspace from the catalog and retires
@@ -270,10 +284,12 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   bottom-level rewrites
   while `LEVEL0_STOP = 20` leaves room for one compacting generation, one
   accumulating and deeper steps. Piecewise L0 → bottom merges bound transient
-  memory. Per-record bottom-level sequence erasure and verbatim copy-forward of
-  settled blocks avoid recompressing untouched key ranges without cross-run
-  chunk sharing. Quiet flushes require `memtable_size / 8` so small write
-  trickles do not rewrite bottom runs.
+  memory. Per-record bottom-level sequence erasure, debt-scheduled bottom
+  normalisation and verbatim copy-forward of settled blocks on overlapping
+  merges keep settled size tied to live data rather than write history while
+  avoiding recompressing untouched key ranges without cross-run chunk sharing.
+  Quiet flushes require `memtable_size / 8` so small write trickles do not
+  rewrite bottom runs.
 - **One memory budget, 80 B/entry charge, external allocator tuning.** Charging
   80 B bounds worst-case half-full leaf occupancy; glibc retention is handled
   via allocator settings rather than engine-side mega-regions.
