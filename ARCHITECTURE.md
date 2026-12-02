@@ -67,7 +67,9 @@ large write ─▶ private runs ────────────────
   `bytes / target` score first), then merges small adjacent neighbours (both
   under half a full run), until idle.
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
-  `plan_reclaim` runs eagerly (`trigger = 1`) and lets overlapping level-0 runs
+  `plan_reclaim` runs eagerly (`trigger = 1`), rewrites isolated runs that hold
+  tombstones or old versions, or (in the bottom level) a key filter, and lets
+  overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
   source bytes against the byte bound. The shared

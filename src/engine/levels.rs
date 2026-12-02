@@ -1040,7 +1040,9 @@ impl Levels {
         }
         for level in 1..=last {
             for run in &self.levels[level] {
-                if run.run.reclaimable()
+                // Bottom runs need no key filter; one moved there kept its own.
+                let filtered = level == last && run.run.filter_bytes() != 0;
+                if (run.run.reclaimable() || filtered)
                     && self
                         .others(std::slice::from_ref(run), min_of(run), max_of(run), None)
                         .is_empty()

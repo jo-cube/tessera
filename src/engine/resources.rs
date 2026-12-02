@@ -555,9 +555,11 @@ mod tests {
         Engine::start(core, &Options::default(), None, None).unwrap()
     }
 
-    fn settle(core: &Core) {
+    /// Compacts until nothing is due, keeping key filters.
+    fn compact_all(core: &Core, reclaim: bool) {
         let policy = CompactionPolicy {
             max_overlap: 1,
+            reclaim,
             ..core.policy
         };
         while core
@@ -566,6 +568,13 @@ mod tests {
             .is_some()
         {}
         core.chunks.trim();
+    }
+
+    /// Compacts until pressure could reclaim nothing more: only live data
+    /// remains, without key filters in the bottom level.
+    fn settle(core: &Core) {
+        compact_all(core, false);
+        compact_all(core, true);
     }
 
     fn assert_formula(stats: EngineStats) {
@@ -854,7 +863,7 @@ mod tests {
         let core = fixture(0);
         core.delete(b"deleted").unwrap();
         core.begin_flush().unwrap().build().publish();
-        settle(&core);
+        compact_all(&core, false);
         assert_eq!(core.stats().runs, 1);
         let limit = core.stats().used;
         let engine = start(core, limit);
@@ -870,7 +879,7 @@ mod tests {
         let core = fixture(0);
         core.delete(b"deleted").unwrap();
         core.begin_flush().unwrap().build().publish();
-        settle(&core);
+        compact_all(&core, false);
         let limit = core.stats().used;
         core.panic_worker.store(true, Ordering::Relaxed);
         core.fail_compaction.store(true, Ordering::SeqCst);
@@ -879,6 +888,28 @@ mod tests {
         let error = engine.ks().put(b"live", b"value").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
         assert_eq!(engine.engine_stats().last_seq, last_seq);
+    }
+
+    /// A run moved unchanged into the bottom level keeps its key filter,
+    /// which bottom runs do not need; pressure rewrites the run without it
+    /// before refusing a write.
+    #[test]
+    fn pressure_drops_key_filters_of_runs_moved_to_the_bottom() {
+        let core = fixture(0);
+        for key in 0u32..2048 {
+            core.put(&key.to_be_bytes(), b"v").unwrap();
+        }
+        while let Some(flush) = core.begin_flush() {
+            flush.build().publish();
+        }
+        compact_all(&core, false);
+        let stats = core.stats();
+        assert!(stats.filter_bytes > 0);
+        // Only the filters leave room for the write.
+        let limit = stats.used - stats.filter_bytes / 2;
+        let engine = start(core, limit);
+        engine.ks().put(b"live", b"value").unwrap();
+        assert_eq!(engine.engine_stats().filter_bytes, 0);
     }
 
     #[test]
