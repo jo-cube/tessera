@@ -1048,6 +1048,7 @@ impl FrozenMemtable {
     }
 
     /// Returns the sequence number a successor's updates must exceed, if any.
+    #[cfg(test)]
     pub fn last_seq(&self) -> Option<u64> {
         self.table.last_seq
     }

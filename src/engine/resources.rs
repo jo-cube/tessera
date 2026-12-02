@@ -271,13 +271,11 @@ impl Core {
         parts: &[G],
         shared: &SharedState,
     ) -> Usage {
-        let memtables = parts.iter().fold(0usize, |sum, part| {
-            part.frozen
-                .iter()
-                .fold(sum.saturating_add(part.active.memory().charged), |s, t| {
-                    s.saturating_add(t.memory().charged)
-                })
-        });
+        let memtables = parts
+            .iter()
+            .fold(self.cohorts.frozen_charged(), |sum, part| {
+                sum.saturating_add(part.active.memory().charged)
+            });
         self.usage_with_memtables(memtables, shared)
     }
 
@@ -288,9 +286,12 @@ impl Core {
     }
 
     fn approx_usage(&self, shared: &SharedState) -> Usage {
-        let memtables = self.partitions.iter().fold(0usize, |sum, part| {
-            sum.saturating_add(part.memtable_charged.load(Ordering::Relaxed))
-        });
+        let memtables = self
+            .partitions
+            .iter()
+            .fold(self.cohorts.frozen_charged(), |sum, part| {
+                sum.saturating_add(part.memtable_charged.load(Ordering::Relaxed))
+            });
         self.usage_with_memtables(memtables, shared)
     }
 
@@ -414,20 +415,22 @@ impl Core {
                     hook();
                 }
             }
-            let (usage, any_active, any_frozen, pending_flush) = {
+            let (usage, any_active, snap) = {
                 let parts = self.read_all_partitions();
                 let shared = self.read_shared();
-                // Sample completion first: cleanup can release retired tables
+                // Sample cohort state first: cleanup can release retired tables
                 // without taking `shared`, invalidating an earlier usage sample.
-                let pending_flush = self
-                    .flush_signal
-                    .completion_pending(shared.flushes)
-                    .then_some(shared.flushes);
+                let snap = self.cohorts.admission_snapshot();
+                let active_charged = parts.iter().fold(0usize, |sum, part| {
+                    sum.saturating_add(part.active.memory().charged)
+                });
                 (
-                    self.usage_parts(&parts, &shared),
-                    parts.iter().any(|p| !p.active.is_empty()),
-                    parts.iter().any(|p| !p.frozen.is_empty()),
-                    pending_flush,
+                    self.usage_with_memtables(
+                        active_charged.saturating_add(snap.frozen_charged),
+                        &shared,
+                    ),
+                    active_charged > 0,
+                    snap,
                 )
             };
             // Cleanup can return chunks to the free reserve after the trim
@@ -444,23 +447,28 @@ impl Core {
             if any_active {
                 self.rotate_all(None, 0, true, true);
             }
-            if any_frozen || any_active {
-                self.flush_signal.request();
+            if let Some(target) = snap.oldest_frozen_epoch.or_else(|| {
+                any_active
+                    .then(|| self.cohorts.admission_snapshot().oldest_frozen_epoch)
+                    .flatten()
+            }) {
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                self.wait_for_flush_unlocked();
+                self.wait_for_cohort_release_or_sync(target);
                 continue;
             }
-            if let Some(published) = pending_flush {
+            if let Some(published) = snap.pending_release_epoch {
                 #[cfg(feature = "diagnostics")]
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                #[cfg(test)]
-                self.flush_waits.fetch_add(1, Ordering::SeqCst);
-                self.flush_signal.wait_completed(published);
+                let _ = self.cohorts.wait_released(
+                    published,
+                    #[cfg(test)]
+                    &self.flush_waits,
+                );
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
@@ -779,8 +787,8 @@ mod tests {
         assert!(Arc::ptr_eq(&first.tables[0], &reused.tables[0]));
         core.put(b"other", &[2; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
-        let table = Arc::clone(&core.read_partition().frozen[0]);
-        assert_eq!(Arc::strong_count(&table), 3, "the state, the job and this");
+        let table = Arc::clone(job.claim.cohort().table(0).unwrap());
+        assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
         let (held, charged) = (table.held_by_snapshots(), table.memory().charged);
         assert!(0 < held && held < charged, "held {held} of {charged}");
         drop(table);
@@ -792,7 +800,7 @@ mod tests {
         core.put(b"key", &[3; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
         let whole = core.snapshot();
-        let charged = core.read_partition().frozen[0].memory().charged;
+        let charged = job.claim.cohort().table(0).unwrap().memory().charged;
         job.build().publish();
         assert_eq!(core.stats().snapshot_bytes, charged);
         drop(whole);

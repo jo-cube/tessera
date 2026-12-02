@@ -350,7 +350,7 @@ impl Core {
                     }
                     return (Ok(end), Some(part));
                 }
-                let seen = self.rotation_epoch();
+                let seen = self.cohorts.current_epoch();
                 let timing = part.active.has_shared_storage();
                 drop(part);
                 self.rotate_all(Some(seen), needed, !local_fits, timing);
@@ -434,7 +434,7 @@ impl Core {
             let est = self.est_active_charged_multi(&guards);
             let global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
             if local_full || global_full {
-                let seen = self.rotation_epoch();
+                let seen = self.cohorts.current_epoch();
                 let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
                 drop(guards);
                 self.rotate_all(Some(seen), total_needed, local_full, timing);

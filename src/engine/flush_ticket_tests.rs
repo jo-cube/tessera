@@ -51,7 +51,7 @@ fn drain_group(
         ready.recv().unwrap();
         release.send(()).unwrap();
     }
-    core.flush_signal.wait_completed(to);
+    let _ = core.cohorts.wait_released(to, &core.flush_waits);
 }
 
 fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
@@ -106,7 +106,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             ks.put(key, &value).unwrap();
             Value::Bytes(&value)
         };
-        let epoch = engine.core.rotation_epoch();
+        let epoch = engine.core.cohorts.current_epoch();
         *expected
             .entry(epoch)
             .or_default()
@@ -118,7 +118,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             group += 1;
         }
     }
-    let rotations = engine.core.rotation_epoch();
+    let rotations = engine.core.cohorts.current_epoch();
     assert!(rotations >= 40);
     let mut extra_mass = BTreeMap::<u32, usize>::new();
     if ingestion {
@@ -152,7 +152,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             );
             writer.join().unwrap();
         });
-        assert_eq!(engine.core.rotation_epoch(), rotations + 1);
+        assert_eq!(engine.core.cohorts.current_epoch(), rotations + 1);
         eprintln!(
             "threads={threads}, pattern={pattern}: disjoint waited {}, overlapping waited 1 flush",
             rotations - completed
@@ -220,7 +220,10 @@ fn timing_determined_rotations_are_flagged() {
     assert!(engine.core.flush_quiet_tail(activity).is_some());
     ks.put(b"key", b"pressure").unwrap();
     engine.core.rotate_all(None, 0, true, true);
-    engine.core.flush_signal.wait_completed(2);
+    let _ = engine
+        .core
+        .cohorts
+        .wait_released(2, &engine.core.flush_waits);
     ks.delete(b"key").unwrap();
     engine.flush().unwrap();
     let shared = engine.core.read_shared();
@@ -228,10 +231,7 @@ fn timing_determined_rotations_are_flagged() {
     assert!(tickets[&0].timing);
     assert!(tickets[&1].timing);
     assert!(!tickets[&2].timing);
-    assert_eq!(
-        engine.core.gates.timing_rotations.load(Ordering::Relaxed),
-        2
-    );
+    assert_eq!(engine.core.cohorts.counts().1, 2);
 }
 
 #[test]
@@ -515,7 +515,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                 engine.core.rotate_all(Some(cohort), 0, true, false);
             }
             ready_rx.recv().unwrap();
-            let accepted = engine.core.rotation_epoch();
+            let accepted = engine.core.cohorts.current_epoch();
             let mut batch = WriteBatch::new();
             for key in 0..32u8 {
                 batch.put(&ks, &[b'a', key], &[7; 300]);
@@ -557,19 +557,22 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                     release_tx.send(()).unwrap();
                     ready_rx.recv().unwrap();
                 }
-                crate::test_support::wait_until(|| engine.core.rotation_epoch() > accepted);
+                crate::test_support::wait_until(|| engine.core.cohorts.current_epoch() > accepted);
                 release_tx.send(()).unwrap();
                 // Hold the first later cohort: ingestion must finish without it.
                 ready_rx.recv().unwrap();
                 ingestion.join().unwrap();
-                let later = engine.core.rotation_epoch() - accepted;
+                let later = engine.core.cohorts.current_epoch() - accepted;
                 assert!(later > 0);
                 assert_eq!(engine.engine_stats().flushes, accepted);
-                assert!(engine.core.read_all_partitions().iter().any(|part| {
-                    part.frozen_tickets
+                assert!(
+                    engine
+                        .core
+                        .cohorts
+                        .visible_snapshot()
                         .iter()
-                        .any(|ticket| ticket.cohort >= accepted)
-                }));
+                        .any(|cohort| cohort.epoch > accepted)
+                );
                 stop.store(true, Ordering::Release);
                 *engine.core.before_flush_select.lock().unwrap() = None;
                 release_tx.send(()).unwrap();

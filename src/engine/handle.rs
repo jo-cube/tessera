@@ -90,11 +90,11 @@ impl Shared {
     /// Joins both workers, reporting a panic of either.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.core.flush_signal.stop();
+        self.core.cohorts.stop();
         if let Some(handle) = workers.flush.take() {
             let _ = handle.join();
         }
-        let flush_error = self.core.flush_signal.failure();
+        let flush_error = self.core.cohorts.failure();
         if let Some(handle) = workers.compaction.take() {
             let signal = self.core.background.as_ref().expect(WORKER);
             signal.stop();
@@ -1105,10 +1105,9 @@ mod close_tests {
             let _ = release_flush_rx.lock().unwrap().recv();
         }));
         {
-            let mut part = engine.core.write_partition();
-            engine.core.freeze_active(&mut part);
+            let mut parts = engine.core.write_all_partitions();
+            engine.core.freeze_cohort(&mut parts, false, None);
         }
-        engine.core.flush_signal.request();
         flush_started_rx.recv().unwrap();
 
         let (c1_at_stripe1_tx, c1_at_stripe1_rx) = mpsc::channel();

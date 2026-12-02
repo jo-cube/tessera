@@ -356,7 +356,6 @@ impl<'e> BuiltCompaction<'e> {
         drop(state);
         job.engine.evict_reader_caches();
         job.engine.resources.changed();
-        job.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("piece_after_publish", job.engine.stats());
         Ok((report, job))

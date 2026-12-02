@@ -200,13 +200,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     );
     assert_eq!(shared.keyspaces.len(), 1);
     drop(shared);
-    assert!(
-        engine
-            .core
-            .read_all_partitions()
-            .iter()
-            .all(|p| p.frozen.is_empty())
-    );
+    assert!(!engine.core.cohorts.has_frozen());
 }
 
 /// A keyspace created under the same name while the old one's job is

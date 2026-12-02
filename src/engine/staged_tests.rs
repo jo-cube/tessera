@@ -117,7 +117,7 @@ mod flush {
         engine.ks().put(b"a", b"frozen").unwrap();
         let job = engine.core.begin_flush().unwrap();
         engine.ks().put(b"a", b"during").unwrap();
-        assert_eq!(job.tables.iter().map(|table| table.len()).sum::<usize>(), 1);
+        assert_eq!(job.records(), 1);
         let built = job.build();
         assert_eq!(built.runs().next().unwrap().len(), 1);
         built.publish();
@@ -127,6 +127,7 @@ mod flush {
     #[test]
     fn an_abandoned_flush_keeps_the_table_readable_and_is_retried() {
         let engine = engine();
+        let _pause = engine.core.cohorts.pause_worker();
         let seq = engine.ks().put_seq(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         assert_eq!(value_of(&engine, b"a"), Some((seq, b"v".to_vec())));
@@ -145,11 +146,15 @@ mod flush {
     #[test]
     fn a_full_flush_writes_retried_and_active_cohorts_as_separate_runs() {
         let engine = engine();
+        let pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"v").unwrap();
+        let before = engine.core.read_shared().flush_totals;
+        drop(pause);
 
-        let report = engine.flush().unwrap();
+        engine.flush().unwrap();
+        let report = engine.core.read_shared().flush_totals.since(before);
         assert_eq!((report.tables, report.records, report.runs), (2, 2, 2));
         let stats = engine.engine_stats();
         assert!(no_frozen(stats));
@@ -160,6 +165,7 @@ mod flush {
     #[test]
     fn a_flush_can_follow_a_panic_during_an_earlier_one() {
         let engine = engine();
+        let pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"v").unwrap();
         let result = thread::scope(|scope| {
             scope
@@ -170,7 +176,13 @@ mod flush {
                 .join()
         });
         assert!(result.is_err());
-        assert_eq!(engine.flush().unwrap().tables, 1);
+        let before = engine.core.read_shared().flush_totals;
+        drop(pause);
+        engine.flush().unwrap();
+        assert_eq!(
+            engine.core.read_shared().flush_totals.since(before).tables,
+            1
+        );
         assert_eq!(value_of(&engine, b"a").unwrap().1, b"v");
     }
 

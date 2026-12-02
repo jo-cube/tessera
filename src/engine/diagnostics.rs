@@ -577,18 +577,15 @@ pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::R
 /// timing-determined rotations. Flush job count is `EngineStats::flushes`.
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
+    let (rotations, timing_rotations) = core.cohorts.counts();
     (
-        core.gates
-            .rotations
-            .load(std::sync::atomic::Ordering::Relaxed),
+        rotations,
         core.read_shared()
             .keyspaces
             .values()
             .map(|s| s.levels.next_flush())
             .sum(),
-        core.gates
-            .timing_rotations
-            .load(std::sync::atomic::Ordering::Relaxed),
+        timing_rotations,
     )
 }
 

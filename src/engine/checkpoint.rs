@@ -1716,6 +1716,7 @@ mod tests {
             })
             .unwrap(),
         );
+        let _pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"base").unwrap();
         // Leave a frozen cohort and a nonempty successor. The checkpoint
         // drains first only if the frozen-cohort limit requires it.
@@ -1776,6 +1777,7 @@ mod tests {
             })
             .unwrap(),
         );
+        let _pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"base").unwrap();
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"checkpointed").unwrap();
@@ -1868,6 +1870,7 @@ mod tests {
         doomed.put(b"b", b"old").unwrap();
         doomed.put(b"c", b"deleted").unwrap();
         engine.flush().unwrap();
+        let _pause = engine.core.cohorts.pause_worker();
         doomed.put(b"d", b"second run").unwrap();
         drop(engine.core.begin_flush().unwrap());
         doomed.put(b"b", b"in memory").unwrap();

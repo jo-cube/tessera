@@ -619,7 +619,6 @@ impl<'e> CompactionJob<'e> {
         drop(state);
         self.engine.evict_reader_caches();
         self.engine.resources.changed();
-        self.engine.flush_signal.request();
         #[cfg(feature = "diagnostics")]
         if _record_job && self.zero_seq {
             diagnostics::bottom_job(

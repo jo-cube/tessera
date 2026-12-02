@@ -172,30 +172,25 @@ impl Core {
         }
     }
 
-    /// Waits for the captured rotations, without including later cohorts.
-    fn wait_for_ingest_epoch(&self, epoch: u64) {
-        #[cfg(test)]
-        self.flush_waits.fetch_add(1, Ordering::SeqCst);
-        self.flush_signal.request();
-        self.flush_signal.wait_completed(epoch);
-        if self.flush_signal.failure().is_none() {
-            return;
-        }
-        // A failed worker leaves the captured cohorts for synchronous flushes.
+    /// Waits for cohorts up to `epoch` to publish and release their tables,
+    /// without including later cohorts.
+    fn wait_for_cohorts(&self, epoch: u64) {
         loop {
-            let serial = self.serialize_flush();
-            let parts = self.read_all_partitions();
-            if parts.iter().all(|part| {
-                part.frozen_tickets
-                    .first()
-                    .is_none_or(|ticket| ticket.cohort >= epoch)
-            }) {
-                return;
+            match self.cohorts.wait_released(
+                epoch,
+                #[cfg(test)]
+                &self.flush_waits,
+            ) {
+                cohorts::ReleaseWait::Released => return,
+                cohorts::ReleaseWait::WorkerFailed => {
+                    // A failed worker leaves unpublished cohorts <= epoch for synchronous flushes.
+                    while self.cohorts.published_epoch() < epoch {
+                        if !self.flush_synchronously() {
+                            break;
+                        }
+                    }
+                }
             }
-            let shared = self.read_shared();
-            let job = FlushJob::new(self, serial, &parts, &shared);
-            drop((shared, parts));
-            job.build().publish();
         }
     }
 
@@ -247,7 +242,7 @@ impl Core {
     ) -> Result<u64, UpdateError> {
         self.admit_unlocked()?;
         batch.check_live()?;
-        let accepted_epoch = self.rotation_epoch();
+        let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
@@ -321,7 +316,7 @@ impl Core {
                 )
             })
             .collect();
-        self.wait_for_ingest_epoch(accepted_epoch);
+        self.wait_for_cohorts(accepted_epoch);
         let keys = || batch_keys.keys();
         let lo = keys().next().expect("a nonempty batch");
         let hi = keys().last().expect("a nonempty batch");
@@ -343,16 +338,16 @@ impl Core {
                 .is_some_and(|record| record.key <= hi)
         });
         let mut drained = false;
-        if may_overlap && self.rotation_epoch() == accepted_epoch {
+        if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
             drop(guards);
             let mut all = self.write_all_partitions();
-            let froze = self.rotation_epoch() == accepted_epoch
-                && !self.frozen_full()
-                && self.freeze_cohort(&mut all, false);
-            let epoch = self.rotation_epoch();
+            let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
+                && self.cohorts.has_room())
+            .then(|| self.freeze_cohort(&mut all, false, None))
+            .flatten();
             drop(all);
-            if froze {
-                self.wait_for_ingest_epoch(epoch);
+            if let Some(epoch) = frozen_epoch {
+                self.wait_for_cohorts(epoch);
                 drained = true;
                 #[cfg(test)]
                 self.after_ingest_drain();
@@ -369,26 +364,38 @@ impl Core {
                 self.wait_for_level0_unlocked()
                     .map_err(UpdateError::Compaction)?;
             } else {
-                let frozen = guards.iter().any(|part| {
-                    part.frozen
-                        .iter()
-                        .any(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
-                });
+                let visible = self.cohorts.visible_snapshot();
+                let frozen_epoch = visible
+                    .iter()
+                    .rev()
+                    .find(|cohort| {
+                        touched.iter().any(|&p| {
+                            cohort.table(p).is_some_and(|table| {
+                                overlaps(table.iter_from_in(Key::plain(lo)), keys())
+                            })
+                        })
+                    })
+                    .map(|cohort| cohort.epoch);
                 let active = guards
                     .iter()
                     .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
-                if !frozen && !active {
+                if frozen_epoch.is_none() && !active {
                     break;
                 }
                 if drained && !gate.held {
                     gate.close(&mut guards);
                 }
-                let seen = self.rotation_epoch();
+                let seen = self.cohorts.current_epoch();
                 drop(guards);
                 if active {
                     self.rotate_all(Some(seen), 0, true, false);
                 }
-                self.wait_for_ingest_epoch(self.rotation_epoch());
+                let target = if active {
+                    self.cohorts.current_epoch()
+                } else {
+                    frozen_epoch.unwrap_or(seen)
+                };
+                self.wait_for_cohorts(target);
                 drained = true;
             }
             #[cfg(test)]
@@ -680,9 +687,8 @@ mod tests {
             // Test both a free frozen slot and an already full queue.
             if full {
                 engine.ks().put(b"b", b"old unrelated").unwrap();
-                let mut part = engine.core.write_partition();
-                engine.core.freeze_active(&mut part);
-                engine.core.flush_signal.request();
+                let mut parts = engine.core.write_all_partitions();
+                engine.core.freeze_cohort(&mut parts, false, None);
             }
             let during = Arc::clone(&engine);
             *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
@@ -841,7 +847,7 @@ mod tests {
             let during = engine.clone();
             *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
                 during.ks().put(b"a", b"later frozen").unwrap();
-                let epoch = during.core.rotation_epoch();
+                let epoch = during.core.cohorts.current_epoch();
                 during.core.rotate_all(Some(epoch), 0, true, false);
                 during.ks().put(b"a", b"later active").unwrap();
                 during.ks().delete(b"b").unwrap();

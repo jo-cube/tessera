@@ -1,7 +1,7 @@
 //! Committing checkpoints: run files, manifests, CURRENT and reclamation.
 
+use super::super::cohorts;
 use super::*;
-use std::sync::atomic::Ordering;
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
 /// once, removing nothing.
@@ -214,36 +214,22 @@ impl Core {
     /// Taking a later snapshot of the state would include runs published by
     /// concurrent ingestion, or miss pre-ceiling runs replaced by compaction.
     fn checkpoint_image(&self) -> Image {
-        /// The slot a checkpoint holds at the frozen limit. Released once its
-        /// cohort is frozen, or however the image ends, waking the writers
-        /// that waited for it.
-        struct Slot<'a>(&'a Core);
-        impl Slot<'_> {
-            fn release(&self) {
-                if self.0.gates.checkpoint_slot.swap(false, Ordering::AcqRel) {
-                    self.0.flush_signal.changed();
-                }
-            }
-        }
-        impl Drop for Slot<'_> {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
-        let slot = Slot(self);
+        let mut slot: Option<cohorts::SlotGuard<'_>> = None;
         loop {
             let serial = self.serialize_flush();
             let mut parts = self.write_all_partitions();
             let shared = self.read_shared();
+            let has_active = parts.iter().any(|p| !p.active.is_empty());
             // Respect the ordinary frozen-cohort bound before rotating active.
-            // This can occur while the background flush is building. Holding
-            // the slot this flush frees keeps writers from refilling it, so
-            // the next pass freezes the checkpoint's cohort whatever writers do.
-            if parts.iter().any(|p| !p.active.is_empty())
-                && self.gates.frozen_cohorts.load(Ordering::Acquire) >= self.max_frozen_memtables
-            {
-                self.gates.checkpoint_slot.store(true, Ordering::Release);
-                let job = FlushJob::new(self, serial, &parts, &shared);
+            // Holding a `SlotGuard` keeps writers and explicit flushes from
+            // refilling the slot this flush frees, so the next pass freezes
+            // the checkpoint's cohort whatever writers do.
+            if has_active && self.cohorts.at_limit() {
+                if slot.is_none() {
+                    slot = Some(self.cohorts.reserve_slot());
+                }
+                let claim = self.cohorts.claim_oldest().expect("at frozen limit");
+                let job = FlushJob::new(self, serial, claim, &shared, false);
                 drop(shared);
                 drop(parts);
                 job.build().publish();
@@ -270,16 +256,19 @@ impl Core {
                 ceiling: self.current_seq(),
                 _live: Arc::clone(&self.snapshots),
             };
-            self.freeze_cohort(&mut parts, false);
-            if parts.iter().all(|p| p.frozen.is_empty()) {
-                return image;
+            if has_active {
+                self.freeze_cohort(&mut parts, false, slot.take());
+            } else {
+                drop(slot.take());
             }
-            let cohorts = self.gates.frozen_cohorts.load(Ordering::Acquire);
-            let mut job = FlushJob::new(self, serial, &parts, &shared);
+            let target = self.cohorts.current_epoch();
+            let Some(claim) = self.cohorts.claim_oldest_up_to(target) else {
+                return image;
+            };
+            let mut job = FlushJob::new(self, serial, claim, &shared, false);
             let spaces = job.spaces.clone();
             drop(shared);
             drop(parts);
-            slot.release();
             #[cfg(test)]
             AFTER_ROTATION.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
@@ -287,15 +276,14 @@ impl Core {
                 }
             });
             let mut kept = Vec::new();
-            for pending in (0..cohorts).rev() {
+            loop {
                 let (_, flushed, serial) = job.build().publish_kept();
                 kept.extend(flushed);
-                if pending == 0 {
+                let Some(claim) = self.cohorts.claim_oldest_up_to(target) else {
                     break;
-                }
-                let parts = self.read_all_partitions();
+                };
                 let shared = self.read_shared();
-                job = FlushJob::new(self, serial, &parts, &shared);
+                job = FlushJob::new(self, serial, claim, &shared, false);
                 // Keep the ceiling's keyspaces even if a live one was dropped.
                 job.spaces.clone_from(&spaces);
             }
