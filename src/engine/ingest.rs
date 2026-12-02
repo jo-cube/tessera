@@ -9,6 +9,42 @@ use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
 use std::ops::Range;
+use std::sync::Condvar;
+
+/// Condition variable waking writers held at an ingest's key gate when the
+/// gate opens or a keyspace is dropped.
+#[repr(align(128))]
+pub(super) struct GateSignal {
+    mutex: Mutex<()>,
+    changed: Condvar,
+}
+
+impl GateSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
+        super::shared_writes::note(super::Scope::Global, 1);
+        self.mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn wait(&self, guard: MutexGuard<'_, ()>) {
+        drop(
+            self.changed
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    pub(super) fn notify(&self) {
+        drop(self.lock());
+        self.changed.notify_all();
+    }
+}
 
 /// Whether an ordered table shares any key with the sorted, unique batch keys.
 /// Starting the table at the first batch key bounds the walk to their range.
@@ -122,7 +158,7 @@ impl Drop for IngestGate<'_> {
         let mut guards = self.core.write_partitions(self.touched);
         if self.open(&mut guards) {
             drop(guards);
-            self.core.flush_signal.changed();
+            self.core.ingest_gate.notify();
         }
     }
 }
@@ -391,7 +427,7 @@ impl Core {
         drop(shared);
         drop(guards);
         if gated {
-            self.flush_signal.changed();
+            self.ingest_gate.notify();
         }
         self.resources.changed();
         self.notify_worker();

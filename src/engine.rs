@@ -606,6 +606,7 @@ struct Core {
     memtable_budget: usize,
     max_frozen_memtables: usize,
     flush_signal: flusher::Signal,
+    ingest_gate: ingest::GateSignal,
     bulk_ingest_min: usize,
     target_run_len: usize,
     /// How the runs this engine builds encode their blocks.
@@ -780,6 +781,7 @@ impl Core {
             memtable_budget: options.memtable_size,
             max_frozen_memtables,
             flush_signal: flusher::Signal::new(),
+            ingest_gate: ingest::GateSignal::new(),
             bulk_ingest_min,
             target_run_len,
             encoding: options.compression.encoding(),
@@ -1233,17 +1235,17 @@ impl Core {
     }
 
     /// Releases `guards`, among them a partition whose ingest gate holds one
-    /// of the caller's keys, and waits until something changes: a flush, or
-    /// an ingest publishing or giving up. The caller checks the gate again
-    /// before it takes a sequence number.
+    /// of the caller's keys, and waits until an ingest opens its gate or a
+    /// keyspace is dropped. The caller checks the gate again before it takes a
+    /// sequence number.
     fn wait_for_ingest_gate<G>(&self, guards: G) {
-        // Taken before the partition locks are released, as in `rotate_all`,
-        // so that the ingest's release cannot slip in before the wait.
-        let progress = self.flush_signal.lock();
+        // Taken before the partition locks are released so that the ingest's
+        // release cannot slip in before the wait.
+        let gate = self.ingest_gate.lock();
         drop(guards);
         #[cfg(test)]
         self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        drop(self.flush_signal.wait(progress));
+        self.ingest_gate.wait(gate);
     }
 
     fn flush_synchronously(&self) {
@@ -1610,7 +1612,7 @@ impl Core {
             records.forget_prefix(KeyPrefix::new(id).as_bytes());
         }
         self.evict_reader_caches();
-        self.flush_signal.changed();
+        self.ingest_gate.notify();
         self.resources.changed();
         self.notify_worker();
         true
