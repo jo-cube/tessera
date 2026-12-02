@@ -203,6 +203,30 @@ impl RecordCache {
             .sum()
     }
 
+    /// Forgets every entry whose stored key starts with `prefix`: the
+    /// records of a dropped keyspace, which no reader can ask for again.
+    pub(super) fn forget_prefix(&self, prefix: &[u8]) {
+        for shard in &self.shards {
+            let mut entries = shard.lock();
+            let entries = &mut *entries;
+            let mut freed = 0;
+            entries.map.retain(|key, entry| {
+                let keep = !key.starts_with(prefix);
+                if !keep {
+                    freed += charge(key, entry.value.as_deref());
+                }
+                keep
+            });
+            if freed == 0 {
+                continue;
+            }
+            entries.queue.retain(|key| !key.starts_with(prefix));
+            entries.charged -= freed;
+            entries.evict_to(entries.capacity);
+            shard.charged.store(entries.charged, Ordering::Relaxed);
+        }
+    }
+
     /// Lookups that hit and missed so far.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn lookups(&self) -> (u64, u64) {

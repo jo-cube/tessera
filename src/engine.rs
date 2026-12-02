@@ -1476,13 +1476,18 @@ impl Core {
             return false;
         }
         let _parts = self.write_all_partitions();
-        if !self
-            .write_shared()
-            .remove_keyspace(name, &self.level0_flushes, &self.dir_version)
-        {
+        let mut shared = self.write_shared();
+        let Some(&id) = shared.names.get(name) else {
+            return false;
+        };
+        if !shared.remove_keyspace(name, &self.level0_flushes, &self.dir_version) {
             return false;
         }
+        drop(shared);
         drop(_parts);
+        if let Some(records) = &self.records {
+            records.forget_prefix(KeyPrefix::new(id).as_bytes());
+        }
         self.evict_reader_caches();
         self.flush_signal.changed();
         self.resources.changed();

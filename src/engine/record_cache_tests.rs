@@ -280,3 +280,27 @@ fn the_cache_is_charged_and_shed_under_memory_pressure() {
         "shed before the soft limit"
     );
 }
+
+/// Dropping a keyspace frees its cached records at once; other keyspaces
+/// keep theirs.
+#[test]
+fn dropping_a_keyspace_frees_its_cached_records() {
+    let engine = Engine::in_memory(cached()).unwrap();
+    let doomed = engine.keyspace("doomed").unwrap();
+    let kept = engine.keyspace("kept").unwrap();
+    doomed.put(b"a", &[1; 512]).unwrap();
+    kept.put(b"k", b"kept").unwrap();
+    engine.flush().unwrap();
+    read(&engine, &doomed, b"a");
+    read(&engine, &kept, b"k");
+    let both = records(&engine).charged();
+    read(&engine, &kept, b"k");
+    let kept_hits = hits(&engine);
+    assert!(engine.drop_keyspace("doomed").unwrap());
+    let left = records(&engine).charged();
+    assert!(left < both, "{left} of {both} bytes stay cached");
+    assert!(left > 0);
+    // The dropped keyspace's entries are gone; the kept one still hits.
+    engine.reader().get(&kept, b"k").unwrap();
+    assert_eq!(hits(&engine), kept_hits + 1);
+}

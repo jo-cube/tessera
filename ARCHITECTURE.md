@@ -155,8 +155,8 @@ one pass.
   `RunDirectory::generation` it is about to read and stores found values or
   absences tagged with that generation. Any publication produces a new
   generation, so stale entries are never served and writes/publications do zero
-  cache work. Older-generation inserts never overwrite newer entries. Snapshots
-  skip the cache.
+  cache work. Older-generation inserts never overwrite newer entries. Dropping a
+  keyspace sweeps its entries out of every shard. Snapshots skip the cache.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
   partitions. Scans merge memtable cursors with one cursor per disjoint
