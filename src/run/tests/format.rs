@@ -195,6 +195,8 @@ fn compress(codec: Codec, block: &[u8]) -> Vec<u8> {
         ctx.set_parameter(parameter).unwrap();
     }
     ctx.compress2(&mut out, block).unwrap();
+    // Layout 1 stores the frame's blocks without its two-byte header.
+    out.drain(..2);
     out
 }
 fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
@@ -202,7 +204,8 @@ fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     let mut out = vec![0; (u32_at(frame, 0) >> 2) as usize];
     match frame[0] & 3 {
         0 => out.copy_from_slice(stored),
-        1 => {
+        layout @ (1 | 2) => {
+            let stored = &super::zstd_frame(layout == 2, out.len(), stored);
             let mut ctx = zstd_safe::DCtx::create();
             ctx.set_parameter(zstd_safe::DParameter::Format(
                 zstd_safe::FrameFormat::Magicless,
@@ -364,7 +367,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&3u32.to_le_bytes());
+    run.extend_from_slice(&4u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -475,7 +478,7 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         &[0; 8],
         &[0; 4],
         &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[3, 0, 0, 0],
+        &[4, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -509,7 +512,10 @@ fn compressed_frames_match_independent_codec_output() {
             .unwrap();
         context.load_dictionary(dictionary).unwrap();
         context.compress2(&mut expected, &decoded).unwrap();
-        assert_eq!(&frame[HEADER..], expected);
+        // Only headers the frame header and index determine are omitted.
+        let single = frame[0] & 3 == 2;
+        let rebuilt = super::zstd_frame(single, decoded.len(), &frame[HEADER..]);
+        assert_eq!(rebuilt[2..], expected[2..]);
     }
 }
 
@@ -1192,8 +1198,8 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("previous version", |b, l| put_u32(b, l.footer + 40, 1), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 4), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 3), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -1532,18 +1538,21 @@ fn output_larger_than_declared_is_rejected_within_the_declared_size() {
 }
 
 #[test]
-fn magicless_zstd_frames_omit_redundant_fields_and_round_trip() {
+fn zstd_payloads_omit_implied_headers_and_round_trip() {
     let block = raw_block(&[rec(b"a", 1, None)]);
-    let stored = compress(Codec::Zstd, &block);
-    assert_eq!(
-        stored[0], 0,
-        "descriptor has no content size, checksum or dictionary ID"
-    );
-    assert!(!stored.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
-    let frames = [(1, block.len() as u32, stored)];
+    // Layout 1: the frame's blocks, without the frame header.
+    let blocks = compress(Codec::Zstd, &block);
+    let frames = [(1, block.len() as u32, blocks.clone())];
     let bytes = assemble_frames(&frames, &[b"a"], 1);
     assert_eq!(all(&Run::new(bytes).unwrap()), [rec(b"a", 1, None)]);
-    // Stored frames must be magicless, including when content size is omitted.
+    // Layout 2: one compressed block, without its block header either.
+    let header = u32::from_le_bytes([blocks[0], blocks[1], blocks[2], 0]);
+    assert_eq!(header & 7, 5, "a last compressed block");
+    assert_eq!((header >> 3) as usize, blocks.len() - 3);
+    let frames = [(2, block.len() as u32, blocks[3..].to_vec())];
+    let bytes = assemble_frames(&frames, &[b"a"], 1);
+    assert_eq!(all(&Run::new(bytes).unwrap()), [rec(b"a", 1, None)]);
+    // A payload that keeps a standard frame header is refused.
     let mut ctx = zstd_safe::CCtx::create();
     ctx.set_parameter(zstd_safe::CParameter::ContentSizeFlag(false))
         .unwrap();
@@ -1693,7 +1702,8 @@ fn the_default_builder_uses_adaptive_zstandard_blocks() {
         builder.add(key, *seq, as_value(value)).unwrap();
     }
     let run = builder.finish();
-    assert_eq!(run.as_bytes()[0] & 3, codec_byte(Codec::Zstd));
+    // Layout 1 or 2: Zstandard.
+    assert!(matches!(run.as_bytes()[0] & 3, 1 | 2));
     let mut explicit = RunBuilder::new(Codec::Zstd);
     for (key, seq, value) in &records {
         explicit.add(key, *seq, as_value(value)).unwrap();

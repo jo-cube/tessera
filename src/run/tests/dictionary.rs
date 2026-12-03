@@ -354,8 +354,8 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     );
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
-const DEFAULT_TEXT_LEN: usize = 1_547_080;
-const DEFAULT_TEXT_CRC: u32 = 2_338_989_815;
+const DEFAULT_TEXT_LEN: usize = 1_533_201;
+const DEFAULT_TEXT_CRC: u32 = 2_211_901_895;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {

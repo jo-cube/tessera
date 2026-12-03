@@ -15,10 +15,24 @@ pub(super) const HEADER_LEN: usize = 8;
 /// The header bytes covered by the checksum.
 const CHECKSUMMED_LEN: usize = 4;
 
-/// Seals the packed codec/decoded-length word and stored payload.
-pub(super) fn header(codec: Codec, decoded_len: usize, stored: &[u8]) -> [u8; HEADER_LEN] {
+/// Low header bits of a Zstandard payload that is one compressed block.
+const SINGLE_BLOCK: u8 = 2;
+
+/// Seals the packed layout/decoded-length word and stored payload. `single`
+/// marks a Zstandard payload that is one compressed block.
+pub(super) fn header(
+    codec: Codec,
+    single: bool,
+    decoded_len: usize,
+    stored: &[u8],
+) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
-    let flags = ((decoded_len as u32) << 2) | u32::from(codec.to_byte());
+    let layout = if single {
+        SINGLE_BLOCK
+    } else {
+        codec.to_byte()
+    };
+    let flags = ((decoded_len as u32) << 2) | u32::from(layout);
     header[..4].copy_from_slice(&flags.to_le_bytes());
     let checksum = checksum(&header[..CHECKSUMMED_LEN], stored);
     header[CHECKSUMMED_LEN..].copy_from_slice(&checksum.to_le_bytes());
@@ -38,6 +52,8 @@ pub(super) struct Frame<'a> {
     offset: usize,
     header: &'a [u8; HEADER_LEN],
     pub(super) codec: Codec,
+    /// Whether a Zstandard payload is one compressed block without headers.
+    pub(super) single: bool,
     pub(super) decoded_len: usize,
     pub(super) dictionary: Option<&'a super::dictionary::SharedDictionary>,
     pub(super) stored: &'a [u8],
@@ -52,8 +68,13 @@ impl<'a> Frame<'a> {
     ) -> Result<Self, CorruptRun> {
         let error = |kind| CorruptRun { offset, kind };
 
-        let codec = Codec::from_byte(header[0] & 3)
-            .ok_or_else(|| error(RunCorruption::UnsupportedCodec))?;
+        let layout = header[0] & 3;
+        let single = layout == SINGLE_BLOCK;
+        let codec = if single {
+            Codec::Zstd
+        } else {
+            Codec::from_byte(layout).ok_or_else(|| error(RunCorruption::UnsupportedCodec))?
+        };
         let decoded_len = (read_u32(header, 0) >> 2) as usize;
         let raw_len_differs = codec == Codec::None && decoded_len != stored.len();
         if decoded_len > MAX_BLOCK_LEN || raw_len_differs {
@@ -63,6 +84,7 @@ impl<'a> Frame<'a> {
             offset,
             header,
             codec,
+            single,
             decoded_len,
             stored,
             dictionary: None,
@@ -113,7 +135,7 @@ mod tests {
     fn copied_headers_keep_their_checksum_and_reject_damage() {
         let payload = b"compressed block payload spanning multiple words for crc combine";
         let raw_len = 256usize;
-        let orig = header(Codec::Zstd, raw_len, payload);
+        let orig = header(Codec::Zstd, false, raw_len, payload);
 
         let frame = Frame::parse(0, &orig, payload).expect("valid frame");
         assert_eq!(frame.verified_header().expect("verified header"), orig);

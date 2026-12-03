@@ -183,8 +183,11 @@ from sorted records with bounded raw buffering.
   all decoding share the immutable prepared tables. Training reserves
   `10 * sample_limit + largest_block + 2 MiB` workspace and is skipped when
   this does not fit the admission budget.
-- **Frames, index and filters.** Magicless zstd frames carry an 8-byte
-  header: two codec bits and 30 decoded-length bits, then CRC-32. The run
+- **Frames, index and filters.** A frame carries an 8-byte header: two
+  layout bits and 30 decoded-length bits, then CRC-32. Zstd payloads store
+  no header byte the frame header or index determines: the frame header is
+  always omitted, and a single compressed block also drops its block header;
+  decoding rebuilds them in a reused buffer (see `src/run/mod.rs`). The run
   footer records its dictionary ID, bound by the index checksum. CRC-32 is
   verified on every compressed decode. A
   sparse prefix-compressed index stores upper separators between blocks, with

@@ -990,7 +990,7 @@ fn decode<'r>(
     frame.verify_checksum()?;
     // Both checks precede sizing the buffer from a declared length.
     let len = frame.decoded_len;
-    if !plausible_decoded_len(frame.codec, frame.stored, len) {
+    if !plausible_decoded_len(frame.codec, frame.single, frame.stored, len) {
         return Err(frame.error(RunCorruption::InvalidFrame));
     }
     // Only growth needs initializing, and stale bytes past `len` are never
@@ -1001,6 +1001,7 @@ fn decode<'r>(
     }
     let written = decompressor.decompress(
         frame.codec,
+        frame.single,
         frame.stored,
         &mut scratch[..len],
         frame.dictionary,
@@ -2230,7 +2231,8 @@ pub struct SegmentSample {
     pub hint: usize,
     /// Decoded blocks, in order.
     pub blocks: Vec<Vec<u8>>,
-    /// Stored Zstandard frames in the same order as the decoded blocks.
+    /// Magicless Zstandard frames in the same order as the decoded blocks,
+    /// with the headers their stored payloads imply.
     pub frames: Vec<Vec<u8>>,
     /// Dictionary-free encoding of the first block, for diagnostic comparisons.
     pub probe: Vec<u8>,
@@ -2323,7 +2325,14 @@ impl<B: AsRef<[u8]>> Run<B> {
                 for at in block..end {
                     let frame = view.frame(at).expect(VALIDATED);
                     blocks.push(workspace.load(&frame).expect(VALIDATED).to_vec());
-                    frames.push(frame.stored.to_vec());
+                    let mut rebuilt = Vec::new();
+                    super::codec::rebuild_frame(
+                        frame.single,
+                        frame.decoded_len,
+                        frame.stored,
+                        &mut rebuilt,
+                    );
+                    frames.push(rebuilt);
                 }
                 let (hint, probe) = segment_observation(&blocks, &frames);
                 out.push(SegmentSample {

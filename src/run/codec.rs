@@ -1,6 +1,7 @@
-//! Zstandard contexts and raw block encoding. Stored Zstandard frames omit
-//! fields supplied by the run header; size checks bound decode allocations.
-//! Contexts are reused; each decode borrows the run's shared prepared tables.
+//! Zstandard contexts and raw block encoding. Stored Zstandard payloads omit
+//! every header byte the run's frame header and index determine; size checks
+//! bound decode allocations. Contexts are reused; each decode borrows the
+//! run's shared prepared tables.
 
 use super::dictionary::SharedDictionary;
 use std::sync::Arc;
@@ -121,9 +122,11 @@ impl Compressor {
         }
     }
 
-    pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) {
+    /// Encodes `block` into `out` without its implied headers. Returns whether
+    /// `out` is a single compressed block, otherwise a frame's block sequence.
+    pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) -> bool {
         out.clear();
-        match &mut self.zstd {
+        let single = match &mut self.zstd {
             Some(ctx) => {
                 out.reserve(zstd_safe::compress_bound(block.len()));
                 if let Some(dict) = &self.dictionary
@@ -131,14 +134,19 @@ impl Compressor {
                 {
                     ctx.compress_using_cdict(out, block, &dict.cdict)
                         .expect("codec worst-case output bound");
-                    magicless(out, block.len());
+                    let start = standard_header_len(out);
+                    strip_implied(out, start)
                 } else {
                     ctx.compress2(out, block)
                         .expect("codec worst-case output bound");
+                    strip_implied(out, 2)
                 }
             }
-            None => out.extend_from_slice(block),
-        }
+            None => {
+                out.extend_from_slice(block);
+                false
+            }
+        };
         if let Some(context) = &self.context {
             let probe_len = if self.dictionary.is_some()
                 && context
@@ -163,21 +171,42 @@ impl Compressor {
             };
             context.observe(block.len(), out.len(), probe_len);
         }
+        single
     }
 }
 
-// The safe one-shot CDict API emits a standard frame. Remove its redundant
-// fields while keeping its block stream unchanged. The window is rounded up
-// only for single-segment frames, whose original window equals the input.
-fn magicless(out: &mut Vec<u8>, raw_len: usize) {
+/// Largest decoded length of one Zstandard block.
+const BLOCK_SIZE_MAX: usize = 128 << 10;
+
+/// Removes the frame header of `start` bytes, which the run's frame header
+/// determines, and the block header of a frame holding one compressed block,
+/// which the stored length determines. Returns whether that block header was
+/// removed.
+fn strip_implied(out: &mut Vec<u8>, start: usize) -> bool {
+    let header = u32::from_le_bytes([out[start], out[start + 1], out[start + 2], 0]);
+    let single = header & 7 == 5 && (header >> 3) as usize == out.len() - start - 3;
+    out.drain(..start + if single { 3 } else { 0 });
+    single
+}
+
+/// Writes the frame that `stored` abbreviates: an empty descriptor, a window
+/// covering `decoded_len`, and for a single block its header. A window at
+/// least the decoded length admits every offset the encoder could use.
+pub(super) fn rebuild_frame(single: bool, decoded_len: usize, stored: &[u8], out: &mut Vec<u8>) {
+    let log = decoded_len.max(1024).next_power_of_two().ilog2();
+    out.clear();
+    out.extend_from_slice(&[0, ((log - 10) << 3) as u8]);
+    if single {
+        let header = ((stored.len() as u32) << 3) | 5;
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+    }
+    out.extend_from_slice(stored);
+}
+
+/// Header length of the standard frame the safe one-shot CDict API emits.
+fn standard_header_len(out: &[u8]) -> usize {
     let descriptor = out[4];
     let single = descriptor & 32 != 0;
-    let window = if single {
-        let log = raw_len.max(1024).next_power_of_two().ilog2();
-        ((log - 10) << 3) as u8
-    } else {
-        out[5]
-    };
     let dictionary_len = [0, 1, 2, 4][(descriptor & 3) as usize];
     let size_len = match descriptor >> 6 {
         0 => usize::from(single),
@@ -185,10 +214,7 @@ fn magicless(out: &mut Vec<u8>, raw_len: usize) {
         2 => 4,
         _ => 8,
     };
-    let start = 5 + usize::from(!single) + dictionary_len + size_len;
-    out.copy_within(start.., 2);
-    out.truncate(out.len() - start + 2);
-    out[..2].copy_from_slice(&[0, window]);
+    5 + usize::from(!single) + dictionary_len + size_len
 }
 
 /// Level 3 with `literals`, its tables sized for `len` input bytes.
@@ -203,10 +229,19 @@ fn set_level(ctx: &mut CCtx<'static>, literals: ParamSwitch, len: usize) {
     }
 }
 
-pub(super) fn plausible_decoded_len(codec: Codec, stored: &[u8], decoded_len: usize) -> bool {
+pub(super) fn plausible_decoded_len(
+    codec: Codec,
+    single: bool,
+    stored: &[u8],
+    decoded_len: usize,
+) -> bool {
     match codec {
         Codec::None => stored.len() == decoded_len,
-        Codec::Zstd => magicless_decoded_bounds(stored)
+        // One compressed block is smaller than its input, at most 128 KiB.
+        Codec::Zstd if single => {
+            decoded_len <= BLOCK_SIZE_MAX && (2..=BLOCK_SIZE_MAX).contains(&stored.len())
+        }
+        Codec::Zstd => block_decoded_bounds(stored)
             .is_some_and(|(min, max)| (min..=max).contains(&decoded_len)),
     }
 }
@@ -215,25 +250,20 @@ pub(super) fn plausible_decoded_len(codec: Codec, stored: &[u8], decoded_len: us
 /// Raw/RLE blocks declare their exact decoded size; compressed blocks decode
 /// to at most 128 KiB. This inspects no compressed data. The Zstd decoder still
 /// validates it and must produce exactly the outer frame's decoded length.
-fn magicless_decoded_bounds(stored: &[u8]) -> Option<(usize, usize)> {
-    // No content size, single-segment flag, checksum, dictionary ID or reserved
-    // bits. The second byte is the window descriptor, checked by Zstd itself.
-    if stored.first() != Some(&0) {
-        return None;
-    }
-    let mut rest = stored.get(2..)?;
+fn block_decoded_bounds(stored: &[u8]) -> Option<(usize, usize)> {
+    let mut rest = stored;
     let (mut min, mut max) = (0usize, 0usize);
     loop {
         let (header, tail) = rest.split_first_chunk::<3>()?;
         let header = u32::from_le_bytes([header[0], header[1], header[2], 0]);
         let size = (header >> 3) as usize;
-        if size > 128 << 10 {
+        if size > BLOCK_SIZE_MAX {
             return None;
         }
         let (stored_len, lower, upper) = match (header >> 1) & 3 {
             0 => (size, size, size),
             1 => (1, size, size),
-            2 => (size, 0, 128 << 10),
+            2 => (size, 0, BLOCK_SIZE_MAX),
             _ => return None,
         };
         rest = tail.get(stored_len..)?;
@@ -245,10 +275,12 @@ fn magicless_decoded_bounds(stored: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// One reusable context per reader, with no prepared dictionary or block cache.
+/// One reusable context per reader, with no prepared dictionary or block cache,
+/// and the frame rebuilt from the stored payload.
 #[derive(Default)]
 pub(super) struct Decompressor {
     zstd: Option<DCtx<'static>>,
+    frame: Vec<u8>,
 }
 impl Decompressor {
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
@@ -258,22 +290,30 @@ impl Decompressor {
     pub(super) fn decompress(
         &mut self,
         codec: Codec,
+        single: bool,
         stored: &[u8],
         output: &mut [u8],
         dictionary: Option<&SharedDictionary>,
     ) -> Option<usize> {
         match codec {
             Codec::Zstd => {
+                rebuild_frame(single, output.len(), stored, &mut self.frame);
+                let stored = self.frame.as_slice();
                 let ctx = self.zstd.get_or_insert_with(|| {
                     let mut ctx = DCtx::create();
                     ctx.set_parameter(DParameter::Format(FrameFormat::Magicless))
                         .expect("supported magicless format");
                     ctx
                 });
-                match dictionary {
+                let written = match dictionary {
                     Some(dict) => ctx.decompress_using_ddict(output, stored, &dict.ddict).ok(),
                     None => ctx.decompress_using_dict(output, stored, &[]).ok(),
+                };
+                // Keep only a block-sized copy buffer after an oversized record.
+                if self.frame.capacity() > BLOCK_SIZE_MAX {
+                    self.frame = Vec::new();
                 }
+                written
             }
             Codec::None => None,
         }

@@ -667,13 +667,13 @@ impl RunBuilder {
                 return None;
             }
             let block = &self.block.sealed()[bytes];
-            let header = frame::header(codec, len, block);
+            let header = frame::header(codec, false, len, block);
             self.storage.frame_parts(&header, block);
             frame_len
         } else {
             let block = &self.block.sealed()[bytes];
-            self.compressor.compress(block, &mut self.frames);
-            let header = frame::header(codec, len, &self.frames);
+            let single = self.compressor.compress(block, &mut self.frames);
+            let header = frame::header(codec, single, len, &self.frames);
             let frame_len = frame::HEADER_LEN + self.frames.len();
             if !self.reserve_output(frame_len) {
                 retain_scratch(&mut self.frames, 2 * self.raw_cap);
@@ -874,29 +874,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (252497, 4237334414),
-        (89538, 766544810),
-        (121, 2760467362),
-        (35018, 2716821663),
-        (1343413, 3571423055),
-        (1643154, 2012501702),
-        (123, 4261090790),
-        (18047657, 1448137),
-        (2201623, 1113964110),
-        (522345, 3255962844),
-        (121, 2760467362),
-        (35197, 1252304708),
-        (205900, 1576604581),
-        (51519, 522411332),
-        (121, 2760467362),
-        (32424, 1039782696),
-        (950978, 2956252311),
-        (522705, 2034200380),
-        (121, 2760467362),
-        (35051, 2958210641),
-        (282783, 3486642057),
-        (115124, 1514296911),
-        (121, 2760467362),
-        (35269, 4182240196),
+        (252079, 4001618040),
+        (89233, 387691895),
+        (116, 3242009937),
+        (33863, 2151547866),
+        (1343413, 3726286422),
+        (1643154, 2100387807),
+        (123, 4148043007),
+        (18047657, 181604816),
+        (2104692, 4046519302),
+        (507345, 2199612305),
+        (116, 3242009937),
+        (33965, 1469502473),
+        (205685, 425828465),
+        (51499, 1195619117),
+        (116, 3242009937),
+        (32001, 305705198),
+        (929783, 1420405729),
+        (507840, 691433839),
+        (116, 3242009937),
+        (33905, 3774349001),
+        (271177, 486083500),
+        (116785, 2171623687),
+        (116, 3242009937),
+        (34119, 3659207281),
     ];
 }

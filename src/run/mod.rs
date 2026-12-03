@@ -43,21 +43,26 @@
 //! block length and dictionary always encode to the same bytes. A run
 //! contains no process pointers.
 //!
-//! Version 3 stores independently decodable split blocks, the sparse block
+//! Version 4 stores independently decodable split blocks, the sparse block
 //! index, keys and footer. A run holds one external immutable dictionary.
 //!
 //! ```text
-//! frame := decoded_len_and_codec:u32 checksum:u32 stored
+//! frame := decoded_len_and_layout:u32 checksum:u32 stored
 //! entry := frame_offset:u32 key_end:u32
 //! index_key := shared_prefix:u16 suffix (length delimited by key_end)
 //! footer := index_offset:u64 record_count:u64 block_count:u32 min_key_len:u32
 //!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
-//! The frame's low two bits are codec 0 (uncompressed) or 1 (Zstandard);
-//! its upper 30 bits hold the decoded length. Zstandard frames are magicless
-//! without content size, checksum or dictionary ID. Dictionary ID zero means
-//! no dictionary. The frame CRC covers its first four bytes and stored
+//! The frame's low two bits are its layout and its upper 30 bits the decoded
+//! length. Layout 0 stores the block uncompressed. Layout 1 stores the blocks
+//! of a Zstandard frame without its frame header; layout 2 stores one
+//! compressed Zstandard block without its block header. A store holds no byte
+//! the frame header or the index determines: the omitted frame header is a
+//! zero descriptor and a window of the decoded length rounded up to a power of
+//! two, at least 1 KiB; the omitted block header marks the last, compressed
+//! block of the stored length. Frames carry no content size, checksum or
+//! dictionary ID. Dictionary ID zero means no dictionary. The frame CRC covers its first four bytes and stored
 //! payload. The index CRC covers the dictionary ID followed by table and keys.
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
@@ -192,7 +197,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 48;
 
