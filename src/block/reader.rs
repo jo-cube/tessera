@@ -135,7 +135,7 @@ impl BlockPosition {
             let record = block.decode(&mut next)?;
             record
                 .check_key_len(self.key.len())
-                .map_err(|kind| corrupt(self.state.meta, kind))?;
+                .map_err(|kind| block.error(self.state.meta, kind))?;
             if cmp_joined(&self.key[..record.shared], record.suffix, target).is_ge() {
                 break;
             }
@@ -156,7 +156,7 @@ impl BlockPosition {
         let record = block.decode(&mut next)?;
         record
             .check_key_len(self.key.len())
-            .map_err(|kind| corrupt(self.state.meta, kind))?;
+            .map_err(|kind| block.error(self.state.meta, kind))?;
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
         self.value = block.values_start + self.state.value..block.values_start + next.value;
@@ -271,9 +271,15 @@ impl<'a> BlockView<'a> {
             value,
         })
     }
+    fn error(self, metadata_offset: usize, kind: Corruption) -> CorruptBlock {
+        corrupt(
+            self.values_start - self.suffixes.len() - self.metadata.len() + metadata_offset,
+            kind,
+        )
+    }
     fn decode(self, state: &mut State) -> Result<RawRecord<'a>, CorruptBlock> {
         let offset = state.meta;
-        let err = |kind| corrupt(offset, kind);
+        let err = |kind| self.error(offset, kind);
         if state.index >= self.count {
             return Err(err(Corruption::Truncated));
         }
@@ -282,7 +288,7 @@ impl<'a> BlockView<'a> {
             .get(state.meta..)
             .ok_or(err(Corruption::Truncated))?;
         let (shared, suffix_len) = if self.flags & U8_META != 0 {
-            let m = take(&mut meta, 2)?;
+            let m = take(&mut meta, 2).map_err(|error| err(error.kind))?;
             (u64::from(m[0]), u64::from(m[1]))
         } else {
             (
@@ -337,9 +343,10 @@ impl<'a> BlockView<'a> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let mut state = self.restart(mid)?;
+            let offset = state.meta;
             let record = self.decode(&mut state)?;
             if record.shared != 0 {
-                return Err(corrupt(state.meta, Corruption::InvalidRestarts));
+                return Err(self.error(offset, Corruption::InvalidRestarts));
             }
             if record.suffix < target {
                 lo = mid + 1;
@@ -460,9 +467,8 @@ impl RecordWalk {
         bytes: &[u8],
         mut visit: impl FnMut(&[u8]),
     ) -> Result<usize, CorruptBlock> {
-        let corrupt = |offset, kind| CorruptBlock { offset, kind };
-
         let block = BlockView::open(bytes)?;
+        let corrupt = |offset, kind| block.error(offset, kind);
         let mut state = State::default();
         self.block_settled = true;
         while state.index < block.count {

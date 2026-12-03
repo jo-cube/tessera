@@ -1895,3 +1895,12 @@ fn separators_shorten_keys_without_hiding_boundaries_or_versions() {
         RunCorruption::InvalidIndex
     );
 }
+
+#[test]
+fn uncompressed_record_errors_point_to_the_physical_metadata() {
+    let block = raw_block(&[rec(b"b", 5, None), rec(b"a", 1, None)]);
+    let bytes = assemble(Codec::None, &[block], &[b"b"], 2);
+    let error = Run::new(bytes).unwrap_err();
+    assert_eq!(error.kind, RunCorruption::Block(Corruption::OutOfOrder));
+    assert_eq!(error.offset, HEADER + 13 + 12 + 4);
+}

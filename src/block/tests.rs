@@ -322,9 +322,6 @@ fn truncation_and_bit_flips_never_panic() {
     }
 }
 
-/// Documents the boundary of the trust contract: a view does not establish
-/// validity, which is why trust must come from `Block::new` or the builder.
-
 /// A reusable block buffer and traversal state can share one owner because
 /// the position holds no borrow into its block.
 struct RunIterator<'f> {
@@ -749,4 +746,19 @@ fn every_flag_combination_matches_the_record_model() {
             }
         }
     }
+}
+
+#[test]
+fn record_errors_use_physical_metadata_offsets() {
+    let bytes = general(&[0, 1, 1, 5, 0, 1, 1, 1], b"ba", b"", 2, &[[0, 0, 0]]);
+    let error = Block::new(&bytes).unwrap_err();
+    assert_eq!(error.kind, Corruption::OutOfOrder);
+    assert_eq!(error.offset, 13 + 12 + 4);
+    let bytes = general(&[0, 1, 1, 5, 2, 0, 1, 1], b"a", b"", 2, &[[0, 0, 0]]);
+    let mut position = BlockPosition::new();
+    let view = BlockView::open(&bytes).unwrap();
+    position.next_record(view).unwrap().unwrap();
+    let error = position.next_record(view).unwrap_err();
+    assert_eq!(error.kind, Corruption::InvalidPrefix);
+    assert_eq!(error.offset, 13 + 12 + 4);
 }

@@ -48,9 +48,9 @@ impl Shape {
         self
     }
     fn flags(self) -> u8 {
-        u8::from(self.zero) * ZERO_SEQ
-            | u8::from(self.common_tag.is_some()) * FIXED_VALUE
-            | u8::from(self.small) * U8_META
+        (u8::from(self.zero) * ZERO_SEQ)
+            | (u8::from(self.common_tag.is_some()) * FIXED_VALUE)
+            | (u8::from(self.small) * U8_META)
     }
     fn stride(self) -> usize {
         4 + if self.small && self.zero && self.common_tag.is_some() {

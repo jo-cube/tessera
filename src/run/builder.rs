@@ -237,14 +237,12 @@ impl RunBuilder {
         ) {
             return Err(BuildError::RunFull);
         }
-        if !self.block.is_empty() {
-            if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
-                self.finish_block();
-                if self.output_refused {
-                    return Ok(());
-                }
-                projection = projection.in_new_block();
+        if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
+            self.finish_block();
+            if self.output_refused {
+                return Ok(());
             }
+            projection = projection.in_new_block();
         }
         if let Some(open) = &self.open {
             if open.raw + projection.after > open.raw_cap {
