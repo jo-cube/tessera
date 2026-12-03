@@ -33,7 +33,7 @@ tools-memory = []
 
 [dependencies]
 crc32fast = "1"
-zstd-safe = { version = "8", default-features = false, features = ["std", "vendored", "experimental"] }
+zstd-safe = { version = "8", default-features = false, features = ["std", "vendored", "experimental", "zdict_builder"] }
 
 # Line tables retain file and line numbers in panics and backtraces while
 # bounding test binary size and rebuild writes.

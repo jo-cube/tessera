@@ -1,6 +1,7 @@
 //! Flushes staged outside the state lock and their publication.
 
 use super::*;
+use std::collections::HashMap;
 
 /// A flush whose tables are frozen and whose runs are not built yet: the
 /// staging that lets a flush compress without the state lock.
@@ -19,6 +20,7 @@ pub(super) struct FlushJob<'e> {
     /// change only how well the runs fit, never a read. Records of other
     /// keyspaces, which were dropped, are left out.
     pub(super) spaces: Vec<(u32, KeyPrefix, FlushCuts)>,
+    pub(super) dictionaries: HashMap<u32, Arc<crate::run::DictionaryContext>>,
 }
 
 impl<'e> FlushJob<'e> {
@@ -34,6 +36,11 @@ impl<'e> FlushJob<'e> {
             engine,
             _serial: serial,
             claim,
+            dictionaries: shared
+                .keyspaces
+                .iter()
+                .map(|(id, space)| (*id, space.dictionaries.clone()))
+                .collect(),
             spaces: shared.flush_spaces(engine.target_run_len, quiet),
         }
     }
@@ -54,7 +61,8 @@ impl<'e> FlushJob<'e> {
         let spaces: Vec<FlushSpace<'_>> = self
             .spaces
             .iter()
-            .map(|(_, prefix, cuts)| FlushSpace {
+            .map(|(id, prefix, cuts)| FlushSpace {
+                dictionaries: self.dictionaries.get(id),
                 prefix: prefix.as_bytes(),
                 cuts,
             })

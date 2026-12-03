@@ -434,6 +434,9 @@ fn pass(
         let result = core.compact_when(options, &mut workspace, quiet);
         drop(workspace);
         let Some(report) = result? else {
+            if core.train_dictionary()? {
+                continue;
+            }
             break;
         };
         let mut progress = signal.lock();
@@ -444,6 +447,7 @@ fn pass(
         signal.changed.notify_all();
         drop(progress);
         core.resources.changed();
+        core.train_dictionary()?;
     }
     Ok(())
 }

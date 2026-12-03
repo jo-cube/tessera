@@ -1125,6 +1125,7 @@ pub(crate) struct FlushCuts {
 /// runs of their own, without the prefix, and split at `cuts`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlushSpace<'a> {
+    pub(crate) dictionaries: Option<&'a Arc<crate::run::DictionaryContext>>,
     pub(crate) prefix: &'a [u8],
     pub(crate) cuts: &'a FlushCuts,
 }
@@ -1297,7 +1298,13 @@ pub(crate) fn flush_merged(
             pieces += 1;
         }
         builder
-            .get_or_insert_with(|| RunBuilder::in_pool(encoding, target_block_compressed, pool))
+            .get_or_insert_with(|| {
+                let mut builder = RunBuilder::in_pool(encoding, target_block_compressed, pool);
+                if let Some(context) = spaces[at].dictionaries {
+                    builder.set_context(context);
+                }
+                builder
+            })
             .add(key, record.seq, record.value)
             .expect(FLUSHABLE);
         (input, piece, rest) = (input + len, piece + len, rest.saturating_sub(len));

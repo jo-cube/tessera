@@ -137,24 +137,49 @@ allowance and reader buffer pool are shared.
 ## Runs
 
 A run is an immutable sorted file image held in pooled 1 MiB chunks and built
-from sorted records with bounded segment buffering.
+from sorted records with bounded raw buffering.
 
 - **Blocks.** Blocks separate record metadata, prefix-compressed
   key suffixes and contiguous values, with restart keys every 16 records.
   Per-block flags omit all-zero sequences and repeated value tags, and select
   one-byte key lengths when possible. The raw block length targets
-  `block_size` using actual encoder observations with the segment dictionary;
+  `block_size` using actual encoder observations with the captured keyspace dictionary;
   see [block sizing](docs/options.md#block_size) for the cap and oversized records.
-- **Segments and dictionaries.** Each sampled segment buffers its first 4 MiB
-  raw to sample a raw-content zstd dictionary of at most 16 KiB from evenly
-  spaced records. Compressible segments continue streaming blocks against that
-  prepared dictionary until stored frames reach 16× dictionary length (256 KiB
-  for a full dictionary), raw bytes reach 32 MiB, or a 64 KiB check window's
-  stored-to-raw ratio drifts above the prefix ratio by more than a quarter of
-  the pro-rated dictionary cost. High-entropy segments exceed the stored target
-  within their 4 MiB prefix and close immediately.
-- **Frames, index and filters.** Magicless zstd frames carry a header (codec,
-  dictionary ref, decoded length) and a CRC-32 verified on every decode. A
+- **Dictionaries.** Each keyspace owns one active immutable trained dictionary
+  and an idle/training flag. Flush, ingestion and compaction builders capture
+  its `Arc` before encoding a run; each run retains that dictionary by ID.
+  Runs and snapshots keep older dictionaries alive until their last reference
+  disappears. Dropping a keyspace prevents an in-flight trainer publishing.
+  No rewrite is scheduled to retire a dictionary.
+  The compaction worker trains between ordinary jobs, outside catalog locks;
+  explicit flushes and compactions continue using the captured dictionary.
+  Training occupies the single maintenance worker, so newly requested work on
+  that worker waits for its current training call to finish.
+  The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
+  256 KiB stored. A bounded, evenly distributed sample contains at most
+  `min(100 * target, 24 MiB)` raw bytes, including chunks across oversized
+  records. A tenth of sampled blocks is held out. A candidate must improve
+  both the current dictionary and no dictionary by 3%, including amortized
+  dictionary bytes; otherwise the current choice remains, or becomes no
+  dictionary if that improves it by 3%.
+  Encoders probe without a dictionary every 64th block. After at least
+  `max(32 MiB, 128 * target)` newly encoded bytes, doubling the dictionary
+  target or a 20% stored/raw ratio rise together with a 40% loss of dictionary
+  gain allows retraining. After a rejection with no active dictionary, stored
+  data must double or its observed ratio must change by 20% before retrying;
+  an unchanged keyspace does not train again solely because bytes were encoded. The same byte window separates attempts, including
+  rejections. Recovery establishes a fresh observation baseline.
+  Bytes and owned prepared compression/decompression tables are charged once
+  through a shared ledger, including retired dictionaries held by snapshots.
+  Safe owned Zstd constructors retain internal content copies. Raw-literal
+  encoding uses a private prepared compression context; normal encoding and
+  all decoding share the immutable prepared tables. Training reserves
+  `10 * sample_limit + largest_block + 2 MiB` workspace and is skipped when
+  this does not fit the admission budget.
+- **Frames, index and filters.** Magicless zstd frames carry an 8-byte
+  header: two codec bits and 30 decoded-length bits, then CRC-32. The run
+  footer records its dictionary ID, bound by the index checksum. CRC-32 is
+  verified on every compressed decode. A
   sparse prefix-compressed index stores upper separators between blocks, with
   whole-key restarts every 16 entries and rebuilt `u64` search heads. The
   final key remains the exact maximum. Recovery checks both sides of each
@@ -212,25 +237,32 @@ tables with the normal builder and writes outside partition locks. At the
 frozen-cohort limit it first flushes one cohort and holds the freed slot, so
 writers cannot rotate into it and the rotation follows after one flush. Each run is
 written once under a stable `u128` ID (exact run bytes + Bloom words + CRC-32)
-and reused by later checkpoints. Commit protocol: sync new run files, `runs/`,
+and reused by later checkpoints. Commit protocol: sync new run and dictionary files, `runs/` and `dicts/`,
 `MANIFEST`, generation directory and parent; write and sync `CURRENT.tmp`,
 rename over `CURRENT`, sync parent; then GC files outside the union of the new
 and previous manifests. Recovery reads only `CURRENT` and validates every frame,
 dictionary, record, filter and cross-run copy before starting workers.
 
-Manifest version 1 (all little-endian, trailing CRC-32):
+Run format 3, manifest format 2, dictionary file format 1 and CURRENT format 1
+are accepted; older run and manifest formats are rejected. Dictionary files
+contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
+trailing CRC-32. Recovery validates them before any run. The manifest lists
+each keyspace's active ID and every dictionary referenced by its runs.
+
+Manifest format (all little-endian, trailing CRC-32):
 
 ```text
-header (88 bytes)  magic "TSRCKPT\x01", version 1, flags (bit 0: metadata present);
+header (88 bytes)  magic "TSRCKPT\x01", version 2, flags (bit 0: metadata present);
                    generation, sequence ceiling, records, next run ID, previous
                    generation (u64 each); next keyspace ID, keyspace count,
                    keyspace-table bytes, run count (u32 each); bounds bytes,
                    metadata bytes (u64 each)
 keyspace table     per keyspace, ascending ID: ID u32, level depth u32,
-                   name length u8, name
-run entries        72 bytes each: run ID u128, keyspace u32, level, flags,
+                   active dictionary ID u64, dictionary count u32, name length
+                   u8, name; dictionary entries (ID u64, file length u32, CRC u32)
+run entries        80 bytes each: run ID u128, keyspace u32, level, flags,
                    sequence override, flush group, file length, run length,
-                   CRC, two bound lengths; grouped by keyspace, level, flush
+                   CRC, two bound lengths, dictionary ID; grouped by keyspace, level, flush
 bounds, metadata   bounded views' keys, then the application metadata blob
 ```
 
@@ -278,19 +310,17 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
 - **Adaptive stored blocks with bounded raw decoding.** Actual dictionary
   compression determines the length estimate; the raw cap bounds point-read
   work independently of compression ratio.
-- **Sampled, amortized 16 KiB raw-content dictionaries.** Fixed 4 MiB scopes
-  made dictionaries a large share of stored bytes on redundant data; streaming
-  with a 64 KiB cost-based drift guard amortizes dictionary overhead without
-  hurting disjoint-group workloads. Trained dictionaries and digested entropy
-  tables were rejected for build/load CPU and residency overhead.
+- **Shared trained dictionaries with held-out adoption.** Dictionary content
+  and entropy tables amortize across a keyspace's runs. The lifecycle and
+  byte-based drift policy are described under [Runs](#runs).
 - **Zstd level 3; `ZstdFastDecode` and `Uncompressed` opt-ins.** Flush and
   compaction use the same level. Raw literals remain an opt-in trade between
   stored size and decode work.
 - **Frame CRCs on decode; dictionaries trusted after build/validation.**
   Per-decode dictionary CRCs added noticeable write/read CPU on bytes already
   validated like run structure.
-- **Single-pass building and non-bottom Bloom filters.** Two-pass segment
-  buffering doubled encoding work; bottom-level filters would cost the most
+- **Bounded buffering and non-bottom Bloom filters.** Raw prefixes are re-cut
+  using real encoder observations; bottom-level filters would cost the most
   RAM where lookups usually hit.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations

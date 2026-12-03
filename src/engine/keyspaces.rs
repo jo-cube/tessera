@@ -189,6 +189,7 @@ impl KeyPrefix {
 
 /// One keyspace's published runs and what is kept beside them.
 pub(super) struct KeyspaceState {
+    pub(super) dictionaries: Arc<crate::run::DictionaryContext>,
     pub(super) name: Arc<str>,
     pub(super) prefix: KeyPrefix,
     /// Partition rule fixed for this session (not persisted).
@@ -212,8 +213,20 @@ pub(super) struct KeyspaceState {
 }
 
 impl KeyspaceState {
+    pub(super) fn dictionary_storage(&self) -> usize {
+        let active = self.dictionaries.active();
+        let mut seen = HashSet::new();
+        active
+            .iter()
+            .chain(physical_runs(&self.runs).filter_map(|r| r.run.dictionary()))
+            .filter(|d| seen.insert(d.id))
+            .map(|d| d.bytes.len())
+            .sum()
+    }
+
     pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize, rule: SessionRule) -> Self {
         Self {
+            dictionaries: Arc::default(),
             name,
             prefix: KeyPrefix::new(id),
             rule,

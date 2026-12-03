@@ -241,6 +241,7 @@ impl Core {
             .as_ref()
             .map_or(0, records::RecordCache::charged);
         let used = [
+            self.dictionary_memory.0.load(Ordering::Relaxed),
             records,
             memtables,
             shared.run_bytes,

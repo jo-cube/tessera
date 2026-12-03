@@ -144,7 +144,7 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     assert!(report.runs > 1, "split at the target run length");
     assert_eq!(
         checkpoint_dirs(&scratch.0),
-        ["CURRENT", "ckpt-00000000000000000001", "runs"]
+        ["CURRENT", "ckpt-00000000000000000001", "dicts", "runs"]
     );
 
     let recovered = Engine::open(&scratch.0, manual()).unwrap();
@@ -197,6 +197,7 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
             "CURRENT",
             "ckpt-00000000000000000001",
             "ckpt-00000000000000000002",
+            "dicts",
             "runs"
         ]
     );
@@ -453,7 +454,7 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
         .map(|i| {
-            let at = 88 + table + i * 72;
+            let at = 88 + table + i * 80;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
             let len = u64::from_le_bytes(manifest[at + 52..at + 60].try_into().unwrap()) as usize;
             (dir.join("runs").join(format!("{id:032x}")), len)
@@ -473,7 +474,7 @@ fn run_versions(dir: &Path) -> Vec<u32> {
 
 /// Dictionary runs through the engine: compaction builds them on
 /// structured values and reads equal the model; a checkpoint writes them
-/// (version 2) and they recover under every compression setting, beside
+/// (version 3) and they recover under every compression setting, beside
 /// newer plain runs; a snapshot keeps reading dictionary runs that a later
 /// compaction replaced.
 #[test]
@@ -541,12 +542,12 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     drop(snapshot);
     assert_eq!(contents(&engine, b""), model);
 
-    // A checkpoint writes the existing version-2 runs unchanged.
+    // A checkpoint writes the existing version-3 runs unchanged.
     let scratch = Scratch::new("dictionary-runs");
     engine.checkpoint_to(&scratch.0).unwrap();
     let versions = run_versions(&scratch.0);
     assert!(
-        !versions.is_empty() && versions.iter().all(|&v| v == 2),
+        !versions.is_empty() && versions.iter().all(|&v| v == 3),
         "{versions:?}"
     );
 
@@ -579,7 +580,7 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
 
 /// Small repetitive sensor records also use segment dictionaries correctly.
 #[test]
-fn segment_dictionaries_round_trip_sensor_records() {
+fn compressed_sensor_records_round_trip() {
     let engine = Engine::in_memory(Options {
         block_size: 4 << 10,
         compression: Compression::Zstd,
@@ -716,7 +717,7 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
             .windows(2)
             .all(|pair| pair[0].last_seq <= pair[1].last_seq)
     );
-    assert_eq!(checkpoint_dirs(&scratch.0).len(), 4);
+    assert_eq!(checkpoint_dirs(&scratch.0).len(), 5);
 }
 
 #[test]
@@ -890,7 +891,7 @@ fn closing_a_recovered_engine_takes_no_checkpoint() {
 }
 
 #[test]
-fn multi_segment_checkpoint_streams_one_run_and_recovers() {
+fn multi_buffer_checkpoint_streams_one_run_and_recovers() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let options = Options {
             compression,
@@ -906,7 +907,7 @@ fn multi_segment_checkpoint_streams_one_run_and_recovers() {
         }
         let report = engine.checkpoint_to(&scratch.0).unwrap();
         assert_eq!((report.runs, report.records), (1, 9_000));
-        assert_eq!(run_versions(&scratch.0), vec![2]);
+        assert_eq!(run_versions(&scratch.0), vec![3]);
         let recovered = Engine::open(&scratch.0, options).unwrap();
         let stats = recovered.engine_stats();
         assert_eq!(stats.runs, 1);
@@ -991,7 +992,7 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
 }
 
 #[test]
-fn checkpoint_recovers_and_validates_widened_segment() {
+fn checkpoint_recovers_and_validates_bounded_frames() {
     let dir = Scratch::new("widened-segment");
     let options = manual();
     let engine = Engine::in_memory(options).unwrap();
@@ -1016,7 +1017,7 @@ fn checkpoint_recovers_and_validates_widened_segment() {
         let state = engine.core.read_state();
         let runs = &state.only().runs;
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].run.view().segment_count(), 1);
+        assert_eq!(runs[0].run.view().segment_count(), 0);
     }
     engine.checkpoint_to(&dir.0).unwrap();
     let recovered = Engine::open(&dir.0, options).unwrap();

@@ -12,7 +12,7 @@ use crate::block::{
 };
 
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
-use super::dictionary::DICTIONARY_LEN;
+use super::dictionary::SharedDictionary;
 #[cfg(test)]
 use super::filter::KeyHashes;
 use super::filter::{self as key_filter, KeyFilter};
@@ -21,8 +21,8 @@ use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
 use super::storage::{Packing, Region, RunData, Segmented};
 use super::{
-    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RunCorruption, SEGMENT_ENTRY_LEN,
-    TABLE_ENTRY_LEN, read_u32, read_u64,
+    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RunCorruption, TABLE_ENTRY_LEN, read_u32,
+    read_u64,
 };
 use crate::chunk::ChunkPool;
 
@@ -137,6 +137,7 @@ pub struct Run<B> {
 
 #[derive(Debug)]
 struct RunBacking<B> {
+    dictionary: Option<Arc<SharedDictionary>>,
     data: RunData<B>,
     /// Pre-parsed region boundaries from the validated footer so `Run::view()`
     /// avoids re-parsing and re-validating the footer and first index key.
@@ -163,9 +164,8 @@ struct RunBacking<B> {
 /// Validated byte boundaries within a run's immutable storage.
 #[derive(Clone, Copy, Debug)]
 struct RunLayout {
+    dictionary_id: u64,
     frames_len: usize,
-    dictionaries_len: usize,
-    segments_len: usize,
     table_len: usize,
     min_key_len: usize,
     record_count: usize,
@@ -174,9 +174,8 @@ struct RunLayout {
 impl RunLayout {
     fn from_view(view: RunView<'_>) -> Self {
         Self {
+            dictionary_id: view.dictionary_id,
             frames_len: view.frames.len(),
-            dictionaries_len: view.dictionaries.len(),
-            segments_len: size_of_val(view.segments),
             table_len: size_of_val(view.table),
             min_key_len: view.min_key.len(),
             record_count: view.record_count,
@@ -184,28 +183,24 @@ impl RunLayout {
     }
 
     fn view<'a, B: AsRef<[u8]>>(self, data: &'a RunData<B>) -> RunView<'a> {
-        let (frames, dictionaries, tail) = match data {
+        let (frames, index) = match data {
             RunData::Segmented(segmented) => (
                 Region::Frames(segmented),
-                Region::Dictionaries(segmented),
                 &segmented.tail[..segmented.tail.len() - FOOTER_LEN],
             ),
             RunData::Contiguous(bytes) => {
                 let bytes = bytes.as_ref();
-                let dict_end = self.frames_len + self.dictionaries_len;
                 (
                     Region::Contiguous(&bytes[..self.frames_len]),
-                    Region::Contiguous(&bytes[self.frames_len..dict_end]),
-                    &bytes[dict_end..bytes.len() - FOOTER_LEN],
+                    &bytes[self.frames_len..bytes.len() - FOOTER_LEN],
                 )
             }
         };
-        let (segments, index) = tail.split_at(self.segments_len);
         let (table, keys) = index.split_at(self.table_len);
         RunView {
+            dictionary_id: self.dictionary_id,
+            dictionary: None,
             frames,
-            dictionaries,
-            segments: segments.as_chunks().0,
             table: table.as_chunks().0,
             keys,
             min_key: &keys[..self.min_key_len],
@@ -274,7 +269,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN).
     #[cfg(test)]
     pub fn new(data: B) -> Result<Self, CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(data.as_ref(), None)?;
+        let (seqs, reclaimable, sizes) = validate(data.as_ref(), None, None)?;
         let data = RunData::Contiguous(data);
         let view = data.view().expect(VALIDATED);
         let layout = RunLayout::from_view(view);
@@ -283,6 +278,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(Self {
             backing: Arc::new(RunBacking {
                 data,
+                dictionary: None,
                 layout,
                 restart_heads,
                 filter: None,
@@ -301,6 +297,7 @@ impl<B: AsRef<[u8]>> Run<B> {
 
     pub(super) fn from_builder(
         data: RunData<B>,
+        dictionary: Option<Arc<SharedDictionary>>,
         filter: Option<KeyFilter>,
         seqs: Seqs,
         reclaimable: bool,
@@ -313,6 +310,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         Self {
             backing: Arc::new(RunBacking {
                 data,
+                dictionary,
                 layout,
                 restart_heads,
                 filter: filter.map(Box::new),
@@ -407,7 +405,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             RunData::Segmented(parts) => {
                 let mut remaining = offset;
                 let mut changed = false;
-                for piece in parts.frames.iter().chain(parts.dictionaries.iter()) {
+                for piece in parts.frames.iter() {
                     let bytes =
                         &mut parts.allocations[piece.allocation].bytes_mut()[piece.range.clone()];
                     if remaining < bytes.len() {
@@ -425,6 +423,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         Run {
             backing: Arc::new(RunBacking {
                 data,
+                dictionary: self.backing.dictionary.clone(),
                 layout: self.backing.layout,
                 restart_heads: self.backing.restart_heads.clone(),
                 filter: self.backing.filter.clone(),
@@ -530,9 +529,22 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.view().cursor(workspace)
     }
 
+    pub(crate) fn dictionary(&self) -> Option<&Arc<SharedDictionary>> {
+        self.backing.dictionary.as_ref()
+    }
+
+    pub(crate) fn sample_block<'a>(
+        &'a self,
+        block: usize,
+        workspace: &'a mut ReadWorkspace,
+    ) -> Result<&'a [u8], CorruptRun> {
+        workspace.load(&self.view().frame(block)?)
+    }
+
     /// Returns a view with this run's effective sequences.
     pub fn view(&self) -> RunView<'_> {
         RunView {
+            dictionary: self.backing.dictionary.as_deref(),
             seq_override: self.seq_override,
             restart_heads: Some(&self.backing.restart_heads),
             largest_block: Some(self.backing.largest_block),
@@ -735,7 +747,7 @@ impl Run<Vec<u8>> {
 
     #[cfg(test)]
     pub(crate) fn recover_in(data: Vec<u8>, pool: &ChunkPool) -> Result<(Self, u64), CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(&data, None)?;
+        let (seqs, reclaimable, sizes) = validate(&data, None, None)?;
         let mut hashes = KeyHashes::new();
         {
             let mut workspace = ReadWorkspace::new();
@@ -745,13 +757,23 @@ impl Run<Vec<u8>> {
                 hashes.add(record.key);
             }
         }
-        Self::pack_recovered(data, pool, hashes.finish(), seqs, reclaimable, sizes)
+        Self::pack_recovered(data, pool, None, hashes.finish(), seqs, reclaimable, sizes)
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_checkpoint_in(
         data: Vec<u8>,
         filter: &[u8],
         pool: &ChunkPool,
+    ) -> Result<(Self, u64), CorruptRun> {
+        Self::recover_with_dictionary(data, filter, pool, None)
+    }
+
+    pub(crate) fn recover_with_dictionary(
+        data: Vec<u8>,
+        filter: &[u8],
+        pool: &ChunkPool,
+        dictionary: Option<Arc<SharedDictionary>>,
     ) -> Result<(Self, u64), CorruptRun> {
         let filter = if filter.is_empty() {
             None
@@ -761,13 +783,14 @@ impl Run<Vec<u8>> {
                     .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))?,
             )
         };
-        let (seqs, reclaimable, sizes) = validate(&data, filter.as_ref())?;
-        Self::pack_recovered(data, pool, filter, seqs, reclaimable, sizes)
+        let (seqs, reclaimable, sizes) = validate(&data, filter.as_ref(), dictionary.as_deref())?;
+        Self::pack_recovered(data, pool, dictionary, filter, seqs, reclaimable, sizes)
     }
 
     fn pack_recovered(
         data: Vec<u8>,
         pool: &ChunkPool,
+        dictionary: Option<Arc<SharedDictionary>>,
         filter: Option<KeyFilter>,
         seqs: Seqs,
         reclaimable: bool,
@@ -783,12 +806,16 @@ impl Run<Vec<u8>> {
                 .map_or(view.frames.len(), |&e| frame_offset(e));
             packing.frame(&data[start..end]);
         }
-        for index in 0..view.segments.len() {
-            packing.dictionary(view.dictionary((index + 1) as u32)?);
-        }
-        let tail_start = view.frames.len() + view.dictionaries.len();
+        let tail_start = view.frames.len();
         let parts = packing.finish(data[tail_start..].into());
-        let run = Self::from_builder(RunData::Segmented(parts), filter, seqs, reclaimable, sizes);
+        let run = Self::from_builder(
+            RunData::Segmented(parts),
+            dictionary,
+            filter,
+            seqs,
+            reclaimable,
+            sizes,
+        );
         Ok((run, seqs.max))
     }
 }
@@ -1484,12 +1511,12 @@ impl<'a> RunCursor<'a> {
 /// unchanged since. A checksum can show bytes are unchanged. It cannot show
 /// that whoever wrote them produced a valid run.
 ///
-/// Raw segment dictionaries are borrowed directly from the run on each decode.
+/// Views borrow the run's immutable prepared dictionary for each decode.
 #[derive(Clone, Copy, Debug)]
 pub struct RunView<'a> {
+    pub(crate) dictionary_id: u64,
+    pub(crate) dictionary: Option<&'a SharedDictionary>,
     frames: Region<'a>,
-    dictionaries: Region<'a>,
-    segments: &'a [[u8; SEGMENT_ENTRY_LEN]],
     table: &'a [[u8; TABLE_ENTRY_LEN]],
     keys: &'a [u8],
     min_key: &'a [u8],
@@ -1522,7 +1549,7 @@ impl<'a> RunView<'a> {
         let Some((body, footer)) = bytes.split_last_chunk::<FOOTER_LEN>() else {
             return Err(corrupt(0, RunCorruption::Truncated));
         };
-        let offset = body.len() + physical.map_or(0, |p| p.frames_len + p.dictionaries_len);
+        let offset = body.len() + physical.map_or(0, |p| p.frames_len);
         if read_u32(footer, 44) != MAGIC {
             return Err(corrupt(offset, RunCorruption::InvalidMagic));
         }
@@ -1535,36 +1562,18 @@ impl<'a> RunView<'a> {
         }
         let record_count = usize::try_from(read_u64(footer, 8)).map_err(|_| invalid)?;
         let index_offset = usize::try_from(read_u64(footer, 0)).map_err(|_| invalid)?;
-        let dictionary_offset = usize::try_from(read_u64(footer, 24)).map_err(|_| invalid)?;
-        let segment_len = (read_u32(footer, 32) as usize)
-            .checked_mul(SEGMENT_ENTRY_LEN)
-            .ok_or(invalid)?;
-        let segment_offset = index_offset.checked_sub(segment_len).ok_or(invalid)?;
-        let (frames, dictionaries, segments, index) = if let Some(data) = physical {
-            if dictionary_offset != data.frames_len
-                || segment_offset != data.frames_len + data.dictionaries_len
-            {
+        let dictionary_id = read_u64(footer, 24);
+        if read_u32(footer, 32) != 0 {
+            return Err(invalid);
+        }
+        let (frames, index) = if let Some(data) = physical {
+            if index_offset != data.frames_len {
                 return Err(invalid);
             }
-            let (segments, index) = body.split_at_checked(segment_len).ok_or(invalid)?;
-            (
-                Region::Frames(data),
-                Region::Dictionaries(data),
-                segments,
-                index,
-            )
+            (Region::Frames(data), body)
         } else {
-            let (before, index) = body.split_at_checked(index_offset).ok_or(invalid)?;
-            let (contents, segments) = before.split_at_checked(segment_offset).ok_or(invalid)?;
-            let (frames, dictionaries) = contents
-                .split_at_checked(dictionary_offset)
-                .ok_or(invalid)?;
-            (
-                Region::Contiguous(frames),
-                Region::Contiguous(dictionaries),
-                segments,
-                index,
-            )
+            let (frames, index) = body.split_at_checked(index_offset).ok_or(invalid)?;
+            (Region::Contiguous(frames), index)
         };
         let table_len = (read_u32(footer, 16) as usize)
             .checked_mul(TABLE_ENTRY_LEN)
@@ -1575,9 +1584,9 @@ impl<'a> RunView<'a> {
             .and_then(|n| keys.get(..n))
             .ok_or(invalid)?;
         let view = Self {
+            dictionary_id,
+            dictionary: None,
             frames,
-            dictionaries,
-            segments: segments.as_chunks().0,
             table: table.as_chunks().0,
             keys,
             min_key,
@@ -1602,57 +1611,10 @@ impl<'a> RunView<'a> {
                     return Err(view.invalid_key_range());
                 }
             }
-            _ if frames.is_empty()
-                && dictionaries.is_empty()
-                && segments.is_empty()
-                && keys.is_empty()
-                && record_count == 0 => {}
+            _ if frames.is_empty() && keys.is_empty() && record_count == 0 => {}
             _ => return Err(invalid),
         }
         Ok(view)
-    }
-
-    /// The raw dictionary of segment `reference`, its location and length
-    /// checked but not its CRC: dictionaries of built and validated runs are
-    /// trusted like their structure.
-    fn dictionary(self, reference: u32) -> Result<&'a [u8], CorruptRun> {
-        Ok(self.dictionary_entry(reference)?.0)
-    }
-
-    /// [`dictionary`](Self::dictionary), with its CRC verified, for validation.
-    fn checked_dictionary(self, reference: u32) -> Result<&'a [u8], CorruptRun> {
-        let (bytes, start, crc) = self.dictionary_entry(reference)?;
-        if crc32fast::hash(bytes) != crc {
-            return Err(corrupt(
-                self.frames.len() + start,
-                RunCorruption::ChecksumMismatch,
-            ));
-        }
-        Ok(bytes)
-    }
-
-    fn dictionary_entry(self, reference: u32) -> Result<(&'a [u8], usize, u32), CorruptRun> {
-        let invalid = corrupt(self.frames.len(), RunCorruption::InvalidDictionary);
-        let entry = reference
-            .checked_sub(1)
-            .and_then(|i| self.segments.get(i as usize))
-            .ok_or(corrupt(self.frames.len(), RunCorruption::MissingDictionary))?;
-        let start = usize::try_from(read_u64(entry, 0))
-            .ok()
-            .and_then(|n| n.checked_sub(self.frames.len()))
-            .ok_or(invalid)?;
-        let len = read_u32(entry, 8) as usize;
-        if len == 0 || len > DICTIONARY_LEN {
-            return Err(invalid);
-        }
-        let bytes = start
-            .checked_add(len)
-            .and_then(|end| self.dictionaries.get(start..end))
-            .ok_or(invalid)?;
-        if bytes.starts_with(&[0x37, 0xa4, 0x30, 0xec]) {
-            return Err(invalid);
-        }
-        Ok((bytes, start, read_u32(entry, 12)))
     }
 
     /// Decodes the final restart interval to recover a block's exact maximum.
@@ -1687,6 +1649,7 @@ impl<'a> RunView<'a> {
     }
 
     /// Returns the number of stored records, as declared by the footer.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn len(self) -> usize {
         self.record_count
     }
@@ -1712,7 +1675,7 @@ impl<'a> RunView<'a> {
     /// Returns the number of segments.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn segment_count(self) -> usize {
-        self.segments.len()
+        0
     }
 
     /// The records of `block` if every one has sequence 0 and a value, or 0.
@@ -1731,12 +1694,6 @@ impl<'a> RunView<'a> {
     /// The user key of the first record, or empty for an empty run.
     pub(super) fn min_key(self) -> &'a [u8] {
         self.min_key
-    }
-
-    /// The raw dictionary of segment `reference`, its CRC verified, for an
-    /// output segment that inherits it.
-    pub(super) fn inherited_dictionary(self, reference: u32) -> Result<&'a [u8], CorruptRun> {
-        self.checked_dictionary(reference)
     }
 
     /// Returns the decoded length of the largest block, which is the most a
@@ -2078,13 +2035,16 @@ impl<'a> RunView<'a> {
             .ok_or(self.invalid_index(block))?;
         let mut frame = Frame::parse(start, header, stored)?;
         if frame.codec == Codec::Zstd {
-            frame.dictionary = self.dictionary(frame.dictionary_ref)?;
+            if self.dictionary_id != self.dictionary.map_or(0, |d| d.id) {
+                return Err(corrupt(0, RunCorruption::MissingDictionary));
+            }
+            frame.dictionary = self.dictionary;
         }
         Ok(frame)
     }
 
     fn table_offset(self) -> usize {
-        self.frames.len() + self.dictionaries.len() + size_of_val(self.segments)
+        self.frames.len()
     }
 
     fn invalid_key_range(self) -> CorruptRun {
@@ -2122,29 +2082,29 @@ fn key_end(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
 /// same way, and matching every index key against its block completes the
 /// index checks.
 ///
-/// Checks all raw dictionaries before decoding any frame. No prepared state.
+/// Requires the matching validated dictionary before decoding any frame.
 fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
+    dictionary: Option<&SharedDictionary>,
 ) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
-    let view = RunView::open(bytes)?;
+    let view = RunView {
+        dictionary,
+        ..RunView::open(bytes)?
+    };
+    if view.dictionary_id != dictionary.map_or(0, |d| d.id) {
+        return Err(corrupt(0, RunCorruption::MissingDictionary));
+    }
     let footer_at = bytes.len() - FOOTER_LEN;
     let expected = u32::from_le_bytes(bytes[footer_at + 36..footer_at + 40].try_into().unwrap());
-    if crc32fast::hash(&bytes[view.table_offset()..footer_at]) != expected {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&view.dictionary_id.to_le_bytes());
+    crc.update(&bytes[view.table_offset()..footer_at]);
+    if crc.finalize() != expected {
         return Err(corrupt(
             view.table_offset(),
             RunCorruption::ChecksumMismatch,
         ));
-    }
-    let mut next = view.frames.len();
-    for (i, entry) in view.segments.iter().enumerate() {
-        if read_u64(entry, 0) != next as u64 {
-            return Err(corrupt(next, RunCorruption::InvalidDictionary));
-        }
-        next += view.checked_dictionary((i + 1) as u32)?.len();
-    }
-    if next != view.frames.len() + view.dictionaries.len() {
-        return Err(corrupt(next, RunCorruption::InvalidDictionary));
     }
     let mut workspace = ReadWorkspace::new();
     let mut walk = RecordWalk::default();
@@ -2331,9 +2291,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         while block < view.block_count() {
             let first = view.frame(block).expect(VALIDATED);
             let mut end = block + 1;
-            while end < view.block_count()
-                && view.frame(end).expect(VALIDATED).dictionary_ref == first.dictionary_ref
-            {
+            while end < view.block_count() {
                 end += 1;
             }
             if first.codec == Codec::Zstd && keep() {
@@ -2346,7 +2304,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 }
                 let (hint, probe) = segment_observation(&blocks, &frames);
                 out.push(SegmentSample {
-                    dictionary: first.dictionary.to_vec(),
+                    dictionary: first.dictionary.map_or_else(Vec::new, |d| d.bytes.to_vec()),
                     hint,
                     blocks,
                     frames,
@@ -2362,8 +2320,8 @@ impl<B: AsRef<[u8]>> Run<B> {
             records: view.len(),
             raw: self.raw_len(),
             frames: view.frame_bytes(),
-            dictionaries: view.dictionaries.len(),
-            segment_table: size_of_val(view.segments),
+            dictionaries: 0,
+            segment_table: 0,
             index: self.index_bytes(),
             filters: self.filter_bytes(),
             footer: FOOTER_LEN,

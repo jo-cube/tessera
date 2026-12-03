@@ -194,7 +194,13 @@ fn a_minimum_key_differing_from_the_first_record_is_rejected() {
         let at = layout(&bytes).keys;
         damage(&mut bytes, at);
         let l = layout(&bytes);
-        let sum = crc32fast::hash(&bytes[l.table..l.footer]);
+        let sum = crc32fast::hash(
+            &[
+                &bytes[l.footer + 24..l.footer + 32],
+                &bytes[l.table..l.footer],
+            ]
+            .concat(),
+        );
         put_u32(&mut bytes, l.footer + 36, sum);
         assert_eq!(
             kind_of(Run::new(bytes).unwrap_err()),

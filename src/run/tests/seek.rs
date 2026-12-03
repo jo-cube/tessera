@@ -499,7 +499,7 @@ fn an_unknown_codec_fails_a_seek_in_any_run() {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
         let starts = frame_starts(&bytes);
-        bytes[starts[0]] = 9;
+        bytes[starts[0]] = (bytes[starts[0]] & !3) | 3;
         let view = RunView::open(&bytes).unwrap();
         let mut workspace = ReadWorkspace::new();
         let mut cursor = view.cursor(&mut workspace);

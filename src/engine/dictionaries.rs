@@ -1,0 +1,243 @@
+//! Low-priority dictionary training over immutable keyspace runs.
+
+use super::*;
+use crate::run::{
+    DictionaryContext, MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_MULTIPLE,
+    SharedDictionary,
+};
+
+const WINDOW_MIN: u64 = 32 << 20;
+const WINDOW_MULTIPLE: u64 = 128;
+/// Require savings beyond sample noise and the dictionary's amortized bytes.
+const ADOPTION_GAIN: f64 = 0.03;
+/// Retrain only after both absolute ratio and dictionary benefit deteriorate.
+const DRIFT_LOSS: f64 = 0.20;
+const GAIN_LOSS: f64 = 0.40;
+/// Reserve a tenth of sampled blocks for comparison, never for training.
+const HELD_OUT_EVERY: usize = 10;
+
+struct Training {
+    context: Arc<DictionaryContext>,
+    live: Arc<AtomicBool>,
+    runs: Vec<SharedRun>,
+    target: usize,
+    raw: usize,
+    allowance: usize,
+}
+
+impl Drop for Training {
+    fn drop(&mut self) {
+        self.context
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .training = false;
+    }
+}
+
+impl Core {
+    /// Captures one eligible keyspace. The state lock protects only selection;
+    /// sampling, training and the adoption comparisons all run outside it.
+    fn dictionary_training(&self, available: Option<usize>) -> Option<Training> {
+        if self.encoding.codec != crate::run::Codec::Zstd {
+            return None;
+        }
+        let shared = self.read_shared();
+        for space in shared.keyspaces.values() {
+            if space.run_bytes < MIN_STORED {
+                continue;
+            }
+            let target = (space.run_bytes / crate::run::DICTIONARY_MULTIPLE)
+                .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+            let sample = (target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
+            // Sample copies and FastCover's byte-indexed work arrays, plus one
+            // decoded block and the independent compression probe context.
+            let largest = physical_runs(&space.runs)
+                .map(|r| r.largest_block)
+                .max()
+                .unwrap_or(0);
+            let allowance = 10 * sample + largest + (2 << 20);
+            if available.is_some_and(|available| allowance > available) {
+                continue;
+            }
+            let context = &space.dictionaries;
+            let observed = context.observation();
+            let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let window = WINDOW_MIN.max(WINDOW_MULTIPLE * target as u64);
+            if state.training
+                || state.attempted && observed.raw.saturating_sub(state.last_attempt) < window
+            {
+                continue;
+            }
+            let active_len = state
+                .active
+                .as_ref()
+                .map_or(0, |d| d.bytes.len().max(state.target));
+            let growth = if active_len == 0 {
+                !state.attempted || space.run_bytes >= state.last_stored.saturating_mul(2)
+            } else {
+                target >= active_len.saturating_mul(2)
+            };
+            let raw = observed.raw.saturating_sub(state.previous.raw);
+            let stored = observed.stored.saturating_sub(state.previous.stored);
+            let probe = observed.probe.saturating_sub(state.previous.probe);
+            let current = observed
+                .probe_current
+                .saturating_sub(state.previous.probe_current);
+            let ratio = stored as f64 / raw.max(1) as f64;
+            let gain = 1.0 - current as f64 / probe.max(1) as f64;
+            let drift = raw >= window
+                && probe != 0
+                && ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
+                && gain < state.base_gain * (1.0 - GAIN_LOSS);
+            let changed = active_len == 0
+                && raw >= window
+                && state.base_ratio > 0.0
+                && (ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
+                    || ratio < state.base_ratio * (1.0 - DRIFT_LOSS));
+            if raw >= window {
+                if state.base_ratio == 0.0 {
+                    state.base_ratio = ratio;
+                    state.base_gain = gain;
+                }
+                state.previous = observed;
+            }
+            if !growth && !drift && !changed {
+                continue;
+            }
+            state.training = true;
+            state.attempted = true;
+            state.last_attempt = observed.raw;
+            state.last_stored = space.run_bytes;
+            state.target = target;
+            state.previous = observed;
+            let runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
+            let raw = runs.iter().map(|r| r.run.logical_len()).sum();
+            return Some(Training {
+                context: context.clone(),
+                live: space.live.clone(),
+                runs,
+                target,
+                raw,
+                allowance,
+            });
+        }
+        None
+    }
+
+    /// Runs on the compaction worker between ordinary jobs and when idle.
+    pub(super) fn train_dictionary(&self) -> Result<bool, CompactionError> {
+        // FastCover scratch scales with the bounded sample. Do not introduce a
+        // background charge that would itself exhaust an explicit memory limit.
+        let available = self
+            .memory_limit
+            .map(|limit| limit.saturating_sub(self.usage_all().used));
+        let Some(job) = self.dictionary_training(available) else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.before_dictionary.lock().unwrap().clone() {
+            hook();
+        }
+        let _charge = self.resources.build(0, job.allowance);
+        let limit = (job.target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
+        let mut blocks = Vec::new();
+        let mut bytes = 0;
+        let count: usize = job.runs.iter().map(|r| r.run.view().block_count()).sum();
+        let stride = (count / (limit / crate::run::RAW_BLOCK_CAP).max(1)).max(1);
+        let mut ordinal = 0;
+        let mut workspace = crate::run::ReadWorkspace::new();
+        for run in job.runs.iter().rev() {
+            for block in 0..run.run.view().block_count() {
+                let take = ordinal % stride == 0;
+                ordinal += 1;
+                if !take {
+                    continue;
+                }
+                let sample = run
+                    .run
+                    .sample_block(block, &mut workspace)
+                    .map_err(|e| CompactionError::Read(e.into()))?;
+                let take = sample
+                    .len()
+                    .min(crate::run::RAW_BLOCK_CAP)
+                    .min(limit - bytes);
+                // Spread bounded chunks across oversized records as well as
+                // across blocks; their common vocabulary need not be a prefix.
+                let offset =
+                    ordinal.saturating_mul(crate::run::RAW_BLOCK_CAP) % (sample.len() - take + 1);
+                let sample = &sample[offset..offset + take];
+                bytes += sample.len();
+                blocks.push(sample.to_vec());
+                if bytes == limit {
+                    break;
+                }
+            }
+            if bytes == limit {
+                break;
+            }
+        }
+        let mut train = Vec::with_capacity(bytes);
+        let mut sizes = Vec::new();
+        let mut held = Vec::new();
+        for (i, block) in blocks.into_iter().enumerate() {
+            if i % HELD_OUT_EVERY == 0 {
+                held.push(block);
+            } else {
+                sizes.push(block.len());
+                train.extend_from_slice(&block);
+            }
+        }
+        if sizes.is_empty() || held.is_empty() || !job.live.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let candidate =
+            SharedDictionary::train(&train, &sizes, job.target, self.dictionary_memory.clone());
+        let active = job.context.active();
+        let none = evaluate(&held, None);
+        let old = active
+            .as_ref()
+            .map_or(none, |d| evaluate(&held, Some(d.clone())));
+        let raw: usize = held.iter().map(Vec::len).sum();
+        let new = candidate.as_ref().map(|d| {
+            evaluate(&held, Some(d.clone()))
+                + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw) as f64
+        });
+        let _catalog = self.write_shared();
+        let mut state = job
+            .context
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !job.live.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        if new.is_some_and(|new| {
+            new < none * (1.0 - ADOPTION_GAIN) && new < old * (1.0 - ADOPTION_GAIN)
+        }) {
+            state.active = candidate;
+            state.target = job.target;
+            state.base_ratio = new.unwrap() / raw.max(1) as f64;
+            state.base_gain = 1.0 - new.unwrap() / none.max(1.0);
+        } else if none < old * (1.0 - ADOPTION_GAIN) {
+            state.active = None;
+            state.target = 0;
+            state.base_ratio = none / raw.max(1) as f64;
+            state.base_gain = 0.0;
+        } else if state.active.is_none() {
+            state.base_ratio = none / raw.max(1) as f64;
+            state.base_gain = 0.0;
+        }
+        state.previous = job.context.observation();
+        state.last_attempt = state.previous.raw;
+        Ok(true)
+    }
+}
+
+fn evaluate(blocks: &[Vec<u8>], dictionary: Option<Arc<SharedDictionary>>) -> f64 {
+    crate::run::dictionary_size(blocks, dictionary) as f64
+}
+
+#[cfg(test)]
+#[path = "dictionaries_tests.rs"]
+mod tests;

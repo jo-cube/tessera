@@ -127,9 +127,9 @@ pub struct LevelMemory {
     pub raw: usize,
     /// Compressed frames, including headers.
     pub frames: usize,
-    /// Segment dictionaries.
+    /// Shared dictionary bytes, counted once at their first referenced level.
     pub dictionaries: usize,
-    /// Segment table entries.
+    /// Reserved; zero for runs with shared dictionaries.
     pub segment_table: usize,
     /// Block index entries, keys and rebuilt restart heads.
     pub index: usize,
@@ -137,7 +137,7 @@ pub struct LevelMemory {
     pub filters: usize,
     /// Footers.
     pub footer: usize,
-    /// Physical chunk and piece metadata.
+    /// Physical chunk metadata and prepared dictionary memory.
     pub physical: usize,
     /// Blocks in the level's runs.
     pub blocks: usize,
@@ -172,7 +172,8 @@ fn aligned_levels(state: &super::SharedState) -> Vec<Vec<super::SharedRun>> {
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
     let state = engine.core.read_shared();
-    aligned_levels(&state)
+    let mut dictionaries = std::collections::HashSet::new();
+    let mut levels: Vec<_> = aligned_levels(&state)
         .iter()
         .map(|runs| {
             let mut level = LevelMemory {
@@ -191,10 +192,26 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
                 level.footer += m.footer;
                 level.physical += m.physical;
                 level.blocks += run.run.view().block_count();
+                if let Some(dictionary) = run.run.dictionary()
+                    && dictionaries.insert(dictionary.id)
+                {
+                    level.dictionaries += dictionary.bytes.len();
+                    level.physical += dictionary.memory() - dictionary.bytes.len();
+                }
             }
             level
         })
-        .collect()
+        .collect();
+    for space in state.keyspaces.values() {
+        if let Some(dictionary) = space.dictionaries.active()
+            && dictionaries.insert(dictionary.id)
+        {
+            let level = levels.last_mut().expect("a bottom level");
+            level.dictionaries += dictionary.bytes.len();
+            level.physical += dictionary.memory() - dictionary.bytes.len();
+        }
+    }
+    levels
 }
 
 /// Maps each physical run's storage identity to its aligned level index

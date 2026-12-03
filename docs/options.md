@@ -74,12 +74,11 @@ so changing this option on reopen works without migrating existing runs;
 compaction re-encodes only rewritten blocks (copied-forward blocks keep their
 existing encoding).
 
-- `Compression::Zstd` (default): Zstandard level 3 with per-segment raw
-  dictionaries (up to 16 KiB) and adaptive blocks targeting `block_size`. Best
-  stored memory on structured data.
+- `Compression::Zstd` (default): Zstandard level 3 with shared per-keyspace
+  trained dictionaries when useful, and adaptive blocks targeting `block_size`.
+  See [dictionary training and lifetime](../ARCHITECTURE.md#runs).
 - `Compression::ZstdFastDecode`: Zstandard level 3 with uncompressed literals.
-  Faster point reads and no slower writes on compressible data, at the cost of
-  more stored bytes. On weakly compressible data, blocks end up larger than
+  Trades more stored literal bytes for less decode work. On weakly compressible data, blocks end up larger than
   `Uncompressed`—use `Uncompressed` there instead.
 - `Compression::Uncompressed`: fixed 16 KiB raw blocks, read in place
   (`block_size` is ignored). Minimal CPU, memory close to raw data size.
@@ -87,9 +86,9 @@ existing encoding).
 ### `block_size`
 
 Target **stored** (compressed) bytes per block, not raw bytes. Raw block length
-adapts from blocks compressed by the real encoder with the segment dictionary,
+adapts from blocks compressed by the real encoder with the captured keyspace dictionary,
 up to a 16 KiB raw cap. A single oversized record occupies its own block.
-The buffered prefix is re-cut once its dictionary is known; later blocks
+The buffered prefix is re-cut using its first encoded block; later blocks
 update the length estimate as they are compressed. Ignored when
 `compression` is `Compression::Uncompressed`.
 

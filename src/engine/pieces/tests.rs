@@ -20,11 +20,13 @@ fn fixture() -> Engine {
     fixture_with_threads(1)
 }
 fn fixture_with_threads(background_threads: usize) -> Engine {
-    let engine = Engine::in_memory(Options {
+    fixture_with_options(Options {
         background_threads,
         ..options()
     })
-    .unwrap();
+}
+fn fixture_with_options(options: Options) -> Engine {
+    let engine = Engine::in_memory(options).unwrap();
     let runs: Vec<_> = (0..8)
         .map(|group| {
             let mut builder =
@@ -529,7 +531,10 @@ fn concurrent_output_refusal_keeps_every_view_readable_and_checkpointable() {
 
 #[test]
 fn one_builder_publishes_small_bottom_ranges_before_building_the_next() {
-    let engine = fixture_with_threads(1);
+    let engine = fixture_with_options(Options {
+        target_run_len: 4 << 10,
+        ..options()
+    });
     // Use the real planner estimate, rather than the forced-piece test mode.
     engine.core.piece_budget.store(0, Ordering::Relaxed);
     let first = engine.core.read_state().only().levels.runs()[1][0]

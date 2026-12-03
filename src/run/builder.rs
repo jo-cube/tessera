@@ -1,26 +1,18 @@
-//! Sorted-run encoding with bounded segment buffers and adaptive block cuts.
-//! Records arrive in internal-key order and are cut into raw blocks as they
-//! are added; each sampled segment buffers its prefix up to the segment length,
-//! samples a dictionary, compresses the prefix, and continues compressing
-//! following blocks against that dictionary until its stored-bytes target, raw
-//! cap or drift guard closes the scope. Frames and dictionaries are packed
-//! atomically so reads can borrow contiguous bytes from shared chunks. A merge
-//! into the bottom level can instead open a segment that inherits an input
-//! segment's dictionary, copy that segment's settled frames into it, and
-//! compress its other blocks as they are cut.
+//! Sorted-run encoding with bounded raw buffers and adaptive block cuts.
+//! A builder captures one immutable dictionary for its entire run.
+//! Buffered blocks are re-cut using real compression observations; compatible
+//! settled input frames can be copied with their checksums unchanged.
 
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
-use super::dictionary::{
-    self, SCOPE_MAX_RAW_MULTIPLE, SCOPE_STORED_MULTIPLE, SEGMENT_RAW_LEN, Segment,
-};
+use super::dictionary::{SEGMENT_RAW_LEN, SharedDictionary};
 use super::filter::KeyHashes;
 use super::frame::Frame;
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
 use super::{
-    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RAW_BLOCK_CAP, SEGMENT_ENTRY_LEN,
-    TABLE_ENTRY_LEN, TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame,
+    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RAW_BLOCK_CAP, TABLE_ENTRY_LEN,
+    TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame,
     reader::{BlockSizes, Run, Seqs},
 };
 use crate::block::{
@@ -32,22 +24,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Encodes sorted records, buffering at most one segment of raw blocks before
-/// compressing. Rejected records leave the builder unchanged. A single
-/// oversized record is stored in its own block and, if necessary, its own
-/// segment.
+/// Encodes sorted records with bounded raw block buffering. Rejected records leave the builder unchanged. A single
+/// oversized record is stored in its own block and raw buffer.
 ///
 /// Blocks target a stored length using real encoder observations with the
-/// segment dictionary, bounded by the raw cap. Buffered prefixes are cut
-/// again after sampling their dictionary; streaming blocks update the ratio.
+/// captured dictionary, bounded by the raw cap. Buffered prefixes are cut
+/// again using the first encoded block; streaming blocks update the ratio.
 pub struct RunBuilder {
     target: usize,
     segment_len: usize,
     raw_target: Option<usize>,
-    /// Estimated raw length; new sampled segments start at the raw cap.
+    /// Estimated raw length; new raw buffers start at the raw cap.
     block_target: usize,
     compressor: Compressor,
-    /// The open segment's finished raw blocks, sealed in place, then the
+    /// The buffer's finished raw blocks, sealed in place, then the
     /// open block.
     block: BlockBuilder,
     last_seq: u64,
@@ -58,7 +48,6 @@ pub struct RunBuilder {
     frames: Vec<u8>,
     storage: Packing,
     scratch: Vec<u8>,
-    segments: Vec<u8>,
     table: Vec<u8>,
     keys: Vec<u8>,
     index_last_key: Vec<u8>,
@@ -78,50 +67,6 @@ pub struct RunBuilder {
     settled: Vec<u32>,
     /// Whether every record of the open block has sequence 0 and a value.
     open_settled: bool,
-    /// An open streaming segment compressing (or copying) blocks against a
-    /// fixed dictionary: either inherited from a merge input or continuing a
-    /// sampled segment past its buffered prefix.
-    open: Option<OpenSegment>,
-}
-
-/// A streaming segment with a fixed dictionary and block target. Blocks are
-/// compressed (or copied) as they finish rather than buffered raw.
-#[derive(Debug)]
-struct OpenSegment {
-    mode: SegmentMode,
-    /// The segment's reference, assigned immediately for a continued segment
-    /// and lazily with the first frame for an inherited segment.
-    reference: Option<u32>,
-    /// Raw bytes of the segment's frames so far (including the sampled prefix
-    /// for a continued segment).
-    raw: usize,
-    /// Maximum raw bytes allowed in this segment.
-    raw_cap: usize,
-}
-
-#[derive(Debug)]
-enum SegmentMode {
-    Inherited(Vec<u8>),
-    Continued(Continuation),
-}
-
-/// Stopping-rule state for a sampled segment's streaming continuation.
-#[derive(Debug)]
-struct Continuation {
-    /// Stored frame bytes (including headers) emitted across the segment so far.
-    stored: usize,
-    /// Stored frame target that closes the scope.
-    stored_cap: usize,
-    /// Dictionary length, used by the cost-based drift guard.
-    dict_len: usize,
-    /// Raw and stored frame bytes of the sampled prefix, for the drift guard.
-    prefix_raw: usize,
-    prefix_stored: usize,
-    /// Current tumbling drift-check window.
-    window_raw: usize,
-    window_stored: usize,
-    /// Minimum raw bytes per drift-check window.
-    drift_window: usize,
 }
 
 impl Default for RunBuilder {
@@ -155,7 +100,6 @@ impl RunBuilder {
             frames: Vec::new(),
             storage: Packing::new(pool),
             scratch: Vec::new(),
-            segments: Vec::new(),
             table: Vec::new(),
             keys: Vec::new(),
             index_last_key: Vec::new(),
@@ -172,7 +116,6 @@ impl RunBuilder {
             output_refused: false,
             settled: Vec::new(),
             open_settled: true,
-            open: None,
         }
     }
     /// Fixed targets used by physical reader tests, including tiny blocks.
@@ -222,8 +165,6 @@ impl RunBuilder {
         let stored = self
             .storage
             .frames_len
-            .saturating_add(self.storage.dictionaries_len)
-            .saturating_add(self.segments.len())
             .saturating_add(self.table.len())
             .saturating_add(self.keys.len());
         if !run_has_room(
@@ -245,22 +186,11 @@ impl RunBuilder {
             }
             projection = projection.in_new_block();
         }
-        if let Some(open) = &self.open {
-            if open.raw + projection.after > open.raw_cap {
-                self.close_segment();
-                projection = projection.in_new_block();
-            }
-        } else if !(self.block.is_empty() && self.pending_blocks.is_empty())
+        if !self.pending_blocks.is_empty()
             && self.block.sealed().len() + projection.after > self.segment_len
         {
             self.cut_segment();
             projection = projection.in_new_block();
-            if let Some(open) = &self.open
-                && open.raw + projection.after > open.raw_cap
-            {
-                self.close_segment();
-                projection = projection.in_new_block();
-            }
         }
         if self.output_refused {
             return Ok(());
@@ -332,83 +262,37 @@ impl RunBuilder {
         self.record_count == 0
     }
     pub(super) fn limit_segment_len(&mut self, bytes: usize) {
-        self.segment_len = bytes.clamp(dictionary::SAMPLE_LEN, SEGMENT_RAW_LEN);
+        self.segment_len = bytes.clamp(4 * RAW_BLOCK_CAP, SEGMENT_RAW_LEN);
     }
     /// Whether the run holds a record.
     pub(super) fn has_records(&self) -> bool {
         self.record_count > 0
     }
-    /// Whether the open segment inherits an input segment's dictionary.
-    pub(super) fn inheriting(&self) -> bool {
-        matches!(
-            self.open,
-            Some(OpenSegment {
-                mode: SegmentMode::Inherited(_),
-                ..
-            })
-        )
-    }
-
-    /// Ends the open segment and opens one that compresses with
-    /// `dictionary`, a merge input segment's raw dictionary. Blocks are cut
-    /// at the raw length expected to compress to the target, from that
-    /// segment's `raw` decoded and `stored` payload bytes in its frame
-    /// headers. The segment ends with [`end_inherited`](Self::end_inherited),
-    /// when the run finishes, or once it reaches its raw cap (sized from the
-    /// input segment's compression ratio up to `SCOPE_MAX_RAW_MULTIPLE + 1`
-    /// times the builder's segment length, and at least twice the segment
-    /// length).
-    pub(super) fn begin_inherited(&mut self, dictionary: &[u8], raw: usize, stored: usize) {
-        self.cut_segment();
-        if self.output_refused || self.compressor.codec() != Codec::Zstd {
-            return;
-        }
-        let target = self.raw_target.unwrap_or(self.target_for(raw, stored));
-        let scope_raw = dictionary
-            .len()
-            .saturating_mul(SCOPE_STORED_MULTIPLE)
-            .saturating_mul(raw)
-            .checked_div(stored)
-            .unwrap_or(self.segment_len);
-        let raw_cap = scope_raw.saturating_add(self.segment_len).clamp(
-            2 * self.segment_len,
-            (SCOPE_MAX_RAW_MULTIPLE + 1) * self.segment_len,
+    pub(crate) fn set_dictionary(&mut self, dictionary: Option<Arc<SharedDictionary>>) {
+        assert!(
+            !self.has_records(),
+            "dictionary fixed before the first record"
         );
-        self.compressor.begin_segment(dictionary, target);
-        self.block_target = target;
-        self.open = Some(OpenSegment {
-            mode: SegmentMode::Inherited(dictionary.to_vec()),
-            reference: None,
-            raw: 0,
-            raw_cap,
-        });
+        self.compressor.dictionary = if self.compressor.codec() == Codec::Zstd {
+            dictionary
+        } else {
+            None
+        };
+    }
+    pub(crate) fn set_context(&mut self, context: &Arc<super::dictionary::DictionaryContext>) {
+        self.set_dictionary(context.active());
+        self.compressor.context = Some(context.clone());
+    }
+    pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
+        self.compressor.codec() == Codec::Zstd
+            && self.key_hashes.disabled()
+            && self.compressor.dictionary.as_ref().map(|d| d.id) == frame.dictionary.map(|d| d.id)
     }
 
-    /// Closes any open streaming segment; later records start a sampled one.
-    fn close_segment(&mut self) {
-        if self.open.is_none() {
-            return;
-        }
-        self.finish_block();
-        self.open = None;
-        if self.raw_target.is_none() {
-            self.block_target = RAW_BLOCK_CAP;
-        }
-    }
-
-    /// Closes an inherited segment; later records start a sampled one.
-    pub(super) fn end_inherited(&mut self) {
-        if self.inheriting() {
-            self.close_segment();
-        }
-    }
-
-    /// Appends a settled input frame of `records` records whose last key is
-    /// `last_key` to the inherited segment, after ending the open block.
+    /// Appends a compatible settled frame after draining the raw buffer.
     /// `first_key`, the frame's first key, is needed only if the run holds
-    /// no record yet. Returns whether the frame was copied; it is not if the
-    /// segment is full, which ends it, if the run cannot hold it, or if the
-    /// builder keeps a key filter, which needs every key. A frame whose
+    /// no record yet. A full run or a required key filter declines copying.
+    /// A frame whose
     /// stored bytes do not match its checksum is an error.
     pub(super) fn copy_frame(
         &mut self,
@@ -417,30 +301,18 @@ impl RunBuilder {
         records: usize,
         first_key: Option<&[u8]>,
     ) -> Result<bool, CorruptRun> {
-        let Some(open) = &self.open else {
-            return Ok(false);
-        };
-        if !matches!(open.mode, SegmentMode::Inherited(_)) {
-            return Ok(false);
-        }
         if self.output_refused
-            || !self.key_hashes.disabled()
+            || !self.copy_compatible(frame)
             || frame.codec != Codec::Zstd
             || records == 0
             || (self.record_count == 0 && first_key.is_none())
         {
             return Ok(false);
         }
-        if open.raw + frame.decoded_len > open.raw_cap {
-            self.end_inherited();
-            return Ok(false);
-        }
-        self.finish_block();
+        self.cut_segment();
         let stored = self
             .storage
             .frames_len
-            .saturating_add(self.storage.dictionaries_len)
-            .saturating_add(self.segments.len())
             .saturating_add(self.table.len())
             .saturating_add(self.keys.len())
             .saturating_add(frame::HEADER_LEN + frame.stored.len());
@@ -454,15 +326,12 @@ impl RunBuilder {
         {
             return Ok(false);
         }
-        let Some(reference) = self.streaming_reference() else {
-            return Ok(false);
-        };
         if !self.reserve_output(
             frame::HEADER_LEN + frame.stored.len() + TABLE_ENTRY_LEN + 2 * key_bytes + 64,
         ) {
             return Ok(false);
         }
-        let header = frame.verify_and_reseal(reference)?;
+        let header = frame.verified_header()?;
         let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");
         self.storage.reused(frame::HEADER_LEN + frame.stored.len());
         self.storage.frame_parts(&header, frame.stored);
@@ -500,42 +369,9 @@ impl RunBuilder {
                 .decoded_len
                 .saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
         );
-        if let Some(open) = &mut self.open {
-            open.raw += frame.decoded_len;
-        }
         Ok(true)
     }
 
-    /// The open streaming segment's reference, storing an inherited segment's
-    /// dictionary and segment entry with its first frame.
-    fn streaming_reference(&mut self) -> Option<u32> {
-        let open = self.open.as_ref()?;
-        if let Some(reference) = open.reference {
-            return Some(reference);
-        }
-        let SegmentMode::Inherited(dictionary) = &open.mode else {
-            unreachable!("continued segments assign their reference on cut");
-        };
-        let len = dictionary.len();
-        if !self.reserve_output(len + SEGMENT_ENTRY_LEN + 32) {
-            return None;
-        }
-        let open = self.open.as_mut().expect("checked above");
-        let SegmentMode::Inherited(dictionary) = &mut open.mode else {
-            unreachable!("checked above");
-        };
-        let dictionary = std::mem::take(dictionary);
-        let id = self.segments.len() / SEGMENT_ENTRY_LEN + 1;
-        assert!(id < 1 << 24, "segment reference fits in 24 bits");
-        self.segments
-            .extend_from_slice(&(self.storage.dictionaries_len as u64).to_le_bytes());
-        self.segments.extend_from_slice(&(len as u32).to_le_bytes());
-        self.segments
-            .extend_from_slice(&crc32fast::hash(&dictionary).to_le_bytes());
-        self.storage.dictionary(&dictionary);
-        open.reference = Some(id as u32);
-        Some(id as u32)
-    }
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
     }
@@ -599,36 +435,30 @@ impl RunBuilder {
             let at = self.table.len() - 4;
             self.table[at..].copy_from_slice(&end.to_le_bytes());
         }
-        let dictionaries_offset = self.storage.frames_len;
-        let index_offset =
-            dictionaries_offset + self.storage.dictionaries_len + self.segments.len();
-        // Segment offsets were relative to the dictionary region while building.
-        for entry in self.segments.as_chunks_mut::<SEGMENT_ENTRY_LEN>().0 {
-            let offset = u64::from_le_bytes(entry[..8].try_into().expect("offset"))
-                + dictionaries_offset as u64;
-            entry[..8].copy_from_slice(&offset.to_le_bytes());
-        }
-        let segment_count = self.segments.len() / SEGMENT_ENTRY_LEN;
+        let index_offset = self.storage.frames_len;
+        let dictionary_id = self.compressor.dictionary.as_ref().map_or(0, |d| d.id);
         let total = index_offset + self.table.len() + self.keys.len() + FOOTER_LEN;
         assert!(u32::try_from(total).is_ok(), "bounded run size");
         let mut checksum = crc32fast::Hasher::new();
+        checksum.update(&dictionary_id.to_le_bytes());
         checksum.update(&self.table);
         checksum.update(&self.keys);
         let index_crc = checksum.finalize();
-        let mut data = self.segments;
+        let mut data = Vec::new();
         data.extend_from_slice(&self.table);
         data.extend_from_slice(&self.keys);
         data.extend_from_slice(&(index_offset as u64).to_le_bytes());
         data.extend_from_slice(&(self.record_count as u64).to_le_bytes());
         data.extend_from_slice(&((self.table.len() / TABLE_ENTRY_LEN) as u32).to_le_bytes());
         data.extend_from_slice(&(self.min_key_len as u32).to_le_bytes());
-        data.extend_from_slice(&(dictionaries_offset as u64).to_le_bytes());
-        data.extend_from_slice(&(segment_count as u32).to_le_bytes());
+        data.extend_from_slice(&dictionary_id.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&index_crc.to_le_bytes());
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
         Ok(Run::from_builder(
             RunData::Segmented(self.storage.finish(data.into_boxed_slice())),
+            self.compressor.dictionary.clone(),
             self.key_hashes.finish(),
             Seqs {
                 min: self.min_seq,
@@ -643,12 +473,12 @@ impl RunBuilder {
             },
         ))
     }
-    /// Re-cuts the sampled prefix using its real dictionary and encoder.
-    fn reblock(&mut self, dictionary: &[u8]) {
+    /// Re-cuts buffered blocks using their captured dictionary and encoder.
+    fn reblock(&mut self) {
         if self.raw_target.is_some() || self.compressor.codec() != Codec::Zstd {
             return;
         }
-        self.compressor.begin_segment(dictionary, RAW_BLOCK_CAP);
+        self.compressor.begin_segment(&[], RAW_BLOCK_CAP);
         let end = self.pending_blocks[0].0 as usize;
         self.compressor
             .compress(&self.block.sealed()[..end], &mut self.frames);
@@ -756,16 +586,15 @@ impl RunBuilder {
         let at = self.table.len() - 4;
         self.table[at..].copy_from_slice(&end.to_le_bytes());
     }
-    /// Moves the open block into the segment buffer and writes its index
-    /// entry, whose frame offset is filled in when the segment is compressed.
-    /// An inherited segment compresses the block at once.
+    /// Seals the open block and writes its index entry. Compression fills
+    /// its frame offset when this raw buffer is drained.
     fn finish_block(&mut self) {
         if self.block.is_empty() {
             return;
         }
         let last = self.block.last_key();
         // Full keys twice bound both index suffixes and the final unshared key;
-        // 64 bounds restart heads and physical frame/dictionary ownership.
+        // 64 bounds restart heads and physical frame metadata.
         if !self.reserve_output(TABLE_ENTRY_LEN + 2 * last.len() + 64) {
             return;
         }
@@ -789,156 +618,35 @@ impl RunBuilder {
             u32::try_from(records).expect("bounded segment"),
         ));
         self.pending_key_bytes = 0;
-        if self.open.is_some() {
-            self.compress_streaming();
-        }
-    }
-    /// Compresses the one buffered block of an open streaming segment and
-    /// closes a continued segment once its stopping rule fires.
-    fn compress_streaming(&mut self) {
-        let Some(reference) = self.streaming_reference() else {
-            return;
-        };
-        let len = self.block.sealed().len();
-        let number = self.table.len() / TABLE_ENTRY_LEN - 1;
-        let Some(stored_len) = self.compress_block(number, 0..len, reference) else {
-            return;
-        };
-        self.block.clear_sealed();
-        self.pending_blocks.clear();
-        let close = if let Some(open) = &mut self.open {
-            open.raw += len;
-            match &mut open.mode {
-                SegmentMode::Inherited(_) => false,
-                SegmentMode::Continued(c) => {
-                    c.stored += stored_len;
-                    c.window_raw += len;
-                    c.window_stored += stored_len;
-                    let mut stop = c.stored >= c.stored_cap || open.raw >= open.raw_cap;
-                    if !stop && c.window_raw >= c.drift_window {
-                        // Close once drift consumes more than a quarter of the
-                        // pro-rated dictionary savings:
-                        // window_stored / window_raw > (prefix_stored + dict_len / 4) / prefix_raw.
-                        stop = 4u128 * (c.window_stored as u128) * (c.prefix_raw as u128)
-                            > (4u128 * (c.prefix_stored as u128) + (c.dict_len as u128))
-                                * (c.window_raw as u128);
-                        c.window_raw = 0;
-                        c.window_stored = 0;
-                    }
-                    stop
-                }
-            }
-        } else {
-            false
-        };
-        if close {
-            self.open = None;
-            if self.raw_target.is_none() {
-                self.block_target = RAW_BLOCK_CAP;
-            }
-        }
     }
     fn cut_segment(&mut self) {
-        if self.open.is_some() {
-            self.close_segment();
-            return;
-        }
         self.finish_block();
         if self.output_refused || self.pending_blocks.is_empty() {
             return;
         }
-        let codec = self.compressor.codec();
-        let dictionary = if codec == Codec::Zstd {
-            dictionary::sample(&Segment {
-                raw: self.block.sealed(),
-                blocks: &self.pending_blocks,
-            })
-        } else {
-            Vec::new()
-        };
-        self.reblock(&dictionary);
+        self.reblock();
         if self.output_refused {
             return;
         }
-        if !self.reserve_output(
-            dictionary.len()
-                + if codec == Codec::Zstd {
-                    SEGMENT_ENTRY_LEN + 32
-                } else {
-                    0
-                },
-        ) {
-            return;
-        }
-        let reference = if codec == Codec::Zstd {
-            let id = self.segments.len() / SEGMENT_ENTRY_LEN + 1;
-            assert!(id < 1 << 24, "segment reference fits in 24 bits");
-            self.segments
-                .extend_from_slice(&(self.storage.dictionaries_len as u64).to_le_bytes());
-            self.segments
-                .extend_from_slice(&(dictionary.len() as u32).to_le_bytes());
-            self.segments
-                .extend_from_slice(&crc32fast::hash(&dictionary).to_le_bytes());
-            id as u32
-        } else {
-            0
-        };
-        let target = self.block_target;
-        // The context prepares the dictionary once for every block.
-        self.compressor.begin_segment(&dictionary, target);
-        let prefix_raw = self.block.sealed().len();
-        let mut prefix_stored = 0usize;
+        self.compressor.begin_segment(&[], self.block_target);
         let mut start = 0;
         let first = self.table.len() / TABLE_ENTRY_LEN - self.pending_blocks.len();
         for i in 0..self.pending_blocks.len() {
             let end = self.pending_blocks[i].0 as usize;
-            let Some(stored_len) = self.compress_block(first + i, start..end, reference) else {
+            if self.compress_block(first + i, start..end).is_none() {
                 return;
-            };
-            prefix_stored += stored_len;
+            }
             start = end;
         }
-        self.storage.dictionary(&dictionary);
         self.block.clear_sealed();
         self.pending_blocks.clear();
         self.block
             .trim_empty(2 * (self.segment_len + RAW_BLOCK_CAP));
-        let stored_cap = dictionary.len().saturating_mul(SCOPE_STORED_MULTIPLE);
-        let raw_cap = self.segment_len.saturating_mul(SCOPE_MAX_RAW_MULTIPLE);
-        if codec == Codec::Zstd
-            && !dictionary.is_empty()
-            && prefix_stored < stored_cap
-            && prefix_raw < raw_cap
-        {
-            self.open = Some(OpenSegment {
-                mode: SegmentMode::Continued(Continuation {
-                    stored: prefix_stored,
-                    stored_cap,
-                    dict_len: dictionary.len(),
-                    prefix_raw,
-                    prefix_stored,
-                    window_raw: 0,
-                    window_stored: 0,
-                    drift_window: dictionary::SAMPLE_LEN,
-                }),
-                reference: Some(reference),
-                raw: prefix_raw,
-                raw_cap,
-            });
-        } else if codec == Codec::Zstd && self.raw_target.is_none() {
-            // The next segment measures its own ratio.
-            self.block_target = RAW_BLOCK_CAP;
-        }
     }
     /// Compresses the pending bytes of block `number` into its frame and
     /// records the frame's offset in the index. Returns the stored frame
     /// length, or `None` if the output budget refused the frame.
-    fn compress_block(
-        &mut self,
-        number: usize,
-        bytes: Range<usize>,
-        reference: u32,
-    ) -> Option<usize> {
+    fn compress_block(&mut self, number: usize, bytes: Range<usize>) -> Option<usize> {
         let offset = self.storage.frames_len;
         let len = bytes.len();
         let codec = self.compressor.codec();
@@ -948,13 +656,13 @@ impl RunBuilder {
                 return None;
             }
             let block = &self.block.sealed()[bytes];
-            let header = frame::header(codec, len, reference, block);
+            let header = frame::header(codec, len, block);
             self.storage.frame_parts(&header, block);
             frame_len
         } else {
             let block = &self.block.sealed()[bytes];
             self.compressor.compress(block, &mut self.frames);
-            let header = frame::header(codec, len, reference, &self.frames);
+            let header = frame::header(codec, len, &self.frames);
             let frame_len = frame::HEADER_LEN + self.frames.len();
             if !self.reserve_output(frame_len) {
                 retain_scratch(&mut self.frames, 2 * RAW_BLOCK_CAP);
@@ -1025,14 +733,14 @@ fn index_has_room(blocks: usize, key_bytes: usize) -> bool {
 }
 
 /// Conservative upper bound for pending frames: even singleton Zstd frames
-/// fit in twice the raw bytes plus 128 bytes each. Reserve both a segment
-/// dictionary and a possible new oversized segment, and a whole final key.
+/// fit in twice the raw bytes plus 128 bytes each. Reserve full key bounds
+/// and the final footer.
 fn run_has_room(stored: usize, raw: usize, records: usize, keys: usize) -> bool {
     let bound = stored
         .saturating_add(raw.saturating_mul(2))
         .saturating_add(records.saturating_mul(frame::HEADER_LEN + TABLE_ENTRY_LEN + 2 + 128))
         .saturating_add(keys)
-        .saturating_add(2 * (dictionary::DICTIONARY_LEN + SEGMENT_ENTRY_LEN + MAX_KEY_LEN))
+        .saturating_add(2 * MAX_KEY_LEN)
         .saturating_add(FOOTER_LEN);
     bound <= u32::MAX as usize
 }
@@ -1153,29 +861,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (219187, 2312248128),
-        (129610, 3750165015),
-        (154, 3041926606),
-        (115516, 4056658812),
-        (1343745, 2356313461),
-        (1643566, 522494727),
-        (127, 1816919995),
-        (18048737, 4042026107),
-        (1289805, 1207579870),
-        (261442, 2639596885),
-        (154, 3041926606),
-        (100269, 3724300093),
-        (198455, 291469406),
-        (100101, 3845299643),
-        (154, 3041926606),
-        (115433, 4115045105),
-        (474194, 4238030057),
-        (251026, 3676438057),
-        (154, 3041926606),
-        (115741, 3886936607),
-        (256195, 3853881237),
-        (144257, 251206480),
-        (154, 3041926606),
-        (750881, 3267757372),
+        (252556, 1995230199),
+        (101452, 1213701059),
+        (121, 2760467362),
+        (35018, 2716821663),
+        (1343413, 3571423055),
+        (1643154, 2012501702),
+        (123, 4261090790),
+        (18047657, 1448137),
+        (2201623, 1113964110),
+        (522345, 3255962844),
+        (121, 2760467362),
+        (34458, 1975389347),
+        (210671, 3721330552),
+        (111707, 1625668477),
+        (121, 2760467362),
+        (35035, 526877561),
+        (950978, 2956252311),
+        (522705, 2034200380),
+        (121, 2760467362),
+        (35051, 2958210641),
+        (289160, 2397293177),
+        (122658, 680831605),
+        (121, 2760467362),
+        (35269, 4182240196),
     ];
 }

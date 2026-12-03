@@ -55,6 +55,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         })
         .unwrap();
         entries.push(RunEntry {
+            dictionary: 0,
             id,
             keyspace: 0,
             level: 0,
@@ -75,6 +76,8 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         previous: 0,
         next_keyspace: 1,
         keyspaces: vec![KeyspaceEntry {
+            active_dictionary: 0,
+            dictionaries: Vec::new(),
             id: 0,
             name: "data".into(),
             depth: 1,

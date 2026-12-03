@@ -104,7 +104,6 @@ fn parts(run: &Run<Vec<u8>>) -> &Segmented {
 fn multiple_allocations_preserve_serialization_and_all_read_paths() {
     for codec in [Codec::None, Codec::Zstd] {
         let run = build(codec);
-        assert_eq!(run.view().segments.is_empty(), codec == Codec::None);
         if codec == Codec::Zstd {
             assert_eq!(parts(&run).allocations.len(), 1);
         } else {
@@ -203,7 +202,7 @@ fn damage_in_one_segment_leaves_other_segments_readable() {
 }
 
 #[test]
-fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames() {
+fn every_frame_stays_in_one_allocation_including_oversized_frames() {
     use crate::chunk::{CHUNK_BYTES, ChunkPool};
     for codec in [Codec::None, Codec::Zstd] {
         let pool = ChunkPool::new(4 * CHUNK_BYTES);
@@ -237,9 +236,6 @@ fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames
                 .map_or(view.frames.len(), |&e| frame_offset(e));
             assert!(contains(view.frames.get(start..end).unwrap()));
         }
-        for segment in 0..view.segments.len() {
-            assert!(contains(view.dictionary((segment + 1) as u32).unwrap()));
-        }
         if codec == Codec::None {
             assert!(
                 storage
@@ -257,10 +253,7 @@ fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames
             Value::Bytes(&big)
         );
         let bytes = run.as_bytes().into_owned();
-        assert_eq!(
-            storage.frames_len + storage.dictionaries_len + storage.tail.len(),
-            bytes.len()
-        );
+        assert_eq!(storage.frames_len + storage.tail.len(), bytes.len());
         let (restored, _) = Run::recover_in(bytes.clone(), &pool).unwrap();
         assert_eq!(restored.as_bytes(), bytes);
     }

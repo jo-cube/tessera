@@ -5,12 +5,12 @@
 //! structural snapshot at that rotation's sequence ceiling. Later writes and
 //! compactions proceed while files are written, outside the state lock.
 //!
-//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 1), followed
+//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 3), followed
 //! by little-endian Bloom words and their CRC-32. The manifest records both
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership, then
 //! checks copies across runs, without rebuilding filters.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 1; see [`Manifest`])
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 2; see [`Manifest`])
 //! records the keyspaces with their IDs, names and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
 //! sequence overrides, ceiling, next run ID counter and application metadata.
@@ -89,12 +89,13 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 const MANIFEST_HEADER_LEN: usize = 88;
-const MANIFEST_ENTRY_LEN: usize = 72;
+const MANIFEST_ENTRY_LEN: usize = 80;
 const RUNS: &str = "runs";
+const DICTS: &str = "dicts";
 // Keep namespace and counter together, including when recovery advances the
 // counter to the end of its range. Rollover starts a fresh namespace.
 static RUN_IDS: Mutex<(Option<u64>, u64)> = Mutex::new((None, 1));
@@ -158,6 +159,33 @@ fn crc(parts: &[&[u8]]) -> u32 {
         hasher.update(part);
     }
     hasher.finalize()
+}
+
+fn dictionary_file(dictionary: &crate::run::SharedDictionary) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dictionary.bytes.len() + 24);
+    out.extend_from_slice(b"TSRDICT1");
+    out.extend_from_slice(&dictionary.id.to_le_bytes());
+    out.extend_from_slice(&(dictionary.bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&dictionary.bytes);
+    let sum = crc(&[&out]);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn recover_dictionary(
+    bytes: &[u8],
+    id: u64,
+    memory: Arc<crate::run::DictionaryMemory>,
+) -> Option<Arc<crate::run::SharedDictionary>> {
+    if bytes.len() < 24
+        || &bytes[..8] != b"TSRDICT1"
+        || u64::from_le_bytes(bytes[8..16].try_into().ok()?) != id
+        || u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize != bytes.len() - 24
+        || crc(&[&bytes[..bytes.len() - 4]]).to_le_bytes() != bytes[bytes.len() - 4..]
+    {
+        return None;
+    }
+    crate::run::SharedDictionary::new(id, bytes[20..bytes.len() - 4].to_vec(), memory)
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -564,11 +592,15 @@ mod tests {
             next_keyspace: 9,
             keyspaces: vec![
                 KeyspaceEntry {
+                    active_dictionary: 0,
+                    dictionaries: Vec::new(),
                     id: 3,
                     name: "users".into(),
                     depth: 2,
                 },
                 KeyspaceEntry {
+                    active_dictionary: 0,
+                    dictionaries: Vec::new(),
                     id: 8,
                     name: "orders".into(),
                     depth: 1,
@@ -577,6 +609,7 @@ mod tests {
             metadata: Some(b"offsets\0\xff".to_vec()),
             runs: vec![
                 RunEntry {
+                    dictionary: 0,
                     id: 1,
                     keyspace: 3,
                     level: 0,
@@ -588,6 +621,7 @@ mod tests {
                     bounds: None,
                 },
                 RunEntry {
+                    dictionary: 0,
                     id: 2,
                     keyspace: 8,
                     level: 1,
@@ -628,6 +662,8 @@ mod tests {
             previous: 1,
             next_keyspace: 1,
             keyspaces: vec![KeyspaceEntry {
+                active_dictionary: 0,
+                dictionaries: Vec::new(),
                 id: 0,
                 name: "test".into(),
                 depth: 1,
@@ -635,6 +671,7 @@ mod tests {
             metadata: None,
             runs: vec![
                 RunEntry {
+                    dictionary: 0,
                     id: 1,
                     keyspace: 0,
                     level: 0,
@@ -646,6 +683,7 @@ mod tests {
                     bounds: None,
                 },
                 RunEntry {
+                    dictionary: 0,
                     id: 2,
                     keyspace: 0,
                     level: 0,
@@ -771,6 +809,7 @@ mod tests {
                     CURRENT.to_owned(),
                     format!("{PREFIX}{:020}", if committed { 2 } else { 1 }),
                     format!("{PREFIX}{:020}", 3),
+                    DICTS.to_owned(),
                     RUNS.to_owned()
                 ],
                 "{crash:?}"

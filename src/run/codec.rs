@@ -1,6 +1,9 @@
 //! Zstandard contexts and raw block encoding. Stored Zstandard frames omit
 //! fields supplied by the run header; size checks bound decode allocations.
-//! Contexts are reused, and raw dictionaries are borrowed for each decode.
+//! Contexts are reused; each decode borrows the run's shared prepared tables.
+
+use super::dictionary::SharedDictionary;
+use std::sync::Arc;
 
 use zstd_safe::{CCtx, CParameter, DCtx, DParameter, FrameFormat, ParamSwitch};
 
@@ -9,7 +12,7 @@ use zstd_safe::{CCtx, CParameter, DCtx, DParameter, FrameFormat, ParamSwitch};
 pub enum Codec {
     /// Read blocks directly from the run.
     None,
-    /// Zstandard level 3 with a raw-content segment dictionary.
+    /// Zstandard level 3 with an optional shared trained dictionary.
     #[default]
     Zstd,
 }
@@ -35,8 +38,7 @@ impl From<Codec> for Encoding {
 
 pub(super) const ZSTD_LEVEL: i32 = 3;
 
-/// Conservative allowance for a segment's prepared tables and their
-/// dictionary copy, held by the compression context.
+/// Conservative allowance for private literal-mode tables and probe scratch.
 pub(super) const CDICT_ALLOWANCE: usize = 2 << 20;
 
 impl Codec {
@@ -58,6 +60,9 @@ impl Codec {
 pub(super) struct Compressor {
     codec: Codec,
     literals: ParamSwitch,
+    pub(super) context: Option<Arc<super::dictionary::DictionaryContext>>,
+    probe: Option<Box<Compressor>>,
+    pub(super) dictionary: Option<Arc<SharedDictionary>>,
     zstd: Option<CCtx<'static>>,
 }
 
@@ -69,6 +74,9 @@ impl Compressor {
         } = encoding.into();
         Self {
             codec,
+            context: None,
+            probe: None,
+            dictionary: None,
             literals: if raw_literals {
                 ParamSwitch::Disable
             } else {
@@ -96,12 +104,18 @@ impl Compressor {
     pub(super) fn context_bytes(&self) -> usize {
         self.zstd.as_ref().map_or(0, CCtx::sizeof)
     }
-    /// Cache a dictionary whose tables are sized for the estimated raw block.
-    /// load_dictionary lazily constructs one CDict from these parameters on
-    /// the first compress2 call; subsequent frames reuse it and the CCtx.
+    /// Configures bounded-buffer compression. Normal encoding borrows a
+    /// shared CDict at each call; literal mode prepares a private context.
     pub(super) fn begin_segment(&mut self, dictionary: &[u8], block_len: usize) {
         if let Some(ctx) = &mut self.zstd {
             set_level(ctx, self.literals, block_len);
+            let dictionary = if matches!(self.literals, ParamSwitch::Disable) {
+                self.dictionary
+                    .as_ref()
+                    .map_or(dictionary, |d| d.bytes.as_ref())
+            } else {
+                dictionary
+            };
             ctx.load_dictionary(dictionary)
                 .expect("raw segment dictionary");
         }
@@ -112,12 +126,65 @@ impl Compressor {
         match &mut self.zstd {
             Some(ctx) => {
                 out.reserve(zstd_safe::compress_bound(block.len()));
-                ctx.compress2(out, block)
-                    .expect("codec worst-case output bound");
+                if let Some(dict) = &self.dictionary
+                    && !matches!(self.literals, ParamSwitch::Disable)
+                {
+                    ctx.compress_using_cdict(out, block, &dict.cdict)
+                        .expect("codec worst-case output bound");
+                    magicless(out, block.len());
+                } else {
+                    ctx.compress2(out, block)
+                        .expect("codec worst-case output bound");
+                }
             }
             None => out.extend_from_slice(block),
         }
+        if let Some(context) = &self.context {
+            let probe_len = if self.dictionary.is_some()
+                && context
+                    .blocks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % super::dictionary::PROBE_INTERVAL
+                    == 0
+            {
+                let probe = self
+                    .probe
+                    .get_or_insert_with(|| Box::new(Self::new(Codec::Zstd)));
+                probe.begin_segment(&[], block.len());
+                let mut bytes = Vec::new();
+                probe.compress(block, &mut bytes);
+                bytes.len()
+            } else {
+                0
+            };
+            context.observe(block.len(), out.len(), probe_len);
+        }
     }
+}
+
+// The safe one-shot CDict API emits a standard frame. Remove its redundant
+// fields while keeping its block stream unchanged. The window is rounded up
+// only for single-segment frames, whose original window equals the input.
+fn magicless(out: &mut Vec<u8>, raw_len: usize) {
+    let descriptor = out[4];
+    let single = descriptor & 32 != 0;
+    let window = if single {
+        let log = raw_len.max(1024).next_power_of_two().ilog2();
+        ((log - 10) << 3) as u8
+    } else {
+        out[5]
+    };
+    let dictionary_len = [0, 1, 2, 4][(descriptor & 3) as usize];
+    let size_len = match descriptor >> 6 {
+        0 => usize::from(single),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let start = 5 + usize::from(!single) + dictionary_len + size_len;
+    out.copy_within(start.., 2);
+    out.truncate(out.len() - start + 2);
+    out[..2].copy_from_slice(&[0, window]);
 }
 
 /// Level 3 with `literals`, its tables sized for `len` input bytes.
@@ -189,66 +256,22 @@ impl Decompressor {
         codec: Codec,
         stored: &[u8],
         output: &mut [u8],
-        dictionary: &[u8],
+        dictionary: Option<&SharedDictionary>,
     ) -> Option<usize> {
         match codec {
-            // ZSTD_decompress_usingDict inserts raw dictionary bytes by reference
-            // for this call; it neither copies them nor constructs a DDict.
-            Codec::Zstd => self
-                .zstd
-                .get_or_insert_with(|| {
+            Codec::Zstd => {
+                let ctx = self.zstd.get_or_insert_with(|| {
                     let mut ctx = DCtx::create();
                     ctx.set_parameter(DParameter::Format(FrameFormat::Magicless))
                         .expect("supported magicless format");
                     ctx
-                })
-                .decompress_using_dict(output, stored, dictionary)
-                .ok(),
-            Codec::None => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn segment_contexts_fit_the_build_allowance_and_round_trip() {
-        let dictionary: Vec<_> = (0..super::super::dictionary::DICTIONARY_LEN)
-            .map(|i| (i.wrapping_mul(37) ^ (i >> 8)) as u8)
-            .collect();
-        let block: Vec<_> = dictionary.iter().copied().cycle().take(64 << 10).collect();
-        let mut compressor = Compressor::new(Codec::Zstd);
-        let mut decompressor = Decompressor::default();
-        for len in [0, 1, 256, dictionary.len()] {
-            let raw = &dictionary[..len];
-            for input in [&block[..1024], block.as_slice()] {
-                // Switching from an empty dictionary must replace the context state.
-                let mut probe = Vec::new();
-                compressor.begin_segment(&[], input.len());
-                compressor.compress(input, &mut probe);
-                assert!(!probe.is_empty());
-                let mut decoded = vec![0; input.len()];
-                assert_eq!(
-                    decompressor.decompress(Codec::Zstd, &probe, &mut decoded, &[]),
-                    Some(input.len())
-                );
-                // Reuse the same segment dictionary for several blocks.
-                compressor.begin_segment(raw, input.len());
-                for _ in 0..2 {
-                    let mut stored = Vec::new();
-                    compressor.compress(input, &mut stored);
-                    assert!(compressor.context_bytes() <= CDICT_ALLOWANCE + (2 << 20));
-                    assert_eq!(stored[0], 0, "no size, checksum or dictionary-ID fields");
-                    assert!(plausible_decoded_len(Codec::Zstd, &stored, input.len()));
-                    assert_eq!(
-                        decompressor.decompress(Codec::Zstd, &stored, &mut decoded, raw),
-                        Some(input.len())
-                    );
-                    assert_eq!(decoded, input);
+                });
+                match dictionary {
+                    Some(dict) => ctx.decompress_using_ddict(output, stored, &dict.ddict).ok(),
+                    None => ctx.decompress_using_dict(output, stored, &[]).ok(),
                 }
             }
+            Codec::None => None,
         }
     }
 }

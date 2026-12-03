@@ -183,7 +183,15 @@ impl Core {
             let space = built.last_mut().expect("a keyspace was begun");
             builder
                 .get_or_insert_with(|| {
-                    RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.chunks)
+                    let mut builder = RunBuilder::in_pool(
+                        self.encoding,
+                        self.target_block_compressed,
+                        &self.chunks,
+                    );
+                    if let Ok(space) = self.read_shared().keyspace(keyspace) {
+                        builder.set_context(&space.dictionaries);
+                    }
+                    builder
                 })
                 .add(key, 0, value)
                 .expect("validated unique sorted records");

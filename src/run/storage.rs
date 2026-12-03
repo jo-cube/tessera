@@ -1,4 +1,4 @@
-//! Chunk-backed storage with one contiguous region per frame or dictionary.
+//! Chunk-backed storage with one contiguous region per frame.
 //! Logical offsets map to shared allocations; exact tails avoid retaining
 //! unused chunk capacity, while checkpoint writes stream the same run bytes.
 
@@ -9,7 +9,7 @@ use super::reader::RunView;
 use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
 
 /// Consecutive logical bytes within one allocation. Adjacent frames coalesce;
-/// a frame and a dictionary are always appended atomically, never split.
+/// each frame is appended atomically, never split.
 #[derive(Clone, Debug)]
 pub(super) struct Piece {
     pub start: usize,
@@ -23,9 +23,7 @@ pub(super) struct Packing {
     allocations: Vec<Chunk>,
     active: Option<(usize, usize)>,
     frames: Vec<Piece>,
-    dictionaries: Vec<Piece>,
     pub frames_len: usize,
-    pub dictionaries_len: usize,
 }
 
 impl Packing {
@@ -35,13 +33,11 @@ impl Packing {
             allocations: Vec::new(),
             active: None,
             frames: Vec::new(),
-            dictionaries: Vec::new(),
             frames_len: 0,
-            dictionaries_len: 0,
         }
     }
 
-    fn append_parts(&mut self, parts: &[&[u8]], dictionary: bool) {
+    fn append_parts(&mut self, parts: &[&[u8]]) {
         let total: usize = parts.iter().map(|part| part.len()).sum();
         if total == 0 {
             return;
@@ -70,11 +66,7 @@ impl Packing {
             self.active = Some((at, range.end));
             (at, range)
         };
-        let (pieces, len) = if dictionary {
-            (&mut self.dictionaries, &mut self.dictionaries_len)
-        } else {
-            (&mut self.frames, &mut self.frames_len)
-        };
+        let (pieces, len) = (&mut self.frames, &mut self.frames_len);
         if let Some(last) = pieces.last_mut()
             && last.allocation == allocation
             && last.range.end == range.start
@@ -97,15 +89,11 @@ impl Packing {
         self.pool.reused(stored);
     }
     pub fn frame(&mut self, bytes: &[u8]) {
-        self.append_parts(&[bytes], false);
+        self.append_parts(&[bytes]);
     }
     pub fn frame_parts(&mut self, header: &[u8], payload: &[u8]) {
-        self.append_parts(&[header, payload], false);
+        self.append_parts(&[header, payload]);
     }
-    pub fn dictionary(&mut self, bytes: &[u8]) {
-        self.append_parts(&[bytes], true);
-    }
-
     pub fn finish(mut self, tail: Box<[u8]>) -> Segmented {
         // Finished runs never pin a mostly empty final pool chunk. Piece
         // offsets stay valid because only unused bytes after the tail go away.
@@ -117,10 +105,8 @@ impl Packing {
         Segmented {
             allocations: self.allocations.into_boxed_slice(),
             frames: self.frames.into_boxed_slice(),
-            dictionaries: self.dictionaries.into_boxed_slice(),
             tail,
             frames_len: self.frames_len,
-            dictionaries_len: self.dictionaries_len,
         }
     }
 }
@@ -129,11 +115,9 @@ impl Packing {
 pub(super) struct Segmented {
     pub allocations: Box<[Chunk]>,
     pub frames: Box<[Piece]>,
-    pub dictionaries: Box<[Piece]>,
-    /// Segment entries, block table, keys and footer, in their file order.
+    /// Block table, keys and footer, in their file order.
     pub tail: Box<[u8]>,
     pub frames_len: usize,
-    pub dictionaries_len: usize,
 }
 
 impl Segmented {
@@ -169,7 +153,7 @@ impl<B: AsRef<[u8]>> RunData<B> {
     pub fn stored_len(&self) -> usize {
         match self {
             Self::Contiguous(data) => data.as_ref().len(),
-            Self::Segmented(data) => data.frames_len + data.dictionaries_len + data.tail.len(),
+            Self::Segmented(data) => data.frames_len + data.tail.len(),
         }
     }
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
@@ -188,26 +172,20 @@ impl<B: AsRef<[u8]>> RunData<B> {
     pub fn held_bytes(&self) -> usize {
         match self {
             Self::Contiguous(_) => 0,
-            Self::Segmented(data) => {
-                size_of_val(&*data.allocations)
-                    + size_of_val(&*data.frames)
-                    + size_of_val(&*data.dictionaries)
-            }
+            Self::Segmented(data) => size_of_val(&*data.allocations) + size_of_val(&*data.frames),
         }
     }
-    /// File order: all frames, all dictionaries, then the index/footer.
+    /// File order: frames, then the index/footer.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         let count = match self {
             Self::Contiguous(_) => 1,
-            Self::Segmented(data) => data.frames.len() + data.dictionaries.len() + 1,
+            Self::Segmented(data) => data.frames.len() + 1,
         };
         (0..count).map(move |at| match self {
             Self::Contiguous(data) => data.as_ref(),
             Self::Segmented(data) => {
                 if at < data.frames.len() {
                     data.bytes(&data.frames[at])
-                } else if let Some(piece) = data.dictionaries.get(at - data.frames.len()) {
-                    data.bytes(piece)
                 } else {
                     &data.tail
                 }
@@ -221,14 +199,12 @@ impl<B: AsRef<[u8]>> RunData<B> {
 pub(super) enum Region<'a> {
     Contiguous(&'a [u8]),
     Frames(&'a Segmented),
-    Dictionaries(&'a Segmented),
 }
 impl<'a> Region<'a> {
     pub fn len(self) -> usize {
         match self {
             Self::Contiguous(bytes) => bytes.len(),
             Self::Frames(data) => data.frames_len,
-            Self::Dictionaries(data) => data.dictionaries_len,
         }
     }
     pub fn is_empty(self) -> bool {
@@ -237,12 +213,8 @@ impl<'a> Region<'a> {
     pub fn get(self, range: Range<usize>) -> Option<&'a [u8]> {
         match self {
             Self::Contiguous(bytes) => bytes.get(range),
-            Self::Frames(data) | Self::Dictionaries(data) => {
-                let pieces = if matches!(self, Self::Frames(_)) {
-                    &data.frames
-                } else {
-                    &data.dictionaries
-                };
+            Self::Frames(data) => {
+                let pieces = &data.frames;
                 let at = pieces
                     .partition_point(|p| p.start <= range.start)
                     .checked_sub(1)?;
@@ -276,36 +248,31 @@ mod tests {
     }
 
     #[test]
-    fn packing_shares_chunks_but_never_splits_a_frame_or_dictionary() {
+    fn packing_shares_chunks_but_never_splits_a_frame() {
         let pool = ChunkPool::new(CHUNK_BYTES);
         let mut packing = Packing::new(&pool);
-        packing.frame(&vec![1; CHUNK_BYTES - 32]);
-        packing.dictionary(&[2; 16]);
-        // The next segment shares the first chunk's last sixteen bytes.
+        packing.frame(&vec![1; CHUNK_BYTES - 16]);
         packing.frame(&[3; 16]);
         packing.frame(&[4; 32]);
-        packing.dictionary(&[5; 64]);
+        packing.frame(&[5; 64]);
         let data = packing.finish(Box::new([]));
         assert_eq!(data.allocations.len(), 2);
         assert_eq!(data.allocations[0].bytes().len(), CHUNK_BYTES);
         assert_eq!(data.allocations[1].bytes().len(), 96);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, CHUNK_BYTES, CHUNK_BYTES));
-        assert_eq!(data.frames[1].allocation, 0);
-        assert_eq!(data.frames[2].allocation, 1);
+        assert_eq!(data.frames[0].allocation, 0);
+        assert_eq!(data.frames[1].allocation, 1);
         assert_eq!(
             Region::Frames(&data)
-                .get(CHUNK_BYTES - 32..CHUNK_BYTES - 16)
+                .get(CHUNK_BYTES - 16..CHUNK_BYTES)
                 .unwrap(),
             &[3; 16]
         );
         assert!(
             Region::Frames(&data)
-                .get(CHUNK_BYTES - 17..CHUNK_BYTES - 15)
+                .get(CHUNK_BYTES - 1..CHUNK_BYTES + 1)
                 .is_none()
         );
-        assert_eq!(Region::Dictionaries(&data).get(16..80).unwrap(), &[5; 64]);
         drop(data);
-        assert_eq!(pool.stats().0, CHUNK_BYTES);
-        assert_eq!(pool.stats().1, 0);
+        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
     }
 }

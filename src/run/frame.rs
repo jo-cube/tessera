@@ -1,5 +1,5 @@
 //! Frame headers, checksums and bounded structural checks. Headers bind the
-//! codec, dictionary reference and decoded length to the stored payload;
+//! codec and decoded length to the stored payload;
 //! checksums are verified before compressed data reaches the decoder.
 
 use crc32fast::Hasher;
@@ -10,23 +10,16 @@ use super::codec::Codec;
 use super::{CorruptRun, RunCorruption, read_u32};
 
 /// Length of a frame header.
-pub(super) const HEADER_LEN: usize = 12;
+pub(super) const HEADER_LEN: usize = 8;
 
 /// The header bytes covered by the checksum.
-const CHECKSUMMED_LEN: usize = 8;
+const CHECKSUMMED_LEN: usize = 4;
 
-/// Builds the sealed header for `stored` with `codec`, `decoded_len` and `dictionary_ref`.
-pub(super) fn header(
-    codec: Codec,
-    decoded_len: usize,
-    dictionary_ref: u32,
-    stored: &[u8],
-) -> [u8; HEADER_LEN] {
+/// Seals the packed codec/decoded-length word and stored payload.
+pub(super) fn header(codec: Codec, decoded_len: usize, stored: &[u8]) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
-    header[0] = codec.to_byte();
-    header[1..4].copy_from_slice(&dictionary_ref.to_le_bytes()[..3]);
-    // Blocks are at most MAX_BLOCK_LEN, which fits in u32.
-    header[4..CHECKSUMMED_LEN].copy_from_slice(&(decoded_len as u32).to_le_bytes());
+    let flags = ((decoded_len as u32) << 2) | u32::from(codec.to_byte());
+    header[..4].copy_from_slice(&flags.to_le_bytes());
     let checksum = checksum(&header[..CHECKSUMMED_LEN], stored);
     header[CHECKSUMMED_LEN..].copy_from_slice(&checksum.to_le_bytes());
     header
@@ -46,8 +39,7 @@ pub(super) struct Frame<'a> {
     header: &'a [u8; HEADER_LEN],
     pub(super) codec: Codec,
     pub(super) decoded_len: usize,
-    pub(super) dictionary_ref: u32,
-    pub(super) dictionary: &'a [u8],
+    pub(super) dictionary: Option<&'a super::dictionary::SharedDictionary>,
     pub(super) stored: &'a [u8],
 }
 
@@ -60,15 +52,11 @@ impl<'a> Frame<'a> {
     ) -> Result<Self, CorruptRun> {
         let error = |kind| CorruptRun { offset, kind };
 
-        let codec =
-            Codec::from_byte(header[0]).ok_or_else(|| error(RunCorruption::UnsupportedCodec))?;
-        let decoded_len = read_u32(header, 4) as usize;
+        let codec = Codec::from_byte(header[0] & 3)
+            .ok_or_else(|| error(RunCorruption::UnsupportedCodec))?;
+        let decoded_len = (read_u32(header, 0) >> 2) as usize;
         let raw_len_differs = codec == Codec::None && decoded_len != stored.len();
-        let dictionary_ref = u32::from_le_bytes([header[1], header[2], header[3], 0]);
-        if decoded_len > MAX_BLOCK_LEN
-            || raw_len_differs
-            || (codec == Codec::None && dictionary_ref != 0)
-        {
+        if decoded_len > MAX_BLOCK_LEN || raw_len_differs {
             return Err(error(RunCorruption::InvalidFrame));
         }
         Ok(Self {
@@ -77,45 +65,18 @@ impl<'a> Frame<'a> {
             codec,
             decoded_len,
             stored,
-            dictionary_ref,
-            dictionary: &[],
+            dictionary: None,
         })
     }
 
-    /// Verifies the stored bytes against this frame's checksum and returns the
-    /// header re-sealed under `dictionary_ref`, hashing `stored` only once.
-    pub(super) fn verify_and_reseal(
-        &self,
-        dictionary_ref: u32,
-    ) -> Result<[u8; HEADER_LEN], CorruptRun> {
-        let expected = read_u32(self.header, 8);
-        if self.dictionary_ref == dictionary_ref {
-            if checksum(&self.header[..CHECKSUMMED_LEN], self.stored) != expected {
-                return Err(self.error(RunCorruption::ChecksumMismatch));
-            }
-            return Ok(*self.header);
-        }
-        let mut payload = Hasher::new();
-        payload.update(self.stored);
-        let mut old = Hasher::new();
-        old.update(&self.header[..CHECKSUMMED_LEN]);
-        old.combine(&payload);
-        if old.finalize() != expected {
-            return Err(self.error(RunCorruption::ChecksumMismatch));
-        }
-        let mut header = [0u8; HEADER_LEN];
-        header[0] = self.codec.to_byte();
-        header[1..4].copy_from_slice(&dictionary_ref.to_le_bytes()[..3]);
-        header[4..CHECKSUMMED_LEN].copy_from_slice(&(self.decoded_len as u32).to_le_bytes());
-        let mut sealed = Hasher::new();
-        sealed.update(&header[..CHECKSUMMED_LEN]);
-        sealed.combine(&payload);
-        header[CHECKSUMMED_LEN..].copy_from_slice(&sealed.finalize().to_le_bytes());
-        Ok(header)
+    /// Verifies the frame and returns its unchanged header for copying.
+    pub(super) fn verified_header(&self) -> Result<[u8; HEADER_LEN], CorruptRun> {
+        self.verify_checksum()?;
+        Ok(*self.header)
     }
 
     pub(super) fn verify_checksum(&self) -> Result<(), CorruptRun> {
-        if checksum(&self.header[..CHECKSUMMED_LEN], self.stored) == read_u32(self.header, 8) {
+        if checksum(&self.header[..CHECKSUMMED_LEN], self.stored) == read_u32(self.header, 4) {
             Ok(())
         } else {
             Err(self.error(RunCorruption::ChecksumMismatch))
@@ -149,30 +110,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_and_reseal_matches_fresh_header_and_rejects_damage() {
+    fn copied_headers_keep_their_checksum_and_reject_damage() {
         let payload = b"compressed block payload spanning multiple words for crc combine";
         let raw_len = 256usize;
-        let orig = header(Codec::Zstd, raw_len, 3, payload);
+        let orig = header(Codec::Zstd, raw_len, payload);
 
         let frame = Frame::parse(0, &orig, payload).expect("valid frame");
-        assert_eq!(
-            frame.verify_and_reseal(3).expect("same dictionary ref"),
-            orig
-        );
-        assert_eq!(
-            frame.verify_and_reseal(17).expect("new dictionary ref"),
-            header(Codec::Zstd, raw_len, 17, payload)
-        );
-        assert_eq!(
-            frame.verify_and_reseal(0).expect("cleared dictionary ref"),
-            header(Codec::Zstd, raw_len, 0, payload)
-        );
+        assert_eq!(frame.verified_header().expect("verified header"), orig);
 
         let mut damaged = payload.to_vec();
         damaged[5] ^= 1;
         let bad = Frame::parse(0, &orig, &damaged).expect("header still parses");
         assert_eq!(
-            bad.verify_and_reseal(17).unwrap_err().kind,
+            bad.verified_header().unwrap_err().kind,
             RunCorruption::ChecksumMismatch
         );
     }

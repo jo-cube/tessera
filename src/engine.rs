@@ -25,6 +25,7 @@ mod compaction;
 #[cfg(feature = "diagnostics")]
 #[doc(hidden)]
 pub mod diagnostics;
+mod dictionaries;
 mod directory;
 mod error;
 mod errors;
@@ -561,7 +562,10 @@ struct Gates {
 /// by rare events (a reader's creation, a background job's start, pressure);
 /// these may share lines.
 struct Core {
+    #[cfg(test)]
+    before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
+    dictionary_memory: Arc<crate::run::DictionaryMemory>,
     /// Per-partition memtable state, lock, writer-priority gate and combiner.
     partitions: Box<[Partition]>,
     /// Written by every write.
@@ -716,6 +720,9 @@ impl Core {
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
         Self {
             chunks,
+            dictionary_memory: Arc::default(),
+            #[cfg(test)]
+            before_dictionary: Mutex::new(None),
             partitions,
             writes: WriteCounters {
                 last_seq: AtomicU64::new(last_seq),
@@ -1937,6 +1944,7 @@ impl Core {
         let space = state.space_mut(keyspace);
         let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
+        cuts.dictionaries = Some(space.dictionaries.clone());
         let others = Self::others(space, &inputs);
         // Output into the bottom level erases the sequences no unselected
         // run can contest; `build` decides record by record. Snapshots and
@@ -2099,6 +2107,11 @@ impl Core {
         let retained = shared.retained();
         let usage = self.usage_parts(&parts, &shared);
         let spaces = self.keyspace_stats_in(&shared);
+        let dictionaries: usize = shared
+            .keyspaces
+            .values()
+            .map(KeyspaceState::dictionary_storage)
+            .sum();
         let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
         let most =
             |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
@@ -2151,8 +2164,9 @@ impl Core {
             frozen,
             frozen_tables,
             runs: sum(|space| space.runs),
-            run_bytes: shared.run_bytes,
-            held_bytes: shared.held_bytes,
+            run_bytes: shared.run_bytes + dictionaries,
+            held_bytes: shared.held_bytes + self.dictionary_memory.0.load(Ordering::Relaxed)
+                - dictionaries,
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
@@ -2186,7 +2200,7 @@ impl Core {
                 KeyspaceDetail {
                     name: space.name.to_string(),
                     runs: space.runs.len(),
-                    run_bytes: space.run_bytes,
+                    run_bytes: space.run_bytes + space.dictionary_storage(),
                     held_bytes: space.held_bytes,
                     filter_bytes: physical.iter().map(|run| run.run.filter_bytes()).sum(),
                     index_bytes: physical.iter().map(|run| run.run.index_bytes()).sum(),

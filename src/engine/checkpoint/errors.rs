@@ -83,6 +83,8 @@ pub(crate) enum Damage {
     Checksum,
     /// A persisted Bloom filter failed its independent checksum.
     FilterChecksum,
+    /// An immutable trained dictionary has invalid framing, identity or tables.
+    Dictionary,
     /// The manifest is for another generation than `CURRENT` names.
     #[non_exhaustive]
     Generation {
@@ -148,6 +150,7 @@ impl fmt::Display for Damage {
             }
             Self::Checksum => f.write_str("checksum mismatch"),
             Self::FilterChecksum => f.write_str("key filter checksum mismatch"),
+            Self::Dictionary => f.write_str("invalid trained dictionary file"),
             Self::Generation { expected, found } => write!(
                 f,
                 "the manifest is of generation {found}, CURRENT names {expected}"

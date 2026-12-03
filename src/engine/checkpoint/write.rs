@@ -182,6 +182,35 @@ fn reclaim(
     } else {
         failed += 1;
     }
+    let keep_dicts: HashSet<_> = manifest
+        .keyspaces
+        .iter()
+        .chain(previous.into_iter().flat_map(|m| &m.keyspaces))
+        .flat_map(|s| &s.dictionaries)
+        .map(|d| format!("{:016x}", d.id))
+        .collect();
+    if let Ok(entries) = fs::read_dir(dir.join(DICTS)) {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                failed += 1;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let digits = name.strip_suffix(".tmp").unwrap_or(name);
+            if digits.len() == 16
+                && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                && !keep_dicts.contains(name)
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => files += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+    }
     for &generation in found {
         if generation != manifest.generation && generation != manifest.previous {
             match fs::remove_dir_all(checkpoint_dir(dir, generation)) {
@@ -195,6 +224,7 @@ fn reclaim(
 
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
+    active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
     id: u32,
     name: Arc<str>,
     depth: usize,
@@ -246,6 +276,7 @@ impl Core {
                     .keyspaces
                     .iter()
                     .map(|(&id, space)| ImageKeyspace {
+                        active_dictionary: space.dictionaries.active(),
                         id,
                         name: Arc::clone(&space.name),
                         depth: space.levels.depth(),
@@ -267,6 +298,7 @@ impl Core {
             };
             let mut job = FlushJob::new(self, serial, claim, &shared, false);
             let spaces = job.spaces.clone();
+            let dictionaries = job.dictionaries.clone();
             drop(shared);
             drop(parts);
             #[cfg(test)]
@@ -286,6 +318,7 @@ impl Core {
                 job = FlushJob::new(self, serial, claim, &shared, false);
                 // Keep the ceiling's keyspaces even if a live one was dropped.
                 job.spaces.clone_from(&spaces);
+                job.dictionaries.clone_from(&dictionaries);
             }
             for kept in kept {
                 // The flush began in the section the image was taken in, so
@@ -373,6 +406,8 @@ fn write_runs(
     previous: u64,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
+    let dicts_dir = dir.join(DICTS);
+    fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let runs_dir = dir.join(RUNS);
     fs::create_dir_all(&runs_dir).map_err(io_error(&runs_dir))?;
     let image_runs = || {
@@ -407,6 +442,8 @@ fn write_runs(
                 .keyspaces
                 .iter()
                 .map(|space| KeyspaceEntry {
+                    active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
+                    dictionaries: Vec::new(),
                     id: space.id,
                     name: space.name.to_string(),
                     depth: space.depth,
@@ -422,12 +459,42 @@ fn write_runs(
         files_deleted: 0,
         largest_run_bytes: 0,
     };
+    for (space, entry) in image.keyspaces.iter().zip(&mut written.manifest.keyspaces) {
+        let dictionaries: std::collections::BTreeMap<_, _> = space
+            .active_dictionary
+            .iter()
+            .chain(space.runs.iter().filter_map(|(_, _, r)| r.run.dictionary()))
+            .map(|d| (d.id, d))
+            .collect();
+        for dictionary in dictionaries.values() {
+            let bytes = dictionary_file(dictionary);
+            let path = dicts_dir.join(format!("{:016x}", dictionary.id));
+            if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+                written.bytes_reused += bytes.len() as u64;
+            } else {
+                let tmp = path.with_extension("tmp");
+                if tmp.exists() {
+                    fs::remove_file(&tmp).map_err(io_error(&tmp))?;
+                }
+                write_synced(&tmp, &bytes)?;
+                fs::rename(&tmp, &path).map_err(io_error(&path))?;
+                written.bytes += bytes.len() as u64;
+            }
+            entry.dictionaries.push(DictionaryEntry {
+                id: dictionary.id,
+                len: bytes.len() as u32,
+                sum: crc(&[&bytes]),
+            });
+        }
+    }
+    sync_dir(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let mut physical_sums = HashMap::new();
     for (keyspace, level, flush, published) in image_runs() {
         let run = &published.run;
         let len = (run.stored_len() + run.filter_bytes() + 4) as u64;
         if let Some(&sum) = physical_sums.get(&published.id) {
             written.manifest.runs.push(RunEntry {
+                dictionary: run.dictionary().map_or(0, |d| d.id),
                 id: published.id,
                 keyspace,
                 level,
@@ -497,6 +564,7 @@ fn write_runs(
         physical_sums.insert(published.id, sum);
         written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
         written.manifest.runs.push(RunEntry {
+            dictionary: run.dictionary().map_or(0, |d| d.id),
             id: published.id,
             keyspace,
             level,
@@ -642,6 +710,7 @@ impl Core {
         let (files_deleted, reclaimed, unreclaimed) =
             reclaim(dir, &found, &written.manifest, previous.as_ref());
         let _ = sync_dir(&dir.join(RUNS));
+        let _ = sync_dir(&dir.join(DICTS));
         let _ = sync_dir(dir);
         Ok(written.report(generation, files_deleted, reclaimed, unreclaimed))
     }

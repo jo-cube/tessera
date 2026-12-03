@@ -15,7 +15,7 @@ pub struct FlushReport {
     /// Stored bytes published.
     pub run_bytes: usize,
     /// Key filters and physical segment metadata held beside stored bytes.
-    /// Segment dictionaries are included in `run_bytes`.
+    /// Shared dictionary storage is counted at engine scope.
     pub held_bytes: usize,
     /// High-water bytes one flush run's filter construction held for key hashes,
     /// freed when that run finished. Aggregated flush reports retain the
@@ -65,10 +65,10 @@ pub struct EngineStats {
     pub frozen_tables: usize,
     /// Published runs.
     pub runs: usize,
-    /// Stored bytes of the published runs.
+    /// Published run bytes and distinct live keyspace dictionary bytes.
     pub run_bytes: usize,
     /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`. Dictionaries are stored inside the runs.
+    /// `run_bytes`, plus prepared tables and dictionaries pinned only by snapshots.
     pub held_bytes: usize,
     /// Unused 1 MiB chunks available for reuse by this engine.
     pub pool_reserve_bytes: usize,

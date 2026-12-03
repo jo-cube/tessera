@@ -26,12 +26,8 @@
 //!   would turn a lookup into a read of the whole block, so recovery
 //!   verifies it. A checksum shows bytes are unchanged. It cannot show that
 //!   whoever wrote them produced a valid run.
-//!   Segment dictionaries also carry a CRC-32, which only structural
-//!   validation verifies, once per dictionary. Reads trust the dictionaries
-//!   of built and validated runs like their structure, so damage to a
-//!   dictionary in memory after validation is not guaranteed to be reported:
-//!   it surfaces as a decode failure or a decoded-length mismatch where
-//!   Zstandard detects it, and otherwise as wrong records.
+//!   External trained dictionaries are verified once during recovery and
+//!   shared immutably by their runs, like validated run structure.
 //! - **Checked decoding** is what [`RunView`] reads do on every path: they are
 //!   panic free and report whatever malformed structure they touch, through
 //!   [`CorruptRun`], whether or not the run was validated. Memory corruption
@@ -47,27 +43,23 @@
 //! block length and dictionary always encode to the same bytes. A run
 //! contains no process pointers.
 //!
-//! Version 2 stores independently decodable split blocks followed by raw-content
-//! segment dictionaries, a segment table, the sparse block index, keys and footer.
+//! Version 3 stores independently decodable split blocks, the sparse block
+//! index, keys and footer. A run holds one external immutable dictionary.
 //!
 //! ```text
-//! frame := codec:u8 dictionary_ref:u24 decoded_len:u32 checksum:u32 stored
-//! segment := dictionary_offset:u64 dictionary_len:u32 dictionary_crc:u32
+//! frame := decoded_len_and_codec:u32 checksum:u32 stored
 //! entry := frame_offset:u32 key_end:u32
 //! index_key := shared_prefix:u16 suffix (length delimited by key_end)
 //! footer := index_offset:u64 record_count:u64 block_count:u32 min_key_len:u32
-//!           dictionaries_offset:u64 segment_count:u32 index_crc:u32
-//!           version:u32 magic:u32
+//!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
-//! Codec 0 is uncompressed and has reference 0. Codec 1 is Zstandard and
-//! uses magicless frames without a content size, checksum or dictionary ID, and
-//! references segment `dictionary_ref - 1`. The segment table immediately
-//! precedes the block index; dictionary regions tile the bytes between the
-//! frames and that table. Dictionaries contain at most 16 KiB of raw content.
-//! The frame CRC covers its first eight header bytes and stored payload.
-//! Validation checks every dictionary CRC before decoding any frame. No prepared
-//! dictionaries are held.
+//! The frame's low two bits are codec 0 (uncompressed) or 1 (Zstandard);
+//! its upper 30 bits hold the decoded length. Zstandard frames are magicless
+//! without content size, checksum or dictionary ID. Dictionary ID zero means
+//! no dictionary. The frame CRC covers its first four bytes and stored
+//! payload. The index CRC covers the dictionary ID followed by table and keys.
+//! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
 //! Each separator is at least its block maximum and below the next first key,
@@ -135,16 +127,23 @@ pub use reader::{Run, RunView};
 // Used beyond this module only by its tests.
 #[cfg(test)]
 pub use compact::{CONTEXT_ALLOWANCE, compact};
-pub(crate) use dictionary::SEGMENT_RAW_LEN;
+pub(crate) use dictionary::DICTIONARY_MULTIPLE;
+pub(crate) use dictionary::dictionary_size;
+pub(crate) use dictionary::{
+    DictionaryContext, DictionaryMemory, SEGMENT_RAW_LEN, SharedDictionary,
+};
+pub(crate) use dictionary::{
+    MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_MULTIPLE,
+};
 #[cfg(test)]
 pub use logical::RunSet;
 pub(crate) use reader::ReadWorkspace;
 #[cfg(test)]
 pub use reader::{KeyRange, RunCursor};
 
-/// Default stored target: amortize the mandatory 12-byte frame header and
+/// Default stored target: amortize the mandatory 8-byte frame header and
 /// 10-byte index entry below one fortieth of a block, rounded up to a power
-/// of two. Key suffixes and dictionary bytes are additional variable costs.
+/// of two. Key suffixes are additional variable costs; dictionaries are shared per keyspace.
 pub const TARGET_BLOCK_COMPRESSED: usize = 1024;
 /// Fixed raw target for uncompressed runs.
 pub const TARGET_BLOCK_LEN: usize = 16 << 10;
@@ -172,9 +171,8 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const TABLE_ENTRY_LEN: usize = 8;
-const SEGMENT_ENTRY_LEN: usize = 16;
 const FOOTER_LEN: usize = 48;
 
 /// Reads a little-endian `u32` from a fixed-size structure.
@@ -223,8 +221,6 @@ pub(crate) enum RunCorruption {
     /// A frame's stored bytes or header fields, or the dictionary's bytes, do
     /// not match their checksum.
     ChecksumMismatch,
-    /// A raw dictionary region or reference is invalid.
-    InvalidDictionary,
     /// A frame needs a dictionary and the run stores none.
     MissingDictionary,
     /// A frame's stored bytes do not decompress to its declared length.
@@ -252,7 +248,6 @@ impl fmt::Display for CorruptRun {
             RunCorruption::InvalidFrame => f.write_str("inconsistent frame header"),
             RunCorruption::UnsupportedCodec => f.write_str("unsupported codec"),
             RunCorruption::ChecksumMismatch => f.write_str("checksum mismatch"),
-            RunCorruption::InvalidDictionary => f.write_str("invalid dictionary"),
             RunCorruption::MissingDictionary => f.write_str("frame needs a missing dictionary"),
             RunCorruption::CorruptPayload => f.write_str("corrupt compressed payload"),
             RunCorruption::InvalidFilter => f.write_str("invalid persisted filter"),

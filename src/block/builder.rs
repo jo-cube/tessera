@@ -224,13 +224,6 @@ impl BlockBuilder {
         self.seal();
         self.sealed
     }
-    /// Appends the block and clears it, retaining build buffers.
-    #[cfg(test)]
-    pub(crate) fn flush_into(&mut self, out: &mut Vec<u8>) {
-        self.seal();
-        out.extend_from_slice(&self.sealed);
-        self.clear_sealed();
-    }
     /// Seals the open block, keeping its last key.
     pub(crate) fn seal(&mut self) {
         let s = self.shape;

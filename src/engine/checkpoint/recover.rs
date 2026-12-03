@@ -86,6 +86,7 @@ fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
 
 /// One recovered keyspace.
 struct LoadedKeyspace {
+    active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
     id: u32,
     name: String,
     depth: usize,
@@ -101,6 +102,7 @@ pub(super) struct Loaded {
     next_keyspace: u32,
     keyspaces: Vec<LoadedKeyspace>,
     pool: ChunkPool,
+    dictionary_memory: Arc<crate::run::DictionaryMemory>,
 }
 
 impl Loaded {
@@ -109,7 +111,8 @@ impl Loaded {
             let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
             ids.1 = ids.1.max(self.next_run_id);
         }
-        let core = Core::with_pool(options, self.pool);
+        let mut core = Core::with_pool(options, self.pool);
+        core.dictionary_memory = self.dictionary_memory;
         {
             core.writes.last_seq.store(self.ceiling, Ordering::Release);
             let mut parts = core.write_all_partitions();
@@ -133,11 +136,16 @@ impl Loaded {
                     options.level_ratio,
                     SessionRule::Unset,
                 );
+                space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
                 space.runs = keyspace
                     .runs
                     .iter()
                     .map(|(_, _, run)| Arc::clone(run))
                     .collect();
+                space.dictionaries.state.lock().unwrap().target =
+                    (space.runs.iter().map(|r| r.run.stored_len()).sum::<usize>()
+                        / crate::run::DICTIONARY_MULTIPLE)
+                        .clamp(crate::run::MIN_DICTIONARY, crate::run::MAX_DICTIONARY);
                 space.levels =
                     Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
                 space.directory = keyspace.directory;
@@ -249,6 +257,7 @@ fn read_run(
     dir: &Path,
     entry: &RunEntry,
     pool: &ChunkPool,
+    dictionaries: &HashMap<u64, Arc<crate::run::SharedDictionary>>,
 ) -> Result<(Run<Vec<u8>>, u64), OpenError> {
     let file = dir.join(RUNS).join(run_name(entry.id));
     let mut data = read_bounded(&file, entry.len)?;
@@ -272,8 +281,13 @@ fn read_run(
     }
     let filter = filter.to_vec();
     data.truncate(filter_at);
-    Run::recover_checkpoint_in(data, &filter, pool)
-        .map_err(|error| corrupt(&file, Damage::Run(error)))
+    Run::recover_with_dictionary(
+        data,
+        &filter,
+        pool,
+        dictionaries.get(&entry.dictionary).cloned(),
+    )
+    .map_err(|error| corrupt(&file, Damage::Run(error)))
 }
 
 fn validation_threads(options: &Options, cpus: usize) -> usize {
@@ -287,6 +301,21 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
+    let dictionary_memory = Arc::new(crate::run::DictionaryMemory::default());
+    let mut dictionaries = HashMap::new();
+    for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
+        if dictionaries.contains_key(&entry.id) {
+            return Err(corrupt(&manifest_path, Damage::Order));
+        }
+        let path = dir.join(DICTS).join(format!("{:016x}", entry.id));
+        let bytes = read_bounded(&path, entry.len as u64)?;
+        if bytes.len() != entry.len as usize || crc(&[&bytes]) != entry.sum {
+            return Err(corrupt(&path, Damage::Checksum));
+        }
+        let dictionary = recover_dictionary(&bytes, entry.id, dictionary_memory.clone())
+            .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
+        dictionaries.insert(entry.id, dictionary);
+    }
     let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
@@ -302,14 +331,17 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     for entries in manifest.runs.chunks(threads) {
         let batch = if entries.len() == 1 {
             let entry = &entries[0];
-            vec![seen.insert(entry.id).then(|| read_run(dir, entry, &pool))]
+            vec![
+                seen.insert(entry.id)
+                    .then(|| read_run(dir, entry, &pool, &dictionaries)),
+            ]
         } else {
             std::thread::scope(|scope| -> Result<Vec<_>, OpenError> {
                 let mut handles = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let handle = if seen.insert(entry.id) {
                         Some(spawn_validator(scope, &manifest_path, || {
-                            read_run(dir, entry, &pool)
+                            read_run(dir, entry, &pool, &dictionaries)
                         })?)
                     } else {
                         None
@@ -405,6 +437,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         let directory = Arc::new(RunDirectory::build(&published));
         validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
         keyspaces.push(LoadedKeyspace {
+            active_dictionary: dictionaries.get(&keyspace.active_dictionary).cloned(),
             id: keyspace.id,
             name: keyspace.name,
             depth: keyspace.depth,
@@ -418,6 +451,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         next_run_id: manifest.next_run_id,
         next_keyspace: manifest.next_keyspace,
         keyspaces,
+        dictionary_memory,
         pool,
     })
 }

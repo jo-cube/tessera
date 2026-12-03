@@ -109,7 +109,7 @@ fn reseal_run(bytes: &mut [u8], original: &[u8]) {
     let footer = original.len() - 48;
     let u32_at = |at| u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
     let u64_at = |at| u64::from_le_bytes(original[at..at + 8].try_into().unwrap()) as usize;
-    let (table, frames_end, segments) = (u64_at(footer), u64_at(footer + 24), u32_at(footer + 32));
+    let (table, frames_end, segments) = (u64_at(footer), u64_at(footer), 0);
     let count = u32_at(footer + 16);
     for i in 0..count {
         let start = u32_at(table + i * 8);
@@ -118,8 +118,8 @@ fn reseal_run(bytes: &mut [u8], original: &[u8]) {
         } else {
             u32_at(table + (i + 1) * 8)
         };
-        let sum = crc(&[&bytes[start..start + 8], &bytes[start + 12..end]]);
-        bytes[start + 8..start + 12].copy_from_slice(&sum.to_le_bytes());
+        let sum = crc(&[&bytes[start..start + 4], &bytes[start + 8..end]]);
+        bytes[start + 4..start + 8].copy_from_slice(&sum.to_le_bytes());
     }
     for i in 0..segments {
         let at = table - segments * 16 + i * 16;
@@ -127,7 +127,7 @@ fn reseal_run(bytes: &mut [u8], original: &[u8]) {
         let sum = crc(&[&bytes[start..start + len]]);
         bytes[at + 12..at + 16].copy_from_slice(&sum.to_le_bytes());
     }
-    let sum = crc(&[&bytes[table..footer]]);
+    let sum = crc(&[&bytes[footer + 24..footer + 32], &bytes[table..footer]]);
     bytes[footer + 36..footer + 40].copy_from_slice(&sum.to_le_bytes());
 }
 
@@ -459,7 +459,7 @@ fn recovery_rejects_each_damaged_keyspace_table() {
 fn recovery_names_an_unsupported_manifest_version() {
     let scratch = Scratch::new("manifest-version");
     let manifest = keyspace_checkpoint(&scratch);
-    for version in [0, 2, 5, u32::MAX] {
+    for version in [0, 1, 5, u32::MAX] {
         let mut bytes = manifest.encode().unwrap();
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
         reseal(&mut bytes);

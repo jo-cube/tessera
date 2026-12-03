@@ -176,8 +176,9 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   starts after they return (a checkpoint already past its rotation keeps the
   catalog at its cut).
 - **Overhead:** each keyspace owns its own levels and runs, so a flush touching
-  *k* keyspaces publishes at least *k* runs (each with index, filter and
-  dictionaries). Prefer key prefixes over thousands of tiny keyspaces.
+  *k* keyspaces publishes at least *k* runs (each with index and filter).
+  Useful trained dictionaries are shared across each keyspace's runs; see
+  [dictionary lifetime](../ARCHITECTURE.md#runs). Prefer key prefixes over thousands of tiny keyspaces.
 
 ### Memory and admission
 
@@ -193,7 +194,9 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
   (`Stats::snapshot_bytes`);
 - the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
 - estimates of in-flight flush, ingest and compaction builds;
-- record-cache entries, if enabled.
+- record-cache entries, if enabled;
+- shared dictionary bytes and prepared tables, including retired dictionaries
+  retained by snapshots, and in-flight training workspace.
 
 **Admission thresholds:**
 
@@ -286,10 +289,12 @@ dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
   runs/<32 hex digits>         immutable run image + Bloom words + CRC-32
-  ckpt-<20 digits>/MANIFEST    keyspaces, runs by keyspace/level, metadata
+  dicts/<16 hex digits>        immutable trained dictionary + CRC-32
+  ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, runs by level, metadata
 ```
 
-All three files use **format version 1**; an incompatible manifest fails with
+The accepted [format versions](../ARCHITECTURE.md#checkpoints) are explicit;
+an incompatible manifest fails with
 `"unsupported manifest version N"`. See
 [Versioning and compatibility](releases.md#versioning-and-compatibility).
 Durability requires a local POSIX filesystem with working file/directory

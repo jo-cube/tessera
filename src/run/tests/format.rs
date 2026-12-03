@@ -24,7 +24,7 @@ const COMPRESSED: [Codec; 1] = [Codec::Zstd];
 const RECORD_BOUND: usize = 200_000;
 /// Bounds retained bytes too, since values can be megabytes long.
 const RETAINED_BOUND: usize = 512 << 20;
-const HEADER: usize = 12;
+const HEADER: usize = 8;
 const ENTRY: usize = 8;
 const FOOTER: usize = 48;
 
@@ -139,7 +139,7 @@ fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
             let end = if i + 1 < l.block_count {
                 u32_at(bytes, l.table + (i + 1) * ENTRY) as usize
             } else {
-                u64_at(bytes, l.footer + 24) as usize
+                l.table
             };
             (start, end)
         })
@@ -148,7 +148,7 @@ fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
 
 fn checksum(header: &[u8], stored: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&header[..8]);
+    hasher.update(&header[..4]);
     hasher.update(stored);
     hasher.finalize()
 }
@@ -158,7 +158,7 @@ fn checksum(header: &[u8], stored: &[u8]) -> u32 {
 fn reseal(bytes: &mut [u8]) {
     for (start, end) in frame_ranges(bytes) {
         let sum = checksum(&bytes[start..start + HEADER], &bytes[start + HEADER..end]);
-        put_u32(bytes, start + 8, sum);
+        put_u32(bytes, start + 4, sum);
     }
 }
 
@@ -166,7 +166,8 @@ fn reseal_index(bytes: &mut [u8]) {
     let footer = bytes.len() - FOOTER;
     let start = u64_at(bytes, footer) as usize;
     if start <= footer {
-        let sum = crc32fast::hash(&bytes[start..footer]);
+        let sum =
+            crc32fast::hash(&[&bytes[footer + 24..footer + 32], &bytes[start..footer]].concat());
         put_u32(bytes, footer + 36, sum);
     }
 }
@@ -198,8 +199,8 @@ fn compress(codec: Codec, block: &[u8]) -> Vec<u8> {
 }
 fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     let stored = &frame[HEADER..];
-    let mut out = vec![0; u32_at(frame, 4) as usize];
-    match frame[0] {
+    let mut out = vec![0; (u32_at(frame, 0) >> 2) as usize];
+    match frame[0] & 3 {
         0 => out.copy_from_slice(stored),
         1 => {
             let mut ctx = zstd_safe::DCtx::create();
@@ -214,16 +215,8 @@ fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     }
     out
 }
-fn dictionary_of<'a>(bytes: &'a [u8], frame: &[u8]) -> &'a [u8] {
-    if frame[0] == 0 {
-        return &[];
-    }
-    let footer = bytes.len() - FOOTER;
-    let segments = u64_at(bytes, footer) as usize - u32_at(bytes, footer + 32) as usize * 16;
-    let reference = u32::from_le_bytes([frame[1], frame[2], frame[3], 0]) as usize;
-    let entry = segments + (reference - 1) * 16;
-    let start = u64_at(bytes, entry) as usize;
-    &bytes[start..start + u32_at(bytes, entry + 8) as usize]
+fn dictionary_of<'a>(_bytes: &'a [u8], _frame: &[u8]) -> &'a [u8] {
+    &[]
 }
 
 /// Returns each decoded block's bytes.
@@ -342,8 +335,7 @@ fn assemble_frames_with_min(
     let mut keys = min_key.to_vec();
     for (at, ((codec, decoded_len, stored), key)) in frames.iter().zip(last_keys).enumerate() {
         table.extend_from_slice(&(run.len() as u32).to_le_bytes());
-        let mut header = vec![*codec, u8::from(*codec == 1), 0, 0];
-        header.extend_from_slice(&decoded_len.to_le_bytes());
+        let header = ((decoded_len << 2) | u32::from(*codec)).to_le_bytes();
         let sum = checksum(&header, stored);
         run.extend_from_slice(&header);
         run.extend_from_slice(&sum.to_le_bytes());
@@ -362,14 +354,6 @@ fn assemble_frames_with_min(
         keys.extend_from_slice(&key[shared..]);
         table.extend_from_slice(&(keys.len() as u32).to_le_bytes());
     }
-    let dictionaries_offset = run.len() as u64;
-    let has_dictionary = frames.iter().any(|f| f.0 == 1);
-    if has_dictionary {
-        run.push(0);
-        run.extend_from_slice(&dictionaries_offset.to_le_bytes());
-        run.extend_from_slice(&1u32.to_le_bytes());
-        run.extend_from_slice(&crc32fast::hash(&[0]).to_le_bytes());
-    }
     let index_offset = run.len() as u64;
     run.extend_from_slice(&table);
     run.extend_from_slice(&keys);
@@ -377,10 +361,10 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&record_count.to_le_bytes());
     run.extend_from_slice(&(frames.len() as u32).to_le_bytes());
     run.extend_from_slice(&(min_key.len() as u32).to_le_bytes());
-    run.extend_from_slice(&dictionaries_offset.to_le_bytes());
-    run.extend_from_slice(&u32::from(has_dictionary).to_le_bytes());
+    run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&2u32.to_le_bytes());
+    run.extend_from_slice(&0u32.to_le_bytes());
+    run.extend_from_slice(&3u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -465,8 +449,8 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
     let block1: &[u8] = &[
         6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, b'b',
     ];
-    let header0 = [0, 0, 0, 0, 27, 0, 0, 0];
-    let header1 = [0, 0, 0, 0, 26, 0, 0, 0];
+    let header0 = [108, 0, 0, 0];
+    let header1 = [104, 0, 0, 0];
 
     #[rustfmt::skip]
     let expected: Vec<u8> = [
@@ -479,19 +463,19 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         block1,
         // table: frame_offset, key_end
         &[0, 0, 0, 0, 4, 0, 0, 0],
-        &[39, 0, 0, 0, 7, 0, 0, 0],
+        &[35, 0, 0, 0, 7, 0, 0, 0],
         // key area: the minimum key, then each block's last key
         b"a\0\0a\0\0b",
         // footer: index_offset, record_count, block_count, min_key_len,
     // dictionaries_offset, segment_count, index_crc, version, magic
-        &[77, 0, 0, 0, 0, 0, 0, 0],
+        &[69, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0],
         &[1, 0, 0, 0],
-        &[77, 0, 0, 0, 0, 0, 0, 0],
+        &[0; 8],
         &[0; 4],
-        &crc32fast::hash(&[&[0,0,0,0,4,0,0,0][..], &[39,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[2, 0, 0, 0],
+        &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
+        &[3, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -1209,7 +1193,7 @@ fn malformed_structures_are_rejected() {
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
         ("previous version", |b, l| put_u32(b, l.footer + 40, 1), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 3), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 4), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -1256,31 +1240,33 @@ type HeaderMutation = fn(&mut Vec<u8>);
 fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
     use RunCorruption::*;
 
-    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 5] = [
-        ("unknown codec", |b| b[0] = 4, [UnsupportedCodec; 2]),
+    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 4] = [
         (
-            "dictionary reference",
-            |b| b[2] = 1,
-            [InvalidFrame, MissingDictionary],
+            "unknown codec",
+            |b| b[0] = (b[0] & !3) | 3,
+            [UnsupportedCodec; 2],
         ),
         (
             "decoded length over the limit",
-            |b| put_u32(b, 4, MAX_BLOCK_LEN as u32 + 1),
+            |b| {
+                let flags = u32_at(b, 0) & 3;
+                put_u32(b, 0, ((MAX_BLOCK_LEN as u32 + 1) << 2) | flags);
+            },
             [InvalidFrame; 2],
         ),
         (
             "decoded length one too long",
             |b| {
-                let n = u32_at(b, 4);
-                put_u32(b, 4, n + 1);
+                let n = u32_at(b, 0);
+                put_u32(b, 0, n + 4);
             },
             [InvalidFrame, CorruptPayload],
         ),
         (
             "decoded length one too short",
             |b| {
-                let n = u32_at(b, 4);
-                put_u32(b, 4, n - 1);
+                let n = u32_at(b, 0);
+                put_u32(b, 0, n - 4);
             },
             [InvalidFrame, CorruptPayload],
         ),
@@ -1707,7 +1693,7 @@ fn the_default_builder_uses_adaptive_zstandard_blocks() {
         builder.add(key, *seq, as_value(value)).unwrap();
     }
     let run = builder.finish();
-    assert_eq!(run.as_bytes()[0], codec_byte(Codec::Zstd));
+    assert_eq!(run.as_bytes()[0] & 3, codec_byte(Codec::Zstd));
     let mut explicit = RunBuilder::new(Codec::Zstd);
     for (key, seq, value) in &records {
         explicit.add(key, *seq, as_value(value)).unwrap();

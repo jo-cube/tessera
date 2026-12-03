@@ -1204,7 +1204,11 @@ fn split_flush(tables: &[&FrozenMemtable], target: usize, cuts: &FlushCuts) -> V
         target,
         Codec::None.into(),
         TARGET_BLOCK_LEN,
-        &[FlushSpace { prefix: &[], cuts }],
+        &[FlushSpace {
+            dictionaries: None,
+            prefix: &[],
+            cuts,
+        }],
         &crate::chunk::ChunkPool::new(0),
     );
     let runs = spaces.pop().unwrap().runs;
@@ -1383,10 +1387,12 @@ fn a_flush_splits_spaces_strips_prefixes_and_leaves_out_the_rest() {
     let cuts = FlushCuts::default();
     let spaces = [
         FlushSpace {
+            dictionaries: None,
             prefix: b"\x01",
             cuts: &cuts,
         },
         FlushSpace {
+            dictionaries: None,
             prefix: b"\x03",
             cuts: &cuts,
         },

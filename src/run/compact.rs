@@ -43,8 +43,7 @@ pub struct CompactLimits {
     /// key filter and no cuts beside the target length, a block whose
     /// records all have sequence 0 and a value, and whose key range holds no
     /// other input's record, is copied into the output with its compressed bytes unchanged. An input
-    /// segment where at least half the blocks are expected to be copied
-    /// gives the output a segment that inherits its dictionary.
+    /// frame must use the output run's captured immutable dictionary ID.
     pub copy_forward: bool,
 }
 
@@ -175,8 +174,7 @@ impl<'f> Eraser<'f> {
 pub const CONTEXT_ALLOWANCE: usize = 2 << 20;
 
 /// Upper estimate beside the output: a block and context per input, plus
-/// segment and block buffers, a compression context and one prepared segment
-/// dictionary for the builder.
+/// raw buffers, a compression context and independent probe scratch.
 /// Reads the largest block lengths recorded for built and validated runs, and
 /// otherwise checks frame headers without decoding. Existing retained
 /// workspace capacity is excluded.
@@ -218,7 +216,6 @@ fn workspace_for_segment(
         .saturating_add(crate::block::BlockBuilder::metadata_allowance(
             super::RAW_BLOCK_CAP,
         ))
-        .saturating_add(super::dictionary::DICTIONARY_LEN + super::dictionary::SAMPLE_LEN)
 }
 
 /// Where a compaction's output runs end, beside the target length.
@@ -228,6 +225,7 @@ fn workspace_for_segment(
 /// is never written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputCuts {
+    pub(crate) dictionaries: Option<Arc<super::dictionary::DictionaryContext>>,
     /// Keys, ascending, at which a new output run starts: the first record
     /// whose key is at least a cut starts a new run unless the run being
     /// built is empty.
@@ -291,7 +289,7 @@ pub(crate) struct CopyStats {
     pub(crate) blocks: u64,
     pub(crate) raw: u64,
     pub(crate) stored: u64,
-    /// Input segments judged, and those given an inherited output segment.
+    /// Input run scopes judged, and those compatible with output copying.
     pub(crate) segments: u64,
     pub(crate) inherited: u64,
 }
@@ -809,6 +807,7 @@ fn compact_range_checked<'a>(
     let mut forward = Forward {
         end: range.end,
         judged: None,
+        copied_scope: false,
         stats: CopyStats::default(),
         last_key: Vec::new(),
     };
@@ -918,12 +917,12 @@ impl From<CorruptRun> for Halt {
     }
 }
 
-/// Decides which input blocks a merge copies forward, segment by segment.
+/// Copies settled, untouched blocks with the output dictionary's identity.
 struct Forward<'e> {
     end: Option<&'e [u8]>,
-    /// The input segment judged last: its input, dictionary reference and
-    /// the block after its last.
-    judged: Option<(usize, u32, usize)>,
+    /// The input scope visited last, for diagnostic counts.
+    judged: Option<usize>,
+    copied_scope: bool,
     stats: CopyStats,
     last_key: Vec<u8>,
 }
@@ -933,12 +932,8 @@ impl Forward<'_> {
     /// decoding it, to the output. Returns its record count if it was
     /// copied, or 0 if it must be decoded.
     ///
-    /// Reaching a new input segment ends any inherited output segment and
-    /// judges the new one: if at least half of its remaining blocks are
-    /// expected to be copied, the output starts a segment with its
-    /// dictionary. The output copies the block if its input segment is the
-    /// inherited one, the block is settled and `clear`, and it lies below
-    /// the builder's range.
+    /// Compatibility is checked for every output builder, so a new run may
+    /// capture a newly active dictionary while older input runs remain valid.
     fn offer(
         &mut self,
         inputs: &[RunView<'_>],
@@ -953,26 +948,13 @@ impl Forward<'_> {
         if frame.codec != Codec::Zstd {
             return Ok(0);
         }
-        let reference = frame.dictionary_ref;
-        let judged = self
-            .judged
-            .is_some_and(|(i, r, end)| i == input && r == reference && block < end);
-        if !judged {
-            output.end_inherited().map_err(|()| Halt::Refused)?;
-            let segment = InputSegment::from(view, block, reference)?;
-            self.judged = Some((input, reference, segment.end));
+        if self.judged != Some(input) {
+            self.judged = Some(input);
+            self.copied_scope = false;
             self.stats.segments += 1;
-            if segment.worth_inheriting(inputs, input, block)? {
-                let dictionary = view.inherited_dictionary(reference)?;
-                let last = view.last_key(segment.end - 1)?.to_vec();
-                output
-                    .begin_inherited(dictionary, segment.raw, segment.stored, last)
-                    .map_err(|()| Halt::Refused)?;
-                self.stats.inherited += u64::from(output.inheriting());
-            }
         }
         let records = view.settled_records(block);
-        if !clear || records == 0 || !output.inheriting() {
+        if !clear || records == 0 {
             return Ok(0);
         }
         let last = view.last_key(block)?;
@@ -984,81 +966,12 @@ impl Forward<'_> {
         if !output.copy(&frame, &self.last_key, records, first)? {
             return Ok(0);
         }
+        self.stats.inherited += u64::from(!self.copied_scope);
+        self.copied_scope = true;
         self.stats.blocks += 1;
         self.stats.raw += frame.decoded_len as u64;
         self.stats.stored += view.block_bytes(block) as u64;
         Ok(records)
-    }
-}
-
-/// The blocks of one input segment from the block a merge reached.
-struct InputSegment {
-    /// The block after the segment's last.
-    end: usize,
-    /// Their decoded and stored payload bytes, and the settled ones.
-    raw: usize,
-    stored: usize,
-    settled: usize,
-}
-
-impl InputSegment {
-    /// Reads the frame headers from `block` while they reference `reference`.
-    fn from(view: RunView<'_>, block: usize, reference: u32) -> Result<Self, CorruptRun> {
-        let mut segment = Self {
-            end: block,
-            raw: 0,
-            stored: 0,
-            settled: 0,
-        };
-        while segment.end < view.block_count() {
-            let frame = view.frame(segment.end)?;
-            if frame.codec != Codec::Zstd || frame.dictionary_ref != reference {
-                break;
-            }
-            segment.raw += frame.decoded_len;
-            segment.stored += frame.stored.len();
-            segment.settled += usize::from(view.settled_records(segment.end) > 0);
-            segment.end += 1;
-        }
-        Ok(segment)
-    }
-
-    /// Whether at least half of the blocks from `block` are expected to be
-    /// copied: the settled ones, less one per record the other inputs are
-    /// estimated to hold within the segment's key range, from their indexes.
-    fn worth_inheriting(
-        &self,
-        inputs: &[RunView<'_>],
-        input: usize,
-        block: usize,
-    ) -> Result<bool, CorruptRun> {
-        let blocks = self.end - block;
-        if 2 * self.settled < blocks {
-            return Ok(false);
-        }
-        let view = inputs[input];
-        let low = block.checked_sub(1).map(|b| view.last_key(b)).transpose()?;
-        let low = low.map(|key| key.to_vec());
-        let high = view.last_key(self.end - 1)?.to_vec();
-        let mut touched = 0usize;
-        for (at, other) in inputs.iter().enumerate() {
-            if at == input || other.block_count() == 0 {
-                continue;
-            }
-            let Some(range) = other.key_range()? else {
-                continue;
-            };
-            if range.min > high.as_slice() || low.as_deref().is_some_and(|low| range.max <= low) {
-                continue;
-            }
-            let first = other
-                .locate(low.as_deref().unwrap_or(range.min))?
-                .unwrap_or(other.block_count() - 1);
-            let last = other.locate(&high)?.unwrap_or(other.block_count() - 1);
-            let per_block = other.len().div_ceil(other.block_count());
-            touched = touched.saturating_add((last.saturating_sub(first) + 1) * per_block);
-        }
-        Ok(2 * self.settled.saturating_sub(touched) >= blocks)
     }
 }
 
@@ -1084,10 +997,6 @@ struct Output<'c> {
     bytes: usize,
     held_bytes: usize,
     budget: Option<Arc<OutputBudget>>,
-    /// While the open builder's segment inherits an input segment's
-    /// dictionary, that segment's last key. Runs then end only once a
-    /// record passes it.
-    inherited_last: Option<Vec<u8>>,
 }
 
 impl<'c> Output<'c> {
@@ -1121,7 +1030,6 @@ impl<'c> Output<'c> {
             bytes: 0,
             held_bytes: 0,
             budget,
-            inherited_last: None,
         }
     }
 
@@ -1131,14 +1039,6 @@ impl<'c> Output<'c> {
     /// that a record longer than the target is a run of its own and every
     /// run has a record.
     fn add(&mut self, record: Record<'_>) -> Result<(), ()> {
-        if self
-            .inherited_last
-            .as_ref()
-            .is_some_and(|last| record.key > last.as_slice())
-        {
-            self.end_inherited()?;
-        }
-        let inherited = self.inherited_last.is_some();
         let len = super::input_len(record.key, record.value);
         let mut cut = false;
         while let Some(at) = self.cuts.at.get(self.next_cut)
@@ -1154,7 +1054,6 @@ impl<'c> Output<'c> {
             self.overlapped += 1;
         }
         let over = !self.cuts.single
-            && !inherited
             && ((!self.cuts.overlapped.is_empty() && self.overlapped > self.cuts.max_overlapped)
                 || self.input + len > self.limits.target_run_len);
         if self.builder.is_some() && !self.cuts.single && (cut || over) {
@@ -1172,12 +1071,8 @@ impl<'c> Output<'c> {
         if builder.output_refused() {
             return Err(());
         }
-        // The builder ends an inherited segment that reaches its limit.
-        if inherited && !builder.inheriting() {
-            self.inherited_last = None;
-        }
         self.input += len;
-        if self.inherited_last.is_none() && self.input >= self.limits.target_run_len {
+        if self.input >= self.limits.target_run_len {
             self.finish_run()?;
         }
         Ok(())
@@ -1191,6 +1086,9 @@ impl<'c> Output<'c> {
                 self.limits.target_block_compressed,
                 &self.pool,
             );
+            if let Some(context) = &self.cuts.dictionaries {
+                builder.set_context(context);
+            }
             builder.limit_segment_len(self.segment_len);
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
@@ -1204,50 +1102,8 @@ impl<'c> Output<'c> {
         })
     }
 
-    fn inheriting(&self) -> bool {
-        self.inherited_last.is_some()
-    }
-
-    /// Ends the open segment and starts one inheriting `dictionary`, for an
-    /// input segment of `raw` decoded and `stored` payload bytes whose last
-    /// key is `last`.
-    fn begin_inherited(
-        &mut self,
-        dictionary: &[u8],
-        raw: usize,
-        stored: usize,
-        last: Vec<u8>,
-    ) -> Result<(), ()> {
-        let builder = self.builder();
-        builder.begin_inherited(dictionary, raw, stored);
-        if builder.output_refused() {
-            return Err(());
-        }
-        if builder.inheriting() {
-            self.inherited_last = Some(last);
-        }
-        Ok(())
-    }
-
-    /// Ends an inherited segment, then the run if it has reached its target.
-    fn end_inherited(&mut self) -> Result<(), ()> {
-        if self.inherited_last.take().is_none() {
-            return Ok(());
-        }
-        if let Some(builder) = &mut self.builder {
-            builder.end_inherited();
-            if builder.output_refused() {
-                return Err(());
-            }
-        }
-        if !self.cuts.single && self.input >= self.limits.target_run_len {
-            self.finish_run()?;
-        }
-        Ok(())
-    }
-
-    /// Copies a settled input frame into the inherited segment. Returns
-    /// whether it was copied.
+    /// Copies a compatible frame without extending a run beyond its target
+    /// by more than a single frame. Returns whether the frame was copied.
     fn copy(
         &mut self,
         frame: &Frame<'_>,
@@ -1255,28 +1111,31 @@ impl<'c> Output<'c> {
         records: usize,
         first: Option<&[u8]>,
     ) -> Result<bool, Halt> {
-        let Some(builder) = self.builder.as_mut() else {
+        if !self.builder().copy_compatible(frame) {
             return Ok(false);
-        };
+        }
+        let input = frame
+            .decoded_len
+            .saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
+        if self.input != 0 && self.input.saturating_add(input) > self.limits.target_run_len {
+            self.finish_run().map_err(|()| Halt::Refused)?;
+        }
+        let builder = self.builder();
         let copied = builder.copy_frame(frame, last, records, first)?;
         if builder.output_refused() {
             return Err(Halt::Refused);
         }
-        if !builder.inheriting() {
-            self.inherited_last = None;
-        }
         if copied {
-            self.input = self
-                .input
-                .saturating_add(frame.decoded_len + records * RECORD_INPUT_OVERHEAD);
+            self.input = self.input.saturating_add(input);
+            if self.input >= self.limits.target_run_len {
+                self.finish_run().map_err(|()| Halt::Refused)?;
+            }
         }
         Ok(copied)
     }
 
     fn finish_run(&mut self) -> Result<(), ()> {
-        self.inherited_last = None;
-        // A builder opened for an inherited segment may have received no
-        // record, if the merge dropped every one it read.
+        // A declined copy may have opened a builder without adding a record.
         let Some(builder) = self.builder.take().filter(RunBuilder::has_records) else {
             return Ok(());
         };

@@ -1,0 +1,210 @@
+use super::*;
+use crate::test_support::Scratch;
+
+fn manual() -> Options {
+    Options {
+        background_compaction: None,
+        ..Options::default()
+    }
+}
+
+fn value(i: u32, seed: u32, noise: bool) -> Vec<u8> {
+    let mut random = crate::test_support::Rng(u64::from(i) + (u64::from(seed) << 32));
+    if noise {
+        return (0..512).map(|_| random.next() as u8).collect();
+    }
+    let mut out = format!("{{\"schema\":{seed},\"id\":{i},");
+    for field in 0..24 {
+        out.push_str(&format!(
+            "\"field-{field}\":\"vocabulary-{seed}-{:04}-shared-content\",",
+            random.next() % 2048
+        ));
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+fn fill(engine: &Engine, space: &Keyspace, seed: u32, noise: bool) {
+    let mut batch = WriteBatch::new();
+    for i in 0..6000u32 {
+        batch.put(space, &i.to_be_bytes(), &value(i, seed, noise));
+    }
+    engine.ingest_sorted(&batch).unwrap();
+}
+
+fn context_of(engine: &Engine, space: &Keyspace) -> Arc<DictionaryContext> {
+    engine.core.read_shared().keyspaces[&space.id()]
+        .dictionaries
+        .clone()
+}
+
+fn compact(engine: &Engine) {
+    let policy = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+    let mut workspace = MergeWorkspace::new();
+    while engine
+        .core
+        .compact(policy, &mut workspace)
+        .unwrap()
+        .is_some()
+    {}
+}
+
+#[test]
+fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let data = engine.keyspace("data").unwrap();
+    let noise = engine.keyspace("noise").unwrap();
+    let small = engine.keyspace("small").unwrap();
+    small.put(b"key", b"value").unwrap();
+    engine.flush().unwrap();
+    assert!(!engine.core.train_dictionary().unwrap());
+    fill(&engine, &data, 1, false);
+    assert!(engine.core.train_dictionary().unwrap());
+    assert!(context_of(&engine, &data).active().is_some());
+    fill(&engine, &noise, 2, true);
+    assert!(engine.core.train_dictionary().unwrap());
+    assert!(context_of(&engine, &noise).active().is_none());
+    assert!(context_of(&engine, &small).active().is_none());
+    assert!(
+        !engine.core.train_dictionary().unwrap(),
+        "rejections wait for another byte window"
+    );
+}
+
+#[test]
+fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
+    let scratch = Scratch::new("shared-dictionaries");
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("data").unwrap();
+    fill(&engine, &space, 1, false);
+    engine.core.train_dictionary().unwrap();
+    let context = context_of(&engine, &space);
+    let first = context.active().expect("adopted dictionary");
+    // A normal flush captures the active immutable dictionary.
+    space.put(b"z", b"first generation").unwrap();
+    engine.flush().unwrap();
+    assert!(
+        engine.core.read_shared().keyspaces[&space.id()]
+            .runs
+            .iter()
+            .any(|r| r.run.dictionary().is_some_and(|d| d.id == first.id))
+    );
+    let snapshot = engine.snapshot();
+    let weak = Arc::downgrade(&first);
+    // New encodes advance the cooldown while a new schema expands stored data.
+    fill(&engine, &space, 200, false);
+    // Growth is also a legitimate retraining signal after several encodes.
+    for _ in 0..6 {
+        fill(&engine, &space, 200, false);
+    }
+    engine.core.train_dictionary().unwrap();
+    let second = context.active().expect("replacement dictionary");
+    assert_ne!(first.id, second.id);
+    space.put(b"zz", b"second generation").unwrap();
+    engine.flush().unwrap();
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let reopened = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = reopened.keyspace("data").unwrap();
+    assert_eq!(recovered.get(b"z").unwrap().unwrap(), b"first generation");
+    assert_eq!(recovered.get(b"zz").unwrap().unwrap(), b"second generation");
+    assert_eq!(
+        context_of(&reopened, &recovered).active().unwrap().id,
+        second.id
+    );
+    drop(reopened);
+    compact(&engine);
+    drop(first);
+    assert!(
+        weak.upgrade().is_some(),
+        "snapshot pins the earlier generation"
+    );
+    assert_eq!(
+        snapshot.reader().get(&space, b"z").unwrap().unwrap(),
+        b"first generation"
+    );
+    drop(snapshot);
+    assert!(
+        weak.upgrade().is_none(),
+        "the last snapshot releases the retired dictionary"
+    );
+    // Dropping the keyspace releases its remaining runs and active pointer.
+    engine.drop_keyspace("data").unwrap();
+    drop(context);
+    drop(second);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
+    use std::sync::mpsc::sync_channel;
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("doomed").unwrap();
+    fill(&engine, &space, 3, false);
+    let context = context_of(&engine, &space);
+    let (entered, ready) = sync_channel(0);
+    let (release, resume) = sync_channel(0);
+    let resume = Mutex::new(resume);
+    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        resume.lock().unwrap().recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| engine.core.train_dictionary().unwrap());
+        ready.recv().unwrap();
+        assert!(context.state.lock().unwrap().training);
+        engine.drop_keyspace("doomed").unwrap();
+        let recreated = engine.keyspace("doomed").unwrap();
+        recreated.put(b"key", b"new keyspace").unwrap();
+        release.send(()).unwrap();
+        assert!(task.join().unwrap());
+        assert!(context_of(&engine, &recreated).active().is_none());
+    });
+    assert!(!context.state.lock().unwrap().training);
+    assert!(context.active().is_none());
+}
+
+#[test]
+fn recovery_rejects_dictionary_file_corruption() {
+    let scratch = Scratch::new("dictionary-corruption");
+    let engine = Engine::in_memory(manual()).unwrap();
+    fill(&engine, &engine.ks(), 4, false);
+    engine.core.train_dictionary().unwrap();
+    let dictionary = context_of(&engine, &engine.ks())
+        .active()
+        .expect("adopted dictionary");
+    engine.ks().put(b"z", b"uses dictionary").unwrap();
+    engine.flush().unwrap();
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let path = scratch
+        .0
+        .join("dicts")
+        .join(format!("{:016x}", dictionary.id));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[24] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        Engine::open(&scratch.0, manual()).unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+}
+
+#[test]
+fn rejected_stationary_data_waits_for_growth_or_a_ratio_change() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    fill(&engine, &engine.ks(), 2, true);
+    assert!(engine.core.train_dictionary().unwrap());
+    let context = context_of(&engine, &engine.ks());
+    assert!(context.active().is_none());
+    for _ in 0..12 {
+        fill(&engine, &engine.ks(), 2, true);
+    }
+    compact(&engine);
+    assert!(context.observation().raw > 32 << 20);
+    assert!(
+        !engine.core.train_dictionary().unwrap(),
+        "a byte cooldown alone cannot justify training unchanged data again"
+    );
+}
