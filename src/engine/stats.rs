@@ -129,10 +129,10 @@ pub struct KeyspaceDetail {
     pub name: String,
     /// Published runs.
     pub runs: usize,
-    /// Stored bytes of its runs.
+    /// Stored run bytes and distinct live dictionary bytes of this keyspace.
     pub run_bytes: usize,
     /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`.
+    /// `run_bytes`. Prepared dictionary tables are charged at engine scope.
     pub held_bytes: usize,
     /// Bloom filter payload bytes of its runs.
     pub filter_bytes: usize,

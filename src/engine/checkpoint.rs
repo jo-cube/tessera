@@ -127,15 +127,15 @@ pub struct CheckpointReport {
     pub records: u64,
     /// Total referenced run files.
     pub runs: usize,
-    /// New run-file and manifest bytes, excluding CURRENT.
+    /// New run-file, dictionary-file and manifest bytes, excluding CURRENT.
     pub bytes_written: u64,
-    /// Existing run-file bytes skipped, including filters.
+    /// Existing run-file and dictionary-file bytes skipped, including filters.
     pub bytes_reused: u64,
     /// New run files written.
     pub runs_written: usize,
     /// Existing run files skipped.
     pub runs_reused: usize,
-    /// Obsolete run files (including interrupted temporary files) deleted.
+    /// Obsolete run and dictionary files (including temporary files) deleted.
     pub files_deleted: usize,
     /// Largest referenced run file, including its filter.
     pub largest_run_bytes: usize,

@@ -15,7 +15,7 @@
 //!
 //! Four concerns are kept apart:
 //!
-//! - **Structural validation** is [`Run::recover_checkpoint_in`], for checkpoint bytes.
+//! - **Structural validation** is [`Run::recover_with_dictionary`], for checkpoint bytes.
 //!   It verifies every checksum, decompresses every block and walks every
 //!   record, using memory for one decoded block at a time.
 //! - **Trusted runs** come from [`RunBuilder::finish`], which is not walked
