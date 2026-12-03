@@ -15,6 +15,9 @@ pub(crate) const MIN_STORED: usize = DICTIONARY_MULTIPLE * MIN_DICTIONARY;
 /// FastCover's sample-to-dictionary recommendation, with bounded scratch.
 pub(crate) const SAMPLE_MULTIPLE: usize = 100;
 pub(crate) const MAX_SAMPLE: usize = 24 << 20;
+/// Most bytes sampled from one block, so a sample spans many blocks whatever
+/// their length; it also caps each block's sampling weight.
+pub(crate) const SAMPLE_CHUNK: usize = 16 << 10;
 /// An independent probe adds about one sixty-fourth of normal encoding work.
 pub(super) const PROBE_INTERVAL: u64 = 64;
 

@@ -769,7 +769,7 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
             background_compaction: None,
 
             compression: [Compression::Zstd, Compression::Uncompressed][rng.below(2)],
-            block_size: [64, 2 << 10, 16 << 10][rng.below(3)],
+            block_size: [64, 1 << 10, 4 << 10][rng.below(3)],
             record_cache_size: [0, 4 << 10, 1 << 20][rng.below(3)],
             memory_limit: None,
             partitions: None,
@@ -898,7 +898,7 @@ fn the_smallest_budget_admits_the_smallest_record() {
 /// whatever the length.
 #[test]
 fn adaptive_compression_accepts_every_compressed_target() {
-    for block_size in [1, 512, 4 << 10, 16 << 10] {
+    for block_size in [1, 512, 1 << 10, 4 << 10] {
         let engine = Engine::in_memory(Options {
             compression: Compression::Zstd,
             block_size,

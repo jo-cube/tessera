@@ -33,9 +33,11 @@ pub struct Options {
     /// How new runs store their blocks (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
-    /// byte to 16 KiB (default 1 KiB). Smaller blocks decode less per point
-    /// read and compress worse. [`Compression::Uncompressed`] ignores it and
-    /// stores 16 KiB raw blocks.
+    /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
+    /// read and compress worse. Raw blocks stop at 64 times this length, so
+    /// on data compressing better than 64x a block holds at most 64 KiB raw
+    /// at the default. [`Compression::Uncompressed`] ignores it and stores
+    /// 16 KiB raw blocks.
     pub block_size: usize,
     /// Bytes of decoded latest values kept for point reads that miss the
     /// memtables (default 0: no cache). A cached value is used only until its
@@ -166,8 +168,8 @@ impl Options {
             "Options::block_size",
             self.block_size as u64,
             1,
-            RAW_BLOCK_CAP as u64,
-            "compressed targets are from 1 byte to the 16 KiB raw cap",
+            MAX_BLOCK_SIZE as u64,
+            "stored targets are from 1 byte to 4 KiB, bounding the raw cap at 256 KiB",
         )?;
         ConfigError::check(
             "Options::record_cache_size",

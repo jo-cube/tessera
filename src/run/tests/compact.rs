@@ -5,7 +5,7 @@
 use crate::block::Value;
 use crate::run::{
     CONTEXT_ALLOWANCE, Codec, CompactLimits, Compacted, ConflictingCopies, Encoding,
-    MergeWorkspace, OutputCuts, RAW_BLOCK_CAP, RECORD_INPUT_OVERHEAD, ReadError, ReadWorkspace,
+    MAX_RAW_BLOCK_CAP, MergeWorkspace, OutputCuts, RECORD_INPUT_OVERHEAD, ReadError, ReadWorkspace,
     Run, RunBuilder, TARGET_BLOCK_LEN, compact, compact_with,
 };
 
@@ -193,7 +193,7 @@ fn workspace_allowance_controls_filters_without_refusing_the_merge() {
 /// length the engine builds. A compression context grows with the block.
 #[test]
 fn measured_codec_contexts_fit_their_allowance() {
-    for target in [256, TARGET_BLOCK_LEN, RAW_BLOCK_CAP] {
+    for target in [256, TARGET_BLOCK_LEN, MAX_RAW_BLOCK_CAP] {
         // Fill a segment so compression happens before the context is measured.
         let input: Vec<(String, String)> = (0..(4 << 20) / 72 + 64)
             .map(|i| (format!("key{i:07}"), format!("{:064}", i * 7)))

@@ -12,7 +12,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `level_ratio` | `10` | `>= 2` | Fewer levels, less memory and faster reads vs more write amplification |
 | `background_threads` | half of CPUs, at least 1 | `>= 1` | Faster compaction and recovery vs CPU and transient memory |
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
-| `block_size` | `1 KiB` (stored) | `1 B..=16 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
+| `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
 
 ## Field details
@@ -87,12 +87,16 @@ existing encoding).
 
 Target **stored** (compressed) bytes per block, not raw bytes. Raw block length
 adapts from blocks compressed by the real encoder with the captured keyspace dictionary,
-up to a 16 KiB raw cap. A single oversized record occupies its own block.
+up to a raw cap of 64 × `block_size`: 64 KiB at the default, 32 KiB at 512 B,
+256 KiB at the 4 KiB maximum. The cap binds only on data compressing better
+than 64×, where it bounds the bytes a point read decodes to the cap plus one
+record; the maximum keeps that at 256 KiB. A single oversized record occupies
+its own block.
 The buffered prefix is re-cut using its first encoded block; later blocks
 update the length estimate as they are compressed. Ignored when
 `compression` is `Compression::Uncompressed`.
 
-- **Raising it** (for example, 4–16 KiB) gives faster bulk loads and smaller
+- **Raising it** (for example, 2–4 KiB) gives faster bulk loads and smaller
   stored size, at the cost of point reads and read-modify-write workloads
   (each lookup decodes more raw bytes).
 - **Lowering it** decodes less per point read, at the cost of larger indexes

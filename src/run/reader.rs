@@ -2136,7 +2136,7 @@ fn validate(
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);
-        sizes.sample_weight += frame.decoded_len.min(super::RAW_BLOCK_CAP) as u64;
+        sizes.sample_weight += frame.decoded_len.min(super::SAMPLE_CHUNK) as u64;
         sizes.raw_block_bytes += frame.decoded_len as u64;
         // Decoding verifies compressed frames.
         if frame.codec == Codec::None {

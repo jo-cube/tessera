@@ -204,7 +204,7 @@ fn workspace_for_segment(
         total = total.saturating_add(block.saturating_add(1 << 20));
     }
     // One segment of raw blocks plus its builder storage; output blocks can
-    // grow to the raw cap even when all input blocks are small. Oversized
+    // grow to the largest raw cap even when all input blocks are small. Oversized
     // records need corresponding buffers as well. Include bounded dictionary
     // scratch.
     total
@@ -212,9 +212,9 @@ fn workspace_for_segment(
         // 8 bytes per block of at least 12 bytes, with 2x growth), with
         // room to spare, plus re-cutting and frame scratch.
         .saturating_add(largest.max(segment_len).saturating_mul(6))
-        .saturating_add(largest.max(super::RAW_BLOCK_CAP).saturating_mul(4))
+        .saturating_add(largest.max(super::MAX_RAW_BLOCK_CAP).saturating_mul(4))
         .saturating_add(crate::block::BlockBuilder::metadata_allowance(
-            super::RAW_BLOCK_CAP,
+            super::MAX_RAW_BLOCK_CAP,
         ))
 }
 

@@ -963,7 +963,7 @@ mod tests {
             ),
             (
                 Options {
-                    block_size: RAW_BLOCK_CAP + 1,
+                    block_size: MAX_BLOCK_SIZE + 1,
                     ..Options::default()
                 },
                 "Options::block_size",

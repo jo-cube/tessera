@@ -293,7 +293,7 @@ fn checkpoints_recover_under_any_compression() {
 /// records in the current setting. Checkpoints preserve existing bytes.
 #[test]
 fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
-    const LENGTHS: [usize; 3] = [16 << 10, 2 << 10, 256];
+    const LENGTHS: [usize; 3] = [4 << 10, 1 << 10, 256];
     let with = |block_size| Options {
         target_run_len: 1 << 20,
         block_size,
@@ -306,8 +306,9 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
         assert_eq!(reader.counters().blocks_loaded, 1);
         reader.counters().capacity
     };
-    // Adaptive compressed targets may reach the raw cap on repetitive records.
-    let within = |block: usize, _target: usize| block <= 16 << 10;
+    // Adaptive compressed targets may reach the raw cap, 64 times the
+    // target, on repetitive records.
+    let within = |block: usize, target: usize| block <= 64 * target;
     let mut blocks = Vec::new();
     for written in LENGTHS {
         let scratch = Scratch::new(&format!("block-length-{written}"));
@@ -358,7 +359,11 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
             recovered.checkpoint_to(&again.0).unwrap();
             let reopened = Engine::open(&again.0, with(written)).unwrap();
             assert_eq!(contents(&reopened, b""), newer, "{written} as {read}");
-            assert!(within(block_of(&reopened, 4), read), "{written} as {read}");
+            let longest = written.max(read);
+            assert!(
+                within(block_of(&reopened, 4), longest),
+                "{written} as {read}"
+            );
 
             // Compaction rewrites the merged runs in the configured length;
             // a snapshot keeps reading the runs it replaced.
@@ -377,23 +382,24 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
     );
 
     // Lengths above the largest the engine builds are refused, not
-    // adjusted; the largest target still caps ordinary raw blocks at 16 KiB.
-    let refused = Engine::in_memory(with((16 << 10) + 1)).unwrap_err();
+    // adjusted; the largest target caps ordinary raw blocks at 256 KiB, and
+    // raw blocks exceed the stored target.
+    let refused = Engine::in_memory(with((4 << 10) + 1)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Config);
     assert!(
         refused
             .to_string()
-            .starts_with("Options::block_size is 16385 but must be from 1 to 16384"),
+            .starts_with("Options::block_size is 4097 but must be from 1 to 4096"),
         "{refused}"
     );
-    let engine = Engine::in_memory(with(16 << 10)).unwrap();
+    let engine = Engine::in_memory(with(4 << 10)).unwrap();
     for i in 0..3_000u32 {
         let value = format!("value {} of {i}", i % 10);
         engine.ks().put(&i.to_be_bytes(), value.as_bytes()).unwrap();
     }
     engine.flush().unwrap();
     let block = block_of(&engine, 2_999);
-    assert!(within(block, 16 << 10) && block > 8 << 10, "{block}");
+    assert!(within(block, 4 << 10) && block > 4 << 10, "{block}");
 }
 
 /// A JSON-like value of about 300 to 900 bytes, the same for the same

@@ -114,7 +114,7 @@ use crate::memtable::{
     FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, TableError, flush_merged,
 };
 use crate::run::{
-    Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, OutputCuts, RAW_BLOCK_CAP,
+    Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE, OutputCuts,
     Run, RunView, SeqFloor, TARGET_BLOCK_COMPRESSED, compact_parallel_in, latest_from,
 };
 

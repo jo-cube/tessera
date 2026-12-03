@@ -133,7 +133,7 @@ pub(crate) use dictionary::{
     DictionaryContext, DictionaryMemory, SEGMENT_RAW_LEN, SharedDictionary,
 };
 pub(crate) use dictionary::{
-    MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_MULTIPLE,
+    MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,
 };
 #[cfg(test)]
 pub use logical::RunSet;
@@ -147,9 +147,30 @@ pub use reader::{KeyRange, RunCursor};
 pub const TARGET_BLOCK_COMPRESSED: usize = 1024;
 /// Fixed raw target for uncompressed runs.
 pub const TARGET_BLOCK_LEN: usize = 16 << 10;
-/// Raw block cap, bounding decoded work independently of compression ratio,
-/// except for a single oversized record.
-pub const RAW_BLOCK_CAP: usize = 16 << 10;
+/// Largest accepted stored target. It keeps the raw cap at most 256 KiB, so a
+/// point get decodes at most that plus one record whatever the ratio.
+pub const MAX_BLOCK_SIZE: usize = 4 << 10;
+/// Raw cap per stored target byte. The cap binds only above this compression
+/// ratio, where it bounds decoded bytes per get.
+pub const RAW_CAP_MULTIPLE: usize = 64;
+/// Raw cap of the largest stored target, for bounds that hold for every run.
+pub const MAX_RAW_BLOCK_CAP: usize = RAW_CAP_MULTIPLE * MAX_BLOCK_SIZE;
+
+/// Raw block cap for a stored target, bounding decoded work independently of
+/// compression ratio, except for a single oversized record.
+pub const fn raw_block_cap(block_size: usize) -> usize {
+    let size = if block_size == 0 {
+        1
+    } else if block_size > MAX_BLOCK_SIZE {
+        MAX_BLOCK_SIZE
+    } else {
+        block_size
+    };
+    RAW_CAP_MULTIPLE * size
+}
+/// Raw cap at the default stored target.
+#[cfg(any(test, feature = "diagnostics"))]
+pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
 
 /// The largest input per output run accepted when flushing or compacting. It
 /// keeps every run far enough inside the format's 32-bit index limits that

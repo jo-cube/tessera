@@ -5,14 +5,14 @@
 
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
-use super::dictionary::{SEGMENT_RAW_LEN, SharedDictionary};
+use super::dictionary::{SAMPLE_CHUNK, SEGMENT_RAW_LEN, SharedDictionary};
 use super::filter::KeyHashes;
 use super::frame::Frame;
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
 use super::{
-    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RAW_BLOCK_CAP, TABLE_ENTRY_LEN,
-    TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame,
+    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, TABLE_ENTRY_LEN,
+    TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame, raw_block_cap,
     reader::{BlockSizes, Run, Seqs},
 };
 use crate::block::{
@@ -32,6 +32,8 @@ use std::sync::Arc;
 /// again using the first encoded block; streaming blocks update the ratio.
 pub struct RunBuilder {
     target: usize,
+    /// Raw block cap derived from the stored target.
+    raw_cap: usize,
     segment_len: usize,
     raw_target: Option<usize>,
     /// Estimated raw length; new raw buffers start at the raw cap.
@@ -85,14 +87,16 @@ impl RunBuilder {
     }
     pub(crate) fn in_pool(encoding: impl Into<Encoding>, target: usize, pool: &ChunkPool) -> Self {
         let encoding = encoding.into();
+        let target = target.clamp(1, MAX_BLOCK_SIZE);
         Self {
-            target: target.clamp(1, RAW_BLOCK_CAP),
+            target,
+            raw_cap: raw_block_cap(target),
             segment_len: SEGMENT_RAW_LEN,
             raw_target: None,
             block_target: if encoding.codec == Codec::None {
                 TARGET_BLOCK_LEN
             } else {
-                RAW_BLOCK_CAP
+                raw_block_cap(target)
             },
             compressor: Compressor::new(encoding),
             block: BlockBuilder::new(),
@@ -125,9 +129,9 @@ impl RunBuilder {
     /// Fixed targets used by physical reader tests, including tiny blocks.
     #[cfg(test)]
     pub fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
-        let mut builder = Self::new(encoding);
-        builder.raw_target = Some(target.clamp(1, RAW_BLOCK_CAP));
-        builder.block_target = target.clamp(1, RAW_BLOCK_CAP);
+        let mut builder = Self::with_target_block_compressed(encoding, MAX_BLOCK_SIZE);
+        builder.raw_target = Some(target.clamp(1, builder.raw_cap));
+        builder.block_target = target.clamp(1, builder.raw_cap);
         builder
     }
     /// The raw block length expected to compress to the target.
@@ -136,7 +140,7 @@ impl RunBuilder {
             .saturating_mul(raw)
             .checked_div(stored)
             .unwrap_or(1)
-            .clamp(1, RAW_BLOCK_CAP)
+            .clamp(1, self.raw_cap)
     }
     pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
@@ -252,7 +256,7 @@ impl RunBuilder {
             };
             record_len >= target
                 || self.block.encoded_len() + record_len / 2 >= limit
-                || projected > RAW_BLOCK_CAP
+                || projected > self.raw_cap
         } else {
             projected > target
         }
@@ -266,7 +270,7 @@ impl RunBuilder {
         self.record_count == 0
     }
     pub(super) fn limit_segment_len(&mut self, bytes: usize) {
-        self.segment_len = bytes.clamp(4 * RAW_BLOCK_CAP, SEGMENT_RAW_LEN);
+        self.segment_len = bytes.clamp(4 * self.raw_cap, SEGMENT_RAW_LEN);
     }
     /// Whether the run holds a record.
     pub(super) fn has_records(&self) -> bool {
@@ -362,7 +366,7 @@ impl RunBuilder {
         self.block.set_last_key(last_key);
         self.last_seq = 0;
         self.largest_block = self.largest_block.max(frame.decoded_len);
-        self.sample_weight += frame.decoded_len.min(RAW_BLOCK_CAP) as u64;
+        self.sample_weight += frame.decoded_len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += frame.decoded_len as u64;
         self.build_estimate = self.build_estimate.saturating_add(
             frame
@@ -486,7 +490,7 @@ impl RunBuilder {
         if self.raw_target.is_some() || self.compressor.codec() != Codec::Zstd {
             return;
         }
-        self.compressor.begin_segment(&[], RAW_BLOCK_CAP);
+        self.compressor.begin_segment(&[], self.raw_cap);
         let end = self.pending_blocks[0].0 as usize;
         self.compressor
             .compress(&self.block.sealed()[..end], &mut self.frames);
@@ -558,7 +562,7 @@ impl RunBuilder {
             }
         }
         self.finish_block();
-        retain_scratch(&mut raw, 2 * (self.segment_len + RAW_BLOCK_CAP));
+        retain_scratch(&mut raw, 2 * (self.segment_len + self.raw_cap));
         self.scratch = raw;
     }
     /// Replaces the final pending index key when the next block's first key
@@ -648,8 +652,7 @@ impl RunBuilder {
         }
         self.block.clear_sealed();
         self.pending_blocks.clear();
-        self.block
-            .trim_empty(2 * (self.segment_len + RAW_BLOCK_CAP));
+        self.block.trim_empty(2 * (self.segment_len + self.raw_cap));
     }
     /// Compresses the pending bytes of block `number` into its frame and
     /// records the frame's offset in the index. Returns the stored frame
@@ -673,18 +676,18 @@ impl RunBuilder {
             let header = frame::header(codec, len, &self.frames);
             let frame_len = frame::HEADER_LEN + self.frames.len();
             if !self.reserve_output(frame_len) {
-                retain_scratch(&mut self.frames, 2 * RAW_BLOCK_CAP);
+                retain_scratch(&mut self.frames, 2 * self.raw_cap);
                 return None;
             }
             self.storage.frame_parts(&header, &self.frames);
-            retain_scratch(&mut self.frames, 2 * RAW_BLOCK_CAP);
+            retain_scratch(&mut self.frames, 2 * self.raw_cap);
             frame_len
         };
         if self.raw_target.is_none() && codec == Codec::Zstd {
             self.block_target = self.target_for(len, stored_len);
         }
         self.largest_block = self.largest_block.max(len);
-        self.sample_weight += len.min(RAW_BLOCK_CAP) as u64;
+        self.sample_weight += len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += len as u64;
         self.storage
             .compressed(len, stored_len, codec == Codec::Zstd);
@@ -823,11 +826,11 @@ mod tests {
             || RunBuilder::new(Codec::Zstd),
             || RunBuilder::new(Codec::None),
             || RunBuilder::with_target_block_compressed(Codec::Zstd, 1),
-            || RunBuilder::with_target_block_compressed(Codec::Zstd, RAW_BLOCK_CAP),
+            || RunBuilder::with_target_block_compressed(Codec::Zstd, MAX_BLOCK_SIZE),
             || RunBuilder::with_raw_block_target(Codec::Zstd, 300),
             || {
                 let mut b = RunBuilder::new(Codec::Zstd);
-                b.limit_segment_len(RAW_BLOCK_CAP);
+                b.limit_segment_len(crate::run::RAW_BLOCK_CAP);
                 b
             },
         ];
@@ -871,8 +874,8 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (252556, 1995230199),
-        (101452, 1213701059),
+        (252497, 4237334414),
+        (89538, 766544810),
         (121, 2760467362),
         (35018, 2716821663),
         (1343413, 3571423055),
@@ -882,17 +885,17 @@ mod tests {
         (2201623, 1113964110),
         (522345, 3255962844),
         (121, 2760467362),
-        (34458, 1975389347),
-        (210671, 3721330552),
-        (111707, 1625668477),
+        (35197, 1252304708),
+        (205900, 1576604581),
+        (51519, 522411332),
         (121, 2760467362),
-        (35035, 526877561),
+        (32424, 1039782696),
         (950978, 2956252311),
         (522705, 2034200380),
         (121, 2760467362),
         (35051, 2958210641),
-        (289160, 2397293177),
-        (122658, 680831605),
+        (282783, 3486642057),
+        (115124, 1514296911),
         (121, 2760467362),
         (35269, 4182240196),
     ];

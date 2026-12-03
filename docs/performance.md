@@ -9,7 +9,7 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
 
 - **Compressed runs:** almost all settled memory is Zstandard blocks targeting
   `block_size` stored bytes (default 1 KiB), with raw length adapting up to
-  64 KiB. Memory tracks compressed size rather than raw size.
+  64 × `block_size`. Memory tracks compressed size rather than raw size.
 - **Dictionaries:** each segment samples a raw dictionary (up to 16 KiB) from
   its first 4 MiB of raw records so small blocks compress shared strings well.
   Compressible segments keep streaming against that dictionary until stored
@@ -76,7 +76,7 @@ For what `Stats::memory_used` counts and what sits outside it, see
 Every direction below is relative; measure with your own data before changing
 defaults. Full option ranges live in [docs/options.md](options.md).
 
-- **`block_size`:** raising it (for example, 4–16 KiB) speeds up bulk loads and
+- **`block_size`:** raising it (for example, 2–4 KiB) speeds up bulk loads and
   shrinks stored size, at the cost of slower point reads and read-modify-write.
 - **`memtable_size`:** raising it writes fewer bytes per logical byte, at the
   cost of higher peak memory (memtable cohorts and level-0 flush size), slower

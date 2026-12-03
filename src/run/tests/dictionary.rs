@@ -1,6 +1,9 @@
 //! Shared dictionaries, adaptive cuts and checked prepared-table decoding.
 use crate::block::Value;
-use crate::run::{Codec, Encoding, RAW_BLOCK_CAP, ReadWorkspace, Run, RunBuilder, RunView};
+use crate::run::{
+    Codec, Encoding, MAX_BLOCK_SIZE, MAX_RAW_BLOCK_CAP, RAW_BLOCK_CAP, ReadWorkspace, Run,
+    RunBuilder, RunView, SAMPLE_CHUNK, raw_block_cap,
+};
 
 pub(crate) fn trained(
     seed: u32,
@@ -52,7 +55,7 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
                 .frame(block)
                 .unwrap()
                 .decoded_len
-                .min(RAW_BLOCK_CAP) as u64
+                .min(SAMPLE_CHUNK) as u64
         })
         .sum();
     assert_eq!(run.sample_weight(), weight);
@@ -201,18 +204,21 @@ fn check<B: AsRef<[u8]>>(run: &Run<B>, count: u32, size: usize) {
 }
 #[test]
 fn adaptive_blocks_reach_but_do_not_exceed_the_raw_cap() {
-    let run = build(Codec::Zstd, RAW_BLOCK_CAP, 300, 4096);
+    let run = build(Codec::Zstd, MAX_BLOCK_SIZE, 300, 4096);
     let lengths: Vec<_> = (0..run.block_count())
         .map(|i| run.view().frame(i).unwrap().decoded_len)
         .collect();
-    assert!(lengths.iter().all(|&n| n <= RAW_BLOCK_CAP));
-    assert!(lengths.iter().any(|&n| n > RAW_BLOCK_CAP - 8192));
+    assert!(lengths.iter().all(|&n| n <= MAX_RAW_BLOCK_CAP));
+    assert!(lengths.iter().any(|&n| n > MAX_RAW_BLOCK_CAP - 8192));
     check(&run, 300, 4096);
-    // A fixed-value singleton has a 30-byte split header, directory and key.
-    let exact = build(Codec::Zstd, RAW_BLOCK_CAP, 2, RAW_BLOCK_CAP - 30);
+    // A fixed-value singleton has a 31-byte split header, directory and key.
+    let exact = build(Codec::Zstd, MAX_BLOCK_SIZE, 2, MAX_RAW_BLOCK_CAP - 31);
     assert_eq!(exact.block_count(), 2);
     for i in 0..2 {
-        assert_eq!(exact.view().frame(i).unwrap().decoded_len, RAW_BLOCK_CAP);
+        assert_eq!(
+            exact.view().frame(i).unwrap().decoded_len,
+            MAX_RAW_BLOCK_CAP
+        );
     }
     Run::new(exact.as_bytes()).unwrap();
 }
@@ -281,7 +287,7 @@ fn arbitrary_content_cannot_be_mistaken_for_a_trained_dictionary() {
 
 #[test]
 fn raw_cuts_count_encoded_prefixes_and_restart_keys() {
-    let mut b = RunBuilder::with_target_block_compressed(Codec::Zstd, RAW_BLOCK_CAP);
+    let mut b = RunBuilder::with_target_block_compressed(Codec::Zstd, 512);
     let mut key = vec![b'x'; 60_000];
     for i in 0..128u32 {
         key[59_996..].copy_from_slice(&i.to_be_bytes());
@@ -292,7 +298,7 @@ fn raw_cuts_count_encoded_prefixes_and_restart_keys() {
     // A key larger than the raw cap must occupy a singleton block.
     assert_eq!(run.block_count(), 128);
     for i in 0..run.block_count() {
-        assert!(run.view().frame(i).unwrap().decoded_len < RAW_BLOCK_CAP + 60_000 + 1024);
+        assert!(run.view().frame(i).unwrap().decoded_len < raw_block_cap(512) + 60_000 + 1024);
     }
     Run::new(run.as_bytes()).unwrap();
 }
@@ -348,8 +354,8 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     );
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
-const DEFAULT_TEXT_LEN: usize = 1_553_987;
-const DEFAULT_TEXT_CRC: u32 = 2_001_364_251;
+const DEFAULT_TEXT_LEN: usize = 1_547_080;
+const DEFAULT_TEXT_CRC: u32 = 2_338_989_815;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {

@@ -114,7 +114,7 @@ engine.drop_keyspace("win-0")?;
   different partitions instead of serializing across them.
 - **Option levers** (see [docs/options.md](options.md) and
   [docs/performance.md](performance.md#tuning-trade-offs)):
-  - Raise `block_size` (for example, 4–16 KiB) for faster bulk loads and
+  - Raise `block_size` (for example, 2–4 KiB) for faster bulk loads and
     smaller stored size, trading slower point reads and read-modify-write.
   - Raise `memtable_size` to write fewer bytes per logical byte, trading higher
     peak memory, slower loads and more stored space while undrained.

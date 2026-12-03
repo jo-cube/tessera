@@ -182,12 +182,12 @@ impl Core {
                     .map_err(|e| CompactionError::Read(e.into()))?;
                 let take = sample
                     .len()
-                    .min(crate::run::RAW_BLOCK_CAP)
+                    .min(crate::run::SAMPLE_CHUNK)
                     .min(limit - bytes);
                 // Spread bounded chunks across oversized records as well as
                 // across blocks; their common vocabulary need not be a prefix.
                 let offset =
-                    ordinal.saturating_mul(crate::run::RAW_BLOCK_CAP) % (sample.len() - take + 1);
+                    ordinal.saturating_mul(crate::run::SAMPLE_CHUNK) % (sample.len() - take + 1);
                 blocks.push(sample[offset..offset + take].to_vec());
                 bytes += take;
                 selected += 1;

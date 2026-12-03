@@ -197,7 +197,7 @@ fn copying_shared_dictionary_frames_respects_output_run_targets() {
                     .frame(block)
                     .unwrap()
                     .decoded_len
-                    .min(RAW_BLOCK_CAP) as u64
+                    .min(crate::run::SAMPLE_CHUNK) as u64
             })
             .sum();
         assert_eq!(run.sample_weight(), weight);
