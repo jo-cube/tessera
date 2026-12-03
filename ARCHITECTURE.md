@@ -136,13 +136,15 @@ allowance and reader buffer pool are shared.
 
 ## Runs
 
-A run is an immutable sorted file image held in pooled 1 MiB chunks, built in
-one pass.
+A run is an immutable sorted file image held in pooled 1 MiB chunks and built
+from sorted records with bounded segment buffering.
 
-- **Blocks.** Prefix-compressed records with restart keys every 16 records. Each
-  segment probes its first 64 KiB at zstd level 1 without a dictionary to set
-  the raw block length targeting `block_size` (default 1 KiB stored), capped at
-  64 KiB raw (`Uncompressed` uses fixed 16 KiB raw blocks).
+- **Blocks.** Blocks separate record metadata, prefix-compressed
+  key suffixes and contiguous values, with restart keys every 16 records.
+  Per-block flags omit all-zero sequences and repeated value tags, and select
+  one-byte key lengths when possible. The raw block length targets
+  `block_size` using actual encoder observations with the segment dictionary;
+  see [block sizing](docs/options.md#block_size) for the cap and oversized records.
 - **Segments and dictionaries.** Each sampled segment buffers its first 4 MiB
   raw to sample a raw-content zstd dictionary of at most 16 KiB from evenly
   spaced records. Compressible segments continue streaming blocks against that
@@ -153,8 +155,11 @@ one pass.
   within their 4 MiB prefix and close immediately.
 - **Frames, index and filters.** Magicless zstd frames carry a header (codec,
   dictionary ref, decoded length) and a CRC-32 verified on every decode. A
-  sparse prefix-compressed index stores each block's last key with whole-key
-  restarts every 16 entries and rebuilt `u64` search heads. Non-bottom runs
+  sparse prefix-compressed index stores upper separators between blocks, with
+  whole-key restarts every 16 entries and rebuilt `u64` search heads. The
+  final key remains the exact maximum. Recovery checks both sides of each
+  separator; copying a compressed block recovers its exact maximum with the
+  existing merge workspace before indexing it in a new run. Non-bottom runs
   carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
@@ -270,20 +275,17 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   combiners scales partition-local writers while cohort rotation keeps one
   shared `memtable_size` budget and atomic multi-partition/cross-keyspace
   batches.
-- **Adaptive 1 KiB stored blocks (64 KiB raw cap).** Larger default blocks hurt
-  point-read throughput for modest memory savings; zstd `targetCBlockSize` /
-  `maxBlockSize` early stop and key/value separation failed because zstd
-  decodes whole frames anyway.
+- **Adaptive stored blocks with bounded raw decoding.** Actual dictionary
+  compression determines the length estimate; the raw cap bounds point-read
+  work independently of compression ratio.
 - **Sampled, amortized 16 KiB raw-content dictionaries.** Fixed 4 MiB scopes
   made dictionaries a large share of stored bytes on redundant data; streaming
   with a 64 KiB cost-based drift guard amortizes dictionary overhead without
   hurting disjoint-group workloads. Trained dictionaries and digested entropy
   tables were rejected for build/load CPU and residency overhead.
-- **Zstd level 1 default; `ZstdFastDecode` and `Uncompressed` opt-ins.** LZ4
-  was dropped to keep the most memory-efficient codec as default; higher zstd
-  levels traded steep write CPU for small or negative dictionary gains; raw
-  literals (`ZstdFastDecode`) stay opt-in because stored bytes grow
-  proportionally.
+- **Zstd level 3; `ZstdFastDecode` and `Uncompressed` opt-ins.** Flush and
+  compaction use the same level. Raw literals remain an opt-in trade between
+  stored size and decode work.
 - **Frame CRCs on decode; dictionaries trusted after build/validation.**
   Per-decode dictionary CRCs added noticeable write/read CPU on bytes already
   validated like run structure.

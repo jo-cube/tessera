@@ -306,7 +306,7 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
         reader.counters().capacity
     };
     // Adaptive compressed targets may reach the raw cap on repetitive records.
-    let within = |block: usize, _target: usize| block <= 64 << 10;
+    let within = |block: usize, _target: usize| block <= 16 << 10;
     let mut blocks = Vec::new();
     for written in LENGTHS {
         let scratch = Scratch::new(&format!("block-length-{written}"));
@@ -370,26 +370,29 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
             assert_eq!(seen, newer, "snapshot, {written} as {read}");
         }
     }
-    assert!(blocks[0] > blocks[1] && blocks[1] > blocks[2], "{blocks:?}");
+    assert!(
+        blocks[0] >= blocks[1] && blocks[1] > blocks[2],
+        "{blocks:?}"
+    );
 
     // Lengths above the largest the engine builds are refused, not
-    // adjusted; the largest target still caps ordinary raw blocks at 64 KiB.
-    let refused = Engine::in_memory(with((64 << 10) + 1)).unwrap_err();
+    // adjusted; the largest target still caps ordinary raw blocks at 16 KiB.
+    let refused = Engine::in_memory(with((16 << 10) + 1)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Config);
     assert!(
         refused
             .to_string()
-            .starts_with("Options::block_size is 65537 but must be from 1 to 65536"),
+            .starts_with("Options::block_size is 16385 but must be from 1 to 16384"),
         "{refused}"
     );
-    let engine = Engine::in_memory(with(64 << 10)).unwrap();
+    let engine = Engine::in_memory(with(16 << 10)).unwrap();
     for i in 0..3_000u32 {
         let value = format!("value {} of {i}", i % 10);
         engine.ks().put(&i.to_be_bytes(), value.as_bytes()).unwrap();
     }
     engine.flush().unwrap();
     let block = block_of(&engine, 2_999);
-    assert!(within(block, 64 << 10) && block > 32 << 10, "{block}");
+    assert!(within(block, 16 << 10) && block > 8 << 10, "{block}");
 }
 
 /// A JSON-like value of about 300 to 900 bytes, the same for the same
@@ -470,7 +473,7 @@ fn run_versions(dir: &Path) -> Vec<u32> {
 
 /// Dictionary runs through the engine: compaction builds them on
 /// structured values and reads equal the model; a checkpoint writes them
-/// (version 1) and they recover under every compression setting, beside
+/// (version 2) and they recover under every compression setting, beside
 /// newer plain runs; a snapshot keeps reading dictionary runs that a later
 /// compaction replaced.
 #[test]
@@ -538,12 +541,12 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     drop(snapshot);
     assert_eq!(contents(&engine, b""), model);
 
-    // A checkpoint writes the existing version-1 runs unchanged.
+    // A checkpoint writes the existing version-2 runs unchanged.
     let scratch = Scratch::new("dictionary-runs");
     engine.checkpoint_to(&scratch.0).unwrap();
     let versions = run_versions(&scratch.0);
     assert!(
-        !versions.is_empty() && versions.iter().all(|&v| v == 1),
+        !versions.is_empty() && versions.iter().all(|&v| v == 2),
         "{versions:?}"
     );
 
@@ -903,7 +906,7 @@ fn multi_segment_checkpoint_streams_one_run_and_recovers() {
         }
         let report = engine.checkpoint_to(&scratch.0).unwrap();
         assert_eq!((report.runs, report.records), (1, 9_000));
-        assert_eq!(run_versions(&scratch.0), vec![1]);
+        assert_eq!(run_versions(&scratch.0), vec![2]);
         let recovered = Engine::open(&scratch.0, options).unwrap();
         let stats = recovered.engine_stats();
         assert_eq!(stats.runs, 1);

@@ -261,21 +261,31 @@ fn leb128(mut value: u64, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-/// Encodes a block with whole keys and a single restart, by hand.
+/// Encodes general metadata and whole keys independently of builder policy.
 fn raw_block(records: &[Owned]) -> Vec<u8> {
-    let mut block = Vec::new();
-    for (key, seq, value) in records {
-        leb128(0, &mut block);
-        leb128(key.len() as u64, &mut block);
-        leb128(value.as_ref().map_or(0, |v| v.len() as u64 + 1), &mut block);
-        leb128(*seq, &mut block);
-        block.extend_from_slice(key);
-        block.extend_from_slice(value.as_deref().unwrap_or_default());
+    let (mut meta, mut keys, mut values, mut directory) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, (key, seq, value)) in records.iter().enumerate() {
+        if i.is_multiple_of(16) {
+            for n in [keys.len(), meta.len(), values.len()] {
+                directory.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+        }
+        leb128(0, &mut meta);
+        leb128(key.len() as u64, &mut meta);
+        leb128(value.as_ref().map_or(0, |v| v.len() as u64 + 1), &mut meta);
+        leb128(*seq, &mut meta);
+        keys.extend_from_slice(key);
+        values.extend_from_slice(value.as_deref().unwrap_or_default());
     }
-    block.extend_from_slice(&0u32.to_le_bytes());
-    if !records.is_empty() {
-        block.extend_from_slice(&1u32.to_le_bytes());
+    let mut block = vec![0];
+    for n in [records.len(), meta.len(), keys.len()] {
+        block.extend_from_slice(&(n as u32).to_le_bytes());
     }
+    block.extend(directory);
+    block.extend(meta);
+    block.extend(keys);
+    block.extend(values);
     block
 }
 
@@ -308,12 +318,17 @@ fn first_key_of(block: &[u8]) -> Option<&[u8]> {
             shift += 7;
         }
     }
-    let mut rest = block;
+    if block.len() < 13 {
+        return None;
+    }
+    let count = u32_at(block, 1) as usize;
+    let meta_len = u32_at(block, 5) as usize;
+    let mut rest = block.get(13 + count.div_ceil(16) * 12..)?;
     varint(&mut rest)?;
     let suffix_len = varint(&mut rest)?;
-    varint(&mut rest)?;
-    varint(&mut rest)?;
-    rest.get(..suffix_len)
+    block
+        .get(13 + count.div_ceil(16) * 12 + meta_len..)?
+        .get(..suffix_len)
 }
 
 fn assemble_frames_with_min(
@@ -365,7 +380,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&dictionaries_offset.to_le_bytes());
     run.extend_from_slice(&u32::from(has_dictionary).to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&1u32.to_le_bytes());
+    run.extend_from_slice(&2u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -444,10 +459,14 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         1, // Each record becomes its own block.
     );
 
-    let block0: &[u8] = &[0, 1, 2, 2, b'a', b'x', 0, 0, 0, 0, 1, 0, 0, 0];
-    let block1: &[u8] = &[0, 1, 0, 1, b'b', 0, 0, 0, 0, 1, 0, 0, 0];
-    let header0 = [0, 0, 0, 0, 14, 0, 0, 0];
-    let header1 = [0, 0, 0, 0, 13, 0, 0, 0];
+    let block0: &[u8] = &[
+        6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, b'a', b'x',
+    ];
+    let block1: &[u8] = &[
+        6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, b'b',
+    ];
+    let header0 = [0, 0, 0, 0, 27, 0, 0, 0];
+    let header1 = [0, 0, 0, 0, 26, 0, 0, 0];
 
     #[rustfmt::skip]
     let expected: Vec<u8> = [
@@ -460,19 +479,19 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         block1,
         // table: frame_offset, key_end
         &[0, 0, 0, 0, 4, 0, 0, 0],
-        &[26, 0, 0, 0, 7, 0, 0, 0],
+        &[39, 0, 0, 0, 7, 0, 0, 0],
         // key area: the minimum key, then each block's last key
         b"a\0\0a\0\0b",
         // footer: index_offset, record_count, block_count, min_key_len,
     // dictionaries_offset, segment_count, index_crc, version, magic
-        &[51, 0, 0, 0, 0, 0, 0, 0],
+        &[77, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0],
         &[1, 0, 0, 0],
-        &[51, 0, 0, 0, 0, 0, 0, 0],
+        &[77, 0, 0, 0, 0, 0, 0, 0],
         &[0; 4],
-        &crc32fast::hash(&[&[0,0,0,0,4,0,0,0][..], &[26,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[1, 0, 0, 0],
+        &crc32fast::hash(&[&[0,0,0,0,4,0,0,0][..], &[39,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
+        &[2, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -499,7 +518,7 @@ fn compressed_frames_match_independent_codec_output() {
             context.set_parameter(parameter).unwrap();
         }
         context
-            .set_parameter(zstd_safe::CParameter::CompressionLevel(1))
+            .set_parameter(zstd_safe::CParameter::CompressionLevel(3))
             .unwrap();
         context
             .set_parameter(zstd_safe::CParameter::SrcSizeHint(512))
@@ -1189,7 +1208,8 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 2), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 1), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 3), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -1208,7 +1228,7 @@ fn malformed_structures_are_rejected() {
         ("key area has trailing bytes", |b, l| b.insert(l.footer, 0), InvalidIndex),
         // The key area starts with the five bytes of the minimum key, "apple".
         ("minimum key differs", |b, l| b[l.keys] ^= 1, InvalidKeyRange),
-        ("last key differs", |b, l| b[l.keys + 9] += 1, InvalidIndex),
+        ("separator below block maximum", |b, l| b[l.keys + 18] -= 1, InvalidIndex),
         ("last key below minimum", |b, l| b[l.keys + 7] ^= 1, InvalidKeyRange),
         ("final key differs", |b, l| b[l.footer - 1] ^= 1, InvalidIndex),
         ("record count low", |b, l| put_u64(b, l.footer + 8, 4), RecordCountMismatch),
@@ -1254,7 +1274,7 @@ fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
                 let n = u32_at(b, 4);
                 put_u32(b, 4, n + 1);
             },
-            [InvalidFrame; 2],
+            [InvalidFrame, CorruptPayload],
         ),
         (
             "decoded length one too short",
@@ -1262,7 +1282,7 @@ fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
                 let n = u32_at(b, 4);
                 put_u32(b, 4, n - 1);
             },
-            [InvalidFrame; 2],
+            [InvalidFrame, CorruptPayload],
         ),
     ];
     for (index, codec) in CODECS.into_iter().enumerate() {
@@ -1351,7 +1371,7 @@ fn malformed_blocks_report_their_position_in_the_run() {
     // Inside a compressed block, the position is the frame's.
     let mut overrun = good.clone();
     overrun[1] = 100;
-    for (codec, offset) in [(Codec::None, HEADER), (Codec::Zstd, 0)] {
+    for (codec, offset) in [(Codec::None, HEADER + 1), (Codec::Zstd, 0)] {
         let bytes = assemble(codec, std::slice::from_ref(&overrun), &[b"a"], 1);
         let error = Run::new(bytes.as_slice()).unwrap_err();
         assert_eq!(error.kind, RunCorruption::Block(Corruption::Truncated));
@@ -1828,4 +1848,50 @@ fn prefix_chains_and_maximum_keys_find_the_first_version_across_restarts() {
         assert_eq!(newest(&run, &records[at].0).unwrap().0, records[at].1);
     }
     assert_eq!(all(&Run::new(run.as_bytes()).unwrap()), records);
+}
+
+#[test]
+fn separators_shorten_keys_without_hiding_boundaries_or_versions() {
+    let keys: &[&[u8]] = &[
+        b"",
+        b"ablong",
+        b"acmore",
+        b"prefix/alpha00000",
+        b"prefix/gamma00000",
+        b"z",
+        b"zz",
+        b"\xff",
+        b"\xff\0",
+    ];
+    let records: Vec<_> = keys.iter().map(|k| rec(k, 0, Some(b"v"))).collect();
+    for codec in CODECS {
+        let run = build(codec, &records, 1);
+        let view = run.view();
+        assert_eq!(view.last_key(1).unwrap().to_vec(), b"ac");
+        assert_eq!(view.last_key(3).unwrap().to_vec(), b"prefix/b");
+        assert_eq!(view.key_range().unwrap().unwrap().max, b"\xff\0");
+        let restored = Run::new(run.as_bytes().into_owned()).unwrap();
+        for key in keys {
+            assert_eq!(newest(&restored, key), Some((0, Some(b"v".to_vec()))));
+        }
+        for key in [b"ac".as_slice(), b"prefix/b", b"prefix/between"] {
+            assert_eq!(newest(&restored, key), None);
+        }
+        assert_eq!(all(&restored), records);
+    }
+    // An upper bound equal to the next first key can hide that key unless
+    // both blocks actually contain versions of it.
+    let bytes = assemble(
+        Codec::None,
+        &[
+            raw_block(&[rec(b"a", 1, None)]),
+            raw_block(&[rec(b"b", 1, None)]),
+        ],
+        &[b"b", b"b"],
+        2,
+    );
+    assert_eq!(
+        Run::new(bytes).unwrap_err().kind,
+        RunCorruption::InvalidIndex
+    );
 }

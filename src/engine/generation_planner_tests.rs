@@ -148,7 +148,7 @@ fn pseudo_value(seed: u64, len: usize) -> Vec<u8> {
 fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     let engine = Engine::in_memory(Options {
         memtable_size: 2048,
-        target_run_len: 2048,
+        target_run_len: 1024,
         level_ratio: 2,
         partitions: Some(2),
         background_threads: threads,

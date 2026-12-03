@@ -30,15 +30,15 @@ part of the public API.
 
 ### Checkpoint format
 
-Tessera 0.4 writes **format version 1** across run files, `MANIFEST` and
-`CURRENT` (layout in
+Tessera 0.4 writes **run format version 2** and **version 1** `MANIFEST` and
+`CURRENT` files (layout in
 [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
 No cross-version checkpoint compatibility is promised before 1.0.
 
 - Patch releases read and write the exact format of their minor release.
 - A minor release that changes any file bumps its version and notes it in
-  `CHANGELOG.md`. Recovery rejects unsupported versions with
-  `ErrorKind::Corruption` (`"unsupported manifest version N"`) without altering
+  `CHANGELOG.md`. Recovery rejects unsupported file versions with
+  `ErrorKind::Corruption` without altering
   the directory.
 - There is no in-place converter: to cross a format change, open the directory
   with the older release, read every keyspace into an engine on the target

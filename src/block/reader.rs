@@ -1,87 +1,47 @@
-//! Checked block access, restart-key seeking and complete record validation.
-//! Views check the bytes they touch; full validation establishes ordering and
-//! restart invariants. Separate positions reuse key storage across blocks.
-
+//! Borrowed split-block access and full structural validation.
+use super::{
+    FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, U8_META,
+    Value, ZERO_SEQ, cmp_internal, common_prefix_len, varint,
+};
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Range;
 
-use super::{
-    MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, U32_LEN, Value, cmp_internal, common_prefix_len,
-    varint,
-};
-
-/// A validated block over any byte storage, such as `Vec<u8>`, `Arc<[u8]>` or
-/// `&[u8]`.
-///
-/// Structure is checked once by [`new`](Self::new), which walks every record.
-/// Holding a `Block` is proof of validity, so [`get`](Self::get) and
-/// [`Cursor`] neither repeat those checks nor return errors. The storage must
-/// keep returning the same bytes from `as_ref`; if it does not, reads may
-/// panic or return wrong data.
-///
-/// Use this for bytes of unknown origin, and for long-lived blocks. To read
-/// bytes already known to be valid without another walk, see [`BlockView`].
-#[derive(Clone, Debug)]
 #[cfg(test)]
+#[derive(Clone, Debug)]
 pub struct Block<B> {
     data: B,
-    entries_len: usize,
     record_count: usize,
 }
-
 #[cfg(test)]
 impl<B: AsRef<[u8]>> Block<B> {
-    /// Validates `data` in full and wraps it. This costs O(block length) and
-    /// reports the first structural problem found.
     pub fn new(data: B) -> Result<Self, CorruptBlock> {
         let mut walk = RecordWalk::default();
-        let entries_len = walk.validate_block(data.as_ref())?;
+        walk.validate_block(data.as_ref())?;
         Ok(Self {
             data,
-            entries_len,
             record_count: walk.record_count,
         })
     }
-
-    /// Returns the number of stored records, counting every version.
     pub fn len(&self) -> usize {
         self.record_count
     }
-
-    /// Returns whether the block stores no records.
     pub fn is_empty(&self) -> bool {
-        self.record_count == 0
+        self.len() == 0
     }
-
-    /// Returns the newest version of `user_key`, which may be a tombstone, or
-    /// `None` if the block has no record for that key.
-    ///
-    /// Performs no heap allocation.
-    pub fn get(&self, user_key: &[u8]) -> Option<Version<'_>> {
-        self.view().get(user_key).expect(VALIDATED)
+    pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
+        self.view().get(key).expect("validated block")
     }
-
-    /// Returns a cursor positioned before the first record.
+    pub fn view(&self) -> BlockView<'_> {
+        BlockView::open(self.data.as_ref()).expect("validated block")
+    }
     pub fn cursor(&self) -> Cursor<'_> {
         Cursor {
             view: self.view(),
             position: BlockPosition::new(),
         }
     }
-
-    /// Returns a view of this block's bytes for use with a [`BlockPosition`].
-    pub fn view(&self) -> BlockView<'_> {
-        let (entries, trailer) = self.data.as_ref().split_at(self.entries_len);
-        let directory = &trailer[..trailer.len() - U32_LEN];
-        BlockView {
-            entries,
-            restarts: directory.as_chunks().0,
-        }
-    }
 }
-
-#[cfg(test)]
-const VALIDATED: &str = "block bytes were validated by Block::new";
 
 /// One stored version of a user key, yielded by [`BlockPosition::next_record`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,88 +63,63 @@ pub struct Version<'a> {
     pub value: Value<'a>,
 }
 
-/// Ordered traversal of every record in a [`Block`].
-///
-/// This is a lending cursor rather than an [`Iterator`]: each [`Record`]
-/// borrows the key rebuilt in the cursor's single reusable buffer, so records
-/// need no individual allocation.
-#[derive(Clone, Debug)]
 #[cfg(test)]
+#[derive(Clone, Debug)]
 pub struct Cursor<'a> {
     view: BlockView<'a>,
     position: BlockPosition,
 }
-
 #[cfg(test)]
 impl Cursor<'_> {
-    /// Advances to the next record, or returns `None` at the end of the block.
     pub fn next_record(&mut self) -> Option<Record<'_>> {
-        self.position.next_record(self.view).expect(VALIDATED)
+        self.position
+            .next_record(self.view)
+            .expect("validated block")
     }
 }
 
-/// Resumable traversal state that does not borrow the block it walks.
-///
-/// Because a position holds only an offset and the rebuilt key, a run iterator
-/// can own it beside the buffer or cached block being read, which a borrowing
-/// lending cursor cannot do without a self-referential struct. The block is passed
-/// to each step, and the key buffer is reused across blocks.
-///
-/// Between calls to [`reset`](Self::reset) every step must be given the same
-/// block bytes. Passing different bytes is safe but yields an error or
-/// meaningless records.
-#[derive(Clone, Debug, Default)]
-pub struct BlockPosition {
-    offset: usize,
-    key: Vec<u8>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct State {
+    index: usize,
+    meta: usize,
+    suffix: usize,
+    value: usize,
 }
 
+/// Resumable traversal that retains one reconstructed key.
+#[derive(Clone, Debug, Default)]
+pub struct BlockPosition {
+    state: State,
+    key: Vec<u8>,
+    value: Range<usize>,
+}
 impl BlockPosition {
-    /// Creates a position before the first record of a block.
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Moves before the first record, keeping the key buffer's capacity.
     pub fn reset(&mut self) {
-        self.offset = 0;
+        self.state = State::default();
         self.key.clear();
+        self.value = 0..0;
     }
-
-    /// Returns whether no records remain in `block`.
-    ///
-    /// A multi-block iterator should call this to decide whether to load the
-    /// next block, then take its record. Loading the next block after a
-    /// `next_record` call returns `None`, within a function returning that
-    /// call's record, is rejected by the borrow checker.
     #[cfg(test)]
     pub fn is_finished(&self, block: BlockView<'_>) -> bool {
-        self.offset >= block.entries.len()
+        self.state.index >= block.count
     }
-
-    /// Returns the key of the record most recently read.
     pub(crate) fn key(&self) -> &[u8] {
         &self.key
     }
-
-    /// Returns the offset of the next record in the record region.
+    /// Ordinal of the next record.
     pub(crate) fn offset(&self) -> usize {
-        self.offset
+        self.state.index
     }
-
-    /// Moves before the record at restart `restart` of `block`, which holds
-    /// no shared prefix. `restart` must be below the block's restart count.
+    pub(crate) fn value_range(&self) -> Range<usize> {
+        self.value.clone()
+    }
     pub(crate) fn seek_restart(&mut self, block: BlockView<'_>, restart: usize) {
         self.key.clear();
-        self.offset = restart_offset(block.restarts[restart]);
+        self.state = block.restart(restart).expect("validated restart");
     }
-
-    /// Moves before the first record of `block` whose user key is at or above
-    /// `target`, or to the end of the block if there is none.
-    ///
-    /// Versions of one key are stored newest first, so this stops at the newest
-    /// version. It searches the restart directory, then walks at most one
-    /// restart interval, reusing the key buffer. On error the position is reset.
     pub fn seek(&mut self, block: BlockView<'_>, target: &[u8]) -> Result<(), CorruptBlock> {
         self.reset();
         let result = self.walk_to(block, target);
@@ -193,72 +128,39 @@ impl BlockPosition {
         }
         result
     }
-
-    /// Walks from the search start to the first record at or above `target`.
-    /// The buffer holds the previous key, which that record is encoded against.
     fn walk_to(&mut self, block: BlockView<'_>, target: &[u8]) -> Result<(), CorruptBlock> {
-        let Some(start) = block.search_start(target)? else {
-            return Ok(());
-        };
-        self.offset = start;
-        let mut rest = &block.entries[start..];
-        while !rest.is_empty() {
-            let record = block.decode(&mut rest)?;
+        self.state = block.search_start(target)?;
+        while self.state.index < block.count {
+            let mut next = self.state;
+            let record = block.decode(&mut next)?;
             record
                 .check_key_len(self.key.len())
-                .map_err(|kind| CorruptBlock {
-                    offset: self.offset,
-                    kind,
-                })?;
+                .map_err(|kind| corrupt(self.state.meta, kind))?;
             if cmp_joined(&self.key[..record.shared], record.suffix, target).is_ge() {
-                return Ok(());
+                break;
             }
-            self.offset = block.entries.len() - rest.len();
             self.key.truncate(record.shared);
             self.key.extend_from_slice(record.suffix);
+            self.state = next;
         }
         Ok(())
     }
-
-    /// Advances to the next record of `block`, or returns `None` at its end.
-    ///
-    /// On error the position is unchanged.
     pub fn next_record<'p>(
         &'p mut self,
         block: BlockView<'p>,
     ) -> Result<Option<Record<'p>>, CorruptBlock> {
-        self.next_record_entries(block.entries)
-    }
-
-    /// Advances to the next record directly from a block's validated record
-    /// region, avoiding re-parsing the restart trailer on every record.
-    pub(crate) fn next_record_entries<'p>(
-        &'p mut self,
-        entries: &'p [u8],
-    ) -> Result<Option<Record<'p>>, CorruptBlock> {
-        let Some(mut rest) = entries.get(self.offset..) else {
-            return Err(CorruptBlock {
-                offset: entries.len(),
-                kind: Corruption::Truncated,
-            });
-        };
-        if rest.is_empty() {
+        if self.state.index == block.count {
             return Ok(None);
         }
-        let record = decode_record(&mut rest).map_err(|kind| CorruptBlock {
-            offset: self.offset,
-            kind,
-        })?;
+        let mut next = self.state;
+        let record = block.decode(&mut next)?;
         record
             .check_key_len(self.key.len())
-            .map_err(|kind| CorruptBlock {
-                offset: self.offset,
-                kind,
-            })?;
-
-        self.offset = entries.len() - rest.len();
+            .map_err(|kind| corrupt(self.state.meta, kind))?;
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
+        self.value = block.values_start + self.state.value..block.values_start + next.value;
+        self.state = next;
         Ok(Some(Record {
             key: &self.key,
             seq: record.seq,
@@ -267,179 +169,244 @@ impl BlockPosition {
     }
 }
 
-/// Constant-time access to block bytes whose validity is already established.
-///
-/// [`open`](Self::open) inspects only the trailer, so a reader can decompress
-/// into a reusable buffer and look up one key without walking the block.
-///
-/// # Trust contract
-///
-/// Reads are memory safe, panic free and bounded by the block length on every
-/// input, and report any malformed record, offset or prefix they touch as
-/// [`CorruptBlock`]. They cannot see what they do not touch: on invalid bytes,
-/// such as a block with disordered keys, a read may return a wrong answer
-/// instead of an error.
-///
-/// A correct answer therefore requires bytes known to be a valid block: built
-/// by [`BlockBuilder`](super::BlockBuilder), or accepted once by
-/// [`RecordWalk::validate_block_with`], and unchanged since. A checksum can show bytes are
-/// unchanged. It cannot show that whoever wrote them produced a valid block.
+/// Constant-time view of previously validated block bytes. Reads check every
+/// range they touch; full validation must precede trusting order or metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockView<'a> {
-    entries: &'a [u8],
-    restarts: &'a [[u8; U32_LEN]],
+    metadata: &'a [u8],
+    suffixes: &'a [u8],
+    values: &'a [u8],
+    directory: &'a [u8],
+    count: usize,
+    flags: u8,
+    common_tag: Option<u64>,
+    stride: usize,
+    values_start: usize,
 }
-
 impl<'a> BlockView<'a> {
-    /// Checks the trailer in constant time and returns a view of `bytes`.
     pub fn open(bytes: &'a [u8]) -> Result<Self, CorruptBlock> {
-        let corrupt = |offset, kind| CorruptBlock { offset, kind };
-
         if bytes.len() > MAX_BLOCK_LEN {
             return Err(corrupt(0, Corruption::BlockTooLong));
         }
-        let Some((body, count)) = bytes.split_last_chunk::<U32_LEN>() else {
-            return Err(corrupt(0, Corruption::Truncated));
-        };
-        let entries_len = (u32::from_le_bytes(*count) as usize)
-            .checked_mul(U32_LEN)
-            .and_then(|directory_len| body.len().checked_sub(directory_len))
-            .ok_or(corrupt(body.len(), Corruption::InvalidRestarts))?;
-        let (entries, directory) = body.split_at(entries_len);
-        let restarts = directory.as_chunks().0;
-
-        // Records require a first restart at offset 0, and no records none.
-        let directory_matches = match restarts.first() {
-            Some(&first) => !entries.is_empty() && restart_offset(first) == 0,
-            None => entries.is_empty(),
-        };
-        if !directory_matches {
-            return Err(corrupt(entries_len, Corruption::InvalidRestarts));
+        let header = bytes
+            .get(..HEADER_LEN)
+            .ok_or(corrupt(0, Corruption::Truncated))?;
+        let flags = header[0];
+        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META) != 0 {
+            return Err(corrupt(0, Corruption::InvalidRestarts));
         }
-        Ok(Self { entries, restarts })
-    }
-
-    /// Returns the length of the record region.
-    pub(crate) fn entries_len(self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns the newest version of `user_key`, which may be a tombstone, or
-    /// `None` if the block has no record for that key.
-    ///
-    /// Performs no heap allocation.
-    pub fn get(self, target: &[u8]) -> Result<Option<Version<'a>>, CorruptBlock> {
-        let Some(start) = self.search_start(target)? else {
-            return Ok(None);
+        let count = number(header, 1)?;
+        let meta_len = number(header, 5)?;
+        let suffix_len = number(header, 9)?;
+        let mut rest = &bytes[HEADER_LEN..];
+        let common_tag = if flags & FIXED_VALUE != 0 {
+            Some(varint::read(&mut rest).map_err(|kind| corrupt(HEADER_LEN, kind))?)
+        } else {
+            None
         };
-        let mut rest = &self.entries[start..];
-
-        // Keys are compared without rebuilding them. Scanning continues only
-        // while the current key is below the target, and `matched` is the
-        // length of their common prefix. `matched` never exceeds the target's
-        // length, so the slicing below holds on any input.
+        if common_tag.is_some_and(|tag| tag > MAX_VALUE_LEN as u64 + 1) {
+            return Err(corrupt(HEADER_LEN, Corruption::ValueTooLong));
+        }
+        // At least two key metadata bytes are required for every record.
+        if count > meta_len / 2 {
+            return Err(corrupt(1, Corruption::Truncated));
+        }
+        let direct_meta = flags == ZERO_SEQ | FIXED_VALUE | U8_META;
+        let stride = 4 + if direct_meta { 0 } else { 4 } + if common_tag.is_some() { 0 } else { 4 };
+        let directory_len = count
+            .div_ceil(RESTART_INTERVAL)
+            .checked_mul(stride)
+            .ok_or(corrupt(1, Corruption::InvalidRestarts))?;
+        let directory = take(&mut rest, directory_len)?;
+        let metadata = take(&mut rest, meta_len)?;
+        let suffixes = take(&mut rest, suffix_len)?;
+        let values_start = bytes.len() - rest.len();
+        let block = Self {
+            metadata,
+            suffixes,
+            values: rest,
+            directory,
+            count,
+            flags,
+            common_tag,
+            stride,
+            values_start,
+        };
+        if count == 0 && (!metadata.is_empty() || !suffixes.is_empty() || !rest.is_empty()) {
+            return Err(corrupt(1, Corruption::InvalidRestarts));
+        }
+        if count > 0 && block.restart(0)? != State::default() {
+            return Err(corrupt(1, Corruption::InvalidRestarts));
+        }
+        Ok(block)
+    }
+    /// Number of records; cursor offsets use record ordinals.
+    pub(crate) fn entries_len(self) -> usize {
+        self.count
+    }
+    fn restart(self, r: usize) -> Result<State, CorruptBlock> {
+        let entry = self
+            .directory
+            .get(r * self.stride..(r + 1) * self.stride)
+            .ok_or(corrupt(r, Corruption::InvalidRestarts))?;
+        let index = r * RESTART_INTERVAL;
+        let mut at = 4;
+        let meta = if self.stride == 4 {
+            2 * index
+        } else {
+            at += 4;
+            number(entry, 4)?
+        };
+        let value = if let Some(tag) = self.common_tag {
+            index
+                .checked_mul(tag.saturating_sub(1) as usize)
+                .ok_or(corrupt(r, Corruption::InvalidRestarts))?
+        } else {
+            number(entry, at)?
+        };
+        Ok(State {
+            index,
+            meta,
+            suffix: number(entry, 0)?,
+            value,
+        })
+    }
+    fn decode(self, state: &mut State) -> Result<RawRecord<'a>, CorruptBlock> {
+        let offset = state.meta;
+        let err = |kind| corrupt(offset, kind);
+        if state.index >= self.count {
+            return Err(err(Corruption::Truncated));
+        }
+        let mut meta = self
+            .metadata
+            .get(state.meta..)
+            .ok_or(err(Corruption::Truncated))?;
+        let (shared, suffix_len) = if self.flags & U8_META != 0 {
+            let m = take(&mut meta, 2)?;
+            (u64::from(m[0]), u64::from(m[1]))
+        } else {
+            (
+                varint::read(&mut meta).map_err(err)?,
+                varint::read(&mut meta).map_err(err)?,
+            )
+        };
+        let tag = if let Some(tag) = self.common_tag {
+            tag
+        } else {
+            varint::read(&mut meta).map_err(err)?
+        };
+        let seq = if self.flags & ZERO_SEQ != 0 {
+            0
+        } else {
+            varint::read(&mut meta).map_err(err)?
+        };
+        if shared > MAX_KEY_LEN as u64 || suffix_len > MAX_KEY_LEN as u64 {
+            return Err(err(Corruption::KeyTooLong));
+        }
+        if tag > MAX_VALUE_LEN as u64 + 1 {
+            return Err(err(Corruption::ValueTooLong));
+        }
+        let suffix = self
+            .suffixes
+            .get(state.suffix..)
+            .and_then(|s| s.get(..suffix_len as usize))
+            .ok_or(err(Corruption::Truncated))?;
+        let len = tag.saturating_sub(1) as usize;
+        let bytes = self
+            .values
+            .get(state.value..)
+            .and_then(|s| s.get(..len))
+            .ok_or(err(Corruption::Truncated))?;
+        state.index += 1;
+        state.meta = self.metadata.len() - meta.len();
+        state.suffix += suffix.len();
+        state.value += len;
+        Ok(RawRecord {
+            shared: shared as usize,
+            suffix,
+            seq,
+            value: if tag == 0 {
+                Value::Tombstone
+            } else {
+                Value::Bytes(bytes)
+            },
+        })
+    }
+    fn search_start(self, target: &[u8]) -> Result<State, CorruptBlock> {
+        let (mut lo, mut hi) = (0usize, self.count.div_ceil(RESTART_INTERVAL));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut state = self.restart(mid)?;
+            let record = self.decode(&mut state)?;
+            if record.shared != 0 {
+                return Err(corrupt(state.meta, Corruption::InvalidRestarts));
+            }
+            if record.suffix < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if self.count == 0 {
+            return Ok(State::default());
+        }
+        self.restart(lo.saturating_sub(1))
+    }
+    /// Returns the newest matching version without allocating or rebuilding keys.
+    pub fn get(self, target: &[u8]) -> Result<Option<Version<'a>>, CorruptBlock> {
+        let mut state = self.search_start(target)?;
         let mut matched = 0;
-        while !rest.is_empty() {
-            let record = self.decode(&mut rest)?;
-            // This key keeps a byte at position `matched` where the previous
-            // key was already below the target, so it is below it as well.
-            if record.shared > matched {
+        while state.index < self.count {
+            let r = self.decode(&mut state)?;
+            if r.shared > matched {
                 continue;
             }
-            // The first `shared` bytes are known to equal the target's.
-            let target_rest = &target[record.shared..];
-            let common = common_prefix_len(record.suffix, target_rest);
-            matched = record.shared + common;
-            match record.suffix.get(common).cmp(&target_rest.get(common)) {
+            let tail = &target[r.shared..];
+            let common = common_prefix_len(r.suffix, tail);
+            matched = r.shared + common;
+            match r.suffix.get(common).cmp(&tail.get(common)) {
                 Ordering::Less => {}
+                Ordering::Greater => return Ok(None),
                 Ordering::Equal => {
                     return Ok(Some(Version {
-                        seq: record.seq,
-                        value: record.value,
+                        seq: r.seq,
+                        value: r.value,
                     }));
                 }
-                Ordering::Greater => return Ok(None),
             }
         }
         Ok(None)
     }
-
-    /// Returns the offset of the record to start a search for `target` from,
-    /// within the record region, or `None` if the block has no records.
-    fn search_start(self, target: &[u8]) -> Result<Option<usize>, CorruptBlock> {
-        // Search for the last restart strictly below the target, rather than
-        // at or below it. Versions of one user key can span restarts, and the
-        // newest is the first of them.
-        let mut failure = None;
-        let below = self
-            .restarts
-            .partition_point(|&restart| match self.restart_key(restart) {
-                Ok(key) => key < target,
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
-            });
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        let Some(&start) = self.restarts.get(below.saturating_sub(1)) else {
-            return Ok(None);
-        };
-        let offset = restart_offset(start);
-        if offset > self.entries.len() {
-            return Err(CorruptBlock {
-                offset,
-                kind: Corruption::InvalidRestarts,
-            });
-        }
-        Ok(Some(offset))
-    }
-
-    /// Returns the key of a restart record, which is stored whole.
-    fn restart_key(self, restart: [u8; U32_LEN]) -> Result<&'a [u8], CorruptBlock> {
-        let offset = restart_offset(restart);
-        let invalid = CorruptBlock {
-            offset,
-            kind: Corruption::InvalidRestarts,
-        };
-        let mut rest = self.entries.get(offset..).ok_or(invalid)?;
-        let record = self.decode(&mut rest)?;
-        if record.shared != 0 {
-            return Err(invalid);
-        }
-        Ok(record.suffix)
-    }
-
-    /// Decodes the record at the front of `rest`, a suffix of the entries.
-    fn decode(self, rest: &mut &'a [u8]) -> Result<RawRecord<'a>, CorruptBlock> {
-        decode_record(rest).map_err(|kind| CorruptBlock {
-            offset: self.entries.len() - rest.len(),
-            kind,
-        })
-    }
 }
-
-/// Orders the key `prefix` + `suffix` against `target` without joining them.
+fn corrupt(offset: usize, kind: Corruption) -> CorruptBlock {
+    CorruptBlock { offset, kind }
+}
+fn number(bytes: &[u8], at: usize) -> Result<usize, CorruptBlock> {
+    let b: [u8; 4] = bytes
+        .get(at..at + 4)
+        .ok_or(corrupt(at, Corruption::Truncated))?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(b) as usize)
+}
+fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], CorruptBlock> {
+    let (head, tail) = rest
+        .split_at_checked(len)
+        .ok_or(corrupt(0, Corruption::Truncated))?;
+    *rest = tail;
+    Ok(head)
+}
 fn cmp_joined(prefix: &[u8], suffix: &[u8], target: &[u8]) -> Ordering {
     let (head, tail) = target.split_at(prefix.len().min(target.len()));
     prefix.cmp(head).then_with(|| suffix.cmp(tail))
 }
-
-fn restart_offset(restart: [u8; U32_LEN]) -> usize {
-    u32::from_le_bytes(restart) as usize
-}
-
 struct RawRecord<'a> {
     shared: usize,
     suffix: &'a [u8],
     seq: u64,
     value: Value<'a>,
 }
-
 impl RawRecord<'_> {
-    /// Checks the key this record forms from a previous key of the given
-    /// length. Passing this also bounds any key buffer by [`MAX_KEY_LEN`].
     fn check_key_len(&self, previous_len: usize) -> Result<(), Corruption> {
         if self.shared > previous_len {
             return Err(Corruption::InvalidPrefix);
@@ -449,43 +416,6 @@ impl RawRecord<'_> {
         }
         Ok(())
     }
-}
-
-/// Decodes the record at the front of `input`, advancing past it on success.
-fn decode_record<'a>(input: &mut &'a [u8]) -> Result<RawRecord<'a>, Corruption> {
-    let mut cursor = *input;
-    let shared = varint::read(&mut cursor)?;
-    let suffix_len = varint::read(&mut cursor)?;
-    let value_tag = varint::read(&mut cursor)?;
-    let seq = varint::read(&mut cursor)?;
-
-    if shared > MAX_KEY_LEN as u64 || suffix_len > MAX_KEY_LEN as u64 {
-        return Err(Corruption::KeyTooLong);
-    }
-    if value_tag > MAX_VALUE_LEN as u64 + 1 {
-        return Err(Corruption::ValueTooLong);
-    }
-    // The limit checks above make these conversions lossless.
-    let (suffix, cursor) = cursor
-        .split_at_checked(suffix_len as usize)
-        .ok_or(Corruption::Truncated)?;
-    let (value, cursor) = match value_tag.checked_sub(1) {
-        None => (Value::Tombstone, cursor),
-        Some(value_len) => {
-            let (bytes, cursor) = cursor
-                .split_at_checked(value_len as usize)
-                .ok_or(Corruption::Truncated)?;
-            (Value::Bytes(bytes), cursor)
-        }
-    };
-
-    *input = cursor;
-    Ok(RawRecord {
-        shared: shared as usize,
-        suffix,
-        seq,
-        value,
-    })
 }
 
 /// Full validation state, which can continue across adjacent blocks.
@@ -532,21 +462,21 @@ impl RecordWalk {
     ) -> Result<usize, CorruptBlock> {
         let corrupt = |offset, kind| CorruptBlock { offset, kind };
 
-        let BlockView { entries, restarts } = BlockView::open(bytes)?;
-        let mut pending_restarts = restarts
-            .iter()
-            .map(|&restart| restart_offset(restart))
-            .peekable();
-
-        let mut rest = entries;
+        let block = BlockView::open(bytes)?;
+        let mut state = State::default();
         self.block_settled = true;
-        while !rest.is_empty() {
-            let offset = entries.len() - rest.len();
-            let record = decode_record(&mut rest).map_err(|kind| corrupt(offset, kind))?;
+        while state.index < block.count {
+            let offset = state.meta;
+            if state.index.is_multiple_of(RESTART_INTERVAL) {
+                let expected = block.restart(state.index / RESTART_INTERVAL)?;
+                if expected != state {
+                    return Err(corrupt(offset, Corruption::InvalidRestarts));
+                }
+            }
+            let record = block.decode(&mut state)?;
             self.block_settled &= record.seq == 0 && record.value != Value::Tombstone;
 
-            let is_restart = pending_restarts.next_if_eq(&offset).is_some();
-            if is_restart && record.shared != 0 {
+            if (state.index - 1).is_multiple_of(RESTART_INTERVAL) && record.shared != 0 {
                 return Err(corrupt(offset, Corruption::InvalidRestarts));
             }
             record
@@ -591,12 +521,13 @@ impl RecordWalk {
             self.record_count += 1;
         }
 
-        // Offsets that are unsorted, repeated, past the end or off a record
-        // boundary are never consumed by the walk above.
-        if pending_restarts.next().is_some() {
-            return Err(corrupt(entries.len(), Corruption::InvalidRestarts));
+        if state.meta != block.metadata.len()
+            || state.suffix != block.suffixes.len()
+            || state.value != block.values.len()
+        {
+            return Err(corrupt(state.meta, Corruption::InvalidRestarts));
         }
-        Ok(entries.len())
+        Ok(block.count)
     }
 }
 

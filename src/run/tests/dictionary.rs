@@ -126,8 +126,8 @@ fn adaptive_blocks_reach_but_do_not_exceed_the_raw_cap() {
     assert!(lengths.iter().all(|&n| n <= RAW_BLOCK_CAP));
     assert!(lengths.iter().any(|&n| n > RAW_BLOCK_CAP - 8192));
     check(&run, 300, 4096);
-    // Four-byte keys, four varints (six bytes), and an eight-byte trailer.
-    let exact = build(Codec::Zstd, RAW_BLOCK_CAP, 2, RAW_BLOCK_CAP - 18);
+    // A fixed-value singleton has a 30-byte split header, directory and key.
+    let exact = build(Codec::Zstd, RAW_BLOCK_CAP, 2, RAW_BLOCK_CAP - 30);
     assert_eq!(exact.block_count(), 2);
     for i in 0..2 {
         assert_eq!(exact.view().frame(i).unwrap().decoded_len, RAW_BLOCK_CAP);
@@ -250,10 +250,10 @@ fn raw_cuts_count_encoded_prefixes_and_restart_keys() {
             .unwrap();
     }
     let run = b.finish();
-    // A 60 KB restart key leaves room for at least four records per block.
-    assert!(run.block_count() <= 32);
+    // A key larger than the raw cap must occupy a singleton block.
+    assert_eq!(run.block_count(), 128);
     for i in 0..run.block_count() {
-        assert!(run.view().frame(i).unwrap().decoded_len <= RAW_BLOCK_CAP);
+        assert!(run.view().frame(i).unwrap().decoded_len < RAW_BLOCK_CAP + 60_000 + 1024);
     }
     Run::new(run.as_bytes()).unwrap();
 }
@@ -323,7 +323,7 @@ fn scope_closes_at_stored_target_raw_cap_and_drift_guard() {
     // 2. Raw cap: ultra-compressible values hit 8 * 64 KiB = 512 KiB raw well
     // below the 256 KiB stored target.
     let mut raw_builder = RunBuilder::new(Codec::Zstd);
-    raw_builder.limit_segment_len(RAW_BLOCK_CAP);
+    raw_builder.limit_segment_len(super::super::dictionary::SAMPLE_LEN);
     for i in 0..1_200u32 {
         raw_builder
             .add(&i.to_be_bytes(), 1, Value::Bytes(&[7u8; 700]))
@@ -334,7 +334,8 @@ fn scope_closes_at_stored_target_raw_cap_and_drift_guard() {
     assert!(raw_segs.len() >= 2, "{raw_segs:?}");
     let raw_dict_len = raw_run.view().frame(0).unwrap().dictionary.len();
     assert!(
-        raw_segs[0].0 > 7 * RAW_BLOCK_CAP && raw_segs[0].0 <= 8 * RAW_BLOCK_CAP,
+        raw_segs[0].0 > 7 * super::super::dictionary::SAMPLE_LEN
+            && raw_segs[0].0 <= 8 * super::super::dictionary::SAMPLE_LEN,
         "first segment must close at raw cap: {:?}",
         raw_segs[0]
     );
@@ -349,7 +350,7 @@ fn scope_closes_at_stored_target_raw_cap_and_drift_guard() {
     // records triggers a ratio jump within the first 64 KiB drift window,
     // closing well below both the stored target and the raw cap.
     let mut drift_builder = RunBuilder::new(Codec::Zstd);
-    drift_builder.limit_segment_len(RAW_BLOCK_CAP);
+    drift_builder.limit_segment_len(super::super::dictionary::SAMPLE_LEN);
     for i in 0..80u32 {
         drift_builder
             .add(&i.to_be_bytes(), 1, Value::Bytes(&[b'z'; 1000]))
@@ -365,7 +366,8 @@ fn scope_closes_at_stored_target_raw_cap_and_drift_guard() {
     assert!(drift_segs.len() >= 2, "{drift_segs:?}");
     let drift_dict_len = drift_run.view().frame(0).unwrap().dictionary.len();
     assert!(
-        drift_segs[0].0 > RAW_BLOCK_CAP && drift_segs[0].0 < 4 * RAW_BLOCK_CAP,
+        drift_segs[0].0 > super::super::dictionary::SAMPLE_LEN
+            && drift_segs[0].0 < 4 * super::super::dictionary::SAMPLE_LEN,
         "drift guard must close early: {:?}",
         drift_segs[0]
     );
@@ -380,7 +382,7 @@ fn scope_closes_at_stored_target_raw_cap_and_drift_guard() {
 #[test]
 fn run_ending_mid_scope_recovers_and_reads_all_records() {
     let mut b = RunBuilder::new(Codec::Zstd);
-    b.limit_segment_len(RAW_BLOCK_CAP);
+    b.limit_segment_len(super::super::dictionary::SAMPLE_LEN);
     // ~2.5 sampled-segment lengths leaves an open continuation with a partial
     // final block when finish() runs.
     let count = 330u32;
@@ -395,7 +397,10 @@ fn run_ending_mid_scope_recovers_and_reads_all_records() {
     let run = b.finish();
     let totals = segment_totals(&run);
     assert_eq!(totals.len(), 1);
-    assert!(totals[0].0 > 2 * RAW_BLOCK_CAP && totals[0].0 < 4 * RAW_BLOCK_CAP);
+    assert!(
+        totals[0].0 > 2 * super::super::dictionary::SAMPLE_LEN
+            && totals[0].0 < 4 * super::super::dictionary::SAMPLE_LEN
+    );
     let (recovered, max_seq) = Run::recover(run.as_bytes().to_vec()).unwrap();
     assert_eq!(max_seq, u64::from(count));
     let mut w = ReadWorkspace::new();
@@ -408,7 +413,7 @@ fn run_ending_mid_scope_recovers_and_reads_all_records() {
 #[test]
 fn corruption_in_continuation_frame_is_rejected() {
     let mut b = RunBuilder::new(Codec::Zstd);
-    b.limit_segment_len(RAW_BLOCK_CAP);
+    b.limit_segment_len(super::super::dictionary::SAMPLE_LEN);
     let count = 400u32;
     for i in 0..count {
         b.add(&i.to_be_bytes(), 1, Value::Bytes(&[b'k'; 600]))
@@ -417,13 +422,13 @@ fn corruption_in_continuation_frame_is_rejected() {
     let run = b.finish();
     let view = run.view();
     assert_eq!(view.segment_count(), 1);
-    // Find a block strictly past the sampled prefix (after RAW_BLOCK_CAP raw).
+    // Find a block strictly past the sampled prefix (after super::super::dictionary::SAMPLE_LEN raw).
     let mut raw_seen = 0usize;
     let mut offset = 0usize;
     let mut target_block = None;
     for block in 0..view.block_count() {
         let f = view.frame(block).unwrap();
-        if raw_seen >= RAW_BLOCK_CAP {
+        if raw_seen >= super::super::dictionary::SAMPLE_LEN {
             target_block = Some((block, offset, view.block_bytes(block)));
             break;
         }
@@ -472,7 +477,7 @@ fn weakly_compressible_segments_stay_at_one_sampled_prefix() {
             "sampled prefix should already reach stored cap: raw={raw}, stored={stored}"
         );
         assert!(
-            raw <= seg_len + RAW_BLOCK_CAP,
+            raw <= seg_len + 2 * super::super::dictionary::SAMPLE_LEN,
             "weakly compressible segment must not continue past one prefix: raw={raw}"
         );
     }
@@ -530,8 +535,8 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     );
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
-const DEFAULT_TEXT_LEN: usize = 1_604_111;
-const DEFAULT_TEXT_CRC: u32 = 0x3e0e_4d20;
+const DEFAULT_TEXT_LEN: usize = 1_358_105;
+const DEFAULT_TEXT_CRC: u32 = 3_695_659_865;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {

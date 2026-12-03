@@ -1,44 +1,107 @@
-//! Deterministic block encoding with prefix sharing and restart keys.
-//! Records must arrive in internal-key order; preflight checks let callers
-//! finish a full block and retry without losing the rejected record.
-
-use std::fmt;
+//! Split block construction with flags accumulated while records arrive.
 
 use super::{
-    MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, U32_LEN, Value, common_prefix_len,
-    varint,
+    FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, U8_META,
+    Value, ZERO_SEQ, common_prefix_len, varint,
 };
+use std::fmt;
 
-/// Encodes records, supplied in block order, into an immutable block.
-///
-/// Records must arrive by user key ascending, then sequence number descending.
-/// A rejected [`check`](Self::check) leaves the builder unchanged, so a caller can
-/// respond to [`BuildError::BlockFull`] by finishing this block and retrying
-/// the record in a new one.
-#[derive(Debug, Default)]
-pub struct BlockBuilder {
-    /// Sealed blocks, then the open block's records from `start`.
-    entries: Vec<u8>,
-    start: usize,
-    restarts: Vec<u32>,
-    last_key: Vec<u8>,
-    last_seq: u64,
-    record_count: usize,
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    shared: usize,
+    suffix: usize,
+    tag: u64,
+    seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Shape {
+    count: usize,
+    key_meta: usize,
+    tags: usize,
+    seqs: usize,
+    suffixes: usize,
+    values: usize,
+    common_tag: Option<u64>,
+    small: bool,
+    zero: bool,
+}
+impl Shape {
+    fn with(mut self, shared: usize, suffix: usize, seq: u64, value: Value<'_>) -> Self {
+        let tag = match value {
+            Value::Tombstone => 0,
+            Value::Bytes(v) => v.len() as u64 + 1,
+        };
+        self.common_tag = if self.count == 0 {
+            Some(tag)
+        } else {
+            self.common_tag.filter(|&t| t == tag)
+        };
+        self.small = (self.count == 0 || self.small) && shared < 256 && suffix < 256;
+        self.zero = (self.count == 0 || self.zero) && seq == 0;
+        self.count += 1;
+        self.key_meta += varint::encoded_len(shared as u64) + varint::encoded_len(suffix as u64);
+        self.tags += varint::encoded_len(tag);
+        self.seqs += varint::encoded_len(seq);
+        self.suffixes += suffix;
+        self.values += tag.saturating_sub(1) as usize;
+        self
+    }
+    fn flags(self) -> u8 {
+        u8::from(self.zero) * ZERO_SEQ
+            | u8::from(self.common_tag.is_some()) * FIXED_VALUE
+            | u8::from(self.small) * U8_META
+    }
+    fn stride(self) -> usize {
+        4 + if self.small && self.zero && self.common_tag.is_some() {
+            0
+        } else {
+            4
+        } + if self.common_tag.is_some() { 0 } else { 4 }
+    }
+    fn meta_len(self) -> usize {
+        (if self.small {
+            2 * self.count
+        } else {
+            self.key_meta
+        }) + if self.common_tag.is_none() {
+            self.tags
+        } else {
+            0
+        } + if self.zero { 0 } else { self.seqs }
+    }
+    fn len(self) -> usize {
+        HEADER_LEN
+            + self.common_tag.map_or(0, varint::encoded_len)
+            + self.count.div_ceil(RESTART_INTERVAL) * self.stride()
+            + self.meta_len()
+            + self.suffixes
+            + self.values
+    }
+}
+
+/// Encodes internally sorted records into a split block.
+#[derive(Debug, Default)]
+pub struct BlockBuilder {
+    entries: Vec<Entry>,
+    suffixes: Vec<u8>,
+    values: Vec<u8>,
+    sealed: Vec<u8>,
+    last_key: Vec<u8>,
+    last_seq: u64,
+    shape: Shape,
+}
 impl BlockBuilder {
     /// Creates an empty builder.
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Appends one record.
+    /// Appends one record after checking its size and order.
     #[cfg(test)]
-    pub fn add(&mut self, user_key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
-        self.check(user_key, seq, value)?;
-        self.append(user_key, seq, value)
+    pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
+        self.check(key, seq, value)?;
+        self.append(key, seq, value)
     }
-
     /// Checks limits and order against the previous record.
     #[cfg(test)]
     pub(crate) fn check(
@@ -48,7 +111,7 @@ impl BlockBuilder {
         value: Value<'_>,
     ) -> Result<(), BuildError> {
         Self::check_limits(user_key, value)?;
-        if self.record_count > 0 {
+        if !self.is_empty() {
             use std::cmp::Ordering;
             match super::cmp_internal(&self.last_key, self.last_seq, user_key, seq) {
                 Ordering::Less => {}
@@ -75,27 +138,9 @@ impl BlockBuilder {
         Ok(())
     }
 
-    /// Exact encoded length after an already checked record, including restarts.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn encoded_len_after(&self, key: &[u8], seq: u64, value: Value<'_>) -> usize {
-        self.project(key, seq, value).after
-    }
-
-    /// The encoded lengths of an already checked record, computed once: in
-    /// this block, and in a block of its own, which bounds the bytes it adds
-    /// to any block.
     pub(crate) fn project(&self, key: &[u8], seq: u64, value: Value<'_>) -> Projection {
-        let restart = self.record_count.is_multiple_of(RESTART_INTERVAL);
-        let shared = if restart {
-            0
-        } else {
-            common_prefix_len(&self.last_key, key)
-        };
-        self.project_with_shared(key, seq, value, restart, shared)
+        self.project_with_common(key, seq, value, common_prefix_len(&self.last_key, key))
     }
-
-    /// [`project`](Self::project) when the caller has already computed the
-    /// common prefix length with [`last_key`](Self::last_key).
     pub(crate) fn project_with_common(
         &self,
         key: &[u8],
@@ -103,167 +148,167 @@ impl BlockBuilder {
         value: Value<'_>,
         common: usize,
     ) -> Projection {
-        let restart = self.record_count.is_multiple_of(RESTART_INTERVAL);
-        let shared = if restart { 0 } else { common };
-        self.project_with_shared(key, seq, value, restart, shared)
+        let shared = if self.len().is_multiple_of(RESTART_INTERVAL) {
+            0
+        } else {
+            common
+        };
+        Projection {
+            shared,
+            after: self
+                .shape
+                .with(shared, key.len() - shared, seq, value)
+                .len(),
+            single: Shape::default().with(0, key.len(), seq, value).len(),
+        }
     }
-
-    fn project_with_shared(
-        &self,
+    #[cfg(test)]
+    pub(crate) fn append(
+        &mut self,
         key: &[u8],
         seq: u64,
         value: Value<'_>,
-        restart: bool,
-        shared: usize,
-    ) -> Projection {
-        let (tag, len) = match value {
-            Value::Bytes(v) => (v.len() as u64 + 1, v.len()),
-            Value::Tombstone => (0, 0),
-        };
-        let fixed = varint::encoded_len(tag) + varint::encoded_len(seq) + len;
-        let suffix = key.len() - shared;
-        let record = varint::encoded_len(shared as u64)
-            + varint::encoded_len(suffix as u64)
-            + fixed
-            + suffix;
-        Projection {
-            shared,
-            record,
-            after: self.encoded_len() + record + if restart { U32_LEN } else { 0 },
-            single: 1 + varint::encoded_len(key.len() as u64) + fixed + key.len() + 2 * U32_LEN,
-        }
-    }
-
-    /// Encodes a record that has passed [`check`](Self::check).
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(crate) fn append(
-        &mut self,
-        user_key: &[u8],
-        seq: u64,
-        value: Value<'_>,
     ) -> Result<(), BuildError> {
-        let projection = self.project(user_key, seq, value);
-        self.append_projected(user_key, seq, value, projection)
+        self.append_projected(key, seq, value, self.project(key, seq, value))
     }
-
-    /// [`append`](Self::append) with the record's [`project`](Self::project)
-    /// result, taken since the last change to this builder.
     pub(crate) fn append_projected(
         &mut self,
-        user_key: &[u8],
+        key: &[u8],
         seq: u64,
         value: Value<'_>,
-        projection: Projection,
+        p: Projection,
     ) -> Result<(), BuildError> {
-        let (value_tag, value_bytes): (u64, &[u8]) = match value {
-            Value::Tombstone => (0, &[]),
-            Value::Bytes(bytes) => (bytes.len() as u64 + 1, bytes),
-        };
-        if projection.after > MAX_BLOCK_LEN {
+        if p.after > MAX_BLOCK_LEN {
             return Err(BuildError::BlockFull);
         }
-        let shared = projection.shared;
-        let suffix = &user_key[shared..];
-        self.entries.reserve(projection.record);
-        if self.record_count.is_multiple_of(RESTART_INTERVAL) {
-            // Offsets are below MAX_BLOCK_LEN, which fits in u32.
-            self.restarts.push((self.entries.len() - self.start) as u32);
+        let tag = match value {
+            Value::Tombstone => 0,
+            Value::Bytes(v) => v.len() as u64 + 1,
+        };
+        self.shape = self.shape.with(p.shared, key.len() - p.shared, seq, value);
+        self.entries.push(Entry {
+            shared: p.shared,
+            suffix: key.len() - p.shared,
+            tag,
+            seq,
+        });
+        self.suffixes.extend_from_slice(&key[p.shared..]);
+        if let Value::Bytes(v) = value {
+            self.values.extend_from_slice(v);
         }
-        let mut header = [0u8; 4 * varint::MAX_LEN];
-        let mut header_len = 0;
-        varint::write_into(&mut header, &mut header_len, shared as u64);
-        varint::write_into(&mut header, &mut header_len, suffix.len() as u64);
-        varint::write_into(&mut header, &mut header_len, value_tag);
-        varint::write_into(&mut header, &mut header_len, seq);
-        self.entries.extend_from_slice(&header[..header_len]);
-        self.entries.extend_from_slice(suffix);
-        self.entries.extend_from_slice(value_bytes);
-
-        self.last_key.truncate(shared);
-        self.last_key.extend_from_slice(suffix);
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key);
         self.last_seq = seq;
-        self.record_count += 1;
         Ok(())
     }
+    /// Open-block metadata scratch: at least two encoded bytes per record,
+    /// with at most twice the required vector capacity.
+    pub(crate) fn metadata_allowance(raw_cap: usize) -> usize {
+        raw_cap.saturating_mul(size_of::<Entry>())
+    }
 
-    /// Returns the number of records added so far.
+    /// Number of records in the open block.
     pub fn len(&self) -> usize {
-        self.record_count
+        self.shape.count
     }
-
-    /// Returns whether no records have been added.
+    /// Whether the open block is empty.
     pub fn is_empty(&self) -> bool {
-        self.record_count == 0
+        self.len() == 0
     }
-
-    /// Returns the exact encoded length, including the restart directory.
+    /// Exact encoded length of the open block.
     pub fn encoded_len(&self) -> usize {
-        self.entries.len() - self.start + self.restarts.len() * U32_LEN + U32_LEN
+        self.shape.len()
     }
-
-    /// Writes the restart directory and returns the finished block bytes.
-    ///
-    /// The result is never longer than [`MAX_BLOCK_LEN`] because
-    /// [`add`](Self::add) accounts for the directory before accepting a record.
     #[cfg(test)]
-    pub fn finish(self) -> Vec<u8> {
-        let mut block = self.entries;
-        block.reserve_exact(self.restarts.len() * U32_LEN + U32_LEN);
-        write_directory(&self.restarts, &mut block);
-        block
+    pub fn finish(mut self) -> Vec<u8> {
+        self.seal();
+        self.sealed
     }
-
-    /// Appends the finished block to `out` and empties this builder, keeping
-    /// its buffers. The last key stays readable until the next record.
+    /// Appends the block and clears it, retaining build buffers.
+    #[cfg(test)]
     pub(crate) fn flush_into(&mut self, out: &mut Vec<u8>) {
-        out.reserve(self.encoded_len());
-        out.extend_from_slice(&self.entries[self.start..]);
-        write_directory(&self.restarts, out);
-        self.entries.truncate(self.start);
-        self.restarts.clear();
-        self.record_count = 0;
+        self.seal();
+        out.extend_from_slice(&self.sealed);
+        self.clear_sealed();
     }
-
-    /// Finishes the open block in place, after the blocks sealed before it,
-    /// and empties the open block. The last key stays readable until the
-    /// next record.
+    /// Seals the open block, keeping its last key.
     pub(crate) fn seal(&mut self) {
-        write_directory(&self.restarts, &mut self.entries);
-        self.start = self.entries.len();
-        self.restarts.clear();
-        self.record_count = 0;
+        let s = self.shape;
+        let out = &mut self.sealed;
+        out.reserve(s.len());
+        out.push(s.flags());
+        for n in [s.count, s.meta_len(), s.suffixes] {
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        if let Some(tag) = s.common_tag {
+            varint::write(out, tag);
+        }
+        let directory = out.len();
+        out.resize(
+            directory + s.count.div_ceil(RESTART_INTERVAL) * s.stride(),
+            0,
+        );
+        let meta_start = out.len();
+        let (mut suffix, mut value) = (0usize, 0usize);
+        for (i, e) in self.entries.iter().enumerate() {
+            if i.is_multiple_of(RESTART_INTERVAL) {
+                let mut at = directory + i / RESTART_INTERVAL * s.stride();
+                let meta_offset = out.len() - meta_start;
+                let mut put = |n: usize| {
+                    out[at..at + 4].copy_from_slice(&(n as u32).to_le_bytes());
+                    at += 4;
+                };
+                put(suffix);
+                if !(s.small && s.zero && s.common_tag.is_some()) {
+                    put(meta_offset);
+                }
+                if s.common_tag.is_none() {
+                    put(value);
+                }
+            }
+            if s.small {
+                out.extend_from_slice(&[e.shared as u8, e.suffix as u8]);
+            } else {
+                varint::write(out, e.shared as u64);
+                varint::write(out, e.suffix as u64);
+            }
+            if s.common_tag.is_none() {
+                varint::write(out, e.tag);
+            }
+            if !s.zero {
+                varint::write(out, e.seq);
+            }
+            suffix += e.suffix;
+            value += e.tag.saturating_sub(1) as usize;
+        }
+        out.extend_from_slice(&self.suffixes);
+        out.extend_from_slice(&self.values);
+        self.entries.clear();
+        self.suffixes.clear();
+        self.values.clear();
+        self.shape = Shape::default();
     }
-
-    /// The finished blocks sealed since the last [`clear_sealed`](Self::clear_sealed).
     pub(crate) fn sealed(&self) -> &[u8] {
-        &self.entries[..self.start]
+        &self.sealed
     }
-
-    /// Discards the sealed blocks; the open block must be empty.
     pub(crate) fn clear_sealed(&mut self) {
         debug_assert!(self.is_empty());
-        self.entries.clear();
-        self.start = 0;
+        self.sealed.clear();
     }
-
-    /// Release unusually large empty build buffers after an oversized record.
     pub(crate) fn trim_empty(&mut self, limit: usize) {
-        debug_assert!(self.is_empty() && self.start == 0);
-        if self.entries.capacity() > limit {
+        debug_assert!(self.is_empty() && self.sealed.is_empty());
+        if self.entries.capacity() * size_of::<Entry>() > limit {
             self.entries = Vec::new();
         }
-        if self.restarts.capacity() * U32_LEN > limit {
-            self.restarts = Vec::new();
+        for b in [&mut self.suffixes, &mut self.values, &mut self.sealed] {
+            if b.capacity() > limit {
+                *b = Vec::new();
+            }
         }
     }
-
-    /// Returns the user key of the most recently added record.
     pub(crate) fn last_key(&self) -> &[u8] {
         &self.last_key
     }
-
-    /// Makes `key` the last key for prefix sharing and order, as if a record
-    /// of it ended a block finished elsewhere. The open block must be empty.
     pub(crate) fn set_last_key(&mut self, key: &[u8]) {
         debug_assert!(self.is_empty());
         self.last_key.clear();
@@ -272,36 +317,20 @@ impl BlockBuilder {
     }
 }
 
-/// A record's encoded lengths from [`BlockBuilder::project`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Projection {
     shared: usize,
-    /// The record's bytes, excluding any restart entry.
-    record: usize,
-    /// The open block's encoded length with the record.
     pub after: usize,
-    /// The encoded length of a block holding only the record.
     pub single: usize,
 }
-
 impl Projection {
-    /// The projection after the open block was finished, which makes the
-    /// record a new block's first.
     pub(crate) fn in_new_block(self) -> Self {
         Self {
             shared: 0,
-            record: self.single - 2 * U32_LEN,
             after: self.single,
             single: self.single,
         }
     }
-}
-
-fn write_directory(restarts: &[u32], out: &mut Vec<u8>) {
-    for offset in restarts {
-        out.extend_from_slice(&offset.to_le_bytes());
-    }
-    out.extend_from_slice(&(restarts.len() as u32).to_le_bytes());
 }
 
 /// Why a record was rejected by [`BlockBuilder::check`] or [`BlockBuilder::append`].

@@ -898,7 +898,7 @@ fn the_smallest_budget_admits_the_smallest_record() {
 /// whatever the length.
 #[test]
 fn adaptive_compression_accepts_every_compressed_target() {
-    for block_size in [1, 4 << 10, 16 << 10, 64 << 10] {
+    for block_size in [1, 512, 4 << 10, 16 << 10] {
         let engine = Engine::in_memory(Options {
             compression: Compression::Zstd,
             block_size,

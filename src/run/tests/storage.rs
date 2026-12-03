@@ -35,12 +35,15 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
             built.view().index_len() + built.backing.restart_heads.len() * 8
         );
         let raw = RunView::open(&bytes).unwrap();
+        let separators: Vec<_> = (0..raw.block_count())
+            .map(|i| raw.last_key(i).unwrap().to_vec())
+            .collect();
         for target in keys.iter().cloned().chain(keys.iter().map(|key| {
             let mut absent = key.clone();
             absent.push(0);
             absent
         })) {
-            let at = keys.partition_point(|key| key < &target);
+            let at = separators.partition_point(|key| key < &target);
             let expected = (at < keys.len()).then_some(at);
             assert_eq!(raw.locate(&target).unwrap(), expected);
             for run in [&built, &recovered] {
@@ -101,10 +104,7 @@ fn parts(run: &Run<Vec<u8>>) -> &Segmented {
 fn multiple_allocations_preserve_serialization_and_all_read_paths() {
     for codec in [Codec::None, Codec::Zstd] {
         let run = build(codec);
-        assert_eq!(
-            run.view().segments.len(),
-            if codec == Codec::Zstd { 1 } else { 0 }
-        );
+        assert_eq!(run.view().segments.is_empty(), codec == Codec::None);
         if codec == Codec::Zstd {
             assert_eq!(parts(&run).allocations.len(), 1);
         } else {
@@ -138,7 +138,7 @@ fn multiple_allocations_preserve_serialization_and_all_read_paths() {
 }
 #[test]
 fn a_segment_exactly_at_the_raw_boundary_ends_before_the_next_record() {
-    let value = vec![7; SEGMENT_RAW_LEN - 16];
+    let value = vec![7; SEGMENT_RAW_LEN - 29];
     let mut block = BlockBuilder::new();
     block.add(b"a", 1, Value::Bytes(&value)).unwrap();
     assert_eq!(block.encoded_len(), SEGMENT_RAW_LEN);

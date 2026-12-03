@@ -12,7 +12,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `level_ratio` | `10` | `>= 2` | Fewer levels, less memory and faster reads vs more write amplification |
 | `background_threads` | half of CPUs, at least 1 | `>= 1` | Faster compaction and recovery vs CPU and transient memory |
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
-| `block_size` | `1 KiB` (stored) | `1 B..=64 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
+| `block_size` | `1 KiB` (stored) | `1 B..=16 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
 
 ## Field details
@@ -74,10 +74,10 @@ so changing this option on reopen works without migrating existing runs;
 compaction re-encodes only rewritten blocks (copied-forward blocks keep their
 existing encoding).
 
-- `Compression::Zstd` (default): Zstandard level 1 with per-segment raw
+- `Compression::Zstd` (default): Zstandard level 3 with per-segment raw
   dictionaries (up to 16 KiB) and adaptive blocks targeting `block_size`. Best
   stored memory on structured data.
-- `Compression::ZstdFastDecode`: Zstandard level 1 with uncompressed literals.
+- `Compression::ZstdFastDecode`: Zstandard level 3 with uncompressed literals.
   Faster point reads and no slower writes on compressible data, at the cost of
   more stored bytes. On weakly compressible data, blocks end up larger than
   `Uncompressed`—use `Uncompressed` there instead.
@@ -87,7 +87,10 @@ existing encoding).
 ### `block_size`
 
 Target **stored** (compressed) bytes per block, not raw bytes. Raw block length
-adapts from each segment's compressibility up to a 64 KiB raw cap. Ignored when
+adapts from blocks compressed by the real encoder with the segment dictionary,
+up to a 16 KiB raw cap. A single oversized record occupies its own block.
+The buffered prefix is re-cut once its dictionary is known; later blocks
+update the length estimate as they are compressed. Ignored when
 `compression` is `Compression::Uncompressed`.
 
 - **Raising it** (for example, 4–16 KiB) gives faster bulk loads and smaller

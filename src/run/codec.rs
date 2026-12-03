@@ -9,7 +9,7 @@ use zstd_safe::{CCtx, CParameter, DCtx, DParameter, FrameFormat, ParamSwitch};
 pub enum Codec {
     /// Read blocks directly from the run.
     None,
-    /// Zstandard level 1 with a raw-content segment dictionary.
+    /// Zstandard level 3 with a raw-content segment dictionary.
     #[default]
     Zstd,
 }
@@ -33,7 +33,7 @@ impl From<Codec> for Encoding {
     }
 }
 
-pub(super) const ZSTD_LEVEL: i32 = 1;
+pub(super) const ZSTD_LEVEL: i32 = 3;
 
 /// Conservative allowance for a segment's prepared tables and their
 /// dictionary copy, held by the compression context.
@@ -107,20 +107,6 @@ impl Compressor {
         }
     }
 
-    /// Compressed length of `sample` at level 1 without a dictionary, with
-    /// the builder's literal setting, for a ratio estimate before a segment's
-    /// dictionary exists. The next [`begin_segment`](Self::begin_segment)
-    /// replaces these settings.
-    pub(super) fn probe(&mut self, sample: &[u8], out: &mut Vec<u8>) -> usize {
-        if let Some(ctx) = &mut self.zstd {
-            set_level(ctx, self.literals, sample.len());
-            ctx.load_dictionary(&[]).expect("no dictionary");
-        }
-        out.clear();
-        self.compress(sample, out);
-        out.len()
-    }
-
     pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) {
         out.clear();
         match &mut self.zstd {
@@ -134,7 +120,7 @@ impl Compressor {
     }
 }
 
-/// Level 1 with `literals`, its tables sized for `len` input bytes.
+/// Level 3 with `literals`, its tables sized for `len` input bytes.
 fn set_level(ctx: &mut CCtx<'static>, literals: ParamSwitch, len: usize) {
     for parameter in [
         CParameter::CompressionLevel(ZSTD_LEVEL),
@@ -238,9 +224,11 @@ mod tests {
         for len in [0, 1, 256, dictionary.len()] {
             let raw = &dictionary[..len];
             for input in [&block[..1024], block.as_slice()] {
-                // A probe before the segment leaves no dictionary behind.
+                // Switching from an empty dictionary must replace the context state.
                 let mut probe = Vec::new();
-                assert!(compressor.probe(input, &mut probe) > 0);
+                compressor.begin_segment(&[], input.len());
+                compressor.compress(input, &mut probe);
+                assert!(!probe.is_empty());
                 let mut decoded = vec![0; input.len()];
                 assert_eq!(
                     decompressor.decompress(Codec::Zstd, &probe, &mut decoded, &[]),

@@ -1,7 +1,7 @@
 //! Self-contained, immutable sorted runs of independently compressed blocks.
 //!
 //! A run stores versioned records across many [`block`](crate::block)s, with a
-//! sparse index holding each block's last user key. [`RunBuilder`] consumes
+//! sparse index holding upper separators between blocks. [`RunBuilder`] consumes
 //! records in internal-key order and compresses each block as it is cut.
 //!
 //! # Reading and ownership
@@ -47,7 +47,7 @@
 //! block length and dictionary always encode to the same bytes. A run
 //! contains no process pointers.
 //!
-//! Version 1 stores independently decodable blocks followed by raw-content
+//! Version 2 stores independently decodable split blocks followed by raw-content
 //! segment dictionaries, a segment table, the sparse block index, keys and footer.
 //!
 //! ```text
@@ -69,8 +69,10 @@
 //! Validation checks every dictionary CRC before decoding any frame. No prepared
 //! dictionaries are held.
 //!
-//! The key area starts with the minimum key, then prefix-compressed last keys.
-//! Every sixteenth key and the final key have zero shared prefix. Shared lengths
+//! The key area starts with the minimum key, then prefix-compressed separators.
+//! Each separator is at least its block maximum and below the next first key,
+//! except when a version chain crosses the boundary. The final key is the exact
+//! run maximum. Every sixteenth key and the final key have zero shared prefix. Shared lengths
 //! refer to the previous key and are capped at 65,535. The index CRC covers all
 //! table entries and key bytes. It is verified during full validation, while
 //! trusted reads check the entries they touch. Runs must fit in `u32::MAX` bytes.
@@ -78,7 +80,7 @@
 //! Validation checks all regions, checksums, record ordering, index keys,
 //! the minimum key and record count. Empty runs contain only the footer.
 //! Internal keys increase across blocks; versions of one key may span blocks.
-//! A lookup chooses the first block whose last key is at least the target.
+//! A lookup chooses the first block whose separator is at least the target.
 
 mod builder;
 mod codec;
@@ -140,12 +142,15 @@ pub(crate) use reader::ReadWorkspace;
 #[cfg(test)]
 pub use reader::{KeyRange, RunCursor};
 
-/// Default estimated compressed block target.
+/// Default stored target: amortize the mandatory 12-byte frame header and
+/// 10-byte index entry below one fortieth of a block, rounded up to a power
+/// of two. Key suffixes and dictionary bytes are additional variable costs.
 pub const TARGET_BLOCK_COMPRESSED: usize = 1024;
 /// Fixed raw target for uncompressed runs.
 pub const TARGET_BLOCK_LEN: usize = 16 << 10;
-/// Raw block cap, except for a single oversized record.
-pub const RAW_BLOCK_CAP: usize = 64 << 10;
+/// Raw block cap, bounding decoded work independently of compression ratio,
+/// except for a single oversized record.
+pub const RAW_BLOCK_CAP: usize = 16 << 10;
 
 /// The largest input per output run accepted when flushing or compacting. It
 /// keeps every run far enough inside the format's 32-bit index limits that
@@ -167,7 +172,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const TABLE_ENTRY_LEN: usize = 8;
 const SEGMENT_ENTRY_LEN: usize = 16;
 const FOOTER_LEN: usize = 48;

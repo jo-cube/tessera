@@ -33,7 +33,7 @@ pub struct Options {
     /// How new runs store their blocks (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
-    /// byte to 64 KiB (default 1 KiB). Smaller blocks decode less per point
+    /// byte to 16 KiB (default 1 KiB). Smaller blocks decode less per point
     /// read and compress worse. [`Compression::Uncompressed`] ignores it and
     /// stores 16 KiB raw blocks.
     pub block_size: usize,
@@ -167,7 +167,7 @@ impl Options {
             self.block_size as u64,
             1,
             RAW_BLOCK_CAP as u64,
-            "compressed targets are from 1 byte to the 64 KiB raw cap",
+            "compressed targets are from 1 byte to the 16 KiB raw cap",
         )?;
         ConfigError::check(
             "Options::record_cache_size",
@@ -254,12 +254,12 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
-    /// Zstandard level 1, with segment dictionaries and adaptive blocks.
+    /// Zstandard level 3, with segment dictionaries and adaptive blocks.
     #[default]
     Zstd,
     /// Raw 16 KiB blocks, read in place.
     Uncompressed,
-    /// Zstandard level 1 with literals stored uncompressed: faster gets,
+    /// Zstandard level 3 with literals stored uncompressed: faster gets,
     /// larger runs. Weakly compressible data comes out larger than with
     /// [`Uncompressed`](Self::Uncompressed), the better choice there.
     ZstdFastDecode,

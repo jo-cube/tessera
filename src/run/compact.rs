@@ -2,7 +2,7 @@
 //! before publication, and tombstones survive while unselected runs may hold
 //! older values. Disjoint output ranges share a bounded workspace allowance.
 //! A merge into the bottom level copies settled input blocks that no other
-//! input touches into the output without decoding them.
+//! input touches into the output, decoding only to recover exact block bounds.
 
 use super::OutputBudget;
 use crate::block::{Record, Value};
@@ -42,7 +42,7 @@ pub struct CompactLimits {
     /// Copy settled blocks forward: with `zero_seq`, an output without a
     /// key filter and no cuts beside the target length, a block whose
     /// records all have sequence 0 and a value, and whose key range holds no
-    /// other input's record, is copied into the output undecoded. An input
+    /// other input's record, is copied into the output with its compressed bytes unchanged. An input
     /// segment where at least half the blocks are expected to be copied
     /// gives the output a segment that inherits its dictionary.
     pub copy_forward: bool,
@@ -212,9 +212,12 @@ fn workspace_for_segment(
     total
         // Buffered raw blocks (up to 2x growth) and their block list (at most
         // 8 bytes per block of at least 12 bytes, with 2x growth), with
-        // room to spare, plus the open block builder, probe and frame scratch.
+        // room to spare, plus re-cutting and frame scratch.
         .saturating_add(largest.max(segment_len).saturating_mul(6))
         .saturating_add(largest.max(super::RAW_BLOCK_CAP).saturating_mul(4))
+        .saturating_add(crate::block::BlockBuilder::metadata_allowance(
+            super::RAW_BLOCK_CAP,
+        ))
         .saturating_add(super::dictionary::DICTIONARY_LEN + super::dictionary::SAMPLE_LEN)
 }
 
@@ -823,7 +826,7 @@ fn compact_range_checked<'a>(
                 clear,
             }) => {
                 let records = forward
-                    .offer(inputs, input, block, clear, &mut output)
+                    .offer(inputs, input, block, clear, &mut output, &mut merge)
                     .map_err(|halt| match halt {
                         Halt::Refused => refused(),
                         Halt::Corrupt(error) => error.into(),
@@ -943,6 +946,7 @@ impl Forward<'_> {
         block: usize,
         clear: bool,
         output: &mut Output<'_>,
+        merge: &mut MergeCursor<'_>,
     ) -> Result<usize, Halt> {
         let view = inputs[input];
         let frame = view.frame(block)?;
@@ -976,7 +980,7 @@ impl Forward<'_> {
             return Ok(0);
         }
         let first = (block == 0).then(|| view.min_key());
-        last.copy_into(&mut self.last_key);
+        merge.block_max(&mut self.last_key)?;
         if !output.copy(&frame, &self.last_key, records, first)? {
             return Ok(0);
         }

@@ -276,6 +276,15 @@ impl<'a> MergeCursor<'a> {
         Ok(above(head) && above(pending))
     }
 
+    /// Recovers the exact maximum using the boundary cursor's existing workspace.
+    pub(super) fn block_max(&mut self, out: &mut Vec<u8>) -> Result<(), CorruptRun> {
+        let b = self.boundary.expect("standing before a block");
+        self.cursors[b.input]
+            .single()
+            .expect("one run")
+            .block_max(out)
+    }
+
     /// Passes over the reported block undecoded. The caller takes only a
     /// block whose records all have sequence 0.
     pub(super) fn take_block(&mut self) {

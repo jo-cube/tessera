@@ -12,7 +12,7 @@
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
 use super::dictionary::{
-    self, SAMPLE_LEN, SCOPE_MAX_RAW_MULTIPLE, SCOPE_STORED_MULTIPLE, SEGMENT_RAW_LEN, Segment,
+    self, SCOPE_MAX_RAW_MULTIPLE, SCOPE_STORED_MULTIPLE, SEGMENT_RAW_LEN, Segment,
 };
 use super::filter::KeyHashes;
 use super::frame::Frame;
@@ -37,16 +37,15 @@ use std::sync::Arc;
 /// oversized record is stored in its own block and, if necessary, its own
 /// segment.
 ///
-/// Blocks are cut at a raw length estimated to compress to the target, from
-/// the ratio of each segment's first 64 KiB, encoded as one block and
-/// compressed at level 1 without a dictionary. The records of that sample are
-/// then cut at the estimate; later records are cut as they are added.
+/// Blocks target a stored length using real encoder observations with the
+/// segment dictionary, bounded by the raw cap. Buffered prefixes are cut
+/// again after sampling their dictionary; streaming blocks update the ratio.
 pub struct RunBuilder {
     target: usize,
     segment_len: usize,
     raw_target: Option<usize>,
-    /// Raw block length for the open segment, or `None` until its probe.
-    block_target: Option<usize>,
+    /// Estimated raw length; new sampled segments start at the raw cap.
+    block_target: usize,
     compressor: Compressor,
     /// The open segment's finished raw blocks, sealed in place, then the
     /// open block.
@@ -143,7 +142,11 @@ impl RunBuilder {
             target: target.clamp(1, RAW_BLOCK_CAP),
             segment_len: SEGMENT_RAW_LEN,
             raw_target: None,
-            block_target: (encoding.codec == Codec::None).then_some(TARGET_BLOCK_LEN),
+            block_target: if encoding.codec == Codec::None {
+                TARGET_BLOCK_LEN
+            } else {
+                RAW_BLOCK_CAP
+            },
             compressor: Compressor::new(encoding),
             block: BlockBuilder::new(),
             last_seq: 0,
@@ -177,7 +180,7 @@ impl RunBuilder {
     pub fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
         let mut builder = Self::new(encoding);
         builder.raw_target = Some(target.clamp(1, RAW_BLOCK_CAP));
-        builder.block_target = builder.raw_target;
+        builder.block_target = target.clamp(1, RAW_BLOCK_CAP);
         builder
     }
     /// The raw block length expected to compress to the target.
@@ -235,14 +238,6 @@ impl RunBuilder {
             return Err(BuildError::RunFull);
         }
         if !self.block.is_empty() {
-            if self.block_target.is_none() && projection.after > SAMPLE_LEN {
-                // Re-cutting the sample leaves its last records open.
-                self.probe();
-                if self.output_refused {
-                    return Ok(());
-                }
-                projection = self.block.project(key, seq, value);
-            }
             if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
                 self.finish_block();
                 if self.output_refused {
@@ -273,6 +268,9 @@ impl RunBuilder {
         }
         if self.record_count == 0 && !self.reserve_output(key.len()) {
             return Ok(());
+        }
+        if self.block.is_empty() {
+            self.shorten_index(key);
         }
         self.block.append_projected(key, seq, value, projection)?;
         if self.record_count == 0 {
@@ -305,12 +303,9 @@ impl RunBuilder {
         self.key_hashes.add(key);
         Ok(())
     }
-    /// Whether the open block ends before this record. Without a target yet,
-    /// the block grows to the probe length.
+    /// Whether the open block ends before this record.
     fn cuts_before(&self, key: &[u8], value: Value<'_>, projected: usize) -> bool {
-        let Some(target) = self.block_target else {
-            return projected > SAMPLE_LEN;
-        };
+        let target = self.block_target;
         if self.raw_target.is_some() {
             let record_len = key.len()
                 + match value {
@@ -338,7 +333,7 @@ impl RunBuilder {
         self.record_count == 0
     }
     pub(super) fn limit_segment_len(&mut self, bytes: usize) {
-        self.segment_len = bytes.clamp(RAW_BLOCK_CAP, SEGMENT_RAW_LEN);
+        self.segment_len = bytes.clamp(dictionary::SAMPLE_LEN, SEGMENT_RAW_LEN);
     }
     /// Whether the run holds a record.
     pub(super) fn has_records(&self) -> bool {
@@ -381,7 +376,7 @@ impl RunBuilder {
             (SCOPE_MAX_RAW_MULTIPLE + 1) * self.segment_len,
         );
         self.compressor.begin_segment(dictionary, target);
-        self.block_target = Some(target);
+        self.block_target = target;
         self.open = Some(OpenSegment {
             mode: SegmentMode::Inherited(dictionary.to_vec()),
             reference: None,
@@ -398,7 +393,7 @@ impl RunBuilder {
         self.finish_block();
         self.open = None;
         if self.raw_target.is_none() {
-            self.block_target = None;
+            self.block_target = RAW_BLOCK_CAP;
         }
     }
 
@@ -477,6 +472,9 @@ impl RunBuilder {
             self.keys.extend_from_slice(first);
             self.min_key_len = first.len();
             self.min_seq = 0;
+        }
+        if let Some(first) = first_key {
+            self.shorten_index(first);
         }
         push_index(
             &mut self.keys,
@@ -646,41 +644,118 @@ impl RunBuilder {
             },
         ))
     }
-    /// Sets the segment's target from the open block's first 64 KiB,
-    /// compressed at level 1 without a dictionary, then cuts the block's
-    /// records again at that target.
-    fn probe(&mut self) {
+    /// Re-cuts the sampled prefix using its real dictionary and encoder.
+    fn reblock(&mut self, dictionary: &[u8]) {
+        if self.raw_target.is_some() || self.compressor.codec() != Codec::Zstd {
+            return;
+        }
+        self.compressor.begin_segment(dictionary, RAW_BLOCK_CAP);
+        let end = self.pending_blocks[0].0 as usize;
+        self.compressor
+            .compress(&self.block.sealed()[..end], &mut self.frames);
+        self.block_target = self.target_for(end, frame::HEADER_LEN + self.frames.len());
+        if self.pending_blocks.len() == 1 && self.pending_blocks[0].1 == 1 {
+            return;
+        }
         let mut raw = std::mem::take(&mut self.scratch);
         raw.clear();
-        self.block.flush_into(&mut raw);
-        self.pending_key_bytes = 0;
-        let sample = &raw[..raw.len().min(SAMPLE_LEN)];
-        let mut compressed = std::mem::take(&mut self.frames);
-        let stored = self.compressor.probe(sample, &mut compressed);
-        self.block_target = Some(self.target_for(sample.len(), stored));
-        self.frames = compressed;
-        let view = BlockView::open(&raw).expect("builder's block");
-        let mut cursor = BlockPosition::new();
+        raw.extend_from_slice(self.block.sealed());
+        let blocks = std::mem::take(&mut self.pending_blocks);
+        self.block.clear_sealed();
+        let first = self.table.len() / TABLE_ENTRY_LEN - blocks.len();
+        self.table.truncate(first * TABLE_ENTRY_LEN);
+        self.settled.truncate(first);
+        let key_end = self
+            .table
+            .last_chunk::<TABLE_ENTRY_LEN>()
+            .map_or(self.min_key_len, |e| {
+                u32::from_le_bytes(e[4..].try_into().unwrap()) as usize
+            });
+        self.keys.truncate(key_end);
+        self.index_last_key.clear();
+        if first > 0 {
+            let mut key = super::index::IndexKey::new();
+            for i in (first - 1) / RESTART_INTERVAL * RESTART_INTERVAL..first {
+                let start = if i == 0 {
+                    self.min_key_len
+                } else {
+                    u32::from_le_bytes(self.table[i * 8 - 4..i * 8].try_into().unwrap()) as usize
+                };
+                let end = u32::from_le_bytes(self.table[i * 8 + 4..i * 8 + 8].try_into().unwrap())
+                    as usize;
+                let entry = &self.keys[start..end];
+                key.append(
+                    u16::from_le_bytes(entry[..2].try_into().unwrap()) as usize,
+                    &entry[2..],
+                )
+                .expect("built index");
+            }
+            key.copy_into(&mut self.index_last_key);
+        }
+        let mut start = 0;
         self.open_settled = true;
-        while let Some(record) = cursor.next_record(view).expect("builder's record") {
-            let mut projection = self.block.project(record.key, record.seq, record.value);
-            if !self.block.is_empty()
-                && self.cuts_before(record.key, record.value, projection.after)
-            {
-                self.finish_block();
+        for (end, _) in blocks {
+            let end = end as usize;
+            let view = BlockView::open(&raw[start..end]).expect("built block");
+            let mut cursor = BlockPosition::new();
+            while let Some(record) = cursor.next_record(view).expect("built record") {
+                let mut p = self.block.project(record.key, record.seq, record.value);
+                if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
+                    self.finish_block();
+                    p = p.in_new_block();
+                }
                 if self.output_refused {
                     break;
                 }
-                projection = projection.in_new_block();
+                if self.block.is_empty() {
+                    self.shorten_index(record.key);
+                }
+                self.block
+                    .append_projected(record.key, record.seq, record.value, p)
+                    .expect("one record fits");
+                self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
             }
-            self.pending_key_bytes += record.key.len();
-            self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
-            self.block
-                .append_projected(record.key, record.seq, record.value, projection)
-                .expect("one record fits a block");
+            start = end;
+            if self.output_refused {
+                break;
+            }
         }
-        retain_scratch(&mut raw, 2 * RAW_BLOCK_CAP);
+        self.finish_block();
+        retain_scratch(&mut raw, 2 * (self.segment_len + RAW_BLOCK_CAP));
         self.scratch = raw;
+    }
+    /// Replaces the final pending index key when the next block's first key
+    /// allows a shorter separator. Earlier entries are unaffected.
+    fn shorten_index(&mut self, next: &[u8]) {
+        let last = &mut self.index_last_key;
+        let common = common_prefix_len(last, next);
+        if common == last.len() || common == next.len() || last[common] == 255 {
+            return;
+        }
+        let byte = last[common] + 1;
+        if byte > next[common] || (byte == next[common] && next.len() == common + 1) {
+            return;
+        }
+        let n = self.table.len() / TABLE_ENTRY_LEN;
+        if n == 0 {
+            return;
+        }
+        let start = if n == 1 {
+            self.min_key_len
+        } else {
+            u32::from_le_bytes(self.table[(n - 2) * 8 + 4..(n - 1) * 8].try_into().unwrap())
+                as usize
+        };
+        let shared = (u16::from_le_bytes(self.keys[start..start + 2].try_into().unwrap()) as usize)
+            .min(common);
+        last.truncate(common + 1);
+        last[common] = byte;
+        self.keys.truncate(start);
+        self.keys.extend_from_slice(&(shared as u16).to_le_bytes());
+        self.keys.extend_from_slice(&last[shared..]);
+        let end = self.keys.len() as u32;
+        let at = self.table.len() - 4;
+        self.table[at..].copy_from_slice(&end.to_le_bytes());
     }
     /// Moves the open block into the segment buffer and writes its index
     /// entry, whose frame offset is filled in when the segment is compressed.
@@ -688,12 +763,6 @@ impl RunBuilder {
     fn finish_block(&mut self) {
         if self.block.is_empty() {
             return;
-        }
-        if self.block_target.is_none() {
-            self.probe();
-            if self.output_refused {
-                return;
-            }
         }
         let last = self.block.last_key();
         // Full keys twice bound both index suffixes and the final unshared key;
@@ -766,7 +835,7 @@ impl RunBuilder {
         if close {
             self.open = None;
             if self.raw_target.is_none() {
-                self.block_target = None;
+                self.block_target = RAW_BLOCK_CAP;
             }
         }
     }
@@ -788,6 +857,10 @@ impl RunBuilder {
         } else {
             Vec::new()
         };
+        self.reblock(&dictionary);
+        if self.output_refused {
+            return;
+        }
         if !self.reserve_output(
             dictionary.len()
                 + if codec == Codec::Zstd {
@@ -811,7 +884,7 @@ impl RunBuilder {
         } else {
             0
         };
-        let target = self.block_target.expect("a finished block has a target");
+        let target = self.block_target;
         // The context prepares the dictionary once for every block.
         self.compressor.begin_segment(&dictionary, target);
         let prefix_raw = self.block.sealed().len();
@@ -847,7 +920,7 @@ impl RunBuilder {
                     prefix_stored,
                     window_raw: 0,
                     window_stored: 0,
-                    drift_window: RAW_BLOCK_CAP,
+                    drift_window: dictionary::SAMPLE_LEN,
                 }),
                 reference: Some(reference),
                 raw: prefix_raw,
@@ -855,7 +928,7 @@ impl RunBuilder {
             });
         } else if codec == Codec::Zstd && self.raw_target.is_none() {
             // The next segment measures its own ratio.
-            self.block_target = None;
+            self.block_target = RAW_BLOCK_CAP;
         }
     }
     /// Compresses the pending bytes of block `number` into its frame and
@@ -892,6 +965,9 @@ impl RunBuilder {
             retain_scratch(&mut self.frames, 2 * RAW_BLOCK_CAP);
             frame_len
         };
+        if self.raw_target.is_none() && codec == Codec::Zstd {
+            self.block_target = self.target_for(len, stored_len);
+        }
         self.largest_block = self.largest_block.max(len);
         self.storage
             .compressed(len, stored_len, codec == Codec::Zstd);
@@ -1078,29 +1154,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (241484, 1448855163),
-        (45296, 1624875384),
-        (140, 3947404279),
-        (114175, 2859231531),
-        (1332504, 3380514286),
-        (1641128, 3665604200),
-        (114, 1424899851),
-        (18045179, 873362924),
-        (1157999, 1390320319),
-        (234491, 3451504289),
-        (140, 3947404279),
-        (98757, 3687826201),
-        (210018, 4127031983),
-        (46623, 3819580802),
-        (140, 3947404279),
-        (114098, 3349530276),
-        (466540, 3199121472),
-        (224799, 1706421485),
-        (140, 3947404279),
-        (114425, 1309638170),
-        (269466, 728559880),
-        (95007, 3236125840),
-        (140, 3947404279),
-        (749464, 2590986439),
+        (219187, 2312248128),
+        (129610, 3750165015),
+        (154, 3041926606),
+        (115516, 4056658812),
+        (1343745, 2356313461),
+        (1643566, 522494727),
+        (127, 1816919995),
+        (18048737, 4042026107),
+        (1289805, 1207579870),
+        (261442, 2639596885),
+        (154, 3041926606),
+        (100269, 3724300093),
+        (198455, 291469406),
+        (100101, 3845299643),
+        (154, 3041926606),
+        (115433, 4115045105),
+        (474194, 4238030057),
+        (251026, 3676438057),
+        (154, 3041926606),
+        (115741, 3886936607),
+        (256195, 3853881237),
+        (144257, 251206480),
+        (154, 3041926606),
+        (750881, 3267757372),
     ];
 }

@@ -8,22 +8,6 @@ use super::Corruption;
 /// Encoded length of `u64::MAX`.
 pub(super) const MAX_LEN: usize = 10;
 
-pub(super) fn write_into(buf: &mut [u8], pos: &mut usize, mut value: u64) {
-    if value < 0x80 {
-        buf[*pos] = value as u8;
-        *pos += 1;
-        return;
-    }
-    while value >= 0x80 {
-        buf[*pos] = value as u8 | 0x80;
-        *pos += 1;
-        value >>= 7;
-    }
-    buf[*pos] = value as u8;
-    *pos += 1;
-}
-
-#[cfg(test)]
 pub(super) fn write(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);

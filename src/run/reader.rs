@@ -1305,7 +1305,7 @@ impl<'a> RunCursor<'a> {
         let bytes = loaded_bytes(&workspace.scratch, &block.frame);
         let Some(record) = workspace
             .position
-            .next_record_entries(&bytes[..block.entries_len])
+            .next_record(BlockView::open(bytes).map_err(|error| block.frame.block_error(error))?)
             .map_err(|error| block.frame.block_error(error))?
         else {
             return Ok(());
@@ -1382,6 +1382,15 @@ impl<'a> RunCursor<'a> {
         self.next_block += 1;
     }
 
+    pub(super) fn block_max(&mut self, out: &mut Vec<u8>) -> Result<(), CorruptRun> {
+        // Loading the next frame overwrites the previous frame's scratch.
+        // A declined copy must resume by loading the next frame again.
+        self.loaded = None;
+        self.workspace.position.reset();
+        self.view
+            .exact_block_max(self.next_block, self.workspace, out)
+    }
+
     pub(super) fn view(&self) -> RunView<'a> {
         self.view
     }
@@ -1398,10 +1407,10 @@ impl<'a> RunCursor<'a> {
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
         let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let end = workspace.position.offset();
+        let range = workspace.position.value_range();
         let value = head
             .value_len
-            .map_or(Value::Tombstone, |len| Value::Bytes(&bytes[end - len..end]));
+            .map_or(Value::Tombstone, |_| Value::Bytes(&bytes[range]));
         Record {
             key: workspace.position.key(),
             seq: head.seq,
@@ -1646,6 +1655,37 @@ impl<'a> RunView<'a> {
         Ok((bytes, start, read_u32(entry, 12)))
     }
 
+    /// Decodes the final restart interval to recover a block's exact maximum.
+    pub(super) fn exact_block_max(
+        self,
+        block: usize,
+        workspace: &mut ReadWorkspace,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CorruptRun> {
+        let mut position = std::mem::take(&mut workspace.position);
+        let result = (|| {
+            let frame = self.frame(block)?;
+            let bytes = workspace.load(&frame)?;
+            let view = BlockView::open(bytes).map_err(|e| frame.block_error(e))?;
+            let count = view.entries_len();
+            if count == 0 {
+                return Err(frame.error(RunCorruption::EmptyBlock));
+            }
+            position.seek_restart(view, (count - 1) / RESTART_INTERVAL);
+            while let Some(record) = position
+                .next_record(view)
+                .map_err(|e| frame.block_error(e))?
+            {
+                out.clear();
+                out.extend_from_slice(record.key);
+            }
+            Ok(())
+        })();
+        position.reset();
+        workspace.position = position;
+        result
+    }
+
     /// Returns the number of stored records, as declared by the footer.
     pub fn len(self) -> usize {
         self.record_count
@@ -1746,7 +1786,7 @@ impl<'a> RunView<'a> {
     /// Returns the index of the only block that can contain `target`, or
     /// `None` if `target` sorts after every key in the run.
     ///
-    /// This is the first block whose last user key is at or above `target`.
+    /// This is the first block whose upper separator is at or above `target`.
     /// An earlier block ends below `target`, so it cannot hold the key, and
     /// any later block holds only older versions.
     pub fn locate(self, target: &[u8]) -> Result<Option<usize>, CorruptRun> {
@@ -2111,6 +2151,7 @@ fn validate(
     let mut sizes = BlockSizes::default();
     let mut settled = Vec::with_capacity(view.table.len());
     let mut index_key = IndexKey::new();
+    let mut previous_last = Vec::new();
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);
@@ -2125,7 +2166,15 @@ fn validate(
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
+        previous_last.clone_from(&walk.key);
+        let mut first_in_block = true;
+        let mut separator_mismatch = false;
         walk.validate_block_with(decoded, |key| {
+            if first_in_block && block > 0 {
+                let order = index_key.cmp(key);
+                separator_mismatch = order.is_gt() || (order.is_eq() && previous_last != key);
+            }
+            first_in_block = false;
             if first_in_run {
                 first_in_run = false;
                 min_key_mismatch = key != view.min_key;
@@ -2157,7 +2206,11 @@ fn validate(
             0
         });
         view.append_index_key(block, &mut index_key)?;
-        if !index_key.cmp(&walk.key).is_eq() {
+        let order = index_key.cmp(&walk.key);
+        if separator_mismatch
+            || order.is_lt()
+            || (block + 1 == view.block_count() && !order.is_eq())
+        {
             return Err(view.invalid_index(block));
         }
     }
@@ -2190,47 +2243,27 @@ mod storage_tests;
 pub struct SegmentSample {
     /// The raw-content dictionary stored for the segment.
     pub dictionary: Vec<u8>,
-    /// The raw block-size hint the builder passed to Zstandard.
+    /// Raw length predicted from the first stored block at the default target.
     pub hint: usize,
     /// Decoded blocks, in order.
     pub blocks: Vec<Vec<u8>>,
     /// Stored Zstandard frames in the same order as the decoded blocks.
     pub frames: Vec<Vec<u8>>,
-    /// Compressed representation of the dictionary-free block-size probe.
+    /// Dictionary-free encoding of the first block, for diagnostic comparisons.
     pub probe: Vec<u8>,
 }
 
-/// Recomputes the builder's ratio probe: the segment's first 64 KiB of
-/// records encoded as one block, compressed at level 1 without a dictionary.
+/// Observed first-block ratio and an independent dictionary-free comparison.
 #[cfg(feature = "diagnostics")]
-fn builder_probe(blocks: &[Vec<u8>]) -> (usize, Vec<u8>) {
-    let mut sample = crate::block::BlockBuilder::new();
-    'blocks: for bytes in blocks {
-        let view = BlockView::open(bytes).expect(VALIDATED);
-        let mut cursor = BlockPosition::new();
-        while let Some(record) = cursor.next_record(view).expect(VALIDATED) {
-            if !sample.is_empty()
-                && sample.encoded_len_after(record.key, record.seq, record.value)
-                    > super::dictionary::SAMPLE_LEN
-            {
-                break 'blocks;
-            }
-            sample
-                .append(record.key, record.seq, record.value)
-                .expect(VALIDATED);
-        }
-    }
-    let mut raw = Vec::new();
-    sample.flush_into(&mut raw);
-    let raw = &raw[..raw.len().min(super::dictionary::SAMPLE_LEN)];
-    let mut probe = Vec::new();
-    let stored = super::codec::Compressor::new(Codec::Zstd).probe(raw, &mut probe);
-    let hint = super::TARGET_BLOCK_COMPRESSED
-        .saturating_mul(raw.len())
-        .checked_div(stored)
-        .unwrap_or(1)
-        .clamp(1, super::RAW_BLOCK_CAP);
-    (hint, probe)
+fn segment_observation(blocks: &[Vec<u8>], frames: &[Vec<u8>]) -> (usize, Vec<u8>) {
+    let raw = &blocks[0];
+    let hint = super::TARGET_BLOCK_COMPRESSED.saturating_mul(raw.len())
+        / (frames[0].len() + frame::HEADER_LEN);
+    let mut encoder = super::codec::Compressor::new(Codec::Zstd);
+    encoder.begin_segment(&[], raw.len());
+    let mut comparison = Vec::new();
+    encoder.compress(raw, &mut comparison);
+    (hint.clamp(1, super::RAW_BLOCK_CAP), comparison)
 }
 
 /// Stored bytes of one run by component, and its raw block bytes.
@@ -2311,7 +2344,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                     blocks.push(workspace.load(&frame).expect(VALIDATED).to_vec());
                     frames.push(frame.stored.to_vec());
                 }
-                let (hint, probe) = builder_probe(&blocks);
+                let (hint, probe) = segment_observation(&blocks, &frames);
                 out.push(SegmentSample {
                     dictionary: first.dictionary.to_vec(),
                     hint,

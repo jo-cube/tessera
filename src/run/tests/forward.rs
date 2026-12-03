@@ -278,7 +278,7 @@ fn an_input_segment_is_inherited_from_half_its_blocks_copyable() {
 #[test]
 fn an_inherited_segment_ends_at_its_raw_cap() {
     // One input segment of about 700 KiB raw, exceeding the limited builder's
-    // inherited cap of (SCOPE_MAX_RAW_MULTIPLE + 1) * RAW_BLOCK_CAP (576 KiB).
+    // inherited cap of (SCOPE_MAX_RAW_MULTIPLE + 1) * super::super::dictionary::SAMPLE_LEN (576 KiB).
     let mut source = RunBuilder::with_raw_block_target(Codec::Zstd, 1);
     for i in 0..750 {
         source.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
@@ -296,12 +296,15 @@ fn an_inherited_segment_ends_at_its_raw_cap() {
         .saturating_mul(16)
         .saturating_mul(raw)
         .checked_div(stored)
-        .unwrap_or(RAW_BLOCK_CAP)
-        .saturating_add(RAW_BLOCK_CAP)
-        .clamp(2 * RAW_BLOCK_CAP, 9 * RAW_BLOCK_CAP);
+        .unwrap_or(super::super::dictionary::SAMPLE_LEN)
+        .saturating_add(super::super::dictionary::SAMPLE_LEN)
+        .clamp(
+            2 * super::super::dictionary::SAMPLE_LEN,
+            9 * super::super::dictionary::SAMPLE_LEN,
+        );
 
     let mut builder = RunBuilder::new(Codec::Zstd);
-    builder.limit_segment_len(RAW_BLOCK_CAP);
+    builder.limit_segment_len(super::super::dictionary::SAMPLE_LEN);
     builder.limit_filter_build_bytes(0);
     builder.begin_inherited(dictionary, raw, stored);
     assert!(builder.inheriting());
@@ -484,4 +487,39 @@ fn recovery_recomputes_settled_counts() {
     // A run without a settled block holds no counts.
     let flushed = newer(&[key(1), key(2)]);
     assert_eq!(settled(&flushed), vec![0]);
+}
+
+#[test]
+fn declining_a_copy_after_reading_its_bound_reloads_the_next_block() {
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 128);
+    for i in 0..30u32 {
+        builder
+            .add(
+                &i.to_be_bytes(),
+                0,
+                Value::Bytes(&vec![i as u8; 40 + i as usize * 7]),
+            )
+            .unwrap();
+    }
+    let run = builder.finish();
+    let mut workspace = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut workspace);
+    cursor.fill_head().unwrap();
+    while !cursor.head_ends_block() {
+        cursor.advance_head().unwrap();
+    }
+    let previous = u32::from_be_bytes(cursor.head_key().unwrap().0.try_into().unwrap());
+    cursor.consume_head();
+    let mut last = Vec::new();
+    cursor.block_max(&mut last).unwrap();
+    // The output declines to copy this frame; resume ordinary decoding.
+    for expected in previous + 1..30 {
+        let record = cursor.next_record().unwrap().unwrap();
+        assert_eq!(record.key, expected.to_be_bytes());
+        assert_eq!(
+            record.value,
+            Value::Bytes(&vec![expected as u8; 40 + expected as usize * 7])
+        );
+    }
+    assert!(cursor.next_record().unwrap().is_none());
 }
