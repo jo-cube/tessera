@@ -147,9 +147,13 @@ impl Compressor {
                     % super::dictionary::PROBE_INTERVAL
                     == 0
             {
+                let encoding = Encoding {
+                    codec: Codec::Zstd,
+                    raw_literals: matches!(self.literals, ParamSwitch::Disable),
+                };
                 let probe = self
                     .probe
-                    .get_or_insert_with(|| Box::new(Self::new(Codec::Zstd)));
+                    .get_or_insert_with(|| Box::new(Self::new(encoding)));
                 probe.begin_segment(&[], block.len());
                 let mut bytes = Vec::new();
                 probe.compress(block, &mut bytes);

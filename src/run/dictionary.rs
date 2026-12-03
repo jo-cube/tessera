@@ -155,8 +155,9 @@ impl fmt::Debug for SharedDictionary {
 pub(crate) fn dictionary_size(
     blocks: &[Vec<u8>],
     dictionary: Option<Arc<SharedDictionary>>,
+    encoding: super::Encoding,
 ) -> usize {
-    let mut encoder = super::codec::Compressor::new(super::Codec::Zstd);
+    let mut encoder = super::codec::Compressor::new(encoding);
     encoder.dictionary = dictionary;
     let mut out = Vec::new();
     blocks

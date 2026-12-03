@@ -217,13 +217,13 @@ impl Core {
         let candidate =
             SharedDictionary::train(&train, &sizes, job.target, self.dictionary_memory.clone());
         let active = job.context.active();
-        let none = evaluate(&held, None);
+        let none = evaluate(&held, None, self.encoding);
         let old = active
             .as_ref()
-            .map_or(none, |d| evaluate(&held, Some(d.clone())));
+            .map_or(none, |d| evaluate(&held, Some(d.clone()), self.encoding));
         let raw: usize = held.iter().map(Vec::len).sum();
         let new = candidate.as_ref().map(|d| {
-            evaluate(&held, Some(d.clone()))
+            evaluate(&held, Some(d.clone()), self.encoding)
                 + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw as u64) as f64
         });
         let _catalog = self.write_shared();
@@ -257,8 +257,12 @@ impl Core {
     }
 }
 
-fn evaluate(blocks: &[Vec<u8>], dictionary: Option<Arc<SharedDictionary>>) -> f64 {
-    crate::run::dictionary_size(blocks, dictionary) as f64
+fn evaluate(
+    blocks: &[Vec<u8>],
+    dictionary: Option<Arc<SharedDictionary>>,
+    encoding: crate::run::Encoding,
+) -> f64 {
+    crate::run::dictionary_size(blocks, dictionary, encoding) as f64
 }
 
 #[cfg(test)]
