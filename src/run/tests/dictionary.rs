@@ -46,6 +46,22 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
         Some(dictionary.clone()),
     )
     .unwrap();
+    let weight: u64 = (0..run.block_count())
+        .map(|block| {
+            run.view()
+                .frame(block)
+                .unwrap()
+                .decoded_len
+                .min(RAW_BLOCK_CAP) as u64
+        })
+        .sum();
+    assert_eq!(run.sample_weight(), weight);
+    assert_eq!(copy.sample_weight(), weight);
+    let raw: u64 = (0..run.block_count())
+        .map(|block| run.view().frame(block).unwrap().decoded_len as u64)
+        .sum();
+    assert_eq!(run.raw_block_bytes(), raw);
+    assert_eq!(copy.raw_block_bytes(), raw);
     let mut workspace = ReadWorkspace::new();
     for i in (0..2000u32).step_by(13) {
         assert_eq!(

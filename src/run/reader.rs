@@ -153,6 +153,9 @@ struct RunBacking<B> {
     /// The decoded length of the largest block, recorded when the run was
     /// built or validated.
     largest_block: usize,
+    /// Sum of bounded sample chunks, rebuilt during recovery.
+    sample_weight: u64,
+    raw_block_bytes: u64,
     /// Logical record bytes (keys, values and per-record input overhead),
     /// matching the metric run builders cut against `target_run_len`.
     logical_len: usize,
@@ -222,6 +225,8 @@ pub(super) struct BlockSizes {
     pub build_estimate: usize,
     pub logical_len: usize,
     pub largest_block: usize,
+    pub sample_weight: u64,
+    pub raw_block_bytes: u64,
     pub settled: Option<SettledCounts>,
 }
 
@@ -284,6 +289,8 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: None,
                 bounds,
                 largest_block: sizes.largest_block,
+                sample_weight: sizes.sample_weight,
+                raw_block_bytes: sizes.raw_block_bytes,
                 logical_len: sizes.logical_len,
                 settled: sizes.settled,
             }),
@@ -316,6 +323,8 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: filter.map(Box::new),
                 bounds,
                 largest_block: sizes.largest_block,
+                sample_weight: sizes.sample_weight,
+                raw_block_bytes: sizes.raw_block_bytes,
                 logical_len: sizes.logical_len,
                 settled: sizes.settled,
             }),
@@ -342,6 +351,14 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// reader of this run must hold for one block. Reads nothing.
     pub(crate) fn largest_block(&self) -> usize {
         self.backing.largest_block
+    }
+
+    pub(crate) fn sample_weight(&self) -> u64 {
+        self.backing.sample_weight
+    }
+
+    pub(crate) fn raw_block_bytes(&self) -> u64 {
+        self.backing.raw_block_bytes
     }
 
     /// Logical record bytes of the physical run (keys, values and per-record
@@ -429,6 +446,8 @@ impl<B: AsRef<[u8]>> Run<B> {
                 filter: self.backing.filter.clone(),
                 bounds: self.backing.bounds.clone(),
                 largest_block: self.backing.largest_block,
+                sample_weight: self.backing.sample_weight,
+                raw_block_bytes: self.backing.raw_block_bytes,
                 logical_len: self.backing.logical_len,
                 settled: self.backing.settled.clone(),
             }),
@@ -451,6 +470,8 @@ impl<B: AsRef<[u8]>> Run<B> {
                 .as_ref()
                 .map_or(0, SettledCounts::held_bytes)
             + self.backing.data.held_bytes()
+            + size_of_val(&self.backing.sample_weight)
+            + size_of_val(&self.backing.raw_block_bytes)
     }
 
     /// Returns the number of stored records, counting every version.
@@ -1649,7 +1670,7 @@ impl<'a> RunView<'a> {
     }
 
     /// Returns the number of stored records, as declared by the footer.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub fn len(self) -> usize {
         self.record_count
     }
@@ -2115,6 +2136,8 @@ fn validate(
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);
+        sizes.sample_weight += frame.decoded_len.min(super::RAW_BLOCK_CAP) as u64;
+        sizes.raw_block_bytes += frame.decoded_len as u64;
         // Decoding verifies compressed frames.
         if frame.codec == Codec::None {
             frame.verify_checksum()?;
@@ -2325,7 +2348,9 @@ impl<B: AsRef<[u8]>> Run<B> {
             index: self.index_bytes(),
             filters: self.filter_bytes(),
             footer: FOOTER_LEN,
-            physical: self.backing.data.held_bytes(),
+            physical: self.backing.data.held_bytes()
+                + size_of_val(&self.backing.sample_weight)
+                + size_of_val(&self.backing.raw_block_bytes),
         }
     }
 }

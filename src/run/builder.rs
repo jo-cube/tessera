@@ -57,6 +57,8 @@ pub struct RunBuilder {
     build_estimate: usize,
     logical_len: usize,
     largest_block: usize,
+    sample_weight: u64,
+    raw_block_bytes: u64,
     min_seq: u64,
     max_seq: u64,
     key_hashes: KeyHashes,
@@ -109,6 +111,8 @@ impl RunBuilder {
             build_estimate: 0,
             logical_len: 0,
             largest_block: 0,
+            sample_weight: 0,
+            raw_block_bytes: 0,
             min_seq: 0,
             max_seq: 0,
             key_hashes: KeyHashes::new(),
@@ -358,6 +362,8 @@ impl RunBuilder {
         self.block.set_last_key(last_key);
         self.last_seq = 0;
         self.largest_block = self.largest_block.max(frame.decoded_len);
+        self.sample_weight += frame.decoded_len.min(RAW_BLOCK_CAP) as u64;
+        self.raw_block_bytes += frame.decoded_len as u64;
         self.build_estimate = self.build_estimate.saturating_add(
             frame
                 .decoded_len
@@ -469,6 +475,8 @@ impl RunBuilder {
                 build_estimate: self.build_estimate,
                 logical_len: self.logical_len,
                 largest_block: self.largest_block,
+                sample_weight: self.sample_weight,
+                raw_block_bytes: self.raw_block_bytes,
                 settled: SettledCounts::from_blocks(&self.settled),
             },
         ))
@@ -676,6 +684,8 @@ impl RunBuilder {
             self.block_target = self.target_for(len, stored_len);
         }
         self.largest_block = self.largest_block.max(len);
+        self.sample_weight += len.min(RAW_BLOCK_CAP) as u64;
+        self.raw_block_bytes += len as u64;
         self.storage
             .compressed(len, stored_len, codec == Codec::Zstd);
         let at = number * TABLE_ENTRY_LEN;

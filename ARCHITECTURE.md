@@ -158,9 +158,14 @@ from sorted records with bounded raw buffering.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
   256 KiB stored. A bounded, evenly distributed sample contains at most
   `min(100 * target, 24 MiB)` raw bytes, including chunks across oversized
-  records. A tenth of sampled blocks is held out. A candidate must improve
+  records. A cached bounded-byte weight per run selects evenly spaced block
+  ordinals without walking every block header; sampling visits the run list
+  and only the selected blocks. Recovery rebuilds two `u64` totals per run: bounded sampling weight and
+  raw block bytes. Both are charged as held metadata. A tenth of sampled blocks is held out.
+  A drift-triggered job samples the newest runs covering one observation
+  window, so old schemas do not dominate retraining. A candidate must improve
   both the current dictionary and no dictionary by 3%, including amortized
-  dictionary bytes; otherwise the current choice remains, or becomes no
+  dictionary bytes over the same raw block representation; otherwise the current choice remains, or becomes no
   dictionary if that improves it by 3%.
   Encoders probe without a dictionary every 64th block. After at least
   `max(32 MiB, 128 * target)` newly encoded bytes, doubling the dictionary

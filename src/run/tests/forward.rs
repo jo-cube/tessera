@@ -190,6 +190,18 @@ fn copying_shared_dictionary_frames_respects_output_run_targets() {
             .iter()
             .all(|r| r.logical_len() <= target + run.largest_block() + 16)
     );
+    for run in &output.runs {
+        let weight: u64 = (0..run.block_count())
+            .map(|block| {
+                run.view()
+                    .frame(block)
+                    .unwrap()
+                    .decoded_len
+                    .min(RAW_BLOCK_CAP) as u64
+            })
+            .sum();
+        assert_eq!(run.sample_weight(), weight);
+    }
     assert!(output.copied.blocks + output.runs.len() as u64 >= run.block_count() as u64);
     assert!(
         output

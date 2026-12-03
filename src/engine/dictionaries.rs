@@ -21,7 +21,7 @@ struct Training {
     live: Arc<AtomicBool>,
     runs: Vec<SharedRun>,
     target: usize,
-    raw: usize,
+    raw: u64,
     allowance: usize,
 }
 
@@ -111,8 +111,19 @@ impl Core {
             state.last_stored = space.run_bytes;
             state.target = target;
             state.previous = observed;
-            let runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
-            let raw = runs.iter().map(|r| r.run.logical_len()).sum();
+            let mut runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
+            if drift || changed {
+                // New traffic triggered this attempt. Old schemas remain in
+                // their immutable runs; they must not swamp its sample.
+                let mut first = runs.len();
+                let mut recent = 0;
+                while first != 0 && recent < window {
+                    first -= 1;
+                    recent = recent.saturating_add(runs[first].run.raw_block_bytes());
+                }
+                runs.drain(..first);
+            }
+            let raw = runs.iter().map(|r| r.run.raw_block_bytes()).sum();
             return Some(Training {
                 context: context.clone(),
                 live: space.live.clone(),
@@ -144,19 +155,30 @@ impl Core {
         let mut blocks = Vec::new();
         let mut bytes = 0;
         let count: usize = job.runs.iter().map(|r| r.run.view().block_count()).sum();
-        let stride = (count / (limit / crate::run::RAW_BLOCK_CAP).max(1)).max(1);
-        let mut ordinal = 0;
+        if count == 0 {
+            return Ok(true);
+        }
+        let weight: u64 = job.runs.iter().map(|r| r.run.sample_weight()).sum();
+        let samples = (limit as u128 * count as u128)
+            .div_ceil(weight.max(1) as u128)
+            .clamp(1, count as u128) as usize;
+        let mut selected = 0;
+        let mut base = 0;
         let mut workspace = crate::run::ReadWorkspace::new();
         for run in job.runs.iter().rev() {
-            for block in 0..run.run.view().block_count() {
-                let take = ordinal % stride == 0;
-                ordinal += 1;
-                if !take {
-                    continue;
+            let blocks_in_run = run.run.view().block_count();
+            while selected < samples {
+                let ordinal = if samples == 1 {
+                    count / 2
+                } else {
+                    (selected as u128 * (count - 1) as u128 / (samples - 1) as u128) as usize
+                };
+                if ordinal >= base + blocks_in_run {
+                    break;
                 }
                 let sample = run
                     .run
-                    .sample_block(block, &mut workspace)
+                    .sample_block(ordinal - base, &mut workspace)
                     .map_err(|e| CompactionError::Read(e.into()))?;
                 let take = sample
                     .len()
@@ -166,16 +188,17 @@ impl Core {
                 // across blocks; their common vocabulary need not be a prefix.
                 let offset =
                     ordinal.saturating_mul(crate::run::RAW_BLOCK_CAP) % (sample.len() - take + 1);
-                let sample = &sample[offset..offset + take];
-                bytes += sample.len();
-                blocks.push(sample.to_vec());
+                blocks.push(sample[offset..offset + take].to_vec());
+                bytes += take;
+                selected += 1;
                 if bytes == limit {
                     break;
                 }
             }
-            if bytes == limit {
+            if bytes == limit || selected == samples {
                 break;
             }
+            base += blocks_in_run;
         }
         let mut train = Vec::with_capacity(bytes);
         let mut sizes = Vec::new();
@@ -201,7 +224,7 @@ impl Core {
         let raw: usize = held.iter().map(Vec::len).sum();
         let new = candidate.as_ref().map(|d| {
             evaluate(&held, Some(d.clone()))
-                + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw) as f64
+                + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw as u64) as f64
         });
         let _catalog = self.write_shared();
         let mut state = job
