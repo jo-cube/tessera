@@ -217,7 +217,8 @@ impl RunBuilder {
         let mut projection = self.block.project_with_common(key, seq, value, common);
         // Bound the complete serialized run, including the buffered segment,
         // before accepting a record. No truncating offset casts can follow.
-        // The record adds at most a block of its own to the raw bytes.
+        // Flag changes can expand existing metadata; the per-record allowance
+        // below covers that expansion as well as block framing.
         let stored = self
             .storage
             .frames_len
