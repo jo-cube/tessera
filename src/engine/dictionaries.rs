@@ -162,6 +162,11 @@ impl Core {
         let samples = (limit as u128 * count as u128)
             .div_ceil(weight.max(1) as u128)
             .clamp(1, count as u128) as usize;
+        let slices_per_block = if weight < limit as u64 {
+            (limit as u128).div_ceil(weight.max(1) as u128) as usize
+        } else {
+            1
+        };
         let mut selected = 0;
         let mut base = 0;
         let mut workspace = crate::run::ReadWorkspace::new();
@@ -180,16 +185,29 @@ impl Core {
                     .run
                     .sample_block(ordinal - base, &mut workspace)
                     .map_err(|e| CompactionError::Read(e.into()))?;
-                let take = sample
-                    .len()
-                    .min(crate::run::SAMPLE_CHUNK)
-                    .min(limit - bytes);
-                // Spread bounded chunks across oversized records as well as
-                // across blocks; their common vocabulary need not be a prefix.
-                let offset =
-                    ordinal.saturating_mul(crate::run::SAMPLE_CHUNK) % (sample.len() - take + 1);
-                blocks.push(sample[offset..offset + take].to_vec());
-                bytes += take;
+                let available = (sample.len() / crate::run::SAMPLE_CHUNK).max(1);
+                let chunks = slices_per_block.min(available);
+                for chunk in 0..chunks {
+                    let take = sample
+                        .len()
+                        .min(crate::run::SAMPLE_CHUNK)
+                        .min(limit - bytes);
+                    if take == 0 {
+                        break;
+                    }
+                    // Spread bounded chunks across large blocks and oversized
+                    // records; their common vocabulary need not be a prefix.
+                    let offset = if chunks == 1 {
+                        ordinal.saturating_mul(crate::run::SAMPLE_CHUNK) % (sample.len() - take + 1)
+                    } else {
+                        chunk * (sample.len() - take) / (chunks - 1)
+                    };
+                    blocks.push(sample[offset..offset + take].to_vec());
+                    bytes += take;
+                    if bytes == limit {
+                        break;
+                    }
+                }
                 selected += 1;
                 if bytes == limit {
                     break;

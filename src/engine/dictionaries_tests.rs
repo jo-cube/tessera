@@ -272,3 +272,39 @@ fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
             + detail.build_workspace_bytes
     );
 }
+
+#[test]
+fn sparse_large_blocks_sample_multiple_chunks_for_training() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("large").unwrap();
+    // A single oversized compressible record (> MIN_STORED compressed) produces
+    // one block. Without multi-chunk sampling, only one chunk is taken and
+    // training cannot form both training and held-out sets.
+    let mut rng = crate::test_support::Rng(0xfeed_face_cafe_beef);
+    let vocab: Vec<Vec<u8>> = (0..180)
+        .map(|_| {
+            (0..200)
+                .map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[(rng.next() % 36) as usize])
+                .collect()
+        })
+        .collect();
+    let mut big = Vec::with_capacity(6 << 20);
+    for _ in 0..24_000u32 {
+        big.extend_from_slice(&vocab[(rng.next() as usize) % vocab.len()]);
+        big.extend_from_slice(&rng.next().to_le_bytes());
+        big.extend_from_slice(&rng.next().to_le_bytes());
+    }
+    let mut batch = WriteBatch::new();
+    batch.put(&space, b"only", &big);
+    engine.ingest_sorted(&batch).unwrap();
+    engine.flush().unwrap();
+    assert!(
+        engine.core.read_shared().keyspaces[&space.id()].run_bytes >= crate::run::MIN_STORED,
+        "test fixture must exceed MIN_STORED"
+    );
+    assert!(engine.core.train_dictionary().unwrap());
+    assert!(
+        context_of(&engine, &space).active().is_some(),
+        "multi-chunk sampling must train and adopt a dictionary from one large block"
+    );
+}
