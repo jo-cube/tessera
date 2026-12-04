@@ -65,7 +65,6 @@ pub(super) struct Shared {
 struct Workers {
     compaction: Option<JoinHandle<()>>,
     flush: Option<JoinHandle<()>>,
-    builders: Vec<JoinHandle<()>>,
 }
 
 impl Shared {
@@ -88,8 +87,7 @@ impl Shared {
         }
     }
 
-    /// Joins both workers, then the builder pool they submit to, reporting a
-    /// panic of either worker.
+    /// Joins both workers, then the builder pool, reporting a worker's panic.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         self.core.cohorts.stop();
@@ -104,9 +102,7 @@ impl Shared {
             // The thread catches its own panics, so joining cannot fail.
             let _ = handle.join();
         }
-        self.core
-            .builders
-            .stop(std::mem::take(&mut workers.builders));
+        self.core.builders.stop();
         if let Some(message) = self
             .core
             .background
@@ -233,15 +229,13 @@ impl Engine {
         });
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
-        let start = |error| OpenError::Worker(error);
-        workers.builders = core
-            .builders
+        core.builders
             .start(core.background_threads)
-            .map_err(start)?;
+            .map_err(OpenError::Worker)?;
         if enabled {
-            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(start)?);
+            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
         }
-        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(start)?);
+        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
         drop(workers);
         Ok(Engine { core, shared })
     }

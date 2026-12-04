@@ -5,15 +5,9 @@ use std::sync::mpsc;
 
 /// Starts a pool of `threads` and occupies each with a task that waits for
 /// the returned sender to drop. Returns once every thread runs one.
-fn occupied(
-    threads: usize,
-) -> (
-    Arc<Pool>,
-    Vec<std::thread::JoinHandle<()>>,
-    mpsc::Sender<()>,
-) {
+fn occupied(threads: usize) -> (Arc<Pool>, mpsc::Sender<()>) {
     let pool = Arc::new(Pool::default());
-    let handles = pool.start(threads).unwrap();
+    pool.start(threads).unwrap();
     let (release, gate) = mpsc::channel::<()>();
     let gate = Arc::new(Mutex::new(gate));
     let (started, running) = mpsc::channel();
@@ -30,12 +24,12 @@ fn occupied(
     }
     // Every thread holds a blocker; dropping the batch would wait for them.
     std::mem::forget(blockers);
-    (pool, handles, release)
+    (pool, release)
 }
 
 #[test]
 fn a_busy_pool_leaves_the_coordinator_to_run_its_own_tasks() {
-    let (pool, handles, release) = occupied(1);
+    let (pool, release) = occupied(1);
     let here = std::thread::current().id();
     let ran = pool.run_all(
         Priority::Compaction,
@@ -47,7 +41,7 @@ fn a_busy_pool_leaves_the_coordinator_to_run_its_own_tasks() {
         assert_eq!((index, thread), (at, here));
     }
     drop(release);
-    pool.stop(handles);
+    pool.stop();
     assert_eq!(pool.spawns.load(Relaxed), 1);
 }
 
@@ -59,8 +53,8 @@ fn a_stopped_or_unstarted_pool_still_finishes_jobs() {
         [0, 1, 2]
     );
     let pool = Arc::new(Pool::default());
-    let handles = pool.start(2).unwrap();
-    pool.stop(handles);
+    pool.start(2).unwrap();
+    pool.stop();
     assert_eq!(
         pool.run_all(Priority::Flush, 2, (0..3).map(|n| move || n)),
         [0, 1, 2]
@@ -70,7 +64,7 @@ fn a_stopped_or_unstarted_pool_still_finishes_jobs() {
 #[test]
 fn a_panicking_task_fails_its_job_and_the_pool_keeps_running() {
     let pool = Arc::new(Pool::default());
-    let handles = pool.start(2).unwrap();
+    pool.start(2).unwrap();
     for _ in 0..3 {
         let tasks = (0..4).map(|n| {
             move || {
@@ -87,13 +81,13 @@ fn a_panicking_task_fails_its_job_and_the_pool_keeps_running() {
             [0, 1, 2, 3]
         );
     }
-    pool.stop(handles);
+    pool.stop();
     assert_eq!(pool.spawns.load(Relaxed), 2);
 }
 
 #[test]
 fn a_free_thread_takes_flush_tasks_before_compaction_tasks() {
-    let (pool, handles, release) = occupied(1);
+    let (pool, release) = occupied(1);
     let (order, ran) = mpsc::channel();
     let compaction = Batch::new(&pool, Priority::Compaction);
     let flush = Batch::new(&pool, Priority::Flush);
@@ -107,7 +101,7 @@ fn a_free_thread_takes_flush_tasks_before_compaction_tasks() {
     let ran: Vec<_> = (0..4).map(|_| ran.recv().unwrap()).collect();
     assert_eq!(ran, ["flush", "flush", "compaction", "compaction"]);
     drop((compaction, flush));
-    pool.stop(handles);
+    pool.stop();
 }
 
 #[test]

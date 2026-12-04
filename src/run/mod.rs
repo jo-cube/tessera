@@ -110,8 +110,6 @@ pub use compact::CompactStats;
 #[cfg(feature = "diagnostics")]
 pub(crate) use compact::CopyStats;
 #[cfg(test)]
-pub(crate) use compact::compact_parallel;
-#[cfg(test)]
 pub use compact::workspace_estimate;
 pub(crate) use compact::{
     CompactBuildError, PiecePlan, SeqFloor, assemble_pieces, compact_limited_in, compact_piece,

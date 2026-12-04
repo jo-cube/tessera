@@ -309,13 +309,6 @@ impl<'e> CompactionJob<'e> {
         self.zero_seq && self.source_count > 0 && self.copy_forward_dests
     }
 
-    /// The unselected runs that may contest erasing an output sequence; see
-    /// [`seq_floors`].
-    #[cfg(test)]
-    pub(super) fn seq_floors(&self) -> Vec<SeqFloor<'_>> {
-        seq_floors(self.zero_seq, &self.others, &self.inputs)
-    }
-
     /// Merges the inputs without the state lock.
     ///
     /// A tombstone is kept if any run in `self.others` (overlapping runs
@@ -535,7 +528,7 @@ impl BuildSpec {
 /// The runs of `others` that may contest erasing an output sequence of
 /// `inputs`, sorted by smallest key. A run whose records are all newer than
 /// every input's cannot, nor can any run once the output is not the bottom.
-fn seq_floors<'a>(
+pub(super) fn seq_floors<'a>(
     zero_seq: bool,
     others: &'a [SharedRun],
     inputs: &[SharedRun],

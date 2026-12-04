@@ -29,6 +29,7 @@ struct Queues {
     /// Threads waiting for a ticket.
     idle: usize,
     stopped: bool,
+    threads: Vec<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -49,30 +50,27 @@ impl Pool {
         self.queues.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Spawns the threads. On failure, those already spawned are joined.
-    pub(super) fn start(self: &Arc<Self>, threads: usize) -> std::io::Result<Vec<JoinHandle<()>>> {
-        let mut handles = Vec::with_capacity(threads);
+    /// Spawns the threads; [`Pool::stop`] joins those spawned.
+    pub(super) fn start(self: &Arc<Self>, threads: usize) -> std::io::Result<()> {
         for at in 0..threads {
             let pool = Arc::clone(self);
             let thread = std::thread::Builder::new().name(format!("tessera-build-{at}"));
-            match thread.spawn(move || pool.work()) {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    self.stop(handles);
-                    return Err(error);
-                }
-            }
+            let thread = thread.spawn(move || pool.work())?;
+            self.lock().threads.push(thread);
             #[cfg(any(test, feature = "diagnostics"))]
             self.spawns
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(handles)
+        Ok(())
     }
 
-    /// Joins `threads` once the queued tickets have run. Later batches run
+    /// Joins the threads once the queued tickets have run. Later batches run
     /// on their coordinators.
-    pub(super) fn stop(&self, threads: Vec<JoinHandle<()>>) {
-        self.lock().stopped = true;
+    pub(super) fn stop(&self) {
+        let mut queues = self.lock();
+        queues.stopped = true;
+        let threads = std::mem::take(&mut queues.threads);
+        drop(queues);
         self.wake.notify_all();
         for thread in threads {
             // Tasks run under `catch_unwind`, so a pool thread does not panic.
@@ -132,15 +130,10 @@ struct State<T> {
     done: VecDeque<std::thread::Result<T>>,
 }
 
-struct Shared<T> {
-    state: Mutex<State<T>>,
-    changed: Condvar,
-}
+type Shared<T> = Arc<(Mutex<State<T>>, Condvar)>;
 
-impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, State<T>> {
+    shared.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The tasks of one job, built on the pool and collected by its coordinator.
@@ -149,18 +142,18 @@ impl<T> Shared<T> {
 pub(super) struct Batch<'p, T> {
     pool: &'p Pool,
     priority: Priority,
-    shared: Arc<Shared<T>>,
+    shared: Shared<T>,
 }
 
 impl<'p, T: Send + 'static> Batch<'p, T> {
     pub(super) fn new(pool: &'p Pool, priority: Priority) -> Self {
-        let state = State {
-            unstarted: VecDeque::new(),
+        let (unstarted, done) = (VecDeque::new(), VecDeque::new());
+        let state = Mutex::new(State {
+            unstarted,
             running: 0,
-            done: VecDeque::new(),
-        };
-        let (state, changed) = (Mutex::new(state), Condvar::new());
-        let shared = Arc::new(Shared { state, changed });
+            done,
+        });
+        let shared = Arc::new((state, Condvar::new()));
         Self {
             pool,
             priority,
@@ -169,21 +162,21 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
     }
 
     pub(super) fn submit(&self, task: impl FnOnce() -> T + Send + 'static) {
-        self.shared.lock().unstarted.push_back(Box::new(task));
+        lock(&self.shared).unstarted.push_back(Box::new(task));
         let shared = Arc::clone(&self.shared);
         let ticket = Box::new(move || {
-            let mut state = shared.lock();
+            let mut state = lock(&shared);
             let Some(task) = state.unstarted.pop_front() else {
                 return;
             };
             state.running += 1;
             drop(state);
             let result = panic::catch_unwind(AssertUnwindSafe(task));
-            let mut state = shared.lock();
+            let mut state = lock(&shared);
             state.running -= 1;
             state.done.push_back(result);
             drop(state);
-            shared.changed.notify_all();
+            shared.1.notify_all();
         });
         let mut queues = self.pool.lock();
         if !queues.stopped {
@@ -196,7 +189,7 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
     /// The next finished result, in completion order, or `None` once every
     /// submitted task's result is taken. A task's panic resumes here.
     pub(super) fn next(&self) -> Option<T> {
-        let mut state = self.shared.lock();
+        let mut state = lock(&self.shared);
         loop {
             if let Some(done) = state.done.pop_front() {
                 drop(state);
@@ -212,17 +205,17 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             if state.unstarted.is_empty() && state.running == 0 {
                 return None;
             }
-            state = wait(&self.shared.changed, state);
+            state = wait(&self.shared.1, state);
         }
     }
 }
 
 impl<T> Drop for Batch<'_, T> {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
+        let mut state = lock(&self.shared);
         let unstarted = std::mem::take(&mut state.unstarted);
         while state.running > 0 {
-            state = wait(&self.shared.changed, state);
+            state = wait(&self.shared.1, state);
         }
         drop((state, unstarted));
     }

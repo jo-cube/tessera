@@ -405,37 +405,6 @@ pub(crate) fn compact_with_in<'a>(
     )
 }
 
-/// Builds disjoint key ranges of one selected job with a shared workspace
-/// allowance, one piece after another: the output is the same for any
-/// number of builders. Single-output neighbour merges and small jobs build
-/// in one piece.
-#[cfg(test)]
-pub fn compact_parallel<'a>(
-    inputs: &[RunView<'a>],
-    mut keep_tombstone: impl FnMut(&[u8]) -> bool,
-    limits: CompactLimits,
-    cuts: &OutputCuts,
-    threads: usize,
-    estimated_run_bytes: usize,
-    workspace: &'a mut MergeWorkspace,
-) -> Result<Compacted, ReadError> {
-    let pool = ChunkPool::new(0);
-    let Some(plan) = plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)? else {
-        return compact_with_in(
-            inputs,
-            keep_tombstone,
-            limits,
-            cuts,
-            workspace,
-            (&pool, &[]),
-        );
-    };
-    let parts = (0..plan.pieces())
-        .map(|at| compact_piece(inputs, &mut keep_tombstone, &plan, at, cuts, (&pool, &[])))
-        .collect();
-    assemble_pieces(&plan, parts)
-}
-
 /// Input bytes per piece of a parallel build, in estimated full runs: each
 /// piece ends its last output run early, so a piece covers several.
 const PIECE_RUNS: usize = 2;

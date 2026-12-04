@@ -439,7 +439,7 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
         let keep = |key: &[u8]| key < b"k06000".as_slice();
         let serial = compact_with(&views, keep, limits, &cuts, &mut MergeWorkspace::new()).unwrap();
         for threads in [1, 4] {
-            let parallel = super::super::compact_parallel(
+            let parallel = compact_parallel(
                 &views,
                 keep,
                 limits,
@@ -489,7 +489,7 @@ fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
         max_workspace_bytes: needed,
         ..UNLIMITED
     };
-    let out = super::super::compact_parallel(
+    let out = compact_parallel(
         &views,
         |_| true,
         limits,
@@ -505,7 +505,7 @@ fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
         ..OutputCuts::default()
     };
     assert_eq!(
-        super::super::compact_parallel(
+        compact_parallel(
             &views,
             |_| true,
             UNLIMITED,
@@ -562,7 +562,7 @@ fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
             &mut MergeWorkspace::new(),
         )
         .unwrap();
-        let parallel = super::super::compact_parallel(
+        let parallel = compact_parallel(
             &views,
             |_| true,
             limits,
@@ -589,7 +589,7 @@ fn parallel_workspace_allows_all_requested_builders() {
             max_workspace_bytes: (64 << 20) * threads,
             ..UNLIMITED
         };
-        let out = super::super::compact_parallel(
+        let out = compact_parallel(
             &views,
             |_| true,
             limits,
@@ -621,4 +621,37 @@ fn workspace_estimate_follows_configured_block_size() {
         eight_default_inputs < 32 << 20,
         "default block_size compaction must leave ample workspace for Bloom filters ({eight_default_inputs})"
     );
+}
+
+/// Builds disjoint key ranges of one selected job with a shared workspace
+/// allowance, one piece after another: the output is the same for any
+/// number of builders. Single-output neighbour merges and small jobs build
+/// in one piece.
+fn compact_parallel<'a>(
+    inputs: &[crate::run::RunView<'a>],
+    mut keep_tombstone: impl FnMut(&[u8]) -> bool,
+    limits: CompactLimits,
+    cuts: &OutputCuts,
+    threads: usize,
+    estimated_run_bytes: usize,
+    workspace: &'a mut MergeWorkspace,
+) -> Result<Compacted, ReadError> {
+    let pool = crate::chunk::ChunkPool::new(0);
+    let Some(plan) = super::super::plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)?
+    else {
+        return super::super::compact_with_in(
+            inputs,
+            keep_tombstone,
+            limits,
+            cuts,
+            workspace,
+            (&pool, &[]),
+        );
+    };
+    let parts = (0..plan.pieces())
+        .map(|at| {
+            super::super::compact_piece(inputs, &mut keep_tombstone, &plan, at, cuts, (&pool, &[]))
+        })
+        .collect();
+    super::super::assemble_pieces(&plan, parts)
 }

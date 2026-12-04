@@ -749,7 +749,10 @@ fn a_skipped_interleaved_run_keeps_only_the_sequences_it_may_contest() {
     assert_eq!(job.inputs.len(), 3);
     assert_eq!(job.others.len(), 1);
     assert_eq!(job.others[0].run.min_seq(), skipped_min);
-    assert_eq!(job.seq_floors().len(), 1);
+    assert_eq!(
+        crate::engine::compaction::seq_floors(job.zero_seq, &job.others, &job.inputs).len(),
+        1
+    );
     let before = engine.snapshot();
     let before_seqs = bottom_seqs(&engine);
     let base = std::env::temp_dir().join(format!("tessera-mixed-{}", std::process::id()));

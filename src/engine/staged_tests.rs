@@ -577,7 +577,13 @@ mod compaction {
                                 match engine.core.begin_compaction(options, None).unwrap() {
                                     Some(Begun::Job(job)) => {
                                         if !background {
-                                            if !job.seq_floors().is_empty() {
+                                            if !crate::engine::compaction::seq_floors(
+                                                job.zero_seq,
+                                                &job.others,
+                                                &job.inputs,
+                                            )
+                                            .is_empty()
+                                            {
                                                 contested += 1;
                                             }
                                             if reclaim {

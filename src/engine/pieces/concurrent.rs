@@ -39,9 +39,8 @@ struct Queue {
     wait_started: Option<std::time::Instant>,
 }
 impl Queue {
-    /// Admits the next piece if `running` builders are fewer than `workers`
-    /// and its request fits beside those reserved. A piece larger than the
-    /// whole capacity runs alone.
+    /// Admits the next piece if fewer than `workers` build and its request
+    /// fits beside those reserved; one above `capacity` runs alone.
     fn admit(&mut self, capacity: usize, workers: usize) -> Option<Piece> {
         let request = self.pending.front()?.request;
         if self.stopped || self.running >= workers {
