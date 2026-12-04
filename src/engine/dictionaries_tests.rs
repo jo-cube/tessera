@@ -237,3 +237,38 @@ fn recovery_preserves_growth_retraining_when_data_outgrows_active_dictionary() {
         "recovery must not set target from current stored bytes and block growth retraining"
     );
 }
+
+#[test]
+fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("data").unwrap();
+    fill(&engine, &space, 1, false);
+    assert!(engine.core.train_dictionary().unwrap());
+    let dict = context_of(&engine, &space).active().expect("dictionary");
+    assert!(!dict.bytes.is_empty());
+    let public = engine.stats();
+    let ks = space.stats().unwrap();
+    let detail = engine.core.stats();
+    assert_eq!(public.stored_bytes, detail.run_bytes);
+    assert_eq!(ks.stored_bytes, detail.run_bytes);
+    assert_eq!(
+        public
+            .keyspaces
+            .iter()
+            .find(|k| k.name == "data")
+            .unwrap()
+            .stored_bytes,
+        ks.stored_bytes
+    );
+    assert_eq!(
+        detail.used,
+        detail.memtable_bytes
+            + detail.run_bytes
+            + detail.held_bytes
+            + detail.snapshot_bytes
+            + detail.pool_reserve_bytes
+            + detail.pool_unaccounted_bytes
+            + detail.build_output_bytes
+            + detail.build_workspace_bytes
+    );
+}

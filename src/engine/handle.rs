@@ -527,19 +527,24 @@ impl Engine {
         let parts = self.core.read_all_partitions();
         let state = self.core.read_shared();
         let usage = self.core.usage_parts(&parts, &state);
+        let keyspaces: Vec<_> = state
+            .names
+            .iter()
+            .map(|(name, id)| {
+                let space = &state.keyspaces[id];
+                KeyspaceStats {
+                    name: name.to_string(),
+                    stored_bytes: space.run_bytes + space.dictionary_storage(),
+                }
+            })
+            .collect();
+        let stored_bytes = keyspaces.iter().map(|ks| ks.stored_bytes).sum();
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
-            stored_bytes: state.run_bytes,
+            stored_bytes,
             snapshot_bytes: usage.snapshots,
-            keyspaces: state
-                .names
-                .iter()
-                .map(|(name, id)| KeyspaceStats {
-                    name: name.to_string(),
-                    stored_bytes: state.keyspaces[id].run_bytes,
-                })
-                .collect(),
+            keyspaces,
         }
     }
 
@@ -775,7 +780,7 @@ impl Keyspace {
             .map_err(|error| self.named(error.into()))?;
         Ok(KeyspaceStats {
             name: self.name.to_string(),
-            stored_bytes: space.run_bytes,
+            stored_bytes: space.run_bytes + space.dictionary_storage(),
         })
     }
 }

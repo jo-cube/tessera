@@ -2165,8 +2165,7 @@ impl Core {
             frozen_tables,
             runs: sum(|space| space.runs),
             run_bytes: shared.run_bytes + dictionaries,
-            held_bytes: shared.held_bytes + self.dictionary_memory.0.load(Ordering::Relaxed)
-                - dictionaries,
+            held_bytes: shared.held_bytes + usage.dictionaries.saturating_sub(dictionaries),
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,

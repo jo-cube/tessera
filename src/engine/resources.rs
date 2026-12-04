@@ -221,6 +221,7 @@ impl Drop for BuildCharge<'_> {
 #[derive(Default)]
 pub(super) struct Usage {
     pub used: usize,
+    pub dictionaries: usize,
     pub memtables: usize,
     pub snapshots: usize,
     pub pool_unaccounted: usize,
@@ -236,12 +237,13 @@ impl Core {
         let snapshots = shared.retained().bytes;
         let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
         let (build_output, build_workspace) = self.resources.estimates();
+        let dictionaries = self.dictionary_memory.0.load(Ordering::Relaxed);
         let records = self
             .records
             .as_ref()
             .map_or(0, records::RecordCache::charged);
         let used = [
-            self.dictionary_memory.0.load(Ordering::Relaxed),
+            dictionaries,
             records,
             memtables,
             shared.run_bytes,
@@ -256,6 +258,7 @@ impl Core {
         .fold(0usize, usize::saturating_add);
         Usage {
             used,
+            dictionaries,
             memtables,
             snapshots,
             pool_unaccounted,
