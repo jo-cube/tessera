@@ -404,3 +404,50 @@ fn declining_a_copy_after_reading_its_bound_reloads_the_next_block() {
     }
     assert!(cursor.next_record().unwrap().is_none());
 }
+
+#[test]
+fn incompatible_settled_blocks_are_not_decoded_twice() {
+    use crate::run::{DictionaryContext, DictionaryMemory, SharedDictionary};
+    use std::sync::Arc;
+
+    let base = bottom(30, |_| 0, |_| false);
+    let top = newer(&[key(0)]);
+    let mut samples = Vec::new();
+    let mut sizes = Vec::new();
+    for i in 0..400 {
+        let v = value(i);
+        samples.extend_from_slice(&v);
+        sizes.push(v.len());
+    }
+    let dict = SharedDictionary::train(
+        &samples,
+        &sizes,
+        16 << 10,
+        Arc::new(DictionaryMemory::default()),
+    )
+    .expect("trained dictionary");
+    let context = Arc::new(DictionaryContext::default());
+    context.state.lock().unwrap().active = Some(dict);
+
+    let cuts = OutputCuts {
+        dictionaries: Some(context),
+        omit_filter: true,
+        ..OutputCuts::default()
+    };
+    let mut workspace = MergeWorkspace::new();
+    let compacted = compact_erasing(
+        &[top.view(), base.view()],
+        |_| false,
+        limits(Codec::Zstd.into(), true),
+        &cuts,
+        &[],
+        &mut workspace,
+    )
+    .unwrap();
+    assert_eq!(compacted.copied.blocks, 0);
+    assert_eq!(
+        workspace.blocks_loaded(),
+        (top.block_count() + base.block_count()) as u64,
+        "each input block must be decoded once when copy-forward is incompatible"
+    );
+}

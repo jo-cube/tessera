@@ -962,6 +962,9 @@ impl Forward<'_> {
             return Ok(0);
         }
         let first = (block == 0).then(|| view.min_key());
+        if !output.copy_compatible(&frame) {
+            return Ok(0);
+        }
         merge.block_max(&mut self.last_key)?;
         if !output.copy(&frame, &self.last_key, records, first)? {
             return Ok(0);
@@ -1100,6 +1103,10 @@ impl<'c> Output<'c> {
             });
             builder
         })
+    }
+
+    fn copy_compatible(&mut self, frame: &Frame<'_>) -> bool {
+        self.builder().copy_compatible(frame)
     }
 
     /// Copies a compatible frame without extending a run beyond its target
