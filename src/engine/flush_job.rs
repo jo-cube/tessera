@@ -53,10 +53,10 @@ impl<'e> FlushJob<'e> {
             sum.saturating_add(table.memory().payload.saturating_mul(4))
                 .saturating_add(table.len().saturating_mul(256))
         });
-        let mut charge = self
-            .engine
-            .resources
-            .build(estimate, crate::run::workspace_estimate([]));
+        let mut charge = self.engine.resources.build(
+            estimate,
+            crate::run::workspace_estimate_for([], self.engine.target_block_compressed),
+        );
         let tables: Vec<&FrozenMemtable> = cohort.tables().map(Arc::as_ref).collect();
         let spaces: Vec<FlushSpace<'_>> = self
             .spaces

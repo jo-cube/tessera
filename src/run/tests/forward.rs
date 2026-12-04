@@ -2,8 +2,8 @@
 //! copies, the inherited-segment policy, integrity, and settled counts.
 use crate::block::Value;
 use crate::run::{
-    Codec, CompactLimits, Compacted, CorruptRun, Encoding, MergeWorkspace, OutputCuts,
-    RAW_BLOCK_CAP, ReadError, ReadWorkspace, Run, RunBuilder, RunCorruption, compact_erasing,
+    Codec, CompactLimits, Compacted, CorruptRun, Encoding, MergeWorkspace, OutputCuts, ReadError,
+    ReadWorkspace, Run, RunBuilder, RunCorruption, compact_erasing,
 };
 
 type Physical = (Vec<u8>, u64, Option<Vec<u8>>);
@@ -42,7 +42,6 @@ fn bottom_in(
     tombstone: impl Fn(usize) -> bool,
 ) -> Run<Vec<u8>> {
     let mut builder = RunBuilder::with_raw_block_target(encoding, 1);
-    builder.limit_segment_len(RAW_BLOCK_CAP);
     for i in 0..count {
         let value = value(i);
         let value = if tombstone(i) {

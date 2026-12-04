@@ -157,7 +157,6 @@ mod tests {
         // refuses mid-continuation.
         let budget = OutputBudget::new(&counters, 24 << 10);
         let mut builder = RunBuilder::new(Codec::Zstd);
-        builder.limit_segment_len(crate::run::RAW_BLOCK_CAP);
         builder.limit_filter_build_bytes(0);
         builder.limit_output(budget.clone());
         let mut state = 0x517c_c1b7_2722_0a95u64;

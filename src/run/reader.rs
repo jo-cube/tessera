@@ -883,9 +883,12 @@ impl ReadWorkspace {
 
     /// An upper estimate of what a workspace retains once it has read runs
     /// whose largest decoded block is `largest_block`: that block, a
-    /// decompression context and a cursor's prefix and end keys.
+    /// decompression context, its retained frame buffer and a cursor's keys.
     pub(crate) fn estimate(largest_block: usize) -> usize {
-        largest_block + super::compact::CONTEXT_ALLOWANCE + 2 * MAX_KEY_LEN
+        largest_block
+            + super::compact::CONTEXT_ALLOWANCE
+            + super::codec::BLOCK_SIZE_MAX
+            + 2 * MAX_KEY_LEN
     }
 
     /// Returns the bytes retained for decoded blocks.

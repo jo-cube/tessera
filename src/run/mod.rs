@@ -111,8 +111,10 @@ pub use compact::CompactStats;
 pub(crate) use compact::CopyStats;
 #[cfg(test)]
 pub(crate) use compact::compact_parallel;
+#[cfg(test)]
+pub use compact::workspace_estimate;
 pub(crate) use compact::{CompactBuildError, SeqFloor, compact_limited_in, compact_parallel_in};
-pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate};
+pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
 #[cfg(test)]
 pub(crate) use compact::{compact_erasing, compact_with};
 pub(crate) use filter::MAX_FILTER_BYTES;
@@ -159,6 +161,7 @@ pub const MAX_BLOCK_SIZE: usize = 4 << 10;
 /// ratio, where it bounds decoded bytes per get.
 pub const RAW_CAP_MULTIPLE: usize = 64;
 /// Raw cap of the largest stored target, for bounds that hold for every run.
+#[cfg(test)]
 pub const MAX_RAW_BLOCK_CAP: usize = RAW_CAP_MULTIPLE * MAX_BLOCK_SIZE;
 
 /// Raw block cap for a stored target, bounding decoded work independently of

@@ -262,7 +262,12 @@ impl CompactionJob<'_> {
         }
         let max_piece_needed = tasks
             .iter()
-            .map(|p| crate::run::workspace_estimate(p.inputs.iter().map(|r| r.largest_block)))
+            .map(|p| {
+                crate::run::workspace_estimate_for(
+                    p.inputs.iter().map(|r| r.largest_block),
+                    self.engine.target_block_compressed,
+                )
+            })
             .max()
             .unwrap_or(1)
             .max(1);

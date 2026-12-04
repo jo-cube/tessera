@@ -221,7 +221,8 @@ impl Core {
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
         let mut charge = self.resources.build(
             size.charge.saturating_mul(3),
-            crate::run::workspace_estimate([]).saturating_add(key_workspace),
+            crate::run::workspace_estimate_for([], self.target_block_compressed)
+                .saturating_add(key_workspace),
         );
         // Sort the keys once for both run building and memtable overlap
         // checks. Keep the position of the last operation for each key so

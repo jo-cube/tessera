@@ -10,7 +10,6 @@ use crate::chunk::ChunkPool;
 use std::sync::Arc;
 
 use super::codec::CDICT_ALLOWANCE;
-use super::dictionary::SEGMENT_RAW_LEN;
 use super::filter::{self as key_filter, KeyFilter};
 use super::frame::Frame;
 use super::merge::Step;
@@ -178,44 +177,45 @@ pub const CONTEXT_ALLOWANCE: usize = 2 << 20;
 /// Reads the largest block lengths recorded for built and validated runs, and
 /// otherwise checks frame headers without decoding. Existing retained
 /// workspace capacity is excluded.
-pub fn workspace_bytes(inputs: &[RunView<'_>]) -> Result<usize, CorruptRun> {
+#[cfg(test)]
+pub fn workspace_bytes(inputs: &[RunView<'_>], block_size: usize) -> Result<usize, CorruptRun> {
+    workspace_bytes_for(inputs, block_size)
+}
+
+fn workspace_bytes_for(inputs: &[RunView<'_>], block_size: usize) -> Result<usize, CorruptRun> {
     let blocks = inputs
         .iter()
         .map(|input| input.largest_block_len())
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(workspace_estimate(blocks))
+    Ok(workspace_estimate_for(blocks, block_size))
 }
 
-/// [`workspace_bytes`] from each input's largest decoded block length, which
-/// the engine keeps for every published run so that it can size a job
-/// before reading any of it.
+/// [`workspace_bytes`] from each input's largest decoded block length, using
+/// the default stored block target.
+#[cfg(test)]
 pub fn workspace_estimate(largest_blocks: impl IntoIterator<Item = usize>) -> usize {
-    workspace_for_segment(largest_blocks, SEGMENT_RAW_LEN)
+    workspace_estimate_for(largest_blocks, super::TARGET_BLOCK_COMPRESSED)
 }
 
-fn workspace_for_segment(
+/// [`workspace_bytes`] from each input's largest decoded block length and the
+/// configured stored block target `block_size`.
+pub fn workspace_estimate_for(
     largest_blocks: impl IntoIterator<Item = usize>,
-    segment_len: usize,
+    block_size: usize,
 ) -> usize {
+    let raw_cap = super::raw_block_cap(block_size);
     let mut total = CONTEXT_ALLOWANCE + CDICT_ALLOWANCE;
     let mut largest = 0;
     for block in largest_blocks {
         largest = largest.max(block);
         total = total.saturating_add(block.saturating_add(1 << 20));
     }
-    // One segment of raw blocks plus its builder storage; output blocks can
-    // grow to the largest raw cap even when all input blocks are small. Oversized
-    // records need corresponding buffers as well. Include bounded dictionary
-    // scratch.
+    // Streaming single-block builder: open block, sealed/re-cut scratch and
+    // frame buffer sized from the configured raw cap (or largest input block
+    // for oversized records), plus open-block metadata entries.
     total
-        // Buffered raw blocks (up to 2x growth) and their block list (at most
-        // 8 bytes per block of at least 12 bytes, with 2x growth), with
-        // room to spare, plus re-cutting and frame scratch.
-        .saturating_add(largest.max(segment_len).saturating_mul(6))
-        .saturating_add(largest.max(super::MAX_RAW_BLOCK_CAP).saturating_mul(4))
-        .saturating_add(crate::block::BlockBuilder::metadata_allowance(
-            super::MAX_RAW_BLOCK_CAP,
-        ))
+        .saturating_add(largest.max(raw_cap).saturating_mul(6))
+        .saturating_add(crate::block::BlockBuilder::metadata_allowance(raw_cap))
 }
 
 /// Where a compaction's output runs end, beside the target length.
@@ -400,8 +400,7 @@ fn compact_with_in<'a>(
             floors,
             start: None,
             end: None,
-            segment_len: SEGMENT_RAW_LEN,
-            needed: workspace_bytes(inputs)?,
+            needed: workspace_bytes_for(inputs, limits.target_block_compressed)?,
         },
     )
 }
@@ -448,7 +447,7 @@ pub(crate) fn compact_parallel_in<'a>(
     build: (&'a mut MergeWorkspace, &ChunkPool, &[SeqFloor<'_>]),
 ) -> Result<Compacted, ReadError> {
     let (workspace, pool, floors) = build;
-    let needed = workspace_bytes(inputs)?;
+    let needed = workspace_bytes_for(inputs, limits.target_block_compressed)?;
     let limits = CompactLimits {
         max_workspace_bytes: limits.max_workspace_bytes.max(needed),
         ..limits
@@ -577,7 +576,6 @@ fn try_compact_parallel_in<'a>(
                 floors,
                 start: at.checked_sub(1).map(|i| starts[i]),
                 end: starts.get(at).copied(),
-                segment_len: SEGMENT_RAW_LEN,
                 needed,
             },
         )
@@ -729,8 +727,7 @@ pub(crate) fn compact_limited_in<'a>(
             floors,
             start: None,
             end: None,
-            segment_len: SEGMENT_RAW_LEN,
-            needed: workspace_bytes(inputs)?,
+            needed: workspace_bytes_for(inputs, limits.target_block_compressed)?,
         },
         Some(budget),
     )
@@ -742,7 +739,6 @@ struct BuildRange<'a> {
     floors: &'a [SeqFloor<'a>],
     start: Option<&'a [u8]>,
     end: Option<&'a [u8]>,
-    segment_len: usize,
     needed: usize,
 }
 
@@ -980,7 +976,6 @@ impl Forward<'_> {
 
 struct Output<'c> {
     pool: ChunkPool,
-    segment_len: usize,
     limits: CompactLimits,
     cuts: &'c OutputCuts,
     /// The next of `cuts.at` not yet passed.
@@ -1021,7 +1016,6 @@ impl<'c> Output<'c> {
                 ..limits
             },
             cuts,
-            segment_len: range.segment_len,
             next_cut: 0,
             next_overlapped: 0,
             overlapped: 0,
@@ -1092,7 +1086,6 @@ impl<'c> Output<'c> {
             if let Some(context) = &self.cuts.dictionaries {
                 builder.set_context(context);
             }
-            builder.limit_segment_len(self.segment_len);
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
             }

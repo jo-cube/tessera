@@ -59,6 +59,7 @@ impl CompactionPolicy {
             trigger: self.max_overlap,
             level0_stop,
             target_run_len,
+            block_size: TARGET_BLOCK_COMPRESSED,
         }
     }
 }
@@ -383,8 +384,9 @@ impl<'e> CompactionJob<'e> {
         let estimate = inputs.iter().fold(0usize, |sum, run| {
             sum.saturating_add(run.run.build_estimate())
         });
-        let workspace_bytes = workspace_allowance.max(crate::run::workspace_estimate(
+        let workspace_bytes = workspace_allowance.max(crate::run::workspace_estimate_for(
             inputs.iter().map(|run| run.largest_block),
+            self.engine.target_block_compressed,
         ));
         let mut charge = self.engine.resources.build(
             budget.as_ref().map_or(estimate, |b| b.limit()),

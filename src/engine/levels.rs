@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::memtable::FlushCuts;
-use crate::run::workspace_estimate;
+use crate::run::workspace_estimate_for;
 
 use super::{NOT_EMPTY, SharedRun, physical_runs};
 
@@ -79,9 +79,16 @@ pub(super) struct Fit {
     pub(super) level0_stop: usize,
     /// The engine's run length, which bounds a segment.
     pub(super) target_run_len: usize,
+    /// Configured stored block target, which bounds builder workspace.
+    pub(super) block_size: usize,
 }
 
 impl Fit {
+    pub(super) fn with_block_size(mut self, block_size: usize) -> Self {
+        self.block_size = block_size;
+        self
+    }
+
     fn fits(&self, inputs: usize, bytes: usize, workspace: usize) -> bool {
         inputs <= self.max_inputs
             && bytes <= self.max_bytes
@@ -230,8 +237,8 @@ fn overlapping(level: &[SharedRun], lo: &[u8], hi: &[u8]) -> Range<usize> {
     start..end.max(start)
 }
 
-fn workspace(runs: &[&SharedRun]) -> usize {
-    workspace_estimate(runs.iter().map(|run| run.largest_block))
+fn workspace(runs: &[&SharedRun], block_size: usize) -> usize {
+    workspace_estimate_for(runs.iter().map(|run| run.largest_block), block_size)
 }
 
 fn all_disjoint(sources: &[SharedRun], below: &[SharedRun]) -> bool {
@@ -1107,7 +1114,7 @@ impl Levels {
                     sources.iter().chain(dests.iter().copied()).collect();
                 all.push(cand);
                 let bytes: usize = all.iter().map(|r| bytes_of(r)).sum();
-                fit.fits(all.len(), bytes, workspace(&all))
+                fit.fits(all.len(), bytes, workspace(&all, fit.block_size))
             };
             if logical < target {
                 let pos = below.partition_point(|r| max_of(r) < lo);
@@ -1226,7 +1233,7 @@ impl Levels {
                 .collect();
             // The destination overlap is rewritten once for all selected sources.
             let bytes: usize = sources.iter().map(|run| bytes_of(run)).sum();
-            (runs.len(), bytes, workspace(&runs))
+            (runs.len(), bytes, workspace(&runs, fit.block_size))
         };
         let (mut lo, mut hi) = (min_of(source), max_of(source));
         let mut dests = dests;
@@ -1317,7 +1324,7 @@ impl Levels {
                         break;
                     }
                     group.push(next);
-                    if fit.fits(group.len(), next_bytes, workspace(&group)) {
+                    if fit.fits(group.len(), next_bytes, workspace(&group, fit.block_size)) {
                         logical = next_logical;
                         bytes = next_bytes;
                     } else {

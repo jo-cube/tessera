@@ -211,7 +211,7 @@ impl Compressor {
 }
 
 /// Largest decoded length of one Zstandard block.
-const BLOCK_SIZE_MAX: usize = 128 << 10;
+pub(super) const BLOCK_SIZE_MAX: usize = 128 << 10;
 
 /// Removes the frame header of `start` bytes, which the run's frame header
 /// determines, and the block header of a frame holding one compressed block,

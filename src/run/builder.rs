@@ -273,7 +273,6 @@ impl RunBuilder {
     pub fn is_empty(&self) -> bool {
         self.record_count == 0
     }
-    pub(super) fn limit_segment_len(&mut self, _bytes: usize) {}
     /// Whether the run holds a record.
     pub(super) fn has_records(&self) -> bool {
         self.record_count > 0
@@ -911,11 +910,7 @@ mod tests {
             || RunBuilder::with_target_block_compressed(Codec::Zstd, 1),
             || RunBuilder::with_target_block_compressed(Codec::Zstd, MAX_BLOCK_SIZE),
             || RunBuilder::with_raw_block_target(Codec::Zstd, 300),
-            || {
-                let mut b = RunBuilder::new(Codec::Zstd);
-                b.limit_segment_len(crate::run::RAW_BLOCK_CAP);
-                b
-            },
+            || RunBuilder::new(Codec::Zstd),
         ];
         for make in builders {
             for shape in 0..4u64 {

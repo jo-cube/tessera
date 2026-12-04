@@ -464,7 +464,9 @@ impl Core {
                 max_overlap: 1,
                 ..self.policy
             };
-            let fit = options.fit(self.target_run_len, self.level0_stop());
+            let fit = options
+                .fit(self.target_run_len, self.level0_stop())
+                .with_block_size(self.target_block_compressed);
             let reclaim_idle = self
                 .read_shared()
                 .keyspaces

@@ -1116,7 +1116,9 @@ fn memory_limit_caps_concurrent_piece_reservations() {
 
 #[test]
 fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
-    let limit = 512 << 20;
+    let per_piece =
+        crate::run::workspace_estimate_for([16 << 10; 2], Options::default().block_size);
+    let limit = (per_piece * 2 + per_piece / 2) * 8;
     let engine = Engine::in_memory(Options {
         memory_limit: Some(limit),
         memtable_size: 2 << 20,

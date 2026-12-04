@@ -483,7 +483,8 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
 fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
     let runs = parallel_inputs();
     let views: Vec<_> = runs.iter().map(Run::view).collect();
-    let needed = super::super::compact::workspace_bytes(&views).unwrap();
+    let needed =
+        super::super::compact::workspace_bytes(&views, UNLIMITED.target_block_compressed).unwrap();
     let limits = CompactLimits {
         max_workspace_bytes: needed,
         ..UNLIMITED
@@ -581,7 +582,8 @@ fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
 fn parallel_workspace_allows_all_requested_builders() {
     let runs = parallel_inputs();
     let views: Vec<_> = runs.iter().map(Run::view).collect();
-    let needed = super::super::compact::workspace_bytes(&views).unwrap();
+    let needed =
+        super::super::compact::workspace_bytes(&views, UNLIMITED.target_block_compressed).unwrap();
     for threads in [1, 2, 4] {
         let limits = CompactLimits {
             max_workspace_bytes: (64 << 20) * threads,
@@ -602,4 +604,21 @@ fn parallel_workspace_allows_all_requested_builders() {
         assert!(out.workspace_bytes < needed * (threads + 1));
         assert!(out.workspace_bytes <= limits.max_workspace_bytes);
     }
+}
+
+#[test]
+fn workspace_estimate_follows_configured_block_size() {
+    use super::super::{MAX_BLOCK_SIZE, TARGET_BLOCK_COMPRESSED, workspace_estimate_for};
+
+    let small = workspace_estimate_for([], TARGET_BLOCK_COMPRESSED);
+    let large = workspace_estimate_for([], MAX_BLOCK_SIZE);
+    assert!(
+        small < large,
+        "default block_size must reserve less workspace than MAX_BLOCK_SIZE ({small} vs {large})"
+    );
+    let eight_default_inputs = workspace_estimate_for([64 << 10; 8], TARGET_BLOCK_COMPRESSED);
+    assert!(
+        eight_default_inputs < 32 << 20,
+        "default block_size compaction must leave ample workspace for Bloom filters ({eight_default_inputs})"
+    );
 }

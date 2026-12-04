@@ -8,9 +8,9 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    shared: usize,
-    suffix: usize,
-    tag: u64,
+    shared: u32,
+    suffix: u32,
+    tag: u32,
     seq: u64,
 }
 
@@ -182,13 +182,13 @@ impl BlockBuilder {
             return Err(BuildError::BlockFull);
         }
         let tag = match value {
-            Value::Tombstone => 0,
-            Value::Bytes(v) => v.len() as u64 + 1,
+            Value::Tombstone => 0u32,
+            Value::Bytes(v) => v.len() as u32 + 1,
         };
         self.shape = self.shape.with(p.shared, key.len() - p.shared, seq, value);
         self.entries.push(Entry {
-            shared: p.shared,
-            suffix: key.len() - p.shared,
+            shared: p.shared as u32,
+            suffix: (key.len() - p.shared) as u32,
             tag,
             seq,
         });
@@ -262,16 +262,16 @@ impl BlockBuilder {
             if s.small {
                 out.extend_from_slice(&[e.shared as u8, e.suffix as u8]);
             } else {
-                varint::write(out, e.shared as u64);
-                varint::write(out, e.suffix as u64);
+                varint::write(out, u64::from(e.shared));
+                varint::write(out, u64::from(e.suffix));
             }
             if s.common_tag.is_none() {
-                varint::write(out, e.tag);
+                varint::write(out, u64::from(e.tag));
             }
             if !s.zero {
                 varint::write(out, e.seq);
             }
-            suffix += e.suffix;
+            suffix += e.suffix as usize;
             value += e.tag.saturating_sub(1) as usize;
         }
         out.extend_from_slice(&self.suffixes);
