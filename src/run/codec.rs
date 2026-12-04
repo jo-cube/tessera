@@ -63,6 +63,7 @@ pub(super) struct Compressor {
     literals: ParamSwitch,
     pub(super) context: Option<Arc<super::dictionary::DictionaryContext>>,
     probe: Option<Box<Compressor>>,
+    probe_buf: Vec<u8>,
     pub(super) dictionary: Option<Arc<SharedDictionary>>,
     zstd: Option<CCtx<'static>>,
 }
@@ -77,6 +78,7 @@ impl Compressor {
             codec,
             context: None,
             probe: None,
+            probe_buf: Vec::new(),
             dictionary: None,
             literals: if raw_literals {
                 ParamSwitch::Disable
@@ -122,11 +124,18 @@ impl Compressor {
         }
     }
 
-    /// Encodes `block` into `out` without its implied headers. Returns whether
-    /// `out` is a single compressed block, otherwise a frame's block sequence.
-    pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) -> bool {
+    /// Updates the source-size hint without reloading any dictionary.
+    pub(super) fn set_hint(&mut self, block_len: usize) {
+        if let Some(ctx) = &mut self.zstd {
+            set_level(ctx, self.literals, block_len);
+        }
+    }
+
+    /// Encodes `block` into `out` without its implied headers or dictionary
+    /// observations. Returns whether `out` is a single compressed block.
+    pub(super) fn encode(&mut self, block: &[u8], out: &mut Vec<u8>) -> bool {
         out.clear();
-        let single = match &mut self.zstd {
+        match &mut self.zstd {
             Some(ctx) => {
                 out.reserve(zstd_safe::compress_bound(block.len()));
                 if let Some(dict) = &self.dictionary
@@ -146,7 +155,12 @@ impl Compressor {
                 out.extend_from_slice(block);
                 false
             }
-        };
+        }
+    }
+
+    /// Records a committed block's raw and compressed sizes in the keyspace's
+    /// dictionary context, running the periodic no-dictionary probe.
+    pub(super) fn observe(&mut self, block: &[u8], stored_len: usize) {
         if let Some(context) = &self.context {
             let probe_len = if self.dictionary.is_some()
                 && context
@@ -163,14 +177,26 @@ impl Compressor {
                     .probe
                     .get_or_insert_with(|| Box::new(Self::new(encoding)));
                 probe.begin_segment(&[], block.len());
-                let mut bytes = Vec::new();
-                probe.compress(block, &mut bytes);
-                bytes.len()
+                probe.encode(block, &mut self.probe_buf);
+                let len = self.probe_buf.len();
+                if self.probe_buf.capacity() > 2 * BLOCK_SIZE_MAX {
+                    self.probe_buf = Vec::new();
+                } else {
+                    self.probe_buf.clear();
+                }
+                len
             } else {
                 0
             };
-            context.observe(block.len(), out.len(), probe_len);
+            context.observe(block.len(), stored_len, probe_len);
         }
+    }
+
+    /// Encodes `block` into `out` without its implied headers. Returns whether
+    /// `out` is a single compressed block, otherwise a frame's block sequence.
+    pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) -> bool {
+        let single = self.encode(block, out);
+        self.observe(block, out.len());
         single
     }
 }

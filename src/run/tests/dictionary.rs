@@ -354,8 +354,8 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     );
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
-const DEFAULT_TEXT_LEN: usize = 1_533_201;
-const DEFAULT_TEXT_CRC: u32 = 2_211_901_895;
+const DEFAULT_TEXT_LEN: usize = 1_587_068;
+const DEFAULT_TEXT_CRC: u32 = 4_199_837_556;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {
@@ -390,4 +390,79 @@ fn raw_literal_runs_round_trip_without_literal_tables() {
         assert!(n <= TEXT_RECORDS);
     }
     assert_eq!(n, TEXT_RECORDS);
+}
+
+#[test]
+fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
+    use crate::run::{DictionaryMemory, SharedDictionary};
+    use std::sync::Arc;
+
+    // Build a >128 KiB trained dictionary and verify small blocks referencing
+    // offsets across the entire dictionary as well as an oversized value.
+    let mut state = 0x55aa_1234_9876_fedcu64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let vocab: Vec<Vec<u8>> = (0..1_200)
+        .map(|i| {
+            let mut s = format!("tok-{i:04}-").into_bytes();
+            for _ in 0..180 {
+                s.push(b'a' + (next() % 26) as u8);
+            }
+            s
+        })
+        .collect();
+    let mut samples = Vec::new();
+    let mut sizes = Vec::new();
+    for s in 0..600 {
+        let start = samples.len();
+        for j in 0..14 {
+            samples.extend_from_slice(&vocab[(s * 7 + j * 19) % vocab.len()]);
+            samples.push(b'|');
+        }
+        sizes.push(samples.len() - start);
+    }
+    let dict = SharedDictionary::train(
+        &samples,
+        &sizes,
+        200 << 10,
+        Arc::new(DictionaryMemory::default()),
+    )
+    .expect("trained dictionary");
+    assert!(dict.bytes.len() > 128 << 10);
+
+    for raw_literals in [false, true] {
+        let encoding = Encoding {
+            codec: Codec::Zstd,
+            raw_literals,
+        };
+        let mut builder = RunBuilder::with_target_block_compressed(encoding, 1);
+        builder.set_dictionary(Some(dict.clone()));
+        let slices = [
+            &dict.bytes[dict.bytes.len() / 8..dict.bytes.len() / 8 + 128],
+            &dict.bytes[dict.bytes.len() / 2..dict.bytes.len() / 2 + 128],
+            &dict.bytes[dict.bytes.len() - 128..],
+        ];
+        for (i, slice) in slices.iter().enumerate() {
+            builder
+                .add(format!("k{i}").as_bytes(), 0, Value::Bytes(slice))
+                .unwrap();
+        }
+        let oversized = vec![b'x'; 512 << 10];
+        builder.add(b"k9", 0, Value::Bytes(&oversized)).unwrap();
+        let run = builder.finish();
+        let mut ws = ReadWorkspace::new();
+        for (i, slice) in slices.iter().enumerate() {
+            let found = run
+                .get(format!("k{i}").as_bytes(), &mut ws)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.value, Value::Bytes(slice));
+        }
+        let found = run.get(b"k9", &mut ws).unwrap().unwrap();
+        assert_eq!(found.value, Value::Bytes(&oversized));
+    }
 }
