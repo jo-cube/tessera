@@ -408,6 +408,13 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                         "flush_wait_s",
                         format!("{:.3}", m.flush_wait_ns as f64 / 1e9),
                     );
+                    for (metric, ns) in [
+                        ("flush_busy_s", m.flush_busy_ns),
+                        ("merge_busy_s", m.merge_busy_ns),
+                        ("merge_thread_busy_s", m.merge_thread_busy_ns),
+                    ] {
+                        out.emit(&case, metric, format!("{:.4}", ns as f64 / 1e9));
+                    }
                     out.emit(
                         &case,
                         "writer_wait_s",

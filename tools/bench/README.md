@@ -217,7 +217,8 @@ Additional selectable cases:
   256-record batches. Every read is checked against the oracle.
 - `writer_scale`: 1, 2, 4, 8 writer threads across batch sizes 1, 16 and 256
   records, on both disjoint per-thread key ranges and an overlapping 4,096-key
-  pool, with post-drain oracle checks.
+  pool, with post-drain oracle checks. On Tessera it also reports the flush
+  and compaction workers' busy time (`flush_busy_s`, `merge_busy_s`).
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.
