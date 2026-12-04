@@ -210,6 +210,8 @@ fn reclaim(
                 }
             }
         }
+    } else {
+        failed += 1;
     }
     for &generation in found {
         if generation != manifest.generation && generation != manifest.previous {
@@ -469,12 +471,19 @@ fn write_runs(
         for dictionary in dictionaries.values() {
             let bytes = dictionary_file(dictionary);
             let path = dicts_dir.join(format!("{:016x}", dictionary.id));
-            if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            let reuse = match fs::metadata(&path) {
+                Ok(m) => m.len() == bytes.len() as u64,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io_error(&path)(e).into()),
+            };
+            if reuse {
                 written.bytes_reused += bytes.len() as u64;
             } else {
                 let tmp = path.with_extension("tmp");
-                if tmp.exists() {
-                    fs::remove_file(&tmp).map_err(io_error(&tmp))?;
+                match fs::remove_file(&tmp) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&tmp)(e).into()),
                 }
                 write_synced(&tmp, &bytes)?;
                 fs::rename(&tmp, &path).map_err(io_error(&path))?;

@@ -706,8 +706,8 @@ mod tests {
             bytes[end..].copy_from_slice(&sum.to_le_bytes());
         };
         // The run entries follow the header and the keyspace table, whose
-        // one entry is 9 bytes and the name.
-        let entries = MANIFEST_HEADER_LEN + 9 + "test".len();
+        // one entry is 21 bytes and the name.
+        let entries = MANIFEST_HEADER_LEN + 21 + "test".len();
         for (at, replacement) in [
             (40, 0u64),               // exhausted/invalid next counter
             (48, 2),                  // previous is not older
