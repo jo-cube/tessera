@@ -49,7 +49,40 @@ fn failed_decode_clears_the_previous_memo_identity() {
 }
 
 #[test]
+fn memo_admits_blocks_from_larger_configured_block_sizes() {
+    // Highly compressible records at MAX_BLOCK_SIZE (4 KiB) produce raw blocks
+    // above the default 64 KiB cap (up to 256 KiB), which must still memoize.
+    let mut builder =
+        RunBuilder::with_target_block_compressed(Codec::Zstd, crate::run::MAX_BLOCK_SIZE);
+    let value = [9u8; 2048];
+    for i in 0..256u32 {
+        builder
+            .add(&i.to_be_bytes(), 0, Value::Bytes(&value))
+            .unwrap();
+    }
+    let large_blocks = builder.finish();
+    assert!(large_blocks.largest_block() > crate::run::RAW_BLOCK_CAP);
+    let mut workspace = LookupWorkspace::default();
+    let first_key = 0u32.to_be_bytes();
+    let (_, found) = workspace
+        .get(large_blocks.view(), &first_key, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(workspace.value(found), Value::Bytes(&value));
+    assert!(workspace.decoded_bytes() > crate::run::RAW_BLOCK_CAP as u64);
+    assert!(workspace.memo[0].is_some());
+    let loaded = workspace.blocks_loaded();
+    let (_, found) = workspace
+        .get(large_blocks.view(), &1u32.to_be_bytes(), 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(workspace.value(found), Value::Bytes(&value));
+    assert_eq!(workspace.blocks_loaded(), loaded);
+}
+
+#[test]
 fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
+    let limit = crate::run::RETAINED_BUFFER_BYTES;
     let ordinary = run(&[3; 1024], 256);
     let mut workspace = LookupWorkspace::default();
     for (buffer, key) in [0u32, 255].into_iter().enumerate() {
@@ -59,21 +92,30 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
     }
     assert!(workspace.memo.iter().all(Option::is_some));
     assert!(workspace.capacity() <= 2 * crate::run::RAW_BLOCK_CAP);
-    let oversized = run(&vec![4; 2 * crate::run::RAW_BLOCK_CAP], 1);
+    // Blocks within the retained scratch bound memoize and survive trim.
+    let retained = run(&vec![4; 2 * crate::run::RAW_BLOCK_CAP], 1);
     workspace
-        .get(oversized.view(), &0u32.to_be_bytes(), 0)
+        .get(retained.view(), &0u32.to_be_bytes(), 0)
         .unwrap();
-    assert!(workspace.memo[0].is_none());
+    assert!(workspace.memo[0].is_some());
     let capacity = workspace.buffers[0].capacity();
-    workspace.trim(1 << 20);
+    assert!(capacity <= limit);
+    workspace.trim(limit);
     assert_eq!(workspace.buffers[0].capacity(), capacity);
-    assert!(workspace.memo[0].is_none());
-    let oversized = run(&vec![4; (1 << 20) + 1], 1);
+    assert!(workspace.memo[0].is_some());
+    let loaded = workspace.blocks_loaded();
+    workspace
+        .get(retained.view(), &0u32.to_be_bytes(), 0)
+        .unwrap();
+    assert_eq!(workspace.blocks_loaded(), loaded);
+    // Blocks above the retained scratch bound do not memoize and trim away.
+    let oversized = run(&vec![4; limit + 1], 1);
     workspace
         .get(oversized.view(), &0u32.to_be_bytes(), 0)
         .unwrap();
-    workspace.trim(1 << 20);
+    assert!(workspace.memo[0].is_none());
+    workspace.trim(limit);
     assert_eq!(workspace.buffers[0].capacity(), 0);
     assert!(workspace.memo[0].is_none());
-    assert!(workspace.capacity() <= 2 * crate::run::RAW_BLOCK_CAP);
+    assert!(workspace.capacity() <= 2 * limit);
 }

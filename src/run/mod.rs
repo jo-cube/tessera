@@ -177,7 +177,12 @@ pub const fn raw_block_cap(block_size: usize) -> usize {
     RAW_CAP_MULTIPLE * size
 }
 /// Raw cap at the default stored target.
+#[cfg(any(test, feature = "diagnostics"))]
 pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
+/// Scratch capacity kept per reader buffer when idle; also bounds point-lookup
+/// block memoization so memo entries retain no bytes beyond reused scratch and
+/// cover every configured `block_size` (up to 256 KiB raw caps plus one record).
+pub(crate) const RETAINED_BUFFER_BYTES: usize = 1 << 20;
 
 /// The largest input per output run accepted when flushing or compacting. It
 /// keeps every run far enough inside the format's 32-bit index limits that

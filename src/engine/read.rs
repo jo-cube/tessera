@@ -230,7 +230,7 @@ pub(super) struct Buffers {
 
 /// Retained capacity above this is released when buffers return to the
 /// pool, so one large value does not stay allocated in every reader.
-const RETAINED_BYTES: usize = 1 << 20;
+const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 
 impl Buffers {
     fn trim(&mut self) {
@@ -383,9 +383,10 @@ enum Source<'a> {
 /// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
 /// Point lookups memoize up to two decoded candidate blocks in
 /// their existing buffers, using immutable run identities without owning runs.
-/// Memoized block contents total at most 128 KiB per idle set. Scratch capacity
-/// is reused up to 1 MiB per buffer; larger single-record buffers are released
-/// when the reader is dropped.
+/// Any block up to the retained scratch bound (1 MiB per buffer, at most 2 MiB
+/// across both point-lookup buffers per idle thread/engine set) is memoized;
+/// larger single-record buffers are neither memoized nor retained when the
+/// reader is dropped.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}

@@ -216,10 +216,11 @@ from sorted records with bounded raw buffering.
   The two point-lookup buffers also memoize decoded blocks by a never-reused
   process-wide backing identity and block index. Hits skip decompression and
   checksum work while preserving run search order and sequence overrides.
-  They own bytes, never runs. Memoized block contents total at most 128 KiB per
-  idle thread/engine set. Scratch capacity, already included in workspace
-  accounting, is reused up to 1 MiB per buffer; larger single-record buffers
-  are trimmed on return. Scan and multi-get
+  They own bytes, never runs. Memoization admits any decoded block up to the
+  buffer trim bound (1 MiB per buffer, at most 2 MiB across both point-lookup
+  buffers per idle thread/engine set), retaining no bytes beyond the scratch
+  capacity already reused up to 1 MiB per buffer; larger single-record buffers
+  are neither memoized nor retained on return. Scan and multi-get
   workspaces keep their existing decode behavior and accounting.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks

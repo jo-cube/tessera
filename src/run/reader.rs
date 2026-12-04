@@ -2000,7 +2000,7 @@ impl<'a> RunView<'a> {
                 *crc_bytes += 8 + frame.stored.len() as u64;
             }
             let bytes = decode(&frame, scratch, decompressor)?;
-            *memo = (self.cache_id != 0 && frame.decoded_len <= super::RAW_BLOCK_CAP)
+            *memo = (self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES)
                 .then_some(identity);
             bytes
         };
