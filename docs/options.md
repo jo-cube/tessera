@@ -89,8 +89,9 @@ Target **stored** (compressed) bytes per block, not raw bytes. Raw block length
 adapts from blocks compressed by the real encoder with the captured keyspace dictionary,
 up to a raw cap of 64 × `block_size`: 64 KiB at the default, 32 KiB at 512 B,
 256 KiB at the 4 KiB maximum. The cap binds only on data compressing better
-than 64×, where it bounds the bytes a point read decodes to the cap plus one
-record; the maximum keeps that at 256 KiB. A single oversized record occupies
+than 64×, where it bounds each decoded block to the cap plus one record
+(see [Point lookups and multi-get](../ARCHITECTURE.md#reads-and-record-cache));
+the maximum keeps that cap at 256 KiB. A single oversized record occupies
 its own block.
 The buffered prefix is re-cut using its first encoded block; later blocks
 update the length estimate as they are compressed. Ignored when

@@ -154,11 +154,12 @@ pub use reader::{KeyRange, RunCursor};
 pub const TARGET_BLOCK_COMPRESSED: usize = 1024;
 /// Fixed raw target for uncompressed runs.
 pub const TARGET_BLOCK_LEN: usize = 16 << 10;
-/// Largest accepted stored target. It keeps the raw cap at most 256 KiB, so a
-/// point get decodes at most that plus one record whatever the ratio.
+/// Largest accepted stored target. It keeps each run's raw cap at most 256 KiB,
+/// so each block a lookup decodes is at most that plus one record whatever the
+/// ratio.
 pub const MAX_BLOCK_SIZE: usize = 4 << 10;
 /// Raw cap per stored target byte. The cap binds only above this compression
-/// ratio, where it bounds decoded bytes per get.
+/// ratio, where it bounds each decoded block (and a settled get).
 pub const RAW_CAP_MULTIPLE: usize = 64;
 /// Raw cap of the largest stored target, for bounds that hold for every run.
 #[cfg(test)]

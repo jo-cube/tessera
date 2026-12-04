@@ -227,7 +227,12 @@ from sorted records with bounded raw buffering.
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
   none are frozen), and searches the keyspace's `RunDirectory` (at most one
   candidate per group by binary search, pruned by key range, Bloom filter and
-  sequence floor before decoding one block into pooled reusable buffers).
+  sequence floor before decoding one block per admitted candidate into reused
+  buffers). Each block a lookup decodes is at most its run's raw cap plus one
+  record (an oversized single record occupies its own block); a get on settled
+  data (disjoint runs with at most one candidate per key) decodes at most one
+  such block, while overlapping runs (for example, a miss that passes multiple
+  L0 Bloom filters) may decode one block per admitted candidate.
   `multi_get` routes keys by partition, sorts them and decodes each block once
   per call.
 - **Record cache.** Opt-in (`record_cache_size`), 16 mutex-sharded maps with a

@@ -66,8 +66,9 @@ For what `Stats::memory_used` counts and what sits outside it, see
   outside partition locks, skipping the memtable and first flush.
 - **Point reads and scans:** point lookups probe the key's partition memtables,
   then at most one run per disjoint directory group (pruned by key range,
-  Bloom filter and sequence bound before decoding one block into pooled
-  buffers). `multi_get` sorts keys and decodes each block once per call. Scans
+  Bloom filter and sequence bound before decoding one block per admitted
+  candidate into reused thread-local buffers). `multi_get` sorts keys and
+  decodes each block once per call. Scans
   merge memtables with one cursor per disjoint group. Frequent writes with range
   scans keep up to 8 flushes in level 0, so scans merge more runs until
   compaction catches up.
