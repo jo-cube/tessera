@@ -118,6 +118,15 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.core.close_combiners();
         let _ = self.stop_workers();
+        self.pool.clear();
+        let caches = self
+            .core
+            .reader_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for cache in caches.iter().filter_map(Weak::upgrade) {
+            *cache.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 }
 

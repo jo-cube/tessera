@@ -53,6 +53,7 @@ fn engine_drop_frees_idle_buffers_on_a_living_thread() {
     let ks = engine.keyspace("rows").unwrap();
     ks.put(b"key", &[7; 1024]).unwrap();
     engine.flush().unwrap();
+    let snapshot = engine.snapshot();
     let core = Arc::downgrade(&engine.core);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -72,6 +73,7 @@ fn engine_drop_frees_idle_buffers_on_a_living_thread() {
     done_tx.send(()).unwrap();
     worker.join().unwrap();
     assert!(idle.upgrade().is_none());
+    drop(snapshot);
 }
 
 #[test]
@@ -88,6 +90,23 @@ fn thread_exit_releases_buffers_while_engine_lives() {
     .unwrap();
     assert!(idle.upgrade().is_none());
     assert_eq!(engine.shared.pool.len(), 0);
+}
+
+#[test]
+fn engine_drop_clears_directories_carried_by_a_snapshot_reader() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    let snapshot = engine.snapshot();
+    ks.put(b"key", &[5; 1024]).unwrap();
+    engine.flush().unwrap();
+    let run = engine.core.read_shared().only().runs[0].run.retirement();
+    ks.get(b"key").unwrap();
+    let reader = snapshot.reader();
+    assert!(reader.has_cached_dirs());
+    drop(ks);
+    drop(engine);
+    assert!(run.upgrade().is_none());
+    assert!(!reader.has_cached_dirs());
 }
 
 #[test]

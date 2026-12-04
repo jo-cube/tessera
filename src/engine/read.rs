@@ -353,15 +353,18 @@ impl Pool {
     pub(super) fn len(&self) -> usize {
         self.local(|slot| usize::from(slot.is_some())).unwrap_or(0)
     }
+
+    pub(super) fn clear(&self) {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        for slot in self.slots.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            if let Some(slot) = slot.upgrade() {
-                slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            }
-        }
+        self.clear();
     }
 }
 
