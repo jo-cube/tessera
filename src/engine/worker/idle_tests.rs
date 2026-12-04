@@ -843,24 +843,30 @@ fn flushes_and_compactions_go_on_while_training_runs() {
     signal.request();
     started.recv_timeout(TEST_TIMEOUT).unwrap();
 
-    // The attempt holds the only builder thread. Ingest goes on to a
-    // compaction, and the coordinators build their own tasks.
+    // The attempt holds the only builder thread. Ingest goes on, and once
+    // level 0 reaches the compaction trigger the worker stops waiting for the
+    // attempt and compacts, building its own tasks.
+    let trigger = u32::try_from(engine.core.policy.max_overlap).unwrap();
     let compactions = signal.status().compactions;
-    let (done, flushed) = mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for flush in 1..=8u32 {
-                let key = flush.to_be_bytes();
-                data.put(&key, b"value").unwrap();
-                engine.flush().unwrap();
-            }
-            done.send(()).unwrap();
+    for round in 0..2u32 {
+        let before = signal.status().compactions;
+        let (done, flushed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for flush in 0..trigger {
+                    let key = (round * 1_000 + flush).to_be_bytes();
+                    data.put(&key, b"value").unwrap();
+                    engine.flush().unwrap();
+                }
+                done.send(()).unwrap();
+            });
+            flushed
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("flushes go on while training runs");
         });
-        flushed
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("flushes go on while training runs");
-    });
-    wait_for(signal, |progress| progress.status.compactions > compactions);
+        wait_for(signal, |progress| progress.status.compactions > before);
+    }
+    assert!(signal.status().compactions >= compactions + 2);
     assert!(signal.lock().training, "the attempt is still held");
 
     // A pass cannot finish with the attempt in flight, so the wait sees it

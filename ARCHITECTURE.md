@@ -165,11 +165,14 @@ from sorted records with bounded raw buffering.
   claimed before level 0 takes in more than `level0_stop` (20) further
   flushes, once any attempt already in flight ends. One attempt runs at a
   time, as a builder-pool task queued with compaction tasks: flush tasks go
-  first, compaction tasks submitted later wait behind it, and no coordinator
-  waits for it, so it delays neither flushes nor compactions. Its own length
-  is bounded work (the sample below), not bytes ingested. With nothing due the
-  worker waits for the attempt until new work arrives; a pass does not finish
-  with an attempt in flight. Sampling and training run outside catalog locks;
+  first, compaction tasks submitted later wait behind it, and a coordinator
+  builds its own tasks when no thread is free. Its own length is bounded work
+  (the sample below), not bytes ingested. The worker waits for the attempt,
+  so that its next step encodes with what it adopts, only while nothing is
+  due (until new work arrives) or level 0 holds fewer flushes than the
+  compaction trigger (until a flush brings it there, well before the stop);
+  so training never holds up a flush. A pass does not finish with an attempt
+  in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
   256 KiB stored. A bounded, evenly distributed sample contains at most

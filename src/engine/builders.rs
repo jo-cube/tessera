@@ -187,13 +187,6 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
         }
     }
 
-    /// The next finished result, if one is waiting, without blocking or
-    /// building anything here. A task's panic resumes here.
-    pub(super) fn try_next(&self) -> Option<T> {
-        let done = lock(&self.shared).done.pop_front()?;
-        Some(done.unwrap_or_else(|payload| panic::resume_unwind(payload)))
-    }
-
     /// The next finished result, in completion order, or `None` once every
     /// submitted task's result is taken. A task's panic resumes here.
     pub(super) fn next(&self) -> Option<T> {

@@ -8,6 +8,7 @@ use std::any::Any;
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -290,11 +291,12 @@ impl Signal {
         Some(quiet)
     }
 
-    /// Waits, with nothing due, until the training attempt in flight ends,
-    /// returning `true`, or until a request or stop ends the pass first.
-    fn await_training(&self) -> bool {
+    /// Waits until the training attempt in flight ends, returning `true`, or
+    /// until `enough` holds or the worker is told to stop. Every publication
+    /// wakes the wait to ask `enough` again.
+    fn await_training(&self, enough: impl Fn(&Progress) -> bool) -> bool {
         let mut progress = self.lock();
-        while progress.training && !progress.stop && progress.requested == progress.started {
+        while progress.training && !progress.stop && !enough(&progress) {
             progress = self.wait_on(progress);
         }
         !progress.training
@@ -457,7 +459,7 @@ fn pass<'a>(
             let Some(batch) = training.take().or_else(|| start_training(core, signal)) else {
                 break;
             };
-            if !signal.await_training() {
+            if !signal.await_training(|progress| progress.requested != progress.started) {
                 *training = Some(batch);
                 break;
             }
@@ -478,12 +480,19 @@ fn pass<'a>(
         // claim after every step bounds the flushes an eligible keyspace
         // waits for, however busy level 0 is.
         if !reclaim {
-            if let Some(trained) = training.as_ref().and_then(Batch::try_next) {
-                *training = None;
-                trained?;
-            }
             if training.is_none() {
                 *training = start_training(core, signal);
+            }
+            // Until level 0 reaches the compaction trigger, wait for the
+            // attempt, so that the next step encodes with what it adopts.
+            let trigger = options.max_overlap.min(core.level0_stop());
+            let level0 = || core.gates.level0_flushes.load(Ordering::Acquire);
+            if let Some(batch) = training.as_ref()
+                && signal.await_training(|_| level0() >= trigger)
+            {
+                let trained = batch.next();
+                *training = None;
+                trained.transpose()?;
             }
         }
     }
@@ -495,9 +504,9 @@ type Training<'a> = Batch<'a, Result<(), CompactionError>>;
 
 /// Claims the next eligible keyspace's dictionary training and hands it to
 /// the builder pool in the compaction queue: flush tasks go first, and
-/// compaction tasks submitted later wait behind it. No coordinator waits for
-/// it, since each builds its own tasks when no thread is free, so it delays
-/// neither a flush nor a compaction.
+/// compaction tasks submitted later wait behind it. A coordinator builds its
+/// own tasks when no thread is free, so no job waits for it; the worker waits
+/// for it only while nothing is due or level 0 is below the trigger.
 fn start_training<'a>(core: &'a Arc<Core>, signal: &Arc<Signal>) -> Option<Training<'a>> {
     let job = core.claim_training()?;
     signal.lock().training = true;
