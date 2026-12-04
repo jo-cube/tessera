@@ -789,8 +789,8 @@ fn mid_pass_dictionary_training_defers_while_level_0_is_busy() {
         );
     }));
 
-    let signal = Signal::new();
-    pass(&engine.core, &signal, None).unwrap();
+    let signal = Arc::new(Signal::new());
+    pass(&engine.core, &signal, None, &mut None).unwrap();
     let observed = seen.lock().unwrap();
     assert!(
         !observed.is_empty(),
@@ -801,4 +801,115 @@ fn mid_pass_dictionary_training_defers_while_level_0_is_busy() {
         "training must not run while level 0 is at or above trigger: {observed:?}"
     );
     assert_eq!(engine.engine_stats().level0_flushes, 0);
+}
+
+/// One level-0 flush of `records` records into `space`: JSON with a shared
+/// vocabulary, enough at 6,000 for a keyspace to train a dictionary.
+fn ingest_json(engine: &Engine, space: &crate::engine::Keyspace, flush: u32, records: u32) {
+    let mut batch = WriteBatch::new();
+    for i in 0..records {
+        let mut rng = crate::test_support::Rng(u64::from(i) + (u64::from(flush) << 32));
+        let mut val = format!("{{\"flush\":{flush},\"id\":{i},");
+        for f in 0..24 {
+            val.push_str(&format!(
+                "\"field-{f}\":\"vocabulary-{:04}-shared-content\",",
+                rng.next() % 2048
+            ));
+        }
+        val.push('}');
+        batch.put(space, &i.to_be_bytes(), val.as_bytes());
+    }
+    engine.ingest_sorted(&batch).unwrap();
+}
+
+/// Holds the next dictionary training attempt where it starts, on whichever
+/// thread runs it, until the returned sender releases it.
+fn hold_training(engine: &Engine) -> (Receiver<usize>, Sender<()>) {
+    let (started, held) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(Some(resume));
+    let core = Arc::clone(&engine.core);
+    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        if let Some(resume) = resume.lock().unwrap().take() {
+            let level0 = core
+                .gates
+                .level0_flushes
+                .load(std::sync::atomic::Ordering::Acquire);
+            started.send(level0).unwrap();
+            resume.recv_timeout(TEST_TIMEOUT).unwrap();
+        }
+    }));
+    (held, release)
+}
+
+#[test]
+fn flushes_and_compactions_go_on_while_training_runs() {
+    let engine = Engine::in_memory(Options {
+        background_threads: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let signal = signal_for(&engine);
+    let data = engine.keyspace("data").unwrap();
+    let (started, release) = hold_training(&engine);
+    ingest_json(&engine, &data, 0, 24_000);
+    signal.request();
+    started.recv_timeout(TEST_TIMEOUT).unwrap();
+
+    // The attempt holds the only builder thread. Ingest goes on to a
+    // compaction, and the coordinators build their own tasks.
+    let compactions = signal.status().compactions;
+    let (done, flushed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for flush in 1..=8u32 {
+                let key = flush.to_be_bytes();
+                data.put(&key, b"value").unwrap();
+                engine.flush().unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        flushed
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("flushes go on while training runs");
+    });
+    wait_for(signal, |progress| progress.status.compactions > compactions);
+    assert!(signal.lock().training, "the attempt is still held");
+
+    // A pass cannot finish with the attempt in flight, so the wait sees it
+    // adopted.
+    release.send(()).unwrap();
+    wait_pass(&engine);
+    let context = engine.core.read_shared().keyspaces[&data.id()]
+        .dictionaries
+        .clone();
+    assert!(context.active().is_some());
+    assert!(!signal.lock().training);
+    engine.close().unwrap();
+}
+
+#[test]
+fn a_keyspace_dropped_during_pool_training_adopts_nothing() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let signal = signal_for(&engine);
+    let doomed = engine.keyspace("doomed").unwrap();
+    let (started, release) = hold_training(&engine);
+    ingest_json(&engine, &doomed, 0, 6_000);
+    let context = engine.core.read_shared().keyspaces[&doomed.id()]
+        .dictionaries
+        .clone();
+    signal.request();
+    started.recv_timeout(TEST_TIMEOUT).unwrap();
+    engine.drop_keyspace("doomed").unwrap();
+    let recreated = engine.keyspace("doomed").unwrap();
+    recreated.put(b"key", b"new keyspace").unwrap();
+    release.send(()).unwrap();
+    wait_pass(&engine);
+    assert!(!context.state.lock().unwrap().training);
+    assert!(context.active().is_none());
+    let current = engine.core.read_shared().keyspaces[&recreated.id()]
+        .dictionaries
+        .clone();
+    assert!(current.active().is_none());
+    engine.close().unwrap();
 }

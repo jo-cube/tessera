@@ -16,7 +16,9 @@ const GAIN_LOSS: f64 = 0.40;
 /// Reserve a tenth of sampled blocks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
 
-struct Training {
+/// A claimed attempt: one keyspace's runs to sample, owned so that a builder
+/// thread can run it. Dropping it, run or not, ends the keyspace's claim.
+pub(super) struct Training {
     context: Arc<DictionaryContext>,
     live: Arc<AtomicBool>,
     runs: Vec<SharedRun>,
@@ -136,16 +138,28 @@ impl Core {
         None
     }
 
-    /// Runs on the compaction worker between ordinary jobs and when idle.
-    pub(super) fn train_dictionary(&self) -> Result<bool, CompactionError> {
+    /// Claims the next eligible keyspace's attempt for [`Self::train`].
+    pub(super) fn claim_training(&self) -> Option<Training> {
         // FastCover scratch scales with the bounded sample. Do not introduce a
         // background charge that would itself exhaust an explicit memory limit.
         let available = self
             .memory_limit
             .map(|limit| limit.saturating_sub(self.usage_all().used));
-        let Some(job) = self.dictionary_training(available) else {
+        self.dictionary_training(available)
+    }
+
+    /// Claims and trains one keyspace here, returning whether one was eligible.
+    #[cfg(test)]
+    pub(super) fn train_dictionary(&self) -> Result<bool, CompactionError> {
+        let Some(job) = self.claim_training() else {
             return Ok(false);
         };
+        self.train(job).map(|()| true)
+    }
+
+    /// Samples, trains and compares outside every engine lock, then adopts
+    /// the candidate or none under the catalog lock if it saves enough.
+    pub(super) fn train(&self, job: Training) -> Result<(), CompactionError> {
         #[cfg(test)]
         if let Some(hook) = self.before_dictionary.lock().unwrap().clone() {
             hook();
@@ -156,7 +170,7 @@ impl Core {
         let mut bytes = 0;
         let count: usize = job.runs.iter().map(|r| r.run.view().block_count()).sum();
         if count == 0 {
-            return Ok(true);
+            return Ok(());
         }
         let weight: u64 = job.runs.iter().map(|r| r.run.sample_weight()).sum();
         let samples = (limit as u128 * count as u128)
@@ -230,7 +244,7 @@ impl Core {
             }
         }
         if sizes.is_empty() || held.is_empty() || !job.live.load(Ordering::Acquire) {
-            return Ok(true);
+            return Ok(());
         }
         let candidate =
             SharedDictionary::train(&train, &sizes, job.target, self.dictionary_memory.clone());
@@ -251,7 +265,7 @@ impl Core {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !job.live.load(Ordering::Acquire) {
-            return Ok(true);
+            return Ok(());
         }
         if new.is_some_and(|new| {
             new < none * (1.0 - ADOPTION_GAIN) && new < old * (1.0 - ADOPTION_GAIN)
@@ -271,7 +285,7 @@ impl Core {
         }
         state.previous = job.context.observation();
         state.last_attempt = state.previous.raw;
-        Ok(true)
+        Ok(())
     }
 }
 

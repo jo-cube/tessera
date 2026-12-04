@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::run::MergeWorkspace;
 
+use super::builders::{Batch, Priority};
 use super::{CompactionError, CompactionPolicy, Core, WriteActivity};
 
 /// Allow short read-only intervals between write phases to pass while
@@ -92,6 +93,8 @@ struct Progress {
     status: BackgroundStatus,
     quiet: Option<(Instant, WriteActivity)>,
     quiet_pending: Option<WriteActivity>,
+    /// Whether a dictionary training attempt is on the builder pool.
+    training: bool,
     #[cfg(test)]
     clock: Option<Instant>,
     #[cfg(test)]
@@ -243,7 +246,7 @@ impl Signal {
         }
     }
 
-    fn start_pass(&self) -> Option<(u64, Option<WriteActivity>)> {
+    fn start_pass(&self) -> Option<Option<WriteActivity>> {
         let mut progress = self.lock();
         let quiet = loop {
             if progress.stop {
@@ -284,7 +287,17 @@ impl Signal {
         progress.started = progress.requested;
         progress.quiet = None;
         progress.status.busy = true;
-        Some((progress.started, quiet))
+        Some(quiet)
+    }
+
+    /// Waits, with nothing due, until the training attempt in flight ends,
+    /// returning `true`, or until a request or stop ends the pass first.
+    fn await_training(&self) -> bool {
+        let mut progress = self.lock();
+        while progress.training && !progress.stop && progress.requested == progress.started {
+            progress = self.wait_on(progress);
+        }
+        !progress.training
     }
 
     fn lock(&self) -> MutexGuard<'_, Progress> {
@@ -349,13 +362,13 @@ pub(super) fn message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-fn signal(core: &Core) -> &Signal {
+fn signal(core: &Core) -> &Arc<Signal> {
     core.background
         .as_ref()
         .expect("an engine with a worker has its signal")
 }
 
-fn run(core: &Core) {
+fn run(core: &Arc<Core>) {
     let signal = signal(core);
     // Recovered engines can start with published level-0 runs.
     let activity = core.idle_activity();
@@ -365,8 +378,9 @@ fn run(core: &Core) {
             progress.arm_quiet(activity);
         }
     }
-    while let Some((generation, quiet)) = signal.start_pass() {
-        let failure = pass(core, signal, quiet).err();
+    let mut training = None;
+    while let Some(quiet) = signal.start_pass() {
+        let failure = pass(core, signal, quiet, &mut training).err();
         signal.lock().quiet_pending = None;
         let activity = if failure.is_none() {
             core.idle_activity()
@@ -380,7 +394,11 @@ fn run(core: &Core) {
             None
         });
         progress.arm_quiet(activity);
-        progress.finished = generation;
+        // A pass that leaves its training attempt in flight for newer work
+        // has not finished: waiters wait for the pass that work starts.
+        if training.is_none() || failure.is_some() {
+            progress.finished = progress.started;
+        }
         progress.status.busy = false;
         progress.status.passes += 1;
         progress.status.failures += u64::from(failure.is_some());
@@ -397,10 +415,11 @@ fn run(core: &Core) {
 /// ends; with them it ends once flushes stop, which the level-0 stop forces
 /// if compaction falls behind. A read failure ends the pass and is retried
 /// only after another publication or request.
-fn pass(
-    core: &Core,
-    signal: &Signal,
+fn pass<'a>(
+    core: &'a Arc<Core>,
+    signal: &Arc<Signal>,
     mut quiet: Option<WriteActivity>,
+    training: &mut Option<Training<'a>>,
 ) -> Result<(), CompactionError> {
     #[cfg(test)]
     tests::fault_point(core);
@@ -434,10 +453,18 @@ fn pass(
         let result = core.compact_when(options, &mut workspace, quiet);
         drop(workspace);
         let Some(report) = result? else {
-            if core.train_dictionary()? {
-                continue;
+            // Nothing is due: wait for the attempt in flight, or claim one.
+            let Some(batch) = training.take().or_else(|| start_training(core, signal)) else {
+                break;
+            };
+            if !signal.await_training() {
+                *training = Some(batch);
+                break;
             }
-            break;
+            if let Some(trained) = batch.next() {
+                trained?;
+            }
+            continue;
         };
         let mut progress = signal.lock();
         progress.status.compactions += 1;
@@ -453,10 +480,47 @@ fn pass(
             .load(std::sync::atomic::Ordering::Acquire)
             >= options.max_overlap.min(core.level0_stop());
         if !reclaim && !busy_level0 {
-            core.train_dictionary()?;
+            if let Some(trained) = training.as_ref().and_then(Batch::try_next) {
+                *training = None;
+                trained?;
+            }
+            if training.is_none() {
+                *training = start_training(core, signal);
+            }
         }
     }
     Ok(())
+}
+
+/// A dictionary training attempt on the builder pool; one at a time.
+type Training<'a> = Batch<'a, Result<(), CompactionError>>;
+
+/// Claims the next eligible keyspace's dictionary training and hands it to
+/// the builder pool in the compaction queue: flush tasks go first, and
+/// compaction tasks submitted later wait behind it. No coordinator waits for
+/// it, since each builds its own tasks when no thread is free, so it delays
+/// neither a flush nor a compaction.
+fn start_training<'a>(core: &'a Arc<Core>, signal: &Arc<Signal>) -> Option<Training<'a>> {
+    let job = core.claim_training()?;
+    signal.lock().training = true;
+    let attempt = Attempt(Arc::clone(signal));
+    let trainer = Arc::clone(core);
+    let batch = Batch::new(&core.builders, Priority::Compaction);
+    batch.submit(move || {
+        let _attempt = attempt;
+        trainer.train(job)
+    });
+    Some(batch)
+}
+
+/// Wakes the worker when an attempt ends: trained, panicked or discarded.
+struct Attempt(Arc<Signal>);
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.0.lock().training = false;
+        self.0.changed.notify_all();
+    }
 }
 
 #[cfg(test)]

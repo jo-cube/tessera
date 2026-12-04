@@ -859,7 +859,7 @@ impl Engine {
     }
 
     pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core.background.as_ref().map(worker::Signal::status)
+        self.core.background.as_ref().map(|signal| signal.status())
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its

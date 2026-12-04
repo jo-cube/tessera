@@ -1,5 +1,6 @@
 //! The builder pool: `background_threads` threads, started with the engine,
-//! that build the tasks of flushes and compactions, flush tasks first.
+//! that build the tasks of flushes and compactions, flush tasks first, and
+//! dictionary training attempts, queued with compaction tasks.
 //!
 //! A job's coordinator submits its tasks as a [`Batch`], collects the
 //! results and publishes them. Whenever no pool thread is free, because the
@@ -184,6 +185,13 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             drop(queues);
             self.pool.wake.notify_one();
         }
+    }
+
+    /// The next finished result, if one is waiting, without blocking or
+    /// building anything here. A task's panic resumes here.
+    pub(super) fn try_next(&self) -> Option<T> {
+        let done = lock(&self.shared).done.pop_front()?;
+        Some(done.unwrap_or_else(|payload| panic::resume_unwind(payload)))
     }
 
     /// The next finished result, in completion order, or `None` once every

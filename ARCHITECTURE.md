@@ -158,10 +158,14 @@ from sorted records with bounded raw buffering.
   Runs and snapshots keep older dictionaries alive until their last reference
   disappears. Dropping a keyspace prevents an in-flight trainer publishing.
   No rewrite is scheduled to retire a dictionary.
-  The compaction worker trains between ordinary jobs, outside catalog locks;
+  The compaction worker claims the next eligible keyspace's attempt between
+  ordinary jobs and whenever nothing is due. One attempt runs at a time, as a
+  builder-pool task queued with compaction tasks: flush tasks go first,
+  compaction tasks submitted later wait behind it, and no coordinator waits
+  for it, so it delays neither flushes nor compactions. With nothing due the
+  worker waits for the attempt until new work arrives; a pass does not finish
+  with an attempt in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.
-  Training occupies the single maintenance worker, so newly requested work on
-  that worker waits for its current training call to finish.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
   256 KiB stored. A bounded, evenly distributed sample contains at most
   `min(100 * target, 24 MiB)` raw bytes, including chunks across oversized
@@ -331,7 +335,7 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   operation's writes to shared memory (`diagnostics::shared_writes`).
 - **Builder pool.** `background_threads` threads start with the engine and
   build the tasks of flushes and compactions, flush slices before compaction
-  pieces; no thread is spawned per job. The flush worker and the compaction
+  pieces and dictionary training attempts; no thread is spawned per job. The flush worker and the compaction
   worker still decide what to build and publish it, one flush and one
   compaction at a time. Tasks own what they read (cohort, runs, dictionaries),
   since safe Rust lends nothing to a long-lived thread. A coordinator collects

@@ -62,10 +62,7 @@ impl EngineDiagnostics for Engine {
     }
 
     fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core
-            .background
-            .as_ref()
-            .map(super::worker::Signal::status)
+        self.core.background.as_ref().map(|signal| signal.status())
     }
 
     fn last_checkpoint(&self) -> Option<Report> {

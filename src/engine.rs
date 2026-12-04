@@ -610,7 +610,7 @@ struct Core {
     resources: resources::Progress,
     reclaim: std::sync::atomic::AtomicBool,
     /// Test fixtures can suspend the compaction worker.
-    background: Option<worker::Signal>,
+    background: Option<Arc<worker::Signal>>,
     /// Makes the worker panic at the start of its next pass.
     #[cfg(test)]
     panic_worker: std::sync::atomic::AtomicBool,
@@ -703,7 +703,9 @@ impl Core {
             options
                 .background_compaction
                 .map_or(policy, |test| policy.with_test_policy(test)),
-            options.background_compaction.map(|_| worker::Signal::new()),
+            options
+                .background_compaction
+                .map(|_| Arc::new(worker::Signal::new())),
         );
         #[cfg(not(test))]
         let (last_seq, target_run_len, max_frozen_memtables, bulk_ingest_min, background) = (
@@ -711,7 +713,7 @@ impl Core {
             TARGET_RUN_LEN,
             MAX_FROZEN_MEMTABLES,
             options.memtable_size / BULK_INGEST_DIVISOR,
-            Some(worker::Signal::new()),
+            Some(Arc::new(worker::Signal::new())),
         );
         let partitions: Box<[Partition]> = (0..options.partition_count())
             .map(|slot| {
