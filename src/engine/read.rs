@@ -295,6 +295,7 @@ impl Pool {
     }
 
     fn take(&self) -> Buffers {
+        shared_writes::note(Scope::Global, 1);
         self.free
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -304,6 +305,7 @@ impl Pool {
 
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
+        shared_writes::note(Scope::Global, 1);
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         if free.len() < self.capacity {
             free.push(buffers);

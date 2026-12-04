@@ -1266,11 +1266,24 @@ fn shared_writes() {
         engine.write(&batch).unwrap();
     });
     let mut reader = engine.reader();
+    // Warm registration separately from steady-state operation counts.
+    reader.get(&ks, &0u32.to_be_bytes()).unwrap();
+    ks.get(&0u32.to_be_bytes()).unwrap();
+    row("keyspace_get_memtable", &mut |i| {
+        assert!(ks.get(&(OPS + i).to_be_bytes()).unwrap().is_some());
+    });
+    row("keyspace_get_run", &mut |i| {
+        assert!(ks.get(&i.to_be_bytes()).unwrap().is_some());
+    });
     row("get_memtable", &mut |i| {
         assert!(reader.get(&ks, &(OPS + i).to_be_bytes()).unwrap().is_some());
     });
     row("get_run", &mut |i| {
         assert!(reader.get(&ks, &i.to_be_bytes()).unwrap().is_some());
+    });
+    reader.multi_get(&ks, &[0u32.to_be_bytes()]).unwrap();
+    row("multi_get_run", &mut |i| {
+        assert!(reader.multi_get(&ks, &[i.to_be_bytes()]).unwrap()[0].is_some());
     });
     row("scan_10", &mut |i| {
         let mut scan = reader.range(&ks, i.to_be_bytes().as_slice()..);
