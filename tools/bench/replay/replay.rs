@@ -137,6 +137,9 @@ pub fn run() {
     let base_heap = super::memory::live();
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
+    if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
+        options.background_threads = threads.parse().expect("integer builder count");
+    }
     metric(
         "cores",
         std::thread::available_parallelism().map_or(1, |n| n.get()),

@@ -321,7 +321,7 @@ same process.
 `TESSERA_BENCH_SCALE` divides dataset sizes; `TESSERA_BENCH_DISK_GIB` sets
 RAM-disk capacity, including for `stream_state` and `view`.
 `TESSERA_BENCH_LEVEL_RATIO` and `TESSERA_BENCH_BACKGROUND_THREADS` override
-Tessera options for controlled comparisons. `TESSERA_BENCH_MEMTABLE_MIB`
+Tessera options for controlled comparisons; `replay` reads the latter too. `TESSERA_BENCH_MEMTABLE_MIB`
 sets `Options::memtable_size` in MiB for every Tessera store. Use the same
 value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets
