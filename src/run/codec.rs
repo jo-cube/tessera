@@ -298,7 +298,7 @@ fn block_decoded_bounds(stored: &[u8]) -> Option<(usize, usize)> {
         let (stored_len, lower, upper) = match (header >> 1) & 3 {
             0 => (size, size, size),
             1 => (1, size, size),
-            2 => (size, 0, BLOCK_SIZE_MAX),
+            2 if size >= 2 => (size, 0, BLOCK_SIZE_MAX),
             _ => return None,
         };
         rest = tail.get(stored_len..)?;
@@ -351,6 +351,22 @@ impl Decompressor {
                 written
             }
             Codec::None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_zstd_block_headers_shorter_than_two_bytes_are_rejected() {
+        for size in [0u32, 1] {
+            let header = (size << 3) | (2 << 1) | 1;
+            let mut bytes = header.to_le_bytes()[..3].to_vec();
+            bytes.resize(3 + size as usize, 0);
+            assert!(block_decoded_bounds(&bytes).is_none());
+            assert!(!plausible_decoded_len(Codec::Zstd, false, &bytes, 16));
         }
     }
 }
