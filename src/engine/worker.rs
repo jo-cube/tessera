@@ -447,7 +447,14 @@ fn pass(
         signal.changed.notify_all();
         drop(progress);
         core.resources.changed();
-        core.train_dictionary()?;
+        let busy_level0 = core
+            .gates
+            .level0_flushes
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= options.max_overlap.min(core.level0_stop());
+        if !reclaim && !busy_level0 {
+            core.train_dictionary()?;
+        }
     }
     Ok(())
 }

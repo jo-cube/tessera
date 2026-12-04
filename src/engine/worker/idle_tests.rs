@@ -749,3 +749,56 @@ fn rotate_all_progresses_after_quiet_tail_flush_panic() {
     );
     let _ = engine.close();
 }
+
+#[test]
+fn mid_pass_dictionary_training_defers_while_level_0_is_busy() {
+    let engine = Engine::in_memory(Options {
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    // Create 4 overlapping flushes whose compacted result still exceeds MIN_STORED.
+    for flush in 0..4u32 {
+        let mut batch = WriteBatch::new();
+        for i in 0..6_000u32 {
+            let mut rng = crate::test_support::Rng(u64::from(i) + (u64::from(flush) << 32));
+            let mut val = format!("{{\"flush\":{flush},\"id\":{i},");
+            for f in 0..24 {
+                val.push_str(&format!(
+                    "\"field-{f}\":\"vocabulary-{:04}-shared-content\",",
+                    rng.next() % 2048
+                ));
+            }
+            val.push('}');
+            batch.put(&ks, &i.to_be_bytes(), val.as_bytes());
+        }
+        engine.ingest_sorted(&batch).unwrap();
+    }
+    assert_eq!(engine.engine_stats().level0_flushes, 4);
+    engine.set_level0_stop(2);
+
+    let core = Arc::clone(&engine.core);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = Arc::clone(&seen);
+    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        seen_hook.lock().unwrap().push(
+            core.gates
+                .level0_flushes
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+    }));
+
+    let signal = Signal::new();
+    pass(&engine.core, &signal, None).unwrap();
+    let observed = seen.lock().unwrap();
+    assert!(
+        !observed.is_empty(),
+        "training must run once level 0 drains"
+    );
+    assert!(
+        observed.iter().all(|&l0| l0 < 2),
+        "training must not run while level 0 is at or above trigger: {observed:?}"
+    );
+    assert_eq!(engine.engine_stats().level0_flushes, 0);
+}
