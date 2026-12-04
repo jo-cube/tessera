@@ -237,7 +237,9 @@ impl<'a> BlockView<'a> {
             stride,
             values_start,
         };
-        if count == 0 && (!metadata.is_empty() || !suffixes.is_empty() || !rest.is_empty()) {
+        if count == 0
+            && (flags != 0 || !metadata.is_empty() || !suffixes.is_empty() || !rest.is_empty())
+        {
             return Err(corrupt(1, Corruption::InvalidRestarts));
         }
         if count > 0 && block.restart(0)? != State::default() {
@@ -628,6 +630,16 @@ mod seek_restart_tests {
         );
         assert_eq!(
             pos.seek_restart(view, 99).unwrap_err().kind,
+            Corruption::InvalidRestarts
+        );
+    }
+
+    #[test]
+    fn empty_blocks_with_nonzero_flags_are_rejected() {
+        let mut bytes = vec![0u8; HEADER_LEN];
+        bytes[0] = ZERO_SEQ;
+        assert_eq!(
+            BlockView::open(&bytes).unwrap_err().kind,
             Corruption::InvalidRestarts
         );
     }
