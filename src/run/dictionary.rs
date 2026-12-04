@@ -162,13 +162,53 @@ pub(crate) fn dictionary_size(
 ) -> usize {
     let mut encoder = super::codec::Compressor::new(encoding);
     encoder.dictionary = dictionary;
+    let max_len = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    encoder.begin_segment(&[], max_len);
     let mut out = Vec::new();
     blocks
         .iter()
         .map(|block| {
-            encoder.begin_segment(&[], block.len());
+            encoder.set_hint(block.len());
             encoder.compress(block, &mut out);
             out.len()
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_mode_evaluation_loads_dictionary_once_for_all_blocks() {
+        let mut samples = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..300u32 {
+            let s = format!(
+                "{{\"kind\":\"event\",\"id\":{i},\"payload\":\"repeated-vocabulary-segment-{}\"}}",
+                i % 16
+            );
+            samples.extend_from_slice(s.as_bytes());
+            sizes.push(s.len());
+        }
+        let dict = SharedDictionary::train(
+            &samples,
+            &sizes,
+            MIN_DICTIONARY,
+            Arc::new(DictionaryMemory::default()),
+        )
+        .expect("trained dictionary");
+        let blocks: Vec<Vec<u8>> = (0..16)
+            .map(|i| format!("{{\"kind\":\"event\",\"id\":{i},\"payload\":\"repeated-vocabulary-segment-0\"}}").into_bytes())
+            .collect();
+        let fast = super::super::Encoding {
+            codec: super::super::Codec::Zstd,
+            raw_literals: true,
+        };
+        super::super::codec::DICT_LOADS.with(|n| n.set(0));
+        let sized = dictionary_size(&blocks, Some(dict), fast);
+        let loads = super::super::codec::DICT_LOADS.with(std::cell::Cell::get);
+        assert!(sized > 0);
+        assert_eq!(loads, 1, "dictionary must be prepared once per evaluation");
+    }
 }

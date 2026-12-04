@@ -58,6 +58,11 @@ impl Codec {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DICT_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Compressor {
     codec: Codec,
     literals: ParamSwitch,
@@ -119,6 +124,10 @@ impl Compressor {
             } else {
                 dictionary
             };
+            #[cfg(test)]
+            if !dictionary.is_empty() {
+                DICT_LOADS.with(|n| n.set(n.get() + 1));
+            }
             ctx.load_dictionary(dictionary)
                 .expect("raw segment dictionary");
         }
