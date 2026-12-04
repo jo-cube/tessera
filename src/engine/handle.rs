@@ -773,8 +773,7 @@ impl Keyspace {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut reader = Reader::latest(&self.shared);
-        Ok(reader.get(self, key)?.map(<[u8]>::to_vec))
+        read::get_latest(&self.shared, self, key)
     }
 
     /// This keyspace's figures.

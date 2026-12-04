@@ -186,3 +186,19 @@ fn snapshot_and_latest_memos_preserve_visibility_when_interleaved() {
         Some(&[1; 1024][..])
     );
 }
+
+#[test]
+fn convenience_get_reuses_buffers_trims_oversized_and_coexists_with_reader() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    let big = vec![9u8; (1 << 20) + 128];
+    ks.put(b"small", b"ok").unwrap();
+    ks.put(b"big", &big).unwrap();
+    engine.flush().unwrap();
+    assert_eq!(ks.get(b"big").unwrap().as_deref(), Some(big.as_slice()));
+    let mut reader = engine.reader();
+    assert_eq!(reader.value_buffer().1, 0);
+    assert_eq!(reader.counters().capacity, 0);
+    assert_eq!(ks.get(b"small").unwrap().as_deref(), Some(&b"ok"[..]));
+    assert_eq!(reader.get(&ks, b"small").unwrap(), Some(&b"ok"[..]));
+}

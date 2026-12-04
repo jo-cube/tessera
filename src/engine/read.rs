@@ -313,12 +313,13 @@ impl Pool {
         LOCAL_BUFFERS
             .try_with(|local| {
                 let mut local = local.borrow_mut();
-                // A weak token prevents address reuse while a TLS entry exists.
-                local.retain(|entry| entry.owner.strong_count() != 0);
+                // A weak token prevents address reuse while a TLS entry exists,
+                // so a live pool matches directly without pruning on the hot path.
                 let index = local
                     .iter()
                     .position(|entry| entry.owner.as_ptr() == Arc::as_ptr(&self.owner))
                     .unwrap_or_else(|| {
+                        local.retain(|entry| entry.owner.strong_count() != 0);
                         let slot = Arc::new(Mutex::new(None));
                         shared_writes::note(Scope::Global, 1);
                         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -337,6 +338,20 @@ impl Pool {
                     .unwrap_or_else(PoisonError::into_inner))
             })
             .ok()
+    }
+
+    fn with_buffers<R>(&self, f: impl FnOnce(&mut Buffers) -> R) -> R {
+        let mut f = Some(f);
+        if let Some(result) = self.local(|slot| {
+            let buffers = slot.get_or_insert_with(Buffers::default);
+            let result = f.take().expect("called once")(buffers);
+            buffers.trim();
+            result
+        }) {
+            return result;
+        }
+        let mut buffers = Buffers::default();
+        f.take().expect("called once")(&mut buffers)
     }
 
     fn take(&self) -> Buffers {
@@ -789,6 +804,36 @@ impl fmt::Debug for Reader<'_> {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// Latest-state point lookup borrowing this thread's idle buffers in place.
+pub(super) fn get_latest(
+    shared: &handle::Shared,
+    keyspace: &Keyspace,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let _open = shared.enter()?;
+    shared.pool.with_buffers(|buffers| {
+        let Buffers {
+            logical,
+            value,
+            dir_cache,
+            ..
+        } = buffers;
+        shared
+            .core
+            .get(
+                keyspace.partition_of(key),
+                keyspace.id(),
+                keyspace.live(),
+                key,
+                dir_cache,
+                logical,
+                value,
+            )
+            .map(|found| found.map(<[u8]>::to_vec))
+            .map_err(|error| keyspace.named(error))
+    })
 }
 
 /// Refuses a keyspace of another engine than `engine`.
