@@ -113,7 +113,10 @@ pub(crate) use compact::CopyStats;
 pub(crate) use compact::compact_parallel;
 #[cfg(test)]
 pub use compact::workspace_estimate;
-pub(crate) use compact::{CompactBuildError, SeqFloor, compact_limited_in, compact_parallel_in};
+pub(crate) use compact::{
+    CompactBuildError, PiecePlan, SeqFloor, assemble_pieces, compact_limited_in, compact_piece,
+    compact_with_in, plan_pieces,
+};
 pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
 #[cfg(test)]
 pub(crate) use compact::{compact_erasing, compact_with};

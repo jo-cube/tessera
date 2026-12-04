@@ -309,30 +309,11 @@ impl<'e> CompactionJob<'e> {
         self.zero_seq && self.source_count > 0 && self.copy_forward_dests
     }
 
-    /// The unselected runs that may contest erasing an output sequence,
-    /// sorted by smallest key. A run whose records are all newer than every
-    /// input's cannot, nor can any run once the output is not the bottom.
+    /// The unselected runs that may contest erasing an output sequence; see
+    /// [`seq_floors`].
     #[cfg(test)]
     pub(super) fn seq_floors(&self) -> Vec<SeqFloor<'_>> {
-        if !self.zero_seq {
-            return Vec::new();
-        }
-        self.seq_floors_for(&self.inputs)
-    }
-
-    fn seq_floors_for(&self, inputs: &[SharedRun]) -> Vec<SeqFloor<'_>> {
-        if !self.zero_seq {
-            return Vec::new();
-        }
-        let newest = inputs.iter().map(|run| run.run.max_seq()).max();
-        let mut floors: Vec<_> = self
-            .others
-            .iter()
-            .filter(|run| Some(run.run.min_seq()) <= newest)
-            .filter_map(|run| SeqFloor::of(&run.run))
-            .collect();
-        floors.sort_unstable_by_key(|floor| floor.min_key);
-        floors
+        seq_floors(self.zero_seq, &self.others, &self.inputs)
     }
 
     /// Merges the inputs without the state lock.
@@ -380,6 +361,27 @@ impl<'e> CompactionJob<'e> {
         workspace_allowance: usize,
         budget: Option<Arc<crate::run::OutputBudget>>,
     ) -> Result<(crate::run::Compacted, resources::BuildCharge<'e>), CompactionError> {
+        let (spec, mut charge) = self.build_spec(inputs, workspace_allowance, budget.as_ref());
+        let output = match budget {
+            Some(_) => spec.build(workspace, None),
+            None => self.build_parallel(Arc::new(spec), workspace, threads),
+        };
+        // The workspace's buffers and contexts are charged only as part of
+        // this build, so they do not outlive it.
+        *workspace = MergeWorkspace::new();
+        let output = output?;
+        self.built(&mut charge, &output);
+        Ok((output, charge))
+    }
+
+    /// What building `inputs` reads, and its charge: `budget`'s limit, or
+    /// the inputs' estimate, and the workspace allowance.
+    pub(super) fn build_spec(
+        &self,
+        inputs: &[SharedRun],
+        workspace_allowance: usize,
+        budget: Option<&Arc<crate::run::OutputBudget>>,
+    ) -> (BuildSpec, resources::BuildCharge<'e>) {
         let estimate = inputs.iter().fold(0usize, |sum, run| {
             sum.saturating_add(run.run.build_estimate())
         });
@@ -387,36 +389,29 @@ impl<'e> CompactionJob<'e> {
             inputs.iter().map(|run| run.largest_block),
             self.engine.target_block_compressed,
         ));
-        let mut charge = self.engine.resources.build(
-            budget.as_ref().map_or(estimate, |b| b.limit()),
-            workspace_bytes,
-        );
-        let views: Vec<RunView<'_>> = inputs.iter().map(|run| run.run.view()).collect();
-        let ranges: Vec<_> = self
-            .others
-            .iter()
-            .map(|run| run.run.key_range().expect(NOT_EMPTY))
-            .collect();
-        // A level-0 tail run keeps every tombstone.
-        let tail_run = matches!(self.dest, Dest::Level(0));
-        let keep_tombstone = |key: &[u8]| {
-            tail_run
-                || ranges
-                    .iter()
-                    .any(|range| range.min <= key && key <= range.max)
-        };
-        let floors = self.seq_floors_for(inputs);
-        let limits = CompactLimits {
-            target_run_len: self.engine.target_run_len,
-            max_workspace_bytes: workspace_bytes,
-            encoding: self.engine.encoding,
-            target_block_compressed: self.engine.target_block_compressed,
+        let charge = self
+            .engine
+            .resources
+            .build(budget.map_or(estimate, |b| b.limit()), workspace_bytes);
+        let spec = BuildSpec {
+            inputs: inputs.to_vec(),
+            others: self.others.clone(),
+            // A level-0 tail run keeps every tombstone.
+            tail_run: matches!(self.dest, Dest::Level(0)),
             zero_seq: self.zero_seq,
-            copy_forward: self.copy_forward(),
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::run::copy_audit::set_bottom_inputs(
-            (crate::run::copy_audit::enabled() && self.copy_forward())
+            limits: CompactLimits {
+                target_run_len: self.engine.target_run_len,
+                max_workspace_bytes: workspace_bytes,
+                encoding: self.engine.encoding,
+                target_block_compressed: self.engine.target_block_compressed,
+                zero_seq: self.zero_seq,
+                copy_forward: self.copy_forward(),
+            },
+            cuts: self.cuts.clone(),
+            chunks: self.engine.chunks.clone(),
+            budget: budget.cloned(),
+            #[cfg(feature = "diagnostics")]
+            bottom: (crate::run::copy_audit::enabled() && self.copy_forward())
                 .then(|| {
                     let state = self.engine.read_shared();
                     // A keyspace dropped since the job began is not audited.
@@ -430,35 +425,16 @@ impl<'e> CompactionJob<'e> {
                     )
                 })
                 .flatten(),
-        );
-        let output = if let Some(budget) = budget {
-            crate::run::compact_limited_in(
-                &views,
-                keep_tombstone,
-                limits,
-                &self.cuts,
-                (workspace, &self.engine.chunks, &floors),
-                budget,
-            )
-            .map_err(CompactionError::from)
-        } else {
-            compact_parallel_in(
-                &views,
-                keep_tombstone,
-                limits,
-                &self.cuts,
-                threads.unwrap_or(1),
-                threads.map_or(usize::MAX, |_| self.estimated_run_bytes),
-                (workspace, &self.engine.chunks, &floors),
-            )
-            .map_err(CompactionError::from)
         };
-        // The workspace's buffers and contexts are charged only as part of
-        // this build, so they do not outlive it.
-        *workspace = MergeWorkspace::new();
-        let output = output?;
-        #[cfg(feature = "diagnostics")]
-        crate::run::copy_audit::set_bottom_inputs(None);
+        (spec, charge)
+    }
+
+    /// Records a finished build in its charge.
+    pub(super) fn built(
+        &self,
+        charge: &mut resources::BuildCharge<'e>,
+        output: &crate::run::Compacted,
+    ) {
         #[cfg(test)]
         {
             let hook = self.engine.after_build.lock().unwrap().clone();
@@ -466,12 +442,115 @@ impl<'e> CompactionJob<'e> {
                 hook();
             }
         }
-        drop(floors);
-        drop(ranges);
-        drop(views);
         charge.finished(output.output_bytes + output.held_bytes, 0);
-        Ok((output, charge))
     }
+
+    /// Builds `spec` in pieces on the builder pool, up to `threads` at once,
+    /// or in one piece here with `threads` of `None` or a job of one piece.
+    fn build_parallel(
+        &self,
+        spec: Arc<BuildSpec>,
+        workspace: &mut MergeWorkspace,
+        threads: Option<usize>,
+    ) -> Result<crate::run::Compacted, CompactionError> {
+        let views: Vec<RunView<'_>> = spec.inputs.iter().map(|run| run.run.view()).collect();
+        let plan = threads.map(|threads| {
+            let run_bytes = self.estimated_run_bytes;
+            crate::run::plan_pieces(&views, spec.limits, &spec.cuts, threads, run_bytes)
+        });
+        let Some(plan) = plan.transpose()?.flatten().map(Arc::new) else {
+            return spec.build(workspace, None);
+        };
+        let pieces = (0..plan.pieces()).map(|at| {
+            let (spec, plan) = (Arc::clone(&spec), Arc::clone(&plan));
+            move || spec.build(&mut MergeWorkspace::new(), Some((&plan, at)))
+        });
+        let priority = builders::Priority::Compaction;
+        let parts = self.engine.builders.run_all(priority, plan.workers, pieces);
+        crate::run::assemble_pieces(&plan, parts)
+    }
+}
+
+/// What one compaction build reads, owned so that a pool thread can build
+/// it or a piece of it.
+pub(super) struct BuildSpec {
+    inputs: Vec<SharedRun>,
+    /// Unselected overlapping runs, which keep tombstones and contest
+    /// erasing sequences.
+    others: Vec<SharedRun>,
+    tail_run: bool,
+    zero_seq: bool,
+    limits: CompactLimits,
+    cuts: OutputCuts,
+    chunks: crate::chunk::ChunkPool,
+    budget: Option<Arc<crate::run::OutputBudget>>,
+    #[cfg(feature = "diagnostics")]
+    bottom: Option<Vec<bool>>,
+}
+
+impl BuildSpec {
+    /// Builds piece `at` of a plan, or with `None` the whole job, within
+    /// the budget if any.
+    pub(super) fn build(
+        &self,
+        workspace: &mut MergeWorkspace,
+        piece: Option<(&crate::run::PiecePlan, usize)>,
+    ) -> Result<crate::run::Compacted, CompactionError> {
+        let views: Vec<RunView<'_>> = self.inputs.iter().map(|run| run.run.view()).collect();
+        let ranges: Vec<_> = self
+            .others
+            .iter()
+            .map(|run| run.run.key_range().expect(NOT_EMPTY))
+            .collect();
+        let keep = |key: &[u8]| {
+            self.tail_run
+                || ranges
+                    .iter()
+                    .any(|range| range.min <= key && key <= range.max)
+        };
+        let floors = seq_floors(self.zero_seq, &self.others, &self.inputs);
+        let (limits, cuts, build) = (self.limits, &self.cuts, (&self.chunks, &floors[..]));
+        #[cfg(feature = "diagnostics")]
+        crate::run::copy_audit::set_bottom_inputs(self.bottom.clone());
+        let built = match (&self.budget, piece) {
+            (Some(budget), _) => {
+                let build = (workspace, build.0, build.1);
+                crate::run::compact_limited_in(&views, keep, limits, cuts, build, budget.clone())
+                    .map_err(CompactionError::from)
+            }
+            (None, Some((plan, at))) => {
+                crate::run::compact_piece(&views, keep, plan, at, cuts, build).map_err(Into::into)
+            }
+            (None, None) => {
+                crate::run::compact_with_in(&views, keep, limits, cuts, workspace, build)
+                    .map_err(Into::into)
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::run::copy_audit::set_bottom_inputs(None);
+        built
+    }
+}
+
+/// The runs of `others` that may contest erasing an output sequence of
+/// `inputs`, sorted by smallest key. A run whose records are all newer than
+/// every input's cannot, nor can any run once the output is not the bottom.
+fn seq_floors<'a>(
+    zero_seq: bool,
+    others: &'a [SharedRun],
+    inputs: &[SharedRun],
+) -> Vec<SeqFloor<'a>> {
+    if !zero_seq {
+        return Vec::new();
+    }
+    let newest = inputs.iter().map(|run| run.run.max_seq()).max();
+    let mut floors: Vec<_> = others
+        .iter()
+        .filter(|run| Some(run.run.min_seq()) <= newest)
+        .filter_map(|run| SeqFloor::of(&run.run))
+        .collect();
+    floors.sort_unstable_by_key(|floor| floor.min_key);
+    floors
 }
 
 impl fmt::Debug for CompactionJob<'_> {

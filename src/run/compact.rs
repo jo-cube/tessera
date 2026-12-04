@@ -381,7 +381,7 @@ pub(crate) fn compact_erasing<'a>(
     )
 }
 
-fn compact_with_in<'a>(
+pub(crate) fn compact_with_in<'a>(
     inputs: &[RunView<'a>],
     mut keep_tombstone: impl FnMut(&[u8]) -> bool,
     limits: CompactLimits,
@@ -405,48 +405,71 @@ fn compact_with_in<'a>(
     )
 }
 
-/// Builds disjoint key ranges of one selected job with a shared workspace allowance.
-/// Single-output neighbour merges and small jobs retain the serial path.
+/// Builds disjoint key ranges of one selected job with a shared workspace
+/// allowance, one piece after another: the output is the same for any
+/// number of builders. Single-output neighbour merges and small jobs build
+/// in one piece.
 #[cfg(test)]
 pub fn compact_parallel<'a>(
     inputs: &[RunView<'a>],
-    keep_tombstone: impl Fn(&[u8]) -> bool + Sync,
+    mut keep_tombstone: impl FnMut(&[u8]) -> bool,
     limits: CompactLimits,
     cuts: &OutputCuts,
     threads: usize,
     estimated_run_bytes: usize,
     workspace: &'a mut MergeWorkspace,
 ) -> Result<Compacted, ReadError> {
-    compact_parallel_in(
-        inputs,
-        keep_tombstone,
-        limits,
-        cuts,
-        threads,
-        estimated_run_bytes,
-        (workspace, &ChunkPool::new(0), &[]),
-    )
+    let pool = ChunkPool::new(0);
+    let Some(plan) = plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)? else {
+        return compact_with_in(
+            inputs,
+            keep_tombstone,
+            limits,
+            cuts,
+            workspace,
+            (&pool, &[]),
+        );
+    };
+    let parts = (0..plan.pieces())
+        .map(|at| compact_piece(inputs, &mut keep_tombstone, &plan, at, cuts, (&pool, &[])))
+        .collect();
+    assemble_pieces(&plan, parts)
 }
 
 /// Input bytes per piece of a parallel build, in estimated full runs: each
 /// piece ends its last output run early, so a piece covers several.
 const PIECE_RUNS: usize = 2;
 
-/// Builds a job in pieces chosen from its inputs alone, one per
-/// [`PIECE_RUNS`] estimated full runs of input, cut at fixed index keys.
-/// `threads` decides only how many pieces build at once, so the output is
-/// the same for any thread count. Single-output neighbour merges and jobs of
-/// one piece build serially.
-pub(crate) fn compact_parallel_in<'a>(
-    inputs: &[RunView<'a>],
-    keep_tombstone: impl Fn(&[u8]) -> bool + Sync,
+/// Where the pieces of a job built in parallel start, and how many build at
+/// once. The pieces come from the inputs alone, one per [`PIECE_RUNS`]
+/// estimated full runs of input, cut at fixed index keys, so the output is
+/// the same for any number of builders.
+#[derive(Debug)]
+pub(crate) struct PiecePlan {
+    starts: Vec<Vec<u8>>,
+    /// Pieces that may build at once within the workspace allowance.
+    pub(crate) workers: usize,
+    room: usize,
+    needed: usize,
+    metadata: usize,
+    limits: CompactLimits,
+}
+
+impl PiecePlan {
+    pub(crate) fn pieces(&self) -> usize {
+        self.starts.len() + 1
+    }
+}
+
+/// Plans a job's pieces for up to `threads` builders, or `None` for a
+/// single-output neighbour merge or a job of one piece, which builds serially.
+pub(crate) fn plan_pieces(
+    inputs: &[RunView<'_>],
     limits: CompactLimits,
     cuts: &OutputCuts,
     threads: usize,
     estimated_run_bytes: usize,
-    build: (&'a mut MergeWorkspace, &ChunkPool, &[SeqFloor<'_>]),
-) -> Result<Compacted, ReadError> {
-    let (workspace, pool, floors) = build;
+) -> Result<Option<PiecePlan>, ReadError> {
     let needed = workspace_bytes_for(inputs, limits.target_block_compressed)?;
     let limits = CompactLimits {
         max_workspace_bytes: limits.max_workspace_bytes.max(needed),
@@ -456,39 +479,6 @@ pub(crate) fn compact_parallel_in<'a>(
     // The planner's stored size of a full run in the destination level.
     let estimated_run_bytes = estimated_run_bytes.max(1);
     let pieces = stored / estimated_run_bytes.saturating_mul(PIECE_RUNS);
-    if let Some(compacted) = try_compact_parallel_in(
-        inputs,
-        &keep_tombstone,
-        limits,
-        needed,
-        cuts,
-        (pieces, threads),
-        estimated_run_bytes,
-        (pool, floors),
-    )? {
-        return Ok(compacted);
-    }
-    compact_with_in(
-        inputs,
-        keep_tombstone,
-        limits,
-        cuts,
-        workspace,
-        (pool, floors),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_compact_parallel_in<'a>(
-    inputs: &[RunView<'a>],
-    keep_tombstone: &(impl Fn(&[u8]) -> bool + Sync),
-    limits: CompactLimits,
-    needed: usize,
-    cuts: &OutputCuts,
-    (pieces, threads): (usize, usize),
-    estimated_run_bytes: usize,
-    (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
-) -> Result<Option<Compacted>, ReadError> {
     if pieces <= 1 || cuts.single {
         return Ok(None);
     }
@@ -550,6 +540,8 @@ fn try_compact_parallel_in<'a>(
     if starts.is_empty() {
         return Ok(None);
     }
+    // Charged as the index keys and start slices it was planned from, which
+    // hold more than the owned starts kept.
     let metadata = boundary_bytes
         .capacity()
         .saturating_add(starts.capacity() * size_of::<&[u8]>());
@@ -558,75 +550,68 @@ fn try_compact_parallel_in<'a>(
     }
     // Every builder holds a full segment, as a serial build does; as many
     // run at once as the threads and the workspace allow.
-    let pieces = starts.len() + 1;
     let room = limits.max_workspace_bytes.saturating_sub(metadata);
-    let workers = threads.min(pieces).min(room / needed.max(1)).max(1);
-    let build = |at: usize| {
-        compact_range(
-            inputs,
-            keep_tombstone,
-            CompactLimits {
-                max_workspace_bytes: room / workers,
-                ..limits
-            },
-            cuts,
-            &mut MergeWorkspace::new(),
-            BuildRange {
-                pool,
-                floors,
-                start: at.checked_sub(1).map(|i| starts[i]),
-                end: starts.get(at).copied(),
-                needed,
-            },
-        )
-    };
-    let parts = if workers == 1 {
-        (0..pieces).map(build).collect::<Vec<_>>()
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let built = std::sync::Mutex::new((0..pieces).map(|_| None).collect::<Vec<_>>());
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    #[cfg(feature = "diagnostics")]
-                    let bottom = super::copy_audit::bottom_inputs();
-                    scope.spawn(|| {
-                        #[cfg(feature = "diagnostics")]
-                        super::copy_audit::set_bottom_inputs(bottom);
-                        loop {
-                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if at >= pieces {
-                                break;
-                            }
-                            let part = build(at);
-                            built.lock().unwrap()[at] = Some(part);
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            }
-        });
-        let built = built.into_inner().unwrap();
-        built.into_iter().map(|part| part.expect("built")).collect()
-    };
+    let workers = threads
+        .min(starts.len() + 1)
+        .min(room / needed.max(1))
+        .max(1);
+    Ok(Some(PiecePlan {
+        starts: starts.into_iter().map(<[u8]>::to_vec).collect(),
+        workers,
+        room,
+        needed,
+        metadata,
+        limits,
+    }))
+}
+
+/// Builds piece `at` of `plan` with a workspace of its own.
+pub(crate) fn compact_piece(
+    inputs: &[RunView<'_>],
+    keep_tombstone: impl FnMut(&[u8]) -> bool,
+    plan: &PiecePlan,
+    at: usize,
+    cuts: &OutputCuts,
+    (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
+) -> Result<Compacted, ReadError> {
+    compact_range(
+        inputs,
+        keep_tombstone,
+        CompactLimits {
+            max_workspace_bytes: plan.room / plan.workers,
+            ..plan.limits
+        },
+        cuts,
+        &mut MergeWorkspace::new(),
+        BuildRange {
+            pool,
+            floors,
+            start: at.checked_sub(1).map(|i| plan.starts[i].as_slice()),
+            end: plan.starts.get(at).map(Vec::as_slice),
+            needed: plan.needed,
+        },
+    )
+}
+
+/// Joins the pieces of `plan`, built in any order, as one output in key order.
+pub(crate) fn assemble_pieces<E>(
+    plan: &PiecePlan,
+    parts: Vec<Result<Compacted, E>>,
+) -> Result<Compacted, E> {
     let mut out = Compacted {
         runs: Vec::new(),
         output_bytes: 0,
         held_bytes: 0,
         logical_bytes: 0,
-        workspace_bytes: metadata,
+        workspace_bytes: plan.metadata,
         stats: CompactStats::default(),
         copied: CopyStats::default(),
         #[cfg(test)]
-        pieces: starts.iter().map(|key| key.to_vec()).collect(),
+        pieces: plan.starts.clone(),
     };
     for (at, part) in parts.into_iter().enumerate() {
         let part = part?;
-        if at < workers {
+        if at < plan.workers {
             // The most workspace `workers` builders hold at once.
             out.workspace_bytes += part.workspace_bytes;
         }
@@ -641,7 +626,7 @@ fn try_compact_parallel_in<'a>(
         out.stats.tombstones_dropped += part.stats.tombstones_dropped;
         out.copied.add(part.copied);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// Approximate serial run boundaries with the same size estimate as planning.

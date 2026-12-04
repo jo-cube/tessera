@@ -1,0 +1,137 @@
+use super::builders::{Batch, Pool, Priority};
+use super::*;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
+
+/// Starts a pool of `threads` and occupies each with a task that waits for
+/// the returned sender to drop. Returns once every thread runs one.
+fn occupied(
+    threads: usize,
+) -> (
+    Arc<Pool>,
+    Vec<std::thread::JoinHandle<()>>,
+    mpsc::Sender<()>,
+) {
+    let pool = Arc::new(Pool::default());
+    let handles = pool.start(threads).unwrap();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let (started, running) = mpsc::channel();
+    let blockers = Batch::new(&pool, Priority::Flush);
+    for _ in 0..threads {
+        let (gate, started) = (Arc::clone(&gate), started.clone());
+        blockers.submit(move || {
+            started.send(()).unwrap();
+            let _ = gate.lock().unwrap().recv();
+        });
+    }
+    for _ in 0..threads {
+        running.recv().unwrap();
+    }
+    // Every thread holds a blocker; dropping the batch would wait for them.
+    std::mem::forget(blockers);
+    (pool, handles, release)
+}
+
+#[test]
+fn a_busy_pool_leaves_the_coordinator_to_run_its_own_tasks() {
+    let (pool, handles, release) = occupied(1);
+    let here = std::thread::current().id();
+    let ran = pool.run_all(
+        Priority::Compaction,
+        4,
+        (0..8).map(|at| move || (at, std::thread::current().id())),
+    );
+    assert_eq!(ran.len(), 8);
+    for (at, (index, thread)) in ran.into_iter().enumerate() {
+        assert_eq!((index, thread), (at, here));
+    }
+    drop(release);
+    pool.stop(handles);
+    assert_eq!(pool.spawns.load(Relaxed), 1);
+}
+
+#[test]
+fn a_stopped_or_unstarted_pool_still_finishes_jobs() {
+    let unstarted = Pool::default();
+    assert_eq!(
+        unstarted.run_all(Priority::Flush, 2, (0..3).map(|n| move || n)),
+        [0, 1, 2]
+    );
+    let pool = Arc::new(Pool::default());
+    let handles = pool.start(2).unwrap();
+    pool.stop(handles);
+    assert_eq!(
+        pool.run_all(Priority::Flush, 2, (0..3).map(|n| move || n)),
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn a_panicking_task_fails_its_job_and_the_pool_keeps_running() {
+    let pool = Arc::new(Pool::default());
+    let handles = pool.start(2).unwrap();
+    for _ in 0..3 {
+        let tasks = (0..4).map(|n| {
+            move || {
+                assert_ne!(n, 2, "injected task failure");
+                n
+            }
+        });
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_all(Priority::Compaction, 4, tasks)
+        }));
+        assert!(failed.is_err());
+        assert_eq!(
+            pool.run_all(Priority::Compaction, 4, (0..4).map(|n| move || n)),
+            [0, 1, 2, 3]
+        );
+    }
+    pool.stop(handles);
+    assert_eq!(pool.spawns.load(Relaxed), 2);
+}
+
+#[test]
+fn a_free_thread_takes_flush_tasks_before_compaction_tasks() {
+    let (pool, handles, release) = occupied(1);
+    let (order, ran) = mpsc::channel();
+    let compaction = Batch::new(&pool, Priority::Compaction);
+    let flush = Batch::new(&pool, Priority::Flush);
+    for (batch, kind) in [(&compaction, "compaction"), (&flush, "flush")] {
+        for _ in 0..2 {
+            let order = order.clone();
+            batch.submit(move || order.send(kind).unwrap());
+        }
+    }
+    drop(release);
+    let ran: Vec<_> = (0..4).map(|_| ran.recv().unwrap()).collect();
+    assert_eq!(ran, ["flush", "flush", "compaction", "compaction"]);
+    drop((compaction, flush));
+    pool.stop(handles);
+}
+
+#[test]
+fn jobs_run_on_the_threads_started_with_the_engine() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 256 << 10,
+        target_run_len: 32 << 10,
+        background_threads: 3,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    for round in 0..4u32 {
+        for key in 0..2000u32 {
+            let value = (key ^ round).to_be_bytes().repeat(32);
+            engine.ks().put(&key.to_be_bytes(), &value).unwrap();
+        }
+        engine.flush().unwrap();
+        while engine
+            .compact(&mut MergeWorkspace::new())
+            .unwrap()
+            .is_some()
+        {}
+    }
+    assert_eq!(engine.core.builders.spawns.load(Relaxed), 3);
+    engine.close().unwrap();
+}

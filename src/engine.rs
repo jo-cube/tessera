@@ -18,6 +18,7 @@
 //! groups, which point lookups and scans read.
 
 mod batch;
+mod builders;
 mod checkpoint;
 mod cohorts;
 mod combiner;
@@ -49,6 +50,8 @@ mod worker;
 // Schedule CPU-heavy ballast before the concurrency suites in repeat runs.
 #[path = "engine/copy_forward_tests.rs"]
 mod ballast_tests;
+#[cfg(test)]
+mod builders_tests;
 #[cfg(test)]
 mod compaction_model_tests;
 #[cfg(test)]
@@ -115,7 +118,7 @@ use crate::memtable::{
 };
 use crate::run::{
     Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE, OutputCuts,
-    Run, RunView, SeqFloor, TARGET_BLOCK_COMPRESSED, compact_parallel_in, latest_from,
+    Run, RunView, SeqFloor, TARGET_BLOCK_COMPRESSED, latest_from,
 };
 
 use directory::RunDirectory;
@@ -580,6 +583,8 @@ struct Core {
     /// removed by one compaction at a time.
     compacting: Mutex<()>,
     background_threads: usize,
+    /// Builds the tasks of flushes and compactions; see [`builders`].
+    builders: Arc<builders::Pool>,
     level_ratio: usize,
     /// Held by a checkpoint, so that checkpoints run one at a time.
     checkpointing: Mutex<()>,
@@ -751,6 +756,7 @@ impl Core {
             flushing: Mutex::new(()),
             compacting: Mutex::new(()),
             background_threads: options.background_threads,
+            builders: Arc::default(),
             level_ratio: options.level_ratio,
             checkpointing: Mutex::new(()),
             memtable_budget: options.memtable_size,

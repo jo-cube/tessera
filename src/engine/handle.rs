@@ -65,6 +65,7 @@ pub(super) struct Shared {
 struct Workers {
     compaction: Option<JoinHandle<()>>,
     flush: Option<JoinHandle<()>>,
+    builders: Vec<JoinHandle<()>>,
 }
 
 impl Shared {
@@ -87,7 +88,8 @@ impl Shared {
         }
     }
 
-    /// Joins both workers, reporting a panic of either.
+    /// Joins both workers, then the builder pool they submit to, reporting a
+    /// panic of either worker.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         self.core.cohorts.stop();
@@ -102,6 +104,9 @@ impl Shared {
             // The thread catches its own panics, so joining cannot fail.
             let _ = handle.join();
         }
+        self.core
+            .builders
+            .stop(std::mem::take(&mut workers.builders));
         if let Some(message) = self
             .core
             .background
@@ -212,20 +217,13 @@ impl Engine {
             true
         };
         let core = Arc::new(core);
-        let compaction = enabled
-            .then(|| worker::start(Arc::clone(&core)))
-            .transpose()
-            .map_err(OpenError::Worker)?;
         let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
             core: Arc::clone(&core),
             id: ENGINE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dir,
             lock: Mutex::new(lock),
-            workers: Mutex::new(Workers {
-                compaction,
-                flush: None,
-            }),
+            workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
             pool: Arc::new(read::Pool::new()),
@@ -233,9 +231,18 @@ impl Engine {
             #[cfg(feature = "diagnostics")]
             last_checkpoint: Mutex::new(None),
         });
-        // On failure, dropping `shared` stops the compaction worker.
-        let flush = flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?;
-        shared.workers.lock().unwrap().flush = Some(flush);
+        // On failure, dropping `shared` stops what has started.
+        let mut workers = shared.workers.lock().unwrap();
+        let start = |error| OpenError::Worker(error);
+        workers.builders = core
+            .builders
+            .start(core.background_threads)
+            .map_err(start)?;
+        if enabled {
+            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(start)?);
+        }
+        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(start)?);
+        drop(workers);
         Ok(Engine { core, shared })
     }
 
