@@ -1209,6 +1209,7 @@ fn split_flush(tables: &[&FrozenMemtable], target: usize, cuts: &FlushCuts) -> V
             prefix: &[],
             cuts,
         }],
+        (&[], None),
         &crate::chunk::ChunkPool::new(0),
     );
     let runs = spaces.pop().unwrap().runs;
@@ -1403,6 +1404,7 @@ fn a_flush_splits_spaces_strips_prefixes_and_leaves_out_the_rest() {
         Codec::None.into(),
         TARGET_BLOCK_LEN,
         &spaces,
+        (&[], None),
         &crate::chunk::ChunkPool::new(0),
     );
     let contents: Vec<Vec<Entry>> = built

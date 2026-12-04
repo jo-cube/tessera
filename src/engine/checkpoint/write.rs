@@ -300,7 +300,6 @@ impl Core {
             };
             let mut job = FlushJob::new(self, serial, claim, &shared, false);
             let spaces = job.spaces.clone();
-            let dictionaries = job.dictionaries.clone();
             drop(shared);
             drop(parts);
             #[cfg(test)]
@@ -320,7 +319,6 @@ impl Core {
                 job = FlushJob::new(self, serial, claim, &shared, false);
                 // Keep the ceiling's keyspaces even if a live one was dropped.
                 job.spaces.clone_from(&spaces);
-                job.dictionaries.clone_from(&dictionaries);
             }
             for kept in kept {
                 // The flush began in the section the image was taken in, so

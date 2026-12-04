@@ -67,6 +67,8 @@ mod partition_tests;
 #[cfg(test)]
 mod record_cache_tests;
 #[cfg(test)]
+mod sliced_flush_tests;
+#[cfg(test)]
 mod staged_tests;
 
 #[cfg(test)]
@@ -453,6 +455,8 @@ impl SharedState {
 #[cfg(test)]
 type PieceHook = Arc<dyn Fn(usize) + Send + Sync>;
 #[cfg(test)]
+type SliceHook = Arc<dyn Fn(usize) -> Box<dyn std::any::Any> + Send + Sync>;
+#[cfg(test)]
 pub(super) type RunIdentity = (usize, Option<u64>, Vec<u8>, Vec<u8>);
 #[cfg(test)]
 struct CompactionStepTrace {
@@ -639,6 +643,10 @@ struct Core {
     fail_piece: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     before_piece: Mutex<Option<PieceHook>>,
+    /// Runs as each flush slice starts, with its index; the slice holds
+    /// what it returns until it ends.
+    #[cfg(test)]
+    before_flush_slice: Mutex<Option<SliceHook>>,
     #[cfg(test)]
     piece_output_budget: std::sync::atomic::AtomicUsize,
     /// Replaces each concurrent piece's first request, if nonzero.
@@ -795,6 +803,8 @@ impl Core {
             fail_piece: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             before_piece: Mutex::new(None),
+            #[cfg(test)]
+            before_flush_slice: Mutex::new(None),
             #[cfg(test)]
             piece_output_budget: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]

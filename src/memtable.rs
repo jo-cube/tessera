@@ -1036,6 +1036,27 @@ impl FrozenMemtable {
         self.table.iter_from(start)
     }
 
+    /// Stored keys, ascending, that cut it into parts of about equal record
+    /// counts: the separators of the first branch level with `want` of them.
+    pub(crate) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
+        let (mut level, mut keys) = (vec![&*self.table.root], Vec::new());
+        while keys.len() < want
+            && let Node::Branch(_) = level[0]
+        {
+            let branches = level.iter().map(|node| match node {
+                Node::Branch(branch) => branch,
+                Node::Leaf(_) => unreachable!("every leaf is at one depth"),
+            });
+            keys = (branches.clone())
+                .flat_map(|b| b.separators.iter().map(|k| &k[..]))
+                .collect();
+            level = branches
+                .flat_map(|b| b.children.iter().map(|c| &**c))
+                .collect();
+        }
+        keys
+    }
+
     /// Returns the number of keys held, including tombstones.
     pub fn len(&self) -> usize {
         self.table.len
@@ -1201,8 +1222,10 @@ fn pop_and_advance<'a>(
 
 /// Builds runs from several frozen tables as if they were one, a separate
 /// set for each of `spaces`, splitting them as [`FrozenMemtable::flush_with`]
-/// does and at each space's cuts. `tables` is ordered oldest first, and
-/// where tables share a key the newest update is the one written. Records
+/// does and at each space's cuts, from stored key `start` up to `end` (a
+/// narrower range than all keys needs spaces without cuts). `tables` is
+/// ordered oldest first, and where tables share a key the newest update is
+/// the one written. Records
 /// in no space are left out. The result is in the order of `spaces`, which
 /// are sorted by prefix, with prefixes of which none starts another.
 pub(crate) fn flush_merged(
@@ -1211,6 +1234,7 @@ pub(crate) fn flush_merged(
     encoding: Encoding,
     target_block_compressed: usize,
     spaces: &[FlushSpace<'_>],
+    (start, end): (&[u8], Option<&[u8]>),
     pool: &ChunkPool,
 ) -> Vec<SpaceRuns> {
     let target = target_run_len.min(MAX_TARGET_RUN_LEN);
@@ -1244,7 +1268,10 @@ pub(crate) fn flush_merged(
         }
         rests
     };
-    let mut iters: Vec<_> = tables.iter().map(|table| table.iter()).collect();
+    let mut iters: Vec<_> = tables
+        .iter()
+        .map(|table| table.iter_from_in(Key::plain(start)))
+        .collect();
     let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
     for (table, iter) in iters.iter_mut().enumerate() {
         if let Some(record) = iter.next() {
@@ -1260,6 +1287,9 @@ pub(crate) fn flush_merged(
     let mut builder = None::<RunBuilder>;
     while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
         let stored = record.key;
+        if end.is_some_and(|end| stored >= end) {
+            break;
+        }
         let located = locate(spaces, &mut current, stored);
         while heap.peek().is_some_and(|other| other.0.key == stored) {
             let older = pop_and_advance(&mut heap, &mut iters).expect("peeked entry");

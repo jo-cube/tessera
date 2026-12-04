@@ -1,7 +1,7 @@
 //! Flushes staged outside the state lock and their publication.
 
 use super::*;
-use std::collections::HashMap;
+use crate::memtable::SpaceRuns;
 
 /// A flush whose tables are frozen and whose runs are not built yet: the
 /// staging that lets a flush compress without the state lock.
@@ -19,8 +19,7 @@ pub(super) struct FlushJob<'e> {
     /// before the flush publishes; level 0 allows any overlap, so stale cuts
     /// change only how well the runs fit, never a read. Records of other
     /// keyspaces, which were dropped, are left out.
-    pub(super) spaces: Vec<(u32, KeyPrefix, FlushCuts)>,
-    pub(super) dictionaries: HashMap<u32, Arc<crate::run::DictionaryContext>>,
+    pub(super) spaces: Vec<keyspaces::FlushSpaceOf>,
 }
 
 impl<'e> FlushJob<'e> {
@@ -36,49 +35,65 @@ impl<'e> FlushJob<'e> {
             engine,
             _serial: serial,
             claim,
-            dictionaries: shared
-                .keyspaces
-                .iter()
-                .map(|(id, space)| (*id, space.dictionaries.clone()))
-                .collect(),
             spaces: shared.flush_spaces(engine.target_run_len, quiet),
         }
     }
 
-    /// Builds the runs, compressing without the state lock. Several tables
-    /// are merged as one, keeping each key's newest update.
+    /// Builds the runs, compressing without the state lock, in key ranges
+    /// built at once on the builder pool (see [`SLICE_BLOCKS`]). Several
+    /// tables are merged as one, keeping each key's newest update.
     pub(super) fn build(self) -> BuiltFlush<'e> {
-        let cohort = self.claim.cohort();
+        let (engine, cohort) = (self.engine, Arc::clone(self.claim.cohort()));
         let estimate = cohort.tables().fold(0usize, |sum, table| {
             sum.saturating_add(table.memory().payload.saturating_mul(4))
                 .saturating_add(table.len().saturating_mul(256))
         });
-        let mut charge = self.engine.resources.build(
-            estimate,
-            crate::run::workspace_estimate_for([], self.engine.target_block_compressed),
+        let input: usize = (cohort.tables())
+            .map(|table| table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD)
+            .sum();
+        let min_slice = SLICE_BLOCKS * crate::run::raw_block_cap(engine.target_block_compressed);
+        let cut = (self.spaces.iter()).any(|(_, _, cuts, _)| !cuts.at.is_empty());
+        let slices = if cut { 1 } else { input / min_slice.max(1) };
+        let splits = split_keys(&cohort, slices.clamp(1, engine.background_threads));
+        // Slices build at once only within the workspace allowance.
+        let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
+        let room = engine.policy.max_workspace_bytes / workspace.max(1);
+        let workers = room.clamp(1, splits.len() + 1);
+        let mut charge = engine.resources.build(estimate, workspace * workers);
+        let target = (
+            engine.target_run_len,
+            engine.encoding,
+            engine.target_block_compressed,
         );
-        let tables: Vec<&FrozenMemtable> = cohort.tables().map(Arc::as_ref).collect();
-        let spaces: Vec<FlushSpace<'_>> = self
+        let slices = Arc::new(Slices {
+            spaces: self.spaces.clone(),
+            cohort,
+            splits,
+            target,
+            chunks: engine.chunks.clone(),
+            #[cfg(test)]
+            hook: engine.before_flush_slice.lock().unwrap().clone(),
+        });
+        let parts = if slices.splits.is_empty() {
+            vec![slices.build(0)]
+        } else {
+            let tasks = (0..=slices.splits.len()).map(|at| {
+                let slices = Arc::clone(&slices);
+                move || slices.build(at)
+            });
+            engine
+                .builders
+                .run_all(builders::Priority::Flush, workers, tasks)
+        };
+        let mut built: Vec<_> = self.spaces.iter().map(|_| SpaceRuns::default()).collect();
+        for (space, part) in parts.into_iter().flat_map(|part| (0..part.len()).zip(part)) {
+            built[space].runs.extend(part.runs);
+            built[space].logical += part.logical;
+        }
+        let spaces: Vec<(u32, SpaceRuns)> = self
             .spaces
             .iter()
-            .map(|(id, prefix, cuts)| FlushSpace {
-                dictionaries: self.dictionaries.get(id),
-                prefix: prefix.as_bytes(),
-                cuts,
-            })
-            .collect();
-        let built = flush_merged(
-            &tables,
-            self.engine.target_run_len,
-            self.engine.encoding,
-            self.engine.target_block_compressed,
-            &spaces,
-            &self.engine.chunks,
-        );
-        let spaces: Vec<(u32, crate::memtable::SpaceRuns)> = self
-            .spaces
-            .iter()
-            .map(|(id, _, _)| *id)
+            .map(|(id, ..)| *id)
             .zip(built)
             .filter(|(_, space)| !space.runs.is_empty())
             .collect();
@@ -96,6 +111,79 @@ impl<'e> FlushJob<'e> {
             charge,
         }
     }
+}
+
+/// The fewest raw-cap blocks of input in a flush slice (8 MiB at the default
+/// block size), so that its fixed costs stay under about 1% of its work: a
+/// builder calibrating on one raw-cap block, a short last block and a short
+/// run per keyspace it crosses. A cohort has at most one slice per builder
+/// thread, and one if a keyspace's flush is cut at level 1's runs.
+const SLICE_BLOCKS: usize = 128;
+
+/// A cohort's key ranges, owned so that any builder thread can build one.
+struct Slices {
+    cohort: Arc<cohorts::Cohort>,
+    spaces: Vec<keyspaces::FlushSpaceOf>,
+    /// Ascending stored keys, each starting the next range.
+    splits: Vec<Vec<u8>>,
+    /// The run length, encoding and block size of flush runs.
+    target: (usize, Encoding, usize),
+    chunks: crate::chunk::ChunkPool,
+    #[cfg(test)]
+    hook: Option<SliceHook>,
+}
+
+impl Slices {
+    fn build(&self, at: usize) -> Vec<SpaceRuns> {
+        #[cfg(test)]
+        let _held = self.hook.as_ref().map(|hook| hook(at));
+        let tables: Vec<&FrozenMemtable> = self.cohort.tables().map(Arc::as_ref).collect();
+        let spaces: Vec<FlushSpace<'_>> = (self.spaces.iter())
+            .map(|(_, prefix, cuts, dictionaries)| FlushSpace {
+                dictionaries: Some(dictionaries),
+                prefix: prefix.as_bytes(),
+                cuts,
+            })
+            .collect();
+        let start = at.checked_sub(1).map_or(&[][..], |i| &self.splits[i]);
+        let range = (start, self.splits.get(at).map(Vec::as_slice));
+        let (target, encoding, block) = self.target;
+        flush_merged(
+            &tables,
+            target,
+            encoding,
+            block,
+            &spaces,
+            range,
+            &self.chunks,
+        )
+    }
+}
+
+/// Up to `slices - 1` ascending stored keys that cut the cohort's input into
+/// about equal parts, from keys spread over each table and weighted by its
+/// input per key.
+fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
+    let mut samples = Vec::new();
+    for table in cohort.tables().filter(|_| slices > 1) {
+        let keys = table.split_keys(16 * slices);
+        let input = table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD;
+        let weight = input / (keys.len() + 1);
+        samples.extend(keys.into_iter().map(|key| (key, weight)));
+    }
+    samples.sort_unstable();
+    let total: usize = samples.iter().map(|(_, weight)| weight).sum();
+    let (mut seen, mut splits) = (0, Vec::<Vec<u8>>::new());
+    for (key, weight) in samples {
+        seen += weight;
+        if splits.len() + 1 < slices
+            && seen * slices >= total * (splits.len() + 1)
+            && splits.last().is_none_or(|last| last.as_slice() < key)
+        {
+            splits.push(key.to_vec());
+        }
+    }
+    splits
 }
 
 impl fmt::Debug for FlushJob<'_> {
