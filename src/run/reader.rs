@@ -489,6 +489,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             + self.backing.data.held_bytes()
             + size_of_val(&self.backing.sample_weight)
             + size_of_val(&self.backing.raw_block_bytes)
+            + size_of_val(&self.backing.cache_id)
     }
 
     /// Returns the number of stored records, counting every version.
@@ -2407,7 +2408,8 @@ impl<B: AsRef<[u8]>> Run<B> {
             footer: FOOTER_LEN,
             physical: self.backing.data.held_bytes()
                 + size_of_val(&self.backing.sample_weight)
-                + size_of_val(&self.backing.raw_block_bytes),
+                + size_of_val(&self.backing.raw_block_bytes)
+                + size_of_val(&self.backing.cache_id),
         }
     }
 }
