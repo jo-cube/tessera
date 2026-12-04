@@ -46,10 +46,13 @@ large write ─▶ private runs ────────────────
   prefixes and publishes into each keyspace's level 0 under `shared.write()`
   without taking partition locks. It builds the cohort in key-range slices on
   the builder pool, cut at keys sampled from the frozen trees' branch levels:
-  at most one slice per builder and each of at least 128 raw-cap blocks
+  each of at least 128 raw-cap blocks
   (8 MiB at the default block size), so a slice's fixed costs (a calibration
   block, a short last block, a short run per keyspace) stay under about 1%.
-  Slices build at once only within the workspace allowance, and their runs
+  Slice boundaries depend on cohort input, independently of builder count;
+  identical logical flushes therefore produce identical blocks and dictionary
+  samples with the same captured dictionary. Slices build at once only within
+  the builder count and workspace allowance, and their runs
   publish together as one level-0 flush, the same records a single build
   writes; quiet-tail flushes cut at level 1 build as one slice. Runs are installed and `dir_version` bumped
   before removing the cohort from visible frozen cohorts; a `ReleaseGuard` marks

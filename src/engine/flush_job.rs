@@ -54,11 +54,11 @@ impl<'e> FlushJob<'e> {
         let min_slice = SLICE_BLOCKS * crate::run::raw_block_cap(engine.target_block_compressed);
         let cut = (self.spaces.iter()).any(|(_, _, cuts, _)| !cuts.at.is_empty());
         let slices = if cut { 1 } else { input / min_slice.max(1) };
-        let splits = split_keys(&cohort, slices.clamp(1, engine.background_threads));
+        let splits = split_keys(&cohort, slices.max(1));
         // Slices build at once only within the workspace allowance.
         let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
         let room = engine.policy.max_workspace_bytes / workspace.max(1);
-        let workers = room.clamp(1, splits.len() + 1);
+        let workers = room.clamp(1, (splits.len() + 1).min(engine.background_threads));
         let mut charge = engine.resources.build(estimate, workspace * workers);
         let target = (
             engine.target_run_len,
@@ -116,8 +116,9 @@ impl<'e> FlushJob<'e> {
 /// The fewest raw-cap blocks of input in a flush slice (8 MiB at the default
 /// block size), so that its fixed costs stay under about 1% of its work: a
 /// builder calibrating on one raw-cap block, a short last block and a short
-/// run per keyspace it crosses. A cohort has at most one slice per builder
-/// thread, and one if a keyspace's flush is cut at level 1's runs.
+/// run per keyspace it crosses. Slice boundaries depend only on the cohort's
+/// input, so builder count changes concurrency without changing block cuts or
+/// dictionary samples. A flush cut at level 1's runs builds as one slice.
 const SLICE_BLOCKS: usize = 128;
 
 /// A cohort's key ranges, owned so that any builder thread can build one.

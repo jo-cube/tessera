@@ -91,23 +91,26 @@ fn expect_all(engine: &Engine) {
 }
 
 #[test]
-fn a_sliced_flush_writes_the_records_of_a_one_slice_flush() {
+fn builder_count_does_not_change_flush_records_or_blocks() {
     let built: Vec<_> = [1, 4]
         .into_iter()
         .map(|threads| {
             let engine = Engine::in_memory(options(threads)).unwrap();
             write(&engine);
-            let contents = contents(&engine.core.begin_flush().unwrap().build());
+            let built = engine.core.begin_flush().unwrap().build();
+            let bytes: Vec<_> = built.runs().map(|r| r.as_bytes().into_owned()).collect();
+            let contents = contents(&built);
             assert_eq!(engine.core.builders.spawns.load(Relaxed), threads);
-            contents
+            (contents, bytes)
         })
         .collect();
-    let (one, sliced) = (&built[0], &built[1]);
+    assert_eq!(built[0].1, built[1].1);
+    let (one, sliced) = (&built[0].0, &built[1].0);
     assert_eq!(one.len(), SPACES.len());
     for (one, sliced) in one.iter().zip(sliced) {
         assert_eq!((one.0, &one.1, one.2), (sliced.0, &sliced.1, sliced.2));
         assert!(one.1.iter().any(|(_, _, value)| value.is_none()));
-        assert_eq!(one.3, 1);
+        assert_eq!(one.3, sliced.3);
     }
     let runs: usize = sliced.iter().map(|space| space.3).sum();
     assert!(runs > SPACES.len(), "{runs} runs: the flush was sliced");
