@@ -156,10 +156,15 @@ impl RunBuilder {
         } else {
             (0, false)
         };
-        // Reserve index room even for an open block cut into singletons.
+        // Reserve index room even if buffered blocks are re-cut into singletons.
+        let buffered_records =
+            self.pending_blocks.last().map_or(0, |&(_, n)| n as usize) + self.block.len();
+        let buffered_keys = self
+            .pending_key_bytes
+            .saturating_add(buffered_records.saturating_mul(2));
         if !index_has_room(
-            self.table.len() / TABLE_ENTRY_LEN + self.block.len(),
-            self.keys.len().saturating_add(self.pending_key_bytes),
+            self.table.len() / TABLE_ENTRY_LEN + buffered_records,
+            self.keys.len().saturating_add(buffered_keys),
         ) {
             return Err(BuildError::RunFull);
         }
@@ -182,8 +187,8 @@ impl RunBuilder {
                 .len()
                 .saturating_add(self.block.encoded_len())
                 .saturating_add(projection.single),
-            self.pending_blocks.len() + self.block.len() + 1,
-            self.pending_key_bytes.saturating_add(key.len()),
+            buffered_records + 1,
+            buffered_keys.saturating_add(key.len() + 2),
         ) {
             return Err(BuildError::RunFull);
         }
@@ -629,7 +634,6 @@ impl RunBuilder {
             u32::try_from(self.block.sealed().len()).expect("bounded segment"),
             u32::try_from(records).expect("bounded segment"),
         ));
-        self.pending_key_bytes = 0;
     }
     fn cut_segment(&mut self) {
         self.finish_block();
@@ -652,6 +656,7 @@ impl RunBuilder {
         }
         self.block.clear_sealed();
         self.pending_blocks.clear();
+        self.pending_key_bytes = 0;
         self.block.trim_empty(2 * (self.segment_len + self.raw_cap));
     }
     /// Compresses the pending bytes of block `number` into its frame and
@@ -808,6 +813,37 @@ mod tests {
     fn extreme_counts_are_rejected_without_overflow() {
         assert!(!index_has_room(usize::MAX, 0));
         assert!(!index_has_room(0, usize::MAX));
+    }
+
+    #[test]
+    fn buffered_records_and_keys_count_toward_run_room_bounds() {
+        let mut builder = RunBuilder::new(Codec::Zstd);
+        let value = vec![b'a'; 200];
+        for i in 0..350u32 {
+            let mut key = vec![b'k'; 96];
+            key.extend_from_slice(&i.to_be_bytes());
+            builder.add(&key, 0, Value::Bytes(&value)).unwrap();
+        }
+        assert!(
+            !builder.pending_blocks.is_empty(),
+            "first block must be sealed inside the buffered segment"
+        );
+        let raw = builder.block.sealed().len() + builder.block.encoded_len() + 400;
+        // Leave room for the raw bytes and open block, but not for all buffered
+        // records and key bytes if re-cut into smaller blocks.
+        let sealed_records = builder.pending_blocks.last().unwrap().1 as usize;
+        let headroom = raw * 2
+            + (builder.block.len() + 2) * (frame::HEADER_LEN + TABLE_ENTRY_LEN + 2 + 128)
+            + 2 * MAX_KEY_LEN
+            + FOOTER_LEN
+            + sealed_records * 50;
+        builder.storage.frames_len = LIMIT - headroom - builder.table.len() - builder.keys.len();
+        let mut next = vec![b'k'; 96];
+        next.extend_from_slice(&350u32.to_be_bytes());
+        assert_eq!(
+            builder.add(&next, 0, Value::Bytes(&value)),
+            Err(BuildError::RunFull)
+        );
     }
 
     /// Record sets covering prefix sharing, tombstones, versions, oversized
