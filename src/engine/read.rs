@@ -378,10 +378,11 @@ enum Source<'a> {
 /// idle buffers. Decoding storage, contexts and result vectors are reused
 /// without allocation. Values borrow it until its next call. `Send`, not
 /// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
-/// Point lookups memoize the two most recently decoded candidate blocks in
+/// Point lookups memoize up to two decoded candidate blocks in
 /// their existing buffers, using immutable run identities without owning runs.
-/// At most 128 KiB of ordinary decoded point blocks is retained in an idle set;
-/// oversized single-record buffers are released when the reader is dropped.
+/// Memoized block contents total at most 128 KiB per idle set. Scratch capacity
+/// is reused up to 1 MiB per buffer; larger single-record buffers are released
+/// when the reader is dropped.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}

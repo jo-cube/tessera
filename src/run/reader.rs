@@ -1153,7 +1153,6 @@ impl LookupWorkspace {
 
     /// Releases decoding buffers larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
-        let bytes = bytes.min(super::RAW_BLOCK_CAP);
         for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
             if buffer.capacity() > bytes {
                 *buffer = Vec::new();

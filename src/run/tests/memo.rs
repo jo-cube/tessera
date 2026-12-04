@@ -64,6 +64,14 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
         .get(oversized.view(), &0u32.to_be_bytes(), 0)
         .unwrap();
     assert!(workspace.memo[0].is_none());
+    let capacity = workspace.buffers[0].capacity();
+    workspace.trim(1 << 20);
+    assert_eq!(workspace.buffers[0].capacity(), capacity);
+    assert!(workspace.memo[0].is_none());
+    let oversized = run(&vec![4; (1 << 20) + 1], 1);
+    workspace
+        .get(oversized.view(), &0u32.to_be_bytes(), 0)
+        .unwrap();
     workspace.trim(1 << 20);
     assert_eq!(workspace.buffers[0].capacity(), 0);
     assert!(workspace.memo[0].is_none());
