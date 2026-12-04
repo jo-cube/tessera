@@ -168,11 +168,10 @@ from sorted records with bounded raw buffering.
   first, compaction tasks submitted later wait behind it, and a coordinator
   builds its own tasks when no thread is free. Its own length is bounded work
   (the sample below), not bytes ingested. The worker waits for the attempt,
-  so that its next step encodes with what it adopts, only while nothing is
-  due (until new work arrives) or level 0 holds fewer flushes than the
-  compaction trigger (until a flush brings it there, well before the stop);
-  so training never holds up a flush. A pass does not finish with an attempt
-  in flight. Sampling and training run outside catalog locks;
+  so that its next step encodes with what it adopts, until it ends or waiting
+  would hold up writers: level 0 reaches the compaction trigger, well before
+  the stop, or a writer waits for memory. So training never holds up a flush.
+  A pass does not finish with an attempt in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
   256 KiB stored. A bounded, evenly distributed sample contains at most

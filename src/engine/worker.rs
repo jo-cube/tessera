@@ -455,16 +455,12 @@ fn pass<'a>(
         let result = core.compact_when(options, &mut workspace, quiet);
         drop(workspace);
         let Some(report) = result? else {
-            // Nothing is due: wait for the attempt in flight, or claim one.
-            let Some(batch) = training.take().or_else(|| start_training(core, signal)) else {
-                break;
-            };
-            if !signal.await_training(|progress| progress.requested != progress.started) {
-                *training = Some(batch);
-                break;
+            // Nothing is due: claim an attempt if none is in flight, and wait.
+            if training.is_none() {
+                *training = start_training(core, signal);
             }
-            if let Some(trained) = batch.next() {
-                trained?;
+            if training.is_none() || !finish_training(core, signal, options, training)? {
+                break;
             }
             continue;
         };
@@ -483,20 +479,36 @@ fn pass<'a>(
             if training.is_none() {
                 *training = start_training(core, signal);
             }
-            // Until level 0 reaches the compaction trigger, wait for the
-            // attempt, so that the next step encodes with what it adopts.
-            let trigger = options.max_overlap.min(core.level0_stop());
-            let level0 = || core.gates.level0_flushes.load(Ordering::Acquire);
-            if let Some(batch) = training.as_ref()
-                && signal.await_training(|_| level0() >= trigger)
-            {
-                let trained = batch.next();
-                *training = None;
-                trained.transpose()?;
-            }
+            finish_training(core, signal, options, training)?;
         }
     }
     Ok(())
+}
+
+/// Waits for the attempt in flight, if any, so that the next step encodes
+/// with what it adopts, unless waiting would hold up writers: level 0 at the
+/// compaction trigger, well before the stop, or a writer waiting for memory.
+/// Returns whether no attempt is left in flight.
+fn finish_training(
+    core: &Core,
+    signal: &Signal,
+    options: CompactionPolicy,
+    training: &mut Option<Training<'_>>,
+) -> Result<bool, CompactionError> {
+    let Some(batch) = training.as_ref() else {
+        return Ok(true);
+    };
+    let trigger = options.max_overlap.min(core.level0_stop());
+    let urgent = |_: &Progress| {
+        core.gates.level0_flushes.load(Ordering::Acquire) >= trigger
+            || core.reclaim.load(Ordering::SeqCst)
+    };
+    if !signal.await_training(urgent) {
+        return Ok(false);
+    }
+    let trained = batch.next();
+    *training = None;
+    trained.transpose().map(|_| true)
 }
 
 /// A dictionary training attempt on the builder pool; one at a time.
@@ -506,7 +518,7 @@ type Training<'a> = Batch<'a, Result<(), CompactionError>>;
 /// the builder pool in the compaction queue: flush tasks go first, and
 /// compaction tasks submitted later wait behind it. A coordinator builds its
 /// own tasks when no thread is free, so no job waits for it; the worker waits
-/// for it only while nothing is due or level 0 is below the trigger.
+/// for it only while that holds up no writer (see [`finish_training`]).
 fn start_training<'a>(core: &'a Arc<Core>, signal: &Arc<Signal>) -> Option<Training<'a>> {
     let job = core.claim_training()?;
     signal.lock().training = true;
