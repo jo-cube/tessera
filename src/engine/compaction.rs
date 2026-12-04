@@ -204,7 +204,7 @@ pub(super) struct CompactionJob<'e> {
     pub(super) source_count: usize,
     /// Whether settled destination blocks may be copied forward: overlapping
     /// level-0 merges always do, and disjoint adjacent-bottom merges do once
-    /// an absorbed bottom run fills at least one dictionary segment.
+    /// an absorbed bottom run reaches the minimum copy-forward size.
     pub(super) copy_forward_dests: bool,
     /// Whether it is a step of a tail cascade.
     #[cfg(any(test, feature = "diagnostics"))]
@@ -295,9 +295,8 @@ impl<'e> CompactionJob<'e> {
 
     /// Whether the merge copies settled bottom blocks forward: it merges
     /// level 0 into overlapping bottom runs or into absorbed adjacent bottom
-    /// runs holding at least one dictionary segment. Smaller disjoint merges
-    /// re-pack segments together so small flushes do not accumulate per-flush
-    /// dictionaries.
+    /// runs large enough to preserve their existing frames. Smaller disjoint
+    /// merges re-pack blocks together instead of carrying tiny runs forward.
     pub(super) fn copy_forward(&self) -> bool {
         #[cfg(test)]
         if !self

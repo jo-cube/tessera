@@ -245,10 +245,11 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// How new runs store their blocks. Zstandard uses a 16 KiB raw-content
-/// dictionary per roughly 4 MiB segment, with independently decoded blocks
-/// sized to [`Options::block_size`]. Every decode loads the dictionary by
-/// reference into the reader's context.
+/// How new runs store their blocks. Zstandard trains a shared dictionary per
+/// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
+/// enough data accumulates, with independently decoded blocks sized to
+/// [`Options::block_size`]. Every decode borrows the run's shared prepared
+/// decompression tables without copying them into the reader's context.
 ///
 /// Every block records how it is stored, so an engine reads runs built with
 /// any setting. A change applies to newly encoded blocks: blocks that
@@ -256,7 +257,8 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
-    /// Zstandard level 3, with segment dictionaries and adaptive blocks.
+    /// Zstandard level 3, with per-keyspace trained dictionaries and adaptive
+    /// blocks.
     #[default]
     Zstd,
     /// Raw 16 KiB blocks, read in place.

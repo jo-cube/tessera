@@ -30,8 +30,8 @@ part of the public API.
 
 ### Checkpoint format
 
-Tessera 0.4 writes **run format version 2** and **version 1** `MANIFEST` and
-`CURRENT` files (layout in
+Tessera 0.4 writes **run format version 4**, **version 2** `MANIFEST`,
+**version 1** dictionary files and **version 1** `CURRENT` files (layout in
 [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
 No cross-version checkpoint compatibility is promised before 1.0.
 

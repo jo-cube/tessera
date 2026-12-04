@@ -10,12 +10,13 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
 - **Compressed runs:** almost all settled memory is Zstandard blocks targeting
   `block_size` stored bytes (default 1 KiB), with raw length adapting up to
   64 × `block_size`. Memory tracks compressed size rather than raw size.
-- **Dictionaries:** each segment samples a raw dictionary (up to 16 KiB) from
-  its first 4 MiB of raw records so small blocks compress shared strings well.
-  Compressible segments keep streaming against that dictionary until stored
-  frames reach 16× dictionary length, raw bytes reach 32 MiB, or a 64 KiB check
-  window drifts enough to erode dictionary savings. Incompressible segments
-  close after their 4 MiB prefix and store near raw size.
+- **Dictionaries:** each keyspace trains a shared Zstandard dictionary
+  (16–256 KiB, kept within one sixteenth of stored bytes) in the background
+  once stored runs reach 256 KiB and held-out blocks confirm a net saving.
+  Runs capture the active immutable dictionary and share its prepared tables;
+  growth or compression drift retrains a new generation without rewriting
+  existing runs, and retired dictionaries free once their last run and snapshot
+  drop. Incompressible keyspaces keep no dictionary.
 - **Indexes and filters:** a sparse prefix-compressed index holds each block's
   last key. Blocked Bloom filters (10 bits per key, 512-bit blocks) exist only
   above the bottom level, which holds most keys.
@@ -56,10 +57,10 @@ For what `Stats::memory_used` counts and what sits outside it, see
   broadly updates scatter across keys.
 - **Bottom-level erasure and copy-forward:** once no older run can hold a key,
   its sequence is erased. Settled blocks (all sequences 0, no tombstones)
-  untouched by newer keys are copied verbatim after a CRC check without
-  decompression or recompression, and segments with at least half their blocks
-  copied keep their dictionary. Clustered updates leave untouched bottom ranges
-  alone; uniform random updates recompress most blocks.
+  untouched by newer keys whose dictionary matches the output run are copied
+  verbatim after a CRC check without decompression or recompression. Clustered
+  updates leave untouched bottom ranges alone; uniform random updates
+  recompress most blocks.
 - **Large sorted writes:** batches charged at least `memtable_size / 2` with
   ascending keys (or any batch over `memtable_size`) build runs directly
   outside partition locks, skipping the memtable and first flush.

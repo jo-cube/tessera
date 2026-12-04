@@ -5,8 +5,9 @@
 //! structural snapshot at that rotation's sequence ceiling. Later writes and
 //! compactions proceed while files are written, outside the state lock.
 //!
-//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 3), followed
-//! by little-endian Bloom words and their CRC-32. The manifest records both
+//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
+//! by little-endian Bloom words and their CRC-32; `dicts/<16-hex-digit DictionaryId>`
+//! holds each referenced trained dictionary (format 1) with its CRC-32. The manifest records both
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership, then
 //! checks copies across runs, without rebuilding filters.

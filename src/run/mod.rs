@@ -70,9 +70,9 @@
 //! Each separator is at least its block maximum and below the next first key,
 //! except when a version chain crosses the boundary. The final key is the exact
 //! run maximum. Every sixteenth key and the final key have zero shared prefix. Shared lengths
-//! refer to the previous key and are capped at 65,535. The index CRC covers all
-//! table entries and key bytes. It is verified during full validation, while
-//! trusted reads check the entries they touch. Runs must fit in `u32::MAX` bytes.
+//! refer to the previous key and are capped at 65,535. The index CRC is
+//! verified during full validation, while trusted reads check the entries they
+//! touch. Runs must fit in `u32::MAX` bytes.
 //!
 //! Validation checks all regions, checksums, record ordering, index keys,
 //! the minimum key and record count. Empty runs contain only the footer.

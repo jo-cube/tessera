@@ -253,7 +253,7 @@ rename over `CURRENT`, sync parent; then GC files outside the union of the new
 and previous manifests. Recovery reads only `CURRENT` and validates every frame,
 dictionary, record, filter and cross-run copy before starting workers.
 
-Run format 3, manifest format 2, dictionary file format 1 and CURRENT format 1
+Run format 4, manifest format 2, dictionary file format 1 and CURRENT format 1
 are accepted; older run and manifest formats are rejected. Dictionary files
 contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
 trailing CRC-32. Recovery validates them before any run. The manifest lists
