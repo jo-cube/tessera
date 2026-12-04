@@ -208,3 +208,32 @@ fn rejected_stationary_data_waits_for_growth_or_a_ratio_change() {
         "a byte cooldown alone cannot justify training unchanged data again"
     );
 }
+
+#[test]
+fn recovery_preserves_growth_retraining_when_data_outgrows_active_dictionary() {
+    let scratch = Scratch::new("dictionary-recovery-growth");
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("data").unwrap();
+    fill(&engine, &space, 1, false);
+    assert!(engine.core.train_dictionary().unwrap());
+    let active = context_of(&engine, &space)
+        .active()
+        .expect("initial dictionary");
+    // Grow stored bytes past 2 * DICTIONARY_MULTIPLE * active.len() before checkpointing.
+    let target_bytes = active
+        .bytes
+        .len()
+        .max(crate::run::MIN_DICTIONARY)
+        .saturating_mul(2 * crate::run::DICTIONARY_MULTIPLE);
+    let mut seed = 10u32;
+    while engine.core.read_shared().keyspaces[&space.id()].run_bytes < target_bytes {
+        fill(&engine, &space, seed, false);
+        seed += 1;
+    }
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let reopened = Engine::open(&scratch.0, manual()).unwrap();
+    assert!(
+        reopened.core.train_dictionary().unwrap(),
+        "recovery must not set target from current stored bytes and block growth retraining"
+    );
+}

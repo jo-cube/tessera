@@ -136,16 +136,20 @@ impl Loaded {
                     options.level_ratio,
                     SessionRule::Unset,
                 );
-                space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
+                let active_target = keyspace
+                    .active_dictionary
+                    .as_ref()
+                    .map_or(0, |d| d.bytes.len());
+                {
+                    let mut dict = space.dictionaries.state.lock().unwrap();
+                    dict.active = keyspace.active_dictionary;
+                    dict.target = active_target;
+                }
                 space.runs = keyspace
                     .runs
                     .iter()
                     .map(|(_, _, run)| Arc::clone(run))
                     .collect();
-                space.dictionaries.state.lock().unwrap().target =
-                    (space.runs.iter().map(|r| r.run.stored_len()).sum::<usize>()
-                        / crate::run::DICTIONARY_MULTIPLE)
-                        .clamp(crate::run::MIN_DICTIONARY, crate::run::MAX_DICTIONARY);
                 space.levels =
                     Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
                 space.directory = keyspace.directory;
