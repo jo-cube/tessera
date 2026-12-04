@@ -424,6 +424,9 @@ fn decode_keyspaces(
     next: u32,
     runs: usize,
 ) -> Result<Vec<KeyspaceEntry>, Damage> {
+    if count > table.len() / KEYSPACE_ENTRY_LEN {
+        return Err(Damage::Keyspaces);
+    }
     let mut keyspaces: Vec<KeyspaceEntry> = Vec::with_capacity(count);
     let mut names = HashSet::with_capacity(count);
     let mut at = 0;
@@ -443,6 +446,9 @@ fn decode_keyspaces(
         let name = table.get(at..at + len).ok_or(Damage::Keyspaces)?;
         at += len;
         let name = std::str::from_utf8(name).map_err(|_| Damage::Keyspaces)?;
+        if dictionary_count > (table.len() - at) / 16 {
+            return Err(Damage::Order);
+        }
         let mut dictionaries = Vec::with_capacity(dictionary_count);
         for _ in 0..dictionary_count {
             let entry = table.get(at..at + 16).ok_or(Damage::Order)?;
@@ -491,4 +497,24 @@ fn decode_keyspaces(
         return Err(Damage::Keyspaces);
     }
     Ok(keyspaces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyspace_table_bounds_dictionary_allocation_by_remaining_bytes() {
+        let mut table = Vec::with_capacity(KEYSPACE_ENTRY_LEN + 4);
+        table.extend_from_slice(&0u32.to_le_bytes()); // id
+        table.extend_from_slice(&1u32.to_le_bytes()); // depth
+        table.extend_from_slice(&0u64.to_le_bytes()); // active_dictionary
+        table.extend_from_slice(&u32::MAX.to_le_bytes()); // dictionary_count
+        table.push(4); // name len
+        table.extend_from_slice(b"test");
+        assert_eq!(
+            decode_keyspaces(&table, 1, 1, u32::MAX as usize),
+            Err(Damage::Order)
+        );
+    }
 }
