@@ -266,7 +266,7 @@ fn checkpoints_recover_under_any_compression() {
             // The newer run decides overwritten and deleted keys alone: the
             // recovered run holding the older version is not decoded.
             for (key, expected) in [(4u32, newer.get(&4u32.to_be_bytes()[..])), (2, None)] {
-                let mut reader = recovered.reader();
+                let mut reader = recovered.reader().unpooled();
                 let found = reader.get(&recovered.ks(), &key.to_be_bytes()).unwrap();
                 assert_eq!(
                     found.map(<[u8]>::to_vec).as_ref(),
@@ -973,7 +973,12 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         let mut reader = engine.reader();
         assert_eq!(reader.get(&ks, b"c").unwrap().unwrap(), b"new");
         assert!(reader.get(&ks, b"b").unwrap().is_none());
-        assert_eq!(reader.counters().blocks_loaded, 2);
+        let loads = if compression == Compression::Uncompressed {
+            2
+        } else {
+            1
+        };
+        assert_eq!(reader.counters().blocks_loaded, loads);
         assert!(reader.counters().decoded_bytes > 0);
         drop(reader);
         engine.checkpoint_to(&dir.0).unwrap();

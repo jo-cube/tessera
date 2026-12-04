@@ -177,7 +177,6 @@ pub const fn raw_block_cap(block_size: usize) -> usize {
     RAW_CAP_MULTIPLE * size
 }
 /// Raw cap at the default stored target.
-#[cfg(any(test, feature = "diagnostics"))]
 pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
 
 /// The largest input per output run accepted when flushing or compacting. It

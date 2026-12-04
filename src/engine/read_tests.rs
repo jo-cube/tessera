@@ -109,3 +109,61 @@ fn moving_a_reader_returns_buffers_to_its_destination_thread() {
             .unwrap();
     });
 }
+
+#[test]
+fn point_memo_does_not_keep_compacted_runs_alive() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    for round in 0..3u8 {
+        for i in 0..64u32 {
+            ks.put(&i.to_be_bytes(), &[round; 1024]).unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    let retired: Vec<_> = engine
+        .core
+        .read_shared()
+        .only()
+        .runs
+        .iter()
+        .map(|r| r.run.retirement())
+        .collect();
+    let mut reader = engine.reader();
+    let key = 0u32.to_be_bytes();
+    assert_eq!(reader.get(&ks, &key).unwrap(), Some(&[2; 1024][..]));
+    let loaded = reader.counters().blocks_loaded;
+    reader.get(&ks, &key).unwrap();
+    assert_eq!(reader.counters().blocks_loaded, loaded);
+    let mut workspace = MergeWorkspace::new();
+    while engine.compact(&mut workspace).unwrap().is_some() {}
+    assert!(retired.iter().all(|run| run.upgrade().is_none()));
+    assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+    assert_eq!(reader.get(&ks, &key).unwrap(), Some(&[2; 1024][..]));
+    assert_eq!(reader.counters().blocks_loaded, loaded + 1);
+}
+
+#[test]
+fn snapshot_and_latest_memos_preserve_visibility_when_interleaved() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    ks.put(b"key", &[1; 1024]).unwrap();
+    engine.flush().unwrap();
+    let snapshot = engine.snapshot();
+    let mut old = snapshot.reader();
+    assert_eq!(old.get(&ks, b"key").unwrap(), Some(&[1; 1024][..]));
+    ks.put(b"key", &[2; 1024]).unwrap();
+    engine.flush().unwrap();
+    for _ in 0..3 {
+        assert_eq!(ks.get(b"key").unwrap().as_deref(), Some(&[2; 1024][..]));
+        assert_eq!(old.get(&ks, b"key").unwrap(), Some(&[1; 1024][..]));
+        drop(snapshot.reader());
+    }
+    drop(old);
+    let mut latest = engine.reader();
+    assert_eq!(latest.get(&ks, b"key").unwrap(), Some(&[2; 1024][..]));
+    drop(latest);
+    assert_eq!(
+        snapshot.reader().get(&ks, b"key").unwrap(),
+        Some(&[1; 1024][..])
+    );
+}

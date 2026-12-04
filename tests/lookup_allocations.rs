@@ -1,5 +1,5 @@
 //! Point lookups allocate nothing on the Rust heap once their reader is
-//! warm, and a present key decodes exactly one block once runs are
+//! warm, and a present key decodes at most one block once runs are
 //! consolidated, compressed and uncompressed.
 //!
 //! Zstandard's own allocations go through `malloc` and are not visible here:
@@ -102,7 +102,7 @@ fn consolidated(compression: Compression) -> (Engine, Keyspace) {
 }
 
 #[test]
-fn warm_lookups_allocate_nothing_and_decode_one_block() {
+fn warm_lookups_allocate_nothing_and_decode_at_most_one_block() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let (engine, ks) = consolidated(compression);
         assert_eq!(engine.engine_stats().max_overlap, 1);
@@ -134,11 +134,20 @@ fn warm_lookups_allocate_nothing_and_decode_one_block() {
                 assert_eq!(found, Some(expected));
             }
             assert_eq!(allocations, 0, "{compression:?}, latest {latest}");
-            assert_eq!(
-                reader.counters().blocks_loaded - blocks_before,
-                4_000,
+            assert!(
+                (1..=4_000).contains(&(reader.counters().blocks_loaded - blocks_before)),
                 "{compression:?}, latest {latest}"
             );
+            reader.get(&ks, &key(0)).unwrap();
+            let before = ALLOCATIONS.load(Ordering::Relaxed);
+            let decoded = reader.counters().decoded_bytes;
+            for _ in 0..100 {
+                std::hint::black_box(reader.get(&ks, &key(0)).unwrap());
+            }
+            assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
+            if compression == Compression::Zstd {
+                assert_eq!(reader.counters().decoded_bytes, decoded);
+            }
             let keys: Vec<_> = (0..100).map(|i| key(i * 31)).collect();
             for _ in 0..2 {
                 std::hint::black_box(&*reader.multi_get(&ks, &keys).unwrap());

@@ -2701,11 +2701,11 @@ mod tests {
     /// path that reaches the runs.
     fn read_counting(engine: &Engine, key: &[u8]) -> [(Option<Vec<u8>>, u64); 2] {
         let ks = engine.ks();
-        let mut reader = engine.reader();
+        let mut reader = engine.reader().unpooled();
         let got = reader.get(&ks, key).unwrap().map(<[u8]>::to_vec);
         let latest = (got, reader.counters().blocks_loaded);
         let snapshot = engine.snapshot();
-        let mut reader = snapshot.reader();
+        let mut reader = snapshot.reader().unpooled();
         let got = reader.get(&ks, key).unwrap().map(<[u8]>::to_vec);
         [latest, (got, reader.counters().blocks_loaded)]
     }

@@ -378,6 +378,10 @@ enum Source<'a> {
 /// idle buffers. Decoding storage, contexts and result vectors are reused
 /// without allocation. Values borrow it until its next call. `Send`, not
 /// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
+/// Point lookups memoize the two most recently decoded candidate blocks in
+/// their existing buffers, using immutable run identities without owning runs.
+/// At most 128 KiB of ordinary decoded point blocks is retained in an idle set;
+/// oversized single-record buffers are released when the reader is dropped.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}
@@ -796,9 +800,10 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks loaded, each a decompression for a compressed run.
+    /// Run blocks loaded, each a decompression for a compressed run. Memo hits
+    /// do not load a block.
     pub blocks_loaded: u64,
-    /// Raw bytes in the blocks loaded, including misses.
+    /// Raw bytes in the blocks loaded, including misses and excluding memo hits.
     pub decoded_bytes: u64,
     /// Bloom-filter probes by point reads, including probes that rule a run
     /// out. Scans and multi-gets are excluded.

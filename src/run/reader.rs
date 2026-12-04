@@ -26,6 +26,10 @@ use super::{
 };
 use crate::chunk::ChunkPool;
 
+#[cfg(test)]
+#[path = "tests/memo.rs"]
+mod memo_tests;
+
 /// One block decoded by a reader lookup, multi-get or scan.
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +141,7 @@ pub struct Run<B> {
 
 #[derive(Debug)]
 struct RunBacking<B> {
+    cache_id: u64,
     dictionary: Option<Arc<SharedDictionary>>,
     data: RunData<B>,
     /// Pre-parsed region boundaries from the validated footer so `Run::view()`
@@ -201,6 +206,7 @@ impl RunLayout {
         };
         let (table, keys) = index.split_at(self.table_len);
         RunView {
+            cache_id: 0,
             dictionary_id: self.dictionary_id,
             dictionary: None,
             frames,
@@ -266,6 +272,14 @@ fn subslice(outer: &[u8], inner: &[u8]) -> Option<Range<usize>> {
 
 const VALIDATED: &str = "run bytes were validated or built by this crate";
 
+/// Never reused, even after the backing is freed or in a different engine.
+fn next_cache_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("run identity space exhausted")
+}
+
 impl<B: AsRef<[u8]>> Run<B> {
     /// Validates `data` in full and wraps it.
     ///
@@ -282,6 +296,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         Ok(Self {
             backing: Arc::new(RunBacking {
+                cache_id: next_cache_id(),
                 data,
                 dictionary: None,
                 layout,
@@ -316,6 +331,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         Self {
             backing: Arc::new(RunBacking {
+                cache_id: next_cache_id(),
                 data,
                 dictionary,
                 layout,
@@ -439,6 +455,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         }
         Run {
             backing: Arc::new(RunBacking {
+                cache_id: next_cache_id(),
                 data,
                 dictionary: self.backing.dictionary.clone(),
                 layout: self.backing.layout,
@@ -565,6 +582,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Returns a view with this run's effective sequences.
     pub fn view(&self) -> RunView<'_> {
         RunView {
+            cache_id: self.backing.cache_id,
             dictionary: self.backing.dictionary.as_deref(),
             seq_override: self.seq_override,
             restart_heads: Some(&self.backing.restart_heads),
@@ -1042,6 +1060,9 @@ impl fmt::Debug for ReadWorkspace {
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
     buffers: [Vec<u8>; 2],
+    /// The common point get loads one block; the second buffer preserves a
+    /// winner while checking another run. Neither entry owns its source.
+    memo: [Option<(u64, usize)>; 2],
     decompressor: Decompressor,
     blocks_loaded: u64,
     decoded_bytes: u64,
@@ -1109,6 +1130,7 @@ impl LookupWorkspace {
         let found = view.find_located(
             target,
             scratch,
+            &mut self.memo[buffer],
             &mut self.decompressor,
             &mut self.blocks_loaded,
             &mut self.decoded_bytes,
@@ -1130,9 +1152,11 @@ impl LookupWorkspace {
 
     /// Releases decoding buffers larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
-        for buffer in &mut self.buffers {
+        let bytes = bytes.min(super::RAW_BLOCK_CAP);
+        for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
             if buffer.capacity() > bytes {
                 *buffer = Vec::new();
+                *memo = None;
             }
         }
     }
@@ -1539,6 +1563,8 @@ impl<'a> RunCursor<'a> {
 /// Views borrow the run's immutable prepared dictionary for each decode.
 #[derive(Clone, Copy, Debug)]
 pub struct RunView<'a> {
+    /// Zero for borrowed validation views, which cannot populate a memo.
+    cache_id: u64,
     pub(crate) dictionary_id: u64,
     pub(crate) dictionary: Option<&'a SharedDictionary>,
     frames: Region<'a>,
@@ -1609,6 +1635,7 @@ impl<'a> RunView<'a> {
             .and_then(|n| keys.get(..n))
             .ok_or(invalid)?;
         let view = Self {
+            cache_id: 0,
             dictionary_id,
             dictionary: None,
             frames,
@@ -1848,6 +1875,7 @@ impl<'a> RunView<'a> {
         let Some((seq, located)) = self.find_located(
             target,
             scratch,
+            &mut None,
             decompressor,
             blocks_loaded,
             decoded_bytes,
@@ -1917,10 +1945,12 @@ impl<'a> RunView<'a> {
     /// Point lookup returning a value located directly in the run (for
     /// uncompressed frames) or at an offset inside `scratch` (for compressed
     /// frames), without scanning physical pieces.
+    #[allow(clippy::too_many_arguments)]
     fn find_located(
         self,
         target: &[u8],
         scratch: &mut Vec<u8>,
+        memo: &mut Option<(u64, usize)>,
         decompressor: &mut Decompressor,
         blocks_loaded: &mut u64,
         decoded_bytes: &mut u64,
@@ -1933,16 +1963,22 @@ impl<'a> RunView<'a> {
             return Ok(None);
         };
         let frame = self.frame(block)?;
-        *blocks_loaded += 1;
-        *decoded_bytes += frame.decoded_len as u64;
-        #[cfg(feature = "diagnostics")]
-        observer::record(
-            self.storage_id,
-            block,
-            frame.decoded_len,
-            frame.stored.len(),
-            frame.codec != Codec::None,
-        );
+        let identity = (self.cache_id, block);
+        let hit = self.cache_id != 0 && *memo == Some(identity);
+        if !hit {
+            // A failed decode must never leave an identity for overwritten bytes.
+            *memo = None;
+            *blocks_loaded += 1;
+            *decoded_bytes += frame.decoded_len as u64;
+            #[cfg(feature = "diagnostics")]
+            observer::record(
+                self.storage_id,
+                block,
+                frame.decoded_len,
+                frame.stored.len(),
+                frame.codec != Codec::None,
+            );
+        }
         if frame.codec == Codec::None {
             let version = BlockView::open(frame.stored)
                 .and_then(|view| view.get(target))
@@ -1956,11 +1992,18 @@ impl<'a> RunView<'a> {
                 (version.seq, located)
             }));
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            *crc_bytes += 8 + frame.stored.len() as u64;
-        }
-        let bytes = decode(&frame, scratch, decompressor)?;
+        let bytes = if hit {
+            &scratch[..frame.decoded_len]
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                *crc_bytes += 8 + frame.stored.len() as u64;
+            }
+            let bytes = decode(&frame, scratch, decompressor)?;
+            *memo = (self.cache_id != 0 && frame.decoded_len <= super::RAW_BLOCK_CAP)
+                .then_some(identity);
+            bytes
+        };
         let version = BlockView::open(bytes)
             .and_then(|view| view.get(target))
             .map_err(|error| frame.block_error(error))?;

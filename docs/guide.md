@@ -215,9 +215,10 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
-Reader buffers (up to 1 MiB retained per buffer in an engine pool of 2 per
-CPU), queued write-combiner copies (up to 1 MiB per waiting writer), allocator overhead
-and native Zstandard contexts sit outside the budget. On Linux with glibc,
+Reader buffers, queued write-combiner copies (up to 1 MiB per waiting writer),
+allocator overhead and native Zstandard contexts sit outside the budget.
+See [reader buffers](../ARCHITECTURE.md#reads-and-record-cache) for retained
+capacity and ownership. On Linux with glibc,
 freed buffers may remain resident; see
 [Linux resident memory](performance.md#linux-resident-memory).
 

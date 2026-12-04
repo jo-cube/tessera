@@ -213,6 +213,13 @@ from sorted records with bounded raw buffering.
   returning buffers touches only that thread's slot after first registration.
   Engine drop clears registered idle slots; thread exit frees its slots. Weak
   lifetime tokens distinguish engines without keeping their state alive.
+  The two point-lookup buffers also memoize decoded blocks by a never-reused
+  process-wide backing identity and block index. Hits skip decompression and
+  checksum work while preserving run search order and sequence overrides.
+  They own bytes, never runs. Ordinary retained point blocks total at most
+  128 KiB per idle thread/engine set, already included in workspace capacity;
+  oversized single-record buffers are trimmed on return. Scan and multi-get
+  workspaces keep their existing decode behavior and accounting.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
