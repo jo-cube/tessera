@@ -10,12 +10,12 @@
 //! probes the partition's memtables under its shared lock and decodes runs
 //! outside every lock. Writers have priority over new readers on a partition.
 //!
-//! Writers rotate full memtables and a dedicated worker builds runs outside
-//! the locks; at most two frozen tables await flush. Level 0 holds
-//! overlapping flushes; deeper levels have disjoint key ranges, with dynamic
-//! targets from [`Options::level_ratio`]. Every publication of runs also
-//! publishes a directory that groups them into the fewest key-disjoint
-//! groups, which point lookups and scans read.
+//! Writers rotate full memtables; a flush worker and a compaction worker
+//! choose and publish work, built outside the locks in key ranges on a pool
+//! of `background_threads` builders. At most two frozen tables await flush.
+//! Level 0 holds overlapping flushes; deeper levels have disjoint key ranges,
+//! with targets from [`Options::level_ratio`]. Each publication of runs also
+//! publishes a directory grouping them into the fewest key-disjoint groups.
 
 mod batch;
 mod builders;

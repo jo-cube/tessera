@@ -253,10 +253,11 @@ miss.
   lifetime (use a second reader on the same snapshot to look up keys while
   scanning).
 - No public call holds an internal lock after returning.
-- Each engine runs one flush worker and one compaction worker (which fans out
-  across `background_threads` for pieces). `Engine::close` or dropping the last
-  `Engine` and `Keyspace` handle joins both workers and releases `LOCK` without
-  writing to disk. After `close`, writes, latest-state reads (including every
+- Each engine runs one flush worker and one compaction worker, which build
+  flush slices and compaction pieces on a pool of `background_threads` builder
+  threads. `Engine::close` or dropping the last `Engine` and `Keyspace` handle
+  joins both workers, then the pool, and releases `LOCK` without writing to
+  disk. After `close`, writes, latest-state reads (including every
   step of a scan), keyspace changes and checkpoints fail with `Stopped`.
   `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
   `keyspaces` and `metadata` keep answering with the state at close.

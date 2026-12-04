@@ -44,7 +44,14 @@ large write ─▶ private runs ────────────────
   dedicated flush worker merges the oldest cohort outside partition locks,
   splits output by keyspace and `TARGET_RUN_LEN` (64 MiB), strips keyspace
   prefixes and publishes into each keyspace's level 0 under `shared.write()`
-  without taking partition locks. Runs are installed and `dir_version` bumped
+  without taking partition locks. It builds the cohort in key-range slices on
+  the builder pool, cut at keys sampled from the frozen trees' branch levels:
+  at most one slice per builder and each of at least 128 raw-cap blocks
+  (8 MiB at the default block size), so a slice's fixed costs (a calibration
+  block, a short last block, a short run per keyspace) stay under about 1%.
+  Slices build at once only within the workspace allowance, and their runs
+  publish together as one level-0 flush, the same records a single build
+  writes; quiet-tail flushes cut at level 1 build as one slice. Runs are installed and `dir_version` bumped
   before removing the cohort from visible frozen cohorts; a `ReleaseGuard` marks
   the cohort `Released` only after its tables drop, independent of worker
   health. Ordinary flushes do not cut at level-1 boundaries so flush output
@@ -101,7 +108,7 @@ large write ─▶ private runs ────────────────
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
-  built concurrently by up to `background_threads` builders (capped by the
+  built concurrently on the builder pool by up to `background_threads` (capped by the
   shared workspace allowance divided by the largest piece's needed workspace,
   down to one builder) within a shared output allowance; a piece that outgrows
   its reservation retries alone with a doubled request.
@@ -322,6 +329,17 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   and resource progress (written by scans, waits or background work); and the
   settings, which are only read. The `diagnostics` feature counts each
   operation's writes to shared memory (`diagnostics::shared_writes`).
+- **Builder pool.** `background_threads` threads start with the engine and
+  build the tasks of flushes and compactions, flush slices before compaction
+  pieces; no thread is spawned per job. The flush worker and the compaction
+  worker still decide what to build and publish it, one flush and one
+  compaction at a time. Tasks own what they read (cohort, runs, dictionaries),
+  since safe Rust lends nothing to a long-lived thread. A coordinator collects
+  its tasks' results and, whenever no builder is free (busy, stopped or one
+  thread), runs its own unstarted tasks, so no job waits on a task nobody can
+  start. A task's panic resumes in its coordinator after the job's running
+  tasks end, failing the job as a serial build would. Shutdown joins the two
+  workers, then the pool.
 - **Batches and shutdown.** Single-partition batches use the partition's
   combiner; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let

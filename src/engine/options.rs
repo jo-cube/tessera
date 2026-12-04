@@ -24,10 +24,10 @@ pub struct Options {
     pub memtable_size: usize,
     /// The size ratio between adjacent levels, at least 2 (default 10).
     pub level_ratio: usize,
-    /// Threads building one compaction in parallel, at least 1 (default half
-    /// the CPUs, at least 1). Each can hold a piece's merge workspace and
-    /// output; see `docs/options.md`. Checkpoint recovery uses the greater of this
-    /// value and the CPU count capped at 4, or one thread when
+    /// Builder threads, started with the engine, building flush slices and
+    /// compaction pieces in parallel, at least 1 (default half the CPUs, at
+    /// least 1); see `docs/options.md`. Checkpoint recovery uses the greater
+    /// of this value and the CPU count capped at 4, or one thread when
     /// [`Self::memory_limit`] is set.
     pub background_threads: usize,
     /// How new runs store their blocks (default [`Compression::Zstd`]).
