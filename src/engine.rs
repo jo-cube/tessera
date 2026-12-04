@@ -473,10 +473,6 @@ pub(super) struct ReaderCache {
 }
 
 impl ReaderCache {
-    pub(super) fn clear(&self) {
-        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
     #[cfg(test)]
     pub(super) fn is_populated(&self) -> bool {
         self.cached
@@ -3532,17 +3528,17 @@ mod tests {
         assert_eq!(engine.engine_stats().retained_sources, 0);
         assert_eq!(engine.engine_stats().snapshot_bytes, 0);
 
-        // Refreshing r_refresh repopulates its cache with the compacted runs,
-        // and dropping a reader clears its cache before returning buffers to the pool.
+        // Refreshing repopulates the cache with current runs; idle buffers keep
+        // that registration and directory until the next retirement.
         assert_eq!(
             r_refresh.get(&ks, &0u32.to_be_bytes()).unwrap(),
             Some(&[2u8; 64][..])
         );
         assert!(r_refresh.has_cached_dirs());
-        drop(r_refresh);
         drop(r_drop);
+        drop(r_refresh);
         let reused = engine.reader();
-        assert!(!reused.has_cached_dirs());
+        assert!(reused.has_cached_dirs());
         assert_eq!(engine.engine_stats().retained_run_bytes, 0);
     }
 }

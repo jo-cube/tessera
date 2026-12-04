@@ -111,7 +111,7 @@ large write ─▶ private runs ────────────────
 Each keyspace has a name, an internal `u32` ID (never reused; up to `2³² - 1`
 lifetime, 4096 live), and its own runs, levels, `RunDirectory` and byte counts.
 Memtables, sequence counter, memory budget, chunk pool, workers, builder
-allowance and reader buffer pool are shared.
+allowance and reader buffer registrations are shared.
 
 - **Memtable prefixing and partitioning.** Memtable keys are
   `LEB128(id) ++ key`, compared as composite `(prefix, key)` without allocation.
@@ -208,6 +208,11 @@ from sorted records with bounded raw buffering.
   the shared `Directories` list and clear when runs retire. A read moves the
   list out of its slot while it decodes and puts it back only if still
   current, so clearing never waits for a read.
+- **Reader buffers.** One idle set per thread and engine reuses decoding
+  storage, contexts, directory registration and result vectors. Taking and
+  returning buffers touches only that thread's slot after first registration.
+  Engine drop clears registered idle slots; thread exit frees its slots. Weak
+  lifetime tokens distinguish engines without keeping their state alive.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when

@@ -2,10 +2,14 @@
 
 use super::*;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ops::{self, Bound, Deref};
 use std::sync::LazyLock;
+
+#[cfg(test)]
+#[path = "read_tests.rs"]
+mod tests;
 
 /// The engine's state at one moment: what a [`Snapshot`] holds, and what a
 /// latest-state scan pins for its life.
@@ -138,7 +142,7 @@ impl Snapshot {
         }
     }
 
-    /// A reader of this snapshot, with buffers from the engine's pool. Take
+    /// A reader of this snapshot, reusing this thread's idle buffers. Take
     /// one per thread.
     pub fn reader(&self) -> Reader<'_> {
         Reader::new(Source::Snapshot(self), &self.pool)
@@ -206,7 +210,7 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-/// Buffers a reader decodes and copies into, pooled per engine.
+/// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
     pub(super) logical: LogicalWorkspace,
@@ -220,7 +224,7 @@ pub(super) struct Buffers {
     pub(super) scan_tables: Vec<TableCursor<'static>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
-    /// Registered directory cache slot; always cleared when returned to the pool.
+    /// Registered directory cache slot, cleared when its runs retire.
     dir_cache: Option<Arc<ReaderCache>>,
 }
 
@@ -279,43 +283,85 @@ impl Drop for ResolvedKeys<'_, '_> {
     }
 }
 
-/// Readers' buffers returned by dropped readers, reused by new ones.
+type BufferSlot = Mutex<Option<Buffers>>;
+
+struct LocalBuffers {
+    owner: Weak<()>,
+    slot: Arc<BufferSlot>,
+}
+
+thread_local! {
+    static LOCAL_BUFFERS: RefCell<Vec<LocalBuffers>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Weak registrations let engine drop release idle buffers on living threads;
+/// thread exit releases them without waiting for the engine to drop.
 pub(super) struct Pool {
-    free: Mutex<Vec<Buffers>>,
-    capacity: usize,
+    owner: Arc<()>,
+    slots: Mutex<Vec<Weak<BufferSlot>>>,
 }
 
 impl Pool {
     pub(super) fn new() -> Self {
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
-            free: Mutex::new(Vec::new()),
-            capacity: 2 * cpus,
+            owner: Arc::new(()),
+            slots: Mutex::new(Vec::new()),
         }
     }
 
+    fn local<R>(&self, f: impl FnOnce(&mut Option<Buffers>) -> R) -> Option<R> {
+        LOCAL_BUFFERS
+            .try_with(|local| {
+                let mut local = local.borrow_mut();
+                // A weak token prevents address reuse while a TLS entry exists.
+                local.retain(|entry| entry.owner.strong_count() != 0);
+                let index = local
+                    .iter()
+                    .position(|entry| entry.owner.as_ptr() == Arc::as_ptr(&self.owner))
+                    .unwrap_or_else(|| {
+                        let slot = Arc::new(Mutex::new(None));
+                        shared_writes::note(Scope::Global, 1);
+                        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                        slots.retain(|slot| slot.strong_count() != 0);
+                        slots.push(Arc::downgrade(&slot));
+                        local.push(LocalBuffers {
+                            owner: Arc::downgrade(&self.owner),
+                            slot,
+                        });
+                        local.len() - 1
+                    });
+                shared_writes::note(Scope::Striped, 1);
+                f(&mut local[index]
+                    .slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner))
+            })
+            .ok()
+    }
+
     fn take(&self) -> Buffers {
-        shared_writes::note(Scope::Global, 1);
-        self.free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_default()
+        self.local(Option::take).flatten().unwrap_or_default()
     }
 
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
-        shared_writes::note(Scope::Global, 1);
-        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
-        if free.len() < self.capacity {
-            free.push(buffers);
-        }
+        self.local(|slot| *slot = Some(buffers));
     }
 
-    /// Buffers waiting in the pool.
+    /// Idle buffer sets on this thread.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.free.lock().unwrap().len()
+        self.local(|slot| usize::from(slot.is_some())).unwrap_or(0)
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        for slot in self.slots.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(slot) = slot.upgrade() {
+                slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            }
+        }
     }
 }
 
@@ -327,10 +373,11 @@ enum Source<'a> {
 /// Zero-copy reads of the latest state, from [`Engine::reader`], or of a
 /// snapshot, from [`Snapshot::reader`].
 ///
-/// A reader owns buffers taken from its engine's pool and returns them when
-/// dropped, so decoded blocks, decompression contexts and result vectors
-/// are reused without allocation. Values it returns borrow it until its
-/// next call. `Send`, not `Sync`: use one per thread.
+/// A reader owns buffers reused from the calling thread and engine. Dropping
+/// it returns one idle set to that thread; engine drop or thread exit frees
+/// idle buffers. Decoding storage, contexts and result vectors are reused
+/// without allocation. Values borrow it until its next call. `Send`, not
+/// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}
@@ -717,9 +764,6 @@ impl<'a> Reader<'a> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.pinned = None;
-        if let Some(cache) = &self.buffers.dir_cache {
-            cache.clear();
-        }
         self.pool.give(std::mem::take(&mut self.buffers));
     }
 }

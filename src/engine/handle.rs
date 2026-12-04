@@ -753,7 +753,8 @@ impl Keyspace {
     }
 
     /// The latest value of `key`, copied, or `None` if it is absent or
-    /// deleted. Uses a pooled [`Reader`]; take one to borrow without allocating.
+    /// deleted. Reuses this thread's [`Reader`] buffers; take a reader to borrow
+    /// without allocating a result.
     ///
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the lookup touches;
