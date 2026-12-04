@@ -474,12 +474,10 @@ fn pass<'a>(
         signal.changed.notify_all();
         drop(progress);
         core.resources.changed();
-        let busy_level0 = core
-            .gates
-            .level0_flushes
-            .load(std::sync::atomic::Ordering::Acquire)
-            >= options.max_overlap.min(core.level0_stop());
-        if !reclaim && !busy_level0 {
+        // Writers stop at the level-0 stop until a step publishes, so a
+        // claim after every step bounds the flushes an eligible keyspace
+        // waits for, however busy level 0 is.
+        if !reclaim {
             if let Some(trained) = training.as_ref().and_then(Batch::try_next) {
                 *training = None;
                 trained?;

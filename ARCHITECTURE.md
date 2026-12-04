@@ -158,11 +158,16 @@ from sorted records with bounded raw buffering.
   Runs and snapshots keep older dictionaries alive until their last reference
   disappears. Dropping a keyspace prevents an in-flight trainer publishing.
   No rewrite is scheduled to retire a dictionary.
-  The compaction worker claims the next eligible keyspace's attempt between
-  ordinary jobs and whenever nothing is due. One attempt runs at a time, as a
-  builder-pool task queued with compaction tasks: flush tasks go first,
-  compaction tasks submitted later wait behind it, and no coordinator waits
-  for it, so it delays neither flushes nor compactions. With nothing due the
+  **Training makes progress whatever the ingest rate.** The compaction worker
+  claims the next eligible keyspace's attempt after every compaction step it
+  publishes, however busy level 0 is, and whenever nothing is due. Writers
+  stop at the level-0 stop until a step publishes, so an eligible keyspace is
+  claimed before level 0 takes in more than `level0_stop` (20) further
+  flushes, once any attempt already in flight ends. One attempt runs at a
+  time, as a builder-pool task queued with compaction tasks: flush tasks go
+  first, compaction tasks submitted later wait behind it, and no coordinator
+  waits for it, so it delays neither flushes nor compactions. Its own length
+  is bounded work (the sample below), not bytes ingested. With nothing due the
   worker waits for the attempt until new work arrives; a pass does not finish
   with an attempt in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.

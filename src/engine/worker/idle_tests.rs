@@ -750,59 +750,6 @@ fn rotate_all_progresses_after_quiet_tail_flush_panic() {
     let _ = engine.close();
 }
 
-#[test]
-fn mid_pass_dictionary_training_defers_while_level_0_is_busy() {
-    let engine = Engine::in_memory(Options {
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    // Create 4 overlapping flushes whose compacted result still exceeds MIN_STORED.
-    for flush in 0..4u32 {
-        let mut batch = WriteBatch::new();
-        for i in 0..6_000u32 {
-            let mut rng = crate::test_support::Rng(u64::from(i) + (u64::from(flush) << 32));
-            let mut val = format!("{{\"flush\":{flush},\"id\":{i},");
-            for f in 0..24 {
-                val.push_str(&format!(
-                    "\"field-{f}\":\"vocabulary-{:04}-shared-content\",",
-                    rng.next() % 2048
-                ));
-            }
-            val.push('}');
-            batch.put(&ks, &i.to_be_bytes(), val.as_bytes());
-        }
-        engine.ingest_sorted(&batch).unwrap();
-    }
-    assert_eq!(engine.engine_stats().level0_flushes, 4);
-    engine.set_level0_stop(2);
-
-    let core = Arc::clone(&engine.core);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_hook = Arc::clone(&seen);
-    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
-        seen_hook.lock().unwrap().push(
-            core.gates
-                .level0_flushes
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-    }));
-
-    let signal = Arc::new(Signal::new());
-    pass(&engine.core, &signal, None, &mut None).unwrap();
-    let observed = seen.lock().unwrap();
-    assert!(
-        !observed.is_empty(),
-        "training must run once level 0 drains"
-    );
-    assert!(
-        observed.iter().all(|&l0| l0 < 2),
-        "training must not run while level 0 is at or above trigger: {observed:?}"
-    );
-    assert_eq!(engine.engine_stats().level0_flushes, 0);
-}
-
 /// One level-0 flush of `records` records into `space`: JSON with a shared
 /// vocabulary, enough at 6,000 for a keyspace to train a dictionary.
 fn ingest_json(engine: &Engine, space: &crate::engine::Keyspace, flush: u32, records: u32) {
@@ -840,6 +787,46 @@ fn hold_training(engine: &Engine) -> (Receiver<usize>, Sender<()>) {
         }
     }));
     (held, release)
+}
+
+#[test]
+fn every_step_claims_dictionary_training_however_busy_level_0_is() {
+    let engine = Engine::in_memory(Options {
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let data = engine.keyspace("data").unwrap();
+    let busy = engine.keyspace("busy").unwrap();
+    for flush in 0..4u32 {
+        ingest_json(&engine, &data, flush, 6_000);
+        let mut batch = WriteBatch::new();
+        batch.put(&busy, b"key", &flush.to_be_bytes());
+        engine.ingest_sorted(&batch).unwrap();
+    }
+    engine.set_level0_stop(2);
+    let (started, release) = hold_training(&engine);
+    // The pass publishes one step, then stops: one keyspace's level 0 is
+    // still at the stop when training is claimed.
+    let signal = Arc::new(Signal::new());
+    let stop = Arc::clone(&signal);
+    *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |_| stop.stop()));
+    let mut training = None;
+    pass(&engine.core, &signal, None, &mut training).unwrap();
+    assert_eq!(signal.status().compactions, 1);
+    let attempt = training.expect("the step claims training");
+    let level0 = started.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert!(level0 >= 2, "level 0 was busy when training ran: {level0}");
+    release.send(()).unwrap();
+    attempt.next().unwrap().unwrap();
+    let context = engine.core.read_shared().keyspaces[&data.id()]
+        .dictionaries
+        .clone();
+    assert!(
+        context.active().is_some(),
+        "the attempt adopts a dictionary"
+    );
+    assert_eq!(engine.engine_stats().level0_flushes, level0);
 }
 
 #[test]
