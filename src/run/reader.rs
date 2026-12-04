@@ -1655,7 +1655,9 @@ impl<'a> RunView<'a> {
             if count == 0 {
                 return Err(frame.error(RunCorruption::EmptyBlock));
             }
-            position.seek_restart(view, (count - 1) / RESTART_INTERVAL);
+            position
+                .seek_restart(view, (count - 1) / RESTART_INTERVAL)
+                .map_err(|e| frame.block_error(e))?;
             while let Some(record) = position
                 .next_record(view)
                 .map_err(|e| frame.block_error(e))?

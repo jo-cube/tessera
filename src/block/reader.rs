@@ -116,9 +116,14 @@ impl BlockPosition {
     pub(crate) fn value_range(&self) -> Range<usize> {
         self.value.clone()
     }
-    pub(crate) fn seek_restart(&mut self, block: BlockView<'_>, restart: usize) {
+    pub(crate) fn seek_restart(
+        &mut self,
+        block: BlockView<'_>,
+        restart: usize,
+    ) -> Result<(), CorruptBlock> {
         self.key.clear();
-        self.state = block.restart(restart).expect("validated restart");
+        self.state = block.restart(restart)?;
+        Ok(())
     }
     pub fn seek(&mut self, block: BlockView<'_>, target: &[u8]) -> Result<(), CorruptBlock> {
         self.reset();
@@ -264,10 +269,14 @@ impl<'a> BlockView<'a> {
         } else {
             number(entry, at)?
         };
+        let suffix = number(entry, 0)?;
+        if meta > self.metadata.len() || suffix > self.suffixes.len() || value > self.values.len() {
+            return Err(corrupt(r, Corruption::InvalidRestarts));
+        }
         Ok(State {
             index,
             meta,
-            suffix: number(entry, 0)?,
+            suffix,
             value,
         })
     }
@@ -593,3 +602,33 @@ impl fmt::Display for CorruptBlock {
 }
 
 impl std::error::Error for CorruptBlock {}
+
+#[cfg(test)]
+mod seek_restart_tests {
+    use super::*;
+    use crate::block::BlockBuilder;
+
+    #[test]
+    fn seek_restart_reports_corrupt_restart_entry_without_panicking() {
+        let mut builder = BlockBuilder::new();
+        for i in 0..20u32 {
+            let key = format!("k{i:04}");
+            builder
+                .append(key.as_bytes(), 0, Value::Bytes(b"val!"))
+                .unwrap();
+        }
+        let mut bytes = builder.finish();
+        // Header (13) + 1-byte common_tag + restart 0 (4 bytes) -> restart 1 at 18..22.
+        bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        let view = BlockView::open(&bytes).expect("restart 0 is intact");
+        let mut pos = BlockPosition::new();
+        assert_eq!(
+            pos.seek_restart(view, 1).unwrap_err().kind,
+            Corruption::InvalidRestarts
+        );
+        assert_eq!(
+            pos.seek_restart(view, 99).unwrap_err().kind,
+            Corruption::InvalidRestarts
+        );
+    }
+}
