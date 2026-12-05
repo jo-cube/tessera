@@ -600,3 +600,57 @@ fn one_disjoint_group_uses_no_lookup_queue_storage() {
         }
     }
 }
+
+#[test]
+fn large_flush_catalogs_keep_weighted_ranks_and_snapshot_pages() {
+    let mut entries = Vec::new();
+    for tag in 0..1000_u64 {
+        let mut key = (1000 - tag) as u32 * 16;
+        for _ in 0..tag % 3 + 1 {
+            entries.push((0, tag, range_run(key, key + 2, tag + 1)));
+            key += 4;
+        }
+    }
+    let mut space = KeyspaceState::new(0, Arc::from("catalog"), 10, SessionRule::Plain);
+    space.levels = Levels::recovered(&entries, 1, 10);
+    space.runs = entries.iter().map(|(_, _, run)| run.clone()).collect();
+    publish(&mut space);
+    let snapshot = space.directory.clone();
+    let removed: Vec<_> = entries
+        .iter()
+        .filter(|(_, tag, _)| *tag == 500)
+        .map(|(_, _, run)| run.clone())
+        .collect();
+    space.levels.replace(&removed, &[], Dest::Level(1)).unwrap();
+    space.runs.remove_named(&removed);
+    publish(&mut space);
+    for directory in [&snapshot, &space.directory] {
+        let runs = directory.runs();
+        for (position, run) in runs.iter().enumerate() {
+            let key = run.run.key_range().unwrap().min;
+            let mut source = directory.lookup();
+            let mut queue = crate::run::LookupQueue::new();
+            assert_eq!(source.next_run(key, None, &mut queue).unwrap().0, position);
+            assert!(source.next_run(key, None, &mut queue).is_none());
+            assert_eq!(source.groups_visited, 1);
+        }
+        let mut pages = BTreeMap::new();
+        directory.level0.intervals.allocations(&mut pages);
+        directory.level0.groups.allocations(&mut pages);
+        directory.level0.ranked.allocations(&mut pages);
+        assert_eq!(directory.heap_bytes(), pages.values().sum());
+    }
+    let mut workspace = LogicalWorkspace::new();
+    for run in removed {
+        let key = run.run.key_range().unwrap().min;
+        assert!(
+            owned(latest_from(snapshot.lookup(), key, &mut workspace))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            owned(latest_from(space.directory.lookup(), key, &mut workspace)).unwrap(),
+            None
+        );
+    }
+}
