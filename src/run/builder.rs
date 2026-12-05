@@ -88,7 +88,6 @@ pub struct RunBuilder {
     min_key_len: usize,
     record_count: usize,
     reclaimable: bool,
-    build_estimate: usize,
     logical_len: usize,
     largest_block: usize,
     sample_weight: u64,
@@ -144,7 +143,6 @@ impl RunBuilder {
             min_key_len: 0,
             record_count: 0,
             reclaimable: false,
-            build_estimate: 0,
             logical_len: 0,
             largest_block: 0,
             sample_weight: 0,
@@ -247,16 +245,8 @@ impl RunBuilder {
         if self.record_count == 0 {
             self.keys.extend_from_slice(key);
             self.min_key_len = key.len();
+            self.charge_output();
         }
-        let value_bytes = match value {
-            Value::Bytes(bytes) => bytes.len(),
-            Value::Tombstone => 0,
-        };
-        self.build_estimate = self.build_estimate.saturating_add(
-            (key.len() + value_bytes)
-                .saturating_mul(4)
-                .saturating_add(256),
-        );
         self.logical_len = self
             .logical_len
             .saturating_add(super::input_len(key, value));
@@ -412,17 +402,12 @@ impl RunBuilder {
         self.largest_block = self.largest_block.max(frame.decoded_len);
         self.sample_weight += frame.decoded_len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += frame.decoded_len as u64;
-        self.build_estimate = self.build_estimate.saturating_add(
-            frame
-                .decoded_len
-                .saturating_mul(4)
-                .saturating_add(records.saturating_mul(256)),
-        );
         self.logical_len = self.logical_len.saturating_add(
             frame
                 .decoded_len
                 .saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
         );
+        self.charge_output();
         Ok(true)
     }
 
@@ -515,8 +500,10 @@ impl RunBuilder {
         data.extend_from_slice(&index_crc.to_le_bytes());
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
+        let (data, charge) = self.storage.finish(data.into_boxed_slice());
         Ok(Run::from_builder(
-            RunData::Segmented(self.storage.finish(data.into_boxed_slice())),
+            RunData::Segmented(data),
+            charge,
             self.compressor.dictionary.clone(),
             self.key_hashes.finish(),
             Seqs {
@@ -525,7 +512,6 @@ impl RunBuilder {
             },
             self.reclaimable,
             BlockSizes {
-                build_estimate: self.build_estimate,
                 logical_len: self.logical_len,
                 largest_block: self.largest_block,
                 sample_weight: self.sample_weight,
@@ -747,6 +733,14 @@ impl RunBuilder {
         self.record_emitted_block(number, offset, len, frame_len, true);
         Some(frame_len)
     }
+    fn charge_output(&mut self) {
+        self.storage.metadata(
+            self.table.capacity()
+                + self.keys.capacity()
+                + self.settled.capacity() * size_of::<u32>(),
+        );
+    }
+
     fn record_emitted_block(
         &mut self,
         number: usize,
@@ -759,6 +753,7 @@ impl RunBuilder {
         self.sample_weight += len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += len as u64;
         self.storage.compressed(len, stored_len, compressed);
+        self.charge_output();
         let at = number * TABLE_ENTRY_LEN;
         self.table[at..at + 4].copy_from_slice(
             &u32::try_from(offset)

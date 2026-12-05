@@ -164,7 +164,7 @@ impl Core {
         if let Some(hook) = self.before_dictionary.lock().unwrap().clone() {
             hook();
         }
-        let _charge = self.resources.build(0, job.allowance);
+        let _charge = self.resources.build(job.allowance);
         let limit = (job.target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
         let mut blocks = Vec::new();
         let mut bytes = 0;

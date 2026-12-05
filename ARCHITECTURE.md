@@ -314,13 +314,15 @@ write or ingested batch can exceed the limit by its own size. Maintenance
 (flushes, compaction, checkpoints) is never refused so reclamation always makes
 progress.
 
-Build estimates, dictionaries, record-cache shards and the chunk pool's free
-reserve hold charges in one per-engine ledger (`src/ledger.rs`), returned when
-the holder drops; its totals are per-account atomics read without a lock.
-Sources that change on every write (memtable usage and the pool's checked-out
-slack) and the published and retained runs are added when usage is read, so a
-write touches no ledger state. A writer waiting for memory waits on the ledger,
-and a returned charge or a publication wakes it.
+Builders charge emitted frame bytes and output metadata as they grow. Finishing
+hands the charge to the immutable run backing; retirement moves it to the
+retained account and the last backing reference returns it. Bounded views share
+one charge. Run usage needs no retired-source scan. Workspace upper bounds,
+dictionaries, record-cache shards and the chunk pool's free reserve also hold
+charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
+are read without a lock. Memtable usage and checked-out pool slack are still
+added on read, so normal memtable writes touch no ledger state. A writer waiting
+for memory waits on the ledger; returned charges and publications wake it.
 
 ## Checkpoints
 

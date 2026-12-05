@@ -363,26 +363,19 @@ impl<'e> CompactionJob<'e> {
         // this build, so they do not outlive it.
         *workspace = MergeWorkspace::new();
         let output = output?;
-        self.built(&mut charge, &output);
+        self.built(&mut charge);
         Ok((output, charge))
     }
 
-    /// What building `inputs` reads, and its charge: `budget`'s limit, or
-    /// the inputs' estimate, and the workspace allowance.
+    /// What building `inputs` reads, and its admitted workspace allowance.
     pub(super) fn build_spec(
         &self,
         inputs: &[SharedRun],
         workspace_allowance: usize,
         budget: Option<&Arc<crate::run::OutputBudget>>,
     ) -> (BuildSpec, resources::BuildCharge) {
-        let estimate = inputs.iter().fold(0usize, |sum, run| {
-            sum.saturating_add(run.run.build_estimate())
-        });
         let workspace_bytes = workspace_allowance.max(self.workspace_need(inputs));
-        let charge = self
-            .engine
-            .resources
-            .build(budget.map_or(estimate, |b| b.limit()), workspace_bytes);
+        let charge = self.engine.resources.build(workspace_bytes);
         (self.spec(inputs, workspace_bytes, budget), charge)
     }
 
@@ -437,12 +430,8 @@ impl<'e> CompactionJob<'e> {
         }
     }
 
-    /// Records a finished build in its charge.
-    pub(super) fn built(
-        &self,
-        charge: &mut resources::BuildCharge,
-        output: &crate::run::Compacted,
-    ) {
+    /// Releases workspace after encoding and runs the publication hook.
+    pub(super) fn built(&self, charge: &mut resources::BuildCharge) {
         #[cfg(test)]
         {
             let hook = self.engine.after_build.lock().unwrap().clone();
@@ -450,7 +439,7 @@ impl<'e> CompactionJob<'e> {
                 hook();
             }
         }
-        charge.finished(output.output_bytes + output.held_bytes, 0);
+        charge.resize(0);
     }
 
     /// Builds `spec` in pieces on the builder pool, up to `threads` at once,

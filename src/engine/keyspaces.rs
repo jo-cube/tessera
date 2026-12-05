@@ -367,6 +367,7 @@ impl SharedState {
             {
                 continue;
             }
+            input.run.retire();
             self.retire(
                 input.run.retirement(),
                 input.run.stored_len(),

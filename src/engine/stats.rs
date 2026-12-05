@@ -51,9 +51,9 @@ pub struct EngineStats {
     pub memtable_bytes: usize,
     /// Retired sources held by snapshots/readers, excluding history already in memtables.
     pub snapshot_bytes: usize,
-    /// Checked-out chunk capacity not already counted in sources or output estimates.
+    /// Checked-out chunk capacity not already counted in sources or builder output.
     pub pool_unaccounted_bytes: usize,
-    /// Estimated in-flight output; exact bytes after a build finishes.
+    /// Real output bytes held by builders and finished unpublished runs.
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,

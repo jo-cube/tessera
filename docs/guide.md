@@ -193,7 +193,8 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 - retired runs and memtables kept alive by snapshots and scans
   (`Stats::snapshot_bytes`);
 - the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
-- estimates of in-flight flush, ingest and compaction builds;
+- real output bytes of in-flight flush, ingest and compaction builds, plus
+  their admitted workspace upper bounds;
 - record-cache entries, if enabled;
 - shared dictionary bytes and prepared tables, including retired dictionaries
   retained by snapshots, and in-flight training workspace.

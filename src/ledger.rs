@@ -16,7 +16,7 @@ use std::time::Duration;
 /// What a charge pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Account {
-    /// Estimated output of builds in flight.
+    /// Real output of builders in flight.
     BuildOutput,
     /// Estimated workspace of builds in flight, training included.
     BuildWorkspace,
@@ -26,10 +26,14 @@ pub(crate) enum Account {
     Cache,
     /// Chunks kept in the pool's free reserve.
     PoolReserve,
+    /// Immutable run backing, including metadata.
+    Runs,
+    /// Run backing removed from the live catalog but still referenced.
+    Retained,
 }
 
 impl Account {
-    const COUNT: usize = 5;
+    const COUNT: usize = 7;
 }
 
 /// One account's total, on a cache line of its own.
@@ -55,10 +59,10 @@ impl Ledger {
 
     /// Charges `bytes` to `account` until the returned charge drops.
     pub(crate) fn charge(self: &Arc<Self>, account: Account, bytes: usize) -> Charge {
-        self.add(account, bytes);
+        self.add(account as usize, bytes);
         Charge {
             ledger: Arc::clone(self),
-            account,
+            account: AtomicUsize::new(account as usize),
             bytes,
         }
     }
@@ -80,7 +84,7 @@ impl Ledger {
             .ok()?;
         Some(Charge {
             ledger: Arc::clone(self),
-            account,
+            account: AtomicUsize::new(account as usize),
             bytes,
         })
     }
@@ -144,14 +148,14 @@ impl Ledger {
         }
     }
 
-    fn add(&self, account: Account, bytes: usize) {
-        let _ = self.held[account as usize]
+    fn add(&self, account: usize, bytes: usize) {
+        let _ = self.held[account]
             .0
             .fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_add(bytes)));
     }
 
-    fn sub(&self, account: Account, bytes: usize) {
-        let _ = self.held[account as usize]
+    fn sub(&self, account: usize, bytes: usize) {
+        let _ = self.held[account]
             .0
             .fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_sub(bytes)));
     }
@@ -178,7 +182,7 @@ impl Totals {
 /// countable; returning it then also returns any smaller charge's bytes.
 pub(crate) struct Charge {
     ledger: Arc<Ledger>,
-    account: Account,
+    account: AtomicUsize,
     bytes: usize,
 }
 
@@ -187,15 +191,26 @@ impl Charge {
         self.bytes
     }
 
+    /// Moves shared immutable backing between accounts, once per transition.
+    /// Callers serialize transitions; readers and final drop need no lock.
+    pub(crate) fn move_to(&self, account: Account) {
+        let next = account as usize;
+        let old = self.account.swap(next, SeqCst);
+        if old != next {
+            self.ledger.add(next, self.bytes);
+            self.ledger.sub(old, self.bytes);
+        }
+    }
+
     /// Changes the bytes charged to `bytes`, without waking waiters.
     pub(crate) fn resize(&mut self, bytes: usize) {
         if bytes == self.bytes {
             return;
         }
         if bytes > self.bytes {
-            self.ledger.add(self.account, bytes - self.bytes);
+            self.ledger.add(*self.account.get_mut(), bytes - self.bytes);
         } else {
-            self.ledger.sub(self.account, self.bytes - bytes);
+            self.ledger.sub(*self.account.get_mut(), self.bytes - bytes);
         }
         self.bytes = bytes;
     }
@@ -203,7 +218,7 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.ledger.sub(self.account, self.bytes);
+        self.ledger.sub(*self.account.get_mut(), self.bytes);
         self.ledger.notify();
     }
 }

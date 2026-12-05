@@ -136,7 +136,6 @@ pub struct Run<B> {
     seqs: Seqs,
     seq_override: Option<u64>,
     reclaimable: bool,
-    build_estimate: usize,
 }
 
 #[derive(Debug)]
@@ -167,6 +166,8 @@ struct RunBacking<B> {
     /// Which blocks are settled, recorded when the run was built or
     /// validated; `None` if none is.
     settled: Option<SettledCounts>,
+    // Last so backing allocations free before the charge wakes writers.
+    charge: Option<crate::ledger::Charge>,
 }
 
 /// Validated byte boundaries within a run's immutable storage.
@@ -228,7 +229,6 @@ impl RunLayout {
 /// What a builder or a validation pass found in a run's blocks.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BlockSizes {
-    pub build_estimate: usize,
     pub logical_len: usize,
     pub largest_block: usize,
     pub sample_weight: u64,
@@ -296,6 +296,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         Ok(Self {
             backing: Arc::new(RunBacking {
+                charge: None,
                 cache_id: next_cache_id(),
                 data,
                 dictionary: None,
@@ -313,12 +314,12 @@ impl<B: AsRef<[u8]>> Run<B> {
             seqs,
             seq_override: None,
             reclaimable,
-            build_estimate: sizes.build_estimate,
         })
     }
 
     pub(super) fn from_builder(
         data: RunData<B>,
+        mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
         filter: Option<KeyFilter>,
         seqs: Seqs,
@@ -329,8 +330,9 @@ impl<B: AsRef<[u8]>> Run<B> {
         let layout = RunLayout::from_view(view);
         let bounds = KeyBounds::from_view(&data, view);
         let restart_heads = Self::restart_heads_from(view);
-        Self {
+        let mut run = Self {
             backing: Arc::new(RunBacking {
+                charge: None,
                 cache_id: next_cache_id(),
                 data,
                 dictionary,
@@ -348,8 +350,11 @@ impl<B: AsRef<[u8]>> Run<B> {
             seqs,
             seq_override: None,
             reclaimable,
-            build_estimate: sizes.build_estimate,
-        }
+        };
+        charge.resize(run.stored_len() + run.held_bytes());
+        charge.move_to(crate::ledger::Account::Runs);
+        Arc::get_mut(&mut run.backing).expect("new backing").charge = Some(charge);
+        run
     }
 
     fn restart_heads_from(view: RunView<'_>) -> Box<[u64]> {
@@ -357,10 +362,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             .step_by(RESTART_INTERVAL)
             .map(|block| head(view.unshared_key(block).expect(VALIDATED)))
             .collect()
-    }
-
-    pub(crate) fn build_estimate(&self) -> usize {
-        self.build_estimate
     }
 
     /// Returns the decoded length of the largest block, which is the most a
@@ -455,6 +456,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         }
         Run {
             backing: Arc::new(RunBacking {
+                charge: None,
                 cache_id: next_cache_id(),
                 data,
                 dictionary: self.backing.dictionary.clone(),
@@ -472,7 +474,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             seqs: self.seqs,
             seq_override: self.seq_override,
             reclaimable: self.reclaimable,
-            build_estimate: self.build_estimate,
         }
     }
 
@@ -725,6 +726,13 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// Moves the backing's charge when its last live alias is removed.
+    pub(crate) fn retire(&self) {
+        if let Some(charge) = &self.backing.charge {
+            charge.move_to(crate::ledger::Account::Retained);
+        }
+    }
+
     /// The lifetime of physical storage, shared by all its bounded views.
     pub(crate) fn retirement(&self) -> Weak<dyn Send + Sync>
     where
@@ -850,9 +858,10 @@ impl Run<Vec<u8>> {
             packing.frame(&data[start..end]);
         }
         let tail_start = view.frames.len();
-        let parts = packing.finish(data[tail_start..].into());
+        let (parts, charge) = packing.finish(data[tail_start..].into());
         let run = Self::from_builder(
             RunData::Segmented(parts),
+            charge,
             dictionary,
             filter,
             seqs,
@@ -2265,7 +2274,6 @@ fn validate(
         min: walk.min_seq,
         max: walk.max_seq,
     };
-    sizes.build_estimate = walk.build_estimate;
     sizes.logical_len = walk.payload_bytes.saturating_add(
         walk.record_count
             .saturating_mul(super::RECORD_INPUT_OVERHEAD),

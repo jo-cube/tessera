@@ -166,53 +166,33 @@ impl Progress {
         self.workspace_bound
     }
 
-    pub(super) fn build(&self, output: usize, workspace: usize) -> BuildCharge {
+    pub(super) fn build(&self, workspace: usize) -> BuildCharge {
         let workspace = self.ledger.charge(Account::BuildWorkspace, workspace);
-        self.charged(output, workspace)
+        self.charged(workspace)
     }
 
-    /// Charges a build as [`Progress::build`] does if the workspace charged
-    /// engine-wide stays within the bound with it, or if it is to run
-    /// `alone`, so that its job always moves; otherwise charges nothing.
-    pub(super) fn admit_build(
-        &self,
-        output: usize,
-        workspace: usize,
-        alone: bool,
-    ) -> Option<BuildCharge> {
+    /// Admits workspace within the engine-wide bound, or lets an oversized
+    /// job run alone so it can always make progress.
+    pub(super) fn admit_build(&self, workspace: usize, alone: bool) -> Option<BuildCharge> {
         let workspace = if alone {
             self.ledger.charge(Account::BuildWorkspace, workspace)
         } else {
             self.ledger
                 .charge_within(Account::BuildWorkspace, workspace, self.workspace_bound)?
         };
-        Some(self.charged(output, workspace))
+        Some(self.charged(workspace))
     }
 
-    fn charged(&self, output: usize, workspace: Charge) -> BuildCharge {
+    fn charged(&self, workspace: Charge) -> BuildCharge {
         #[cfg(test)]
         self.peak_workspace
             .fetch_max(self.ledger.held(Account::BuildWorkspace), Ordering::Relaxed);
-        BuildCharge {
-            output: self.ledger.charge(Account::BuildOutput, output),
-            workspace,
-        }
+        workspace
     }
 }
 
-/// A build's estimated output and workspace, returned when it ends.
-pub(super) struct BuildCharge {
-    output: Charge,
-    workspace: Charge,
-}
-
-impl BuildCharge {
-    /// Replaces the build estimates with the output and workspace still held.
-    pub(super) fn finished(&mut self, output: usize, workspace: usize) {
-        self.output.resize(output);
-        self.workspace.resize(workspace);
-    }
-}
+/// A build's admitted workspace, returned when it ends.
+pub(super) type BuildCharge = Charge;
 
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Default)]
@@ -231,22 +211,24 @@ pub(super) struct Usage {
 
 impl Core {
     fn usage_with_memtables(&self, memtables: usize, shared: &SharedState) -> Usage {
-        let snapshots = shared.retained().bytes;
+        let retired_memtables = shared.retained_memtables();
         let (_, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
         let ledger = self.chunks.ledger().totals();
         let (build_output, build_workspace) = (
-            ledger.held(Account::BuildOutput),
+            ledger.held(Account::BuildOutput)
+                + ledger
+                    .held(Account::Runs)
+                    .saturating_sub(shared.run_bytes + shared.held_bytes),
             ledger.held(Account::BuildWorkspace),
         );
         let dictionaries = ledger.held(Account::Dictionaries);
         let pool_reserve = ledger.held(Account::PoolReserve);
+        let snapshots = ledger.held(Account::Retained) + retired_memtables;
         // The ledger's charges, then the sources read where they are kept.
         let used = [
             ledger.used(),
             memtables,
-            shared.run_bytes,
-            shared.held_bytes,
-            snapshots,
+            retired_memtables,
             pool_unaccounted,
         ]
         .into_iter()
@@ -500,14 +482,14 @@ mod tests {
         )
     }
 
-    /// Estimates as large as an unlimited allowance saturate instead of
+    /// Workspace allowances as large as an unlimited bound saturate instead of
     /// overflowing, and release back to zero.
     #[test]
-    fn build_estimates_saturate() {
+    fn workspace_allowances_saturate() {
         let progress = Progress::default();
-        let large = progress.build(usize::MAX, usize::MAX);
-        let small = progress.build(1, 1);
-        assert_eq!(estimates(&progress), (usize::MAX, usize::MAX));
+        let large = progress.build(usize::MAX);
+        let small = progress.build(1);
+        assert_eq!(estimates(&progress), (0, usize::MAX));
         drop(large);
         assert_eq!(estimates(&progress), (0, 0));
         drop(small);
@@ -515,12 +497,12 @@ mod tests {
     }
 
     #[test]
-    fn build_charge_finished_saturates_after_saturated_build() {
+    fn workspace_resize_saturates_after_saturated_build() {
         let progress = Progress::default();
-        let large = progress.build(usize::MAX, usize::MAX);
-        let mut small = progress.build(1, 1);
+        let large = progress.build(usize::MAX);
+        let mut small = progress.build(1);
         drop(large);
-        small.finished(0, 0);
+        small.resize(0);
         assert_eq!(estimates(&progress), (0, 0));
     }
 
@@ -838,8 +820,8 @@ mod tests {
         assert_eq!(stats.snapshot_bytes, 0);
         let before = stats.used;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _charge = core.resources.build(1024, 2048);
-            assert_eq!(core.stats().used, before + 3072);
+            let _charge = core.resources.build(2048);
+            assert_eq!(core.stats().used, before + 2048);
             panic!("abandoned build");
         }));
         assert_eq!(core.stats().used, before);

@@ -353,8 +353,7 @@ impl CompactionJob<'_> {
         let batch = builders::Batch::new(&self.engine.builders, builders::Priority::Compaction);
         loop {
             let resources = &self.engine.resources;
-            let charge =
-                |piece: &Piece, alone| resources.admit_build(piece.request, piece.need, alone);
+            let charge = |piece: &Piece, alone| resources.admit_build(piece.need, alone);
             while let Some((piece, charge)) = queue.admit(capacity, workers, charge) {
                 let budget = crate::run::OutputBudget::new(&resources.outputs, piece.request);
                 let spec = self.spec(&piece.inputs, piece.need, Some(&budget));
@@ -418,7 +417,7 @@ impl CompactionJob<'_> {
                 }
                 Some(Ok(output)) => {
                     let bytes = output.output_bytes + output.held_bytes;
-                    self.built(&mut charge, &output);
+                    self.built(&mut charge);
                     match self.publish_inputs(&piece.inputs, output, charge, false) {
                         Ok(part) => {
                             queue.completed += 1;

@@ -400,9 +400,9 @@ struct SharedState {
     split_flushes: bool,
     /// Sources removed from the state, kept track of until no snapshot holds
     /// them. A bounded sweep advances whenever a source is retired.
-    retired: BTreeMap<u64, Retired>,
+    retired: BTreeMap<(bool, u64), Retired>,
     retirement_next: u64,
-    retirement_cursor: u64,
+    retirement_cursor: (bool, u64),
     /// Flushes published, and their stored bytes.
     flushes: u64,
     flushed_bytes: u64,
@@ -437,7 +437,7 @@ impl SharedState {
             .next()
             .is_none()
         {
-            self.retirement_cursor = 0;
+            self.retirement_cursor = (false, 0);
         }
         let mut checked = [None; 8];
         for (slot, (&id, retired)) in checked
@@ -447,7 +447,7 @@ impl SharedState {
             *slot = Some((id, retired.source.strong_count() == 0));
         }
         for (id, dead) in checked.into_iter().flatten() {
-            self.retirement_cursor = id + 1;
+            self.retirement_cursor = (id.0, id.1 + 1);
             if dead {
                 self.retired.remove(&id);
             }
@@ -458,7 +458,7 @@ impl SharedState {
                 .checked_add(1)
                 .expect("retirement ordinals are exhausted");
             self.retired.insert(
-                id,
+                (held_bytes.is_some(), id),
                 Retired {
                     source,
                     bytes,
@@ -466,6 +466,16 @@ impl SharedState {
                 },
             );
         }
+    }
+
+    /// Admission still sums retired memtables. Runs sort after them and are
+    /// charged by their backing through final drop, so this visits no runs.
+    fn retained_memtables(&self) -> usize {
+        self.retired
+            .range(..(true, 0))
+            .filter(|(_, retired)| retired.source.strong_count() > 0)
+            .map(|(_, retired)| retired.bytes)
+            .sum()
     }
 
     /// Released sources still held, each counted once however many snapshots
@@ -797,7 +807,7 @@ impl Core {
                 split_flushes: true,
                 retired: BTreeMap::new(),
                 retirement_next: 0,
-                retirement_cursor: 0,
+                retirement_cursor: (false, 0),
                 flushes: 0,
                 flushed_bytes: 0,
                 flush_totals: FlushReport::default(),

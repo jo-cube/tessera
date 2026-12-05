@@ -7,6 +7,7 @@ use std::ops::Range;
 use super::CorruptRun;
 use super::reader::RunView;
 use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
+use crate::ledger::{Account, Charge};
 
 /// Consecutive logical bytes within one allocation. Adjacent frames coalesce;
 /// each frame is appended atomically, never split.
@@ -20,16 +21,21 @@ pub(super) struct Piece {
 #[derive(Debug)]
 pub(super) struct Packing {
     pool: ChunkPool,
+    metadata: usize,
     allocations: Vec<Chunk>,
     active: Option<(usize, usize)>,
     frames: Vec<Piece>,
     pub frames_len: usize,
+    // Return the charge after the allocations have been released.
+    output: Charge,
 }
 
 impl Packing {
     pub fn new(pool: &ChunkPool) -> Self {
         Self {
             pool: pool.clone(),
+            output: pool.ledger().charge(Account::BuildOutput, 0),
+            metadata: 0,
             allocations: Vec::new(),
             active: None,
             frames: Vec::new(),
@@ -80,6 +86,23 @@ impl Packing {
             });
         }
         *len += total;
+        self.charge_output();
+    }
+
+    /// Metadata already allocated beside the frame payload. Scratch belongs
+    /// to the build's separately admitted workspace.
+    pub fn metadata(&mut self, bytes: usize) {
+        self.metadata = bytes;
+        self.charge_output();
+    }
+
+    fn charge_output(&mut self) {
+        self.output.resize(
+            self.frames_len
+                + self.metadata
+                + self.allocations.capacity() * size_of::<Chunk>()
+                + self.frames.capacity() * size_of::<Piece>(),
+        );
     }
 
     pub fn compressed(&self, raw: usize, stored: usize, compressed: bool) {
@@ -94,7 +117,7 @@ impl Packing {
     pub fn frame_parts(&mut self, header: &[u8], payload: &[u8]) {
         self.append_parts(&[header, payload]);
     }
-    pub fn finish(mut self, tail: Box<[u8]>) -> Segmented {
+    pub fn finish(mut self, tail: Box<[u8]>) -> (Segmented, Charge) {
         // Finished runs never pin a mostly empty final pool chunk. Piece
         // offsets stay valid because only unused bytes after the tail go away.
         if let Some((at, used)) = self.active
@@ -102,12 +125,19 @@ impl Packing {
         {
             self.allocations[at] = Chunk::exact(&self.allocations[at].bytes()[..used]);
         }
-        Segmented {
+        let data = Segmented {
             allocations: self.allocations.into_boxed_slice(),
             frames: self.frames.into_boxed_slice(),
             tail,
             frames_len: self.frames_len,
-        }
+        };
+        self.output.resize(
+            data.frames_len
+                + data.tail.len()
+                + size_of_val(&*data.allocations)
+                + size_of_val(&*data.frames),
+        );
+        (data, self.output)
     }
 }
 
@@ -237,7 +267,7 @@ mod tests {
         let mut packing = Packing::new(&pool);
         packing.frame(&[7; 13]);
         packing.frame(&vec![9; CHUNK_BYTES + 1]);
-        let data = packing.finish(Box::new([]));
+        let (data, _charge) = packing.finish(Box::new([]));
         assert_eq!(data.allocations[0].bytes(), &[7; 13]);
         assert_eq!(data.allocations[1].bytes().len(), CHUNK_BYTES + 1);
         assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
@@ -255,7 +285,7 @@ mod tests {
         packing.frame(&[3; 16]);
         packing.frame(&[4; 32]);
         packing.frame(&[5; 64]);
-        let data = packing.finish(Box::new([]));
+        let (data, _charge) = packing.finish(Box::new([]));
         assert_eq!(data.allocations.len(), 2);
         assert_eq!(data.allocations[0].bytes().len(), CHUNK_BYTES);
         assert_eq!(data.allocations[1].bytes().len(), 96);

@@ -44,10 +44,6 @@ impl<'e> FlushJob<'e> {
     /// tables are merged as one, keeping each key's newest update.
     pub(super) fn build(self) -> BuiltFlush<'e> {
         let (engine, cohort) = (self.engine, Arc::clone(self.claim.cohort()));
-        let estimate = cohort.tables().fold(0usize, |sum, table| {
-            sum.saturating_add(table.memory().payload.saturating_mul(4))
-                .saturating_add(table.len().saturating_mul(256))
-        });
         let input: usize = (cohort.tables())
             .map(|table| table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD)
             .sum();
@@ -64,7 +60,7 @@ impl<'e> FlushJob<'e> {
         let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
         let room = engine.resources.workspace_bound() / workspace.max(1);
         let workers = room.clamp(1, (splits.len() + 1).min(engine.background_threads));
-        let mut charge = engine.resources.build(estimate, workspace * workers);
+        let mut charge = engine.resources.build(workspace * workers);
         let target = (
             engine.target_run_len,
             engine.encoding,
@@ -102,14 +98,9 @@ impl<'e> FlushJob<'e> {
             .zip(built)
             .filter(|(_, space)| !space.runs.is_empty())
             .collect();
-        charge.finished(
-            spaces
-                .iter()
-                .flat_map(|(_, space)| &space.runs)
-                .map(|run| run.stored_len() + run.held_bytes())
-                .sum(),
-            0,
-        );
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe("flush_after_build", engine.stats());
+        charge.resize(0);
         BuiltFlush {
             job: self,
             spaces,

@@ -220,7 +220,6 @@ impl Core {
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
         let mut charge = self.resources.build(
-            size.charge.saturating_mul(3),
             crate::run::workspace_estimate_for([], self.target_block_compressed)
                 .saturating_add(key_workspace),
         );
@@ -273,13 +272,20 @@ impl Core {
                 hook();
             }
         }
-        let runs = || built.iter().flat_map(|space| &space.runs);
-        let bytes: usize = runs().map(|run| run.stored_len()).sum();
-        let held: usize = runs().map(Run::held_bytes).sum();
         #[cfg(feature = "diagnostics")]
-        let raw: usize = runs().map(Run::raw_len).sum();
+        let bytes: usize = built
+            .iter()
+            .flat_map(|space| &space.runs)
+            .map(Run::stored_len)
+            .sum();
+        #[cfg(feature = "diagnostics")]
+        let raw: usize = built
+            .iter()
+            .flat_map(|space| &space.runs)
+            .map(Run::raw_len)
+            .sum();
         // Overlap checks still use the key scratch after the builders finish.
-        charge.finished(bytes + held, key_workspace);
+        charge.resize(key_workspace);
         let mut built: Vec<(u32, usize, Vec<SharedRun>)> = built
             .into_iter()
             .map(|space| {
