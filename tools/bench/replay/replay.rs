@@ -160,6 +160,7 @@ pub fn run() {
         })
         .collect();
     let before = diagnostics::maintenance(&engine);
+    let compacted_before = engine.background_status().unwrap().input_bytes;
     let ready = Barrier::new(threads + 1);
     let go = Barrier::new(threads + 1);
     let phase = AtomicU8::new(0);
@@ -275,6 +276,15 @@ pub fn run() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let drained = started.elapsed().as_secs_f64();
+        // Compaction work over the whole replay, the drain included.
+        let settled = diagnostics::maintenance(&engine);
+        let compacted = engine.background_status().unwrap().input_bytes;
+        metric(
+            "drained_merge_thread_busy_ns",
+            settled.merge_thread_busy_ns - before.merge_thread_busy_ns,
+        );
+        metric("drained_compaction_input_bytes", compacted - compacted_before);
+        metric("piece_retries", settled.piece_retries - before.piece_retries);
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
