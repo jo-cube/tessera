@@ -376,8 +376,8 @@ fn corruption_in_a_middle_piece_preserves_completed_publications() {
                 Dest::Level(1),
             )
             .unwrap();
-        let at = space.runs.iter().position(|r| Arc::ptr_eq(r, old)).unwrap();
-        space.runs[at] = new.clone();
+        space.runs.remove_named(std::slice::from_ref(old));
+        space.runs.extend([new.clone()]);
         state.published(
             [id],
             &engine.core.gates.level0_flushes,
@@ -748,7 +748,7 @@ fn retained_bytes_stay_exact_while_split_aliases_and_a_snapshot_coexist() {
         }
     }
     let engine = fixture_with_threads(4);
-    let pinned = engine.core.read_state().only().runs.clone();
+    let pinned = engine.core.read_state().only().runs.to_vec();
     let before = engine.snapshot();
     let (step, steps) = mpsc::channel();
     let (go, gate) = mpsc::channel::<()>();

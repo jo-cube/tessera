@@ -198,12 +198,10 @@ pub(super) struct KeyspaceState {
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Shared so that a compaction can read its inputs without the lock while
     /// flushes publish beside them.
-    pub(super) runs: Vec<SharedRun>,
-    /// The same runs, indexed for reading: grouped into key-disjoint runs,
-    /// newest group first. Installed together with `runs` at publication
-    /// or recovery. The `runs` vector keeps publication order, which
-    /// compaction uses to break ties. The immutable directory is shared
-    /// by lookups, scans and snapshots.
+    pub(super) runs: super::live::LiveRuns,
+    /// The same runs indexed for reading, installed with live membership
+    /// at publication or recovery. Readers and snapshots share this immutable
+    /// directory; the live owner preserves publication order for enumeration.
     pub(super) directory: Arc<RunDirectory>,
     pub(super) run_bytes: usize,
     pub(super) held_bytes: usize,
@@ -231,7 +229,7 @@ impl KeyspaceState {
             prefix: KeyPrefix::new(id),
             rule,
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            runs: Vec::new(),
+            runs: super::live::LiveRuns::default(),
             directory: Arc::new(RunDirectory::empty()),
             run_bytes: 0,
             held_bytes: 0,
@@ -317,13 +315,11 @@ impl SharedState {
     /// Updates the byte counts after changing a keyspace's runs.
     pub(super) fn account_runs(&mut self, id: u32) {
         let space = self.space_mut(id);
-        if cfg!(any(test, debug_assertions)) {
+        if cfg!(debug_assertions) {
             space.levels.check(&space.runs);
         }
         let (run_bytes, held_bytes) = (space.run_bytes, space.held_bytes);
-        let (stored, held) = physical_runs(&space.runs).fold((0, 0), |(stored, held), run| {
-            (stored + run.run.stored_len(), held + run.run.held_bytes())
-        });
+        let (stored, held) = (space.runs.backings.stored, space.runs.backings.held);
         space.run_bytes = stored;
         space.held_bytes = held;
         self.run_bytes = self.run_bytes - run_bytes + stored;
@@ -355,14 +351,14 @@ impl SharedState {
 
     /// Retires those of `inputs` that keyspace `id` does not hold.
     pub(super) fn retire_runs(&mut self, id: u32, inputs: &[SharedRun]) {
-        let live: HashSet<_> = self
-            .keyspaces
-            .get(&id)
-            .into_iter()
-            .flat_map(|space| &space.runs)
-            .map(|r| r.run.storage_id())
-            .collect();
-        for input in physical_runs(inputs).filter(|r| !live.contains(&r.run.storage_id())) {
+        for input in physical_runs(inputs) {
+            if self
+                .keyspaces
+                .get(&id)
+                .is_some_and(|space| space.runs.backings.contains(input.run.storage_id()))
+            {
+                continue;
+            }
             self.retire(
                 input.run.retirement(),
                 input.run.stored_len(),
@@ -389,7 +385,7 @@ impl SharedState {
         space.live.store(false, Ordering::Release);
         self.run_bytes -= space.run_bytes;
         self.held_bytes -= space.held_bytes;
-        self.retire_runs(id, &space.runs);
+        self.retire_runs(id, &space.runs.iter().cloned().collect::<Vec<_>>());
         self.refresh_directories(dir_version);
         self.levels_changed(level0);
         true

@@ -242,7 +242,7 @@ fn a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
         }
         let before: Vec<SharedRun> = engine.core.read_shared().keyspaces[&again.id()]
             .runs
-            .clone();
+            .to_vec();
         assert_eq!(before.len(), 2);
         assert_gone(&engine, &doomed, &mut cached);
         release.wait();

@@ -37,6 +37,7 @@ mod handle;
 mod ingest;
 mod keyspaces;
 mod levels;
+mod live;
 mod multi;
 mod options;
 mod pages;
@@ -144,10 +145,12 @@ struct Published {
 }
 
 /// Physical storage is counted once even when disjoint views share it.
-fn physical_runs(runs: &[SharedRun]) -> impl Iterator<Item = &SharedRun> {
-    let mut seen = HashSet::with_capacity(runs.len());
-    runs.iter()
-        .filter(move |run| seen.insert(run.run.storage_id()))
+fn physical_runs<'a>(
+    runs: impl IntoIterator<Item = &'a SharedRun>,
+) -> impl Iterator<Item = &'a SharedRun> {
+    let runs = runs.into_iter();
+    let mut seen = HashSet::with_capacity(runs.size_hint().0);
+    runs.filter(move |run| seen.insert(run.run.storage_id()))
 }
 
 /// Wraps the runs of one flush or compaction, in key order, for publication.
@@ -2337,9 +2340,9 @@ impl Core {
 /// Returns the most runs whose inclusive key ranges share a key, which the
 /// directory's group count equals; kept to check that.
 #[cfg(test)]
-fn deepest_overlap(runs: &[SharedRun]) -> usize {
+fn deepest_overlap<'a>(runs: impl IntoIterator<Item = &'a SharedRun>) -> usize {
     let mut bounds: Vec<(&[u8], bool)> = runs
-        .iter()
+        .into_iter()
         .flat_map(|run| {
             let range = run.run.key_range().expect(NOT_EMPTY);
             [(range.min, false), (range.max, true)]
@@ -2875,7 +2878,7 @@ mod tests {
     fn publication_frees_the_inputs_once_nothing_holds_them() {
         let engine = Engine::in_memory(manual()).unwrap();
         overlapping_runs(&engine);
-        let inputs: Vec<SharedRun> = engine.core.read_state().only().runs.clone();
+        let inputs: Vec<SharedRun> = engine.core.read_state().only().runs.to_vec();
         let mut workspace = MergeWorkspace::new();
         while engine
             .core

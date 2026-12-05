@@ -391,7 +391,7 @@ impl Core {
             let space = shared.space_mut(*keyspace);
             space.levels.push_flush(runs, *logical);
             space.levels.record_ticket(accepted[keyspace], false);
-            space.runs.append(runs);
+            space.runs.extend(runs.drain(..));
         }
         shared.published(
             built.iter().map(|(keyspace, _, _)| *keyspace),

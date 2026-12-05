@@ -621,7 +621,6 @@ impl<'e> CompactionJob<'e> {
         let report = self.report(inputs, &output);
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("job_before_publish", self.engine.stats());
-        let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
         let mut state = self.engine.write_shared();
         // A keyspace dropped during the build retired the inputs already, and
         // its ID is never reused: the output is discarded unpublished.
@@ -630,16 +629,19 @@ impl<'e> CompactionJob<'e> {
             self.engine.resources.changed();
             return Ok(CompactionReport::default());
         };
-        if space.runs.iter().filter(|run| is_input(run)).count() != inputs.len() {
+        if !space.runs.contains_all(inputs) {
             drop(state);
             unreachable!("compactions are serialized, so only this one removes runs");
         }
         #[cfg(feature = "diagnostics")]
         let bottom_bytes = if self.zero_seq {
-            let bottom = space.levels.runs().last().unwrap();
+            let bottom: Vec<_> = inputs
+                .iter()
+                .filter(|r| space.levels.is_bottom(r))
+                .collect();
             if self.source_count > 0 {
                 let (mut blocks, mut raw, mut segments) = (0, 0, 0);
-                for run in bottom.iter().filter(|r| is_input(r)) {
+                for run in bottom.iter().copied() {
                     let view = run.run.view();
                     blocks += view.block_count() as u64;
                     raw += run.run.merged_raw_len() as u64;
@@ -647,11 +649,7 @@ impl<'e> CompactionJob<'e> {
                 }
                 self.engine.chunks.bottom_inputs(blocks, raw, segments);
             }
-            bottom
-                .iter()
-                .filter(|r| is_input(r))
-                .map(|r| r.run.stored_len())
-                .sum()
+            bottom.iter().copied().map(|r| r.run.stored_len()).sum()
         } else {
             0
         };
@@ -688,7 +686,7 @@ impl<'e> CompactionJob<'e> {
             );
         }
         let space = state.space_mut(self.keyspace);
-        space.runs.retain(|run| !is_input(run));
+        space.runs.remove_named(inputs);
         #[cfg(test)]
         self.trace_outputs
             .lock()

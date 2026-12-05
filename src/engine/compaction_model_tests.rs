@@ -115,7 +115,7 @@ fn a_range_local_replacement_leaves_other_runs_shared() {
                 .take_while(|&&at| range(&state.only().runs[at]).0 <= high),
         );
         let update_bytes = state.only().runs[newest].run.as_bytes().len();
-        (picks, state.only().runs.clone(), update_bytes)
+        (picks, state.only().runs.to_vec(), update_bytes)
     };
     assert!(
         picks.len() < before.len() - 1,
@@ -131,7 +131,7 @@ fn a_range_local_replacement_leaves_other_runs_shared() {
             &mut MergeWorkspace::new(),
         )
         .unwrap();
-    let after = engine.core.read_state().only().runs.clone();
+    let after = engine.core.read_state().only().runs.to_vec();
     for (at, run) in before.iter().enumerate() {
         let kept = after.iter().any(|other| Arc::ptr_eq(other, run));
         assert_eq!(kept, !picks.contains(&at), "run {at}");
@@ -232,7 +232,7 @@ fn a_leveled_schedule_over_recovered_runs_keeps_levels_valid() {
             .all(|pair| range(&pair[0]).1 < range(&pair[1]).0)
     };
     // The fixture is settled before checkpointing: all runs are disjoint.
-    let mut recovered = engine.core.read_state().only().runs.clone();
+    let mut recovered = engine.core.read_state().only().runs.to_vec();
     recovered.sort_by_key(|run| range(run).0);
     assert!(recovered.len() > 4 && disjoint(&recovered));
     assert_eq!(engine.core.read_state().only().directory.group_count(), 1);
@@ -279,7 +279,7 @@ fn a_leveled_schedule_over_recovered_runs_keeps_levels_valid() {
                 .iter()
                 .map(|other| position(engine, other)),
         );
-        let before = engine.core.read_state().only().runs.clone();
+        let before = engine.core.read_state().only().runs.to_vec();
         let report = engine
             .compact_picked(
                 CompactionPolicy::default(),
@@ -296,7 +296,7 @@ fn a_leveled_schedule_over_recovered_runs_keeps_levels_valid() {
             let (largest, per_run) = cell.get();
             cell.set((largest.max(growth), per_run.max(per_output)));
         });
-        let after = engine.core.read_state().only().runs.clone();
+        let after = engine.core.read_state().only().runs.to_vec();
         for (at, old) in before.iter().enumerate() {
             let kept = after.iter().any(|new| Arc::ptr_eq(new, old));
             assert_eq!(

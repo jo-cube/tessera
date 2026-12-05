@@ -302,11 +302,12 @@ impl<'e> BuiltCompaction<'e> {
                 .levels
                 .record_merge(level, output.logical_bytes, stored);
         }
-        let is_removed = |run: &SharedRun| {
-            bottom.iter().any(|r| Arc::ptr_eq(r, run))
-                || sources.iter().any(|(r, _)| Arc::ptr_eq(r, run))
-        };
-        space.runs.retain(|r| !is_removed(r));
+        let removed: Vec<_> = bottom
+            .iter()
+            .chain(sources.iter().map(|(run, _)| run))
+            .cloned()
+            .collect();
+        space.runs.remove_named(&removed);
         space
             .runs
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
@@ -321,11 +322,6 @@ impl<'e> BuiltCompaction<'e> {
             &job.engine.gates.level0_flushes,
             &job.engine.gates.dir_version,
         );
-        let removed: Vec<_> = bottom
-            .iter()
-            .chain(sources.iter().map(|(r, _)| r))
-            .cloned()
-            .collect();
         state.retire_runs(job.keyspace, &removed);
         #[cfg(feature = "diagnostics")]
         {

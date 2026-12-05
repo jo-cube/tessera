@@ -74,7 +74,9 @@ impl RunDirectory {
     /// Partitions `runs`, which must have records. The result depends only on
     /// their key ranges and bounds and, between runs alike in both, on their
     /// order in `runs`.
-    pub(super) fn build(runs: &[SharedRun]) -> Self {
+    pub(super) fn build<'a>(runs: impl IntoIterator<Item = &'a SharedRun>) -> Self {
+        let runs: Vec<_> = runs.into_iter().cloned().collect();
+        super::pages::note(runs.len());
         let mut order: Vec<usize> = (0..runs.len()).collect();
         let range = |index: usize| runs[index].run.key_range().expect(NOT_EMPTY);
         order.sort_by(|&a, &b| {

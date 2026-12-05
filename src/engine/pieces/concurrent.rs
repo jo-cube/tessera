@@ -185,7 +185,7 @@ impl CompactionJob<'_> {
                 .map_err(|_| CompactionError::Stale)?;
             space
                 .runs
-                .retain(|r| !split.iter().any(|(old, _)| Arc::ptr_eq(old, r)));
+                .remove_named(&split.iter().map(|(old, _)| old.clone()).collect::<Vec<_>>());
             space
                 .runs
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));

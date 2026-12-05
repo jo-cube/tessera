@@ -113,6 +113,33 @@ impl Loaded {
         }
         let mut core = Core::with_pool(options, self.pool);
         core.dictionary_memory = self.dictionary_memory;
+        let mut recovered = Vec::with_capacity(self.keyspaces.len());
+        for keyspace in self.keyspaces {
+            let name: Arc<str> = Arc::from(keyspace.name);
+            let mut space = KeyspaceState::new(
+                keyspace.id,
+                Arc::clone(&name),
+                options.level_ratio,
+                SessionRule::Unset,
+            );
+            let active_target = keyspace
+                .active_dictionary
+                .as_ref()
+                .map_or(0, |d| d.bytes.len());
+            {
+                let mut dict = space.dictionaries.state.lock().unwrap();
+                dict.active = keyspace.active_dictionary;
+                dict.target = active_target;
+            }
+            space.runs = keyspace
+                .runs
+                .iter()
+                .map(|(_, _, run)| Arc::clone(run))
+                .collect();
+            space.levels = Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
+            space.directory = keyspace.directory;
+            recovered.push((keyspace.id, name, space));
+        }
         {
             core.writes.last_seq.store(self.ceiling, Ordering::Release);
             let mut parts = core.write_all_partitions();
@@ -128,35 +155,12 @@ impl Loaded {
             }
             let mut state = core.write_shared();
             state.next_keyspace = self.next_keyspace;
-            for keyspace in self.keyspaces {
-                let name: Arc<str> = Arc::from(keyspace.name);
-                let mut space = KeyspaceState::new(
-                    keyspace.id,
-                    Arc::clone(&name),
-                    options.level_ratio,
-                    SessionRule::Unset,
-                );
-                let active_target = keyspace
-                    .active_dictionary
-                    .as_ref()
-                    .map_or(0, |d| d.bytes.len());
-                {
-                    let mut dict = space.dictionaries.state.lock().unwrap();
-                    dict.active = keyspace.active_dictionary;
-                    dict.target = active_target;
-                }
-                space.runs = keyspace
-                    .runs
-                    .iter()
-                    .map(|(_, _, run)| Arc::clone(run))
-                    .collect();
-                space.levels =
-                    Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
-                space.directory = keyspace.directory;
-                state.names.insert(name, keyspace.id);
-                state.keyspaces.insert(keyspace.id, space);
-                state.account_runs(keyspace.id);
+            for (id, name, space) in recovered {
+                state.names.insert(name, id);
+                state.keyspaces.insert(id, space);
+                state.account_runs(id);
             }
+
             state.refresh_directories(&core.gates.dir_version);
             state.levels_changed(&core.gates.level0_flushes);
         }

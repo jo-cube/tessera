@@ -487,6 +487,12 @@ impl Levels {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn is_bottom(&self, run: &SharedRun) -> bool {
+        self.find(run)
+            .is_some_and(|(level, _)| level == self.depth())
+    }
+
     /// The level holding `run`.
     #[cfg(test)]
     pub(super) fn level_of(&self, run: &SharedRun) -> Option<usize> {
@@ -1413,7 +1419,8 @@ impl Levels {
         self.flushes = self.flushes.iter().rev().copied().collect();
     }
 
-    pub(super) fn check(&self, runs: &[SharedRun]) {
+    pub(super) fn check<'a>(&self, runs: impl IntoIterator<Item = &'a SharedRun>) {
+        let runs: Vec<_> = runs.into_iter().collect();
         let members: usize = self.levels.iter().map(Pages::len).sum();
         assert_eq!(members, runs.len(), "levels hold every published run once");
         let mut seen: Vec<*const super::Published> =

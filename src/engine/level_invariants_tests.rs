@@ -1292,7 +1292,7 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
         let id = state.only_id();
         let space = state.only_mut();
         let dirty = build_dirty(&engine.core.chunks);
-        space.runs = vec![Arc::clone(&dirty)];
+        space.runs = vec![Arc::clone(&dirty)].into();
         space.levels = Levels::recovered(&[(1, 0, dirty)], 1, 10);
         state.published(
             [id],
@@ -1314,7 +1314,7 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
         let id = state.only_id();
         let space = state.only_mut();
         let dirty = build_dirty(&engine.core.chunks);
-        space.runs = vec![Arc::clone(&dirty)];
+        space.runs = vec![Arc::clone(&dirty)].into();
         space.levels = Levels::recovered(&[(1, 0, dirty)], 1, 10);
         state.published(
             [id],
@@ -1354,7 +1354,7 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
             run: older_run,
             checkpoint_crc: std::sync::OnceLock::new(),
         });
-        space.runs = vec![Arc::clone(&older), Arc::clone(&dirty)];
+        space.runs = vec![Arc::clone(&older), Arc::clone(&dirty)].into();
         space.levels = Levels::recovered(&[(0, 0, older), (1, 0, dirty)], 1, 10);
         state.published(
             [id],
@@ -1402,7 +1402,7 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
             run: newer_l1_run,
             checkpoint_crc: std::sync::OnceLock::new(),
         });
-        space.runs = vec![Arc::clone(&newer_l1), Arc::clone(&dirty)];
+        space.runs = vec![Arc::clone(&newer_l1), Arc::clone(&dirty)].into();
         space.levels = Levels::recovered(&[(1, 0, newer_l1), (2, 0, dirty)], 2, 10);
         state.published(
             [id],
@@ -1453,7 +1453,7 @@ fn fragmented_neighbours_coalesce_when_their_sum_fits_one_target_run() {
         let space = state.only_mut();
         let r1 = build_clean(&engine.core.chunks, 1, 0..50); // ~5.4 KiB logical
         let r2 = build_clean(&engine.core.chunks, 2, 50..64); // ~1.5 KiB logical
-        space.runs = vec![Arc::clone(&r1), Arc::clone(&r2)];
+        space.runs = vec![Arc::clone(&r1), Arc::clone(&r2)].into();
         space.levels = Levels::recovered(&[(1, 0, r1), (1, 0, r2)], 1, 10);
         state.published(
             [id],
@@ -1482,7 +1482,7 @@ fn fragmented_neighbours_coalesce_when_their_sum_fits_one_target_run() {
             .map(|g| build_clean(&engine.core.chunks, g as u128 + 1, g * 8..(g + 1) * 8))
             .collect();
         let layout: Vec<_> = runs.iter().map(|r| (1, 0, Arc::clone(r))).collect();
-        space.runs = runs;
+        space.runs = runs.into();
         space.levels = Levels::recovered(&layout, 1, 10);
         state.published(
             [id],

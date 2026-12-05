@@ -570,7 +570,7 @@ fn key(index: u64) -> Vec<u8> {
 /// The directory holds exactly the state's runs.
 fn assert_published(engine: &Engine) {
     let state = engine.core.read_state();
-    check_invariants(&state.only().runs, &state.only().directory);
+    check_invariants(&state.only().runs.to_vec(), &state.only().directory);
 }
 
 /// Flushes, compactions and recovery each publish a directory of exactly the

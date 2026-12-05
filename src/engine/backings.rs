@@ -34,6 +34,10 @@ impl Backings {
         }
     }
 
+    pub(super) fn contains(&self, id: usize) -> bool {
+        self.aliases.contains_key(&id)
+    }
+
     pub(super) fn total(&self) -> usize {
         self.stored + self.held
     }
