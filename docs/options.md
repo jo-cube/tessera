@@ -56,8 +56,8 @@ Target size multiplier between adjacent levels below level 0.
 
 ### `background_threads`
 
-Number of builder threads, started with the engine, that build flush slices
-and compaction pieces in parallel, flush slices first. At most this many flush
+Number of pool threads, started with the engine, that build flush slices,
+compaction pieces and dictionary training attempts, flush slices first. At most this many flush
 slices build at once; see [cohort rotation and flush](../ARCHITECTURE.md#data-flow)
 for how slices are sized. During `Engine::open`, checkpoint validation uses the
 greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
@@ -66,9 +66,11 @@ uses one thread.
 - **Raising it** flushes, drains compaction and recovers checkpoints sooner,
   using more CPU and transient build memory at once. Each builder beyond the
   first can hold up to 64 MiB more merge workspace, or one flush builder's
-  workspace (all builders together hold at most `memory_limit / 8` when it is
-  set, so a tight limit builds fewer slices at once), and the unpublished
-  output of one piece, about one target bottom run; all count against
+  workspace, and the unpublished output of one piece, about one target bottom
+  run. Each flush or compaction job scales its parallel workspace allowance
+  down under `memory_limit`; concurrent jobs and dictionary training add their
+  own charged workspace. See [pressure and pieces](../ARCHITECTURE.md#data-flow)
+  for the allowance and minimum single-builder requirement. All count against
   `memory_limit`.
 - **Lowering it** leaves more CPU for application threads.
 

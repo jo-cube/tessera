@@ -107,9 +107,12 @@ large write ─▶ private runs ────────────────
   overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
-  source bytes against the byte bound. The shared
-  parallel workspace allowance is 64 MiB per configured builder, capped at
-  one eighth of `memory_limit` when set; tight budgets reduce concurrency. When ordinary work is idle and either level 0 is non-empty or active
+  source bytes against the byte bound. The
+  parallel workspace allowance for each flush or compaction job is 64 MiB per
+  configured builder, capped at one eighth of `memory_limit` when set; tight
+  budgets reduce concurrency. A single builder still receives the workspace
+  its input requires when that exceeds the allowance. Concurrent jobs and
+  dictionary training charge additional workspace. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
   seconds, then flushes the active cohort (aligned to the oldest level-0 group's
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
