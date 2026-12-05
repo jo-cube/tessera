@@ -238,7 +238,7 @@ impl Core {
             ledger.held(Account::BuildOutput),
             ledger.held(Account::BuildWorkspace),
         );
-        let dictionaries = self.dictionary_memory.0.load(Ordering::Relaxed);
+        let dictionaries = ledger.held(Account::Dictionaries);
         let records = self
             .records
             .as_ref()
@@ -246,7 +246,6 @@ impl Core {
         // The ledger's charges, then the sources read where they are kept.
         let used = [
             ledger.used(),
-            dictionaries,
             records,
             memtables,
             shared.run_bytes,

@@ -247,7 +247,7 @@ impl Core {
             return Ok(());
         }
         let candidate =
-            SharedDictionary::train(&train, &sizes, job.target, self.dictionary_memory.clone());
+            SharedDictionary::train(&train, &sizes, job.target, Arc::clone(self.chunks.ledger()));
         let active = job.context.active();
         let none = evaluate(&held, None, self.encoding);
         let old = active

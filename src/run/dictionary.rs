@@ -1,8 +1,9 @@
 //! Immutable trained dictionaries shared by a keyspace's runs and encoders.
 
+use crate::ledger::{Account, Charge, Ledger};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zstd_safe::{CDict, DDict};
 
@@ -20,10 +21,6 @@ pub(crate) const MAX_SAMPLE: usize = 24 << 20;
 pub(crate) const SAMPLE_CHUNK: usize = 16 << 10;
 /// An independent probe adds about one sixty-fourth of normal encoding work.
 pub(super) const PROBE_INTERVAL: u64 = 64;
-
-/// Counts dictionaries including ones held only by snapshots or build jobs.
-#[derive(Default, Debug)]
-pub(crate) struct DictionaryMemory(pub(crate) AtomicUsize);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DictionaryObservation {
@@ -109,26 +106,24 @@ pub(crate) struct SharedDictionary {
     pub(crate) bytes: Box<[u8]>,
     pub(super) cdict: CDict<'static>,
     pub(super) ddict: DDict<'static>,
-    memory: Arc<DictionaryMemory>,
-    charged: usize,
+    /// Held until the last run, snapshot or build using it drops.
+    charge: Charge,
 }
 
 impl SharedDictionary {
-    pub(crate) fn new(id: u64, bytes: Vec<u8>, memory: Arc<DictionaryMemory>) -> Option<Arc<Self>> {
+    pub(crate) fn new(id: u64, bytes: Vec<u8>, ledger: Arc<Ledger>) -> Option<Arc<Self>> {
         if id == 0 || bytes.len() > MAX_DICTIONARY || zstd_safe::get_dict_id(&bytes).is_none() {
             return None;
         }
         let ddict = DDict::try_create(&bytes)?;
         let cdict = CDict::try_create(&bytes, super::codec::ZSTD_LEVEL)?;
         let charged = size_of::<Self>() + bytes.len() + ddict.sizeof() + cdict.sizeof();
-        memory.0.fetch_add(charged, Ordering::Relaxed);
         Some(Arc::new(Self {
             id,
             bytes: bytes.into_boxed_slice(),
             cdict,
             ddict,
-            memory,
-            charged,
+            charge: ledger.charge(Account::Dictionaries, charged),
         }))
     }
 
@@ -136,7 +131,7 @@ impl SharedDictionary {
         samples: &[u8],
         sizes: &[usize],
         target: usize,
-        memory: Arc<DictionaryMemory>,
+        ledger: Arc<Ledger>,
     ) -> Option<Arc<Self>> {
         let mut bytes = Vec::with_capacity(target.clamp(MIN_DICTIONARY, MAX_DICTIONARY));
         zstd_safe::train_from_buffer(&mut bytes, samples, sizes).ok()?;
@@ -144,18 +139,12 @@ impl SharedDictionary {
         let id = RandomState::new()
             .hash_one(NEXT.fetch_add(1, Ordering::Relaxed))
             .max(1);
-        Self::new(id, bytes, memory)
+        Self::new(id, bytes, ledger)
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn memory(&self) -> usize {
-        self.charged
-    }
-}
-
-impl Drop for SharedDictionary {
-    fn drop(&mut self) {
-        self.memory.0.fetch_sub(self.charged, Ordering::Relaxed);
+        self.charge.bytes()
     }
 }
 
@@ -164,7 +153,7 @@ impl fmt::Debug for SharedDictionary {
         f.debug_struct("SharedDictionary")
             .field("id", &self.id)
             .field("bytes", &self.bytes.len())
-            .field("charged", &self.charged)
+            .field("charged", &self.charge.bytes())
             .finish()
     }
 }
@@ -205,13 +194,8 @@ mod tests {
             samples.extend_from_slice(s.as_bytes());
             sizes.push(s.len());
         }
-        let dict = SharedDictionary::train(
-            &samples,
-            &sizes,
-            MIN_DICTIONARY,
-            Arc::new(DictionaryMemory::default()),
-        )
-        .expect("trained dictionary");
+        let dict = SharedDictionary::train(&samples, &sizes, MIN_DICTIONARY, Ledger::new())
+            .expect("trained dictionary");
         let blocks: Vec<Vec<u8>> = (0..16)
             .map(|i| format!("{{\"kind\":\"event\",\"id\":{i},\"payload\":\"repeated-vocabulary-segment-0\"}}").into_bytes())
             .collect();

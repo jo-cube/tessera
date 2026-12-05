@@ -7,7 +7,7 @@ use crate::run::{
 
 pub(crate) fn trained(
     seed: u32,
-    memory: std::sync::Arc<crate::run::DictionaryMemory>,
+    memory: std::sync::Arc<crate::ledger::Ledger>,
 ) -> std::sync::Arc<crate::run::SharedDictionary> {
     let mut samples = Vec::new();
     let mut sizes = Vec::new();
@@ -98,11 +98,11 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
     drop(copy);
     assert!(weak.upgrade().is_none());
     assert_eq!(
-        memory.0.load(std::sync::atomic::Ordering::Relaxed),
+        memory.held(crate::ledger::Account::Dictionaries),
         wrong.memory()
     );
     drop(wrong);
-    assert_eq!(memory.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(memory.held(crate::ledger::Account::Dictionaries), 0);
 }
 
 #[test]
@@ -394,8 +394,7 @@ fn raw_literal_runs_round_trip_without_literal_tables() {
 
 #[test]
 fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
-    use crate::run::{DictionaryMemory, SharedDictionary};
-    use std::sync::Arc;
+    use crate::run::SharedDictionary;
 
     // Build a >128 KiB trained dictionary and verify small blocks referencing
     // offsets across the entire dictionary as well as an oversized value.
@@ -425,13 +424,8 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         }
         sizes.push(samples.len() - start);
     }
-    let dict = SharedDictionary::train(
-        &samples,
-        &sizes,
-        200 << 10,
-        Arc::new(DictionaryMemory::default()),
-    )
-    .expect("trained dictionary");
+    let dict = SharedDictionary::train(&samples, &sizes, 200 << 10, crate::ledger::Ledger::new())
+        .expect("trained dictionary");
     assert!(dict.bytes.len() > 128 << 10);
 
     for raw_literals in [false, true] {

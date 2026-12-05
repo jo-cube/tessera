@@ -176,7 +176,7 @@ fn dictionary_file(dictionary: &crate::run::SharedDictionary) -> Vec<u8> {
 fn recover_dictionary(
     bytes: &[u8],
     id: u64,
-    memory: Arc<crate::run::DictionaryMemory>,
+    ledger: Arc<crate::ledger::Ledger>,
 ) -> Option<Arc<crate::run::SharedDictionary>> {
     if bytes.len() < 24
         || &bytes[..8] != b"TSRDICT1"
@@ -186,7 +186,7 @@ fn recover_dictionary(
     {
         return None;
     }
-    crate::run::SharedDictionary::new(id, bytes[20..bytes.len() - 4].to_vec(), memory)
+    crate::run::SharedDictionary::new(id, bytes[20..bytes.len() - 4].to_vec(), ledger)
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {

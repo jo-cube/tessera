@@ -406,7 +406,7 @@ fn declining_a_copy_after_reading_its_bound_reloads_the_next_block() {
 
 #[test]
 fn incompatible_settled_blocks_are_not_decoded_twice() {
-    use crate::run::{DictionaryContext, DictionaryMemory, SharedDictionary};
+    use crate::run::{DictionaryContext, SharedDictionary};
     use std::sync::Arc;
 
     let base = bottom(30, |_| 0, |_| false);
@@ -418,13 +418,8 @@ fn incompatible_settled_blocks_are_not_decoded_twice() {
         samples.extend_from_slice(&v);
         sizes.push(v.len());
     }
-    let dict = SharedDictionary::train(
-        &samples,
-        &sizes,
-        16 << 10,
-        Arc::new(DictionaryMemory::default()),
-    )
-    .expect("trained dictionary");
+    let dict = SharedDictionary::train(&samples, &sizes, 16 << 10, crate::ledger::Ledger::new())
+        .expect("trained dictionary");
     let context = Arc::new(DictionaryContext::default());
     context.state.lock().unwrap().active = Some(dict);
 

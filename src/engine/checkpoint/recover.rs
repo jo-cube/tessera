@@ -101,7 +101,6 @@ pub(super) struct Loaded {
     next_keyspace: u32,
     keyspaces: Vec<LoadedKeyspace>,
     pool: ChunkPool,
-    dictionary_memory: Arc<crate::run::DictionaryMemory>,
 }
 
 impl Loaded {
@@ -110,8 +109,7 @@ impl Loaded {
             let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
             ids.1 = ids.1.max(self.next_run_id);
         }
-        let mut core = Core::with_pool(options, self.pool);
-        core.dictionary_memory = self.dictionary_memory;
+        let core = Core::with_pool(options, self.pool);
         let mut recovered = Vec::with_capacity(self.keyspaces.len());
         for keyspace in self.keyspaces {
             let name: Arc<str> = Arc::from(keyspace.name);
@@ -308,7 +306,7 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let dictionary_memory = Arc::new(crate::run::DictionaryMemory::default());
+    let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
     let mut dictionaries = HashMap::new();
     for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
         if dictionaries.contains_key(&entry.id) {
@@ -319,11 +317,10 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         if bytes.len() != entry.len as usize || crc(&[&bytes]) != entry.sum {
             return Err(corrupt(&path, Damage::Checksum));
         }
-        let dictionary = recover_dictionary(&bytes, entry.id, dictionary_memory.clone())
+        let dictionary = recover_dictionary(&bytes, entry.id, Arc::clone(pool.ledger()))
             .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
         dictionaries.insert(entry.id, dictionary);
     }
-    let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
     let mut runs_by_keyspace =
         vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
     let mut records = 0u64;
@@ -457,7 +454,6 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         next_run_id: manifest.next_run_id,
         next_keyspace: manifest.next_keyspace,
         keyspaces,
-        dictionary_memory,
         pool,
     })
 }

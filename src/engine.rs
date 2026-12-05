@@ -607,7 +607,6 @@ struct Core {
     #[cfg(test)]
     before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
-    dictionary_memory: Arc<crate::run::DictionaryMemory>,
     /// Per-partition memtable state, lock, writer-priority gate and combiner.
     partitions: Box<[Partition]>,
     /// Written by every write.
@@ -771,7 +770,6 @@ impl Core {
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
         Self {
             chunks,
-            dictionary_memory: Arc::default(),
             #[cfg(test)]
             before_dictionary: Mutex::new(None),
             partitions,

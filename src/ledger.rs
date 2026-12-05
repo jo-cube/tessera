@@ -20,10 +20,12 @@ pub(crate) enum Account {
     BuildOutput,
     /// Estimated workspace of builds in flight, training included.
     BuildWorkspace,
+    /// Dictionaries, with their prepared compression and decompression tables.
+    Dictionaries,
 }
 
 impl Account {
-    const COUNT: usize = 2;
+    const COUNT: usize = 3;
 }
 
 /// One account's total, on a cache line of its own.
@@ -159,6 +161,10 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Changes the bytes charged to `bytes`, without waking waiters.
     pub(crate) fn resize(&mut self, bytes: usize) {
         if bytes > self.bytes {
