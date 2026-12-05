@@ -3,7 +3,7 @@
 //! Maintenance can finish above the budget so it can reclaim writer space.
 
 use super::*;
-use std::sync::Condvar;
+use crate::ledger::{Account, Charge, Ledger};
 use std::sync::atomic::Ordering;
 
 /// Aligned so that waits and background builds, which write it, share no
@@ -11,12 +11,12 @@ use std::sync::atomic::Ordering;
 #[derive(Default)]
 #[repr(align(128))]
 pub(super) struct Progress {
-    event: Mutex<Estimates>,
+    /// The engine's ledger, which build estimates are charged to.
+    ledger: Arc<Ledger>,
     /// The engine-wide bound on charged build workspace, which compaction
     /// pieces are admitted against ([`Progress::admit_build`]) and flushes
     /// size their concurrency by.
     workspace_bound: usize,
-    changed: Condvar,
     pub(super) outputs: Arc<crate::run::OutputCounters>,
     #[cfg(feature = "diagnostics")]
     pub(super) writer_wait_ns: std::sync::atomic::AtomicU64,
@@ -66,12 +66,6 @@ pub(super) struct Progress {
     pub(super) tail_compaction_bytes: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) neighbour_merges: std::sync::atomic::AtomicU64,
-}
-
-#[derive(Default)]
-struct Estimates {
-    output: usize,
-    workspace: usize,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -155,14 +149,15 @@ impl Progress {
             started: std::time::Instant::now(),
         }
     }
+    /// Wakes writers waiting for memory after a change that freed some.
     pub(super) fn changed(&self) {
-        drop(self.event.lock().unwrap_or_else(PoisonError::into_inner));
-        self.changed.notify_all();
+        self.ledger.notify();
     }
 
-    pub(super) fn with_workspace_bound(workspace_bound: usize) -> Self {
+    pub(super) fn new(workspace_bound: usize, ledger: Arc<Ledger>) -> Self {
         Self {
             workspace_bound,
+            ledger,
             ..Self::default()
         }
     }
@@ -171,9 +166,9 @@ impl Progress {
         self.workspace_bound
     }
 
-    pub(super) fn build(&self, output: usize, workspace: usize) -> BuildCharge<'_> {
-        let estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
-        self.charge(estimates, output, workspace)
+    pub(super) fn build(&self, output: usize, workspace: usize) -> BuildCharge {
+        let workspace = self.ledger.charge(Account::BuildWorkspace, workspace);
+        self.charged(output, workspace)
     }
 
     /// Charges a build as [`Progress::build`] does if the workspace charged
@@ -184,74 +179,38 @@ impl Progress {
         output: usize,
         workspace: usize,
         alone: bool,
-    ) -> Option<BuildCharge<'_>> {
-        let estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
-        let fits = estimates.workspace.saturating_add(workspace) <= self.workspace_bound;
-        (alone || fits).then(|| self.charge(estimates, output, workspace))
+    ) -> Option<BuildCharge> {
+        let workspace = if alone {
+            self.ledger.charge(Account::BuildWorkspace, workspace)
+        } else {
+            self.ledger
+                .charge_within(Account::BuildWorkspace, workspace, self.workspace_bound)?
+        };
+        Some(self.charged(output, workspace))
     }
 
-    fn charge(
-        &self,
-        mut estimates: std::sync::MutexGuard<'_, Estimates>,
-        output: usize,
-        workspace: usize,
-    ) -> BuildCharge<'_> {
-        estimates.output = estimates.output.saturating_add(output);
-        estimates.workspace = estimates.workspace.saturating_add(workspace);
+    fn charged(&self, output: usize, workspace: Charge) -> BuildCharge {
         #[cfg(test)]
         self.peak_workspace
-            .fetch_max(estimates.workspace, Ordering::Relaxed);
+            .fetch_max(self.ledger.held(Account::BuildWorkspace), Ordering::Relaxed);
         BuildCharge {
-            progress: self,
-            output,
+            output: self.ledger.charge(Account::BuildOutput, output),
             workspace,
         }
     }
-
-    fn estimates(&self) -> (usize, usize) {
-        let estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
-        (estimates.output, estimates.workspace)
-    }
 }
 
-pub(super) struct BuildCharge<'a> {
-    progress: &'a Progress,
-    output: usize,
-    workspace: usize,
+/// A build's estimated output and workspace, returned when it ends.
+pub(super) struct BuildCharge {
+    output: Charge,
+    workspace: Charge,
 }
 
-impl BuildCharge<'_> {
+impl BuildCharge {
     /// Replaces the build estimates with the output and workspace still held.
     pub(super) fn finished(&mut self, output: usize, workspace: usize) {
-        let mut estimates = self
-            .progress
-            .event
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        estimates.output = estimates
-            .output
-            .saturating_sub(self.output)
-            .saturating_add(output);
-        estimates.workspace = estimates
-            .workspace
-            .saturating_sub(self.workspace)
-            .saturating_add(workspace);
-        self.output = output;
-        self.workspace = workspace;
-    }
-}
-
-impl Drop for BuildCharge<'_> {
-    fn drop(&mut self) {
-        let mut estimates = self
-            .progress
-            .event
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        estimates.output = estimates.output.saturating_sub(self.output);
-        estimates.workspace = estimates.workspace.saturating_sub(self.workspace);
-        drop(estimates);
-        self.progress.changed.notify_all();
+        self.output.resize(output);
+        self.workspace.resize(workspace);
     }
 }
 
@@ -274,13 +233,19 @@ impl Core {
     fn usage_with_memtables(&self, memtables: usize, shared: &SharedState) -> Usage {
         let snapshots = shared.retained().bytes;
         let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
-        let (build_output, build_workspace) = self.resources.estimates();
+        let ledger = self.chunks.ledger();
+        let (build_output, build_workspace) = (
+            ledger.held(Account::BuildOutput),
+            ledger.held(Account::BuildWorkspace),
+        );
         let dictionaries = self.dictionary_memory.0.load(Ordering::Relaxed);
         let records = self
             .records
             .as_ref()
             .map_or(0, records::RecordCache::charged);
+        // The ledger's charges, then the sources read where they are kept.
         let used = [
+            ledger.used(),
             dictionaries,
             records,
             memtables,
@@ -289,8 +254,6 @@ impl Core {
             snapshots,
             pool_reserve,
             pool_unaccounted,
-            build_output,
-            build_workspace,
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add);
@@ -361,34 +324,21 @@ impl Core {
         error.map_or(Ok(()), |error| Err(UpdateError::Rejected(error)))
     }
 
+    /// Waits for memory to be freed: `briefly`, or until a build returns its
+    /// estimates if any is charged.
     fn wait_for_publication_unlocked(&self, briefly: bool) {
-        let event = self
-            .resources
-            .event
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !briefly && event.output == 0 && event.workspace == 0 {
-            return;
-        }
+        let builds_idle = |ledger: &Ledger| {
+            !briefly
+                && ledger.held(Account::BuildOutput) == 0
+                && ledger.held(Account::BuildWorkspace) == 0
+        };
         #[cfg(feature = "diagnostics")]
-        let _waiting = self.resources.waiting();
-        #[cfg(feature = "diagnostics")]
-        let _memory = self.resources.memory_waiting();
-        if briefly {
-            drop(
-                self.resources
-                    .changed
-                    .wait_timeout(event, SOFT_WAIT)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-        } else {
-            drop(
-                self.resources
-                    .changed
-                    .wait(event)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-        }
+        let waiting = || (self.resources.waiting(), self.resources.memory_waiting());
+        #[cfg(not(feature = "diagnostics"))]
+        let waiting = || ();
+        self.chunks
+            .ledger()
+            .wait(builds_idle, briefly.then_some(SOFT_WAIT), waiting);
     }
 
     /// Admits a writer to partition `p` for memory and level 0. The caller
@@ -549,6 +499,13 @@ mod tests {
     use std::sync::{Barrier, mpsc};
     use std::time::{Duration, Instant};
 
+    fn estimates(progress: &Progress) -> (usize, usize) {
+        (
+            progress.ledger.held(Account::BuildOutput),
+            progress.ledger.held(Account::BuildWorkspace),
+        )
+    }
+
     /// Estimates as large as an unlimited allowance saturate instead of
     /// overflowing, and release back to zero.
     #[test]
@@ -556,11 +513,11 @@ mod tests {
         let progress = Progress::default();
         let large = progress.build(usize::MAX, usize::MAX);
         let small = progress.build(1, 1);
-        assert_eq!(progress.estimates(), (usize::MAX, usize::MAX));
+        assert_eq!(estimates(&progress), (usize::MAX, usize::MAX));
         drop(large);
-        assert_eq!(progress.estimates(), (0, 0));
+        assert_eq!(estimates(&progress), (0, 0));
         drop(small);
-        assert_eq!(progress.estimates(), (0, 0));
+        assert_eq!(estimates(&progress), (0, 0));
     }
 
     #[test]
@@ -570,7 +527,7 @@ mod tests {
         let mut small = progress.build(1, 1);
         drop(large);
         small.finished(0, 0);
-        assert_eq!(progress.estimates(), (0, 0));
+        assert_eq!(estimates(&progress), (0, 0));
     }
 
     fn fixture(rounds: u8) -> Core {

@@ -353,7 +353,7 @@ impl<'e> CompactionJob<'e> {
         threads: Option<usize>,
         workspace_allowance: usize,
         budget: Option<Arc<crate::run::OutputBudget>>,
-    ) -> Result<(crate::run::Compacted, resources::BuildCharge<'e>), CompactionError> {
+    ) -> Result<(crate::run::Compacted, resources::BuildCharge), CompactionError> {
         let (spec, mut charge) = self.build_spec(inputs, workspace_allowance, budget.as_ref());
         let output = match budget {
             Some(_) => spec.build(workspace, None),
@@ -374,7 +374,7 @@ impl<'e> CompactionJob<'e> {
         inputs: &[SharedRun],
         workspace_allowance: usize,
         budget: Option<&Arc<crate::run::OutputBudget>>,
-    ) -> (BuildSpec, resources::BuildCharge<'e>) {
+    ) -> (BuildSpec, resources::BuildCharge) {
         let estimate = inputs.iter().fold(0usize, |sum, run| {
             sum.saturating_add(run.run.build_estimate())
         });
@@ -440,7 +440,7 @@ impl<'e> CompactionJob<'e> {
     /// Records a finished build in its charge.
     pub(super) fn built(
         &self,
-        charge: &mut resources::BuildCharge<'e>,
+        charge: &mut resources::BuildCharge,
         output: &crate::run::Compacted,
     ) {
         #[cfg(test)]
@@ -574,7 +574,7 @@ impl fmt::Debug for CompactionJob<'_> {
 
 /// A compaction with its output built but not visible to anyone.
 pub(super) struct BuiltCompaction<'e> {
-    pub(super) charge: resources::BuildCharge<'e>,
+    pub(super) charge: resources::BuildCharge,
     pub(super) job: CompactionJob<'e>,
     pub(super) output: crate::run::Compacted,
 }
@@ -615,7 +615,7 @@ impl<'e> CompactionJob<'e> {
         &self,
         inputs: &[SharedRun],
         output: crate::run::Compacted,
-        charge: resources::BuildCharge<'e>,
+        charge: resources::BuildCharge,
         _record_job: bool,
     ) -> Result<CompactionReport, CompactionError> {
         let report = self.report(inputs, &output);

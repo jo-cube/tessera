@@ -348,7 +348,7 @@ impl CompactionJob<'_> {
     /// Builds the queued pieces on the builder pool, `workers` at once
     /// within `capacity`, and publishes each as it finishes, in any order.
     fn run_pieces(&self, queue: &mut Queue, capacity: usize, workers: usize, hard_cap: bool) {
-        let mut held: HashMap<usize, (Piece, resources::BuildCharge<'_>)> = HashMap::new();
+        let mut held: HashMap<usize, (Piece, resources::BuildCharge)> = HashMap::new();
         // Join running tasks before releasing their charges when unwinding.
         let batch = builders::Batch::new(&self.engine.builders, builders::Priority::Compaction);
         loop {

@@ -36,7 +36,7 @@ impl<'e> CompactionJob<'e> {
     }
 
     /// Charges a read workspace that bounds `runs`, for as long as it is held.
-    fn read_charge(&self, runs: &[SharedRun]) -> resources::BuildCharge<'e> {
+    fn read_charge(&self, runs: &[SharedRun]) -> resources::BuildCharge {
         let largest = runs.iter().map(|run| run.largest_block).max().unwrap_or(0);
         let estimate = crate::run::ReadWorkspace::estimate(largest);
         self.engine.resources.build(0, estimate)

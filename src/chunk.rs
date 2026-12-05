@@ -6,6 +6,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::ledger::Ledger;
+
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 pub(crate) const RESERVE_BYTES: usize = 32 << 20;
 
@@ -33,6 +35,8 @@ struct Pool {
     /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
     slots: Box<[UsageSlot]>,
     counters: Counters,
+    /// The memory ledger of the engine this pool belongs to.
+    ledger: Arc<Ledger>,
 }
 
 /// Cumulative work performed by this engine, including abandoned builds.
@@ -150,7 +154,13 @@ impl ChunkPool {
             }),
             slots: (0..count).map(|_| UsageSlot::default()).collect(),
             counters: Counters::default(),
+            ledger: Ledger::new(),
         }))
+    }
+
+    /// The memory ledger of the engine this pool belongs to.
+    pub(crate) fn ledger(&self) -> &Arc<Ledger> {
+        &self.0.ledger
     }
 
     fn default_slot(&self) -> usize {

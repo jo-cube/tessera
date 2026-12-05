@@ -205,7 +205,7 @@ impl fmt::Debug for FlushJob<'_> {
 
 /// A flush with its runs built but not visible to anyone.
 pub(super) struct BuiltFlush<'e> {
-    charge: resources::BuildCharge<'e>,
+    charge: resources::BuildCharge,
     job: FlushJob<'e>,
     /// Each keyspace with records in the tables, and its runs.
     pub(super) spaces: Vec<(u32, crate::memtable::SpaceRuns)>,

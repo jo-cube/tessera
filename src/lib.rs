@@ -107,6 +107,7 @@ mod chunk;
 extern crate self as tessera;
 
 mod engine;
+mod ledger;
 mod memtable;
 mod run;
 
