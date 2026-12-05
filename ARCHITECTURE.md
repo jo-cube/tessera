@@ -314,6 +314,14 @@ write or ingested batch can exceed the limit by its own size. Maintenance
 (flushes, compaction, checkpoints) is never refused so reclamation always makes
 progress.
 
+Build estimates, dictionaries, record-cache shards and the chunk pool's free
+reserve hold charges in one per-engine ledger (`src/ledger.rs`), returned when
+the holder drops; its totals are per-account atomics read without a lock.
+Sources that change on every write (memtable usage and the pool's checked-out
+slack) and the published and retained runs are added when usage is read, so a
+write touches no ledger state. A writer waiting for memory waits on the ledger,
+and a returned charge or a publication wakes it.
+
 ## Checkpoints
 
 A checkpoint pins one structural snapshot at a cohort rotation, flushes those
