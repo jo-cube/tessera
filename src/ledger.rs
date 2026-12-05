@@ -273,10 +273,11 @@ mod tests {
             });
             crate::test_support::wait_until(|| ledger.waiting.load(SeqCst) > 0);
             drop(charge);
-            let seen = done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("a dropped charge must wake the waiter");
-            assert_eq!(seen, 0);
+            let seen = done_rx.recv_timeout(Duration::from_secs(5));
+            // Release a waiter the drop did not wake, so the test fails
+            // instead of hanging at the end of the scope.
+            ledger.notify();
+            assert_eq!(seen, Ok(0), "a dropped charge must wake the waiter");
         });
         assert_eq!(ledger.used(), 0);
     }
