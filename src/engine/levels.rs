@@ -1410,14 +1410,15 @@ impl Levels {
         None
     }
 
-    /// Checks the invariants against `runs`, the published set: every run
-    /// in exactly one level, deeper levels sorted and strictly disjoint,
-    /// level 0's flush tags beside it, and byte counts exact.
     #[cfg(test)]
     pub(super) fn reverse_l0_flushes(&mut self) {
         self.flushes = self.flushes.iter().rev().copied().collect();
     }
 
+    /// Checks the invariants against `runs`, the published set: every run
+    /// in exactly one level, deeper levels sorted and strictly disjoint,
+    /// level 0's flush tags beside it, and byte counts and cached level-0
+    /// counts exact.
     pub(super) fn check<'a>(&self, runs: impl IntoIterator<Item = &'a SharedRun>) {
         let runs: Vec<_> = runs.into_iter().collect();
         let members: usize = self.levels.iter().map(Pages::len).sum();
@@ -1485,6 +1486,21 @@ impl Levels {
         for pair in self.flushes.iter().zip(self.flushes.iter().skip(1)) {
             assert!(pair.0 <= pair.1, "level 0 is in publication order");
         }
+        let mut members = BTreeMap::new();
+        let mut l0_tags = BTreeMap::new();
+        for (run, &tag) in self.levels[0].iter().zip(&self.flushes) {
+            *members.entry(tag).or_insert(0) += 1;
+            l0_tags.insert(Arc::as_ptr(run) as usize, tag);
+        }
+        assert_eq!(self.members, members, "level-0 runs per flush");
+        assert_eq!(self.l0_tags, l0_tags, "level-0 flush tag by run");
+        assert!(
+            self.tail_run
+                .is_none_or(|(tag, _)| members.contains_key(&tag)),
+            "the tail run is live"
+        );
+        let l0_tickets: usize = members.keys().map(|&tag| self.tickets_of(tag)).sum();
+        assert_eq!(self.l0_tickets, l0_tickets, "level-0 tickets");
     }
 }
 
