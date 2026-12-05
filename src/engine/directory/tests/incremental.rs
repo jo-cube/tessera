@@ -281,7 +281,7 @@ fn shape(count: usize) -> (Engine, SharedRun, SharedRun) {
     let mut level = 1;
     let mut target = 8;
     while remaining > 0 {
-        let size = if remaining > target * 10 {
+        let size = if remaining > target * 2 {
             target
         } else {
             remaining
@@ -371,7 +371,7 @@ fn piece_publication_touches_bounded_runs_at_many_run_counts() {
     assert!(counts[1] <= 2 * counts[0] + 128, "{counts:?}");
 }
 
-/// Split one physical source into as many logical views as bottom runs.
+/// Split one physical source into many logical views over the bottom level.
 fn split_shape(count: usize) -> (Engine, SharedRun, SharedRun) {
     let (engine, old, bottom) = shape(count);
     let mut builder = RunBuilder::with_raw_block_target(Codec::None, 4096);
