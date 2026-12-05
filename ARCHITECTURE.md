@@ -108,20 +108,28 @@ large write ─▶ private runs ────────────────
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
   source bytes against the byte bound. The
-  parallel workspace allowance for each flush or compaction job is 64 MiB per
-  configured builder, capped at one eighth of `memory_limit` when set; tight
-  budgets reduce concurrency. A single builder still receives the workspace
-  its input requires when that exceeds the allowance. Concurrent jobs and
-  dictionary training charge additional workspace. When ordinary work is idle and either level 0 is non-empty or active
+  build workspace bound is 64 MiB per configured builder, capped at one eighth
+  of `memory_limit` when set, and held by the engine's one build ledger, which
+  every flush, compaction, ingest and training build charges. A flush sizes
+  its builders by the bound alone; compaction pieces are admitted against
+  everything charged (below). A single builder still receives the workspace
+  its input requires when that exceeds the bound. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
   seconds, then flushes the active cohort (aligned to the oldest level-0 group's
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
-  built concurrently on the builder pool by up to `background_threads` (capped by the
-  shared workspace allowance divided by the largest piece's needed workspace,
-  down to one builder) within a shared output allowance; a piece that outgrows
-  its reservation retries alone with a doubled request.
+  built concurrently on the builder pool by up to `background_threads` within a
+  shared output allowance. Each piece charges only the workspace its inputs
+  need and starts while the ledger's charged workspace stays within the bound
+  with it; a piece that would run alone in its job always starts, so one piece
+  above the bound runs alone and the others build beside each other. A
+  piece's output request is what its builder reserves, estimated from its
+  inputs: their stored bytes plus an eighth for recompression, 64 bytes of
+  held metadata per input block, and per output run its footer, fixed fields
+  and two keys, bounded by the largest input block. Builders reserve each
+  index entry as appended, so only compressed frame sizes are estimated; a
+  piece that outgrows its request retries alone with a doubled request.
 
 ## Keyspaces
 

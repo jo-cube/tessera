@@ -28,8 +28,9 @@ Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
   when nothing can be reclaimed. See
   [Memory and admission](guide.md#memory-and-admission).
 - Also caps `record_cache_size` at `memory_limit / 16`, caps automatic memtable
-  partitions at `(memory_limit / 4 MiB).max(1)`, and controls checkpoint
-  recovery concurrency (see [`background_threads`](#background_threads)).
+  partitions at `(memory_limit / 4 MiB).max(1)`, caps the build workspace
+  bound at `memory_limit / 8`, and controls checkpoint recovery concurrency
+  (see [`background_threads`](#background_threads)).
 
 ### `memtable_size`
 
@@ -64,14 +65,13 @@ greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
 uses one thread.
 
 - **Raising it** flushes, drains compaction and recovers checkpoints sooner,
-  using more CPU and transient build memory at once. Each builder beyond the
-  first can hold up to 64 MiB more merge workspace, or one flush builder's
-  workspace, and the unpublished output of one piece, about one target bottom
-  run. Each flush or compaction job scales its parallel workspace allowance
-  down under `memory_limit`; concurrent jobs and dictionary training add their
-  own charged workspace. See [pressure and pieces](../ARCHITECTURE.md#data-flow)
-  for the allowance and minimum single-builder requirement. All count against
-  `memory_limit`.
+  using more CPU and transient build memory at once. Each builder raises the
+  engine-wide build workspace bound by 64 MiB (capped under `memory_limit`)
+  and can hold the unpublished output of one piece, about one target bottom
+  run. Compaction pieces build at once only while all charged build workspace
+  stays within the bound; flushes size their builders by it. See
+  [pressure and pieces](../ARCHITECTURE.md#data-flow) for the bound and
+  minimum single-builder requirement. All count against `memory_limit`.
 - **Lowering it** leaves more CPU for application threads.
 
 ### `compression`
