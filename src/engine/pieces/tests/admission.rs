@@ -1,4 +1,5 @@
-//! Piece output requests that cover what builders reserve.
+//! Piece output requests that cover what builders reserve, and piece
+//! admission by each piece's own workspace need.
 use super::*;
 
 /// Long keys sharing a prefix: their index suffixes are short, but whole keys
@@ -117,4 +118,98 @@ fn long_keys_in_small_blocks_build_every_piece_within_its_request() {
         "a piece overran its output request"
     );
     check_values(&engine, runs * keys_per_run, 7, 0);
+}
+
+/// Two pieces of one job wait in `before_piece` until both build; any later
+/// piece passes, and a timeout only guards against a hang.
+fn two_build_at_once(pieces: impl Fn(usize) -> bool + Send + Sync + 'static) -> PieceHook {
+    let arrived = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    Arc::new(move |index| {
+        if !pieces(index) {
+            return;
+        }
+        let (count, changed) = &*arrived;
+        let mut count = count.lock().unwrap();
+        *count += 1;
+        changed.notify_all();
+        let (count, _) = changed
+            .wait_timeout_while(count, Duration::from_secs(60), |c| *c < 2)
+            .unwrap();
+        assert!(*count >= 2, "a second piece must build beside this one");
+    })
+}
+
+#[test]
+fn an_oversized_piece_runs_alone_while_smaller_pieces_build_together() {
+    let options = piece_options(4, 1024);
+    let raw_cap = crate::run::raw_block_cap(options.block_size);
+    // Each small piece reads a bottom run and a level-0 slice.
+    let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
+    let bound = small * 2 + small / 2;
+    let large = 4 << 20;
+    assert!(crate::run::workspace_estimate_for([large], options.block_size) > bound);
+    let (runs, keys_per_run) = (4, 500);
+    let engine = piece_engine(
+        Options {
+            memory_limit: Some(bound * 8),
+            ..options
+        },
+        runs,
+        keys_per_run,
+        large,
+    );
+    assert_eq!(engine.core.resources.workspace_bound(), bound);
+    // Piece 0 holds the large record.
+    *engine.core.before_piece.lock().unwrap() = Some(two_build_at_once(|index| index > 0));
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert!(engine.core.resources.peak_active.load(Ordering::Relaxed) >= 2);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    *engine.core.before_piece.lock().unwrap() = None;
+    check_values(&engine, runs * keys_per_run, 3, large);
+}
+
+#[test]
+fn pieces_beside_a_flush_keep_charged_workspace_within_the_bound() {
+    let (runs, keys_per_run) = (4, 500);
+    let engine = piece_engine(piece_options(4, 1024), runs, keys_per_run, 0);
+    let bound = engine.core.resources.workspace_bound();
+    let (started, building) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == 0 {
+            started.send(()).unwrap();
+            gate.lock().unwrap().recv().unwrap();
+        }
+        Box::new(())
+    }));
+    *engine.core.before_piece.lock().unwrap() = Some(two_build_at_once(|index| index < 2));
+    for key in 0..64 {
+        engine.ks().put(&long_key(key), &noise(key, 2)).unwrap();
+    }
+    let peak = std::thread::scope(|scope| {
+        let flush = scope.spawn(|| engine.flush().unwrap());
+        building.recv().unwrap();
+        assert!(engine.engine_stats().build_workspace_bytes > 0);
+        engine
+            .core
+            .resources
+            .peak_workspace
+            .store(0, Ordering::Relaxed);
+        // The flush is released before any failure surfaces.
+        let compacted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.compact(&mut MergeWorkspace::new())
+        }));
+        let peak = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
+        release.send(()).unwrap();
+        flush.join().unwrap();
+        compacted.unwrap().unwrap().unwrap();
+        peak
+    });
+    assert!(
+        peak <= bound,
+        "peak workspace {peak} exceeded the bound {bound}"
+    );
+    assert!(engine.core.resources.peak_active.load(Ordering::Relaxed) >= 2);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
 }

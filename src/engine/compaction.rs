@@ -378,15 +378,31 @@ impl<'e> CompactionJob<'e> {
         let estimate = inputs.iter().fold(0usize, |sum, run| {
             sum.saturating_add(run.run.build_estimate())
         });
-        let workspace_bytes = workspace_allowance.max(crate::run::workspace_estimate_for(
-            inputs.iter().map(|run| run.largest_block),
-            self.engine.target_block_compressed,
-        ));
+        let workspace_bytes = workspace_allowance.max(self.workspace_need(inputs));
         let charge = self
             .engine
             .resources
             .build(budget.map_or(estimate, |b| b.limit()), workspace_bytes);
-        let spec = BuildSpec {
+        (self.spec(inputs, workspace_bytes, budget), charge)
+    }
+
+    /// The workspace that building `inputs` needs at least.
+    pub(super) fn workspace_need(&self, inputs: &[SharedRun]) -> usize {
+        crate::run::workspace_estimate_for(
+            inputs.iter().map(|run| run.largest_block),
+            self.engine.target_block_compressed,
+        )
+    }
+
+    /// What building `inputs` within `workspace_bytes` reads, for a charge
+    /// the caller holds.
+    pub(super) fn spec(
+        &self,
+        inputs: &[SharedRun],
+        workspace_bytes: usize,
+        budget: Option<&Arc<crate::run::OutputBudget>>,
+    ) -> BuildSpec {
+        BuildSpec {
             inputs: inputs.to_vec(),
             others: self.others.clone(),
             // A level-0 tail run keeps every tombstone.
@@ -418,8 +434,7 @@ impl<'e> CompactionJob<'e> {
                     )
                 })
                 .flatten(),
-        };
-        (spec, charge)
+        }
     }
 
     /// Records a finished build in its charge.

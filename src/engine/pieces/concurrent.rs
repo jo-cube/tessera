@@ -9,6 +9,8 @@ struct Piece {
     index: usize,
     inputs: Vec<SharedRun>,
     request: usize,
+    /// The workspace its build needs, which is all it charges.
+    need: usize,
     #[cfg(feature = "diagnostics")]
     waited: bool,
 }
@@ -39,14 +41,23 @@ struct Queue {
     wait_started: Option<std::time::Instant>,
 }
 impl Queue {
-    /// Admits the next piece if fewer than `workers` build and its request
-    /// fits beside those reserved; one above `capacity` runs alone.
-    fn admit(&mut self, capacity: usize, workers: usize) -> Option<Piece> {
-        let request = self.pending.front()?.request;
+    /// Admits the next piece if fewer than `workers` build, its request fits
+    /// beside those reserved, and `charge` charges its workspace, which it
+    /// does for a piece that would run alone. A piece above `capacity` or
+    /// the workspace bound runs alone.
+    fn admit<C>(
+        &mut self,
+        capacity: usize,
+        workers: usize,
+        charge: impl FnOnce(&Piece, bool) -> Option<C>,
+    ) -> Option<(Piece, C)> {
+        let next = self.pending.front()?;
         if self.stopped || self.running >= workers {
             return None;
         }
-        if request > capacity - self.reserved.min(capacity) && self.reserved != 0 {
+        let fits = next.request <= capacity - self.reserved.min(capacity) || self.reserved == 0;
+        let alone = self.running == 0;
+        let Some(charged) = fits.then(|| charge(next, alone)).flatten() else {
             #[cfg(feature = "diagnostics")]
             {
                 self.pending[0].waited = true;
@@ -54,7 +65,7 @@ impl Queue {
                     .get_or_insert_with(std::time::Instant::now);
             }
             return None;
-        }
+        };
         let piece = self.pending.pop_front()?;
         self.reserved += piece.request;
         self.running += 1;
@@ -74,7 +85,7 @@ impl Queue {
                     .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
             }
         }
-        Some(piece)
+        Some((piece, charged))
     }
 }
 
@@ -133,6 +144,7 @@ impl CompactionJob<'_> {
                 index,
                 inputs,
                 request: 0,
+                need: 0,
                 #[cfg(feature = "diagnostics")]
                 waited: false,
             })
@@ -207,6 +219,7 @@ impl CompactionJob<'_> {
                 key_len.unwrap_or(0),
             )
             .max(output_budget);
+            piece.need = self.workspace_need(&piece.inputs);
             #[cfg(test)]
             if forced != 0 {
                 piece.request = piece.request.min(forced_capacity);
@@ -217,28 +230,13 @@ impl CompactionJob<'_> {
                 n => piece.request = n,
             }
         }
-        let max_piece_needed = tasks
-            .iter()
-            .map(|p| {
-                crate::run::workspace_estimate_for(
-                    p.inputs.iter().map(|r| r.largest_block),
-                    self.engine.target_block_compressed,
-                )
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let workers = self
-            .engine
-            .background_threads
-            .min(tasks.len())
-            .min(self.options.max_workspace_bytes / max_piece_needed)
-            .max(1);
+        let workers = self.engine.background_threads.min(tasks.len()).max(1);
         // Admit up to `workers` pieces at once by sizing the shared output
-        // capacity to the sum of the `workers` largest piece allowances,
+        // capacity to the sum of the `workers` largest piece requests,
         // bounded by `memory_limit` when configured. Unpublished output stays
         // within `capacity` because each running piece is capped by its
-        // `OutputBudget` and charged through `resources`.
+        // `OutputBudget` and charged through `resources`. Workspace is
+        // admitted per piece against the engine-wide bound.
         let mut requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
         requests.sort_unstable_by(|a, b| b.cmp(a));
         let sum = requests[..workers]
@@ -350,15 +348,16 @@ impl CompactionJob<'_> {
     /// Builds the queued pieces on the builder pool, `workers` at once
     /// within `capacity`, and publishes each as it finishes, in any order.
     fn run_pieces(&self, queue: &mut Queue, capacity: usize, workers: usize, hard_cap: bool) {
-        let allowance = self.options.max_workspace_bytes / workers;
         let mut held: HashMap<usize, (Piece, resources::BuildCharge<'_>)> = HashMap::new();
         // Join running tasks before releasing their charges when unwinding.
         let batch = builders::Batch::new(&self.engine.builders, builders::Priority::Compaction);
         loop {
-            while let Some(piece) = queue.admit(capacity, workers) {
-                let budget =
-                    crate::run::OutputBudget::new(&self.engine.resources.outputs, piece.request);
-                let (spec, charge) = self.build_spec(&piece.inputs, allowance, Some(&budget));
+            let resources = &self.engine.resources;
+            let charge =
+                |piece: &Piece, alone| resources.admit_build(piece.request, piece.need, alone);
+            while let Some((piece, charge)) = queue.admit(capacity, workers, charge) {
+                let budget = crate::run::OutputBudget::new(&resources.outputs, piece.request);
+                let spec = self.spec(&piece.inputs, piece.need, Some(&budget));
                 let (index, live) = (piece.index, Arc::clone(&self.live));
                 #[cfg(test)]
                 let hook = self.engine.before_piece.lock().unwrap().clone();

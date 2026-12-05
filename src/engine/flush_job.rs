@@ -59,9 +59,10 @@ impl<'e> FlushJob<'e> {
             (input / min_slice.max(1)).clamp(1, MAX_FLUSH_SLICES)
         };
         let splits = split_keys(&cohort, slices.max(1));
-        // Slices build at once only within the workspace allowance.
+        // Slices build at once only within the workspace bound. A flush is
+        // not held back by other builds' charges, which wait for it instead.
         let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
-        let room = engine.policy.max_workspace_bytes / workspace.max(1);
+        let room = engine.resources.workspace_bound() / workspace.max(1);
         let workers = room.clamp(1, (splits.len() + 1).min(engine.background_threads));
         let mut charge = engine.resources.build(estimate, workspace * workers);
         let target = (

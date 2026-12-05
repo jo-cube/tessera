@@ -12,6 +12,10 @@ use std::sync::atomic::Ordering;
 #[repr(align(128))]
 pub(super) struct Progress {
     event: Mutex<Estimates>,
+    /// The engine-wide bound on charged build workspace, which compaction
+    /// pieces are admitted against ([`Progress::admit_build`]) and flushes
+    /// size their concurrency by.
+    workspace_bound: usize,
     changed: Condvar,
     pub(super) outputs: Arc<crate::run::OutputCounters>,
     #[cfg(feature = "diagnostics")]
@@ -156,8 +160,42 @@ impl Progress {
         self.changed.notify_all();
     }
 
+    pub(super) fn with_workspace_bound(workspace_bound: usize) -> Self {
+        Self {
+            workspace_bound,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn workspace_bound(&self) -> usize {
+        self.workspace_bound
+    }
+
     pub(super) fn build(&self, output: usize, workspace: usize) -> BuildCharge<'_> {
-        let mut estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
+        let estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
+        self.charge(estimates, output, workspace)
+    }
+
+    /// Charges a build as [`Progress::build`] does if the workspace charged
+    /// engine-wide stays within the bound with it, or if it is to run
+    /// `alone`, so that its job always moves; otherwise charges nothing.
+    pub(super) fn admit_build(
+        &self,
+        output: usize,
+        workspace: usize,
+        alone: bool,
+    ) -> Option<BuildCharge<'_>> {
+        let estimates = self.event.lock().unwrap_or_else(PoisonError::into_inner);
+        let fits = estimates.workspace.saturating_add(workspace) <= self.workspace_bound;
+        (alone || fits).then(|| self.charge(estimates, output, workspace))
+    }
+
+    fn charge(
+        &self,
+        mut estimates: std::sync::MutexGuard<'_, Estimates>,
+        output: usize,
+        workspace: usize,
+    ) -> BuildCharge<'_> {
         estimates.output = estimates.output.saturating_add(output);
         estimates.workspace = estimates.workspace.saturating_add(workspace);
         #[cfg(test)]

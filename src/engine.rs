@@ -781,7 +781,7 @@ impl Core {
             memory_limit: options.memory_limit,
             records: options.record_cache_bytes().map(records::RecordCache::new),
             policy,
-            resources: resources::Progress::default(),
+            resources: resources::Progress::with_workspace_bound(policy.max_workspace_bytes),
             reclaim: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_worker: std::sync::atomic::AtomicBool::new(false),
