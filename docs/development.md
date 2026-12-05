@@ -16,7 +16,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just` | list recipes |
 | `just fmt` | `cargo fmt --check` (`cargo fmt` fixes formatting) |
 | `just clippy` | Clippy on all targets and features, warnings denied |
-| `just test` | default unit/integration/doc tests, then `diagnostics` integration tests |
+| `just test` | default unit/integration/doc tests, then `diagnostics` library tests (path contains `diagnostics`) and integration tests |
 | `just doc` | rustdoc with warnings and `missing_docs` denied |
 | `just examples` | runs every example in `examples/`; each asserts its own output |
 | `just long` | ignored long correctness campaigns on 2 test threads |

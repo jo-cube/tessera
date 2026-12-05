@@ -14,9 +14,12 @@ fmt:
 clippy:
     cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# Default features, then the integration tests that need `diagnostics`.
+# Default features, then the tests that need `diagnostics`: the library tests
+# whose path contains `diagnostics` (each such test must be named so) and two
+# integration tests.
 test:
     cargo test --locked
+    cargo test --locked --features diagnostics --lib diagnostics
     cargo test --locked --features diagnostics --test lookup_allocations --test retention
 
 doc:
