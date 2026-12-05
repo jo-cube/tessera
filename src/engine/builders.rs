@@ -3,9 +3,10 @@
 //! dictionary training attempts, queued with compaction tasks.
 //!
 //! A job's coordinator submits its tasks as a [`Batch`], collects the
-//! results and publishes them. Whenever no pool thread is free, because the
-//! pool is busy, stopped or never started, the coordinator runs its own
-//! unstarted tasks, so a job never waits for a task nobody can start.
+//! results and publishes them. Whenever the idle pool threads cannot take
+//! every queued ticket, because the pool is busy, stopped or never started,
+//! the coordinator runs its own unstarted tasks, so a job never waits for a
+//! task nobody can start.
 //! Tasks own what they read: safe Rust lends nothing to a long-lived thread.
 
 use std::collections::VecDeque;
@@ -27,7 +28,8 @@ type Ticket = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Queues {
     tickets: [VecDeque<Ticket>; 2],
-    /// Threads waiting for a ticket.
+    /// Threads waiting for a ticket, including woken ones that have not yet
+    /// taken one.
     idle: usize,
     stopped: bool,
     threads: Vec<JoinHandle<()>>,
@@ -42,6 +44,9 @@ pub(super) struct Pool {
     pub(super) spawns: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(super) drains: std::sync::atomic::AtomicUsize,
+    /// Runs on a thread woken from waiting, before it counts itself busy.
+    #[cfg(test)]
+    pub(super) on_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn wait<'a, T>(changed: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
@@ -121,9 +126,29 @@ impl Pool {
             } else {
                 queues.idle += 1;
                 queues = wait(&self.wake, queues);
+                #[cfg(test)]
+                {
+                    queues = self.woken(queues);
+                }
                 queues.idle -= 1;
             }
         }
+    }
+
+    #[cfg(test)]
+    fn woken<'a>(&'a self, queues: MutexGuard<'a, Queues>) -> MutexGuard<'a, Queues> {
+        drop(queues);
+        let hook = self.on_wake.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.lock()
+    }
+
+    /// Threads waiting for a ticket.
+    #[cfg(test)]
+    pub(super) fn idle(&self) -> usize {
+        self.lock().idle
     }
 }
 
@@ -199,8 +224,13 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
                 drop(state);
                 return Some(done.unwrap_or_else(|payload| panic::resume_unwind(payload)));
             }
+            // A woken thread takes the first ticket by priority, which may be
+            // another batch's, and counts as idle until it does. So an idle
+            // thread is left for this batch only while every queued ticket
+            // has one.
             let pool = self.pool.lock();
-            let free = !pool.stopped && pool.idle > 0;
+            let queued: usize = pool.tickets.iter().map(VecDeque::len).sum();
+            let free = !pool.stopped && pool.idle >= queued;
             drop(pool);
             if !free && let Some(task) = state.unstarted.pop_front() {
                 drop(state);

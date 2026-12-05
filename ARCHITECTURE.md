@@ -366,9 +366,9 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   worker still decide what to build and publish it, one flush and one
   compaction at a time. Tasks own what they read (cohort, runs, dictionaries),
   since safe Rust lends nothing to a long-lived thread. A coordinator collects
-  its tasks' results and, whenever no builder is free (busy, stopped or one
-  thread), runs its own unstarted tasks, so no job waits on a task nobody can
-  start. A task's panic resumes in its coordinator after the job's running
+  its tasks' results and, whenever the idle builders cannot take every queued
+  task (busy, stopped, or woken for other jobs' tasks), runs its own unstarted
+  tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
 - **Batches and shutdown.** Single-partition batches use the partition's

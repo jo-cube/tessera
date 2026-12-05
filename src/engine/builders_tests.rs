@@ -166,3 +166,29 @@ fn jobs_run_on_the_threads_started_with_the_engine() {
     assert_eq!(engine.core.builders.spawns.load(Relaxed), 3);
     engine.close().unwrap();
 }
+
+#[test]
+fn a_coordinator_runs_its_task_when_the_idle_thread_woke_for_another() {
+    let pool = Arc::new(Pool::default());
+    let (woke, woken) = mpsc::channel();
+    let (resume, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    *pool.on_wake.lock().unwrap() = Some(Arc::new(move || {
+        let _ = woke.send(());
+        let _ = gate.lock().unwrap().recv();
+    }));
+    pool.start(1).unwrap();
+    crate::test_support::wait_until(|| pool.idle() == 1);
+    // The only thread wakes for a flush ticket and still counts as idle.
+    let flush = Batch::new(&pool, Priority::Flush);
+    flush.submit(|| ());
+    woken.recv().unwrap();
+    let compaction = Batch::new(&pool, Priority::Compaction);
+    compaction.submit(|| std::thread::current().id());
+    assert_eq!(compaction.next(), Some(std::thread::current().id()));
+    assert_eq!(compaction.next(), None);
+    drop(resume);
+    assert_eq!(flush.next(), Some(()));
+    drop((compaction, flush));
+    pool.stop();
+}
