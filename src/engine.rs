@@ -70,6 +70,8 @@ mod partition_tests;
 #[cfg(test)]
 mod record_cache_tests;
 #[cfg(test)]
+mod retirement_tests;
+#[cfg(test)]
 mod sliced_flush_tests;
 #[cfg(test)]
 mod staged_tests;
@@ -395,8 +397,10 @@ struct SharedState {
     #[cfg(test)]
     split_flushes: bool,
     /// Sources removed from the state, kept track of until no snapshot holds
-    /// them. Pruned whenever a source is added.
-    retired: Vec<Retired>,
+    /// them. A bounded sweep advances whenever a source is retired.
+    retired: BTreeMap<u64, Retired>,
+    retirement_next: u64,
+    retirement_cursor: u64,
     /// Flushes published, and their stored bytes.
     flushes: u64,
     flushed_bytes: u64,
@@ -423,14 +427,42 @@ struct Retained {
 impl SharedState {
     /// `held_bytes` is `Some` for a run.
     fn retire(&mut self, source: Weak<dyn Send + Sync>, bytes: usize, held_bytes: Option<usize>) {
-        self.retired
-            .retain(|retired| retired.source.strong_count() > 0);
+        // The cursor owns pruning progress. An insertion never walks all
+        // snapshot-pinned sources, nor reallocates a flat retirement vector.
+        if self
+            .retired
+            .range(self.retirement_cursor..)
+            .next()
+            .is_none()
+        {
+            self.retirement_cursor = 0;
+        }
+        let mut checked = [None; 8];
+        for (slot, (&id, retired)) in checked
+            .iter_mut()
+            .zip(self.retired.range(self.retirement_cursor..))
+        {
+            *slot = Some((id, retired.source.strong_count() == 0));
+        }
+        for (id, dead) in checked.into_iter().flatten() {
+            self.retirement_cursor = id + 1;
+            if dead {
+                self.retired.remove(&id);
+            }
+        }
         if source.strong_count() > 0 {
-            self.retired.push(Retired {
-                source,
-                bytes,
-                held_bytes,
-            });
+            let id = self.retirement_next;
+            self.retirement_next = id
+                .checked_add(1)
+                .expect("retirement ordinals are exhausted");
+            self.retired.insert(
+                id,
+                Retired {
+                    source,
+                    bytes,
+                    held_bytes,
+                },
+            );
         }
     }
 
@@ -438,7 +470,7 @@ impl SharedState {
     /// hold it.
     fn retained(&self) -> Retained {
         self.retired
-            .iter()
+            .values()
             .filter(|retired| retired.source.strong_count() > 0)
             .fold(Retained::default(), |sum, retired| {
                 let filter = retired.held_bytes.unwrap_or(0);
@@ -762,7 +794,9 @@ impl Core {
                 compaction_cursor: 0,
                 #[cfg(test)]
                 split_flushes: true,
-                retired: Vec::new(),
+                retired: BTreeMap::new(),
+                retirement_next: 0,
+                retirement_cursor: 0,
                 flushes: 0,
                 flushed_bytes: 0,
                 flush_totals: FlushReport::default(),
