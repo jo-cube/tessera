@@ -209,3 +209,13 @@ fn a_reader_created_under_a_point_lookup_names_the_rule() {
     let engine = engine();
     engine.shared.pool.with_buffers(|_| drop(engine.reader()));
 }
+
+#[test]
+#[should_panic(expected = "read buffers re-entered")]
+fn clearing_buffers_under_a_point_lookup_names_the_rule() {
+    let engine = engine();
+    engine
+        .shared
+        .pool
+        .with_buffers(|_| engine.shared.pool.clear());
+}

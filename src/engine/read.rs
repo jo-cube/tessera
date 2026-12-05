@@ -346,8 +346,8 @@ impl Pool {
 
     /// Lends `f` this thread's idle buffers in place. `f` runs while this
     /// thread's buffer registry is borrowed: nothing under it may create,
-    /// drop or use a [`Reader`], or look up a key, through any engine on
-    /// this thread. Such a call panics with [`REENTERED`]; the check is the
+    /// drop or use a [`Reader`], look up a key or drop an engine, through
+    /// any engine on this thread. Such a call panics with [`REENTERED`]; the check is the
     /// borrow flag test that borrowing the registry always makes.
     fn with_buffers<R>(&self, f: impl FnOnce(&mut Buffers) -> R) -> R {
         let mut f = Some(f);
@@ -378,7 +378,12 @@ impl Pool {
         self.local(|slot| usize::from(slot.is_some())).unwrap_or(0)
     }
 
+    /// Frees every thread's idle buffers. Under [`Pool::with_buffers`] on this
+    /// thread it panics with [`REENTERED`] instead of waiting for the slot
+    /// that call holds.
     pub(super) fn clear(&self) {
+        // An exiting thread has no registry left to borrow.
+        let _ = LOCAL_BUFFERS.try_with(|local| drop(local.try_borrow_mut().expect(REENTERED)));
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         for slot in slots.iter().filter_map(Weak::upgrade) {
             slot.lock().unwrap_or_else(PoisonError::into_inner).take();
