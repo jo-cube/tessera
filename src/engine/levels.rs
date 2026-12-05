@@ -618,6 +618,10 @@ impl Levels {
         tags.dedup();
         let tickets = tags.iter().map(|&tag| self.tickets_of(tag)).sum();
         self.remove(found);
+        assert!(
+            tags.iter().all(|tag| !self.members.contains_key(tag)),
+            "a level-0 tail replaces every run of its flushes"
+        );
         if let Some(&tag) = tags.last() {
             self.levels[0].splice(at..at, outputs.iter().cloned());
             self.flushes.splice(at..at, outputs.iter().map(|_| tag));
@@ -1726,5 +1730,14 @@ mod level0_order_tests {
     fn overlapping_flush_runs_are_refused() {
         let mut levels = Levels::new(10);
         levels.push_flush(&[span(1, 0, 15), span(2, 10, 19)], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "every run of its flushes")]
+    fn a_tail_leaving_runs_of_its_flush_is_refused() {
+        let mut levels = Levels::new(10);
+        let left = span(1, 0, 9);
+        levels.push_flush(&[Arc::clone(&left), span(2, 20, 29)], 0);
+        let _ = levels.replace(&[left], &[span(3, 0, 4)], Dest::Level(0));
     }
 }
