@@ -6,16 +6,24 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::ledger::Ledger;
+use crate::ledger::{Account, Charge, Ledger};
 
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 pub(crate) const RESERVE_BYTES: usize = 32 << 20;
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct State {
     free: Vec<Box<[u8]>>,
+    /// `free` in the ledger, kept up to date under the pool's lock.
+    reserve: Charge,
     in_use: usize,
     limit: usize,
+}
+
+impl State {
+    fn reserve_changed(&mut self) {
+        self.reserve.resize(self.free.len() * CHUNK_BYTES);
+    }
 }
 
 /// Per-partition usage counters, cache-line isolated so writers in different
@@ -147,14 +155,17 @@ impl ChunkPool {
 
     pub(crate) fn with_slots(reserve_bytes: usize, slots: usize) -> Self {
         let count = slots.max(1);
+        let ledger = Ledger::new();
         Self(Arc::new(Pool {
             state: Mutex::new(State {
+                free: Vec::new(),
+                reserve: ledger.charge(Account::PoolReserve, 0),
+                in_use: 0,
                 limit: reserve_bytes / CHUNK_BYTES,
-                ..State::default()
             }),
             slots: (0..count).map(|_| UsageSlot::default()).collect(),
             counters: Counters::default(),
-            ledger: Ledger::new(),
+            ledger,
         }))
     }
 
@@ -320,7 +331,9 @@ impl ChunkPool {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.in_use += 1;
-            state.free.pop()
+            let reused = state.free.pop();
+            state.reserve_changed();
+            reused
         }
         .unwrap_or_else(|| vec![0; CHUNK_BYTES].into_boxed_slice());
         Chunk {
@@ -364,7 +377,9 @@ impl ChunkPool {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut state.free)
+            let free = std::mem::take(&mut state.free);
+            state.reserve_changed();
+            free
         };
         drop(dropped);
     }
@@ -460,6 +475,7 @@ impl Drop for Chunk {
             state.in_use -= 1;
             if state.free.len() < state.limit {
                 state.free.push(std::mem::take(&mut self.bytes));
+                state.reserve_changed();
             }
         }
     }
@@ -488,7 +504,10 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
+        let reserve = || pool.ledger().held(crate::ledger::Account::PoolReserve);
+        assert_eq!(reserve(), CHUNK_BYTES);
         let reused = pool.take();
+        assert_eq!(reserve(), 0);
         assert_eq!(reused.bytes().as_ptr(), address);
         assert_eq!(reused.bytes()[7], 91);
         assert_eq!(pool.stats(), (0, CHUNK_BYTES, CHUNK_BYTES));

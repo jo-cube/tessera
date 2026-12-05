@@ -232,13 +232,14 @@ pub(super) struct Usage {
 impl Core {
     fn usage_with_memtables(&self, memtables: usize, shared: &SharedState) -> Usage {
         let snapshots = shared.retained().bytes;
-        let (pool_reserve, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
-        let ledger = self.chunks.ledger();
+        let (_, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
+        let ledger = self.chunks.ledger().totals();
         let (build_output, build_workspace) = (
             ledger.held(Account::BuildOutput),
             ledger.held(Account::BuildWorkspace),
         );
         let dictionaries = ledger.held(Account::Dictionaries);
+        let pool_reserve = ledger.held(Account::PoolReserve);
         // The ledger's charges, then the sources read where they are kept.
         let used = [
             ledger.used(),
@@ -246,7 +247,6 @@ impl Core {
             shared.run_bytes,
             shared.held_bytes,
             snapshots,
-            pool_reserve,
             pool_unaccounted,
         ]
         .into_iter()

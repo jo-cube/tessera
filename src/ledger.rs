@@ -24,10 +24,12 @@ pub(crate) enum Account {
     Dictionaries,
     /// The record cache's entries and remembered misses.
     Cache,
+    /// Chunks kept in the pool's free reserve.
+    PoolReserve,
 }
 
 impl Account {
-    const COUNT: usize = 4;
+    const COUNT: usize = 5;
 }
 
 /// One account's total, on a cache line of its own.
@@ -88,12 +90,15 @@ impl Ledger {
         self.held[account as usize].0.load(SeqCst)
     }
 
+    /// The bytes charged to every account, each read once.
+    pub(crate) fn totals(&self) -> Totals {
+        Totals(self.held.each_ref().map(|held| held.0.load(SeqCst)))
+    }
+
     /// The bytes charged to every account.
+    #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
-        self.held
-            .iter()
-            .map(|held| held.0.load(SeqCst))
-            .fold(0, usize::saturating_add)
+        self.totals().used()
     }
 
     /// Waits until a charge is returned or [`Ledger::notify`] is called, or
@@ -152,6 +157,21 @@ impl Ledger {
     }
 }
 
+/// One reading of every account of a ledger.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Totals([usize; Account::COUNT]);
+
+impl Totals {
+    pub(crate) fn held(&self, account: Account) -> usize {
+        self.0[account as usize]
+    }
+
+    /// The sum of every account.
+    pub(crate) fn used(&self) -> usize {
+        self.0.iter().copied().fold(0, usize::saturating_add)
+    }
+}
+
 /// Bytes charged to one account of a ledger, returned on drop.
 ///
 /// Totals saturate, so a charge as large as an unlimited allowance stays
@@ -169,6 +189,9 @@ impl Charge {
 
     /// Changes the bytes charged to `bytes`, without waking waiters.
     pub(crate) fn resize(&mut self, bytes: usize) {
+        if bytes == self.bytes {
+            return;
+        }
         if bytes > self.bytes {
             self.ledger.add(self.account, bytes - self.bytes);
         } else {
