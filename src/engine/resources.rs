@@ -54,7 +54,7 @@ pub(super) struct Progress {
     pub(super) peak_active: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(super) peak_workspace: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) piece_retries: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) forced_compaction_bytes: std::sync::atomic::AtomicU64,

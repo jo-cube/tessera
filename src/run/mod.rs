@@ -104,6 +104,7 @@ use std::fmt;
 use crate::block::Corruption;
 
 pub use builder::RunBuilder;
+pub(crate) use builder::reservation_bound;
 pub use codec::{Codec, Encoding};
 #[cfg(test)]
 pub use compact::CompactStats;

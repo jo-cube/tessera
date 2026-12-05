@@ -464,7 +464,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
 /// Index fence keys keep every version of a user key in the same range.
 fn copy_cuts(directory: &RunDirectory, threads: usize) -> Vec<Vec<u8>> {
     let runs = || directory.group_slices().flat_map(|(_, _, runs)| runs);
-    let bytes: usize = runs().map(|r| r.run.range_stored_estimate()).sum();
+    let bytes: usize = runs().map(|r| r.run.range_estimate().0).sum();
     let threads = threads.min(bytes / (256 << 10));
     if threads <= 1 {
         return Vec::new();

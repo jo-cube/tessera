@@ -24,6 +24,36 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Held metadata reserved beside each block's stored bytes: its share of
+/// storage segments, settled counts and restart heads.
+const BLOCK_HELD: usize = 64;
+/// Reserved when a run's output is first limited: its footer and fixed
+/// held fields.
+const RUN_HELD: usize = FOOTER_LEN + 192;
+
+/// The most a builder limited by an [`OutputBudget`] reserves for runs that
+/// store `stored` bytes in `blocks` blocks and `runs` runs, with no key
+/// longer than `key_len`.
+///
+/// A builder reserves each block's frame and index entry as appended (so
+/// `stored` covers them), [`BLOCK_HELD`] per block, and per run [`RUN_HELD`],
+/// its first key and, at finish, the growth of its last index entry to a
+/// whole key: at most `2 × (key_len + 2)`. A caller that knows its output
+/// only from its inputs estimates each argument; no input-relative bound
+/// covers recompressed frames.
+pub(crate) fn reservation_bound(
+    stored: usize,
+    blocks: usize,
+    runs: usize,
+    key_len: usize,
+) -> usize {
+    let key_len = key_len.min(MAX_KEY_LEN);
+    let per_run = RUN_HELD + 2 * (key_len + 2);
+    stored
+        .saturating_add(blocks.saturating_mul(BLOCK_HELD))
+        .saturating_add(runs.saturating_mul(per_run))
+}
+
 /// Encodes sorted records with bounded single-block buffering. Rejected records
 /// leave the builder unchanged. A single oversized record is stored in its own
 /// block.
@@ -339,8 +369,17 @@ impl RunBuilder {
         {
             return Ok(false);
         }
+        // The first key opens the key area; shortening the previous index
+        // key never lengthens this block's entry (see `index_entry_len`).
+        let first_bytes = first_key
+            .filter(|_| self.record_count == 0)
+            .map_or(0, <[u8]>::len);
         if !self.reserve_output(
-            frame::HEADER_LEN + frame.stored.len() + TABLE_ENTRY_LEN + 2 * key_bytes + 64,
+            frame::HEADER_LEN
+                + frame.stored.len()
+                + first_bytes
+                + index_entry_len(&self.table, &self.index_last_key, last_key)
+                + BLOCK_HELD,
         ) {
             return Ok(false);
         }
@@ -392,7 +431,7 @@ impl RunBuilder {
     }
     pub(super) fn limit_output(&mut self, budget: Arc<OutputBudget>) {
         self.output_budget = Some(budget);
-        self.reserve_output(FOOTER_LEN + 192);
+        self.reserve_output(RUN_HELD);
     }
     pub(super) fn output_refused(&self) -> bool {
         self.output_refused
@@ -443,6 +482,11 @@ impl RunBuilder {
                         .unwrap(),
                 ) as usize
             };
+            // The last entry grows by the prefix it shared.
+            let whole = 2 + self.index_last_key.len();
+            if !self.reserve_output(whole.saturating_sub(self.keys.len() - start)) {
+                return Err(());
+            }
             self.keys.truncate(start);
             self.keys.extend_from_slice(&0u16.to_le_bytes());
             self.keys.extend_from_slice(&self.index_last_key);
@@ -519,8 +563,8 @@ impl RunBuilder {
         self.block_target = self.target_for(raw_len, stored_len);
         self.calibrated = true;
         if self.block_target >= raw_len {
-            let last_len = self.block.last_key().len();
-            if !self.reserve_output(TABLE_ENTRY_LEN + 2 * last_len + 64) {
+            let entry = index_entry_len(&self.table, &self.index_last_key, self.block.last_key());
+            if !self.reserve_output(entry + BLOCK_HELD) {
                 self.block.clear_sealed();
                 self.block.trim_empty(2 * self.raw_cap);
                 retain_scratch(&mut self.frames, 2 * self.raw_cap);
@@ -635,10 +679,8 @@ impl RunBuilder {
                 self.hint_len = self.block_target;
             }
         }
-        let last_len = self.block.last_key().len();
-        // Full keys twice bound both index suffixes and the final unshared key;
-        // 64 bounds restart heads and physical frame metadata.
-        if !self.reserve_output(TABLE_ENTRY_LEN + 2 * last_len + 64) {
+        let entry = index_entry_len(&self.table, &self.index_last_key, self.block.last_key());
+        if !self.reserve_output(entry + BLOCK_HELD) {
             return;
         }
         let settled = if self.open_settled {
@@ -735,11 +777,7 @@ fn push_index(
     last: &[u8],
     offset: u32,
 ) {
-    let shared = if (table.len() / TABLE_ENTRY_LEN).is_multiple_of(RESTART_INTERVAL) {
-        0
-    } else {
-        common_prefix_len(index_last_key, last).min(u16::MAX as usize)
-    };
+    let shared = index_shared(table, index_last_key, last);
     keys.extend_from_slice(&(shared as u16).to_le_bytes());
     keys.extend_from_slice(&last[shared..]);
     index_last_key.clear();
@@ -750,6 +788,25 @@ fn push_index(
             .expect("bounded key area")
             .to_le_bytes(),
     );
+}
+
+/// The prefix a block's index entry shares with the previous entry's key:
+/// none at a restart entry.
+fn index_shared(table: &[u8], index_last_key: &[u8], last: &[u8]) -> usize {
+    if (table.len() / TABLE_ENTRY_LEN).is_multiple_of(RESTART_INTERVAL) {
+        0
+    } else {
+        common_prefix_len(index_last_key, last).min(u16::MAX as usize)
+    }
+}
+
+/// The bytes [`push_index`] appends for a block whose last key is `last`: a
+/// table entry, the shared length and the unshared suffix. Shortening the
+/// previous key before the push keeps at least the prefix it shared with
+/// `last` and never lengthens the previous entry, so this bounds the entry
+/// whenever it is computed before the block is indexed.
+fn index_entry_len(table: &[u8], index_last_key: &[u8], last: &[u8]) -> usize {
+    TABLE_ENTRY_LEN + 2 + last.len() - index_shared(table, index_last_key, last)
 }
 
 /// Keep ordinary scratch, but do not retain a singleton oversized record.

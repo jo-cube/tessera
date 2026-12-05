@@ -188,17 +188,25 @@ impl CompactionJob<'_> {
         drop(workspace);
         drop(workspace_charge);
         for piece in &mut tasks {
-            let estimate = piece.inputs.iter().fold(0usize, |sum, r| {
-                sum.saturating_add(r.run.range_stored_estimate())
+            let (estimate, blocks) = piece.inputs.iter().fold((0usize, 0usize), |sum, r| {
+                let (bytes, blocks) = r.run.range_estimate();
+                (sum.0.saturating_add(bytes), sum.1.saturating_add(blocks))
             });
-            // Inputs, an eighth for recompression and copied frames, and
-            // each output run's footer and index minimum. It is not capped by
-            // the allowance: a piece above it waits to run alone.
+            // What the builder reserves, from the inputs: their stored bytes
+            // and an eighth for recompression, their blocks' held metadata,
+            // and each output run's fixed part and two whole keys, as long as
+            // the inputs' longest bounds. It is not capped by the capacity: a
+            // piece above it waits to run alone.
             let runs = estimate / self.estimated_run_bytes.max(1) + piece.inputs.len() + 1;
-            piece.request = estimate
-                .saturating_add(estimate / 8)
-                .saturating_add(runs.saturating_mul(1024))
-                .max(output_budget);
+            let key_len = piece.inputs.iter().filter_map(|r| r.run.key_range());
+            let key_len = key_len.map(|k| k.min.len().max(k.max.len())).max();
+            piece.request = crate::run::reservation_bound(
+                estimate.saturating_add(estimate / 8),
+                blocks,
+                runs,
+                key_len.unwrap_or(0),
+            )
+            .max(output_budget);
             #[cfg(test)]
             if forced != 0 {
                 piece.request = piece.request.min(forced_capacity);
@@ -396,11 +404,12 @@ impl CompactionJob<'_> {
                     // each time. Output is finite, so this ends. The
                     // shared cap is unchanged, and no partial range was exposed.
                     piece.request = piece.request.saturating_mul(2).max(capacity);
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    self.engine.resources.piece_retries.fetch_add(1, Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
                         piece.waited = false;
                         queue.retries += 1;
-                        self.engine.resources.piece_retries.fetch_add(1, Relaxed);
                     }
                     queue.pending.push_front(piece);
                 }
