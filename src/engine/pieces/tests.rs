@@ -1178,38 +1178,45 @@ fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
     );
 }
 
+/// Pieces 0 and 1 build at once and wait for orders: one panics while the
+/// other still builds. With no pool thread free, the coordinator runs a piece
+/// itself and sees no result until that piece ends, so the panicking piece is
+/// the coordinator's if it runs one: the coordinator then unwinds while its
+/// peer builds on the pool.
 #[test]
 fn a_panicking_piece_keeps_running_peers_charged_until_they_finish() {
     let engine = fixture_with_threads(2);
     let (started, entered) = mpsc::channel();
-    let (fail, panic_now) = mpsc::channel();
-    let (release, finish) = mpsc::channel();
-    let panic_now = Mutex::new(panic_now);
-    let finish = Mutex::new(finish);
+    let (orders, gates): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+    let gates: Vec<_> = gates.into_iter().map(Mutex::new).collect();
     *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |at| {
-        started.send(at).unwrap();
-        match at {
-            0 => {
-                panic_now.lock().unwrap().recv().unwrap();
-                panic!("injected concurrent piece failure");
-            }
-            1 => finish.lock().unwrap().recv().unwrap(),
-            _ => {}
+        started.send((at, std::thread::current().id())).unwrap();
+        // A closed gate lets the piece finish, so a failed check cannot hang.
+        if let Some(gate) = gates.get(at)
+            && gate.lock().unwrap().recv() == Ok(true)
+        {
+            panic!("injected concurrent piece failure");
         }
     }));
     let charged = std::thread::scope(|scope| {
+        let orders = orders;
         let task = scope.spawn(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 engine.compact(&mut MergeWorkspace::new())
             }))
         });
         let mut running = [entered.recv().unwrap(), entered.recv().unwrap()];
-        running.sort_unstable();
-        assert_eq!(running, [0, 1]);
-        fail.send(()).unwrap();
+        running.sort_unstable_by_key(|&(at, _)| at);
+        assert_eq!(running.map(|(at, _)| at), [0, 1]);
+        let coordinator = task.thread().id();
+        let failing = running
+            .iter()
+            .position(|&(_, thread)| thread == coordinator)
+            .unwrap_or(0);
+        orders[failing].send(true).unwrap();
         crate::test_support::wait_until(|| engine.core.builders.drains.load(Ordering::SeqCst) > 0);
         let charged = engine.engine_stats().build_workspace_bytes;
-        release.send(()).unwrap();
+        orders[1 - failing].send(false).unwrap();
         assert!(task.join().unwrap().is_err());
         charged
     });
