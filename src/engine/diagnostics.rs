@@ -271,7 +271,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         max_overlap: state
             .keyspaces
             .values()
-            .map(|space| space.directory.group_count())
+            .map(|space| super::deepest_overlap(&space.runs))
             .max()
             .unwrap_or(0),
         level0_runs: levels.first().map_or(0, Vec::len),
@@ -635,6 +635,24 @@ mod streaming_tests {
         );
         assert_eq!(shape.stored_bytes, engine.engine_stats().run_bytes);
         assert_eq!(shape.bounded_views, 0);
+    }
+
+    #[test]
+    fn streaming_shape_reports_key_overlap_not_flush_count() {
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.test_keyspace();
+        for key in [b"a", b"m", b"z"] {
+            ks.put(key, b"value").unwrap();
+            engine.flush().unwrap();
+        }
+        let shape = streaming_shape(&engine);
+        assert_eq!(shape.level0_runs, 3);
+        assert_eq!(shape.max_overlap, 1);
+        assert_eq!(shape.max_overlap, engine.engine_stats().max_overlap);
     }
 
     #[test]
