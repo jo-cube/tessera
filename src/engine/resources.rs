@@ -918,7 +918,8 @@ mod tests {
         let limit = stats.used - stats.filter_bytes / 2;
         let engine = start(core, limit);
         engine.ks().put(b"live", b"value").unwrap();
-        assert_eq!(engine.engine_stats().filter_bytes, 0);
+        // Admission can resume before the worker finishes dropping every filter.
+        crate::test_support::wait_until(|| engine.engine_stats().filter_bytes == 0);
     }
 
     #[test]
