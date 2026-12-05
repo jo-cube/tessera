@@ -590,6 +590,13 @@ fn one_disjoint_group_uses_no_lookup_queue_storage() {
             assert_eq!(position, count as usize / 2);
             assert!(source.next_run(&target, None, &mut queue).is_none());
             assert_eq!(queue.capacity(), 0);
+            if count == 1 {
+                assert_eq!(source.range_checks, 2);
+                let mut outside = directory.lookup();
+                assert!(outside.next_run(b"", None, &mut queue).is_none());
+                assert_eq!(outside.range_checks, 1);
+                assert_eq!(queue.capacity(), 0);
+            }
         }
     }
 }

@@ -342,13 +342,25 @@ impl<'d> LookupSource<'d> for Lookup<'d> {
                 #[cfg(test)]
                 {
                     self.groups_visited += 1;
-                    self.range_checks += 2;
                 }
                 let range = run.key_range().expect(NOT_EMPTY);
-                return (range.min <= key
-                    && key <= range.max
-                    && floor.is_none_or(|seq| run.max_seq() >= seq))
-                .then_some((0, run));
+                #[cfg(test)]
+                {
+                    self.range_checks += 1;
+                }
+                if range.min > key {
+                    return None;
+                }
+                #[cfg(test)]
+                {
+                    self.range_checks += 1;
+                }
+                if key > range.max {
+                    return None;
+                }
+                return floor
+                    .is_none_or(|seq| run.max_seq() >= seq)
+                    .then_some((0, run));
             }
             if l0_len == 0 && directory.groups.len() == 1 {
                 let group = &directory.groups[0];
