@@ -50,8 +50,10 @@ large write ─▶ private runs ────────────────
   (8 MiB at the default block size), so a slice's fixed costs (a calibration
   block, a short last block, a short run per keyspace) stay under about 1%.
   Slice boundaries depend on cohort input, independently of builder count;
-  identical logical flushes therefore produce identical blocks and dictionary
-  samples with the same captured dictionary. Slices build at once only within
+  each flush captures its keyspaces' active dictionaries before building, so
+  adoption during a build cannot change its later slices or runs. Identical
+  logical flushes produce identical blocks and dictionary samples with the
+  same captured dictionaries. Slices build at once only within
   the builder count and workspace allowance, and their runs
   publish together as one level-0 flush, the same records a single build
   writes; quiet-tail flushes cut at level 1 build as one slice. Runs are installed and `dir_version` bumped

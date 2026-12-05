@@ -56,6 +56,13 @@ pub(crate) struct DictionaryContext {
     probe_current: AtomicU64,
 }
 
+/// A build's immutable dictionary choice and its shared observation counters.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedDictionary {
+    pub(super) context: Arc<DictionaryContext>,
+    pub(super) active: Option<Arc<SharedDictionary>>,
+}
+
 impl PartialEq for DictionaryContext {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
@@ -64,6 +71,13 @@ impl PartialEq for DictionaryContext {
 impl Eq for DictionaryContext {}
 
 impl DictionaryContext {
+    pub(crate) fn capture(self: &Arc<Self>) -> CapturedDictionary {
+        CapturedDictionary {
+            context: Arc::clone(self),
+            active: self.active(),
+        }
+    }
+
     pub(crate) fn active(&self) -> Option<Arc<SharedDictionary>> {
         self.state
             .lock()

@@ -292,6 +292,10 @@ impl RunBuilder {
         self.set_dictionary(context.active());
         self.compressor.context = Some(context.clone());
     }
+    pub(crate) fn set_captured(&mut self, captured: &super::CapturedDictionary) {
+        self.set_dictionary(captured.active.clone());
+        self.compressor.context = Some(captured.context.clone());
+    }
     pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
         self.compressor.codec() == Codec::Zstd
             && self.key_hashes.disabled()

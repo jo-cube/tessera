@@ -138,7 +138,7 @@ pub use compact::{CONTEXT_ALLOWANCE, compact};
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
 pub(crate) use dictionary::dictionary_size;
 pub(crate) use dictionary::{
-    DictionaryContext, DictionaryMemory, SEGMENT_RAW_LEN, SharedDictionary,
+    CapturedDictionary, DictionaryContext, DictionaryMemory, SEGMENT_RAW_LEN, SharedDictionary,
 };
 pub(crate) use dictionary::{
     MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,

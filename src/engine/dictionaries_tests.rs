@@ -308,3 +308,43 @@ fn sparse_large_blocks_sample_multiple_chunks_for_training() {
         "multi-chunk sampling must train and adopt a dictionary from one large block"
     );
 }
+
+#[test]
+fn a_sliced_flush_keeps_its_captured_dictionary_during_adoption() {
+    let engine = Engine::in_memory(Options {
+        block_size: 64,
+        background_threads: 1,
+        ..manual()
+    })
+    .unwrap();
+    let space = engine.keyspace("data").unwrap();
+    fill(&engine, &space, 1, false);
+    assert!(engine.core.train_dictionary().unwrap());
+    let context = context_of(&engine, &space);
+    let dictionary = context.active().expect("adopted dictionary");
+    for key in 0..6000u32 {
+        space
+            .put(&key.to_be_bytes(), &value(key, 2, false))
+            .unwrap();
+    }
+    let changed = Arc::new(AtomicBool::new(false));
+    let changed_in_slice = changed.clone();
+    *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == 1 {
+            context.state.lock().unwrap().active = None;
+            changed_in_slice.store(true, Ordering::SeqCst);
+        }
+        Box::new(())
+    }));
+    let built = engine.core.begin_flush().unwrap().build();
+    assert!(
+        changed.load(Ordering::SeqCst),
+        "the flush must cross a slice boundary"
+    );
+    assert!(
+        built
+            .runs()
+            .all(|run| run.dictionary().is_some_and(|d| d.id == dictionary.id)),
+        "every slice must use the dictionary captured by the flush"
+    );
+}

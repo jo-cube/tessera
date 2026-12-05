@@ -9,7 +9,6 @@
 //! keyspace that holds it, in memory and in the manifest.
 
 use super::*;
-use crate::run::DictionaryContext;
 
 /// How a keyspace extracts the bytes that route keys across memtable
 /// partitions, passed to [`Engine::keyspace_with`].
@@ -253,7 +252,7 @@ impl KeyspaceState {
 }
 
 /// A keyspace's ID, prefix, flush cuts and dictionaries, as a flush uses them.
-pub(super) type FlushSpaceOf = (u32, KeyPrefix, FlushCuts, Arc<DictionaryContext>);
+pub(super) type FlushSpaceOf = (u32, KeyPrefix, FlushCuts, crate::run::CapturedDictionary);
 
 /// Every live keyspace's directory, by ID: what a view reads its runs from.
 pub(super) type Directories = Arc<[(u32, Arc<RunDirectory>)]>;
@@ -411,7 +410,7 @@ impl SharedState {
                     id,
                     space.prefix,
                     space.flush_cuts(split, target_run_len, quiet),
-                    space.dictionaries.clone(),
+                    space.dictionaries.capture(),
                 )
             })
             .collect();
