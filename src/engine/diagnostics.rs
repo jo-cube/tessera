@@ -677,18 +677,21 @@ mod streaming_tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);
         let mut reader = engine.reader();
+        let mut repeated = 0;
         with_block_observer(Box::new(move |ev| sink.borrow_mut().push(ev)), || {
             assert!(reader.get(&ks, &20u32.to_be_bytes()).unwrap().is_some());
             assert!(reader.get(&ks, &20u32.to_be_bytes()).unwrap().is_some());
+            repeated = seen.borrow().len();
             for i in 0..2_000u32 {
                 let odd = (i * 2 + 1).to_be_bytes();
                 assert!(reader.get(&ks, &odd).unwrap().is_none());
             }
         });
         let events = seen.borrow();
+        // The repeated lookup reuses the block the first one decoded.
+        assert_eq!(repeated, 1);
         assert!(events.len() >= 2);
         assert_eq!(events[0].run_id, run_id);
-        assert_eq!(events[0].block, events[1].block);
         assert!(events[0].compressed);
         assert!(events[0].decoded_bytes > 0);
         let counters = reader.counters();
