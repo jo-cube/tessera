@@ -290,6 +290,10 @@ struct LocalBuffers {
     slot: Arc<BufferSlot>,
 }
 
+/// The panic of a pool access made while [`Pool::with_buffers`] lends this
+/// thread's buffers.
+const REENTERED: &str = "read buffers re-entered: nothing under a point lookup may use a reader or look up a key on its thread";
+
 thread_local! {
     static LOCAL_BUFFERS: RefCell<Vec<LocalBuffers>> = const { RefCell::new(Vec::new()) };
 }
@@ -312,7 +316,7 @@ impl Pool {
     fn local<R>(&self, f: impl FnOnce(&mut Option<Buffers>) -> R) -> Option<R> {
         LOCAL_BUFFERS
             .try_with(|local| {
-                let mut local = local.borrow_mut();
+                let mut local = local.try_borrow_mut().expect(REENTERED);
                 // A weak token prevents address reuse while a TLS entry exists,
                 // so a live pool matches directly without pruning on the hot path.
                 let index = local
@@ -340,6 +344,11 @@ impl Pool {
             .ok()
     }
 
+    /// Lends `f` this thread's idle buffers in place. `f` runs while this
+    /// thread's buffer registry is borrowed: nothing under it may create,
+    /// drop or use a [`Reader`], or look up a key, through any engine on
+    /// this thread. Such a call panics with [`REENTERED`]; the check is the
+    /// borrow flag test that borrowing the registry always makes.
     fn with_buffers<R>(&self, f: impl FnOnce(&mut Buffers) -> R) -> R {
         let mut f = Some(f);
         if let Some(result) = self.local(|slot| {
@@ -813,6 +822,8 @@ pub(super) fn get_latest(
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     let _open = shared.enter()?;
+    // A custom partition rule is user code: run it before borrowing buffers.
+    let partition = keyspace.partition_of(key);
     shared.pool.with_buffers(|buffers| {
         let Buffers {
             logical,
@@ -823,7 +834,7 @@ pub(super) fn get_latest(
         shared
             .core
             .get(
-                keyspace.partition_of(key),
+                partition,
                 keyspace.id(),
                 keyspace.live(),
                 key,

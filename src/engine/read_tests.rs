@@ -202,3 +202,10 @@ fn convenience_get_reuses_buffers_trims_oversized_and_coexists_with_reader() {
     assert_eq!(ks.get(b"small").unwrap().as_deref(), Some(&b"ok"[..]));
     assert_eq!(reader.get(&ks, b"small").unwrap(), Some(&b"ok"[..]));
 }
+
+#[test]
+#[should_panic(expected = "read buffers re-entered")]
+fn a_reader_created_under_a_point_lookup_names_the_rule() {
+    let engine = engine();
+    engine.shared.pool.with_buffers(|_| drop(engine.reader()));
+}
