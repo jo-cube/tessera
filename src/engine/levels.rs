@@ -610,13 +610,14 @@ impl Levels {
 
     /// Replaces the level-0 runs at `found` with `outputs`, the tail run,
     /// in their place in publication order. It keeps the newest input's tag
-    /// and counts as every ticket the inputs counted as.
+    /// and ticket and counts as every ticket the inputs counted as.
     fn replace_tail(&mut self, found: &[(usize, usize)], outputs: &[SharedRun]) {
         let at = found.iter().map(|&(_, at)| at).min().unwrap_or(0);
         let mut tags: Vec<u64> = found.iter().map(|&(_, at)| self.flushes[at]).collect();
         tags.sort_unstable();
         tags.dedup();
         let tickets = tags.iter().map(|&tag| self.tickets_of(tag)).sum();
+        let ticket = tags.last().and_then(|tag| self.tickets.get(tag)).copied();
         self.remove(found);
         assert!(
             tags.iter().all(|tag| !self.members.contains_key(tag)),
@@ -629,6 +630,7 @@ impl Levels {
                 self.members.insert(tag, outputs.len());
                 self.l0_tickets += tickets;
                 self.tail_run = Some((tag, tickets));
+                self.tickets.extend(ticket.map(|ticket| (tag, ticket)));
                 for (offset, run) in outputs.iter().enumerate() {
                     self.backings[0].acquire(run);
                     self.level0.acquire(run, tag, at + offset);
@@ -1603,6 +1605,19 @@ mod generation_tests {
         levels.prepare_cascade(&fit);
         assert_eq!(levels.cascade_tail, Some(Tail::Level0));
         assert_eq!(levels.cascade_end, Some(3));
+    }
+
+    #[test]
+    fn a_level0_tail_keeps_its_newest_flush_ticket() {
+        let mut levels = Levels::new(10);
+        for accepted in [10, 20] {
+            levels.push_flush(&[run()], 100);
+            levels.record_ticket(accepted, false);
+        }
+        let sources = levels.runs()[0].to_vec();
+        levels.replace(&sources, &[run()], Dest::Level(0)).unwrap();
+        assert_eq!(levels.tickets.len(), 1);
+        assert_eq!(levels.tickets[&1].accepted, 20);
     }
 
     #[test]
