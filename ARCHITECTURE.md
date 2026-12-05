@@ -47,7 +47,9 @@ large write ─▶ private runs ────────────────
   without taking partition locks. It builds the cohort in key-range slices on
   the builder pool, cut at keys sampled from the frozen trees' branch levels:
   each of at least 128 raw-cap blocks
-  (8 MiB at the default block size), so a slice's fixed costs (a calibration
+  (8 MiB at the default block size), with at most 32 slices per cohort, so
+  large memtables bound short runs and sampling metadata independently of
+  builder count. A slice's fixed costs (a calibration
   block, a short last block, a short run per keyspace) stay under about 1%.
   Slice boundaries depend on cohort input, independently of builder count;
   each flush captures its keyspaces' active dictionaries before building, so

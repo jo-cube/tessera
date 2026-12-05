@@ -53,7 +53,11 @@ impl<'e> FlushJob<'e> {
             .sum();
         let min_slice = SLICE_BLOCKS * crate::run::raw_block_cap(engine.target_block_compressed);
         let cut = (self.spaces.iter()).any(|(_, _, cuts, _)| !cuts.at.is_empty());
-        let slices = if cut { 1 } else { input / min_slice.max(1) };
+        let slices = if cut {
+            1
+        } else {
+            (input / min_slice.max(1)).clamp(1, MAX_FLUSH_SLICES)
+        };
         let splits = split_keys(&cohort, slices.max(1));
         // Slices build at once only within the workspace allowance.
         let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
@@ -120,6 +124,9 @@ impl<'e> FlushJob<'e> {
 /// input, so builder count changes concurrency without changing block cuts or
 /// dictionary samples. A flush cut at level 1's runs builds as one slice.
 const SLICE_BLOCKS: usize = 128;
+/// Bound short runs and sampling metadata while retaining parallel ranges
+/// for up to 32 builders, independently of the configured thread count.
+const MAX_FLUSH_SLICES: usize = 32;
 
 /// A cohort's key ranges, owned so that any builder thread can build one.
 struct Slices {

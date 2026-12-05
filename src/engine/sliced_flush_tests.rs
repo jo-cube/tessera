@@ -255,3 +255,30 @@ fn a_tight_memory_limit_builds_fewer_slices_at_once() {
     assert!(engine.core.resources.peak_workspace.load(SeqCst) <= allowance);
     expect_all(&engine);
 }
+
+#[test]
+fn slice_count_bounds_short_runs_even_with_a_small_block_target() {
+    let engine = Engine::in_memory(Options {
+        block_size: 1,
+        compression: Compression::Uncompressed,
+        ..options(1)
+    })
+    .unwrap();
+    let space = engine.keyspace("data").unwrap();
+    for key in 0..12_000u32 {
+        space.put(&key.to_be_bytes(), &[0; 64]).unwrap();
+    }
+    let built = engine.core.begin_flush().unwrap().build();
+    let runs = built.runs().count();
+    assert!(
+        (2..=32).contains(&runs),
+        "a single keyspace produced {runs} short runs"
+    );
+    assert_eq!(
+        contents(&built)
+            .iter()
+            .map(|space| space.1.len())
+            .sum::<usize>(),
+        12_000
+    );
+}
