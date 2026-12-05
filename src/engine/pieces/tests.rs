@@ -1176,3 +1176,49 @@ fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
         "peak active pieces {peak_active} exceeded workspace-capped workers"
     );
 }
+
+#[test]
+fn a_panicking_piece_keeps_running_peers_charged_until_they_finish() {
+    let engine = fixture_with_threads(2);
+    let (started, entered) = mpsc::channel();
+    let (fail, panic_now) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let panic_now = Mutex::new(panic_now);
+    let finish = Mutex::new(finish);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |at| {
+        started.send(at).unwrap();
+        match at {
+            0 => {
+                panic_now.lock().unwrap().recv().unwrap();
+                panic!("injected concurrent piece failure");
+            }
+            1 => finish.lock().unwrap().recv().unwrap(),
+            _ => {}
+        }
+    }));
+    let charged = std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.compact(&mut MergeWorkspace::new())
+            }))
+        });
+        let mut running = [entered.recv().unwrap(), entered.recv().unwrap()];
+        running.sort_unstable();
+        assert_eq!(running, [0, 1]);
+        fail.send(()).unwrap();
+        crate::test_support::wait_until(|| engine.core.builders.drains.load(Ordering::SeqCst) > 0);
+        let charged = engine.engine_stats().build_workspace_bytes;
+        release.send(()).unwrap();
+        assert!(task.join().unwrap().is_err());
+        charged
+    });
+    assert!(charged > 0, "a running peer must retain its build charge");
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    *engine.core.before_piece.lock().unwrap() = None;
+    while engine
+        .compact(&mut MergeWorkspace::new())
+        .unwrap()
+        .is_some()
+    {}
+    check(&engine.snapshot(), &engine.ks(), ones);
+}

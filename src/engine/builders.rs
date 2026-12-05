@@ -40,6 +40,8 @@ pub(super) struct Pool {
     /// Threads spawned, which stays `background_threads` once started.
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) spawns: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) drains: std::sync::atomic::AtomicUsize,
 }
 
 fn wait<'a, T>(changed: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
@@ -215,6 +217,12 @@ impl<T> Drop for Batch<'_, T> {
     fn drop(&mut self) {
         let mut state = lock(&self.shared);
         let unstarted = std::mem::take(&mut state.unstarted);
+        #[cfg(test)]
+        if state.running > 0 {
+            self.pool
+                .drains
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         while state.running > 0 {
             state = wait(&self.shared.1, state);
         }
