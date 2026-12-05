@@ -473,8 +473,8 @@ mod compaction {
 
     enum Stage<'e> {
         Idle,
-        Begun(CompactionJob<'e>),
-        Built(BuiltCompaction<'e>),
+        Begun(Box<CompactionJob<'e>>),
+        Built(Box<BuiltCompaction<'e>>),
     }
 
     /// Writes, flushes, snapshots and partial compactions, staged so that writes
@@ -590,13 +590,15 @@ mod compaction {
                                                 reclaimed += 1;
                                             }
                                         }
-                                        Stage::Begun(*job)
+                                        Stage::Begun(job)
                                     }
                                     // A move publishes as it is chosen.
                                     Some(Begun::Done(_)) | None => Stage::Idle,
                                 }
                             }
-                            Stage::Begun(job) => Stage::Built(job.build(&mut workspace).unwrap()),
+                            Stage::Begun(job) => {
+                                Stage::Built(Box::new(job.build(&mut workspace).unwrap()))
+                            }
                             Stage::Built(built) => {
                                 let ranges: Vec<_> = built
                                     .output
