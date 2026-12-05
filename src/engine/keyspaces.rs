@@ -295,8 +295,8 @@ impl SharedState {
         Ok(id)
     }
 
-    /// Rebuilds the directories and byte counts of the changed keyspaces,
-    /// then publishes the shared directory and level-0 count once.
+    /// Publishes changed roots and cached byte deltas, then the catalog and
+    /// level-0 mirror once.
     pub(super) fn published(
         &mut self,
         ids: impl IntoIterator<Item = u32>,
@@ -305,9 +305,17 @@ impl SharedState {
     ) {
         for id in ids {
             let space = self.space_mut(id);
-            space.directory = Arc::new(RunDirectory::build(&space.runs));
+            space.directory = Arc::new(RunDirectory::from_levels(&space.levels));
             self.account_runs(id);
         }
+        self.refresh_directories(dir_version);
+        self.levels_changed(level0);
+    }
+
+    /// A level-only move keeps cached values valid for the unchanged run set.
+    pub(super) fn relabeled(&mut self, id: u32, level0: &AtomicUsize, dir_version: &AtomicU64) {
+        let space = self.space_mut(id);
+        space.directory = Arc::new(RunDirectory::relabeled(&space.levels, &space.directory));
         self.refresh_directories(dir_version);
         self.levels_changed(level0);
     }

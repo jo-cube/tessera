@@ -502,6 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_overlapping_runs_within_one_flush() {
+        let dir = scratch("overlapping-flush-runs");
+        let engine = Engine::in_memory(manual()).unwrap();
+        for value in [b"old", b"new"] {
+            let mut batch = crate::engine::WriteBatch::new();
+            batch.put(&engine.ks(), b"key", value);
+            engine.ingest_sorted(&batch).unwrap();
+        }
+        engine.checkpoint_to(&dir).unwrap();
+        engine.close().unwrap();
+        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
+        assert_eq!(manifest.runs.len(), 2);
+        assert!(manifest.runs.iter().all(|run| run.level == 0));
+        manifest.runs[1].flush = manifest.runs[0].flush;
+        fs::write(path, manifest.encode().unwrap()).unwrap();
+        assert_eq!(
+            Engine::open(&dir, manual()).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_unlimited_file_bound_does_not_overflow() {
         let dir = scratch("unlimited-read-bound");
         fs::create_dir_all(&dir).unwrap();

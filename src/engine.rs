@@ -36,6 +36,7 @@ mod flusher;
 mod handle;
 mod ingest;
 mod keyspaces;
+mod level0;
 mod levels;
 mod live;
 mod multi;
@@ -1923,7 +1924,11 @@ impl Core {
                 if cfg!(any(test, debug_assertions)) {
                     space.levels.check(&space.runs);
                 }
-                state.levels_changed(&self.gates.level0_flushes);
+                state.relabeled(
+                    keyspace,
+                    &self.gates.level0_flushes,
+                    &self.gates.dir_version,
+                );
                 drop(state);
                 #[cfg(test)]
                 if let Some(hook) = self.on_compaction_step.lock().unwrap().clone() {
@@ -2258,7 +2263,7 @@ impl Core {
                     index_bytes: physical.iter().map(|run| run.run.index_bytes()).sum(),
                     chunk_bytes_held: physical.iter().map(|run| run.run.chunk_capacity()).sum(),
                     block_bytes_live: physical.iter().map(|run| run.run.frame_bytes()).sum(),
-                    max_overlap: space.directory.group_count(),
+                    max_overlap: deepest_overlap(&space.runs),
                     level0_flushes: space.levels.level0_flushes(),
                     level0_runs: space.levels.shape()[0].0,
                     levels: space.levels.depth(),
@@ -2371,9 +2376,7 @@ impl Core {
     }
 }
 
-/// Returns the most runs whose inclusive key ranges share a key, which the
-/// directory's group count equals; kept to check that.
-#[cfg(test)]
+/// The exact maximum overlap, computed only for statistics and test oracles.
 fn deepest_overlap<'a>(runs: impl IntoIterator<Item = &'a SharedRun>) -> usize {
     let mut bounds: Vec<(&[u8], bool)> = runs
         .into_iter()

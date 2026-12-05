@@ -126,7 +126,7 @@ pub(crate) use group::RunList;
 pub(crate) use logical::latest_in;
 pub(crate) use logical::{ConflictingCopies, ReadError};
 pub use logical::{LiveRecord, LiveValue, LogicalCursor, LogicalWorkspace};
-pub(crate) use logical::{LookupSource, latest_from};
+pub(crate) use logical::{LookupQueue, LookupSource, latest_from};
 pub use merge::{MergeCursor, MergeWorkspace};
 pub(crate) use output_budget::{OutputBudget, OutputCounters};
 #[cfg(feature = "diagnostics")]

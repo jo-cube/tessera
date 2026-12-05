@@ -2,6 +2,7 @@
 //! prune only inputs that cannot decide a key; equal deciding sequences are
 //! checked for conflicting copies so input order cannot choose a value.
 
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::ops::Range;
 
@@ -113,13 +114,13 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Both callers find the lower input first: a lookup walks inputs in order,
-/// and the merge orders identical internal keys by input.
+/// Lookup order can differ from directory rank; reports always name the
+/// lower position first.
 pub(super) fn conflict(key: &[u8], seq: u64, lower: usize, higher: usize) -> ReadError {
     ReadError::ConflictingCopies(ConflictingCopies {
         key: key.to_vec(),
         seq,
-        inputs: (lower, higher),
+        inputs: (lower.min(higher), lower.max(higher)),
     })
 }
 
@@ -264,11 +265,14 @@ where
     'a: 'r,
 {
     let lookup = &mut workspace.lookup;
+    lookup.candidates.clear();
     let mut newest = None;
     let mut hash = None;
     // Held until every run is read: a later run may supersede both copies.
     let mut disagreement = None;
-    while let Some((input, run)) = source.next_run(key, newest.map(|(_, seq, _)| seq)) {
+    while let Some((input, run)) =
+        source.next_run(key, newest.map(|(_, seq, _)| seq), &mut lookup.candidates)
+    {
         if newest.is_some_and(|(_, seq, _)| run.max_seq() < seq) {
             continue;
         }
@@ -315,6 +319,10 @@ where
     )
 }
 
+/// Reusable pending bounds and rank ranges. A zero-length range names a run;
+/// a nonempty range names an index page. No entry owns or borrows a source.
+pub(crate) type LookupQueue = BinaryHeap<(u64, usize, usize)>;
+
 /// The runs a lookup reads, offered one at a time.
 pub(crate) trait LookupSource<'a> {
     type Run: LookupInput<'a>;
@@ -324,7 +332,12 @@ pub(crate) trait LookupSource<'a> {
     /// number of the newest version found, a source may end early once every
     /// run it has left holds only older versions; it must still offer a run
     /// that may hold a version with exactly that sequence number.
-    fn next_run(&mut self, key: &[u8], floor: Option<u64>) -> Option<(usize, Self::Run)>;
+    fn next_run(
+        &mut self,
+        key: &[u8],
+        floor: Option<u64>,
+        queue: &mut LookupQueue,
+    ) -> Option<(usize, Self::Run)>;
 }
 
 /// Every run, in the order given; positions count from 0.
@@ -339,7 +352,7 @@ where
 {
     type Run = R;
 
-    fn next_run(&mut self, _: &[u8], _: Option<u64>) -> Option<(usize, R)> {
+    fn next_run(&mut self, _: &[u8], _: Option<u64>, _: &mut LookupQueue) -> Option<(usize, R)> {
         self.0.next()
     }
 }

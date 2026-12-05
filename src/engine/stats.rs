@@ -80,8 +80,8 @@ pub struct EngineStats {
     /// not preallocate this amount. Reserve bytes are resident engine memory.
     pub pool_reserve_limit: usize,
     /// The most published runs whose key ranges share one key: the most
-    /// blocks a point read of a key absent from the memtables decodes, and
-    /// the number of groups in the run directory, each one input of a scan.
+    /// blocks a point read of a key absent from the memtables may decode.
+    /// Scans may have one additional lazy input per deeper level.
     pub max_overlap: usize,
     /// Live snapshots.
     pub snapshots: usize,

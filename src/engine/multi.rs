@@ -160,11 +160,10 @@ impl Workspace {
                     break;
                 }
                 let key = keys[self.order[next]].as_ref();
-                let rest = &runs[run_idx..];
-                let first_range = rest[0].run.key_range().expect(NOT_EMPTY);
+                let first_range = runs[run_idx].run.key_range().expect(NOT_EMPTY);
                 let range = if first_range.max < key {
-                    run_idx += 1 + rest[1..]
-                        .partition_point(|r| r.run.key_range().expect(NOT_EMPTY).max < key);
+                    run_idx =
+                        runs.partition_point(|r| r.run.key_range().expect(NOT_EMPTY).max < key);
                     if run_idx >= runs.len() {
                         break;
                     }
@@ -245,7 +244,7 @@ impl Hit {
                     _ => false,
                 };
                 if !equal && self.conflict.is_none() {
-                    self.conflict = Some((self.input, input));
+                    self.conflict = Some((self.input.min(input), self.input.max(input)));
                 }
             }
             _ => self.set(version, input, values),

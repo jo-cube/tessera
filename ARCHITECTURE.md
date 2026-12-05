@@ -239,13 +239,22 @@ from sorted records with bounded raw buffering.
 
 ## Reads and record cache
 
-- **Run directory.** Rebuilt on every publication (`src/engine/directory.rs`):
-  greedy interval partitioning splits published runs into the fewest strictly
-  disjoint key-range groups, ordered by descending `max_seq`. Each directory
-  gets a unique process-wide `generation`. Per-reader `ReaderCache` slots cache
-  the shared `Directories` list and clear when runs retire. A read moves the
-  list out of its slot while it decodes and puts it back only if still
-  current, so clearing never waits for a read.
+- **Run directory.** Immutable versions share B+ pages with the scheduling
+  owner (`src/engine/directory.rs`, `src/engine/pages.rs`). Named publication
+  edits copy index paths and O(levels) descriptors. Level 0 has an interval
+  index for lookups and a weighted catalog of disjoint per-flush scan lists;
+  deeper levels share their sorted run pages directly. A point read visits
+  containing L0 entries and at most one candidate per deeper level, so at most
+  one range-rejected candidate per deeper level exceeds the whole-set maximum
+  overlap. Those candidates cause no filter probe or decode. Every publication
+  gets a unique process-wide `generation`; snapshots keep their own roots.
+  Per-reader `ReaderCache` slots cache the shared `Directories` catalog and
+  clear when runs retire. A read moves the catalog out of its slot while
+  decoding and returns it only if current, so clearing never waits for a read.
+  Live membership and per-level/per-keyspace physical backing counts update
+  by named acquisitions and releases; aliases count once in each owner's
+  totals. Retirement pruning advances a bounded cursor. Recovery stages these
+  owners before taking the shared lock.
 - **Reader buffers.** One idle set per thread and engine reuses decoding
   storage, contexts, directory registration and result vectors. Taking and
   returning buffers touches only that thread's slot after first registration.
@@ -284,7 +293,8 @@ from sorted records with bounded raw buffering.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
   partitions. Scans merge memtable cursors with one cursor per disjoint
-  directory group. Identical copies of an update deduplicate; differing copies
+  directory group, deferring unopened runs until their key range reaches the
+  merge frontier. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting

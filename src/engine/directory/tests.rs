@@ -156,29 +156,38 @@ fn live(model: &Model, key: &[u8]) -> Option<(u64, Vec<u8>)> {
 fn check_invariants(runs: &[SharedRun], directory: &RunDirectory) {
     assert_eq!(directory.len(), runs.len());
     for run in runs {
-        let held = directory
-            .runs()
-            .iter()
-            .filter(|held| Arc::ptr_eq(held, run));
-        assert_eq!(held.count(), 1, "every run once");
+        assert_eq!(
+            directory
+                .runs()
+                .iter()
+                .filter(|held| Arc::ptr_eq(held, run))
+                .count(),
+            1,
+            "every run once"
+        );
     }
     let mut previous_bound = u64::MAX;
     let mut covered = 0;
-    for group in &directory.groups {
-        assert_eq!(group.start, covered, "groups tile the runs");
-        assert!(group.end > group.start, "no empty group");
-        covered = group.end;
-        let members = &directory.runs[group.start..group.end];
-        for pair in members.windows(2) {
-            let (left, right) = (pair[0].run.key_range(), pair[1].run.key_range());
-            assert!(left.unwrap().max < right.unwrap().min, "strictly disjoint");
+    for (bound, start, members) in directory.scan_slices() {
+        assert_eq!(start, covered, "groups tile the runs");
+        assert!(!members.is_empty());
+        covered += members.len();
+        for (left, right) in members.iter().zip(members.iter().skip(1)) {
+            assert!(left.run.key_range().unwrap().max < right.run.key_range().unwrap().min);
         }
-        let bound = members.iter().map(|run| run.run.max_seq()).max().unwrap();
-        assert_eq!(group.max_seq, bound);
-        assert!(bound <= previous_bound, "newest group first");
+        assert_eq!(
+            bound,
+            members.iter().map(|run| run.run.max_seq()).max().unwrap()
+        );
+        if directory.greedy {
+            assert!(bound <= previous_bound);
+        }
         previous_bound = bound;
     }
     assert_eq!(covered, runs.len());
+    if !directory.greedy {
+        return;
+    }
     assert_eq!(directory.group_count(), deepest_overlap(runs));
 
     let again = RunDirectory::build(runs);
@@ -186,7 +195,7 @@ fn check_invariants(runs: &[SharedRun], directory: &RunDirectory) {
         .runs()
         .iter()
         .zip(directory.runs())
-        .all(|(a, b)| Arc::ptr_eq(a, b));
+        .all(|(a, b)| Arc::ptr_eq(a, &b));
     assert!(same, "deterministic");
     assert_eq!(again.groups.len(), directory.groups.len());
 }
@@ -576,7 +585,7 @@ fn assert_published(engine: &Engine) {
 /// Flushes, compactions and recovery each publish a directory of exactly the
 /// runs they leave; a snapshot keeps the directory it was taken with.
 #[test]
-fn every_publication_rebuilds_the_directory_and_snapshots_keep_theirs() {
+fn every_publication_updates_the_directory_and_snapshots_keep_theirs() {
     let engine = Engine::in_memory(small()).unwrap();
     let value = vec![7u8; 100];
     let mut merge = MergeWorkspace::new();
@@ -699,10 +708,9 @@ fn readers_see_whole_directories_while_runs_are_published() {
     assert_published(&engine);
 }
 
-/// The directory's own memory: one pointer per run and a few words per
-/// group.
+/// The directory counts all reachable page and descriptor payloads.
 #[test]
-fn the_directory_holds_a_pointer_per_run() {
+fn the_directory_counts_reachable_pages_and_descriptors() {
     let runs: Vec<SharedRun> = (0..10u64)
         .map(|index| run(&[put(format!("{index}").as_bytes(), index + 1, b"-")]))
         .collect();
@@ -710,6 +718,8 @@ fn the_directory_holds_a_pointer_per_run() {
     assert_eq!(directory.group_count(), 1);
     assert_eq!(
         directory.heap_bytes(),
-        10 * size_of::<SharedRun>() + size_of::<Group>()
+        directory.groups[0].members.heap_bytes() + size_of::<Group>()
     );
 }
+
+mod incremental;

@@ -1,16 +1,14 @@
-//! Compaction's view of the published runs: levels, kept beside the run
-//! list and the directory and never read by lookups or scans.
+//! Scheduling metadata and shared run pages, owned under the state lock.
 //!
-//! Level 0 holds flushed runs in publication order, which may overlap. Each
-//! deeper level is sorted by smallest key and strictly disjoint. Every
-//! published run is in exactly one level. Reads never consult levels: they
-//! go through the [`RunDirectory`](super::directory::RunDirectory), which is
-//! built from the run set alone and orders by sequence number, so a level
-//! tag can only change what compaction does next, never what a read returns.
-//! Checkpoints preserve level membership and level-0 flush tags. Scheduling
-//! cursors and size estimates restart on recovery.
+//! Level 0 holds flushed runs in publication order and may overlap. Deeper
+//! levels are sorted and strictly disjoint. Every live run belongs to one
+//! level. Readers share immutable versions of these pages through the run
+//! directory, resolving versions by sequence rather than level number.
+//! Checkpoints preserve membership and level-0 flush tags. Scheduling cursors
+//! and size estimates restart on recovery. Named edits maintain physical
+//! backing counts per level and ticket membership without whole-level walks.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -166,6 +164,7 @@ pub(super) struct FlushTicket {
 }
 
 pub(super) struct Levels {
+    pub(super) level0: super::level0::Level0,
     ratio: usize,
     /// `levels[0]` in publication order; the rest sorted and disjoint.
     levels: Vec<Pages<SharedRun>>,
@@ -263,6 +262,7 @@ impl Levels {
     /// Level 0 and one empty level below it.
     pub(super) fn new(ratio: usize) -> Self {
         Self {
+            level0: super::level0::Level0::default(),
             ratio,
             levels: vec![Pages::default(), Pages::default()],
             flushes: Pages::default(),
@@ -363,7 +363,6 @@ impl Levels {
     }
 
     /// The runs of each level, level 0 first.
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn runs(&self) -> &[Pages<SharedRun>] {
         &self.levels
     }
@@ -378,6 +377,7 @@ impl Levels {
         let stored = runs.iter().map(bytes_of).sum::<usize>();
         for run in runs {
             self.backings[0].acquire(run);
+            self.level0.acquire(run, flush);
             self.l0_tags.insert(Arc::as_ptr(run) as usize, flush);
         }
         if !runs.is_empty() {
@@ -519,20 +519,7 @@ impl Levels {
     /// Where `run` is, by identity: level 0 by scan, the others by search.
     fn find(&self, run: &SharedRun) -> Option<(usize, usize)> {
         if let Some(&tag) = self.l0_tags.get(&(Arc::as_ptr(run) as usize)) {
-            let mut lo = self.flushes.partition_point(|&t| t < tag);
-            let mut hi = self.flushes.partition_point(|&t| t <= tag);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if min_of(&self.levels[0][mid]) < min_of(run) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            return self.levels[0]
-                .get(lo)
-                .filter(|r| Arc::ptr_eq(r, run))
-                .map(|_| (0, lo));
+            return self.level0.find(run, tag).map(|at| (0, at));
         }
         let min = min_of(run);
         self.levels
@@ -557,7 +544,11 @@ impl Levels {
         dest: Dest,
     ) -> Result<(), Stale> {
         let mut found = Vec::with_capacity(inputs.len());
+        let mut input_ids = BTreeSet::new();
         for input in inputs {
+            if !input_ids.insert(Arc::as_ptr(input) as usize) {
+                return Err(Stale);
+            }
             found.push(self.find(input).ok_or(Stale)?);
         }
         for pair in outputs.windows(2) {
@@ -565,7 +556,7 @@ impl Levels {
                 return Err(Stale);
             }
         }
-        let is_input = |run: &SharedRun| inputs.iter().any(|input| Arc::ptr_eq(input, run));
+        let is_input = |run: &SharedRun| input_ids.contains(&(Arc::as_ptr(run) as usize));
         let span = outputs
             .first()
             .zip(outputs.last())
@@ -635,6 +626,7 @@ impl Levels {
                 self.tail_run = Some((tag, tickets));
                 for run in outputs {
                     self.backings[0].acquire(run);
+                    self.level0.acquire(run, tag);
                     self.l0_tags.insert(Arc::as_ptr(run) as usize, tag);
                 }
                 self.bytes[0] = self.backings[0].total();
@@ -653,6 +645,7 @@ impl Levels {
             self.bytes[level] = self.backings[level].total();
             if level == 0 {
                 let tag = self.flushes.remove(at);
+                self.level0.release(&run, tag);
                 self.l0_tags.remove(&(Arc::as_ptr(&run) as usize));
                 let count = self.members.get_mut(&tag).expect("a live flush tag");
                 *count -= 1;
@@ -710,6 +703,9 @@ impl Levels {
     fn recount(&mut self) {
         self.members.clear();
         self.l0_tags.clear();
+        self.level0 = super::level0::Level0::recovered(
+            self.levels[0].iter().zip(self.flushes.iter().copied()),
+        );
         for (run, &tag) in self.levels[0].iter().zip(&self.flushes) {
             *self.members.entry(tag).or_default() += 1;
             self.l0_tags.insert(Arc::as_ptr(run) as usize, tag);
@@ -730,9 +726,11 @@ impl Levels {
         let tag = self.flushes[at];
         let old = self.levels[0][at].clone();
         self.backings[0].release(&old);
+        self.level0.release(&old, tag);
         self.l0_tags.remove(&(Arc::as_ptr(&old) as usize));
         for run in views {
             self.backings[0].acquire(run);
+            self.level0.acquire(run, tag);
             self.l0_tags.insert(Arc::as_ptr(run) as usize, tag);
         }
         *self.members.get_mut(&tag).expect("a live tag") += views.len() - 1;
@@ -1452,6 +1450,35 @@ impl Levels {
                         "level {level} is not sorted and disjoint"
                     );
                 }
+            }
+        }
+        let indexed: Vec<_> = self
+            .level0
+            .groups
+            .iter()
+            .flat_map(|group| group.runs.iter())
+            .collect();
+        assert_eq!(indexed.len(), self.levels[0].len());
+        for (a, b) in indexed.iter().zip(&self.levels[0]) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        assert_eq!(self.level0.intervals.len(), indexed.len());
+        assert_eq!(self.level0.ranked.len(), self.level0.groups.len());
+        for rank in &self.level0.ranked {
+            let at = self
+                .level0
+                .groups
+                .partition_point(|group| group.tag < rank.tag);
+            let group = &self.level0.groups[at];
+            assert_eq!(group.tag, rank.tag);
+            assert_eq!(group.runs.max_seq(), rank.bound);
+        }
+        for group in &self.level0.groups {
+            for (a, b) in group.runs.iter().zip(group.runs.iter().skip(1)) {
+                assert!(
+                    max_of(a) < min_of(b),
+                    "a flush group is sorted and disjoint"
+                );
             }
         }
         for pair in self.flushes.iter().zip(self.flushes.iter().skip(1)) {

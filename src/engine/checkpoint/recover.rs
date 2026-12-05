@@ -91,7 +91,6 @@ struct LoadedKeyspace {
     name: String,
     depth: usize,
     runs: Vec<(usize, u64, SharedRun)>,
-    directory: Arc<RunDirectory>,
 }
 
 /// A committed checkpoint, checked in full before starting any worker.
@@ -137,7 +136,7 @@ impl Loaded {
                 .map(|(_, _, run)| Arc::clone(run))
                 .collect();
             space.levels = Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
-            space.directory = keyspace.directory;
+            space.directory = Arc::new(RunDirectory::from_levels(&space.levels));
             recovered.push((keyspace.id, name, space));
         }
         {
@@ -409,11 +408,11 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             let Some(range) = run.key_range() else {
                 return Err(corrupt(&file, Damage::Order));
             };
-            if entry.level > 0
-                && runs.last().is_some_and(|(level, _, previous)| {
-                    *level == entry.level && previous.run.key_range().unwrap().max >= range.min
-                })
-            {
+            if runs.last().is_some_and(|(level, tag, previous)| {
+                *level == entry.level
+                    && (entry.level > 0 || *tag == entry.flush)
+                    && previous.run.key_range().unwrap().max >= range.min
+            }) {
                 return Err(corrupt(&file, Damage::Order));
             }
             let largest_block = run.largest_block();
@@ -450,7 +449,6 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             name: keyspace.name,
             depth: keyspace.depth,
             runs,
-            directory,
         });
     }
     Ok(Loaded {

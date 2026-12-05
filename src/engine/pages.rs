@@ -12,6 +12,20 @@ const FANOUT: usize = 16;
 pub(super) trait Entry: Clone {
     fn sequence(&self) -> u64;
     fn touches(count: usize);
+    fn min_key(&self) -> &[u8] {
+        &[]
+    }
+    fn max_key(&self) -> &[u8] {
+        &[]
+    }
+    fn weight(&self) -> usize {
+        1
+    }
+    fn nested_heap(&self) -> usize {
+        0
+    }
+    #[cfg(test)]
+    fn allocations(&self, _: &mut std::collections::BTreeMap<usize, usize>) {}
 }
 
 impl Entry for SharedRun {
@@ -21,6 +35,12 @@ impl Entry for SharedRun {
 
     fn touches(count: usize) {
         note(count);
+    }
+    fn min_key(&self) -> &[u8] {
+        self.run.key_range().expect(super::NOT_EMPTY).min
+    }
+    fn max_key(&self) -> &[u8] {
+        self.run.key_range().expect(super::NOT_EMPTY).max
     }
 }
 
@@ -45,7 +65,6 @@ pub(super) fn note(_count: usize) {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub(super) fn touched() -> usize {
     TOUCHED.with(std::cell::Cell::get)
 }
@@ -58,8 +77,11 @@ enum Body<T> {
 
 struct Page<T> {
     body: Body<T>,
+    first: T,
     last: T,
+    max_end: T,
     len: usize,
+    weight: usize,
     max_seq: u64,
     heap: usize,
 }
@@ -67,13 +89,16 @@ struct Page<T> {
 impl<T: Entry> Clone for Page<T> {
     fn clone(&self) -> Self {
         T::touches(match &self.body {
-            Body::Leaf(entries) => entries.len() + 1,
-            Body::Branch(_) => 1,
+            Body::Leaf(entries) => entries.len() + 3,
+            Body::Branch(_) => 3,
         });
         let mut page = Self {
             body: self.body.clone(),
+            first: self.first.clone(),
             last: self.last.clone(),
+            max_end: self.max_end.clone(),
             len: 0,
+            weight: 0,
             max_seq: 0,
             heap: 0,
         };
@@ -90,8 +115,11 @@ impl<T: Entry> Page<T> {
         };
         let mut page = Self {
             body,
+            first: last.clone(),
+            max_end: last.clone(),
             last,
             len: 0,
+            weight: 0,
             max_seq: 0,
             heap: 0,
         };
@@ -100,30 +128,104 @@ impl<T: Entry> Page<T> {
     }
 
     fn refresh(&mut self) {
-        let (len, seq, heap, last) = match &self.body {
+        let (len, weight, seq, heap, first, last, max_end) = match &self.body {
             Body::Leaf(entries) => {
                 T::touches(entries.len());
                 (
                     entries.len(),
+                    entries.iter().map(Entry::weight).sum(),
                     entries.iter().map(Entry::sequence).max().unwrap_or(0),
-                    entries.capacity() * size_of::<T>(),
+                    entries.capacity() * size_of::<T>()
+                        + entries.iter().map(Entry::nested_heap).sum::<usize>(),
+                    entries.first(),
                     entries.last(),
+                    entries.iter().max_by(|a, b| a.max_key().cmp(b.max_key())),
                 )
             }
             Body::Branch(children) => (
                 children.iter().map(|p| p.len).sum(),
+                children.iter().map(|p| p.weight).sum(),
                 children.iter().map(|p| p.max_seq).max().unwrap_or(0),
                 children.capacity() * size_of::<Arc<Page<T>>>()
                     + children.iter().map(|p| p.heap).sum::<usize>(),
+                children.first().map(|p| &p.first),
                 children.last().map(|p| &p.last),
+                children
+                    .iter()
+                    .max_by(|a, b| a.max_end.max_key().cmp(b.max_end.max_key()))
+                    .map(|p| &p.max_end),
             ),
         };
-        if let Some(last) = last {
+        if let (Some(first), Some(last), Some(max_end)) = (first, last, max_end) {
+            T::touches(3);
+            self.first = first.clone();
             self.last = last.clone();
+            self.max_end = max_end.clone();
         }
         self.len = len;
+        self.weight = weight;
         self.max_seq = seq;
         self.heap = size_of::<Self>() + heap;
+    }
+
+    fn set(&mut self, mut at: usize, entry: T) {
+        match &mut self.body {
+            Body::Leaf(entries) => {
+                T::touches(1);
+                entries[at] = entry;
+            }
+            Body::Branch(children) => {
+                for child in children {
+                    if at < child.len {
+                        Arc::make_mut(child).set(at, entry);
+                        self.refresh();
+                        return;
+                    }
+                    at -= child.len;
+                }
+                unreachable!("rank within a page");
+            }
+        }
+        self.refresh();
+    }
+
+    fn by_weight(&self, mut at: usize) -> (&T, usize) {
+        match &self.body {
+            Body::Leaf(entries) => {
+                for entry in entries {
+                    if at < entry.weight() {
+                        return (entry, at);
+                    }
+                    at -= entry.weight();
+                }
+            }
+            Body::Branch(children) => {
+                for child in children {
+                    if at < child.weight {
+                        return child.by_weight(at);
+                    }
+                    at -= child.weight;
+                }
+            }
+        }
+        unreachable!("weight within a page");
+    }
+
+    fn prefix_weight(&self, mut at: usize) -> usize {
+        match &self.body {
+            Body::Leaf(entries) => entries[..at].iter().map(Entry::weight).sum(),
+            Body::Branch(children) => {
+                let mut sum = 0;
+                for child in children {
+                    if at < child.len {
+                        return sum + child.prefix_weight(at);
+                    }
+                    at -= child.len;
+                    sum += child.weight;
+                }
+                sum
+            }
+        }
     }
 
     fn width(&self) -> usize {
@@ -218,6 +320,21 @@ impl<T: Entry> Page<T> {
         removed
     }
 
+    fn at_range(&self, mut start: usize, len: usize) -> &Self {
+        if start == 0 && len == self.len {
+            return self;
+        }
+        if let Body::Branch(children) = &self.body {
+            for child in children {
+                if start < child.len {
+                    return child.at_range(start, len);
+                }
+                start -= child.len;
+            }
+        }
+        unreachable!("a pending page has an exact rank range");
+    }
+
     fn leaf(&self, mut at: usize) -> (&[T], usize) {
         match &self.body {
             Body::Leaf(entries) => (entries, at),
@@ -258,8 +375,55 @@ impl<T: Entry> Pages<T> {
     pub(super) fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.len)
     }
+    pub(super) fn max_seq(&self) -> u64 {
+        self.0.as_ref().map_or(0, |p| p.max_seq)
+    }
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |p| p.heap)
+    }
+    #[cfg(test)]
+    pub(super) fn same_root(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocations(&self, out: &mut std::collections::BTreeMap<usize, usize>) {
+        fn visit<T: Entry>(
+            page: &Arc<Page<T>>,
+            out: &mut std::collections::BTreeMap<usize, usize>,
+        ) {
+            let own = size_of::<Page<T>>()
+                + match &page.body {
+                    Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
+                    Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
+                };
+            if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
+                return;
+            }
+            match &page.body {
+                Body::Branch(children) => {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+                Body::Leaf(entries) => {
+                    for entry in entries {
+                        entry.allocations(out);
+                    }
+                }
+            }
+        }
+        if let Some(root) = &self.0 {
+            visit(root, out);
+        }
     }
 
     pub(super) fn get(&self, at: usize) -> Option<&T> {
@@ -270,7 +434,77 @@ impl<T: Entry> Pages<T> {
         Some(&leaf[offset])
     }
     pub(super) fn first(&self) -> Option<&T> {
-        self.get(0)
+        self.0.as_ref().map(|p| &p.first)
+    }
+    pub(super) fn weight(&self) -> usize {
+        self.0.as_ref().map_or(0, |p| p.weight)
+    }
+    pub(super) fn by_weight(&self, at: usize) -> (&T, usize) {
+        assert!(at < self.weight());
+        self.0.as_ref().unwrap().by_weight(at)
+    }
+    pub(super) fn prefix_weight(&self, at: usize) -> usize {
+        assert!(at <= self.len());
+        self.0.as_ref().map_or(0, |p| p.prefix_weight(at))
+    }
+    pub(super) fn set(&mut self, at: usize, entry: T) {
+        assert!(at < self.len());
+        Arc::make_mut(self.0.as_mut().unwrap()).set(at, entry);
+    }
+    /// Enqueue a page's admitted children or containing runs, by rank.
+    pub(super) fn expand_intervals(
+        &self,
+        start: usize,
+        end: usize,
+        key: &[u8],
+        floor: Option<u64>,
+        queue: &mut crate::run::LookupQueue,
+        check: &mut impl FnMut(),
+    ) {
+        let page = self.0.as_ref().unwrap().at_range(start, end - start);
+        check();
+        if page.first.min_key() > key {
+            return;
+        }
+        check();
+        if page.max_end.max_key() < key {
+            return;
+        }
+        match &page.body {
+            Body::Leaf(entries) => {
+                for (offset, entry) in entries.iter().enumerate() {
+                    if floor.is_some_and(|seq| entry.sequence() < seq) {
+                        continue;
+                    }
+                    check();
+                    if entry.min_key() > key {
+                        break;
+                    }
+                    check();
+                    if entry.max_key() >= key {
+                        queue.push((entry.sequence(), start + offset, start + offset));
+                    }
+                }
+            }
+            Body::Branch(children) => {
+                let mut at = start;
+                for child in children {
+                    let lo = at;
+                    at += child.len;
+                    if floor.is_some_and(|seq| child.max_seq < seq) {
+                        continue;
+                    }
+                    check();
+                    if child.first.min_key() > key {
+                        break;
+                    }
+                    check();
+                    if child.max_end.max_key() >= key {
+                        queue.push((child.max_seq, lo, at));
+                    }
+                }
+            }
+        }
     }
     pub(super) fn last(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.last)
@@ -354,9 +588,37 @@ impl<T: Entry> Extend<T> for Pages<T> {
 }
 impl<T: Entry> FromIterator<T> for Pages<T> {
     fn from_iter<I: IntoIterator<Item = T>>(entries: I) -> Self {
-        let mut pages = Self::default();
-        pages.extend(entries);
-        pages
+        let entries: Vec<_> = entries.into_iter().collect();
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let mut remaining = entries.len();
+        let mut count = remaining.div_ceil(LEAF);
+        let mut entries = entries.into_iter();
+        let mut pages = Vec::with_capacity(count);
+        while count > 0 {
+            let take = remaining.div_ceil(count);
+            pages.push(Arc::new(Page::new(Body::Leaf(
+                entries.by_ref().take(take).collect(),
+            ))));
+            remaining -= take;
+            count -= 1;
+        }
+        while pages.len() > 1 {
+            let mut remaining = pages.len();
+            let mut count = remaining.div_ceil(FANOUT);
+            let mut children = pages.into_iter();
+            pages = Vec::with_capacity(count);
+            while count > 0 {
+                let take = remaining.div_ceil(count);
+                pages.push(Arc::new(Page::new(Body::Branch(
+                    children.by_ref().take(take).collect(),
+                ))));
+                remaining -= take;
+                count -= 1;
+            }
+        }
+        Self(pages.pop())
     }
 }
 impl<T: Entry> Index<usize> for Pages<T> {
@@ -425,11 +687,12 @@ mod tests {
         let mut model = Vec::new();
         let mut rng = 0xc0ffee_u64;
         let mut snapshots = Vec::new();
+        assert!(pages.same_root(&pages.clone()));
         for step in 0..12000 {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
-            if model.is_empty() || step < 5000 || rng % 3 != 0 {
+            if model.is_empty() || step < 5000 || !rng.is_multiple_of(3) {
                 let at = rng as usize % (model.len() + 1);
                 pages.insert(at, rng);
                 model.insert(at, rng);
@@ -441,6 +704,10 @@ mod tests {
                 snapshots.push((pages.clone(), model.clone()));
             }
             assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
+            assert_eq!(pages.weight(), model.len());
+            let at = rng as usize % model.len();
+            assert_eq!(pages.prefix_weight(at), at);
+            assert_eq!(pages.by_weight(at), (&model[at], 0));
             assert_eq!(
                 pages.iter().rev().copied().collect::<Vec<_>>(),
                 model.iter().rev().copied().collect::<Vec<_>>()
@@ -462,7 +729,7 @@ mod tests {
         for n in 0..14002 {
             assert_eq!(
                 pages.partition_point(|value| *value < n),
-                ((n + 1) / 2).min(7000) as usize
+                n.div_ceil(2).min(7000) as usize
             );
         }
         assert_eq!(Pages::<u64>::default().partition_point(|_| true), 0);

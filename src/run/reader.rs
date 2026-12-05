@@ -1063,6 +1063,8 @@ impl fmt::Debug for ReadWorkspace {
 /// dictionary, since each call names its dictionary.
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
+    /// Reused directory traversal scratch, storing ranks rather than sources.
+    pub(super) candidates: super::logical::LookupQueue,
     buffers: [Vec<u8>; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
@@ -1156,6 +1158,10 @@ impl LookupWorkspace {
 
     /// Releases decoding buffers larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
+        self.candidates.clear();
+        if self.candidates.capacity() * size_of::<(u64, usize, usize)>() > bytes {
+            self.candidates = super::logical::LookupQueue::new();
+        }
         for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
             if buffer.capacity() > bytes {
                 *buffer = Vec::new();
