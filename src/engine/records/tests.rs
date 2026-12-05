@@ -57,8 +57,12 @@ fn a_key_enters_on_its_second_miss() {
 #[test]
 fn an_entry_serves_only_its_generation_and_newer_entries_stay() {
     let cache = RecordCache::new(1 << 20);
+    // Each key misses twice in a row: another key's miss between them could
+    // take the same slot of the randomly hashed miss table.
     for _ in 0..2 {
         cache.insert(b"gone", 4, None);
+    }
+    for _ in 0..2 {
         cache.insert(b"k", 4, Some(b"new"));
     }
     assert_eq!(get(&cache, b"gone", 4), Some(None));
