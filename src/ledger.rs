@@ -22,10 +22,12 @@ pub(crate) enum Account {
     BuildWorkspace,
     /// Dictionaries, with their prepared compression and decompression tables.
     Dictionaries,
+    /// The record cache's entries and remembered misses.
+    Cache,
 }
 
 impl Account {
-    const COUNT: usize = 3;
+    const COUNT: usize = 4;
 }
 
 /// One account's total, on a cache line of its own.

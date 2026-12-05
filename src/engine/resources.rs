@@ -239,14 +239,9 @@ impl Core {
             ledger.held(Account::BuildWorkspace),
         );
         let dictionaries = ledger.held(Account::Dictionaries);
-        let records = self
-            .records
-            .as_ref()
-            .map_or(0, records::RecordCache::charged);
         // The ledger's charges, then the sources read where they are kept.
         let used = [
             ledger.used(),
-            records,
             memtables,
             shared.run_bytes,
             shared.held_bytes,

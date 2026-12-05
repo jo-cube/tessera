@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::ledger::{Account, Charge, Ledger};
 
 const SHARDS: usize = 16;
 /// Bytes charged per entry beside its key and value: map and queue slots.
@@ -20,12 +21,13 @@ const MAX_MISSED_WORDS: usize = 1 << 20;
 pub(super) struct RecordCache {
     hasher: RandomState,
     shards: Box<[Shard]>,
+    /// Holds every shard's charge.
+    #[cfg(any(test, feature = "diagnostics"))]
+    ledger: Arc<Ledger>,
 }
 
 struct Shard {
     entries: Mutex<Entries>,
-    /// `Entries::charged`, read without the lock.
-    charged: AtomicUsize,
 }
 
 struct Entries {
@@ -40,6 +42,8 @@ struct Entries {
     capacity: usize,
     /// Every entry's charge plus `missed`.
     charged: usize,
+    /// `charged` in the ledger, brought up to date before the lock is released.
+    charge: Charge,
     hits: u64,
     misses: u64,
 }
@@ -71,8 +75,8 @@ fn charge(key: &[u8], value: Option<&[u8]>) -> usize {
 }
 
 impl RecordCache {
-    /// A cache charged at most about `bytes`.
-    pub(super) fn new(bytes: usize) -> Self {
+    /// A cache charged at most about `bytes`, to `ledger`.
+    pub(super) fn new(bytes: usize, ledger: &Arc<Ledger>) -> Self {
         let capacity = bytes / SHARDS;
         let missed_cap = (capacity / BYTES_PER_MISS).clamp(1, MAX_MISSED_WORDS);
         let shards = (0..SHARDS)
@@ -85,15 +89,17 @@ impl RecordCache {
                     missed_inserts: 0,
                     capacity,
                     charged: 0,
+                    charge: ledger.charge(Account::Cache, 0),
                     hits: 0,
                     misses: 0,
                 }),
-                charged: AtomicUsize::new(0),
             })
             .collect();
         Self {
             hasher: RandomState::new(),
             shards,
+            #[cfg(any(test, feature = "diagnostics"))]
+            ledger: Arc::clone(ledger),
         }
     }
 
@@ -150,7 +156,7 @@ impl RecordCache {
                 entries.missed_inserts += 1;
                 if grew {
                     entries.evict_to(entries.capacity);
-                    shard.charged.store(entries.charged, Ordering::Relaxed);
+                    entries.charged_in_ledger();
                 }
                 return;
             }
@@ -169,15 +175,13 @@ impl RecordCache {
             entries.charged += charge;
         }
         entries.evict_to(entries.capacity);
-        shard.charged.store(entries.charged, Ordering::Relaxed);
+        entries.charged_in_ledger();
     }
 
     /// The bytes charged, read without locking.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn charged(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.charged.load(Ordering::Relaxed))
-            .sum()
+        self.ledger.held(Account::Cache)
     }
 
     /// Evicts about `bytes` spread over the shards, or all a shard holds;
@@ -197,7 +201,7 @@ impl RecordCache {
                     entries.missed = Box::default();
                     entries.missed_inserts = 0;
                 }
-                shard.charged.store(entries.charged, Ordering::Relaxed);
+                entries.charged_in_ledger();
                 before - entries.charged
             })
             .sum()
@@ -223,7 +227,7 @@ impl RecordCache {
             entries.queue.retain(|key| !key.starts_with(prefix));
             entries.charged -= freed;
             entries.evict_to(entries.capacity);
-            shard.charged.store(entries.charged, Ordering::Relaxed);
+            entries.charged_in_ledger();
         }
     }
 
@@ -245,6 +249,14 @@ impl Shard {
 }
 
 impl Entries {
+    /// Brings the ledger's charge up to `charged`.
+    fn charged_in_ledger(&mut self) {
+        if self.charge.bytes() != self.charged {
+            super::shared_writes::note(super::Scope::Global, 1);
+            self.charge.resize(self.charged);
+        }
+    }
+
     /// Allocates or grows `missed` on demand, returning whether its byte charge
     /// increased.
     fn ensure_missed(&mut self) -> bool {

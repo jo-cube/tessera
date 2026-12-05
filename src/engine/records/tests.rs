@@ -27,7 +27,7 @@ impl RecordCache {
                     entries.charged,
                     held + size_of_val::<[u64]>(&entries.missed)
                 );
-                assert_eq!(shard.charged.load(Ordering::Relaxed), entries.charged);
+                assert_eq!(entries.charge.bytes(), entries.charged);
                 entries.charged
             })
             .sum()
@@ -45,7 +45,7 @@ fn get(cache: &RecordCache, key: &[u8], generation: u64) -> Option<Option<Vec<u8
 
 #[test]
 fn a_key_enters_on_its_second_miss() {
-    let cache = RecordCache::new(1 << 20);
+    let cache = RecordCache::new(1 << 20, &Ledger::new());
     cache.insert(b"k", 1, Some(b"v"));
     assert_eq!(get(&cache, b"k", 1), None);
     cache.insert(b"k", 1, Some(b"v"));
@@ -56,7 +56,7 @@ fn a_key_enters_on_its_second_miss() {
 
 #[test]
 fn an_entry_serves_only_its_generation_and_newer_entries_stay() {
-    let cache = RecordCache::new(1 << 20);
+    let cache = RecordCache::new(1 << 20, &Ledger::new());
     // Each key misses twice in a row: another key's miss between them could
     // take the same slot of the randomly hashed miss table.
     for _ in 0..2 {
@@ -80,7 +80,7 @@ fn an_entry_serves_only_its_generation_and_newer_entries_stay() {
 #[test]
 fn charges_stay_within_the_capacity_and_shedding_frees_them() {
     let capacity = 64 << 10;
-    let cache = RecordCache::new(capacity);
+    let cache = RecordCache::new(capacity, &Ledger::new());
     let start = cache.charged();
     for round in 0..3u64 {
         for i in 0..2000u32 {
@@ -114,7 +114,7 @@ fn charges_stay_within_the_capacity_and_shedding_frees_them() {
 
 #[test]
 fn an_entry_too_large_for_its_shard_is_not_cached() {
-    let cache = RecordCache::new(SHARDS * 1024);
+    let cache = RecordCache::new(SHARDS * 1024, &Ledger::new());
     let value = vec![0; 1024];
     for _ in 0..2 {
         cache.insert(b"k", 1, Some(&value));
@@ -141,7 +141,7 @@ fn allocation_charges_cover_size_class_boundaries_and_overflow() {
 
 #[test]
 fn shedding_releases_or_charges_retained_table_capacity() {
-    let cache = RecordCache::new(256 << 10);
+    let cache = RecordCache::new(256 << 10, &Ledger::new());
     for i in 0..1_000u32 {
         let key = i.to_be_bytes();
         cache.insert(&key, 1, None);
@@ -178,7 +178,7 @@ fn shedding_releases_or_charges_retained_table_capacity() {
 
 #[test]
 fn miss_table_starts_empty_and_grows_on_demand_within_bound() {
-    let huge = RecordCache::new(usize::MAX / 2);
+    let huge = RecordCache::new(usize::MAX / 2, &Ledger::new());
     assert_eq!(huge.charged(), 0);
     assert_eq!(huge.recounted(), 0);
     for shard in &huge.shards {

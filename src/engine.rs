@@ -819,7 +819,9 @@ impl Core {
             snapshots: Arc::new(()),
             background,
             memory_limit: options.memory_limit,
-            records: options.record_cache_bytes().map(records::RecordCache::new),
+            records: options
+                .record_cache_bytes()
+                .map(|bytes| records::RecordCache::new(bytes, &ledger)),
             policy,
             resources: resources::Progress::new(policy.max_workspace_bytes, ledger),
             reclaim: std::sync::atomic::AtomicBool::new(false),
