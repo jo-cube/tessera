@@ -45,7 +45,7 @@ pub(super) struct Shared {
     pub(super) id: u64,
     dir: Option<PathBuf>,
     /// Holds `dir/LOCK` until the engine closes.
-    lock: Mutex<Option<File>>,
+    lock: Mutex<Option<DirectoryLock>>,
     workers: Mutex<Workers>,
     /// Whether the engine is open. Operations hold their thread's stripe
     /// shared for their duration; closing locks every stripe exclusively to
@@ -59,6 +59,15 @@ pub(super) struct Shared {
     metadata: Mutex<Option<Vec<u8>>>,
     #[cfg(feature = "diagnostics")]
     pub(super) last_checkpoint: Mutex<Option<CheckpointReport>>,
+}
+
+/// Unlock explicitly: a forked child can still share the file description.
+pub(super) struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Default)]
@@ -170,7 +179,7 @@ impl Engine {
         checkpoint::create_dir(dir)
             .map_err(|error| Error::io(dir, error, format!("cannot create {}", dir.display())))?;
         let lock = match checkpoint::lock(dir) {
-            Ok(Ok(file)) => file,
+            Ok(Ok(file)) => DirectoryLock(file),
             Ok(Err(())) => return Err(OpenError::Locked(dir.to_owned()).into()),
             Err(error) => {
                 return Err(Error::io(
@@ -202,7 +211,7 @@ impl Engine {
     pub(super) fn start(
         core: Core,
         options: &Options,
-        dir: Option<(PathBuf, File)>,
+        dir: Option<(PathBuf, DirectoryLock)>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
         #[cfg(test)]
@@ -948,6 +957,40 @@ impl Keyspace {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+
+    #[test]
+    fn closing_or_dropping_unlocks_a_shared_file_description() {
+        for close in [false, true] {
+            let scratch = crate::test_support::Scratch::new("shared-lock-description");
+            let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+            // Duplication shares the open file description, just as fork does
+            // until the child closes it or executes another program.
+            let inherited = engine
+                .shared
+                .lock
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .0
+                .try_clone()
+                .unwrap();
+            assert_eq!(
+                Engine::open(&scratch.0, Options::default())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Locked
+            );
+            if close {
+                engine.close().unwrap();
+            } else {
+                drop(engine);
+            }
+            let reopened = Engine::open(&scratch.0, Options::default());
+            drop(inherited);
+            reopened.unwrap().close().unwrap();
+        }
+    }
     use std::sync::mpsc;
     use std::time::Duration;
 

@@ -358,7 +358,9 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   combiner; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line while `Engine::close`
-  acquires all stripes exclusively to drain in-flight calls.
+  acquires all stripes exclusively to drain in-flight calls. The directory
+  lock is explicitly unlocked when its owning engine releases it, even if a
+  forked child still holds the same open file description before executing.
 
 ## Design decisions
 
