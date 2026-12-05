@@ -165,19 +165,21 @@ from sorted records with bounded raw buffering.
   Runs and snapshots keep older dictionaries alive until their last reference
   disappears. Dropping a keyspace prevents an in-flight trainer publishing.
   No rewrite is scheduled to retire a dictionary.
-  **Training makes progress whatever the ingest rate.** The compaction worker
-  claims the next eligible keyspace's attempt after every compaction step it
-  publishes, however busy level 0 is, and whenever nothing is due. Writers
-  stop at the level-0 stop until a step publishes, so an eligible keyspace is
-  claimed before level 0 takes in more than `level0_stop` (20) further
-  flushes, once any attempt already in flight ends. One attempt runs at a
-  time, as a builder-pool task queued with compaction tasks: flush tasks go
+  **Training opportunities follow compaction progress.** After every published
+  compaction step and whenever nothing is due, the worker tries to claim an
+  eligible keyspace in ascending ID order, subject to available training
+  memory. Writers stop at the level-0 stop until a step publishes, bounding
+  further flushes before another selection opportunity once any attempt in
+  flight ends. This is not a per-keyspace service bound: earlier eligible
+  keyspaces can win again. One attempt runs at a time, as a builder-pool task
+  queued with compaction tasks: flush tasks go
   first, compaction tasks submitted later wait behind it, and a coordinator
   builds its own tasks when no thread is free. Its own length is bounded work
   (the sample below), not bytes ingested. The worker waits for the attempt,
   so that its next step encodes with what it adopts, until it ends or waiting
   would hold up writers: level 0 reaches the compaction trigger, well before
-  the stop, or a writer waits for memory. So training never holds up a flush.
+  the stop, or a writer requests memory reclamation. Flush coordination can
+  continue while training occupies a builder.
   A pass does not finish with an attempt in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
