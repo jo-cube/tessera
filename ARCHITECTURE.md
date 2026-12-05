@@ -79,7 +79,11 @@ large write ─▶ private runs ────────────────
   held request, so its later requests also land after the batch.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
-  targets scaled by `level_ratio` (default 10). Bottom runs obey a
+  targets scaled by `level_ratio` (default 10). Level 0 has one owner
+  (`src/engine/level0.rs`): the run directory's per-flush catalog is its only
+  list of runs, so publication, checkpoint and catalog order are one sequence,
+  and its physical bytes and flush tickets change only through its named
+  operations (add a flush, replace a run, merge a tail). Bottom runs obey a
   normalisation invariant: every bottom run that no older overlapping run
   contests holds zero sequence numbers, no Bloom filter, no tombstones and no
   dead versions, however its records arrived. Level 0 opens a generation

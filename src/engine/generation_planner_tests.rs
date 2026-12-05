@@ -502,7 +502,7 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
     assert_eq!(ks.get(b"z").unwrap(), Some(vec![6; 32]));
     // Output records in bottom have sequence erased to 0.
     let state = engine.core.read_state();
-    let bottom = state.only().levels.runs().last().unwrap();
+    let bottom = state.only().levels.bottom();
     assert_eq!(bottom.len(), 1);
     let recs = run_records(&bottom.to_vec());
     assert!(recs.iter().all(|(k, seq, _)| k != b"gone" && *seq == 0));

@@ -425,7 +425,7 @@ impl<'e> CompactionJob<'e> {
                     let state = self.engine.read_shared();
                     // A keyspace dropped since the job began is not audited.
                     let space = state.keyspace(self.keyspace).ok()?;
-                    let bottom = space.levels.runs().last().expect("a bottom level");
+                    let bottom = space.levels.bottom();
                     Some(
                         inputs
                             .iter()

@@ -671,7 +671,7 @@ fn an_unselected_overlapping_run_keeps_sequences_until_the_final_merge() {
 /// The bottom level's records by key, with their stored sequences.
 fn bottom_seqs(engine: &Engine) -> BTreeMap<Vec<u8>, u64> {
     let state = engine.core.read_state();
-    let bottom = state.only().levels.runs().last().unwrap();
+    let bottom = state.only().levels.bottom();
     let mut out = BTreeMap::new();
     for run in bottom {
         let mut workspace = crate::run::ReadWorkspace::new();
@@ -1100,7 +1100,7 @@ fn cascade_after_reclaim_keeps_newer_value_and_tombstone_above_skipped_l0_run() 
 /// zero sequences, no key filter, and no tombstones or duplicate versions.
 fn assert_bottom_normalised(engine: &Engine, label: &str) {
     let state = engine.core.read_state();
-    let bottom = state.only().levels.runs().last().unwrap();
+    let bottom = state.only().levels.bottom();
     for (at, run) in bottom.iter().enumerate() {
         assert_eq!(
             run.run.max_seq(),
@@ -1242,7 +1242,7 @@ fn delete_heavy_small_keyspace_drops_tombstones_without_reclaim() {
     assert_bottom_normalised(&engine, "delete-heavy");
     let physical_records: usize = {
         let state = engine.core.read_state();
-        let bottom = state.only().levels.runs().last().unwrap();
+        let bottom = state.only().levels.bottom();
         bottom.iter().map(|r| bottom_seqs_of(&r.run).len()).sum()
     };
     assert_eq!(

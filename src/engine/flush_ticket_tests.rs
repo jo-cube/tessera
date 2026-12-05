@@ -30,7 +30,7 @@ fn tickets(engine: &Engine) -> Tickets {
                 .into_iter()
                 .map(|(tag, mut records)| {
                     records.sort();
-                    let ticket = space.levels.tickets[&tag];
+                    let ticket = space.levels.tickets()[&tag];
                     assert!(!ticket.timing);
                     (tag, ticket.accepted, records)
                 })
@@ -224,7 +224,7 @@ fn timing_determined_rotations_are_flagged() {
     ks.delete(b"key").unwrap();
     engine.flush().unwrap();
     let shared = engine.core.read_shared();
-    let tickets = &shared.keyspaces[&ks.id()].levels.tickets;
+    let tickets = &shared.keyspaces[&ks.id()].levels.tickets();
     assert!(tickets[&0].timing);
     assert!(tickets[&1].timing);
     assert!(!tickets[&2].timing);
@@ -261,7 +261,7 @@ fn accepted_mass_counts_batches_before_absorption_and_excludes_rejections() {
         engine.flush().unwrap();
         let shared = engine.core.read_shared();
         for (id, mass) in expected {
-            assert_eq!(shared.keyspaces[&id].levels.tickets[&0].accepted, mass);
+            assert_eq!(shared.keyspaces[&id].levels.tickets()[&0].accepted, mass);
         }
     }
 }
@@ -281,7 +281,12 @@ fn automatic_rotations_with_shared_snapshots_are_timing_flagged() {
         ks.put(&[i], &[i; 100]).unwrap();
     }
     engine.flush().unwrap();
-    assert!(engine.core.read_shared().keyspaces[&ks.id()].levels.tickets[&0].timing);
+    assert!(
+        engine.core.read_shared().keyspaces[&ks.id()]
+            .levels
+            .tickets()[&0]
+            .timing
+    );
     drop(snapshot);
 }
 
@@ -306,15 +311,15 @@ fn recovery_keeps_tags_and_starts_with_no_accepted_mass() {
         let shared = recovered.core.read_shared();
         let levels = &shared.keyspaces[&image.id()].levels;
         assert_eq!(levels.next_flush(), 2);
-        assert!(levels.tickets.is_empty());
+        assert!(levels.tickets().is_empty());
     }
     image.delete(b"key").unwrap();
     recovered.flush().unwrap();
     {
         let shared = recovered.core.read_shared();
         let levels = &shared.keyspaces[&image.id()].levels;
-        assert_eq!(levels.tickets.len(), 1);
-        assert_eq!(levels.tickets[&2].accepted, 1 + 3 + ENTRY_OVERHEAD);
+        assert_eq!(levels.tickets().len(), 1);
+        assert_eq!(levels.tickets()[&2].accepted, 1 + 3 + ENTRY_OVERHEAD);
     }
     drop(image);
     recovered.close().unwrap();

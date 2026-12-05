@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     Levels, NOT_EMPTY, SharedRun,
-    level0::{FlushGroup, GroupRank, Level0},
+    level0::{FlushGroup, GroupRank, Level0Index},
     pages::{Iter, Pages},
 };
 use crate::run::{LookupQueue, LookupSource, Run, RunList};
@@ -34,7 +34,7 @@ use crate::run::{LookupQueue, LookupSource, Run, RunList};
 mod tests;
 
 pub(super) struct RunDirectory {
-    level0: Level0,
+    level0: Level0Index,
     groups: Box<[Group]>,
     generation: u64,
     #[cfg(test)]
@@ -80,17 +80,17 @@ impl Group {
 
 impl RunDirectory {
     pub(super) fn empty() -> Self {
-        Self::assemble(Level0::default(), &[], true)
+        Self::assemble(Level0Index::default(), &[], true)
     }
 
     /// Whole-set greedy partition, also used to validate recovered copies.
     pub(super) fn build<'a>(runs: impl IntoIterator<Item = &'a SharedRun>) -> Self {
         let runs: Vec<_> = runs.into_iter().cloned().collect();
-        Self::assemble(Level0::default(), &Self::partition(&runs), true)
+        Self::assemble(Level0Index::default(), &Self::partition(&runs), true)
     }
 
     pub(super) fn from_levels(levels: &Levels) -> Self {
-        Self::assemble(levels.level0.clone(), &levels.runs()[1..], false)
+        Self::assemble(levels.level0().index().clone(), levels.deeper(), false)
     }
 
     /// Relabeling changes index layout but preserves the published run set.
@@ -138,7 +138,7 @@ impl RunDirectory {
             .collect()
     }
 
-    fn assemble(level0: Level0, roots: &[Pages<SharedRun>], _greedy: bool) -> Self {
+    fn assemble(level0: Level0Index, roots: &[Pages<SharedRun>], _greedy: bool) -> Self {
         let mut groups: Vec<_> = roots
             .iter()
             .filter(|runs| !runs.is_empty())
