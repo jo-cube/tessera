@@ -57,11 +57,11 @@ Target size multiplier between adjacent levels below level 0.
 ### `background_threads`
 
 Number of builder threads, started with the engine, that build flush slices
-and compaction pieces in parallel, flush slices first. A flush is cut into at
-most one key-range slice per builder, each of at least 128 raw-cap blocks
-(8 MiB of input at the default `block_size`), so small memtables flush as one
-slice. During `Engine::open`, checkpoint validation uses the greater of this
-value and `min(4, available CPUs)`; with `memory_limit` set, it uses one thread.
+and compaction pieces in parallel, flush slices first. At most this many flush
+slices build at once; see [cohort rotation and flush](../ARCHITECTURE.md#data-flow)
+for how slices are sized. During `Engine::open`, checkpoint validation uses the
+greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
+uses one thread.
 
 - **Raising it** flushes, drains compaction and recovers checkpoints sooner,
   using more CPU and transient build memory at once. Each builder beyond the
