@@ -135,18 +135,46 @@ impl Level0 {
         self.ranked.insert(at, rank);
     }
 
-    pub(super) fn acquire(&mut self, run: &SharedRun, tag: u64) {
-        let at = self
+    /// Indexes `run` of flush `tag`, which publication order places at
+    /// level-0 position `at`. [`Self::find`] answers positions in catalog
+    /// order: flush tag, then key. It indexes publication order only while
+    /// each flush's runs are disjoint and in key order and flushes are in tag
+    /// order, so this panics, in every build, on a run that breaks either.
+    pub(super) fn acquire(&mut self, run: &SharedRun, tag: u64, at: usize) {
+        let group_at = self.groups.partition_point(|group| group.tag < tag);
+        let range = run.run.key_range().expect(NOT_EMPTY);
+        let member = match self.groups.get(group_at).filter(|group| group.tag == tag) {
+            Some(group) => {
+                let member = group
+                    .runs
+                    .partition_point(|r| r.run.key_range().expect(NOT_EMPTY).min < range.min);
+                let before = member.checked_sub(1).and_then(|m| group.runs.get(m));
+                let after = group.runs.get(member);
+                assert!(
+                    before.is_none_or(|r| r.run.key_range().expect(NOT_EMPTY).max < range.min)
+                        && after
+                            .is_none_or(|r| range.max < r.run.key_range().expect(NOT_EMPTY).min),
+                    "level-0 runs of flush {tag} overlap"
+                );
+                member
+            }
+            None => 0,
+        };
+        assert_eq!(
+            self.groups.prefix_weight(group_at) + member,
+            at,
+            "level-0 run of flush {tag} is out of publication order"
+        );
+        let interval_at = self
             .intervals
             .partition_point(|entry| compare(&entry.run, entry.tag, run, tag).is_lt());
         self.intervals.insert(
-            at,
+            interval_at,
             Interval {
                 run: run.clone(),
                 tag,
             },
         );
-        let group_at = self.groups.partition_point(|group| group.tag < tag);
         let mut group = self
             .groups
             .get(group_at)
@@ -156,15 +184,13 @@ impl Level0 {
                 tag,
                 runs: Pages::default(),
             });
-        if !group.runs.is_empty() {
+        let existing = !group.runs.is_empty();
+        if existing {
             self.remove_rank(&group);
         }
-        let at = group.runs.partition_point(|r| {
-            r.run.key_range().expect(NOT_EMPTY).min < run.run.key_range().expect(NOT_EMPTY).min
-        });
-        group.runs.insert(at, run.clone());
+        group.runs.insert(member, run.clone());
         self.insert_rank(&group);
-        if self.groups.get(group_at).is_some_and(|g| g.tag == tag) {
+        if existing {
             self.groups.set(group_at, group);
         } else {
             self.groups.insert(group_at, group);

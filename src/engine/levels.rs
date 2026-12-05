@@ -368,16 +368,17 @@ impl Levels {
     }
 
     /// Adds a flush's runs, disjoint and in key order, to level 0, built
-    /// from `logical` bytes of records.
+    /// from `logical` bytes of records. Panics if they are not.
     pub(super) fn push_flush(&mut self, runs: &[SharedRun], logical: usize) {
         let flush = self.next_flush;
         self.next_flush += 1;
+        let at = self.levels[0].len();
         self.levels[0].extend(runs.iter().cloned());
         self.flushes.extend(runs.iter().map(|_| flush));
         let stored = runs.iter().map(bytes_of).sum::<usize>();
-        for run in runs {
+        for (offset, run) in runs.iter().enumerate() {
             self.backings[0].acquire(run);
-            self.level0.acquire(run, flush);
+            self.level0.acquire(run, flush, at + offset);
             self.l0_tags.insert(Arc::as_ptr(run) as usize, flush);
         }
         if !runs.is_empty() {
@@ -624,9 +625,9 @@ impl Levels {
                 self.members.insert(tag, outputs.len());
                 self.l0_tickets += tickets;
                 self.tail_run = Some((tag, tickets));
-                for run in outputs {
+                for (offset, run) in outputs.iter().enumerate() {
                     self.backings[0].acquire(run);
-                    self.level0.acquire(run, tag);
+                    self.level0.acquire(run, tag, at + offset);
                     self.l0_tags.insert(Arc::as_ptr(run) as usize, tag);
                 }
                 self.bytes[0] = self.backings[0].total();
@@ -728,9 +729,9 @@ impl Levels {
         self.backings[0].release(&old);
         self.level0.release(&old, tag);
         self.l0_tags.remove(&(Arc::as_ptr(&old) as usize));
-        for run in views {
+        for (offset, run) in views.iter().enumerate() {
             self.backings[0].acquire(run);
-            self.level0.acquire(run, tag);
+            self.level0.acquire(run, tag, at + offset);
             self.l0_tags.insert(Arc::as_ptr(run) as usize, tag);
         }
         *self.members.get_mut(&tag).expect("a live tag") += views.len() - 1;
@@ -1668,5 +1669,46 @@ mod generation_tests {
             Plan::Merge { dests, .. } => assert!(dests.is_empty()),
             other => panic!("expected Merge with no dests, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod level0_order_tests {
+    use super::*;
+    use crate::block::Value;
+    use crate::engine::Published;
+    use crate::run::{Codec, RunBuilder};
+    use std::sync::OnceLock;
+
+    /// A run of keys `lo..=hi`.
+    fn span(id: u128, lo: u32, hi: u32) -> SharedRun {
+        let mut builder = RunBuilder::new(Codec::None);
+        for key in lo..=hi {
+            builder
+                .add(&key.to_be_bytes(), 1, Value::Bytes(b"v"))
+                .unwrap();
+        }
+        let run = builder.finish();
+        Arc::new(Published {
+            id,
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    #[should_panic(expected = "out of publication order")]
+    fn flush_runs_out_of_key_order_are_refused() {
+        let mut levels = Levels::new(10);
+        levels.push_flush(&[span(1, 0, 9)], 0);
+        levels.push_flush(&[span(2, 20, 29), span(3, 10, 19)], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlap")]
+    fn overlapping_flush_runs_are_refused() {
+        let mut levels = Levels::new(10);
+        levels.push_flush(&[span(1, 0, 15), span(2, 10, 19)], 0);
     }
 }
