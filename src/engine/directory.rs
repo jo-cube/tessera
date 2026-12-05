@@ -53,6 +53,30 @@ struct Group {
     members: Pages<SharedRun>,
 }
 
+impl Group {
+    fn candidate(&self, key: &[u8], check: &mut impl FnMut()) -> Option<(usize, &Run<Vec<u8>>)> {
+        check();
+        if self.members.first().unwrap().run.key_range().unwrap().min > key {
+            return None;
+        }
+        check();
+        if self.members.last().unwrap().run.key_range().unwrap().max < key {
+            return None;
+        }
+        let at = if self.members.len() == 1 {
+            0
+        } else {
+            self.members.partition_point(|run| {
+                check();
+                run.run.key_range().expect(NOT_EMPTY).max < key
+            })
+        };
+        let run = &self.members.get(at)?.run;
+        check();
+        (run.key_range().expect(NOT_EMPTY).min <= key).then_some((self.start + at, run))
+    }
+}
+
 impl RunDirectory {
     pub(super) fn empty() -> Self {
         Self::assemble(Level0::default(), &[], true)
@@ -313,6 +337,35 @@ impl<'d> LookupSource<'d> for Lookup<'d> {
         if !self.started {
             self.started = true;
             queue.clear();
+            if directory.len() == 1 {
+                let run = directory.run(0);
+                #[cfg(test)]
+                {
+                    self.groups_visited += 1;
+                    self.range_checks += 2;
+                }
+                let range = run.key_range().expect(NOT_EMPTY);
+                return (range.min <= key
+                    && key <= range.max
+                    && floor.is_none_or(|seq| run.max_seq() >= seq))
+                .then_some((0, run));
+            }
+            if l0_len == 0 && directory.groups.len() == 1 {
+                let group = &directory.groups[0];
+                #[cfg(test)]
+                {
+                    self.groups_visited += 1;
+                }
+                if floor.is_some_and(|seq| group.max_seq < seq) {
+                    return None;
+                }
+                return group.candidate(key, &mut || {
+                    #[cfg(test)]
+                    {
+                        self.range_checks += 1;
+                    }
+                });
+            }
             if l0_len > 0 {
                 queue.push((directory.level0.intervals.max_seq(), 0, l0_len));
             }
@@ -324,42 +377,13 @@ impl<'d> LookupSource<'d> for Lookup<'d> {
                 {
                     self.groups_visited += 1;
                 }
-                let members = &group.members;
-                if {
+                if let Some((position, run)) = group.candidate(key, &mut || {
                     #[cfg(test)]
                     {
                         self.range_checks += 1;
                     }
-                    members.first().unwrap().run.key_range().unwrap().min > key
-                } || {
-                    #[cfg(test)]
-                    {
-                        self.range_checks += 1;
-                    }
-                    members.last().unwrap().run.key_range().unwrap().max < key
-                } {
-                    continue;
-                }
-                let at = if members.len() == 1 {
-                    0
-                } else {
-                    members.partition_point(|run| {
-                        #[cfg(test)]
-                        {
-                            self.range_checks += 1;
-                        }
-                        run.run.key_range().expect(NOT_EMPTY).max < key
-                    })
-                };
-                if let Some(run) = members.get(at) {
-                    #[cfg(test)]
-                    {
-                        self.range_checks += 1;
-                    }
-                    if run.run.key_range().expect(NOT_EMPTY).min <= key {
-                        let position = group.start + at;
-                        queue.push((run.run.max_seq(), position, position));
-                    }
+                }) {
+                    queue.push((run.max_seq(), position, position));
                 }
             }
         }

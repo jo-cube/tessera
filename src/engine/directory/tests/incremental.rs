@@ -571,3 +571,25 @@ fn level_only_moves_preserve_the_run_set_cache_generation() {
     );
     assert_ne!(state.only().directory.generation(), before.generation());
 }
+
+#[test]
+fn one_disjoint_group_uses_no_lookup_queue_storage() {
+    for count in [1, 128] {
+        for level in [0, 1] {
+            if level == 0 && count > 1 {
+                continue;
+            }
+            let runs: Vec<_> = (0..count).map(|i| range_run(i * 4, i * 4 + 2, 1)).collect();
+            let entries: Vec<_> = runs.iter().map(|run| (level, 0, run.clone())).collect();
+            let levels = Levels::recovered(&entries, 1, 10);
+            let directory = RunDirectory::from_levels(&levels);
+            let mut source = directory.lookup();
+            let mut queue = crate::run::LookupQueue::new();
+            let target = (count / 2 * 4).to_be_bytes();
+            let (position, _) = source.next_run(&target, None, &mut queue).unwrap();
+            assert_eq!(position, count as usize / 2);
+            assert!(source.next_run(&target, None, &mut queue).is_none());
+            assert_eq!(queue.capacity(), 0);
+        }
+    }
+}
