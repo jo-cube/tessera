@@ -468,7 +468,7 @@ impl SharedState {
         }
     }
 
-    /// Admission still sums retired memtables. Runs sort after them and are
+    /// Admission sums retired memtables. Runs sort after them and are
     /// charged by their backing through final drop, so this visits no runs.
     fn retained_memtables(&self) -> usize {
         self.retired

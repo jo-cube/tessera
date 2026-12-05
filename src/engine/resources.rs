@@ -1,5 +1,5 @@
 //! Writer admission and accounting of temporary maintenance allocations.
-//! Shared sources are charged once; build estimates reserve transient room.
+//! Shared sources are charged once; workspace bounds reserve transient room.
 //! Maintenance can finish above the budget so it can reclaim writer space.
 
 use super::*;
@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 #[derive(Default)]
 #[repr(align(128))]
 pub(super) struct Progress {
-    /// The engine's ledger, which build estimates are charged to.
+    /// The engine's ledger, which build workspace is charged to.
     ledger: Arc<Ledger>,
     /// The engine-wide bound on charged build workspace, which compaction
     /// pieces are admitted against ([`Progress::admit_build`]) and flushes

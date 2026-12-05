@@ -1025,11 +1025,11 @@ fn runs_work_over_shared_and_borrowed_storage() {
     }
 }
 
-/// Views own two pointers plus effective sequence and build metadata; storage
+/// Views own two pointers plus effective sequence and range metadata; storage
 /// type does not enlarge a view because its immutable backing is shared.
 #[test]
 fn runtime_descriptor_owns_its_storage_and_an_optional_filter() {
-    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 8]>());
+    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 7]>());
     assert_eq!(size_of::<Run<&[u8]>>(), size_of::<Run<Vec<u8>>>());
 }
 

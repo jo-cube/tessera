@@ -320,7 +320,7 @@ retained account and the last backing reference returns it. Bounded views share
 one charge. Run usage needs no retired-source scan. Workspace upper bounds,
 dictionaries, record-cache shards and the chunk pool's free reserve also hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
-are read without a lock. Memtable usage and checked-out pool slack are still
+are read without a lock. Memtable usage and checked-out pool slack are
 added on read, so normal memtable writes touch no ledger state. A writer waiting
 for memory waits on the ledger; returned charges and publications wake it.
 

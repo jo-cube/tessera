@@ -818,8 +818,8 @@ impl fmt::Debug for Keyspace {
 #[non_exhaustive]
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
-    /// and indexes, retained snapshot sources, build estimates, pool reserve
-    /// and record-cache entries. An admission budget, not a process memory
+    /// and indexes, retained snapshot sources, real build output, admitted
+    /// workspace, pool reserve and record-cache entries. An admission budget, not a process memory
     /// figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
