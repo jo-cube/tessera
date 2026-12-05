@@ -435,7 +435,10 @@ fn pieces_publish_out_of_order_and_recover_holes_with_shared_storage() {
         {
             let state = engine.core.read_state();
             assert_eq!(state.only().levels.runs()[0].len(), 7);
-            assert_eq!(physical_runs(&state.only().levels.runs()[0]).count(), 1);
+            assert_eq!(
+                physical_runs(&state.only().levels.runs()[0].to_vec()).count(),
+                1
+            );
             assert_eq!(
                 state.only().directory.group_count(),
                 deepest_overlap(&state.only().runs)

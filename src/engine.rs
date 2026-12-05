@@ -17,6 +17,7 @@
 //! with targets from [`Options::level_ratio`]. Each publication of runs also
 //! publishes a directory grouping them into the fewest key-disjoint groups.
 
+mod backings;
 mod batch;
 mod builders;
 mod checkpoint;
@@ -38,6 +39,7 @@ mod keyspaces;
 mod levels;
 mod multi;
 mod options;
+mod pages;
 mod pieces;
 mod read;
 mod records;

@@ -32,7 +32,7 @@ fn level0_tails(engine: &Engine, spaces: &[Keyspace]) -> Vec<Option<(u64, usize)
         .iter()
         .map(|ks| {
             let levels = &state.keyspaces[&ks.id()].levels;
-            let identities = levels.run_identities(&levels.runs()[0]);
+            let identities = levels.run_identities(&levels.runs()[0].to_vec());
             let mut tags: Vec<u64> = identities.iter().map(|id| id.1.unwrap()).collect();
             tags.dedup();
             assert!(tags.len() <= 1, "tickets outside the tail run: {tags:?}");
@@ -504,7 +504,7 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
     let state = engine.core.read_state();
     let bottom = state.only().levels.runs().last().unwrap();
     assert_eq!(bottom.len(), 1);
-    let recs = run_records(bottom);
+    let recs = run_records(&bottom.to_vec());
     assert!(recs.iter().all(|(k, seq, _)| k != b"gone" && *seq == 0));
 }
 
