@@ -140,8 +140,9 @@ fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, State<T>> {
 }
 
 /// The tasks of one job, built on the pool and collected by its coordinator.
-/// Dropping it discards the unstarted tasks and waits for the running ones,
-/// so that no build outlives the job that charged and claimed it.
+/// Dropping it discards the unstarted tasks and uncollected results and waits
+/// for the running ones, so that no build outlives the job that charged and
+/// claimed it.
 pub(super) struct Batch<'p, T> {
     pool: &'p Pool,
     priority: Priority,
@@ -226,6 +227,9 @@ impl<T> Drop for Batch<'_, T> {
         while state.running > 0 {
             state = wait(&self.shared.1, state);
         }
-        drop((state, unstarted));
+        // A queued ticket with nothing left to run still shares this state,
+        // so results nobody collected are freed here, outside the lock.
+        let done = std::mem::take(&mut state.done);
+        drop((state, unstarted, done));
     }
 }

@@ -105,6 +105,43 @@ fn a_free_thread_takes_flush_tasks_before_compaction_tasks() {
 }
 
 #[test]
+fn dropping_a_batch_frees_results_nobody_collected() {
+    let (pool, release) = occupied(1);
+    let result = Arc::new(());
+    let held = Arc::clone(&result);
+    let (started, running) = mpsc::channel();
+    let (finish, gate) = mpsc::channel::<()>();
+    let batch = Batch::new(&pool, Priority::Compaction);
+    batch.submit(|| None);
+    batch.submit(move || {
+        started.send(()).unwrap();
+        let _ = gate.recv();
+        Some(held)
+    });
+    // The only thread is busy, so the coordinator runs the first task itself
+    // and that task's ticket stays queued with nothing left to run.
+    assert!(batch.next().unwrap().is_none());
+    drop(release);
+    running.recv().unwrap();
+    // A flush task queued now takes the thread before the idle ticket.
+    let (flush_started, flush_running) = mpsc::channel();
+    let (flush_finish, flush_gate) = mpsc::channel::<()>();
+    let flush = Batch::new(&pool, Priority::Flush);
+    flush.submit(move || {
+        flush_started.send(()).unwrap();
+        let _ = flush_gate.recv();
+    });
+    drop(finish);
+    flush_running.recv().unwrap();
+    drop(batch);
+    let holders = Arc::strong_count(&result);
+    drop(flush_finish);
+    drop(flush);
+    pool.stop();
+    assert_eq!(holders, 1, "a dropped batch kept a finished result");
+}
+
+#[test]
 fn jobs_run_on_the_threads_started_with_the_engine() {
     let engine = Engine::in_memory(Options {
         memtable_size: 256 << 10,
