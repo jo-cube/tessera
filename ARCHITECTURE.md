@@ -247,7 +247,9 @@ from sorted records with bounded raw buffering.
   containing L0 entries and at most one candidate per deeper level, so at most
   one range-rejected candidate per deeper level exceeds the whole-set maximum
   overlap. Those candidates cause no filter probe or decode. Every publication
-  gets a unique process-wide `generation`; snapshots keep their own roots.
+  that changes the run set gets a unique process-wide `generation`; a
+  level-only move keeps the old one, since it changes no run's records.
+  Snapshots keep their own roots.
   Per-reader `ReaderCache` slots cache the shared `Directories` catalog and
   clear when runs retire. A read moves the catalog out of its slot while
   decoding and returns it only if current, so clearing never waits for a read.
@@ -286,10 +288,11 @@ from sorted records with bounded raw buffering.
   second-chance eviction queue and second-miss admission filter. A latest-state
   get or multi-get that misses memtables probes the cache with the exact
   `RunDirectory::generation` it is about to read and stores found values or
-  absences tagged with that generation. Any publication produces a new
-  generation, so stale entries are never served and writes/publications do zero
-  cache work. Older-generation inserts never overwrite newer entries. Dropping a
-  keyspace sweeps its entries out of every shard. Snapshots skip the cache.
+  absences tagged with that generation. Any publication that changes the run
+  set produces a new generation, so stale entries are never served and
+  writes/publications do zero cache work. Older-generation inserts never
+  overwrite newer entries. Dropping a keyspace sweeps its entries out of every
+  shard. Snapshots skip the cache.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
   partitions. Scans merge memtable cursors with one cursor per disjoint

@@ -15,7 +15,8 @@
 //! of `background_threads` builders. At most two frozen tables await flush.
 //! Level 0 holds overlapping flushes; deeper levels have disjoint key ranges,
 //! with targets from [`Options::level_ratio`]. Each publication of runs also
-//! publishes a directory grouping them into the fewest key-disjoint groups.
+//! publishes a directory: level 0's interval index and per-flush lists, and
+//! one disjoint group per deeper level.
 
 mod backings;
 mod batch;

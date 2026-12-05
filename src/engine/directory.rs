@@ -14,7 +14,8 @@
 //! Directory ranks are scan order: flush tag then key in L0, followed by
 //! deeper groups ranked by descending sequence bound and first key. Lookup
 //! traversal need not follow rank order; conflict pairs are normalized.
-//! Every publication has a fresh cache generation. Snapshots keep their roots.
+//! A publication that changes the run set has a fresh cache generation; a
+//! level-only move keeps the old one. Snapshots keep their roots.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;

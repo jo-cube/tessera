@@ -62,8 +62,9 @@
 //!
 //! Opt-in via [`Options::record_cache_size`] (default `0`). Caches point-read
 //! results that missed memtables on their second miss, tagged with the
-//! keyspace's run-directory generation so any publication invalidates stale
-//! entries. Skipped by snapshots; see `docs/guide.md` for sizing and charges.
+//! keyspace's run-directory generation, which every publication that changes
+//! the runs replaces, so stale entries are never served. Skipped by snapshots;
+//! see `docs/guide.md` for sizing and charges.
 //!
 //! # Snapshots
 //!
