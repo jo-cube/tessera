@@ -179,7 +179,13 @@ struct Scenario {
     value_len: usize,
     /// Time-ordered load, then updates to the newest 10% of entities in order.
     clustered: bool,
+    /// `Options::memory_limit` per record, if the scenario runs under one.
+    limit_per_record: Option<usize>,
 }
+
+/// A limit per record below what `B` holds unconstrained, so that its
+/// writers meet memory pressure while live data still fits.
+const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 
 type SampleProbe = fn(&str, &[SegmentSample]);
 
@@ -792,6 +798,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             }
             options.background_threads = threads;
             options.compression = flags.compression;
+            options.memory_limit = s.limit_per_record.map(|bytes| records * bytes);
             options
         })
         .unwrap(),
@@ -1022,6 +1029,13 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         m.gate_waits,
         m.write_locks,
     );
+    if let Some(limit) = engine.stats().memory_limit {
+        println!(
+            "limit,{name},{variant},{limit},{},{:.3}",
+            engine.stats().memory_used,
+            m.memory_wait_ns as f64 / 1e9,
+        );
+    }
     // The probes, read shapes, zipf and worst point read one keyspace's key layout.
     if single {
         probe_reads(&engine, ks, s, variant, "end", &expect);
@@ -1363,6 +1377,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "grouped-random",
@@ -1370,6 +1385,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 1_048_576 >> scale,
             value_len: 0,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "B",
@@ -1377,6 +1393,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "A-large",
@@ -1384,6 +1401,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 4_194_304 >> scale,
             value_len: 48,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "small",
@@ -1391,6 +1409,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 16_777_216 >> scale,
             value_len: 54,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "clustered",
@@ -1398,6 +1417,15 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: true,
+            limit_per_record: None,
+        },
+        Scenario {
+            name: "B-limit",
+            kind: Kind::Weak,
+            records: 2_097_152 >> scale,
+            value_len: 600,
+            clustered: false,
+            limit_per_record: Some(TIGHT_LIMIT_PER_RECORD),
         },
     ];
     if let Some(len) = memtable {
@@ -1481,12 +1509,16 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "settled,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,blocks_per_100_record_scan"
         );
     }
+    println!("limit,scenario,variant,memory_limit,memory_used,memory_wait_s");
     for s in &scenarios {
-        let default = !s.clustered && s.kind != Kind::GroupedRandom;
+        let default = !s.clustered && s.kind != Kind::GroupedRandom && s.limit_per_record.is_none();
         if (names.is_empty() && default) || names.iter().any(|n| n == s.name) {
             eprintln!(
-                "config,{},{variant},records={},background_threads={threads},compression={:?}",
-                s.name, s.records, flags.compression
+                "config,{},{variant},records={},background_threads={threads},compression={:?},memory_limit={:?}",
+                s.name,
+                s.records,
+                flags.compression,
+                s.limit_per_record.map(|bytes| s.records * bytes)
             );
             run(s, &variant, settle, threads, &flags);
         }

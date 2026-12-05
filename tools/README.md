@@ -21,7 +21,10 @@ name scenarios to run only those. `clustered` (time-ordered load of grouped
 JSON, then updates to the newest 10% of entities) and `grouped-random`
 (1,048,576 keys with the comparison harness's dataset A values, ~1 KiB JSON
 whose 360-, 260- and 60-byte random strings are shared by each group of 64
-members) run only when named.
+members) run only when named, as does `B-limit`: `B` under a tight
+`memory_limit` of 1 KiB per record, which makes writers wait for memory while
+live data still fits; its `limit` row reports the limit, `memory_used` at the
+end and the writers' memory wait.
 
 Workload-shape flags: `--zipf` runs scrambled Zipfian gets at θ = 0.99 and
 θ = 0.80, reporting decoded bytes, CRC bytes, filter probes and a block-reuse
