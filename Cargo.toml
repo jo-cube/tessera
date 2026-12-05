@@ -53,6 +53,11 @@ name = "retention"
 path = "tests/retention.rs"
 required-features = ["diagnostics"]
 
+[[test]]
+name = "ledger"
+path = "tests/ledger.rs"
+required-features = ["diagnostics"]
+
 [[example]]
 name = "counters"
 path = "tools/counters.rs"
