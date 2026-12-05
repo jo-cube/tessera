@@ -541,3 +541,257 @@ impl Level0 {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::Value;
+    use crate::engine::{Published, checkpoint::new_run_id};
+    use crate::run::{Codec, ReadWorkspace, RunBuilder};
+    use std::sync::OnceLock;
+
+    /// A run of keys `lo..=hi` at sequence `seq`.
+    fn span(lo: u32, hi: u32, seq: u64) -> SharedRun {
+        let mut builder = RunBuilder::new(Codec::None);
+        for key in lo..=hi {
+            builder
+                .add(&key.to_be_bytes(), seq, Value::Bytes(b"v"))
+                .unwrap();
+        }
+        let run = builder.finish();
+        Arc::new(Published {
+            id: new_run_id(),
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: OnceLock::new(),
+        })
+    }
+
+    /// A view of `run`'s keys within `lo..hi`, sharing its bytes.
+    fn view(run: &SharedRun, lo: Option<u32>, hi: Option<u32>) -> Option<SharedRun> {
+        let (lo, hi) = (lo.map(u32::to_be_bytes), hi.map(u32::to_be_bytes));
+        let bounded = run
+            .run
+            .bounded(
+                lo.as_ref().map(|key| &key[..]),
+                hi.as_ref().map(|key| &key[..]),
+                &mut ReadWorkspace::new(),
+            )
+            .unwrap()?;
+        Some(Arc::new(Published {
+            id: run.id,
+            largest_block: run.largest_block,
+            run: bounded,
+            checkpoint_crc: run.checkpoint_crc.clone(),
+        }))
+    }
+
+    fn key(run: &SharedRun, max: bool) -> u32 {
+        let range = run.run.key_range().unwrap();
+        u32::from_be_bytes(if max { range.max } else { range.min }.try_into().unwrap())
+    }
+
+    /// What level 0 should hold, kept by recounting plain lists.
+    #[derive(Default)]
+    struct Model {
+        flushes: Vec<(u64, Vec<SharedRun>)>,
+        tickets: BTreeMap<u64, FlushTicket>,
+        tail: Option<(u64, usize)>,
+    }
+
+    impl Model {
+        fn tickets_of(&self, tag: u64) -> usize {
+            self.tail
+                .filter(|&(tail, _)| tail == tag)
+                .map_or(1, |(_, tickets)| tickets)
+        }
+
+        fn forget_empty(&mut self) {
+            self.flushes.retain(|(_, runs)| !runs.is_empty());
+            let live: Vec<u64> = self.flushes.iter().map(|&(tag, _)| tag).collect();
+            self.tickets.retain(|tag, _| live.contains(tag));
+            self.tail = self.tail.filter(|(tag, _)| live.contains(tag));
+        }
+
+        fn compare(&self, level0: &Level0) {
+            level0.check();
+            let entries: Vec<_> = self
+                .flushes
+                .iter()
+                .flat_map(|(tag, runs)| runs.iter().map(move |run| (*tag, Arc::as_ptr(run))))
+                .collect();
+            let actual: Vec<_> = level0
+                .entries()
+                .map(|(tag, run)| (tag, Arc::as_ptr(run)))
+                .collect();
+            assert_eq!(actual, entries, "runs in publication order");
+            for (at, (tag, run)) in level0.entries().enumerate() {
+                assert_eq!(level0.tag_of(run), Some(tag));
+                assert_eq!(level0.index().find(run, tag), Some(at));
+            }
+            let flushes: usize = self
+                .flushes
+                .iter()
+                .map(|&(tag, _)| self.tickets_of(tag))
+                .sum();
+            assert_eq!(level0.flushes(), flushes, "flushes held");
+            assert_eq!(level0.len(), entries.len());
+            assert_eq!(level0.is_empty(), entries.is_empty());
+            let runs: Vec<_> = self.flushes.iter().flat_map(|(_, runs)| runs).collect();
+            let bytes: usize = crate::engine::physical_runs(runs.iter().copied())
+                .map(|run| run.run.stored_len() + run.run.held_bytes())
+                .sum();
+            assert_eq!(level0.bytes(), bytes, "physical bytes");
+            assert_eq!(level0.tickets(), &self.tickets);
+            for n in 1..=4 {
+                let mut count = 0;
+                let nth = self.flushes.iter().map(|&(tag, _)| tag).find(|&tag| {
+                    count += self.tickets_of(tag);
+                    count >= n
+                });
+                assert_eq!(level0.nth_flush_tag(n), nth, "flush of ticket {n}");
+            }
+            for &(end, _) in &self.flushes {
+                for end in [end.saturating_sub(1), end] {
+                    let through: Vec<_> = self
+                        .flushes
+                        .iter()
+                        .filter(|&&(tag, _)| tag <= end)
+                        .collect();
+                    let len: usize = through.iter().map(|(_, runs)| runs.len()).sum();
+                    assert_eq!(level0.len_through(end), len);
+                    assert_eq!(level0.runs_through(Some(end)).count(), len);
+                    assert_eq!(
+                        level0.last_tag_through(end),
+                        through.last().map(|&&(tag, _)| tag)
+                    );
+                    let one = match through.len() {
+                        0 => self.flushes.is_empty(),
+                        n => n == 1,
+                    };
+                    assert_eq!(level0.one_flush_through(end), one);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_level0_operations_match_a_recount() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % bound as u64) as usize
+        };
+        let mut level0 = Level0::default();
+        let mut model = Model::default();
+        let mut seq = 1;
+        let mut operations = [0; 6];
+        let mut tails = 0;
+        for _ in 0..3000 {
+            let live: Vec<(usize, usize)> = model
+                .flushes
+                .iter()
+                .enumerate()
+                .flat_map(|(at, (_, runs))| (0..runs.len()).map(move |member| (at, member)))
+                .collect();
+            let choice = if live.is_empty() { 0 } else { next(6) };
+            operations[choice] += 1;
+            match choice {
+                // Add a flush of up to three disjoint runs, and its ticket.
+                0 | 1 => {
+                    let mut runs = Vec::new();
+                    let mut lo = next(100) as u32;
+                    for _ in 0..next(4) {
+                        let hi = lo + next(40) as u32;
+                        runs.push(span(lo, hi, seq));
+                        lo = hi + 1 + next(100) as u32;
+                    }
+                    seq += 1;
+                    let tag = level0.add_flush(&runs);
+                    let ticket = FlushTicket {
+                        accepted: next(1000),
+                        timing: next(2) == 0,
+                    };
+                    level0.record_ticket(ticket);
+                    if !runs.is_empty() {
+                        model.flushes.push((tag, runs));
+                        model.tickets.insert(tag, ticket);
+                    }
+                }
+                // Remove a run.
+                2 => {
+                    let (at, member) = live[next(live.len())];
+                    let run = model.flushes[at].1.remove(member);
+                    level0.replace(&run, &[]);
+                    model.forget_empty();
+                }
+                // Narrow a run to a view of its upper keys.
+                3 => {
+                    let (at, member) = live[next(live.len())];
+                    let run = model.flushes[at].1[member].clone();
+                    let narrowed = view(&run, Some(key(&run, false) + 1), None);
+                    level0.replace(&run, narrowed.as_slice());
+                    match narrowed {
+                        Some(narrowed) => model.flushes[at].1[member] = narrowed,
+                        None => drop(model.flushes[at].1.remove(member)),
+                    }
+                    model.forget_empty();
+                }
+                // Split a run into disjoint views of the same bytes.
+                4 => {
+                    let (at, member) = live[next(live.len())];
+                    let run = model.flushes[at].1[member].clone();
+                    let (lo, hi) = (key(&run, false), key(&run, true));
+                    let cut = lo + 1 + next((hi - lo + 1) as usize) as u32;
+                    let views: Vec<_> = [view(&run, None, Some(cut)), view(&run, Some(cut), None)]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    level0.replace(&run, &views);
+                    model.flushes[at].1.splice(member..=member, views);
+                }
+                // Merge the oldest flushes into one tail run.
+                _ => {
+                    let count = 1 + next(model.flushes.len().min(4));
+                    let merged: Vec<_> = model.flushes.drain(..count).collect();
+                    let inputs: Vec<_> = merged.iter().flat_map(|(_, runs)| runs.clone()).collect();
+                    let tickets = merged.iter().map(|&(tag, _)| model.tickets_of(tag)).sum();
+                    let last = merged.last().unwrap().0;
+                    let lo = inputs.iter().map(|run| key(run, false)).min().unwrap();
+                    let hi = inputs.iter().map(|run| key(run, true)).max().unwrap();
+                    let output = span(lo, hi, seq);
+                    seq += 1;
+                    level0.merge_tail(&inputs, std::slice::from_ref(&output));
+                    let ticket = model.tickets.get(&last).copied();
+                    model.forget_empty();
+                    model.flushes.insert(0, (last, vec![output]));
+                    model.tail = Some((last, tickets));
+                    model.tickets.extend(ticket.map(|ticket| (last, ticket)));
+                }
+            }
+            model.compare(&level0);
+            tails += usize::from(level0.flushes() > level0.index().groups.len());
+        }
+        assert!(
+            operations.iter().all(|&count| count > 100),
+            "{operations:?}"
+        );
+        assert!(
+            tails > 100,
+            "a tail counting several flushes held {tails} times"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "adjacent flushes")]
+    fn a_tail_skipping_a_flush_is_refused() {
+        let mut level0 = Level0::default();
+        let runs: Vec<_> = (0..3).map(|at| span(at * 10, at * 10 + 5, 1)).collect();
+        for run in &runs {
+            level0.add_flush(std::slice::from_ref(run));
+        }
+        level0.merge_tail(&[runs[0].clone(), runs[2].clone()], &[span(0, 25, 2)]);
+    }
+}
