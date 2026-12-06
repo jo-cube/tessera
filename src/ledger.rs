@@ -50,6 +50,18 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
+/// Writer admission state, computed from ledger totals at grant time rather
+/// than stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterState {
+    /// Below the writer ceiling (`used < ceiling`).
+    Open,
+    /// At or above the ceiling with memory that can still be freed.
+    Full,
+    /// At or above the ceiling with nothing reclaimable.
+    Refused,
+}
+
 /// Priority order for background build admission: lower discriminant wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BuildClass {
@@ -77,6 +89,9 @@ struct Admission {
     flush_reserve: usize,
     /// Optional engine memory limit (`L`), for the ledger ceiling check.
     limit: Option<usize>,
+    /// Ceiling for optional training (`W - W / 10`), leaving writers headroom
+    /// below the writer ceiling so training never pushes writers into `Full`.
+    training_ceiling: Option<usize>,
     /// Workspace currently charged to the parallelism lane (`Flush`, `Reclaim`, `Piece`).
     parallel_charged: usize,
     /// Whether a `Training` job currently holds the single training lane.
@@ -93,6 +108,7 @@ impl Default for Admission {
             bound: usize::MAX,
             flush_reserve: 0,
             limit: None,
+            training_ceiling: None,
             parallel_charged: 0,
             training_active: false,
             next_ticket: 0,
@@ -134,8 +150,8 @@ impl Admission {
                 return false;
             }
             return self
-                .limit
-                .is_none_or(|limit| used.saturating_add(workspace) <= limit);
+                .training_ceiling
+                .is_none_or(|ceiling| used.saturating_add(workspace) <= ceiling);
         }
         // Progress: when nothing else is charged in the parallelism lane, the
         // oldest highest-priority waiter runs, however large.
@@ -190,6 +206,13 @@ pub(crate) struct Ledger {
     /// Threads inside [`Ledger::wait`]; a returned charge notifies only
     /// while it is not zero.
     waiting: AtomicUsize,
+    /// Number of times [`Ledger::wait`] parked on `freed`.
+    #[cfg(test)]
+    waits: AtomicUsize,
+    /// Writer admission ceiling (`W = L - B - D`), or `usize::MAX` without a limit.
+    writer_ceiling: AtomicUsize,
+    /// Engine-wide delete reserve (`D = min(memtable_size / 8, L / 16)`), used only above `W`.
+    delete_reserve: AtomicUsize,
     room: Mutex<()>,
     freed: Condvar,
     background: Mutex<Admission>,
@@ -197,7 +220,11 @@ pub(crate) struct Ledger {
 
 impl Ledger {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::default()
+        let ledger = Self {
+            writer_ceiling: AtomicUsize::new(usize::MAX),
+            ..Self::default()
+        };
+        Arc::new(ledger)
     }
 
     pub(crate) fn track_pool(&self, slots: Arc<[crate::chunk::UsageSlot]>) {
@@ -226,13 +253,24 @@ impl Ledger {
         }
     }
 
-    /// Configures the engine-wide background admission parameters.
-    pub(crate) fn configure_background(
+    /// Configures the engine-wide background and writer admission parameters.
+    pub(crate) fn configure_limits(
         &self,
         bound: usize,
         flush_reserve: usize,
         limit: Option<usize>,
+        delete_reserve: usize,
     ) {
+        let (writer_ceiling, delete_reserve, training_ceiling) = match limit {
+            Some(limit) => {
+                let writer_ceiling = limit.saturating_sub(bound).saturating_sub(delete_reserve);
+                let training_ceiling = writer_ceiling.saturating_sub(writer_ceiling / 10);
+                (writer_ceiling, delete_reserve, Some(training_ceiling))
+            }
+            None => (usize::MAX, 0, None),
+        };
+        self.writer_ceiling.store(writer_ceiling, SeqCst);
+        self.delete_reserve.store(delete_reserve, SeqCst);
         let mut admission = self
             .background
             .lock()
@@ -240,9 +278,47 @@ impl Ledger {
         admission.bound = bound;
         admission.flush_reserve = flush_reserve;
         admission.limit = limit;
+        admission.training_ceiling = training_ceiling;
+    }
+
+    /// Writer ceiling `W` and engine-wide delete reserve `D`.
+    pub(crate) fn writer_limits(&self) -> (usize, usize) {
+        (
+            self.writer_ceiling.load(SeqCst),
+            self.delete_reserve.load(SeqCst),
+        )
+    }
+
+    /// Ceiling for optional dictionary training (`W - W / 10`), or `None`
+    /// without a memory limit.
+    pub(crate) fn training_ceiling(&self) -> Option<usize> {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .training_ceiling
+    }
+
+    /// Pure writer state computed from accounted usage, the applicable
+    /// ceiling (`W`, or `W + D` for a qualifying delete), and whether any
+    /// memory can still be reclaimed.
+    pub(crate) fn writer_state(used: usize, ceiling: usize, reclaimable: bool) -> WriterState {
+        if used < ceiling {
+            WriterState::Open
+        } else if reclaimable {
+            WriterState::Full
+        } else {
+            WriterState::Refused
+        }
+    }
+
+    /// Number of times [`Ledger::wait`] has parked on `freed`.
+    #[cfg(test)]
+    pub(crate) fn wait_count(&self) -> usize {
+        self.waits.load(SeqCst)
     }
 
     /// The engine-wide bound on parallel build workspace (`B`).
+    #[cfg(test)]
     pub(crate) fn workspace_bound(&self) -> usize {
         self.background
             .lock()
@@ -404,6 +480,8 @@ impl Ledger {
         let room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
         self.waiting.fetch_add(1, SeqCst);
         if !ready(self) {
+            #[cfg(test)]
+            self.waits.fetch_add(1, SeqCst);
             let _waiting = waiting();
             match timeout {
                 Some(timeout) => drop(
@@ -622,7 +700,7 @@ mod tests {
     #[test]
     fn pieces_reserve_one_flush_slice_and_training_uses_its_own_lane() {
         let ledger = Ledger::new();
-        ledger.configure_background(100, 20, None);
+        ledger.configure_limits(100, 20, None, 0);
         // Pieces can fill up to `bound - flush_reserve = 80`.
         let p1 = ledger.try_admit(BuildClass::Piece, 50).unwrap();
         assert!(ledger.try_admit(BuildClass::Piece, 31).is_none());
@@ -645,7 +723,7 @@ mod tests {
     #[test]
     fn progress_admits_oversized_alone_and_waiting_flush_blocks_lower_classes() {
         let ledger = Ledger::new();
-        ledger.configure_background(100, 20, Some(120));
+        ledger.configure_limits(100, 20, Some(120), 0);
         // An oversized piece runs alone via the progress rule.
         let big = ledger.try_admit(BuildClass::Piece, 150).unwrap();
         let (done_tx, done_rx) = mpsc::channel();

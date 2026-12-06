@@ -3,8 +3,41 @@
 //! Maintenance can finish above the budget so it can reclaim writer space.
 
 use super::*;
-use crate::ledger::{Account, Admitted, BuildClass, Ledger};
+use crate::ledger::{Account, Admitted, BuildClass, Ledger, WriterState};
 use std::sync::atomic::Ordering;
+
+/// What a writer asks admission for. Deletes whose keyspace holds data may use
+/// the engine-wide delete reserve above the writer ceiling.
+#[derive(Clone, Copy)]
+pub(super) enum WriteKind<'a> {
+    /// Put or mixed batch: admitted only below the writer ceiling `W`.
+    Put,
+    /// Single delete: may use the delete reserve `D` if `keyspace` holds data.
+    DeleteOne(u32),
+    /// Delete-only batch: may use `D` if every referenced keyspace holds data.
+    DeleteBatch(&'a WriteBatch),
+}
+
+impl<'a> WriteKind<'a> {
+    pub(super) fn for_single(keyspace: u32, value: Value<'_>) -> Self {
+        match value {
+            Value::Bytes(_) => Self::Put,
+            Value::Tombstone => Self::DeleteOne(keyspace),
+        }
+    }
+
+    pub(super) fn for_batch(batch: &'a WriteBatch) -> Self {
+        if batch.is_all_deletes() {
+            Self::DeleteBatch(batch)
+        } else {
+            Self::Put
+        }
+    }
+
+    pub(super) fn is_delete(self) -> bool {
+        !matches!(self, Self::Put)
+    }
+}
 
 /// Aligned so that waits and background builds, which write it, share no
 /// line with the engine's read-only settings.
@@ -159,6 +192,7 @@ impl Progress {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn workspace_bound(&self) -> usize {
         self.ledger.workspace_bound()
     }
@@ -267,21 +301,60 @@ impl Core {
         error.map_or(Ok(()), |error| Err(UpdateError::Rejected(error)))
     }
 
-    /// Waits for memory to be freed: `briefly`, or until a build returns its
-    /// estimates if any is charged.
-    fn wait_for_publication_unlocked(&self, briefly: bool) {
-        let builds_idle = |ledger: &Ledger| {
-            !briefly
-                && ledger.held(Account::BuildOutput) == 0
-                && ledger.held(Account::BuildWorkspace) == 0
-        };
+    /// Waits on the ledger's one wait until a charge is returned, a publication
+    /// or worker state change notifies it, or `ready` already holds.
+    fn wait_for_memory(&self, flush_wait: bool, ready: impl FnOnce(&Ledger) -> bool) {
         #[cfg(feature = "diagnostics")]
-        let waiting = || (self.resources.waiting(), self.resources.memory_waiting());
+        let waiting = || {
+            let w = self.resources.waiting();
+            let detail = if flush_wait {
+                self.resources.flush_waiting()
+            } else {
+                self.resources.memory_waiting()
+            };
+            (w, detail)
+        };
         #[cfg(not(feature = "diagnostics"))]
-        let waiting = || ();
-        self.chunks
-            .ledger()
-            .wait(builds_idle, briefly.then_some(SOFT_WAIT), waiting);
+        let waiting = || {
+            let _ = flush_wait;
+        };
+        self.chunks.ledger().wait(ready, None, waiting);
+    }
+
+    /// Whether every keyspace referenced by a delete `kind` holds data in the
+    /// given active partition(s), frozen cohorts, or published runs.
+    fn delete_keyspaces_have_data<G: std::ops::Deref<Target = PartState>>(
+        &self,
+        kind: WriteKind<'_>,
+        parts: &[G],
+    ) -> bool {
+        let check_all = |mut ids: Box<dyn Iterator<Item = u32> + '_>| {
+            let mut missing = Vec::new();
+            for ks in &mut ids {
+                if !parts.iter().any(|part| part.accepted.contains_key(&ks)) {
+                    missing.push(ks);
+                }
+            }
+            if missing.is_empty() {
+                return true;
+            }
+            if self.cohorts.has_frozen() {
+                let frozen = self.cohorts.visible();
+                missing.retain(|ks| !frozen.iter().any(|c| c.accepted.contains_key(ks)));
+                if missing.is_empty() {
+                    return true;
+                }
+            }
+            let shared = self.read_shared();
+            missing
+                .into_iter()
+                .all(|ks| shared.keyspaces.get(&ks).is_some_and(|s| s.run_bytes > 0))
+        };
+        match kind {
+            WriteKind::Put => false,
+            WriteKind::DeleteOne(ks) => check_all(Box::new(std::iter::once(ks))),
+            WriteKind::DeleteBatch(batch) => check_all(Box::new(batch.keyspace_ids())),
+        }
     }
 
     /// Admits a writer to partition `p` for memory and level 0. The caller
@@ -290,54 +363,57 @@ impl Core {
         &'s self,
         part: PartWriteGuard<'s>,
         p: usize,
+        kind: WriteKind<'_>,
     ) -> Result<PartWriteGuard<'s>, UpdateError> {
         if !self.level0_full() {
-            let Some(limit) = self.memory_limit else {
+            if self.memory_limit.is_none() {
                 return Ok(part);
-            };
-            let soft = limit - limit / 10;
-            if self.chunks.ledger().totals().used() < soft {
+            }
+            let ledger = self.chunks.ledger();
+            let (writer_ceiling, delete_reserve) = ledger.writer_limits();
+            let used = ledger.totals().used();
+            if Ledger::writer_state(used, writer_ceiling, true) == WriterState::Open {
+                return Ok(part);
+            }
+            if kind.is_delete()
+                && used < writer_ceiling.saturating_add(delete_reserve)
+                && self.delete_keyspaces_have_data(kind, std::slice::from_ref(&part))
+            {
                 return Ok(part);
             }
         }
         drop(part);
         loop {
-            self.admit_unlocked()?;
+            let ceiling = self.admit_unlocked(kind)?;
             let part = self.write_partition_at(p);
-            if !self.level0_full() {
+            if !self.level0_full()
+                && (self.memory_limit.is_none() || self.chunks.ledger().totals().used() < ceiling)
+            {
                 return Ok(part);
             }
             drop(part);
         }
     }
 
-    /// Evicts cached records worth the usage above `soft`, the first memory
-    /// a waiting writer takes back; returns the bytes freed.
-    fn shed_records(&self, used: usize, soft: usize) -> usize {
+    /// Evicts cached records worth the usage above `ceiling`, the first memory
+    /// a `Full` writer takes back; returns the bytes freed.
+    fn shed_records(&self, used: usize, ceiling: usize) -> usize {
         match &self.records {
-            Some(records) if used >= soft => records.shed(used - soft),
+            Some(records) if used >= ceiling => records.shed(used - ceiling),
             _ => 0,
         }
     }
 
-    pub(super) fn admit_unlocked(&self) -> Result<(), UpdateError> {
+    /// Admits a writer outside partition locks, returning the ceiling under
+    /// which it was admitted (`W`, or `W + D` for a qualifying delete, or
+    /// `usize::MAX` without a limit).
+    pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
         self.wait_for_level0_unlocked()
             .map_err(UpdateError::Compaction)?;
         let Some(limit) = self.memory_limit else {
-            return Ok(());
+            return Ok(usize::MAX);
         };
-        let soft = limit - limit / 10;
-        let used = self.usage_all().used;
-        let used = used - self.shed_records(used, soft);
-        if used < soft {
-            return Ok(());
-        }
-        if used < limit {
-            if let Some(signal) = &self.background {
-                signal.request();
-            }
-            self.wait_for_publication_unlocked(true);
-        }
+        let (writer_ceiling, delete_reserve) = self.chunks.ledger().writer_limits();
         loop {
             self.wait_for_level0_unlocked()
                 .map_err(UpdateError::Compaction)?;
@@ -350,7 +426,7 @@ impl Core {
                     hook();
                 }
             }
-            let (usage, active_charged, epoch, pending_cohort) = {
+            let (usage, active_charged, epoch, pending_cohort, reserve_eligible) = {
                 let parts = self.read_all_partitions();
                 // Sample cohort state before usage: cleanup can release tables
                 // and their charges without taking partition locks.
@@ -358,27 +434,52 @@ impl Core {
                 let active_charged = parts.iter().fold(0usize, |sum, part| {
                     sum.saturating_add(part.active.memory().charged)
                 });
-                (self.usage_all(), active_charged, epoch, pending_cohort)
+                let reserve_eligible =
+                    kind.is_delete() && self.delete_keyspaces_have_data(kind, &parts);
+                (
+                    self.usage_all(),
+                    active_charged,
+                    epoch,
+                    pending_cohort,
+                    reserve_eligible,
+                )
+            };
+            let ceiling = if reserve_eligible {
+                writer_ceiling.saturating_add(delete_reserve)
+            } else {
+                writer_ceiling
             };
             // Cleanup can return chunks to the free reserve after the trim
             // above. That reserve is freed on demand, so it never counts
             // against the writer, and every pass below either returns,
-            // rotates, or waits on a signal.
+            // rotates, or waits on the ledger.
             let held = usage.used.saturating_sub(usage.pool_reserve);
-            if held - self.shed_records(held, soft) < limit {
-                if usage.used >= limit {
+            let shed = self.shed_records(held, ceiling);
+            let effective = held - shed;
+            if Ledger::writer_state(effective, ceiling, true) == WriterState::Open {
+                if usage.used.saturating_sub(shed) >= ceiling {
                     self.chunks.trim();
                 }
-                return Ok(());
+                return Ok(ceiling);
             }
             if let Some(target) = pending_cohort {
-                #[cfg(feature = "diagnostics")]
-                let (_waiting, _flush) = (self.resources.waiting(), self.resources.flush_waiting());
-                self.wait_for_cohort(target);
+                if self.cohorts.has_unpublished_failure(target) {
+                    while self.flush_synchronously_up_to(target) {}
+                    continue;
+                }
+                self.wait_for_memory(true, |ledger| {
+                    ledger.totals().used() < ceiling
+                        || self.cohorts.is_released(target)
+                        || self.cohorts.has_unpublished_failure(target)
+                });
                 continue;
             }
             if usage.build_output != 0 || usage.build_workspace != 0 {
-                self.wait_for_publication_unlocked(false);
+                self.wait_for_memory(false, |ledger| {
+                    ledger.totals().used() < ceiling
+                        || (ledger.held(Account::BuildOutput) == 0
+                            && ledger.held(Account::BuildWorkspace) == 0)
+                });
                 continue;
             }
             let options = CompactionPolicy {
@@ -394,34 +495,59 @@ impl Core {
                 .keyspaces
                 .values()
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle));
+            // A concurrent flush or compaction may have finished and freed
+            // memory between sampling `usage` above and reading `reclaim_idle`.
+            if self.chunks.ledger().totals().used() < ceiling {
+                return Ok(ceiling);
+            }
             if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
                 self.rotate_all(Some(epoch), 0, true, true);
                 continue;
             }
-            if reclaim_idle {
+            if reclaim_idle
+                && let Some(signal) = &self.background
+                && signal.is_busy()
+            {
+                // A compaction pass can release its build charges and update
+                // `levels` before dropping its retired input references; wait
+                // for the pass to finish before declaring `Refused`.
+                self.wait_for_memory(false, |ledger| {
+                    ledger.totals().used() < ceiling || !signal.is_busy()
+                });
+                continue;
+            }
+            let fresh_used = self.chunks.ledger().totals().used();
+            if fresh_used < ceiling {
+                return Ok(ceiling);
+            }
+            if Ledger::writer_state(fresh_used, ceiling, !reclaim_idle) == WriterState::Refused {
                 return Err(UpdateError::MemoryLimit {
-                    used: usage.used,
+                    used: fresh_used,
                     limit,
                 });
             }
-            #[cfg(feature = "diagnostics")]
-            let waiting = self.resources.waiting();
-            #[cfg(feature = "diagnostics")]
-            let memory_waiting = self.resources.memory_waiting();
             self.reclaim.store(true, Ordering::SeqCst);
-            let waited = self
-                .background
-                .as_ref()
-                .map(|signal| signal.wait_for(|| self.usage_all().used < limit));
-            if waited.is_none() || waited.is_some_and(|result| result.is_err()) {
+            let Some(signal) = &self.background else {
+                self.compact(options, &mut MergeWorkspace::new())
+                    .map_err(UpdateError::Compaction)?;
+                continue;
+            };
+            if !signal.is_running() {
                 // Maintenance can still run after a worker panic. A corrupt
                 // input cannot reclaim memory and must not leave a writer
                 // waiting; the writer learns what failed.
                 self.compact(options, &mut MergeWorkspace::new())
                     .map_err(UpdateError::Compaction)?;
+                continue;
             }
-            #[cfg(feature = "diagnostics")]
-            drop((memory_waiting, waiting));
+            let target = signal.request();
+            self.wait_for_memory(false, |ledger| {
+                ledger.totals().used() < ceiling || signal.pass_ended_or_stopped(target)
+            });
+            if signal.failed_or_stopped(target) && self.usage_all().used >= ceiling {
+                self.compact(options, &mut MergeWorkspace::new())
+                    .map_err(UpdateError::Compaction)?;
+            }
         }
     }
 }
@@ -482,11 +608,7 @@ mod tests {
     fn start(mut core: Core, limit: usize) -> Engine {
         core.memory_limit = Some(limit);
         core.policy = CompactionPolicy::for_memory(Some(limit));
-        core.chunks.ledger().configure_background(
-            core.policy.max_workspace_bytes,
-            crate::run::workspace_estimate_for([], core.target_block_compressed),
-            Some(limit),
-        );
+        core.configure_ledger();
         Engine::start(core, &Options::default(), None, None).unwrap()
     }
 
@@ -631,20 +753,270 @@ mod tests {
         assert_formula(stats);
     }
 
+    /// Below the writer ceiling `W` (including inside the old 90% band), a
+    /// writer proceeds without ever waiting on memory, even while compaction
+    /// is blocked.
     #[test]
-    fn soft_pressure_wait_is_bounded_even_while_compaction_is_blocked() {
-        let core = fixture(1);
-        settle(&core);
-        let used = core.stats().used;
-        let engine = start(core, used + used / 10);
-        let held = engine.core.compacting.lock().unwrap();
-        std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            let engine = &engine;
-            scope.spawn(move || tx.send(engine.ks().put(b"new", b"value")).unwrap());
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+    fn writer_below_ceiling_never_waits_on_memory() {
+        let mut core = Core::new(&Options {
+            memtable_size: 64 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Uncompressed,
+            ..Options::default()
         });
+        let limit = 10 << 20;
+        core.memory_limit = Some(limit);
+        core.policy = CompactionPolicy {
+            max_workspace_bytes: 256 << 10,
+            ..CompactionPolicy::for_memory(Some(limit))
+        };
+        core.configure_ledger();
+        let (writer_ceiling, _) = core.chunks.ledger().writer_limits();
+        let ninety_percent = limit - limit / 10;
+        assert!(
+            writer_ceiling > ninety_percent + (256 << 10),
+            "test requires W ({writer_ceiling}) above 90% ({ninety_percent})"
+        );
+        // Place accounted usage inside [90% * L, W) without allocating RAM.
+        let target_used = ninety_percent + (128 << 10);
+        let _pinned = core
+            .chunks
+            .ledger()
+            .charge(Account::Runs, target_used - core.usage_all().used);
+        assert!(core.usage_all().used >= ninety_percent);
+        assert!(core.usage_all().used < writer_ceiling);
+        let engine = Engine::start(core, &Options::default(), None, None).unwrap();
+        let held = engine.core.compacting.lock().unwrap();
+        let waits_before = engine.core.chunks.ledger().wait_count();
+        engine.ks().put(b"new", b"value").unwrap();
+        assert_eq!(
+            engine.core.chunks.ledger().wait_count(),
+            waits_before,
+            "writer below the ceiling must never wait on memory"
+        );
         drop(held);
+    }
+
+    #[test]
+    fn delete_at_limit_in_keyspace_with_data_succeeds() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(options::MIN_MEMORY_LIMIT),
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("data").unwrap();
+        let value = vec![42u8; 64 << 10];
+        let mut inserted = 0u64;
+        loop {
+            match ks.put(&inserted.to_be_bytes(), &value) {
+                Ok(()) => inserted += 1,
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::MemoryLimit, "{error}");
+                    break;
+                }
+            }
+        }
+        assert!(inserted > 0);
+        // A mixed batch (delete + put) does not qualify for the delete reserve.
+        let mut mixed = WriteBatch::new();
+        mixed.delete(&ks, &2u64.to_be_bytes());
+        mixed.put(&ks, b"extra", b"v");
+        assert_eq!(
+            engine.write(&mixed).unwrap_err().kind(),
+            ErrorKind::MemoryLimit
+        );
+        // A single delete in the populated keyspace succeeds via the delete reserve.
+        ks.delete(&0u64.to_be_bytes()).unwrap();
+        assert_eq!(ks.get(&0u64.to_be_bytes()).unwrap(), None);
+        // A delete-only batch in the populated keyspace also succeeds.
+        let mut del_batch = WriteBatch::new();
+        del_batch.delete(&ks, &1u64.to_be_bytes());
+        engine.write(&del_batch).unwrap();
+        assert_eq!(ks.get(&1u64.to_be_bytes()).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_in_empty_keyspace_at_limit_returns_memory_limit() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(options::MIN_MEMORY_LIMIT),
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        })
+        .unwrap();
+        let populated = engine.keyspace("populated").unwrap();
+        let empty = engine.keyspace("empty").unwrap();
+        let value = vec![7u8; 64 << 10];
+        let mut inserted = 0u64;
+        loop {
+            match populated.put(&inserted.to_be_bytes(), &value) {
+                Ok(()) => inserted += 1,
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::MemoryLimit, "{error}");
+                    break;
+                }
+            }
+        }
+        assert!(inserted > 0);
+        assert_eq!(
+            empty.delete(b"missing").unwrap_err().kind(),
+            ErrorKind::MemoryLimit
+        );
+        // A delete-only batch touching an empty keyspace is also refused.
+        let mut batch = WriteBatch::new();
+        batch.delete(&populated, &0u64.to_be_bytes());
+        batch.delete(&empty, b"missing");
+        assert_eq!(
+            engine.write(&batch).unwrap_err().kind(),
+            ErrorKind::MemoryLimit
+        );
+    }
+
+    #[test]
+    fn admitted_charge_respects_ceiling_reserve_and_credit_step_bound() {
+        let limit = 8 << 20;
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(limit),
+            memtable_size: 4 << 20,
+            target_run_len: 1 << 20,
+            compression: Compression::Uncompressed,
+            partitions: Some(2),
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine
+            .keyspace_with("bounded", PartitionKey::WholeKey)
+            .unwrap();
+        // Pre-warm both partitions so each already holds a checked-out 1 MiB
+        // chunk (no fresh chunk checkout from an empty reserve during the race).
+        for i in 0..32u32 {
+            ks.put(&i.to_be_bytes(), b"seed").unwrap();
+        }
+        engine.core.chunks.trim();
+        let base = engine.core.usage_all().used;
+        let (writer_ceiling, reserve) = engine.core.chunks.ledger().writer_limits();
+        // Pin runs so usage sits just below `W`.
+        let pin_bytes = writer_ceiling.saturating_sub(base).saturating_sub(1024);
+        let _pin = engine.core.chunks.ledger().charge(Account::Runs, pin_bytes);
+        let step = crate::memtable::credit::STEP;
+        let parts = engine.core.partitions.len();
+        let max_puts = writer_ceiling + parts * step;
+        let max_with_reserve = writer_ceiling + reserve + parts * step;
+
+        let barrier = Barrier::new(2);
+        let peak_put = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..2u32 {
+                let (ks, barrier, peak_put, ledger) =
+                    (&ks, &barrier, &peak_put, engine.core.chunks.ledger());
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..64u32 {
+                        let key = (t * 1000 + i).to_be_bytes();
+                        if ks.put(&key, &[1u8; 512]).is_ok() {
+                            peak_put.fetch_max(ledger.used(), Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        let seen_put = peak_put.load(Ordering::SeqCst);
+        assert!(
+            seen_put <= max_puts,
+            "put peak {seen_put} exceeded W ({writer_ceiling}) + {parts} * STEP ({step}) = {max_puts}"
+        );
+
+        // Now deletes in the populated keyspace may enter the reserve, staying
+        // within W + D + K * STEP.
+        let peak_del = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..2u32 {
+                let (ks, barrier, peak_del, ledger) =
+                    (&ks, &barrier, &peak_del, engine.core.chunks.ledger());
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..64u32 {
+                        let key = (t * 1000 + i).to_be_bytes();
+                        if ks.delete(&key).is_ok() {
+                            peak_del.fetch_max(ledger.used(), Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        let seen_del = peak_del.load(Ordering::SeqCst);
+        assert!(
+            seen_del <= max_with_reserve,
+            "delete peak {seen_del} exceeded W + D + {parts} * STEP = {max_with_reserve}"
+        );
+    }
+
+    #[test]
+    fn training_room_leaves_writers_ten_percent_headroom() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            compression: Compression::Zstd,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("train").unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0..6_000u32 {
+            let mut out = format!("{{\"schema\":1,\"id\":{i},");
+            for field in 0..24 {
+                out.push_str(&format!(
+                    "\"field-{field}\":\"vocabulary-1-{:04}-shared-content\",",
+                    (i.wrapping_mul(2654435761) ^ field) % 2048
+                ));
+            }
+            out.push('}');
+            batch.put(&ks, &i.to_be_bytes(), out.as_bytes());
+        }
+        engine.write(&batch).unwrap();
+        engine.flush().unwrap();
+        engine.core.chunks.trim();
+        assert!(engine.engine_stats().run_bytes >= crate::run::MIN_STORED);
+
+        let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
+        let training_ceiling = engine.core.chunks.ledger().training_ceiling().unwrap();
+        assert_eq!(training_ceiling, writer_ceiling - writer_ceiling / 10);
+
+        // With usage just below `training_ceiling`, training is deferred even
+        // though plenty of room remains below `L - B`.
+        let tight_pin = training_ceiling.saturating_sub(engine.core.usage_all().used) - (1 << 20);
+        let pin = engine.core.chunks.ledger().charge(Account::Runs, tight_pin);
+        assert!(
+            engine.core.claim_training().is_none(),
+            "training must defer when room below W - W/10 is too small"
+        );
+        drop(pin);
+
+        // With room for a shrunk sample below `training_ceiling`, training
+        // claims and leaves at least W / 10 of headroom below `W`.
+        let room_target = 20 << 20;
+        let partial_pin =
+            training_ceiling.saturating_sub(engine.core.usage_all().used) - room_target;
+        let _pin = engine
+            .core
+            .chunks
+            .ledger()
+            .charge(Account::Runs, partial_pin);
+        let job = engine
+            .core
+            .claim_training()
+            .expect("training should fit in 6 MiB below training ceiling");
+        let used_during = engine.core.usage_all().used;
+        assert!(
+            used_during <= training_ceiling,
+            "training pushed used ({used_during}) above training ceiling ({training_ceiling})"
+        );
+        assert!(
+            writer_ceiling.saturating_sub(used_during) >= writer_ceiling / 10,
+            "training left less than W/10 headroom below W"
+        );
+        drop(job);
     }
 
     #[test]
@@ -1148,7 +1520,7 @@ mod tests {
             let stats = engine.engine_stats();
             assert_eq!(stats.frozen_tables, 0);
             assert!(stats.retained_bytes > 0 && stats.used >= limit);
-            let before = engine.core.cohorts.waits.load(Ordering::SeqCst);
+            let before = engine.core.chunks.ledger().wait_count();
             let (tx, rx) = mpsc::channel();
             let engine_ref = &engine;
             let writer = scope.spawn(move || {
@@ -1158,7 +1530,7 @@ mod tests {
             let mut returned = None;
             crate::test_support::wait_until(|| {
                 returned = rx.try_recv().ok();
-                returned.is_some() || engine.core.cohorts.waits.load(Ordering::SeqCst) > before
+                returned.is_some() || engine.core.chunks.ledger().wait_count() > before
             });
             let waited = returned.is_none();
             release.send(()).unwrap();
@@ -1214,9 +1586,7 @@ mod tests {
                 tx.send(ks.put_seq(b"past-stop", b"x")).unwrap();
             });
             build_rx.recv().unwrap();
-            crate::test_support::wait_until(|| {
-                engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
-            });
+            crate::test_support::wait_until(|| engine.core.chunks.ledger().wait_count() > 0);
             resume.send(()).unwrap();
             crate::test_support::wait_until(|| {
                 assert!(
@@ -1276,7 +1646,7 @@ mod tests {
 
             let (done_tx, done_rx) = mpsc::channel();
             let ks_ref = &ks;
-            let waits_before = engine.core.cohorts.waits.load(Ordering::SeqCst);
+            let waits_before = engine.core.chunks.ledger().wait_count();
             let writer = scope.spawn(move || {
                 done_tx.send(ks_ref.put(b"after", b"ok")).unwrap();
             });
@@ -1286,7 +1656,7 @@ mod tests {
                     early = Some(res);
                     return true;
                 }
-                engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
+                engine.core.chunks.ledger().wait_count() > waits_before
             });
             release_tx.send(()).unwrap();
             publisher.join().unwrap();
@@ -1340,9 +1710,7 @@ mod tests {
                 ks_ref.put(b"next", b"2").unwrap();
                 done_tx.send(()).unwrap();
             });
-            crate::test_support::wait_until(|| {
-                engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
-            });
+            crate::test_support::wait_until(|| engine.core.chunks.ledger().wait_count() > 0);
             release_tx.send(()).unwrap();
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             writer.join().unwrap();
@@ -1362,9 +1730,18 @@ mod tests {
         let core = fixture(3);
         core.put(b"tiny", b"1").unwrap();
         core.chunks.trim();
-        let limit = core.usage_all().used - 1024;
+        // Choose `limit` so the writer ceiling `W = limit - B - D` sits 1 KiB
+        // below current usage, so reclaiming the two stale 4 KiB runs drops
+        // usage below `W` without rotating the tiny active table.
+        let used = core.usage_all().used;
+        let limit = (used - 1024) * 8 / 7 + (core.memtable_budget / 8) * 8 / 7;
         let rotations_before = core.cohorts.current_epoch();
         let engine = start(core, limit);
+        let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
+        assert!(
+            used > writer_ceiling && used - writer_ceiling < 4096,
+            "used {used}, writer_ceiling {writer_ceiling}"
+        );
         engine.ks().put(b"after", b"2").unwrap();
         assert_eq!(
             engine.core.cohorts.current_epoch(),

@@ -278,7 +278,16 @@ enum OpRef<'a> {
     },
 }
 
-impl OpRef<'_> {
+impl<'a> OpRef<'a> {
+    fn write_kind(&self) -> resources::WriteKind<'a> {
+        match *self {
+            Self::Single {
+                keyspace, value, ..
+            } => resources::WriteKind::for_single(keyspace, value),
+            Self::Batch { batch, .. } => resources::WriteKind::for_batch(batch),
+        }
+    }
+
     fn payload_bytes(&self) -> usize {
         match *self {
             Self::Single { key, value, .. } => {
@@ -711,7 +720,7 @@ impl Core {
                 hook();
             }
         }
-        let part = match self.admit_at(self.write_partition_at(p), p) {
+        let part = match self.admit_at(self.write_partition_at(p), p, first.as_op().write_kind()) {
             Ok(part) => part,
             Err(error) => {
                 guard.finish();
@@ -734,16 +743,31 @@ impl Core {
                 part_opt = self.apply_wave(p, part, None, &mut guard).1;
             }
             while let Some(entry) = guard.pending.pop_front() {
-                let Some(mut part) = part_opt.take() else {
-                    let error = abort_error
-                        .clone()
-                        .expect("missing partition lock only after an admission failure");
-                    guard.completed.push((entry.slot, Err(error)));
-                    continue;
+                let op = entry.request.as_op();
+                let kind = op.write_kind();
+                let mut part = match part_opt.take() {
+                    Some(part) => part,
+                    None => {
+                        let error = abort_error
+                            .clone()
+                            .expect("missing partition lock only after an admission failure");
+                        if matches!(error, UpdateError::MemoryLimit { .. }) && kind.is_delete() {
+                            match self.admit_at(self.write_partition_at(p), p, kind) {
+                                Ok(admitted) => admitted,
+                                Err(err) => {
+                                    guard.completed.push((entry.slot, Err(err)));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            guard.completed.push((entry.slot, Err(error)));
+                            continue;
+                        }
+                    }
                 };
                 guard.current = Some(entry.slot);
                 if self.memory_limit.is_some() {
-                    match self.admit_at(part, p) {
+                    match self.admit_at(part, p, kind) {
                         Ok(admitted) => part = admitted,
                         Err(error) => {
                             abort_error = Some(error.clone());
@@ -1359,11 +1383,7 @@ mod tests {
         let limit = base_used + 4096;
         core.memory_limit = Some(limit);
         core.policy = CompactionPolicy::for_memory(Some(limit));
-        core.chunks.ledger().configure_background(
-            core.policy.max_workspace_bytes,
-            crate::run::workspace_estimate_for([], core.target_block_compressed),
-            Some(limit),
-        );
+        core.configure_ledger();
         let engine = Engine::start(core, &manual(), None, None).unwrap();
         let ks = engine.ks();
         let live_payload = vec![2u8; 8192];

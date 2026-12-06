@@ -426,7 +426,11 @@ impl CompactionJob<'_> {
                 Some(Ok(output)) => {
                     let bytes = output.output_bytes + output.held_bytes;
                     self.built(&mut charge);
-                    match self.publish_inputs(&piece.inputs, output, charge, false) {
+                    let result = self.publish_inputs(&piece.inputs, output, false);
+                    drop(piece);
+                    drop(charge);
+                    self.engine.resources.changed();
+                    match result {
                         Ok(part) => {
                             queue.completed += 1;
                             queue.peak_output = queue.peak_output.max(bytes);

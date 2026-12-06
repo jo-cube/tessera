@@ -161,6 +161,27 @@ impl Signal {
         self.lock().status.clone()
     }
 
+    pub(super) fn is_running(&self) -> bool {
+        self.lock().status.running
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.lock().status.busy
+    }
+
+    /// Whether the pass started after `target` has finished, or the worker has stopped.
+    pub(super) fn pass_ended_or_stopped(&self, target: u64) -> bool {
+        let progress = self.lock();
+        !progress.status.running || progress.finished >= target
+    }
+
+    /// Whether the worker stopped or the pass for `target` ended with a failure.
+    pub(super) fn failed_or_stopped(&self, target: u64) -> bool {
+        let progress = self.lock();
+        !progress.status.running
+            || (progress.finished >= target && progress.status.last_failure.is_some())
+    }
+
     #[cfg(test)]
     pub(super) fn stop_requested(&self) -> bool {
         self.lock().stop
@@ -349,6 +370,8 @@ fn spawn(core: Arc<Core>) -> io::Result<JoinHandle<()>> {
             progress.status.busy = false;
             progress.status.panic = outcome.err().map(|payload| message(&*payload));
             signal.changed.notify_all();
+            drop(progress);
+            core.resources.changed();
         })
 }
 

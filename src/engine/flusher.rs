@@ -11,6 +11,7 @@ pub(super) fn start(core: Arc<Core>) -> std::io::Result<std::thread::JoinHandle<
             if let Err(payload) = result {
                 core.cohorts
                     .mark_failed(BackgroundError::Panicked(worker::message(&*payload)));
+                core.resources.changed();
             }
         })
 }

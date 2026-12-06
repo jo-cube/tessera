@@ -350,9 +350,10 @@ impl<'e> BuiltCompaction<'e> {
                 );
             }
         }
-        drop(charge);
         drop(state);
         job.engine.evict_reader_caches();
+        drop(removed);
+        drop(charge);
         job.engine.resources.changed();
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("piece_after_publish", job.engine.stats());

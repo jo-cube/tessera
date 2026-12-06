@@ -585,11 +585,22 @@ pub(super) struct BuiltCompaction<'e> {
 impl BuiltCompaction<'_> {
     /// Publish an ordinary atomic job through the same path as a range piece.
     pub(super) fn publish(self) -> Result<CompactionReport, CompactionError> {
-        let report = self
-            .job
-            .publish_inputs(&self.job.inputs, self.output, self.charge, true)?;
+        let Self {
+            charge,
+            job,
+            output,
+        } = self;
+        let engine = job.engine;
+        let report = job.publish_inputs(&job.inputs, output, true)?;
         #[cfg(test)]
-        self.job.emit_trace(report.output_bytes);
+        job.emit_trace(report.output_bytes);
+        // Drop the job's references to retired input runs before releasing the
+        // build charge and notifying waiting writers, so writers never see
+        // `build_workspace == 0` and `plan_reclaim == Idle` while retired
+        // inputs are still charged to `Account::Retained`.
+        drop(job);
+        drop(charge);
+        engine.resources.changed();
         Ok(report)
     }
 }
@@ -618,7 +629,6 @@ impl<'e> CompactionJob<'e> {
         &self,
         inputs: &[SharedRun],
         output: crate::run::Compacted,
-        charge: resources::BuildCharge,
         _record_job: bool,
     ) -> Result<CompactionReport, CompactionError> {
         let report = self.report(inputs, &output);
@@ -628,8 +638,7 @@ impl<'e> CompactionJob<'e> {
         // A keyspace dropped during the build retired the inputs already, and
         // its ID is never reused: the output is discarded unpublished.
         let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
-            drop((state, output, charge));
-            self.engine.resources.changed();
+            drop((state, output));
             return Ok(CompactionReport::default());
         };
         if !space.runs.contains_all(inputs) {
@@ -704,10 +713,8 @@ impl<'e> CompactionJob<'e> {
             &self.engine.gates.dir_version,
         );
         state.retire_runs(self.keyspace, inputs);
-        drop(charge);
         drop(state);
         self.engine.evict_reader_caches();
-        self.engine.resources.changed();
         #[cfg(feature = "diagnostics")]
         if _record_job && self.zero_seq {
             diagnostics::bottom_job(

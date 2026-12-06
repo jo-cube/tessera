@@ -273,6 +273,17 @@ impl CohortQueue {
         (s.frozen_epoch, pending)
     }
 
+    /// Whether every cohort `<= target` has been published and its tables dropped.
+    pub(super) fn is_released(&self, target: u64) -> bool {
+        self.lock().released_epoch >= target
+    }
+
+    /// Whether the flush worker failed while a cohort `<= target` is still unpublished.
+    pub(super) fn has_unpublished_failure(&self, target: u64) -> bool {
+        let s = self.lock();
+        s.published_epoch < target && s.failure.is_some()
+    }
+
     pub(super) fn stop(&self) {
         self.lock().stop = true;
         self.work_cv.notify_all();

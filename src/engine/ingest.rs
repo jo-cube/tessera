@@ -213,7 +213,7 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
-        self.admit_unlocked()?;
+        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         batch.check_live()?;
         let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size

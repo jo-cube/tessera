@@ -156,12 +156,13 @@ impl Core {
     /// Claims the next eligible keyspace's attempt for [`Self::train`].
     pub(super) fn claim_training(&self) -> Option<Training> {
         // Training stays in its own lane outside the parallelism bound, sized
-        // to the room left below `memory_limit` after reserving that bound.
-        let room = self.memory_limit.map(|limit| {
-            limit
-                .saturating_sub(self.usage_all().used)
-                .saturating_sub(self.resources.workspace_bound())
-        });
+        // below the training ceiling (`W - W / 10`) so optional training
+        // leaves writers headroom and never pushes them into `Full` on its own.
+        let room = self
+            .chunks
+            .ledger()
+            .training_ceiling()
+            .map(|ceiling| ceiling.saturating_sub(self.usage_all().used));
         self.dictionary_training(room)
     }
 

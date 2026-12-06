@@ -48,6 +48,8 @@ pub struct WriteBatch {
     first_partition: Option<u16>,
     /// Whether operations target more than one partition.
     multi_partition: bool,
+    /// Whether any operation in this batch is a put.
+    has_put: bool,
 }
 
 impl WriteBatch {
@@ -59,6 +61,7 @@ impl WriteBatch {
     /// Appends a put of `key` in `keyspace`, copying the key and value.
     pub fn put(&mut self, keyspace: &Keyspace, key: &[u8], value: &[u8]) {
         let partition = self.note(keyspace, key);
+        self.has_put = true;
         let key = self.append(key);
         let value = Some(self.append(value));
         self.operations.push(Operation {
@@ -102,6 +105,7 @@ impl WriteBatch {
         self.mixed = false;
         self.first_partition = None;
         self.multi_partition = false;
+        self.has_put = false;
     }
 
     fn note(&mut self, keyspace: &Keyspace, key: &[u8]) -> u16 {
@@ -156,6 +160,16 @@ impl WriteBatch {
     /// Total key and value payload bytes held by the batch.
     pub(super) fn payload_bytes(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Whether the batch is non-empty and every operation is a delete.
+    pub(super) fn is_all_deletes(&self) -> bool {
+        !self.operations.is_empty() && !self.has_put
+    }
+
+    /// Distinct keyspace IDs referenced by this batch.
+    pub(super) fn keyspace_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.live.iter().map(|(id, _)| *id)
     }
 
     /// Each operation's keyspace, key and value, in insertion order.
@@ -295,7 +309,11 @@ impl Core {
         batch: &WriteBatch,
         charge: usize,
     ) -> Result<u64, UpdateError> {
-        let part = self.admit_at(self.write_partition_at(p), p)?;
+        let part = self.admit_at(
+            self.write_partition_at(p),
+            p,
+            resources::WriteKind::for_batch(batch),
+        )?;
         self.apply_batch(p, part, batch, charge).0
     }
 
@@ -355,7 +373,11 @@ impl Core {
                 drop(part);
                 self.rotate_all(Some(seen), needed, !local_fits, timing);
             }
-            match self.admit_at(self.write_partition_at(p), p) {
+            match self.admit_at(
+                self.write_partition_at(p),
+                p,
+                resources::WriteKind::for_batch(batch),
+            ) {
                 Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
             }
@@ -407,9 +429,16 @@ impl Core {
                 base_charges[idx].saturating_add(key_len + val_len + ENTRY_OVERHEAD);
             payload_bytes[idx] += op.key.len() + val_len;
         }
+        let kind = resources::WriteKind::for_batch(batch);
         loop {
-            self.admit_unlocked()?;
+            let ceiling = self.admit_unlocked(kind)?;
             let mut guards = self.write_partitions(&parts);
+            if self.level0_full()
+                || (self.memory_limit.is_some() && self.chunks.ledger().totals().used() >= ceiling)
+            {
+                drop(guards);
+                continue;
+            }
             if guards.iter().any(|part| !part.ingest_gates.is_empty())
                 && batch.operations.iter().any(|op| {
                     let idx = parts.binary_search(&usize::from(op.partition)).unwrap();

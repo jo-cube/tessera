@@ -193,7 +193,6 @@ const QUIET_TAIL_DIVISOR: usize = 8;
 /// Coarse step for rolling per-partition active memtable charges into the
 /// shared rotation trigger, avoiding a shared atomic update per record.
 const ACTIVE_CHARGE_STEP: usize = 64 << 10;
-const SOFT_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WriteActivity {
@@ -763,10 +762,14 @@ impl Core {
         };
         let ledger = Arc::clone(chunks.ledger());
         let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
-        ledger.configure_background(
+        let delete_reserve = options.memory_limit.map_or(0, |limit| {
+            Self::delete_reserve_for(options.memtable_size, limit)
+        });
+        ledger.configure_limits(
             policy.max_workspace_bytes,
             flush_reserve,
             options.memory_limit,
+            delete_reserve,
         );
         let active_charge_step =
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
@@ -1145,6 +1148,23 @@ impl Core {
         self.combine_single(p, keyspace, live, key, value)
     }
 
+    fn delete_reserve_for(memtable_size: usize, limit: usize) -> usize {
+        (memtable_size / QUIET_TAIL_DIVISOR).min(limit / 16)
+    }
+
+    #[cfg(test)]
+    fn configure_ledger(&self) {
+        let delete_reserve = self.memory_limit.map_or(0, |limit| {
+            Self::delete_reserve_for(self.memtable_budget, limit)
+        });
+        self.chunks.ledger().configure_limits(
+            self.policy.max_workspace_bytes,
+            crate::run::workspace_estimate_for([], self.target_block_compressed),
+            self.memory_limit,
+            delete_reserve,
+        );
+    }
+
     fn update_direct(
         &self,
         p: usize,
@@ -1153,7 +1173,11 @@ impl Core {
         key: &[u8],
         value: Value<'_>,
     ) -> Result<u64, UpdateError> {
-        let part = self.admit_at(self.write_partition_at(p), p)?;
+        let part = self.admit_at(
+            self.write_partition_at(p),
+            p,
+            resources::WriteKind::for_single(keyspace, value),
+        )?;
         self.apply_single(p, part, keyspace, live, key, value).0
     }
 
@@ -1183,7 +1207,11 @@ impl Core {
                     }
                 }
             }
-            match self.admit_at(self.write_partition_at(p), p) {
+            match self.admit_at(
+                self.write_partition_at(p),
+                p,
+                resources::WriteKind::for_single(keyspace, value),
+            ) {
                 Ok(next) => part = next,
                 Err(error) => return (Err(error), None),
             }
