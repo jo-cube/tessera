@@ -939,8 +939,9 @@ pub struct ReaderCounters {
     pub filter_false_positives: u64,
     /// Bytes hashed by CRC-32 checks while decoding compressed frames.
     pub crc_bytes: u64,
-    /// Decoded-block bytes retained. Point lookups keep two blocks whatever
-    /// the number of runs; scans keep one per group of key-disjoint runs.
+    /// Owned decoded-block capacity retained, excluding shared block bytes.
+    /// Point lookups keep two blocks whatever the number of runs; scans keep
+    /// one per group of key-disjoint runs.
     pub capacity: usize,
     /// Bytes held by Zstandard decompression contexts, outside the Rust heap.
     pub context_bytes: usize,

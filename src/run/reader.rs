@@ -1135,7 +1135,7 @@ impl fmt::Debug for ReadWorkspace {
 pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
     pub(super) candidates: super::logical::LookupQueue,
-    buffers: [Vec<u8>; 2],
+    buffers: [DecodeSlot; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
     memo: [Option<(u64, usize)>; 2],
@@ -1144,6 +1144,61 @@ pub(crate) struct LookupWorkspace {
     decoded_bytes: u64,
     #[cfg(feature = "diagnostics")]
     crc_bytes: u64,
+}
+
+/// Decoded bytes borrowed by a point lookup. Shared bytes are immutable and
+/// are released before decoding into the slot again or returning it idle.
+enum DecodeSlot {
+    Owned(Vec<u8>),
+    #[cfg(test)]
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Default for DecodeSlot {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl DecodeSlot {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(test)]
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
+    fn scratch(&mut self) -> &mut Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(test)]
+            Self::Shared(_) => {
+                *self = Self::default();
+                self.scratch()
+            }
+        }
+    }
+
+    /// Only owned capacity belongs to the reader's memory account.
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            #[cfg(test)]
+            Self::Shared(_) => 0,
+        }
+    }
+
+    /// Whether trimming discarded the block and invalidated its memo.
+    fn trim(&mut self, limit: usize) -> bool {
+        match self {
+            Self::Owned(bytes) if bytes.capacity() <= limit => false,
+            _ => {
+                *self = Self::default();
+                true
+            }
+        }
+    }
 }
 
 /// A version [`LookupWorkspace::get`] found, located rather than borrowed so
@@ -1169,9 +1224,9 @@ impl LookupWorkspace {
         self.capacity() + self.candidates.capacity() * size_of::<(u64, usize, usize)>()
     }
 
-    /// Returns the bytes retained for decoded blocks.
+    /// Returns owned decoding capacity; shared block bytes are excluded.
     pub(crate) fn capacity(&self) -> usize {
-        self.buffers.iter().map(Vec::capacity).sum()
+        self.buffers.iter().map(DecodeSlot::capacity).sum()
     }
 
     /// Returns the bytes held by the decompression context, outside the Rust
@@ -1228,19 +1283,20 @@ impl LookupWorkspace {
         match found.value {
             Located::Tombstone => Value::Tombstone,
             Located::Stored(value) => Value::Bytes(value),
-            Located::Decoded(start, end) => Value::Bytes(&self.buffers[found.buffer][start..end]),
+            Located::Decoded(start, end) => {
+                Value::Bytes(&self.buffers[found.buffer].bytes()[start..end])
+            }
         }
     }
 
-    /// Releases decoding buffers larger than `bytes`.
+    /// Releases shared blocks and owned decoding buffers larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
         self.candidates.clear();
         if self.candidates.capacity() * size_of::<(u64, usize, usize)>() > bytes {
             self.candidates = super::logical::LookupQueue::new();
         }
         for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
-            if buffer.capacity() > bytes {
-                *buffer = Vec::new();
+            if buffer.trim(bytes) {
                 *memo = None;
             }
         }
@@ -1957,9 +2013,10 @@ impl<'a> RunView<'a> {
             crc_bytes,
             ..
         } = workspace;
-        let Some((seq, located)) = self.find_located(
+        let mut slot = DecodeSlot::Owned(std::mem::take(scratch));
+        let result = self.find_located(
             target,
-            scratch,
+            &mut slot,
             &mut None,
             decompressor,
             blocks_loaded,
@@ -1968,8 +2025,9 @@ impl<'a> RunView<'a> {
             0,
             #[cfg(feature = "diagnostics")]
             crc_bytes,
-        )?
-        else {
+        );
+        *scratch = std::mem::take(slot.scratch());
+        let Some((seq, located)) = result? else {
             return Ok(None);
         };
         let value = match located {
@@ -2036,7 +2094,7 @@ impl<'a> RunView<'a> {
     fn find_located(
         self,
         target: &[u8],
-        scratch: &mut Vec<u8>,
+        scratch: &mut DecodeSlot,
         memo: &mut Option<(u64, usize)>,
         decompressor: &mut Decompressor,
         blocks_loaded: &mut u64,
@@ -2094,13 +2152,13 @@ impl<'a> RunView<'a> {
             }));
         }
         let bytes = if hit {
-            &scratch[..frame.decoded_len]
+            &scratch.bytes()[..frame.decoded_len]
         } else {
             #[cfg(feature = "diagnostics")]
             {
                 *crc_bytes += 8 + frame.stored.len() as u64;
             }
-            let bytes = decode(&frame, scratch, decompressor)?;
+            let bytes = decode(&frame, scratch.scratch(), decompressor)?;
             *memo = (self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES)
                 .then_some(identity);
             bytes

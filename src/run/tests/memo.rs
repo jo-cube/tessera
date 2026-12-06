@@ -119,3 +119,100 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
     assert!(workspace.memo[0].is_none());
     assert!(workspace.capacity() <= 2 * limit);
 }
+
+fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<Vec<u8>> {
+    let DecodeSlot::Owned(bytes) = std::mem::take(&mut workspace.buffers[buffer]) else {
+        panic!("the block was decoded into owned scratch");
+    };
+    let shared = Arc::new(bytes);
+    workspace.buffers[buffer] = DecodeSlot::Shared(Arc::clone(&shared));
+    shared
+}
+
+#[test]
+fn shared_slot_values_borrow_the_block_without_copying_or_decoding() {
+    let run = run(&[7; 1024], 32);
+    let mut workspace = LookupWorkspace::default();
+    let (_, found) = workspace
+        .get(run.view(), &0u32.to_be_bytes(), 0)
+        .unwrap()
+        .unwrap();
+    let shared = share(&mut workspace, 0);
+    let Located::Decoded(start, end) = found.value else {
+        panic!("a compressed value is located in its decoded block");
+    };
+    let value = workspace.value(found);
+    assert_eq!(value, Value::Bytes(&[7; 1024]));
+    assert!(matches!(value, Value::Bytes(bytes) if std::ptr::eq(bytes, &shared[start..end])));
+    assert_eq!(workspace.capacity(), 0);
+    assert_eq!(workspace.retained_bytes(), 0);
+    let work = (workspace.blocks_loaded(), workspace.decoded_bytes());
+    let (_, found) = workspace
+        .get(run.view(), &1u32.to_be_bytes(), 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(workspace.value(found), Value::Bytes(&[7; 1024]));
+    assert_eq!((workspace.blocks_loaded(), workspace.decoded_bytes()), work);
+    assert_eq!(Arc::strong_count(&shared), 2);
+}
+
+#[test]
+fn shared_slot_decodes_use_owned_scratch_and_preserve_the_other_slot() {
+    let first = run(&[1; 1024], 32);
+    let second = run(&[2; 1024], 32);
+    let broken = second.damaged_at(9);
+    let key = 0u32.to_be_bytes();
+    let mut workspace = LookupWorkspace::default();
+    let (_, winner) = workspace.get(first.view(), &key, 1).unwrap().unwrap();
+    workspace.get(first.view(), &key, 0).unwrap();
+    let shared = share(&mut workspace, 0);
+    let original = shared.as_ref().clone();
+    let (_, found) = workspace.get(second.view(), &key, 0).unwrap().unwrap();
+    assert!(matches!(workspace.buffers[0], DecodeSlot::Owned(_)));
+    assert_eq!(workspace.value(found), Value::Bytes(&[2; 1024]));
+    assert_eq!(workspace.value(winner), Value::Bytes(&[1; 1024]));
+    assert_eq!(shared.as_ref(), &original);
+    assert_eq!(Arc::strong_count(&shared), 1);
+    assert!(workspace.memo[0].is_some());
+    assert!(workspace.capacity() >= shared.len());
+    let work = (workspace.blocks_loaded(), workspace.decoded_bytes());
+    workspace.get(second.view(), &key, 0).unwrap();
+    assert_eq!((workspace.blocks_loaded(), workspace.decoded_bytes()), work);
+
+    let shared = share(&mut workspace, 0);
+    assert!(workspace.get(broken.view(), &key, 0).is_err());
+    assert!(workspace.memo[0].is_none());
+    assert!(matches!(workspace.buffers[0], DecodeSlot::Owned(_)));
+    assert_eq!(Arc::strong_count(&shared), 1);
+    let (_, found) = workspace.get(second.view(), &key, 0).unwrap().unwrap();
+    assert_eq!(workspace.value(found), Value::Bytes(&[2; 1024]));
+}
+
+#[test]
+fn shared_slot_trimming_releases_blocks_and_clears_only_their_memos() {
+    let run = run(&[3; 1024], 32);
+    let key = 0u32.to_be_bytes();
+    for buffer in 0..2 {
+        let mut workspace = LookupWorkspace::default();
+        for slot in 0..2 {
+            workspace.get(run.view(), &key, slot).unwrap();
+        }
+        let owned_capacity = workspace.buffers[1 - buffer].capacity();
+        let shared = share(&mut workspace, buffer);
+        let weak = Arc::downgrade(&shared);
+        drop(shared);
+        assert_eq!(workspace.retained_bytes(), owned_capacity);
+        // Even a block below the trim threshold must not stay pinned idle.
+        workspace.trim(usize::MAX);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(workspace.buffers[buffer].capacity(), 0);
+        assert!(workspace.memo[buffer].is_none());
+        assert!(workspace.memo[1 - buffer].is_some());
+        assert_eq!(workspace.retained_bytes(), owned_capacity);
+        let loaded = workspace.blocks_loaded();
+        workspace.get(run.view(), &key, 1 - buffer).unwrap();
+        assert_eq!(workspace.blocks_loaded(), loaded);
+        workspace.get(run.view(), &key, buffer).unwrap();
+        assert_eq!(workspace.blocks_loaded(), loaded + 1);
+    }
+}

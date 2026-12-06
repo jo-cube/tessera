@@ -276,7 +276,11 @@ from sorted records with bounded raw buffering.
   buffer trim bound (1 MiB per buffer, at most 2 MiB across both point-lookup
   buffers per idle thread/engine set), retaining no bytes beyond the scratch
   capacity already reused up to 1 MiB per buffer; larger single-record buffers
-  are neither memoized nor retained on return. Scan and multi-get
+  are neither memoized nor retained on return. A point-lookup slot can also
+  borrow an immutable shared decoded block; its payload contributes zero to
+  reader capacity and the reader memory charge. Decoding replaces a shared
+  slot with owned scratch, and returning buffers idle drops every shared
+  block and its memo identity. Scan and multi-get
   workspaces include their retained Rust capacity in the same idle charge.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks
