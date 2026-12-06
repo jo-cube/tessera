@@ -307,4 +307,44 @@ mod tests {
         core.gates.level0_flushes.store(0, Ordering::Release);
         core.fail_compaction.store(false, Ordering::SeqCst);
     }
+
+    /// A write admitted for memory and then paced is admitted again after
+    /// its wait: memory can reach the writer ceiling meanwhile, here with
+    /// bytes nothing can reclaim, so the write is refused.
+    #[test]
+    fn a_paced_write_is_admitted_for_memory_after_its_wait() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            partitions: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = &engine.ks();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let (writer_ceiling, _) = ledger.writer_limits();
+        let step = crate::memtable::credit::STEP;
+        core.gates.level0_flushes.store(13, Ordering::Release);
+        core.pacing.reset();
+        core.write_partition_at(0).pace_pending = step;
+        let (park_tx, park_rx) = mpsc::channel();
+        *core.pacing.before_wait.lock().unwrap() = Some(Arc::new(move || {
+            let _ = park_tx.send(());
+        }));
+        let result = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            scope.spawn(move || done_tx.send(ks.put_seq(b"paced", b"v")).unwrap());
+            park_rx.recv().unwrap();
+            assert!(ledger.used() < writer_ceiling);
+            let _full = ledger.charge(crate::ledger::Account::Runs, writer_ceiling - ledger.used());
+            core.pacing.release(step.div_ceil(4));
+            core.resources.changed();
+            done_rx.recv().unwrap()
+        });
+        core.gates.level0_flushes.store(0, Ordering::Release);
+        assert!(
+            matches!(result, Err(UpdateError::MemoryLimit { .. })),
+            "a paced write landed at the writer ceiling: {result:?}"
+        );
+    }
 }
