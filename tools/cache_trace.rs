@@ -134,22 +134,42 @@ fn plans(blocks: &[LookupBlock]) -> String {
         .collect::<Vec<_>>()
         .join(";")
 }
+/// What to replay after loading and settling an oplog.
+pub struct Replay<'a> {
+    /// `keyspace,key_hex,reader` rows.
+    pub requests: Option<&'a str>,
+    /// `case,LABEL,READERS` lines, each followed by `kid,reader` rows; a kid
+    /// is a live key's position in keyspace and key order.
+    pub kids: Option<&'a str>,
+    /// Record cache bytes.
+    pub bytes: usize,
+    /// Block cache bytes.
+    pub block_bytes: usize,
+    pub readers: usize,
+    pub mixed: bool,
+}
+
 /// Export live-key block maps, write order and real publication events. The
 /// optional request file contains `keyspace,key_hex,reader` rows; requests run
-/// serially in that order, preserving independent reader workspaces.
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    path: &str,
-    requests: Option<&str>,
-    bytes: usize,
-    readers: usize,
-    mixed: bool,
-    builders: usize,
-    compression: Compression,
-) {
+/// serially in that order, preserving independent reader workspaces. A kid
+/// file instead replays each case from a cleared block cache and prints its
+/// decompressions and block cache lookups.
+pub fn run(path: &str, replay: Replay<'_>, builders: usize, compression: Compression) {
+    let Replay {
+        requests,
+        kids,
+        bytes,
+        block_bytes,
+        readers,
+        mixed,
+    } = replay;
+    assert!(
+        kids.is_none() || (requests.is_none() && !mixed),
+        "kid replay runs alone"
+    );
     assert!(readers > 0 && readers <= 128);
     assert!(
-        requests.is_some() || bytes == 0,
+        requests.is_some() || kids.is_some() || (bytes == 0 && block_bytes == 0),
         "cache bytes require requests"
     );
     assert!(
@@ -170,6 +190,7 @@ pub fn run(
     });
     let mut options = Options::default();
     options.record_cache_size = bytes;
+    options.block_cache_size = block_bytes;
     options.background_threads = builders;
     options.compression = compression;
     let engine = Engine::in_memory(options).unwrap();
@@ -206,7 +227,7 @@ pub fn run(
                     4 => (),
                     _ => unreachable!(),
                 }
-                if requests.is_none() && op != 4 {
+                if requests.is_none() && kids.is_none() && op != 4 {
                     println!("write,{ks},{},{}", hex(key), value_hash(op, value));
                     if run_mixed {
                         order.push((ks, key.to_vec()));
@@ -221,7 +242,9 @@ pub fn run(
     let generations: HashMap<_, _> = diagnostics::directory_generations(&engine)
         .into_iter()
         .collect();
-    if let Some(requests) = requests {
+    if let Some(kids) = kids {
+        replay_kids(&engine, &spaces, kids);
+    } else if let Some(requests) = requests {
         let mut workspaces: Vec<_> = (0..readers).map(|_| engine.reader()).collect();
         let mut count = 0u64;
         let snapshot = engine.snapshot();
@@ -326,6 +349,63 @@ pub fn run(
             super::settle_bottom(&engine);
         }
     }
+}
+
+fn replay_kids(engine: &Engine, spaces: &[tessera::Keyspace], path: &str) {
+    let mut keys = Vec::new();
+    for (ks, space) in spaces.iter().enumerate() {
+        let mut reader = engine.reader();
+        let mut scan = reader.range(space, ..);
+        while let Some((key, _)) = scan.next().unwrap() {
+            keys.push((ks, key.to_vec()));
+        }
+    }
+    println!("kids_keys,{}", keys.len());
+    let mut case: Option<(String, Vec<tessera::Reader<'_>>, u64, (u64, u64))> = None;
+    let lookups = || {
+        let stats = engine.stats();
+        (stats.block_cache_hits, stats.block_cache_misses)
+    };
+    let finish = |case: Option<(String, Vec<tessera::Reader<'_>>, u64, (u64, u64))>| {
+        let Some((label, readers, gets, (hits, misses))) = case else {
+            return;
+        };
+        let (blocks, raw) = readers.iter().fold((0, 0), |(b, r), reader| {
+            let c = reader.counters();
+            (b + c.blocks_loaded, r + c.decoded_bytes)
+        });
+        let (hits_after, misses_after) = lookups();
+        println!(
+            "kids,{label},{},{gets},{blocks},{raw},{},{}",
+            readers.len(),
+            hits_after - hits,
+            misses_after - misses
+        );
+    };
+    for row in BufReader::new(std::fs::File::open(path).unwrap()).lines() {
+        let row = row.unwrap();
+        let fields: Vec<_> = row.split(',').collect();
+        if fields[0] == "case" {
+            finish(case.take());
+            diagnostics::clear_block_cache(engine);
+            let count: usize = fields[2].parse().unwrap();
+            let readers = (0..count).map(|_| engine.reader()).collect();
+            case = Some((
+                format!("{},{}", fields[1], fields[2]),
+                readers,
+                0,
+                lookups(),
+            ));
+            continue;
+        }
+        let (_, readers, gets, _) = case.as_mut().expect("a case line first");
+        let (ks, key) = &keys[fields[0].parse::<usize>().unwrap()];
+        readers[fields[1].parse::<usize>().unwrap()]
+            .get(&spaces[*ks], key)
+            .unwrap();
+        *gets += 1;
+    }
+    finish(case);
 }
 
 fn emit_get(

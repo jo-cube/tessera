@@ -769,6 +769,13 @@ pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
     engine.core.records.as_ref().map(|r| r.hash(&stored))
 }
 
+/// Empties the block cache, if enabled, so that a replay starts cold.
+pub fn clear_block_cache(engine: &Engine) {
+    if let Some(blocks) = &engine.core.blocks {
+        blocks.shed(usize::MAX);
+    }
+}
+
 #[cfg(test)]
 mod cache_trace_tests {
     use super::*;

@@ -1326,6 +1326,8 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
     let mut cache_trace = None;
     let mut cache_requests = None;
     let mut cache_bytes = 0;
+    let mut block_cache_bytes = 0;
+    let mut cache_kids = None;
     let mut cache_readers = 1;
     let mut variant = String::from("default");
     let mut settle = false;
@@ -1345,6 +1347,10 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "--cache-trace" => cache_trace = Some(args.next().expect("OPLOG")),
             "--cache-requests" => cache_requests = Some(args.next().expect("CSV")),
             "--cache-bytes" => cache_bytes = args.next().expect("BYTES").parse().unwrap(),
+            "--block-cache-bytes" => {
+                block_cache_bytes = args.next().expect("BYTES").parse().unwrap()
+            }
+            "--cache-kids" => cache_kids = Some(args.next().expect("CSV")),
             "--cache-readers" => cache_readers = args.next().expect("COUNT").parse().unwrap(),
             "--variant" => variant = args.next().expect("LABEL"),
             "--settle" => settle = true,
@@ -1389,17 +1395,26 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
     if let Some(path) = cache_trace {
         cache_trace::run(
             &path,
-            cache_requests.as_deref(),
-            cache_bytes,
-            cache_readers,
-            cache_mixed,
+            cache_trace::Replay {
+                requests: cache_requests.as_deref(),
+                kids: cache_kids.as_deref(),
+                bytes: cache_bytes,
+                block_bytes: block_cache_bytes,
+                readers: cache_readers,
+                mixed: cache_mixed,
+            },
             threads,
             flags.compression,
         );
         return;
     }
     assert!(
-        cache_requests.is_none() && !cache_mixed && cache_bytes == 0 && cache_readers == 1,
+        cache_requests.is_none()
+            && cache_kids.is_none()
+            && !cache_mixed
+            && cache_bytes == 0
+            && block_cache_bytes == 0
+            && cache_readers == 1,
         "cache replay options require --cache-trace"
     );
     let scenarios = [
