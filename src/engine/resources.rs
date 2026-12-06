@@ -553,12 +553,23 @@ mod tests {
 
     #[test]
     fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
-        let core = fixture(0);
+        let core = Core::new(&Options {
+            memtable_size: 1 << 20,
+            target_run_len: 8 << 10,
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        });
         let ledger = Arc::clone(core.chunks.ledger());
-        for key in 0u32..128 {
+        for key in 0u32..1024 {
             core.put(&key.to_be_bytes(), &[1; 64]).unwrap();
             assert_memtable_ledger(&core, (64 << 10) - 1);
         }
+        let discarded = core.snapshot();
+        core.put(b"overwritten", &[4; 4096]).unwrap();
+        assert!(core.read_partition().active.memory().pinned > 0);
+        drop(discarded);
+        assert_eq!(core.read_partition().active.memory().pinned, 0);
+        assert_memtable_ledger(&core, (64 << 10) - 1);
         let before = core.snapshot();
         core.put(b"later", &[2; 4096]).unwrap();
         assert_memtable_ledger(&core, (64 << 10) - 1);
