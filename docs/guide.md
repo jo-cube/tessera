@@ -256,22 +256,23 @@ Reads, snapshots, checkpoints and background maintenance never wait on the
 writer budget. Regardless of `memory_limit`, writers wait while 2 frozen
 cohorts await flush.
 
-Above 8 level-0 flushes, writer grants also spend compaction credits. The
-fraction of each input byte charged rises linearly from zero at 8 flushes to
-one at 20, and stays at one beyond that. Input is paid in grants of up to
-64 KiB per partition; an operation, batch or combiner wave can finish before
-its successor pays its input. Direct ingestion pays before building. The
-shared bucket holds at most four memtable budgets of credits.
+Writer grants cost a quarter of their logical input at 13–15 level-0 flushes
+and twice their input from 16, using a shared bucket capped at one memtable
+budget and a hard stop at 20 flushes.
+
+Input is paid in grants of up to 64 KiB per partition; an operation, batch
+or combiner wave can finish before its successor pays its input. Direct
+ingestion pays before building. The
+grant is also bounded to half the bucket so its double cost fits.
 Each published compaction piece returns the logical level-0 input it
 consumed, including versions it discarded. Logical input counts key and
 value bytes plus 16 bytes per record. A notification alone grants no work;
-falling back to 8 flushes clears pending pacing input. Pacing uses no clock.
+falling back to 12 flushes clears pending pacing input. Pacing uses no clock.
 
 If compaction stalls, the finite credits run out and writers wait for drain.
-A hard backstop at 40 flushes (`LEVEL0_STOP`) also holds writers; at most 2
-already frozen cohorts may still publish. If the worker fails or stops,
-waiting writers try synchronous compaction and report its error if that
-fails.
+At the hard backstop (`LEVEL0_STOP`), at most 2 already frozen cohorts may
+still publish. If the worker fails or stops, waiting writers try synchronous
+compaction and report its error if that fails.
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.

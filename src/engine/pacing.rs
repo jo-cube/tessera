@@ -54,7 +54,22 @@ impl Credits {
 impl Core {
     pub(super) fn level0_paced(&self) -> bool {
         self.background.is_some()
-            && self.gates.level0_flushes.load(Ordering::Acquire) > COMPACTION_TRIGGER
+            && self.gates.level0_flushes.load(Ordering::Acquire) > LEVEL0_PACE_START
+    }
+
+    /// Even a double-cost grant fits the shared burst allowance.
+    fn pacing_step(&self) -> usize {
+        crate::memtable::credit::STEP.min(self.pacing.capacity / 2)
+    }
+
+    fn pacing_cost(bytes: usize, depth: usize) -> usize {
+        if depth <= LEVEL0_PACE_START {
+            0
+        } else if depth < LEVEL0_PACE_DRAIN {
+            bytes.div_ceil(4)
+        } else {
+            bytes.saturating_mul(2)
+        }
     }
 
     /// Pays prior input in credit-sized grants. A request can overshoot by
@@ -62,15 +77,13 @@ impl Core {
     /// Returns the first grant that needs published compaction progress.
     pub(super) fn pacing_due(&self, part: &mut PartState) -> Option<usize> {
         let depth = self.gates.level0_flushes.load(Ordering::Acquire);
-        if self.background.is_none() || depth <= COMPACTION_TRIGGER {
+        if self.background.is_none() || depth <= LEVEL0_PACE_START {
             part.pace_pending = 0;
             return None;
         }
-        let band = LEVEL0_PACE_END - COMPACTION_TRIGGER;
-        let weight = (depth - COMPACTION_TRIGGER).min(band);
-        let step = crate::memtable::credit::STEP.min(self.pacing.capacity.max(1));
+        let step = self.pacing_step();
         while part.pace_pending >= step {
-            let cost = step.saturating_mul(weight).div_ceil(band);
+            let cost = Self::pacing_cost(step, depth);
             if !self.pacing.take(cost) {
                 return Some(cost);
             }
@@ -109,15 +122,11 @@ impl Core {
         while bytes != 0 {
             self.wait_for_level0_unlocked()?;
             let depth = self.gates.level0_flushes.load(Ordering::Acquire);
-            if depth <= COMPACTION_TRIGGER {
+            if depth <= LEVEL0_PACE_START {
                 return Ok(());
             }
-            let step = bytes
-                .min(crate::memtable::credit::STEP)
-                .min(self.pacing.capacity.max(1));
-            let band = LEVEL0_PACE_END - COMPACTION_TRIGGER;
-            let weight = (depth - COMPACTION_TRIGGER).min(band);
-            let cost = step.saturating_mul(weight).div_ceil(band);
+            let step = bytes.min(self.pacing_step());
+            let cost = Self::pacing_cost(step, depth);
             if self.pacing.take(cost) {
                 bytes -= step;
             } else {
@@ -169,10 +178,10 @@ mod tests {
         let ks = engine.ks();
         let core = &engine.core;
         let held = core.compacting.lock().unwrap();
-        core.gates.level0_flushes.store(20, Ordering::Release);
+        core.gates.level0_flushes.store(16, Ordering::Release);
         core.pacing.reset();
         let bytes = crate::run::input_len(b"bulk", Value::Bytes(b"value"));
-        core.pacing.release(bytes);
+        core.pacing.release(2 * bytes);
         let weak = Arc::downgrade(core);
         *core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
             assert_eq!(weak.upgrade().unwrap().pacing.available(), 0);
@@ -197,12 +206,12 @@ mod tests {
         let step = crate::memtable::credit::STEP;
         let mut part = core.write_partition_at(0);
         core.pacing.available.store(0, Ordering::Release);
-        core.gates.level0_flushes.store(8, Ordering::Release);
+        core.gates.level0_flushes.store(12, Ordering::Release);
         part.pace_pending = step;
         assert_eq!(core.pacing_due(&mut part), None);
-        core.gates.level0_flushes.store(9, Ordering::Release);
+        core.gates.level0_flushes.store(13, Ordering::Release);
         part.pace_pending = step;
-        let cost = step.div_ceil(12);
+        let cost = step.div_ceil(4);
         assert_eq!(core.pacing_due(&mut part), Some(cost));
         drop(part);
 
@@ -229,18 +238,18 @@ mod tests {
             assert_eq!(done_rx.recv().unwrap(), Ok(1));
             writer.join().unwrap();
         });
-        // At 20 one drained step pays exactly one grant, even if the next
+        // At 16 two drained steps pay exactly one grant, even if the next
         // request asks for the same progress.
-        core.gates.level0_flushes.store(20, Ordering::Release);
+        core.gates.level0_flushes.store(16, Ordering::Release);
         let mut first = core.write_partition_at(0);
         first.pace_pending = 2 * step;
-        core.pacing.release(step);
-        assert_eq!(core.pacing_due(&mut first), Some(step));
+        core.pacing.release(2 * step);
+        assert_eq!(core.pacing_due(&mut first), Some(2 * step));
         assert_eq!(first.pace_pending, step);
         drop(first);
         let mut second = core.write_partition_at(1);
         second.pace_pending = step;
-        assert_eq!(core.pacing_due(&mut second), Some(step));
+        assert_eq!(core.pacing_due(&mut second), Some(2 * step));
         drop(second);
         std::thread::scope(|scope| {
             let (done_tx, done_rx) = mpsc::channel();
@@ -249,7 +258,7 @@ mod tests {
             });
             park_rx.recv().unwrap();
             assert!(done_rx.try_recv().is_err());
-            core.gates.level0_flushes.store(8, Ordering::Release);
+            core.gates.level0_flushes.store(12, Ordering::Release);
             core.resources.changed();
             assert_eq!(done_rx.recv().unwrap(), Ok(2));
             writer.join().unwrap();
@@ -259,9 +268,10 @@ mod tests {
             core.pacing.available.load(Ordering::Acquire),
             core.pacing.capacity
         );
-        assert_eq!(LEVEL0_STOP, 40);
+        assert_eq!(core.pacing.capacity, core.memtable_budget);
+        assert_eq!(LEVEL0_STOP, 20);
         // The original hard wait still gates every write before pacing.
-        core.gates.level0_flushes.store(40, Ordering::Release);
+        core.gates.level0_flushes.store(20, Ordering::Release);
         std::thread::scope(|scope| {
             let (done_tx, done_rx) = mpsc::channel();
             let writer = scope.spawn(move || {
@@ -273,7 +283,7 @@ mod tests {
                 core.level0_waits.load(Ordering::SeqCst) > 0
             });
             assert!(done_rx.try_recv().is_err());
-            core.gates.level0_flushes.store(8, Ordering::Release);
+            core.gates.level0_flushes.store(12, Ordering::Release);
             // Ending a real worker pass publishes its progress predicate;
             // a notification by itself cannot stand in for publication.
             drop(held);
@@ -285,7 +295,7 @@ mod tests {
         // error without taking a sequence number.
         core.background.as_ref().unwrap().stop();
         crate::test_support::wait_until(|| !core.background.as_ref().unwrap().is_running());
-        core.gates.level0_flushes.store(9, Ordering::Release);
+        core.gates.level0_flushes.store(13, Ordering::Release);
         core.pacing.available.store(0, Ordering::Release);
         core.write_partition_at(0).pace_pending = step;
         core.fail_compaction.store(true, Ordering::SeqCst);

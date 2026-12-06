@@ -175,12 +175,13 @@ fn published(runs: Vec<Run<Vec<u8>>>) -> impl Iterator<Item = SharedRun> {
 
 // Internal scheduling defaults. None is an admission/refusal limit.
 const TARGET_RUN_LEN: usize = crate::memtable::TARGET_RUN_LEN; // 64 MiB logical input per run.
-// Pacing reaches one credit per input byte at 20 flushes. The hard stop
-// bounds read amplification even if compaction stops making progress.
-const LEVEL0_PACE_END: usize = 2 * COMPACTION_TRIGGER + 4;
-const LEVEL0_STOP: usize = 2 * LEVEL0_PACE_END;
+// Light pacing leaves room for the active generation; double-cost grants
+// drain the backlog before the hard stop bounds read amplification.
+const LEVEL0_PACE_START: usize = COMPACTION_TRIGGER + 4;
+const LEVEL0_PACE_DRAIN: usize = 2 * COMPACTION_TRIGGER;
+const LEVEL0_STOP: usize = 2 * COMPACTION_TRIGGER + 4;
 const _: () = assert!(
-    LEVEL0_STOP == 40,
+    LEVEL0_STOP == 20,
     "EngineStats::level0_flushes documents the stop"
 );
 const BULK_INGEST_DIVISOR: usize = 2; // Sorted ingestion at half a memtable.
@@ -802,9 +803,7 @@ impl Core {
                 level0_stop: AtomicUsize::new(level0_stop),
                 dir_version: AtomicU64::new(0),
             },
-            pacing: pacing::Credits::new(
-                options.memtable_size.saturating_mul(COMPACTION_TRIGGER / 2),
-            ),
+            pacing: pacing::Credits::new(options.memtable_size),
             active_charge_step,
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
@@ -1924,7 +1923,7 @@ impl Core {
         } else {
             self.write_shared()
         };
-        let fit = options.fit(self.target_run_len, self.level0_stop().min(LEVEL0_PACE_END));
+        let fit = options.fit(self.target_run_len, self.level0_stop());
         let Some((keyspace, residue)) =
             Self::choose_keyspace(&mut state, &fit, options.reclaim, quiet.is_some())
         else {
@@ -2146,10 +2145,9 @@ impl Core {
             .max()
             .unwrap_or(0);
         let others = Self::others(space, &inputs);
-        let estimated_run_bytes = space.levels.segment(
-            &options.fit(self.target_run_len, self.level0_stop().min(LEVEL0_PACE_END)),
-            None,
-        );
+        let estimated_run_bytes = space
+            .levels
+            .segment(&options.fit(self.target_run_len, self.level0_stop()), None);
         drop(state);
         serial.detach_order();
         Ok(CompactionJob {

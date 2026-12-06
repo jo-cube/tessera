@@ -104,7 +104,7 @@ pub struct EngineStats {
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
     /// Flushes whose runs level 0 holds, a tail run counting as the flushes
-    /// merged into it. Writers pace above 8 and stop at 40; pending flushes
+    /// merged into it. Writers pace above 12 and stop at 20; pending flushes
     /// can still publish while they wait.
     pub level0_flushes: usize,
     /// Runs in level 0.
