@@ -155,15 +155,15 @@ fn writers_under_memory_pressure_shed_the_cache() {
     let full = engine.stats().block_cache_bytes;
     assert!(full > 1 << 19, "{full}");
     let mut i = 0u32;
+    // The usage before the put that shed: a flush may free memory after it.
+    let mut used = 0;
     while engine.stats().block_cache_bytes == full {
+        used = engine.stats().memory_used;
         ks.put(&(i + 100_000).to_be_bytes(), &value(i)).unwrap();
         i += 1;
         assert!(i < 200_000, "no writer shed the cache");
     }
-    assert!(
-        engine.stats().memory_used > 8 << 20,
-        "shed before the soft limit"
-    );
+    assert!(used > 8 << 20, "shed before the soft limit at {used}");
 }
 
 #[test]
