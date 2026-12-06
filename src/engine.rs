@@ -1153,7 +1153,7 @@ impl Core {
     }
 
     #[cfg(test)]
-    fn configure_ledger(&self) {
+    pub(crate) fn configure_ledger(&self) {
         let delete_reserve = self.memory_limit.map_or(0, |limit| {
             Self::delete_reserve_for(self.memtable_budget, limit)
         });
