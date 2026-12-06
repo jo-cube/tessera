@@ -367,6 +367,15 @@ impl<'e> CompactionJob<'e> {
         Ok((output, charge))
     }
 
+    /// Admission class for this compaction's builds.
+    pub(super) fn build_class(&self) -> crate::ledger::BuildClass {
+        if self.options.reclaim {
+            crate::ledger::BuildClass::Reclaim
+        } else {
+            crate::ledger::BuildClass::Piece
+        }
+    }
+
     /// What building `inputs` reads, and its admitted workspace allowance.
     pub(super) fn build_spec(
         &self,
@@ -374,8 +383,13 @@ impl<'e> CompactionJob<'e> {
         workspace_allowance: usize,
         budget: Option<&Arc<crate::run::OutputBudget>>,
     ) -> (BuildSpec, resources::BuildCharge) {
-        let workspace_bytes = workspace_allowance.max(self.workspace_need(inputs));
-        let charge = self.engine.resources.build(workspace_bytes);
+        let workspace_bytes = workspace_allowance
+            .min(self.engine.resources.piece_bound())
+            .max(self.workspace_need(inputs));
+        let charge = self
+            .engine
+            .resources
+            .admit_build(self.build_class(), workspace_bytes);
         (self.spec(inputs, workspace_bytes, budget), charge)
     }
 
@@ -439,7 +453,7 @@ impl<'e> CompactionJob<'e> {
                 hook();
             }
         }
-        charge.resize(0);
+        charge.release_workspace();
     }
 
     /// Builds `spec` in pieces on the builder pool, up to `threads` at once,

@@ -1359,6 +1359,11 @@ mod tests {
         let limit = base_used + 4096;
         core.memory_limit = Some(limit);
         core.policy = CompactionPolicy::for_memory(Some(limit));
+        core.chunks.ledger().configure_background(
+            core.policy.max_workspace_bytes,
+            crate::run::workspace_estimate_for([], core.target_block_compressed),
+            Some(limit),
+        );
         let engine = Engine::start(core, &manual(), None, None).unwrap();
         let ks = engine.ks();
         let live_payload = vec![2u8; 8192];

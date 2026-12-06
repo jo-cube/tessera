@@ -42,9 +42,10 @@ struct Queue {
 }
 impl Queue {
     /// Admits the next piece if fewer than `workers` build, its request fits
-    /// beside those reserved, and `charge` charges its workspace, which it
-    /// does for a piece that would run alone. A piece above `capacity` or
-    /// the workspace bound runs alone.
+    /// beside those reserved, and `charge` admits its workspace through the
+    /// ledger. When nothing is running in this job, `charge` blocks until the
+    /// ledger admits it (progress rule); otherwise it is non-blocking so the
+    /// coordinator can collect and publish finished pieces.
     fn admit<C>(
         &mut self,
         capacity: usize,
@@ -56,8 +57,8 @@ impl Queue {
             return None;
         }
         let fits = next.request <= capacity - self.reserved.min(capacity) || self.reserved == 0;
-        let alone = self.running == 0;
-        let Some(charged) = fits.then(|| charge(next, alone)).flatten() else {
+        let blocking = self.running == 0;
+        let Some(charged) = fits.then(|| charge(next, blocking)).flatten() else {
             #[cfg(feature = "diagnostics")]
             {
                 self.pending[0].waited = true;
@@ -351,9 +352,16 @@ impl CompactionJob<'_> {
         let mut held: HashMap<usize, (Piece, resources::BuildCharge)> = HashMap::new();
         // Join running tasks before releasing their charges when unwinding.
         let batch = builders::Batch::new(&self.engine.builders, builders::Priority::Compaction);
+        let class = self.build_class();
         loop {
             let resources = &self.engine.resources;
-            let charge = |piece: &Piece, alone| resources.admit_build(piece.need, alone);
+            let charge = |piece: &Piece, blocking| {
+                if blocking {
+                    Some(resources.admit_build(class, piece.need))
+                } else {
+                    resources.try_admit_build(class, piece.need)
+                }
+            };
             while let Some((piece, charge)) = queue.admit(capacity, workers, charge) {
                 let budget = crate::run::OutputBudget::new(&resources.outputs, piece.request);
                 let spec = self.spec(&piece.inputs, piece.need, Some(&budget));

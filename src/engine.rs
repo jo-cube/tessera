@@ -776,6 +776,12 @@ impl Core {
             usize::MAX
         };
         let ledger = Arc::clone(chunks.ledger());
+        let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
+        ledger.configure_background(
+            policy.max_workspace_bytes,
+            flush_reserve,
+            options.memory_limit,
+        );
         let active_charge_step =
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
         Self {
@@ -833,7 +839,7 @@ impl Core {
                 .record_cache_bytes()
                 .map(|bytes| records::RecordCache::new(bytes, &ledger)),
             policy,
-            resources: resources::Progress::new(policy.max_workspace_bytes, ledger),
+            resources: resources::Progress::new(ledger),
             reclaim: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_worker: std::sync::atomic::AtomicBool::new(false),

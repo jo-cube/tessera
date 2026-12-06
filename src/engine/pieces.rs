@@ -39,7 +39,9 @@ impl<'e> CompactionJob<'e> {
     fn read_charge(&self, runs: &[SharedRun]) -> resources::BuildCharge {
         let largest = runs.iter().map(|run| run.largest_block).max().unwrap_or(0);
         let estimate = crate::run::ReadWorkspace::estimate(largest);
-        self.engine.resources.build(estimate)
+        self.engine
+            .resources
+            .admit_build(self.build_class(), estimate)
     }
 
     pub(super) fn execute(

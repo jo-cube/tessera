@@ -143,9 +143,11 @@ fn two_build_at_once(pieces: impl Fn(usize) -> bool + Send + Sync + 'static) -> 
 fn an_oversized_piece_runs_alone_while_smaller_pieces_build_together() {
     let options = piece_options(4, 1024);
     let raw_cap = crate::run::raw_block_cap(options.block_size);
-    // Each small piece reads a bottom run and a level-0 slice.
+    // Each small piece reads a bottom run and a level-0 slice; pieces leave
+    // one flush slice's workspace reserved out of the bound.
+    let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
     let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
-    let bound = small * 2 + small / 2;
+    let bound = flush_reserve + small * 2 + small / 2;
     let large = 4 << 20;
     assert!(crate::run::workspace_estimate_for([large], options.block_size) > bound);
     let (runs, keys_per_run) = (4, 500);

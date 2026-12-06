@@ -8,6 +8,7 @@
 //! checked-out slack) are not charges: the engine adds them when it reads
 //! the total, so that a write shares no cache line with other writers.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -45,7 +46,137 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
-/// Charged bytes per account, and the one wait for charges to be returned.
+/// Priority order for background build admission: lower discriminant wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BuildClass {
+    /// Frees writer memory; its first slice always has reserved room.
+    Flush = 0,
+    /// Compaction pieces reclaiming memory under pressure.
+    Reclaim = 1,
+    /// Ordinary compaction pieces.
+    Piece = 2,
+    /// Dictionary training, in its own single-slot lane outside the
+    /// parallelism bound.
+    Training = 3,
+}
+
+impl BuildClass {
+    const COUNT: usize = 4;
+}
+
+/// Queue and accounting for background build admission.
+#[derive(Debug)]
+struct Admission {
+    /// Engine-wide bound on parallel build workspace (`B`).
+    bound: usize,
+    /// Reserved room for one flush slice (`r_flush`), never taken by pieces.
+    flush_reserve: usize,
+    /// Optional engine memory limit (`L`), for the ledger ceiling check.
+    limit: Option<usize>,
+    /// Workspace currently charged to the parallelism lane (`Flush`, `Reclaim`, `Piece`).
+    parallel_charged: usize,
+    /// Whether a `Training` job currently holds the single training lane.
+    training_active: bool,
+    /// Next sequence number for FIFO ordering within each priority class.
+    next_ticket: u64,
+    /// Waiting blocking callers per class, in FIFO order.
+    waiters: [VecDeque<u64>; BuildClass::COUNT],
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            bound: usize::MAX,
+            flush_reserve: 0,
+            limit: None,
+            parallel_charged: 0,
+            training_active: false,
+            next_ticket: 0,
+            waiters: std::array::from_fn(|_| VecDeque::new()),
+        }
+    }
+}
+
+impl Admission {
+    fn can_admit(
+        &self,
+        class: BuildClass,
+        workspace: usize,
+        ticket: Option<u64>,
+        used: usize,
+    ) -> bool {
+        let rank = class as usize;
+        // No overtaking: any higher-priority waiter blocks lower classes.
+        if self.waiters[..rank].iter().any(|q| !q.is_empty()) {
+            return false;
+        }
+        // Same-class FIFO: non-blocking callers cannot overtake queued waiters;
+        // queued waiters run oldest-first.
+        match ticket {
+            None => {
+                if !self.waiters[rank].is_empty() {
+                    return false;
+                }
+            }
+            Some(t) => {
+                if self.waiters[rank].front() != Some(&t) {
+                    return false;
+                }
+            }
+        }
+        // Training has its own single-slot lane outside the parallelism bound.
+        if class == BuildClass::Training {
+            if self.training_active {
+                return false;
+            }
+            return self
+                .limit
+                .is_none_or(|limit| used.saturating_add(workspace) <= limit);
+        }
+        // Progress: when nothing else is charged in the parallelism lane, the
+        // oldest highest-priority waiter runs, however large.
+        if self.parallel_charged == 0 {
+            return true;
+        }
+        // Parallelism bound: pieces never take the last flush slice's room.
+        let cap = match class {
+            BuildClass::Flush => self.bound,
+            BuildClass::Reclaim | BuildClass::Piece => {
+                self.bound.saturating_sub(self.flush_reserve)
+            }
+            BuildClass::Training => unreachable!(),
+        };
+        if self.parallel_charged.saturating_add(workspace) > cap {
+            return false;
+        }
+        // Ledger ceiling: with a limit, stay within `L` when not alone.
+        self.limit
+            .is_none_or(|limit| used.saturating_add(workspace) <= limit)
+    }
+
+    fn claim(&mut self, class: BuildClass, workspace: usize) {
+        if class == BuildClass::Training {
+            self.training_active = true;
+        } else {
+            self.parallel_charged = self.parallel_charged.saturating_add(workspace);
+        }
+    }
+
+    fn release(&mut self, class: BuildClass, workspace: usize) {
+        if class == BuildClass::Training {
+            self.training_active = false;
+        } else {
+            self.parallel_charged = self.parallel_charged.saturating_sub(workspace);
+        }
+    }
+
+    fn has_waiters(&self) -> bool {
+        self.waiters.iter().any(|q| !q.is_empty())
+    }
+}
+
+/// Charged bytes per account, background admission, and the one wait for
+/// charges to be returned.
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
     held: [Held; Account::COUNT],
@@ -54,6 +185,7 @@ pub(crate) struct Ledger {
     waiting: AtomicUsize,
     room: Mutex<()>,
     freed: Condvar,
+    background: Mutex<Admission>,
 }
 
 impl Ledger {
@@ -71,26 +203,148 @@ impl Ledger {
         }
     }
 
-    /// Charges as [`Ledger::charge`] does if `account` stays within `bound`
-    /// with it; otherwise charges nothing.
-    pub(crate) fn charge_within(
-        self: &Arc<Self>,
-        account: Account,
-        bytes: usize,
+    /// Configures the engine-wide background admission parameters.
+    pub(crate) fn configure_background(
+        &self,
         bound: usize,
-    ) -> Option<Charge> {
-        self.held[account as usize]
-            .0
-            .fetch_update(SeqCst, SeqCst, |held| {
-                let next = held.saturating_add(bytes);
-                (next <= bound).then_some(next)
-            })
-            .ok()?;
-        Some(Charge {
-            ledger: Arc::clone(self),
-            account: AtomicUsize::new(account as usize),
-            bytes,
+        flush_reserve: usize,
+        limit: Option<usize>,
+    ) {
+        let mut admission = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.bound = bound;
+        admission.flush_reserve = flush_reserve;
+        admission.limit = limit;
+    }
+
+    /// The engine-wide bound on parallel build workspace (`B`).
+    pub(crate) fn workspace_bound(&self) -> usize {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bound
+    }
+
+    /// The parallelism bound available to compaction pieces (`B - r_flush`).
+    pub(crate) fn piece_bound(&self) -> usize {
+        let admission = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.bound.saturating_sub(admission.flush_reserve)
+    }
+
+    /// Workspace currently charged in the parallelism lane (`Flush`, `Reclaim`,
+    /// `Piece`), excluding training's separate lane.
+    #[cfg(test)]
+    pub(crate) fn parallel_workspace(&self) -> usize {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .parallel_charged
+    }
+
+    /// Number of threads currently queued in background admission for `class`.
+    #[cfg(test)]
+    pub(crate) fn background_waiters(&self, class: BuildClass) -> usize {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters[class as usize]
+            .len()
+    }
+
+    /// Admits a background build without waiting if the rules allow it now.
+    pub(crate) fn try_admit(
+        self: &Arc<Self>,
+        class: BuildClass,
+        workspace: usize,
+    ) -> Option<Admitted> {
+        let mut admission = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let used = self.totals().used();
+        if !admission.can_admit(class, workspace, None, used) {
+            return None;
+        }
+        admission.claim(class, workspace);
+        let charge = self.charge(Account::BuildWorkspace, workspace);
+        drop(admission);
+        Some(Admitted {
+            charge,
+            class,
+            workspace,
+            released: false,
         })
+    }
+
+    /// Admits a background build, waiting on `freed` until the rules allow it.
+    pub(crate) fn admit(self: &Arc<Self>, class: BuildClass, workspace: usize) -> Admitted {
+        let ticket = {
+            let mut admission = self
+                .background
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let used = self.totals().used();
+            if admission.can_admit(class, workspace, None, used) {
+                admission.claim(class, workspace);
+                let charge = self.charge(Account::BuildWorkspace, workspace);
+                return Admitted {
+                    charge,
+                    class,
+                    workspace,
+                    released: false,
+                };
+            }
+            let ticket = admission.next_ticket;
+            admission.next_ticket = ticket.wrapping_add(1);
+            admission.waiters[class as usize].push_back(ticket);
+            ticket
+        };
+        let mut guard = WaiterGuard {
+            ledger: self,
+            class,
+            ticket,
+            active: true,
+        };
+        let mut admitted = None;
+        let mut more_waiters = false;
+        while admitted.is_none() {
+            self.wait(
+                |ledger| {
+                    let mut admission = ledger
+                        .background
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let used = ledger.totals().used();
+                    if !admission.can_admit(class, workspace, Some(ticket), used) {
+                        return false;
+                    }
+                    let popped = admission.waiters[class as usize].pop_front();
+                    debug_assert_eq!(popped, Some(ticket));
+                    admission.claim(class, workspace);
+                    let charge = self.charge(Account::BuildWorkspace, workspace);
+                    more_waiters = admission.has_waiters();
+                    admitted = Some(Admitted {
+                        charge,
+                        class,
+                        workspace,
+                        released: false,
+                    });
+                    true
+                },
+                None,
+                || (),
+            );
+        }
+        guard.active = false;
+        if more_waiters {
+            self.notify();
+        }
+        admitted.expect("admitted")
     }
 
     /// The bytes charged to `account`.
@@ -231,6 +485,81 @@ impl Drop for Charge {
     }
 }
 
+/// Removes a queued background waiter if it unwinds before admission.
+struct WaiterGuard<'a> {
+    ledger: &'a Ledger,
+    class: BuildClass,
+    ticket: u64,
+    active: bool,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut admission = self
+                .ledger
+                .background
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = admission.waiters[self.class as usize]
+                .iter()
+                .position(|&t| t == self.ticket)
+            {
+                admission.waiters[self.class as usize].remove(pos);
+            }
+            drop(admission);
+            self.ledger.notify();
+        }
+    }
+}
+
+/// An admitted background build's workspace charge, returned on drop or
+/// [`Admitted::release_workspace`].
+#[derive(Debug)]
+pub(crate) struct Admitted {
+    charge: Charge,
+    class: BuildClass,
+    workspace: usize,
+    released: bool,
+}
+
+impl Admitted {
+    /// Releases the admitted workspace before the guard drops (for example,
+    /// between encoding and publication) and wakes waiting builds or writers.
+    pub(crate) fn release_workspace(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut admission = self
+                .charge
+                .ledger
+                .background
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            admission.release(self.class, self.workspace);
+        }
+        self.charge.resize(0);
+        self.charge.ledger.notify();
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let mut admission = self
+                .charge
+                .ledger
+                .background
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            admission.release(self.class, self.workspace);
+        }
+    }
+}
+
 impl fmt::Debug for Charge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Charge")
@@ -263,19 +592,51 @@ mod tests {
     }
 
     #[test]
-    fn a_bounded_charge_is_refused_past_its_bound() {
+    fn pieces_reserve_one_flush_slice_and_training_uses_its_own_lane() {
         let ledger = Ledger::new();
-        let first = ledger.charge_within(Account::BuildWorkspace, 60, 100);
-        assert!(first.is_some());
-        assert!(
-            ledger
-                .charge_within(Account::BuildWorkspace, 41, 100)
-                .is_none()
-        );
-        assert_eq!(ledger.held(Account::BuildWorkspace), 60);
-        let second = ledger.charge_within(Account::BuildWorkspace, 40, 100);
-        assert_eq!(ledger.held(Account::BuildWorkspace), 100);
-        drop((first, second));
+        ledger.configure_background(100, 20, None);
+        // Pieces can fill up to `bound - flush_reserve = 80`.
+        let p1 = ledger.try_admit(BuildClass::Piece, 50).unwrap();
+        assert!(ledger.try_admit(BuildClass::Piece, 31).is_none());
+        let p2 = ledger.try_admit(BuildClass::Piece, 30).unwrap();
+        assert_eq!(ledger.parallel_workspace(), 80);
+        // A flush's first slice fits in the reserved 20; a second slice does not.
+        let f1 = ledger.try_admit(BuildClass::Flush, 20).unwrap();
+        assert!(ledger.try_admit(BuildClass::Flush, 20).is_none());
+        assert_eq!(ledger.parallel_workspace(), 100);
+        // Training uses its own single-slot lane outside `bound`.
+        let t1 = ledger.try_admit(BuildClass::Training, 240).unwrap();
+        assert!(ledger.try_admit(BuildClass::Training, 10).is_none());
+        assert_eq!(ledger.parallel_workspace(), 100);
+        assert_eq!(ledger.held(Account::BuildWorkspace), 340);
+        drop((p1, p2, f1, t1));
+        assert_eq!(ledger.parallel_workspace(), 0);
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[test]
+    fn progress_admits_oversized_alone_and_waiting_flush_blocks_lower_classes() {
+        let ledger = Ledger::new();
+        ledger.configure_background(100, 20, Some(120));
+        // An oversized piece runs alone via the progress rule.
+        let big = ledger.try_admit(BuildClass::Piece, 150).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiter = Arc::clone(&ledger);
+            scope.spawn(move || {
+                let flush = waiter.admit(BuildClass::Flush, 20);
+                done_tx.send(waiter.parallel_workspace()).unwrap();
+                drop(flush);
+            });
+            crate::test_support::wait_until(|| ledger.background_waiters(BuildClass::Flush) == 1);
+            // While a flush waits, neither pieces nor training may overtake it.
+            assert!(ledger.try_admit(BuildClass::Piece, 10).is_none());
+            assert!(ledger.try_admit(BuildClass::Reclaim, 10).is_none());
+            assert!(ledger.try_admit(BuildClass::Training, 10).is_none());
+            drop(big);
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(20));
+        });
+        assert_eq!(ledger.parallel_workspace(), 0);
         assert_eq!(ledger.used(), 0);
     }
 

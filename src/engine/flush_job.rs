@@ -55,12 +55,7 @@ impl<'e> FlushJob<'e> {
             (input / min_slice.max(1)).clamp(1, MAX_FLUSH_SLICES)
         };
         let splits = split_keys(&cohort, slices.max(1));
-        // Slices build at once only within the workspace bound. A flush is
-        // not held back by other builds' charges, which wait for it instead.
         let workspace = crate::run::workspace_estimate_for([], engine.target_block_compressed);
-        let room = engine.resources.workspace_bound() / workspace.max(1);
-        let workers = room.clamp(1, (splits.len() + 1).min(engine.background_threads));
-        let mut charge = engine.resources.build(workspace * workers);
         let target = (
             engine.target_run_len,
             engine.encoding,
@@ -76,15 +71,49 @@ impl<'e> FlushJob<'e> {
             hook: engine.before_flush_slice.lock().unwrap().clone(),
         });
         let parts = if slices.splits.is_empty() {
+            let _admitted = engine
+                .resources
+                .admit_build(crate::ledger::BuildClass::Flush, workspace);
             vec![slices.build(0)]
         } else {
-            let tasks = (0..=slices.splits.len()).map(|at| {
-                let slices = Arc::clone(&slices);
-                move || slices.build(at)
-            });
-            engine
-                .builders
-                .run_all(builders::Priority::Flush, workers, tasks)
+            let total = slices.splits.len() + 1;
+            let max_workers = total.min(engine.background_threads).max(1);
+            let batch = builders::Batch::new(&engine.builders, builders::Priority::Flush);
+            let mut out: Vec<Option<Vec<SpaceRuns>>> = (0..total).map(|_| None).collect();
+            let mut next = 0;
+            let mut running = 0;
+            while next < total || running > 0 {
+                while next < total && running < max_workers {
+                    let admitted = if running == 0 {
+                        Some(
+                            engine
+                                .resources
+                                .admit_build(crate::ledger::BuildClass::Flush, workspace),
+                        )
+                    } else {
+                        engine
+                            .resources
+                            .try_admit_build(crate::ledger::BuildClass::Flush, workspace)
+                    };
+                    let Some(admitted) = admitted else {
+                        break;
+                    };
+                    let at = next;
+                    next += 1;
+                    running += 1;
+                    let slices = Arc::clone(&slices);
+                    batch.submit(move || {
+                        let _admitted = admitted;
+                        (at, slices.build(at))
+                    });
+                }
+                let (at, part) = batch.next().expect("a slice in flight");
+                running -= 1;
+                out[at] = Some(part);
+            }
+            out.into_iter()
+                .map(|part| part.expect("built slice"))
+                .collect()
         };
         let mut built: Vec<_> = self.spaces.iter().map(|_| SpaceRuns::default()).collect();
         for (space, part) in parts.into_iter().flat_map(|part| (0..part.len()).zip(part)) {
@@ -100,12 +129,7 @@ impl<'e> FlushJob<'e> {
             .collect();
         #[cfg(feature = "diagnostics")]
         diagnostics::observe("flush_after_build", engine.stats());
-        charge.resize(0);
-        BuiltFlush {
-            job: self,
-            spaces,
-            charge,
-        }
+        BuiltFlush { job: self, spaces }
     }
 }
 
@@ -196,7 +220,6 @@ impl fmt::Debug for FlushJob<'_> {
 
 /// A flush with its runs built but not visible to anyone.
 pub(super) struct BuiltFlush<'e> {
-    charge: resources::BuildCharge,
     job: FlushJob<'e>,
     /// Each keyspace with records in the tables, and its runs.
     pub(super) spaces: Vec<(u32, crate::memtable::SpaceRuns)>,
@@ -239,11 +262,7 @@ impl<'e> BuiltFlush<'e> {
         notify_compaction: bool,
         keep: bool,
     ) -> (FlushReport, Vec<Kept>, LockGuard<MutexGuard<'e, ()>>) {
-        let Self {
-            job,
-            spaces,
-            charge,
-        } = self;
+        let Self { job, spaces } = self;
         let FlushJob {
             engine,
             _serial,
@@ -330,7 +349,6 @@ impl<'e> BuiltFlush<'e> {
                 );
             }
         }
-        drop(charge);
         if notify_compaction {
             // Requested under the lock so a reader who sees the run also sees
             // the compaction request.

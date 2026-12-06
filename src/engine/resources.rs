@@ -3,7 +3,7 @@
 //! Maintenance can finish above the budget so it can reclaim writer space.
 
 use super::*;
-use crate::ledger::{Account, Charge, Ledger};
+use crate::ledger::{Account, Admitted, BuildClass, Ledger};
 use std::sync::atomic::Ordering;
 
 /// Aligned so that waits and background builds, which write it, share no
@@ -11,12 +11,8 @@ use std::sync::atomic::Ordering;
 #[derive(Default)]
 #[repr(align(128))]
 pub(super) struct Progress {
-    /// The engine's ledger, which build workspace is charged to.
+    /// The engine's ledger, which build workspace is admitted and charged to.
     ledger: Arc<Ledger>,
-    /// The engine-wide bound on charged build workspace, which compaction
-    /// pieces are admitted against ([`Progress::admit_build`]) and flushes
-    /// size their concurrency by.
-    workspace_bound: usize,
     pub(super) outputs: Arc<crate::run::OutputCounters>,
     #[cfg(feature = "diagnostics")]
     pub(super) writer_wait_ns: std::sync::atomic::AtomicU64,
@@ -154,45 +150,47 @@ impl Progress {
         self.ledger.notify();
     }
 
-    pub(super) fn new(workspace_bound: usize, ledger: Arc<Ledger>) -> Self {
+    pub(super) fn new(ledger: Arc<Ledger>) -> Self {
         Self {
-            workspace_bound,
             ledger,
             ..Self::default()
         }
     }
 
     pub(super) fn workspace_bound(&self) -> usize {
-        self.workspace_bound
+        self.ledger.workspace_bound()
     }
 
-    pub(super) fn build(&self, workspace: usize) -> BuildCharge {
-        let workspace = self.ledger.charge(Account::BuildWorkspace, workspace);
-        self.charged(workspace)
+    pub(super) fn piece_bound(&self) -> usize {
+        self.ledger.piece_bound()
     }
 
-    /// Admits workspace within the engine-wide bound, or lets an oversized
-    /// job run alone so it can always make progress.
-    pub(super) fn admit_build(&self, workspace: usize, alone: bool) -> Option<BuildCharge> {
-        let workspace = if alone {
-            self.ledger.charge(Account::BuildWorkspace, workspace)
-        } else {
-            self.ledger
-                .charge_within(Account::BuildWorkspace, workspace, self.workspace_bound)?
-        };
-        Some(self.charged(workspace))
+    /// Admits a background build, waiting on the ledger until the rules allow it.
+    pub(super) fn admit_build(&self, class: BuildClass, workspace: usize) -> BuildCharge {
+        let admitted = self.ledger.admit(class, workspace);
+        self.recorded(admitted)
     }
 
-    fn charged(&self, workspace: Charge) -> BuildCharge {
+    /// Admits a background build without waiting if the rules allow it now.
+    pub(super) fn try_admit_build(
+        &self,
+        class: BuildClass,
+        workspace: usize,
+    ) -> Option<BuildCharge> {
+        let admitted = self.ledger.try_admit(class, workspace)?;
+        Some(self.recorded(admitted))
+    }
+
+    fn recorded(&self, admitted: Admitted) -> BuildCharge {
         #[cfg(test)]
         self.peak_workspace
-            .fetch_max(self.ledger.held(Account::BuildWorkspace), Ordering::Relaxed);
-        workspace
+            .fetch_max(self.ledger.parallel_workspace(), Ordering::Relaxed);
+        admitted
     }
 }
 
-/// A build's admitted workspace, returned when it ends.
-pub(super) type BuildCharge = Charge;
+/// An admitted background build's workspace, returned when it ends.
+pub(super) type BuildCharge = Admitted;
 
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Default)]
@@ -491,8 +489,8 @@ mod tests {
     #[test]
     fn workspace_allowances_saturate() {
         let progress = Progress::default();
-        let large = progress.build(usize::MAX);
-        let small = progress.build(1);
+        let large = progress.ledger.charge(Account::BuildWorkspace, usize::MAX);
+        let small = progress.ledger.charge(Account::BuildWorkspace, 1);
         assert_eq!(estimates(&progress), (0, usize::MAX));
         drop(large);
         assert_eq!(estimates(&progress), (0, 0));
@@ -503,8 +501,8 @@ mod tests {
     #[test]
     fn workspace_resize_saturates_after_saturated_build() {
         let progress = Progress::default();
-        let large = progress.build(usize::MAX);
-        let mut small = progress.build(1);
+        let large = progress.ledger.charge(Account::BuildWorkspace, usize::MAX);
+        let mut small = progress.ledger.charge(Account::BuildWorkspace, 1);
         drop(large);
         small.resize(0);
         assert_eq!(estimates(&progress), (0, 0));
@@ -528,6 +526,11 @@ mod tests {
     fn start(mut core: Core, limit: usize) -> Engine {
         core.memory_limit = Some(limit);
         core.policy = CompactionPolicy::for_memory(Some(limit));
+        core.chunks.ledger().configure_background(
+            core.policy.max_workspace_bytes,
+            crate::run::workspace_estimate_for([], core.target_block_compressed),
+            Some(limit),
+        );
         Engine::start(core, &Options::default(), None, None).unwrap()
     }
 
@@ -826,7 +829,7 @@ mod tests {
         assert_eq!(stats.snapshot_bytes, 0);
         let before = stats.used;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _charge = core.resources.build(2048);
+            let _charge = core.resources.admit_build(BuildClass::Piece, 2048);
             assert_eq!(core.stats().used, before + 2048);
             panic!("abandoned build");
         }));
