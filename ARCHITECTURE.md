@@ -216,8 +216,9 @@ from sorted records with bounded raw buffering.
   gain allows retraining. After a rejection with no active dictionary, stored
   data must double or its observed ratio must change by 20% before retrying;
   an unchanged keyspace does not train again solely because bytes were encoded.
-  The same byte window separates attempts, including rejections. Recovery
-  establishes a fresh observation baseline.
+  The same byte window separates attempts, including rejections. Its baseline
+  is captured when training is claimed, so encodes completed during training
+  count toward the next window. Recovery establishes a fresh observation baseline.
   Bytes and owned prepared compression/decompression tables are charged once
   through a shared ledger, including retired dictionaries held by snapshots.
   Safe owned Zstd constructors retain internal content copies. Raw-literal

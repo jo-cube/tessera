@@ -167,6 +167,66 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
 }
 
 #[test]
+fn encodes_during_training_count_toward_the_next_window() {
+    use std::sync::mpsc::sync_channel;
+
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("data").unwrap();
+    fill(&engine, &space, 1, false);
+    let context = context_of(&engine, &space);
+    let claimed = context.observation();
+    let (entered, ready) = sync_channel(0);
+    let (release, resume) = sync_channel(0);
+    let resume = Mutex::new(resume);
+    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        resume.lock().unwrap().recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| engine.core.train_dictionary().unwrap());
+        ready.recv().unwrap();
+        // Grow the stored data and complete a full byte window while the
+        // trainer holds the immutable sample from before these encodes.
+        let window = super::WINDOW_MIN.max(super::WINDOW_MULTIPLE * MAX_DICTIONARY as u64);
+        let mut seed = 2;
+        while context.observation().raw - claimed.raw < window {
+            fill(&engine, &space, seed, true);
+            seed += 1;
+        }
+        release.send(()).unwrap();
+        assert!(task.join().unwrap());
+    });
+    *engine.core.before_dictionary.lock().unwrap() = None;
+    assert!(
+        context.active().is_some(),
+        "the held sample must be adopted"
+    );
+    {
+        let state = context.state.lock().unwrap();
+        assert!(!state.training);
+        assert_eq!(state.last_attempt, claimed.raw);
+        assert_eq!(
+            (
+                state.previous.raw,
+                state.previous.stored,
+                state.previous.probe,
+                state.previous.probe_current,
+            ),
+            (
+                claimed.raw,
+                claimed.stored,
+                claimed.probe,
+                claimed.probe_current
+            ),
+        );
+    }
+    assert!(
+        engine.core.claim_training().is_some(),
+        "encodes completed during training must make the next attempt eligible"
+    );
+}
+
+#[test]
 fn recovery_rejects_dictionary_file_corruption() {
     let scratch = Scratch::new("dictionary-corruption");
     let engine = Engine::in_memory(manual()).unwrap();

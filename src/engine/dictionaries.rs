@@ -123,6 +123,8 @@ impl Core {
                 .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
             state.training = true;
             state.attempted = true;
+            // Keep the baseline at claim time so encodes completed during
+            // training count toward the next observation and retry window.
             state.last_attempt = observed.raw;
             state.last_stored = space.run_bytes;
             state.target = target;
@@ -300,8 +302,6 @@ impl Core {
             state.base_ratio = none / raw.max(1) as f64;
             state.base_gain = 0.0;
         }
-        state.previous = job.context.observation();
-        state.last_attempt = state.previous.raw;
         Ok(())
     }
 }
