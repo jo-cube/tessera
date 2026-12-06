@@ -351,6 +351,10 @@ pub fn run(path: &str, replay: Replay<'_>, builders: usize, compression: Compres
     }
 }
 
+/// One replayed case: its label, readers, gets so far and the block cache's
+/// hits and misses when it started.
+type Case<'e> = (String, Vec<tessera::Reader<'e>>, u64, (u64, u64));
+
 fn replay_kids(engine: &Engine, spaces: &[tessera::Keyspace], path: &str) {
     let mut keys = Vec::new();
     for (ks, space) in spaces.iter().enumerate() {
@@ -361,12 +365,12 @@ fn replay_kids(engine: &Engine, spaces: &[tessera::Keyspace], path: &str) {
         }
     }
     println!("kids_keys,{}", keys.len());
-    let mut case: Option<(String, Vec<tessera::Reader<'_>>, u64, (u64, u64))> = None;
+    let mut case: Option<Case<'_>> = None;
     let lookups = || {
         let stats = engine.stats();
         (stats.block_cache_hits, stats.block_cache_misses)
     };
-    let finish = |case: Option<(String, Vec<tessera::Reader<'_>>, u64, (u64, u64))>| {
+    let finish = |case: Option<Case<'_>>| {
         let Some((label, readers, gets, (hits, misses))) = case else {
             return;
         };
