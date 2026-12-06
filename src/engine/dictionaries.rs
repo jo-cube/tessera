@@ -118,12 +118,9 @@ impl Core {
             if !growth && !drift && !changed {
                 continue;
             }
-            let Some(charge) = self
+            let charge = self
                 .resources
-                .try_admit_build(crate::ledger::BuildClass::Training, allowance)
-            else {
-                return None;
-            };
+                .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
             state.training = true;
             state.attempted = true;
             state.last_attempt = observed.raw;
