@@ -315,11 +315,10 @@ from sorted records with bounded raw buffering.
 
 `memory_limit` is an admission budget, not an allocation hook; see
 [Memory and admission](docs/guide.md#memory-and-admission) for the components
-summed in `Stats::memory_used` and the 90%/100% thresholds. Shared sources
-count once. Admission checks usage before a write, so one
-write or ingested batch can exceed the limit by its own size. Maintenance
-(flushes, compaction, checkpoints) is never refused so reclamation always makes
-progress.
+summed in `Stats::memory_used`, the writer ceiling and delete reserve, the
+`Open`/`Full`/`Refused` states, training headroom and the overshoot bound.
+Shared sources count once. Maintenance (flushes, compaction, checkpoints) is
+never refused so reclamation always makes progress.
 
 Builders charge emitted frame bytes and output metadata as they grow. Finishing
 hands the charge to the immutable run backing; retirement moves it to the

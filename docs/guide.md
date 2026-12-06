@@ -203,16 +203,39 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 - shared dictionary bytes and prepared tables, including retired dictionaries
   retained by snapshots, and in-flight training workspace.
 
-**Admission thresholds:**
+**Admission shares and states:**
 
-- Below 90% of `memory_limit`: writers proceed.
-- 90%–100%: writers evict record-cache entries worth the excess, request
-  compaction and wait briefly (2 ms) for publication.
-- At 100%: writers trim the pool reserve, flush active/frozen memtables, wait
-  for published flushes to release their tables and for in-flight builds, then
-  ask compaction to reclaim. A write fails with
-  `ErrorKind::MemoryLimit` only when live data and held snapshots leave nothing
-  reclaimable.
+When `memory_limit` (`L`) is set, the budget is split into three shares:
+
+- **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
+  parallel build workspace.
+- **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
+  and used only above the writer ceiling.
+- **Writer ceiling (`W`):** `L − B − D`.
+
+Admission evaluates three states from ledger totals at grant time:
+
+- **Open (`used < W`):** writers proceed without waiting on memory.
+- **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
+  record-cache entries above the ceiling, trim the pool reserve, wait for any
+  pending flush or in-flight build, rotate active memtables, or request
+  reclaiming compaction) and wait on the ledger until memory is freed. A
+  delete (or a batch whose entries are all deletes) targeting keyspaces that
+  hold data may spend the delete reserve while `used < W + D`; a delete in an
+  empty keyspace at the ceiling is not eligible for the reserve.
+- **Refused:** `Full` with no frozen cohort, no in-flight build, and nothing
+  reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
+  without consuming a sequence number.
+
+Optional dictionary training sizes its sample below `W − W / 10`, leaving 10%
+of the writer ceiling as headroom so training does not push writers into `Full`
+on its own.
+
+Admitted memory can exceed `W` (or `W + D` with deletes) by up to one 64 KiB
+credit step per active partition (or a single larger record up to
+`memtable_size`), plus up to one 1 MiB chunk per partition when an empty pool
+reserve checks out a fresh chunk, plus `B` for background builds.
+
 - Reads, snapshots, checkpoints and background maintenance never wait on the
   budget.
 - Regardless of `memory_limit`, writers wait while 2 frozen cohorts await flush
