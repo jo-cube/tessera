@@ -953,6 +953,100 @@ mod tests {
         );
     }
 
+    /// Writers, background builds and deletes keep the total charge within
+    /// `memory_limit`, apart from the free pool reserve, build charge above
+    /// the background share, one credit step per partition and one fresh
+    /// pool chunk per partition and per build. First a held flush keeps its
+    /// build charged while puts fill the writer ceiling and deletes the
+    /// reserve above it; then writers and a deleter race with background
+    /// flushes and compactions. Compressible values keep build output small,
+    /// so it fits beside the workspace in `B`.
+    #[test]
+    fn total_charge_stays_within_limit_with_writers_builds_and_deletes() {
+        let limit = 128 << 20;
+        let threads = 1;
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(limit),
+            memtable_size: 64 << 20,
+            compression: Compression::Zstd,
+            partitions: Some(2),
+            background_threads: threads,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("total").unwrap();
+        const KEYS: u32 = 16 << 10;
+        let ledger = engine.core.chunks.ledger();
+        let (writer_ceiling, reserve) = ledger.writer_limits();
+        let parts = engine.core.partitions.len();
+        // Builds take output chunks too: one per builder and one for the flush.
+        let bound = parts * crate::memtable::credit::STEP
+            + (parts + threads + 1) * crate::chunk::CHUNK_BYTES;
+        assert!(bound + (1 << 20) < reserve);
+        ledger.take_peak();
+
+        // Hold the first flush slice after its build is admitted.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(Some((entered_tx, release_rx)));
+        *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |_| {
+            if let Some((entered, release)) = gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            Box::new(())
+        }));
+        let mut i = 0u32;
+        while entered_rx.try_recv().is_err() {
+            ks.put(&(i % KEYS).to_be_bytes(), &[(i % 251) as u8; 1024])
+                .unwrap();
+            i += 1;
+        }
+        assert!(ledger.held(Account::BuildWorkspace) > 0);
+        // Puts stop short of `W` and deletes short of `W + D`, so neither waits.
+        while ledger.used() + (1 << 20) < writer_ceiling {
+            ks.put(&(i % KEYS).to_be_bytes(), &[(i % 251) as u8; 1024])
+                .unwrap();
+            i += 1;
+        }
+        while ledger.used() + (256 << 10) < writer_ceiling + reserve {
+            ks.delete(&(i % KEYS).to_be_bytes()).unwrap();
+            i += 1;
+        }
+        release_tx.send(()).unwrap();
+
+        let flushes_before = engine.engine_stats().flushes;
+        let compactions_before = engine.background_status().unwrap().compactions;
+        let barrier = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for t in 0..2u32 {
+                let (ks, barrier) = (&ks, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..160_000u32 {
+                        let key = (i.wrapping_mul(2654435761).wrapping_add(t) % KEYS).to_be_bytes();
+                        ks.put(&key, &[(i % 251) as u8; 1024]).unwrap();
+                    }
+                });
+            }
+            let (ks, barrier) = (&ks, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..80_000u32 {
+                    let key = (i.wrapping_mul(40503) % KEYS).to_be_bytes();
+                    ks.delete(&key).unwrap();
+                }
+            });
+        });
+        let peak = ledger.take_peak();
+        assert!(engine.engine_stats().flushes > flushes_before);
+        assert!(engine.background_status().unwrap().compactions > compactions_before);
+        assert!(
+            peak <= limit + bound,
+            "charge within shares {peak} exceeded memory_limit {limit} + {bound}"
+        );
+    }
+
     #[test]
     fn training_room_leaves_writers_ten_percent_headroom() {
         let engine = Engine::in_memory(Options {
@@ -981,23 +1075,21 @@ mod tests {
         assert!(engine.engine_stats().run_bytes >= crate::run::MIN_STORED);
 
         let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
-        let bound = engine.core.resources.workspace_bound();
-        let headroom = bound.max(writer_ceiling / 10);
         let training_ceiling = engine.core.chunks.ledger().training_ceiling().unwrap();
-        assert_eq!(training_ceiling, writer_ceiling - headroom);
+        assert_eq!(training_ceiling, writer_ceiling - writer_ceiling / 10);
 
         // With usage just below `training_ceiling`, training is deferred even
-        // though plenty of room remains below `W`.
+        // though plenty of room remains below `L - B`.
         let tight_pin = training_ceiling.saturating_sub(engine.core.usage_all().used) - (1 << 20);
         let pin = engine.core.chunks.ledger().charge(Account::Runs, tight_pin);
         assert!(
             engine.core.claim_training().is_none(),
-            "training must defer when room below training ceiling is too small"
+            "training must defer when room below W - W/10 is too small"
         );
         drop(pin);
 
         // With room for a shrunk sample below `training_ceiling`, training
-        // claims and leaves at least `max(B, W / 10)` headroom below `W`.
+        // claims and leaves at least W / 10 of headroom below `W`.
         let room_target = 20 << 20;
         let partial_pin =
             training_ceiling.saturating_sub(engine.core.usage_all().used) - room_target;
@@ -1009,15 +1101,15 @@ mod tests {
         let job = engine
             .core
             .claim_training()
-            .expect("training should fit in 20 MiB below training ceiling");
+            .expect("training should fit in 6 MiB below training ceiling");
         let used_during = engine.core.usage_all().used;
         assert!(
             used_during <= training_ceiling,
             "training pushed used ({used_during}) above training ceiling ({training_ceiling})"
         );
         assert!(
-            writer_ceiling.saturating_sub(used_during) >= headroom,
-            "training left less than max(B, W/10) headroom below W"
+            writer_ceiling.saturating_sub(used_during) >= writer_ceiling / 10,
+            "training left less than W/10 headroom below W"
         );
         drop(job);
     }
@@ -1733,9 +1825,18 @@ mod tests {
         let core = fixture(3);
         core.put(b"tiny", b"1").unwrap();
         core.chunks.trim();
-        let limit = core.usage_all().used - 1024;
+        // Choose `limit` so the writer ceiling `W = limit - B - D` sits 1 KiB
+        // below current usage, so reclaiming the two stale 4 KiB runs drops
+        // usage below `W` without rotating the tiny active table.
+        let used = core.usage_all().used;
+        let limit = (used - 1024) * 8 / 7 + (core.memtable_budget / 8) * 8 / 7;
         let rotations_before = core.cohorts.current_epoch();
         let engine = start(core, limit);
+        let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
+        assert!(
+            used > writer_ceiling && used - writer_ceiling < 4096,
+            "used {used}, writer_ceiling {writer_ceiling}"
+        );
         engine.ks().put(b"after", b"2").unwrap();
         assert_eq!(
             engine.core.cohorts.current_epoch(),

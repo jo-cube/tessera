@@ -87,7 +87,10 @@ impl fmt::Display for UpdateError {
         match self {
             Self::Rejected(error) => error.fmt(f),
             Self::MemoryLimit { used, limit } => {
-                write!(f, "memory use {used} bytes reached the limit of {limit}")
+                write!(
+                    f,
+                    "memory use {used} bytes left no room for writes under the limit of {limit}"
+                )
             }
             Self::KeyspaceDropped => f.write_str("the keyspace was dropped"),
             Self::Keyspaces => write!(
