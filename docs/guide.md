@@ -327,8 +327,12 @@ and snapshot gets. Multi-gets and scans do not use it.
   during frequent flushes and compactions. It holds whole raw blocks (up to
   64 × `block_size`, plus one oversized record), so for hot keys scattered
   with no locality it spends far more memory per hit than the record cache,
-  and can cost more than it saves. It does nothing for
-  `Compression::Uncompressed`, whose values are read in place.
+  and can cost more than it saves. In cold uniform trials over working sets
+  tens of times larger than the cache, median latency ranged from about 3%
+  faster to 4% slower with it enabled, with no clear benefit or penalty.
+  Leave it off for that pattern unless your own measurements show a gain.
+  It does nothing for `Compression::Uncompressed`, whose values are read in
+  place.
 - **Accounting:** each block charges its length plus `Arc` header rounded up
   to 512 bytes, plus 128 bytes for its slot, membership flag and map entry; each shard also keeps
   8 bytes per 4 KiB of capacity to remember first requests. A shard's charge
