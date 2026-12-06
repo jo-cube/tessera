@@ -773,6 +773,7 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
             record_cache_size: [0, 4 << 10, 1 << 20][rng.below(3)],
             memory_limit: None,
             partitions: None,
+            block_cache_size: [0, 64 << 10, 1 << 20][rng.below(3)],
         })
         .unwrap();
         let mut model = Model::new();

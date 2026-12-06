@@ -52,8 +52,8 @@ fn equivalent(
             candidates(&rebuilt, &key)
         );
         assert_eq!(
-            owned(latest_from(space.directory.lookup(), &key, workspace)),
-            owned(latest_from(rebuilt.lookup(), &key, flat))
+            owned(latest_from(space.directory.lookup(), &key, workspace, None)),
+            owned(latest_from(rebuilt.lookup(), &key, flat, None))
         );
     }
     for prefix in PREFIXES {
@@ -192,7 +192,7 @@ fn shared_groups_report_real_conflicts_and_required_corruption() {
     let levels = Levels::recovered(&[(1, 0, left), (2, 0, right)], 2, 10);
     let directory = RunDirectory::from_levels(&levels);
     let mut workspace = LogicalWorkspace::new();
-    let expected = owned(latest_from(directory.lookup(), b"b", &mut workspace)).unwrap_err();
+    let expected = owned(latest_from(directory.lookup(), b"b", &mut workspace, None)).unwrap_err();
     let ReadError::ConflictingCopies(conflict) = &expected else {
         panic!("{expected:?}");
     };
@@ -215,7 +215,7 @@ fn shared_groups_report_real_conflicts_and_required_corruption() {
     assert_ne!(va, vb);
     for _ in 0..3 {
         assert_eq!(
-            owned(latest_from(directory.lookup(), b"b", &mut workspace)),
+            owned(latest_from(directory.lookup(), b"b", &mut workspace, None)),
             Err(expected.clone())
         );
     }
@@ -231,11 +231,11 @@ fn shared_groups_report_real_conflicts_and_required_corruption() {
     let directory = RunDirectory::from_levels(&levels);
     let rebuilt = RunDirectory::build(&[early, damaged]);
     assert!(matches!(
-        owned(latest_from(rebuilt.lookup(), b"z", &mut workspace)),
+        owned(latest_from(rebuilt.lookup(), b"z", &mut workspace, None)),
         Err(ReadError::Corrupt(_))
     ));
     assert!(matches!(
-        owned(latest_from(directory.lookup(), b"z", &mut workspace)),
+        owned(latest_from(directory.lookup(), b"z", &mut workspace, None)),
         Err(ReadError::Corrupt(_))
     ));
     assert_eq!(
@@ -644,12 +644,18 @@ fn large_flush_catalogs_keep_weighted_ranks_and_snapshot_pages() {
     for run in removed {
         let key = run.run.key_range().unwrap().min;
         assert!(
-            owned(latest_from(snapshot.lookup(), key, &mut workspace))
+            owned(latest_from(snapshot.lookup(), key, &mut workspace, None))
                 .unwrap()
                 .is_some()
         );
         assert_eq!(
-            owned(latest_from(space.directory.lookup(), key, &mut workspace)).unwrap(),
+            owned(latest_from(
+                space.directory.lookup(),
+                key,
+                &mut workspace,
+                None
+            ))
+            .unwrap(),
             None
         );
     }

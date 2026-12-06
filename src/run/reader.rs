@@ -11,6 +11,7 @@ use crate::block::{
     common_prefix_len,
 };
 
+use super::cache::{BlockCache, Probe};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
@@ -1146,58 +1147,46 @@ pub(crate) struct LookupWorkspace {
     crc_bytes: u64,
 }
 
-/// Decoded bytes borrowed by a point lookup. Shared bytes are immutable and
-/// are released before decoding into the slot again or returning it idle.
-enum DecodeSlot {
-    Owned(Vec<u8>),
-    #[cfg(test)]
-    Shared(Arc<Vec<u8>>),
-}
-
-impl Default for DecodeSlot {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
+/// Decoded bytes borrowed by a point lookup: a block the slot decoded into
+/// its own scratch, or a block shared with the block cache. Shared bytes are
+/// immutable; decoding into the slot releases them and reuses the scratch.
+#[derive(Default)]
+struct DecodeSlot {
+    owned: Vec<u8>,
+    shared: Option<Arc<[u8]>>,
 }
 
 impl DecodeSlot {
     fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            #[cfg(test)]
-            Self::Shared(bytes) => bytes,
+        match &self.shared {
+            Some(block) => block,
+            None => &self.owned,
         }
     }
 
     fn scratch(&mut self) -> &mut Vec<u8> {
-        match self {
-            Self::Owned(bytes) => bytes,
-            #[cfg(test)]
-            Self::Shared(_) => {
-                *self = Self::default();
-                self.scratch()
-            }
-        }
+        self.shared = None;
+        &mut self.owned
+    }
+
+    fn share(&mut self, block: Arc<[u8]>) {
+        self.shared = Some(block);
     }
 
     /// Only owned capacity belongs to the reader's memory account.
     fn capacity(&self) -> usize {
-        match self {
-            Self::Owned(bytes) => bytes.capacity(),
-            #[cfg(test)]
-            Self::Shared(_) => 0,
-        }
+        self.owned.capacity()
     }
 
-    /// Whether trimming discarded the block and invalidated its memo.
+    /// Releases a shared block and scratch above `limit`; returns whether
+    /// that discarded the bytes the slot's memo names.
     fn trim(&mut self, limit: usize) -> bool {
-        match self {
-            Self::Owned(bytes) if bytes.capacity() <= limit => false,
-            _ => {
-                *self = Self::default();
-                true
-            }
+        let shared = self.shared.take().is_some();
+        let oversized = self.owned.capacity() > limit;
+        if oversized {
+            self.owned = Vec::new();
         }
+        shared || oversized
     }
 }
 
@@ -1254,18 +1243,21 @@ impl LookupWorkspace {
 
     /// Returns the sequence number and location of the newest version of
     /// `target` in `view`, decoding into `buffer`
-    /// (0 or 1) and leaving the other buffer as it was.
+    /// (0 or 1) and leaving the other buffer as it was. A block not
+    /// memoized is looked up in `cache`, if given, before it is decoded.
     pub(crate) fn get<'a>(
         &mut self,
         view: RunView<'a>,
         target: &[u8],
         buffer: usize,
+        cache: Option<&BlockCache>,
     ) -> Result<Option<(u64, Found<'a>)>, CorruptRun> {
         let scratch = &mut self.buffers[buffer];
         let found = view.find_located(
             target,
             scratch,
             &mut self.memo[buffer],
+            cache,
             &mut self.decompressor,
             &mut self.blocks_loaded,
             &mut self.decoded_bytes,
@@ -2013,11 +2005,15 @@ impl<'a> RunView<'a> {
             crc_bytes,
             ..
         } = workspace;
-        let mut slot = DecodeSlot::Owned(std::mem::take(scratch));
+        let mut slot = DecodeSlot {
+            owned: std::mem::take(scratch),
+            shared: None,
+        };
         let result = self.find_located(
             target,
             &mut slot,
             &mut None,
+            None,
             decompressor,
             blocks_loaded,
             decoded_bytes,
@@ -2096,6 +2092,7 @@ impl<'a> RunView<'a> {
         target: &[u8],
         scratch: &mut DecodeSlot,
         memo: &mut Option<(u64, usize)>,
+        cache: Option<&BlockCache>,
         decompressor: &mut Decompressor,
         blocks_loaded: &mut u64,
         decoded_bytes: &mut u64,
@@ -2110,7 +2107,26 @@ impl<'a> RunView<'a> {
         };
         let frame = self.frame(block)?;
         let identity = (self.cache_id, block);
-        let hit = self.cache_id != 0 && *memo == Some(identity);
+        let mut hit = self.cache_id != 0 && *memo == Some(identity);
+        // Uncompressed values borrow from the run, so only decoded blocks
+        // are shared.
+        let cache = cache.filter(|cache| {
+            self.cache_id != 0 && frame.codec != Codec::None && cache.admits(frame.decoded_len)
+        });
+        let mut admit = None;
+        if !hit {
+            // A failed decode must never leave an identity for overwritten bytes.
+            *memo = None;
+            match cache.map(|cache| (cache, cache.get(self.cache_id, block))) {
+                Some((_, Probe::Hit(shared))) => {
+                    scratch.share(shared);
+                    *memo = Some(identity);
+                    hit = true;
+                }
+                Some((cache, Probe::Admit)) => admit = Some(cache),
+                Some((_, Probe::Miss)) | None => {}
+            }
+        }
         #[cfg(feature = "diagnostics")]
         LOOKUP_SINK.with(|s| {
             if let Some(sink) = &mut *s.borrow_mut() {
@@ -2125,8 +2141,6 @@ impl<'a> RunView<'a> {
             }
         });
         if !hit {
-            // A failed decode must never leave an identity for overwritten bytes.
-            *memo = None;
             *blocks_loaded += 1;
             *decoded_bytes += frame.decoded_len as u64;
             #[cfg(feature = "diagnostics")]
@@ -2159,6 +2173,9 @@ impl<'a> RunView<'a> {
                 *crc_bytes += 8 + frame.stored.len() as u64;
             }
             let bytes = decode(&frame, scratch.scratch(), decompressor)?;
+            if let Some(cache) = admit {
+                cache.admit(self.cache_id, block, bytes);
+            }
             *memo = (self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES)
                 .then_some(identity);
             bytes

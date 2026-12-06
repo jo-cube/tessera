@@ -21,9 +21,6 @@ const MAX_MISSED_WORDS: usize = 1 << 20;
 pub(super) struct RecordCache {
     hasher: RandomState,
     shards: Box<[Shard]>,
-    /// Holds every shard's charge.
-    #[cfg(any(test, feature = "diagnostics"))]
-    ledger: Arc<Ledger>,
 }
 
 struct Shard {
@@ -98,8 +95,6 @@ impl RecordCache {
         Self {
             hasher: RandomState::new(),
             shards,
-            #[cfg(any(test, feature = "diagnostics"))]
-            ledger: Arc::clone(ledger),
         }
     }
 
@@ -183,10 +178,12 @@ impl RecordCache {
         entries.charged_in_ledger();
     }
 
-    /// The bytes charged, read without locking.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// The bytes charged, read under each shard's lock.
     pub(super) fn charged(&self) -> usize {
-        self.ledger.held(Account::Cache)
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().charge.bytes())
+            .sum()
     }
 
     /// Evicts about `bytes` spread over the shards, or all a shard holds;

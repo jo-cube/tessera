@@ -395,13 +395,32 @@ impl Core {
         }
     }
 
-    /// Evicts cached records worth the usage above `ceiling`, the first memory
-    /// a `Full` writer takes back; returns the bytes freed.
-    fn shed_records(&self, used: usize, ceiling: usize) -> usize {
-        match &self.records {
-            Some(records) if used >= ceiling => records.shed(used - ceiling),
-            _ => 0,
+    /// Evicts cached records and blocks worth the usage above `ceiling`, the
+    /// first memory a `Full` writer takes back, from each cache in proportion
+    /// to its charge; returns the bytes freed.
+    pub(super) fn shed_caches(&self, used: usize, ceiling: usize) -> usize {
+        let Some(excess) = used.checked_sub(ceiling) else {
+            return 0;
+        };
+        let records = self.records.as_ref().map_or(0, |cache| cache.charged());
+        let blocks = self.blocks.as_ref().map_or(0, |cache| cache.stats().bytes);
+        let total = records + blocks;
+        if total == 0 {
+            return 0;
         }
+        let from_records = ((excess as u128 * records as u128) / total as u128) as usize;
+        let mut freed = 0;
+        if let Some(cache) = &self.records
+            && records != 0
+        {
+            freed += cache.shed(from_records);
+        }
+        if let Some(cache) = &self.blocks
+            && blocks != 0
+        {
+            freed += cache.shed(excess - from_records);
+        }
+        freed
     }
 
     /// Admits a writer outside partition locks, returning the ceiling under
@@ -454,7 +473,7 @@ impl Core {
             // against the writer, and every pass below either returns,
             // rotates, or waits on the ledger.
             let held = usage.used.saturating_sub(usage.pool_reserve);
-            let shed = self.shed_records(held, ceiling);
+            let shed = self.shed_caches(held, ceiling);
             let effective = held - shed;
             if Ledger::writer_state(effective, ceiling, true) == WriterState::Open {
                 if usage.used.saturating_sub(shed) >= ceiling {

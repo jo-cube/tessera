@@ -557,11 +557,15 @@ impl Engine {
             })
             .collect();
         let stored_bytes = keyspaces.iter().map(|ks| ks.stored_bytes).sum();
+        let blocks = self.core.blocks.as_ref().map(|cache| cache.stats());
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
             stored_bytes,
             snapshot_bytes: usage.snapshots,
+            block_cache_hits: blocks.map_or(0, |b| b.hits),
+            block_cache_misses: blocks.map_or(0, |b| b.misses),
+            block_cache_bytes: blocks.map_or(0, |b| b.bytes),
             keyspaces,
         }
     }
@@ -818,8 +822,8 @@ impl fmt::Debug for Keyspace {
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
     /// and indexes, retained snapshot sources, real build output, admitted
-    /// workspace, pool reserve, record-cache entries, directory pages and idle
-    /// reader buffers, including unused active memtable credit. An admission
+    /// workspace, pool reserve, record- and block-cache entries, directory
+    /// pages and idle reader buffers, including unused active memtable credit. An admission
     /// budget, not a process memory figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
@@ -828,6 +832,12 @@ pub struct Stats {
     pub stored_bytes: usize,
     /// The part of `memory_used` that only live snapshots and scans hold.
     pub snapshot_bytes: usize,
+    /// Point-read blocks found in the block cache, without decompressing.
+    pub block_cache_hits: u64,
+    /// Point-read blocks looked up in the block cache and decompressed.
+    pub block_cache_misses: u64,
+    /// The part of `memory_used` the block cache is charged.
+    pub block_cache_bytes: usize,
     /// One entry per live keyspace, by name.
     pub keyspaces: Vec<KeyspaceStats>,
 }

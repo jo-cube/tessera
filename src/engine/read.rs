@@ -66,9 +66,17 @@ impl View {
         let Visible::Live(runs) = self.visible(keyspace) else {
             return Ok(None);
         };
-        self.get_in_tables(&self.tables, KeyPrefix::new(keyspace), runs, key, logical)
+        self.get_in_tables(
+            &self.tables,
+            KeyPrefix::new(keyspace),
+            runs,
+            key,
+            logical,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_in<'r>(
         &'r self,
         partition: usize,
@@ -76,8 +84,16 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        self.get_in_tables(self.tables_for(partition), prefix, runs, key, logical)
+        self.get_in_tables(
+            self.tables_for(partition),
+            prefix,
+            runs,
+            key,
+            logical,
+            blocks,
+        )
     }
 
     fn get_in_tables<'r>(
@@ -87,10 +103,11 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
         let in_memory = tables.iter().find_map(|table| table.get_in(stored));
-        resolve(in_memory, runs, key, logical)
+        resolve(in_memory, runs, key, logical, blocks)
     }
 
     /// The one keyspace live in the view, for tests of one keyspace, or
@@ -108,6 +125,7 @@ fn resolve<'r>(
     runs: &'r RunDirectory,
     key: &[u8],
     logical: &'r mut LogicalWorkspace,
+    blocks: Option<&BlockCache>,
 ) -> Result<Option<LiveValue<'r>>, ReadError> {
     match in_memory {
         Some(Version {
@@ -115,7 +133,7 @@ fn resolve<'r>(
             value: Value::Bytes(value),
         }) => Ok(Some(LiveValue { seq, value })),
         Some(_) => Ok(None),
-        None => latest_from(runs.lookup(), key, logical),
+        None => latest_from(runs.lookup(), key, logical, blocks),
     }
 }
 
@@ -133,6 +151,8 @@ pub struct Snapshot {
     pub(super) view: Arc<View>,
     engine: u64,
     pool: Arc<Pool>,
+    /// The engine's block cache, which outlives the engine with its snapshots.
+    blocks: Option<Arc<BlockCache>>,
 }
 
 impl Snapshot {
@@ -141,6 +161,7 @@ impl Snapshot {
             view: Arc::new(view),
             engine: shared.id,
             pool: Arc::clone(&shared.pool),
+            blocks: shared.core.blocks.clone(),
         }
     }
 
@@ -598,6 +619,7 @@ impl<'a> Reader<'a> {
                             runs,
                             key,
                             logical,
+                            snapshot.blocks.as_deref(),
                         )?
                         .map(|found| found.value)),
                     Visible::Later => Ok(None),
@@ -926,10 +948,10 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks loaded, each a decompression for a compressed run. Memo hits
-    /// do not load a block.
+    /// Run blocks loaded, each a decompression for a compressed run. Memo and
+    /// block-cache hits do not load a block.
     pub blocks_loaded: u64,
-    /// Raw bytes in the blocks loaded, including misses and excluding memo hits.
+    /// Raw bytes in the blocks loaded, excluding memo and block-cache hits.
     pub decoded_bytes: u64,
     /// Bloom-filter probes by point reads, including probes that rule a run
     /// out. Scans and multi-gets are excluded.

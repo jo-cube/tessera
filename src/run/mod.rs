@@ -80,6 +80,7 @@
 //! A lookup chooses the first block whose separator is at least the target.
 
 mod builder;
+mod cache;
 mod codec;
 mod compact;
 #[cfg(feature = "diagnostics")]
@@ -105,6 +106,7 @@ use crate::block::Corruption;
 
 pub use builder::RunBuilder;
 pub(crate) use builder::reservation_bound;
+pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
 #[cfg(test)]
 pub use compact::CompactStats;

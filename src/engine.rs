@@ -47,7 +47,7 @@ mod pieces;
 mod read;
 mod records;
 mod resources;
-mod shared_writes;
+pub(crate) mod shared_writes;
 mod stats;
 mod worker;
 
@@ -55,6 +55,8 @@ mod worker;
 // Schedule CPU-heavy ballast before the concurrency suites in repeat runs.
 #[path = "engine/copy_forward_tests.rs"]
 mod ballast_tests;
+#[cfg(test)]
+mod block_cache_tests;
 #[cfg(test)]
 mod builders_tests;
 #[cfg(test)]
@@ -126,8 +128,8 @@ use crate::memtable::{
     FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, TableError, flush_merged,
 };
 use crate::run::{
-    Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE, OutputCuts,
-    Run, RunView, SeqFloor, TARGET_BLOCK_COMPRESSED, latest_from,
+    BlockCache, Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE,
+    OutputCuts, Run, RunView, SeqFloor, TARGET_BLOCK_COMPRESSED, latest_from,
 };
 
 use directory::RunDirectory;
@@ -639,6 +641,9 @@ struct Core {
     memory_limit: Option<usize>,
     /// Latest values read from the runs; `None` when the option is 0.
     records: Option<records::RecordCache>,
+    /// Decoded blocks shared by readers, also of snapshots; `None` when the
+    /// option is 0.
+    blocks: Option<Arc<BlockCache>>,
     policy: CompactionPolicy,
     resources: resources::Progress,
     reclaim: std::sync::atomic::AtomicBool,
@@ -827,6 +832,10 @@ impl Core {
             records: options
                 .record_cache_bytes()
                 .map(|bytes| records::RecordCache::new(bytes, &ledger)),
+            blocks: options.block_cache_bytes().map(|bytes| {
+                let max_block = crate::run::raw_block_cap(options.block_size);
+                Arc::new(BlockCache::new(bytes, max_block, &ledger))
+            }),
             policy,
             resources: resources::Progress::new(ledger),
             reclaim: std::sync::atomic::AtomicBool::new(false),
@@ -1482,7 +1491,7 @@ impl Core {
                 return Ok(present.then_some(&value[..]));
             }
         }
-        let found = latest_from(directory.lookup(), key, logical)?;
+        let found = latest_from(directory.lookup(), key, logical, self.blocks.as_deref())?;
         if let Some(records) = &self.records {
             #[cfg(test)]
             self.run_before_record();

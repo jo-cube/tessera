@@ -7,7 +7,7 @@
 
 /// Where a counted write lands.
 #[derive(Clone, Copy)]
-pub(super) enum Scope {
+pub(crate) enum Scope {
     /// An engine-wide atomic, lock word or reference count.
     Global,
     /// One partition's lock, gate, combiner or charge mirror.
@@ -18,7 +18,7 @@ pub(super) enum Scope {
 
 /// Records `count` writes in `scope` made by this thread.
 #[inline]
-pub(super) fn note(scope: Scope, count: u64) {
+pub(crate) fn note(scope: Scope, count: u64) {
     #[cfg(feature = "diagnostics")]
     WRITES.with(|writes| {
         let mut sum = writes.get();

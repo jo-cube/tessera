@@ -9,6 +9,7 @@ use std::ops::Range;
 use crate::block::Value;
 
 use super::CorruptRun;
+use super::cache::BlockCache;
 use super::group::RunList;
 use super::merge::{MergeCursor, MergeWorkspace};
 use super::reader::{Found, LookupWorkspace, Run, RunView};
@@ -251,18 +252,19 @@ where
     I: IntoIterator<Item: LookupInput<'a>>,
     'a: 'r,
 {
-    latest_from(InOrder(runs.into_iter().enumerate()), key, workspace)
+    latest_from(InOrder(runs.into_iter().enumerate()), key, workspace, None)
 }
 
 /// Finds the latest version over the runs `source` offers, each with its
 /// position, which a conflict reports. The source is told the sequence number of the newest
 /// version found so far, and may stop offering runs once none it has left can
 /// hold a version at or above it; one that does can still be checked for a
-/// conflicting copy.
+/// conflicting copy. Blocks are shared through `cache`, if given.
 pub(crate) fn latest_from<'a, 'r, S>(
     mut source: S,
     key: &[u8],
     workspace: &'r mut LogicalWorkspace,
+    cache: Option<&BlockCache>,
 ) -> Result<Option<LiveValue<'r>>, ReadError>
 where
     S: LookupSource<'a>,
@@ -291,7 +293,7 @@ where
         }
         // Decodes into the buffer the newest version is not in.
         let buffer = newest.map_or(0, |(_, _, found): (_, _, Found<'_>)| 1 - found.buffer);
-        let Some((seq, found)) = lookup.get(run.view(), key, buffer)? else {
+        let Some((seq, found)) = lookup.get(run.view(), key, buffer, cache)? else {
             #[cfg(feature = "diagnostics")]
             if probed {
                 workspace.filter_false_positives += 1;

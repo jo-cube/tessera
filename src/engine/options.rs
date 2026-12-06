@@ -48,6 +48,15 @@ pub struct Options {
     /// entries first. Worth it when readers' hot keys are not the ones being
     /// written; see the [guide](crate#record-cache).
     pub record_cache_size: usize,
+    /// Bytes of decoded blocks shared by every reader thread (default 0: no
+    /// cache). A point read that misses its thread's last decoded blocks
+    /// looks here before decompressing; a block enters on its second request.
+    /// Entries hold raw blocks, up to 64 times [`Self::block_size`], and are
+    /// charged toward [`Self::memory_limit`], which caps this cache at a
+    /// sixteenth of the limit, separately from the record cache; writers
+    /// waiting for memory evict entries first. Worth it when threads read
+    /// keys stored near each other; see the [guide](crate#caches).
+    pub block_cache_size: usize,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -74,6 +83,7 @@ impl Default for Options {
             compression: Compression::default(),
             block_size: TARGET_BLOCK_COMPRESSED,
             record_cache_size: 0,
+            block_cache_size: 0,
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]
@@ -95,8 +105,9 @@ const MAX_PARTITIONS: usize = 32;
 /// Minimum memory budget per automatic partition.
 const BYTES_PER_PARTITION: usize = 4 << 20;
 
-/// The largest share of `memory_limit` the record cache takes.
-const RECORD_CACHE_SHARE: usize = 16;
+/// The largest share of `memory_limit` the record cache, and separately the
+/// block cache, takes.
+const CACHE_SHARE: usize = 16;
 
 /// The least `memory_limit`. The active memtable takes memory in 1 MiB pool
 /// chunks, each counted in full when taken, so a smaller limit leaves no
@@ -125,10 +136,17 @@ impl Options {
     }
     /// The record cache's capacity, or `None` for no cache.
     pub(super) fn record_cache_bytes(&self) -> Option<usize> {
-        let cap = self
-            .memory_limit
-            .map_or(usize::MAX, |l| l / RECORD_CACHE_SHARE);
-        Some(self.record_cache_size.min(cap)).filter(|&bytes| bytes > 0)
+        self.cache_bytes(self.record_cache_size)
+    }
+
+    /// The block cache's capacity, or `None` for no cache.
+    pub(super) fn block_cache_bytes(&self) -> Option<usize> {
+        self.cache_bytes(self.block_cache_size)
+    }
+
+    fn cache_bytes(&self, size: usize) -> Option<usize> {
+        let cap = self.memory_limit.map_or(usize::MAX, |l| l / CACHE_SHARE);
+        Some(size.min(cap)).filter(|&bytes| bytes > 0)
     }
 
     /// The one check of these options, made before an engine starts a
@@ -174,6 +192,13 @@ impl Options {
         ConfigError::check(
             "Options::record_cache_size",
             self.record_cache_size as u64,
+            0,
+            (usize::MAX / 2) as u64,
+            "the cache's charges must not overflow the memory usage",
+        )?;
+        ConfigError::check(
+            "Options::block_cache_size",
+            self.block_cache_size as u64,
             0,
             (usize::MAX / 2) as u64,
             "the cache's charges must not overflow the memory usage",

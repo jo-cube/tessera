@@ -482,7 +482,7 @@ mod tests {
             let directory = RunDirectory::build(&runs);
             for key in [b"a", b"z", b"missing".as_slice()] {
                 let mut logical = LogicalWorkspace::default();
-                let expected = latest_from(directory.lookup(), key, &mut logical)
+                let expected = latest_from(directory.lookup(), key, &mut logical, None)
                     .map(|value| value.map(|v| v.value.to_vec()));
                 let mut workspace = Workspace::default();
                 workspace.prepare(&[key]);

@@ -282,7 +282,7 @@ fn directory_reads_agree_with_the_model_and_the_flat_readers() {
             let flat = flat_order(&runs);
             for probe in &probes {
                 let want = live(&model, probe);
-                let found = owned(latest_from(directory.lookup(), probe, &mut logical));
+                let found = owned(latest_from(directory.lookup(), probe, &mut logical, None));
                 assert_eq!(found, Ok(want.clone()), "lookup {probe:02x?}");
                 let flat = owned(latest_in(
                     flat.iter().map(|run| &run.run),
@@ -340,7 +340,7 @@ fn runs_sharing_an_end_key_are_in_different_groups() {
     check_invariants(&runs, &directory);
     assert_eq!(directory.group_count(), 2);
     let mut logical = LogicalWorkspace::new();
-    let found = owned(latest_from(directory.lookup(), b"c", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"c", &mut logical, None));
     assert_eq!(found, Ok(Some((3, b"3".to_vec()))));
     let all = grouped_scan(&directory, b"", &mut logical).unwrap();
     let keys: Vec<&[u8]> = all.iter().map(|(key, _, _)| key.as_slice()).collect();
@@ -362,7 +362,7 @@ fn equal_sequence_copies_in_other_groups_are_still_read() {
         assert_eq!(directory.group_count(), 2);
         assert_eq!(directory.groups[0].max_seq, directory.groups[1].max_seq);
         let mut logical = LogicalWorkspace::new();
-        let found = owned(latest_from(directory.lookup(), b"b", &mut logical));
+        let found = owned(latest_from(directory.lookup(), b"b", &mut logical, None));
         let scanned = grouped_scan(&directory, b"b", &mut logical);
         if conflict {
             let expected = ReadError::ConflictingCopies(ConflictingCopies {
@@ -397,7 +397,7 @@ fn versions_across_groups_resolve_by_sequence() {
     assert_eq!(directory.group_count(), 3);
     let mut logical = LogicalWorkspace::new();
     assert_eq!(
-        owned(latest_from(directory.lookup(), b"k1", &mut logical)),
+        owned(latest_from(directory.lookup(), b"k1", &mut logical, None)),
         Ok(None)
     );
     let keys: Vec<Vec<u8>> = grouped_scan(&directory, b"k", &mut logical)
@@ -418,7 +418,7 @@ fn versions_across_groups_resolve_by_sequence() {
     let mut revived = base;
     revived.push(run(&[put(b"k1", 11, b"new"), put(b"k9", 12, b"-")]));
     let directory = RunDirectory::build(&revived);
-    let found = owned(latest_from(directory.lookup(), b"k1", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"k1", &mut logical, None));
     assert_eq!(found, Ok(Some((11, b"new".to_vec()))));
 }
 
@@ -452,14 +452,14 @@ fn damage_is_reported_only_where_a_read_must_open_the_run() {
     let mut logical = LogicalWorkspace::new();
 
     // The newest group finds `m`; the older group's bound is below it.
-    let found = owned(latest_from(directory.lookup(), b"m", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"m", &mut logical, None));
     assert_eq!(found, Ok(Some((51, b"new".to_vec()))));
     // `n` is only in the damaged run, which must be opened.
-    let found = owned(latest_from(directory.lookup(), b"n", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"n", &mut logical, None));
     assert!(matches!(found, Err(ReadError::Corrupt(_))), "{found:?}");
     // Its neighbours in the group are read without touching it.
     for key in [&b"c"[..], b"p"] {
-        assert!(owned(latest_from(directory.lookup(), key, &mut logical)).is_ok());
+        assert!(owned(latest_from(directory.lookup(), key, &mut logical, None)).is_ok());
     }
 
     // A scan that reaches the damaged run fails, and keeps failing.
@@ -545,7 +545,7 @@ fn heavy_overlap_reads_like_the_flat_order() {
     let mut flat_ws = LogicalWorkspace::new();
     for key in [&b"a"[..], b"m07", b"m39", b"m", b"z"] {
         let (before_grouped, before_flat) = (grouped_ws.blocks_loaded(), flat_ws.blocks_loaded());
-        let grouped = owned(latest_from(directory.lookup(), key, &mut grouped_ws));
+        let grouped = owned(latest_from(directory.lookup(), key, &mut grouped_ws, None));
         let flat = owned(latest_in(
             flat.iter().map(|run| &run.run),
             key,
