@@ -46,7 +46,7 @@ pub struct Options {
     /// bytes toward [`Self::memory_limit`], which caps the cache at a
     /// sixteenth of the limit; writers waiting for memory evict
     /// entries first. Worth it when readers' hot keys are not the ones being
-    /// written; see the [guide](crate#record-cache).
+    /// written; see the [guide](crate#caches).
     pub record_cache_size: usize,
     /// Bytes of decoded blocks shared by every reader thread (default 0: no
     /// cache). A point read that misses its thread's last decoded blocks

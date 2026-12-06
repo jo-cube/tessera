@@ -95,7 +95,9 @@ defaults. Full option ranges live in [docs/options.md](options.md).
   `Engine::keyspace_with` and keep batches partition-local so concurrent
   writers do not contend on shared partition locks.
 - **`record_cache_size`:** reduces point-read CPU when hot read keys are cold
-  for writes; see [Record cache](guide.md#record-cache).
+  for writes; see [Caches](guide.md#caches).
+- **`block_cache_size`:** reduces decompression when many threads read keys
+  stored near each other; see [Caches](guide.md#caches).
 - **Checkpoint cadence:** checkpoint after at least about one `memtable_size`
   of writes (`key + value + 80` bytes per entry). Checkpointing much more often
   flushes partial memtables into level 0 and multiplies compaction and disk

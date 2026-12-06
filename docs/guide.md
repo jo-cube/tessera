@@ -30,7 +30,9 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
    must see consistent data across keyspaces (for example, scanning an index
    and looking up each row).
 4. **Tune for read-heavy views.** Enable `record_cache_size` (start at
-   4–16 MiB) when readers hit hot keys that writers rarely update; consider
+   4–16 MiB) when readers hit hot keys that writers rarely update, or
+   `block_cache_size` when many threads read neighbouring rows (see
+   [Caches](#caches)); consider
    `Compression::ZstdFastDecode` if point-read CPU matters more than stored
    bytes. See [docs/options.md](options.md).
 
@@ -198,7 +200,7 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
 - the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
 - real output bytes of in-flight flush, ingest and compaction builds, plus
   their admitted workspace upper bounds;
-- record-cache entries, if enabled;
+- record- and block-cache entries, if enabled;
 - retained Rust buffer capacity in idle reader slots, including point, scan and
   multi-get buffers;
 - shared dictionary bytes and prepared tables, including retired dictionaries
@@ -218,7 +220,7 @@ Admission evaluates three states from ledger totals at grant time:
 
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
-  record-cache entries above the ceiling, trim the pool reserve, wait for any
+  cache entries above the ceiling, trim the pool reserve, wait for any
   pending flush or in-flight build, rotate active memtables, or request
   reclaiming compaction) and wait on the ledger until memory is freed. A
   delete (or a batch whose entries are all deletes) targeting keyspaces that
@@ -259,13 +261,32 @@ Charged memory can exceed `L` by:
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
 Checked-out reader buffers, queued write-combiner copies (up to 1 MiB per waiting writer),
 allocator overhead and native Zstandard contexts sit outside the budget.
-See [reader buffers](../ARCHITECTURE.md#reads-and-record-cache) for retained
+See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
 capacity and ownership. Readers only charge retained capacity; they never wait
 on the budget. On Linux with glibc,
 freed buffers may remain resident; see
 [Linux resident memory](performance.md#linux-resident-memory).
 
-### Record cache
+### Caches
+
+Two opt-in caches serve point reads that miss the memtables. Both are off by
+default, each is capped at `memory_limit / 16` on its own, both are counted in
+`Stats::memory_used`, and writers waiting for memory evict from both, in
+proportion to what each holds, before anything else.
+
+| Read pattern | Cache |
+| --- | --- |
+| The same exact keys, read again and again | Record cache |
+| Many threads reading keys stored near each other: neighbours, a prefix family, rows written together | Block cache |
+| Hot keys scattered over the key space | Record cache, not the block cache |
+| Reads through snapshots | Block cache (the record cache skips snapshots) |
+
+With both on, the record cache answers first; a read that misses it then
+looks in the block cache, so a miss pays both lookups. A reader thread already
+keeps its own last two decoded blocks, so one thread reading neighbours gains
+nothing from the block cache: it pays when other threads read the same blocks.
+
+#### Record cache
 
 `Options::record_cache_size` (default `0`, off) caches point-read results
 (`Reader::get`, `Reader::multi_get`, `Keyspace::get`) that missed the memtables
@@ -283,8 +304,39 @@ miss.
   lock contention. At a fixed read demand, hits reduce reader CPU.
 - **Accounting:** each entry charges power-of-two allocator-rounded sizes for
   the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
-  128 bytes for map/queue slots. Counted in `Stats::memory_used`, capped at
-  `memory_limit / 16`, and evicted first under memory pressure.
+  128 bytes for map/queue slots.
+
+#### Block cache
+
+`Options::block_cache_size` (default `0`, off) shares decompressed blocks
+between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
+and snapshot gets. Multi-gets and scans do not use it.
+
+- **Lookup:** a get whose block is not one of its thread's last two decoded
+  blocks looks it up here before decompressing. A hit borrows the cached block
+  without copying it; decompression never runs under a cache lock. A block
+  enters on its second request, so one-off reads and cold sweeps do not
+  displace hot blocks, and CLOCK eviction keeps blocks that were hit since the
+  hand last passed.
+- **Freshness:** a block never changes, so nothing is invalidated: flushes and
+  compactions leave cached blocks of unchanged runs in place. Blocks of runs
+  that compaction replaced are no longer read and age out through eviction.
+- **When to use it:** many threads reading keys near each other, such as the
+  children of one parent in a keyspace partitioned by a key prefix, or reads
+  during frequent flushes and compactions. It holds whole raw blocks (up to
+  64 × `block_size`, plus one oversized record), so for hot keys scattered
+  with no locality it spends far more memory per hit than the record cache,
+  and can cost more than it saves. It does nothing for
+  `Compression::Uncompressed`, whose values are read in place.
+- **Accounting:** each block charges its length plus `Arc` header rounded up
+  to 512 bytes, plus 96 bytes for its slot and map entry; each shard also keeps
+  8 bytes per 4 KiB of capacity to remember first requests. A shard's charge
+  moves in steps of a sixteenth of the shard (at most 1 MiB), so the charge
+  exceeds the bytes held by less than `block_cache_size / 16`. A block a
+  reader still holds after eviction is not charged: each active reader holds
+  at most two, and returning a reader idle releases them.
+- **Stats:** `Stats::block_cache_hits`, `block_cache_misses` and
+  `block_cache_bytes`.
 
 ### Threads and handles
 

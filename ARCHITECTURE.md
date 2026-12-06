@@ -241,7 +241,7 @@ from sorted records with bounded raw buffering.
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
 
-## Reads and record cache
+## Reads and caches
 
 - **Run directory.** Immutable versions share B+ pages with the scheduling
   owner (`src/engine/directory.rs`, `src/engine/pages.rs`). Named publication
@@ -277,10 +277,10 @@ from sorted records with bounded raw buffering.
   buffers per idle thread/engine set), retaining no bytes beyond the scratch
   capacity already reused up to 1 MiB per buffer; larger single-record buffers
   are neither memoized nor retained on return. A point-lookup slot can also
-  borrow an immutable shared decoded block; its payload contributes zero to
-  reader capacity and the reader memory charge. Decoding replaces a shared
-  slot with owned scratch, and returning buffers idle drops every shared
-  block and its memo identity. Scan and multi-get
+  borrow an immutable block shared with the block cache; its payload
+  contributes zero to reader capacity and the reader memory charge. Decoding
+  into the slot drops the shared block and reuses the slot's owned scratch,
+  and returning buffers idle drops every shared block and its memo identity. Scan and multi-get
   workspaces include their retained Rust capacity in the same idle charge.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks
@@ -304,6 +304,19 @@ from sorted records with bounded raw buffering.
   writes/publications do zero cache work. Older-generation inserts never
   overwrite newer entries. Dropping a keyspace sweeps its entries out of every
   shard. Snapshots skip the cache.
+- **Block cache.** Opt-in (`block_cache_size`, `src/run/cache.rs`): decoded
+  blocks keyed by backing identity and block index, so an entry never goes
+  stale and publications do no cache work. A point or snapshot get whose
+  block misses its thread's memo probes one shard mutex (shards are a power of
+  two, about four per CPU, merged until each holds 16 of the largest
+  multi-record blocks). A hit clones the block's `Arc` into the memo slot
+  under the lock; a miss records the block's hash in the shard's doorkeeper,
+  and a second miss decodes outside the lock, copies the block into an `Arc`
+  and inserts it, evicting by CLOCK. Each shard charges the `Cache` ledger
+  account in steps of a sixteenth of the shard, so steady traffic writes no
+  shared ledger line. Writers that need memory shed both caches in proportion
+  to their charges. Runs that compaction replaced leave their blocks to age
+  out. Multi-gets, scans and uncompressed frames bypass the cache.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
   partitions. Scans merge memtable cursors with one cursor per disjoint
@@ -339,7 +352,7 @@ snapshot view's tree plus history pinned since the oldest view. View teardown
 updates this estimate and returns credit after releasing its nodes and arena.
 Unique families update credit without a mutex acquisition; families with views
 serialize accounting and view teardown under a family-local mutex.
-Workspace upper bounds, dictionaries, record-cache shards and the free reserve hold
+Workspace upper bounds, dictionaries, cache shards and the free reserve hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
 are read without a lock. Memory admission reads only ledger totals, without
 catalog, partition or pool locks or a retired-memtable scan. Writes between

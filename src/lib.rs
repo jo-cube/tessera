@@ -58,13 +58,17 @@
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!
-//! # Record cache
+//! # Caches
 //!
-//! Opt-in via [`Options::record_cache_size`] (default `0`). Caches point-read
-//! results that missed memtables on their second miss, tagged with the
-//! keyspace's run-directory generation, which every publication that changes
-//! the runs replaces, so stale entries are never served. Skipped by snapshots;
-//! see `docs/guide.md` for sizing and charges.
+//! Two opt-in caches serve point reads that miss the memtables. The record
+//! cache ([`Options::record_cache_size`]) keeps the results of exact keys,
+//! tagged with the keyspace's run-directory generation, which every
+//! publication that changes the runs replaces, so stale entries are never
+//! served; snapshots skip it. The block cache
+//! ([`Options::block_cache_size`]) shares decompressed blocks between reader
+//! threads and snapshots, for threads reading keys stored near each other.
+//! Both are off by default; see `docs/guide.md` for which fits a workload,
+//! sizing and charges.
 //!
 //! # Snapshots
 //!
@@ -78,7 +82,7 @@
 //! [`Options::memory_limit`] is the most memory the engine charges (at least
 //! 2 MiB; `None` is unlimited), apart from small stated steps; it is not a cap
 //! on process RSS. Part of it is kept for background build workspace and a
-//! delete reserve. Writers stop below the rest: they evict record-cache
+//! delete reserve. Writers stop below the rest: they evict cache
 //! entries, flush and ask compaction to reclaim, failing with
 //! [`ErrorKind::MemoryLimit`] only when nothing can be reclaimed. Reads,
 //! snapshots, checkpoints and maintenance never wait on the limit. See

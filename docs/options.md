@@ -14,6 +14,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
 | `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
+| `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
 
 ## Field details
 
@@ -24,8 +25,8 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
 1 MiB pool chunk.
 
 - Covers memtables, live and retained runs, directory pages, dictionaries,
-  record-cache entries, pool reserve and slack, build output and workspace, and
-  [idle reader buffers](../ARCHITECTURE.md#reads-and-record-cache).
+  record- and block-cache entries, pool reserve and slack, build output and
+  workspace, and [idle reader buffers](../ARCHITECTURE.md#reads-and-caches).
   See [Memory and admission](guide.md#memory-and-admission) for accounting details.
 - Is split into shares for background build workspace, a delete reserve and
   writers. Below the writer ceiling, writers proceed without waiting on
@@ -34,7 +35,8 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
   reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
   shares, states, training headroom and how far charged memory can exceed
   `memory_limit`.
-- Also caps `record_cache_size` at `memory_limit / 16`, caps automatic memtable
+- Also caps `record_cache_size` and `block_cache_size` each at
+  `memory_limit / 16`, caps automatic memtable
   partitions at `(memory_limit / 4 MiB).max(1)`, caps the build workspace
   bound at `memory_limit / 8`, and controls checkpoint recovery concurrency
   (see [`background_threads`](#background_threads)).
@@ -104,7 +106,7 @@ adapts from blocks compressed by the real encoder with the captured keyspace dic
 up to a raw cap of 64 × `block_size`: 64 KiB at the default, 32 KiB at 512 B,
 256 KiB at the 4 KiB maximum. The cap binds only on data compressing better
 than 64×, where it bounds each decoded block to the cap plus one record
-(see [Point lookups and multi-get](../ARCHITECTURE.md#reads-and-record-cache));
+(see [Point lookups and multi-get](../ARCHITECTURE.md#reads-and-caches));
 the maximum keeps that cap at 256 KiB. A single oversized record occupies
 its own block.
 The buffered prefix is re-cut using its first encoded block; later blocks
@@ -121,8 +123,19 @@ update the length estimate as they are compressed. Ignored when
 
 Capacity in bytes of the point-read record cache (default `0`, off). Capped at
 `memory_limit / 16` when `memory_limit` is set, and charged to
-`Stats::memory_used`. See [Record cache](guide.md#record-cache) for when to
+`Stats::memory_used`. See [Caches](guide.md#caches) for when to
 enable it, how entries invalidate and how charges are estimated.
+
+### `block_cache_size`
+
+Capacity in bytes of a cache of decompressed blocks shared by every reader
+thread (default `0`, off). A point get that misses its thread's last two
+decoded blocks looks here before decompressing; a block enters on its second
+request. Entries are raw blocks, up to 64 × `block_size` each. Capped at
+`memory_limit / 16` when `memory_limit` is set, separately from
+`record_cache_size`, and charged to `Stats::memory_used`. Pays when many
+threads read keys stored near each other; for scattered hot keys the record
+cache is denser. See [Caches](guide.md#caches).
 
 ## Keyspace partitioning (`PartitionKey`)
 
