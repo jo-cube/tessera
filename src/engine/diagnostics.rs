@@ -10,7 +10,9 @@ pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
 pub use crate::chunk::{BuildCounters, Erasure};
 pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
-pub use crate::run::{BlockDecode, MergeWorkspace, with_block_observer};
+pub use crate::run::{
+    BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
+};
 
 /// Writes the calling thread has made so far to memory the engine's other
 /// threads also use; see [`SharedWrites`].
@@ -701,5 +703,251 @@ mod streaming_tests {
         assert!(counters.filter_false_positives > 0);
         assert!(counters.filter_false_positives < 100);
         assert!(maintenance(&engine).write_locks >= 2_000);
+    }
+}
+
+/// A changed keyspace directory. Removed identities are absent from the new
+/// directory; snapshots and active readers can still retain their backings.
+#[derive(Clone, Debug)]
+pub struct Publication {
+    /// Engine-local keyspace number.
+    pub keyspace: u32,
+    /// New record-cache generation.
+    pub generation: u64,
+    /// Backings no longer in this keyspace directory.
+    pub removed: Vec<u64>,
+}
+
+static PUBLICATION_OBSERVER: std::sync::OnceLock<fn(Publication)> = std::sync::OnceLock::new();
+
+/// Installs a process-wide publication sampler. Called under the publication
+/// lock: the callback must not call back into the engine.
+pub fn set_publication_observer(observer: fn(Publication)) {
+    assert!(PUBLICATION_OBSERVER.set(observer).is_ok());
+}
+
+pub(super) fn observe_publication(id: u32, old: &super::RunDirectory, new: &super::RunDirectory) {
+    if let Some(observer) = PUBLICATION_OBSERVER.get() {
+        let identities = |directory: &super::RunDirectory| -> std::collections::BTreeSet<u64> {
+            directory
+                .group_slices()
+                .flat_map(|(_, _, runs)| runs.iter())
+                .map(|r| r.run.cache_identity())
+                .collect()
+        };
+        let removed = identities(old)
+            .difference(&identities(new))
+            .copied()
+            .collect();
+        observer(Publication {
+            keyspace: id,
+            generation: new.generation(),
+            removed,
+        });
+    }
+}
+
+/// Current directory generations in engine-local keyspace-number order.
+pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
+    engine
+        .core
+        .read_shared()
+        .keyspaces
+        .iter()
+        .map(|(&id, s)| (id, s.directory.generation()))
+        .collect()
+}
+
+/// The record cache's actual randomized hash of a stored key, for policy replay.
+/// Returns `None` when the record cache is disabled.
+pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
+    let mut stored = super::KeyPrefix::new(keyspace).as_bytes().to_vec();
+    stored.extend_from_slice(key);
+    engine.core.records.as_ref().map(|r| r.hash(&stored))
+}
+
+/// The directory a latest-state lookup actually used, after checking memtables.
+#[derive(Clone, Debug)]
+pub struct LookupDirectory {
+    /// Keyspace number.
+    pub keyspace: u32,
+    /// Record-cache generation.
+    pub generation: u64,
+    /// All range-admitted backing identities, before Bloom and sequence pruning.
+    pub candidates: Vec<u64>,
+}
+
+type DirectorySink = Box<dyn FnMut(LookupDirectory)>;
+thread_local! {
+    static DIRECTORY_SINK: std::cell::RefCell<Option<DirectorySink>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Observes lookup directories on this thread. A memtable hit emits nothing.
+pub fn with_directory_observer<R>(sink: DirectorySink, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<DirectorySink>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DIRECTORY_SINK.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(DIRECTORY_SINK.with(|s| s.borrow_mut().replace(sink)));
+    f()
+}
+
+pub(super) fn observe_lookup(keyspace: u32, directory: &super::RunDirectory, key: &[u8]) {
+    DIRECTORY_SINK.with(|s| {
+        if let Some(sink) = &mut *s.borrow_mut() {
+            let mut candidates: Vec<_> = directory
+                .group_slices()
+                .flat_map(|(_, _, runs)| runs.iter())
+                .filter(|r| {
+                    r.run
+                        .key_range()
+                        .is_some_and(|range| range.min <= key && key <= range.max)
+                })
+                .map(|r| r.run.cache_identity())
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            sink(LookupDirectory {
+                keyspace,
+                generation: directory.generation(),
+                candidates,
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod cache_trace_tests {
+    use super::*;
+    use crate::{Compression, Options};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    #[test]
+    fn lookup_observers_include_memo_hits_and_restore_outer_sinks() {
+        for compression in [Compression::Zstd, Compression::Uncompressed] {
+            let engine = Engine::in_memory(Options {
+                compression,
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine.keyspace("data").unwrap();
+            for i in 0..1000u32 {
+                ks.put(&i.to_be_bytes(), b"a repeated value that compresses well")
+                    .unwrap();
+            }
+            engine.flush().unwrap();
+            ks.put(b"active", b"in memory").unwrap();
+            let outer = Rc::new(RefCell::new(Vec::new()));
+            let inner = Rc::new(RefCell::new(Vec::new()));
+            let directories = Rc::new(RefCell::new(Vec::new()));
+            let outer_sink = Rc::clone(&outer);
+            let inner_sink = Rc::clone(&inner);
+            let directory_sink = Rc::clone(&directories);
+            let mut reader = engine.reader();
+            with_directory_observer(
+                Box::new(move |s| directory_sink.borrow_mut().push(s)),
+                || {
+                    with_lookup_observer(
+                        Box::new(move |b| outer_sink.borrow_mut().push(b)),
+                        || {
+                            assert_eq!(
+                                reader.get(&ks, b"active").unwrap(),
+                                Some(&b"in memory"[..])
+                            );
+                            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    with_lookup_observer(
+                                        Box::new(move |b| inner_sink.borrow_mut().push(b)),
+                                        || {
+                                            assert!(
+                                                reader
+                                                    .get(&ks, &10u32.to_be_bytes())
+                                                    .unwrap()
+                                                    .is_some()
+                                            );
+                                            panic!("restore the outer observer");
+                                        },
+                                    );
+                                }));
+                            assert!(result.is_err());
+                            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                        },
+                    );
+                },
+            );
+            assert_eq!(outer.borrow().len(), 2);
+            assert_eq!(inner.borrow().len(), 1);
+            let first = outer.borrow()[0];
+            assert!(first.cache_id > 0);
+            assert_eq!(first.buffer, 0);
+            assert_eq!(first.compressed, compression == Compression::Zstd);
+            assert_eq!(outer.borrow()[1].cache_id, first.cache_id);
+            assert_eq!(inner.borrow()[0].block, first.block);
+            assert_eq!(directories.borrow().len(), 3);
+            for directory in directories.borrow().iter() {
+                assert_eq!(directory.candidates, [first.cache_id]);
+                assert_eq!(directory.generation, directories.borrow()[0].generation);
+            }
+            assert_eq!(
+                reader.counters().blocks_loaded,
+                if first.compressed { 1 } else { 3 }
+            );
+            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+            assert_eq!(outer.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn publications_report_removed_backings_and_preserve_unchanged_ones() {
+        static EVENTS: Mutex<Vec<Publication>> = Mutex::new(Vec::new());
+        set_publication_observer(|p| EVENTS.lock().unwrap().push(p));
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("data").unwrap();
+        ks.put(b"a", b"first").unwrap();
+        engine.flush().unwrap();
+        let first_generation = directory_generations(&engine)[0].1;
+        let source = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&source);
+        let mut reader = engine.reader();
+        with_lookup_observer(Box::new(move |b| sink.borrow_mut().push(b)), || {
+            assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"first"[..]));
+        });
+        let source = source.borrow()[0].cache_id;
+        ks.put(b"z", b"second").unwrap();
+        engine.flush().unwrap();
+        let second_generation = directory_generations(&engine)[0].1;
+        assert_ne!(first_generation, second_generation);
+        let events = EVENTS.lock().unwrap();
+        assert!(events.iter().any(|p| p.generation == first_generation));
+        let second = events
+            .iter()
+            .find(|p| p.generation == second_generation)
+            .unwrap();
+        assert!(!second.removed.contains(&source));
+        drop(events);
+        let mut merge = MergeWorkspace::new();
+        while compact_step(&engine, &mut merge).unwrap() {}
+        engine.wait_for_compaction().unwrap();
+        let generation = directory_generations(&engine)[0].1;
+        assert_ne!(generation, second_generation);
+        assert!(
+            EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.generation > second_generation && p.removed.contains(&source))
+        );
+        assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"first"[..]));
     }
 }

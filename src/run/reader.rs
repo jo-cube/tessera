@@ -46,6 +46,46 @@ pub struct BlockDecode {
     pub compressed: bool,
 }
 
+/// One point-lookup block probe, including probes served by the local memo.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug)]
+pub struct LookupBlock {
+    /// Immutable backing identity, shared by bounded aliases and never reused.
+    pub cache_id: u64,
+    /// Zero-based physical block index.
+    pub block: usize,
+    /// Raw frame length.
+    pub decoded_bytes: usize,
+    /// Whether this frame needs decompression.
+    pub compressed: bool,
+    /// The lookup buffer selected by latest-version resolution.
+    pub buffer: usize,
+    /// Whether this probe reused the buffer without loading the frame.
+    pub memo_hit: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+type LookupSink = Box<dyn FnMut(LookupBlock)>;
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static LOOKUP_SINK: std::cell::RefCell<Option<LookupSink>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Delivers every point block probe on this thread, restoring any outer observer.
+#[cfg(feature = "diagnostics")]
+pub fn with_lookup_observer<R>(sink: LookupSink, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<LookupSink>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOOKUP_SINK.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(LOOKUP_SINK.with(|s| s.borrow_mut().replace(sink)));
+    f()
+}
+
 #[cfg(feature = "diagnostics")]
 mod observer {
     use super::BlockDecode;
@@ -686,6 +726,11 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(())
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn cache_identity(&self) -> u64 {
+        self.backing.cache_id
+    }
+
     pub(crate) fn storage_id(&self) -> usize {
         Arc::as_ptr(&self.backing).addr()
     }
@@ -1169,6 +1214,8 @@ impl LookupWorkspace {
             &mut self.decompressor,
             &mut self.blocks_loaded,
             &mut self.decoded_bytes,
+            #[cfg(feature = "diagnostics")]
+            buffer,
             #[cfg(feature = "diagnostics")]
             &mut self.crc_bytes,
         )?;
@@ -1918,6 +1965,8 @@ impl<'a> RunView<'a> {
             blocks_loaded,
             decoded_bytes,
             #[cfg(feature = "diagnostics")]
+            0,
+            #[cfg(feature = "diagnostics")]
             crc_bytes,
         )?
         else {
@@ -1992,6 +2041,7 @@ impl<'a> RunView<'a> {
         decompressor: &mut Decompressor,
         blocks_loaded: &mut u64,
         decoded_bytes: &mut u64,
+        #[cfg(feature = "diagnostics")] buffer: usize,
         #[cfg(feature = "diagnostics")] crc_bytes: &mut u64,
     ) -> Result<Option<(u64, Located<'a>)>, CorruptRun> {
         if target < self.min_key || self.slice.is_some_and(|r| target < r.min || target > r.max) {
@@ -2003,6 +2053,19 @@ impl<'a> RunView<'a> {
         let frame = self.frame(block)?;
         let identity = (self.cache_id, block);
         let hit = self.cache_id != 0 && *memo == Some(identity);
+        #[cfg(feature = "diagnostics")]
+        LOOKUP_SINK.with(|s| {
+            if let Some(sink) = &mut *s.borrow_mut() {
+                sink(LookupBlock {
+                    cache_id: self.cache_id,
+                    block,
+                    decoded_bytes: frame.decoded_len,
+                    compressed: frame.codec != Codec::None,
+                    buffer,
+                    memo_hit: hit,
+                });
+            }
+        });
         if !hit {
             // A failed decode must never leave an identity for overwritten bytes.
             *memo = None;

@@ -1468,6 +1468,8 @@ impl Core {
         let Some(directory) = keyspaces::directory_of(taken.directories(), keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe_lookup(keyspace, directory, key);
         // The cache key, the keyspace prefix and `key`, stays in `value`
         // until a miss is recorded.
         if let Some(records) = &self.records {

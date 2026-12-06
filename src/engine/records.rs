@@ -103,6 +103,11 @@ impl RecordCache {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn hash(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
+    }
+
     fn shard(&self, key: &[u8]) -> (u64, &Shard) {
         let hash = self.hasher.hash_one(key);
         (hash, &self.shards[hash as usize % SHARDS])

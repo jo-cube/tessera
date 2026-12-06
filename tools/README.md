@@ -121,3 +121,55 @@ content.
 - `proof` gives segment counts sampled, spliced and accepted by zstd, followed
   by verified frames and the counts that reused dictionary Huffman or FSE
   tables.
+
+## Cache policy traces
+
+The counters example can export lookup inputs for an offline cache model. Run
+`counters --cache-trace PATH.oplog.zst` through the validation runner. The input
+uses the `TSOPLOG1` format from the replay harness. It replays mutations in file
+order, explicitly flushes, settles the store, then walks every live key. Original
+keyspace numbers are retained; names are local to the exporter.
+
+The CSV stream contains:
+
+- `phase,load|settled|mixed`: separates initial loading, the settled map, and
+  the optional second mutation replay.
+- `write,keyspace,key_hex`: original mutation order, including deletes.
+- `publication,keyspace,generation,removed`: a changed directory and semicolon
+  separated backing identities absent from its new run set. A level-only move
+  preserves the generation and emits no event. Removal from the directory does
+  not mean the backing's last reader or snapshot has released it.
+- `map,keyspace,key_hex,generation,value_len,probes`: one row per settled live
+  key. Each semicolon separated probe is
+  `cache_id:block:decoded_len:compressed:buffer:memo_hit`. Compression and memo
+  hits are `0` or `1`. Backing identities never repeat within the process and
+  are shared by bounded aliases. They are not persistent IDs across exports.
+- `realget,keyspace,key_hex,generation,value_len,candidates,probes,loads,raw`:
+  a get or the read half of an update in the original oplog, before its write.
+  A blank generation means memtables resolved the read. `candidates` lists all
+  range-admitted backing identities before Bloom and sequence pruning;
+  `probes` lists the blocks actually visited. A missing value has length `-1`.
+  The last two fields are actual reader counter deltas.
+- `raw,bytes`: settled live key and value bytes, without record overhead.
+
+`--cache-mixed` additionally replays the mutations over the settled store,
+reading ten keys after each mutation. Reads cycle through the original mutation
+order restricted to settled live keys. These rows use `get` with the `realget`
+schema. Original source reads appear only in the initial `load` phase. This
+mode preserves real flush and compaction publications, rather than simulating
+an invalidation frequency. Rows may interleave with publication callbacks;
+each get names the immutable directory it actually read, even if a newer
+publication was printed before that get completed. Scans are not exported.
+
+For a real-engine policy check, add `--cache-requests PATH.csv`, optionally
+`--cache-bytes BYTES` (default off) and `--cache-readers COUNT` (1–128). Each
+request is `keyspace,key_hex,reader_index`. Requests run serially in file order
+against distinct, persistent reader workspaces. This isolates policy counts
+from scheduling; the reader count is not a throughput or contention experiment.
+The output includes a reference `map` row for each distinct requested key,
+read through a separate snapshot reader on the same settled store, and the
+actual randomized record-cache `hash,keyspace,key_hex,hash`
+and `check,requests,blocks_loaded,decoded_bytes,record_hits,record_misses`.
+The initial load skips source reads in this mode, leaving the record cache cold.
+`--threads` sets builders and `--compression` sets compression in both modes.
+Standalone block-map export requires the record cache to be off so it cannot hide probes.

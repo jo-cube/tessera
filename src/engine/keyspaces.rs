@@ -305,7 +305,10 @@ impl SharedState {
     ) {
         for id in ids {
             let space = self.space_mut(id);
-            space.directory = Arc::new(RunDirectory::from_levels(&space.levels));
+            let directory = Arc::new(RunDirectory::from_levels(&space.levels));
+            #[cfg(feature = "diagnostics")]
+            super::diagnostics::observe_publication(id, &space.directory, &directory);
+            space.directory = directory;
             self.account_runs(id);
         }
         self.refresh_directories(dir_version);

@@ -9,6 +9,11 @@
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
 //! [--shared-writes] [SCENARIO...]`
 //!
+//! `--cache-trace OPLOG` exports settled live-key block probes and publication
+//! events; `--cache-mixed` also replays writes with ten read-back gets each.
+//! `--cache-requests CSV --cache-bytes BYTES --cache-readers COUNT` checks a
+//! serialized request stream against independent reader workspaces.
+//!
 //! `--shared-writes` prints only the writes one operation makes, on an idle
 //! engine, to memory other threads share: engine-wide, per partition and
 //! striped (`shared_writes` rows, means over repeated operations).
@@ -24,6 +29,7 @@ use tessera::diagnostics::{
 use tessera::{Compression, Engine, Keyspace, Options, PartitionKey, WriteBatch};
 
 pub(crate) mod c2;
+mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
 mod zipf;
@@ -1316,6 +1322,11 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         )
     });
 
+    let mut cache_mixed = false;
+    let mut cache_trace = None;
+    let mut cache_requests = None;
+    let mut cache_bytes = 0;
+    let mut cache_readers = 1;
     let mut variant = String::from("default");
     let mut settle = false;
     let mut threads = 1;
@@ -1330,6 +1341,11 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--cache-mixed" => cache_mixed = true,
+            "--cache-trace" => cache_trace = Some(args.next().expect("OPLOG")),
+            "--cache-requests" => cache_requests = Some(args.next().expect("CSV")),
+            "--cache-bytes" => cache_bytes = args.next().expect("BYTES").parse().unwrap(),
+            "--cache-readers" => cache_readers = args.next().expect("COUNT").parse().unwrap(),
             "--variant" => variant = args.next().expect("LABEL"),
             "--settle" => settle = true,
             "--threads" => {
@@ -1370,6 +1386,22 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             _ => names.push(arg),
         }
     }
+    if let Some(path) = cache_trace {
+        cache_trace::run(
+            &path,
+            cache_requests.as_deref(),
+            cache_bytes,
+            cache_readers,
+            cache_mixed,
+            threads,
+            flags.compression,
+        );
+        return;
+    }
+    assert!(
+        cache_requests.is_none() && !cache_mixed && cache_bytes == 0 && cache_readers == 1,
+        "cache replay options require --cache-trace"
+    );
     let scenarios = [
         Scenario {
             name: "A",
