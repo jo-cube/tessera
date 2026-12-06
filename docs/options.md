@@ -19,20 +19,21 @@ before any worker starts or file is touched; out-of-range values fail with
 
 ### `memory_limit`
 
-An engine-wide writer admission budget in bytes, not a hard cap on process RSS.
-Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
+The most memory Tessera charges, in bytes, across all keyspaces; not a cap on
+process RSS. Minimum is 2 MiB so the active memtable can fill at least one
+1 MiB pool chunk.
 
 - Covers memtables, live and retained runs, directory pages, dictionaries,
   record-cache entries, pool reserve and slack, build output and workspace, and
   [idle reader buffers](../ARCHITECTURE.md#reads-and-record-cache).
   See [Memory and admission](guide.md#memory-and-admission) for accounting details.
-- Below `memory_limit`, writers proceed without waiting on memory; at or above
-  `memory_limit`, they shed cache, trim the reserve, flush and request reclaim,
-  failing with `ErrorKind::MemoryLimit` only when nothing can be reclaimed.
-  Deletes in keyspaces holding data may use an engine-wide delete reserve
-  (`min(memtable_size / 8, memory_limit / 16)`) above the writer ceiling.
-  See [Memory and admission](guide.md#memory-and-admission) for states,
-  training headroom and the overshoot bound.
+- Is split into shares for background build workspace, a delete reserve and
+  writers. Below the writer ceiling, writers proceed without waiting on
+  memory; at or above it, they shed cache, trim the reserve, flush and request
+  reclaim, failing with `ErrorKind::MemoryLimit` only when nothing can be
+  reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
+  shares, states, training headroom and how far charged memory can exceed
+  `memory_limit`.
 - Also caps `record_cache_size` at `memory_limit / 16`, caps automatic memtable
   partitions at `(memory_limit / 4 MiB).max(1)`, caps the build workspace
   bound at `memory_limit / 8`, and controls checkpoint recovery concurrency

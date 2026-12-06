@@ -182,8 +182,9 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Memory and admission
 
-`Options::memory_limit` is a shared writer-admission budget across all
-keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
+`Options::memory_limit` is the most memory Tessera charges across all
+keyspaces, apart from the steps listed below; it is not a cap on process RSS.
+`Stats::memory_used` sums:
 
 - active and frozen memtables (arena bytes including overwritten payloads, plus
   80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
@@ -205,13 +206,13 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 
 **Admission shares and states:**
 
-When `memory_limit` (`L`) is set:
+When `memory_limit` (`L`) is set, it is split into three shares:
 
-- **Writer ceiling (`W`):** `L`.
-- **Background bound (`B`):** `min(64 MiB × background_threads, L / 8)` for
-  parallel build workspace.
+- **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
+  the workspace of parallel builds.
 - **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
-  and used only above `W` (up to `W + D`).
+  and used only above the writer ceiling.
+- **Writer ceiling (`W`):** `L − B − D`.
 
 Admission evaluates three states from ledger totals at grant time:
 
@@ -227,14 +228,27 @@ Admission evaluates three states from ledger totals at grant time:
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
   without consuming a sequence number.
 
-Optional dictionary training sizes its sample below `W − max(B, W / 10)`,
-leaving at least `max(B, W / 10)` of headroom below `W` so training does not
-push writers into `Full` on its own.
+Background builds start only while their workspace fits below `L`. Optional
+dictionary training sizes its sample below `W − W / 10`, leaving a tenth of the
+writer ceiling as headroom so training does not push writers into `Full` on
+its own.
 
-Admitted memory can exceed `W` (or `W + D` with deletes) by up to one 64 KiB
-credit step per active partition (or a single larger record up to
-`memtable_size`), plus up to one 1 MiB chunk per partition when an empty pool
-reserve checks out a fresh chunk, plus `B` for background builds.
+Charged memory can exceed `L` by:
+
+- one 64 KiB credit step per active partition (or one larger record, up to
+  `memtable_size`), plus one 1 MiB chunk per partition and per running build
+  when the pool reserve is empty;
+- build output, which is charged as it is written and stays beside the build's
+  inputs until publication retires them. `B` covers workspace, not output, so
+  a build can add up to its inputs' stored size: a flush up to its cohort, a
+  bottom-level piece about one run, another compaction its source runs
+  (at most `L / 8`) and what they overlap;
+- a build started alone: when no other build is running, the oldest waiting
+  one starts even if its workspace does not fit. Its workspace is about 1 MiB
+  plus the largest block per input run, so a wide merge of many small runs
+  under a small `memory_limit` can exceed `L` by tens of MiB.
+
+**Waits:**
 
 - Reads, snapshots, checkpoints and background maintenance never wait on the
   budget.

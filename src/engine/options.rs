@@ -15,8 +15,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// The writer admission budget in bytes, at least 2 MiB; `None` (the
-    /// default) is unlimited. See [Memory](crate#memory).
+    /// The most memory the engine charges, in bytes, at least 2 MiB; `None`
+    /// (the default) is unlimited. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
     /// Bytes one memtable is charged before it is flushed into runs
     /// (default 64 MiB). A record is charged its key, its value and 80 bytes,

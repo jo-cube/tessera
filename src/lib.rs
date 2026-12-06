@@ -75,12 +75,14 @@
 //!
 //! # Memory
 //!
-//! [`Options::memory_limit`] is an engine-wide writer admission budget (at
-//! least 2 MiB; `None` is unlimited), not a cap on process RSS. Above 90%
-//! writers evict record-cache entries and wait briefly; at 100% they flush and
-//! ask compaction to reclaim, failing with [`ErrorKind::MemoryLimit`] only when
-//! nothing can be reclaimed. Reads, snapshots, checkpoints and maintenance
-//! never wait on the budget. See `docs/guide.md` and `docs/options.md`.
+//! [`Options::memory_limit`] is the most memory the engine charges (at least
+//! 2 MiB; `None` is unlimited), apart from small stated steps; it is not a cap
+//! on process RSS. Part of it is kept for background build workspace and a
+//! delete reserve. Writers stop below the rest: they evict record-cache
+//! entries, flush and ask compaction to reclaim, failing with
+//! [`ErrorKind::MemoryLimit`] only when nothing can be reclaimed. Reads,
+//! snapshots, checkpoints and maintenance never wait on the limit. See
+//! `docs/guide.md` and `docs/options.md`.
 //!
 //! # Checkpoints
 //!

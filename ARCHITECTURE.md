@@ -313,9 +313,9 @@ from sorted records with bounded raw buffering.
 
 ## Memory accounting
 
-`memory_limit` is an admission budget, not an allocation hook; see
-[Memory and admission](docs/guide.md#memory-and-admission) for the components
-summed in `Stats::memory_used`, the writer ceiling and delete reserve, the
+`memory_limit` caps charged memory at admission, not through an allocation
+hook; see [Memory and admission](docs/guide.md#memory-and-admission) for the
+components summed in `Stats::memory_used`, the shares, the
 `Open`/`Full`/`Refused` states, training headroom and the overshoot bound.
 Shared sources count once. Maintenance (flushes, compaction, checkpoints) is
 never refused so reclamation always makes progress.
