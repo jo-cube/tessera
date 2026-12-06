@@ -225,14 +225,9 @@ impl Core {
         let pool_reserve = ledger.held(Account::PoolReserve);
         let snapshots = ledger.held(Account::Retained) + retired_memtables;
         // The ledger's charges, then the sources read where they are kept.
-        let used = [
-            ledger.used(),
-            memtables,
-            retired_memtables,
-            pool_unaccounted,
-        ]
-        .into_iter()
-        .fold(0usize, usize::saturating_add);
+        let used = [ledger.used(), memtables, retired_memtables]
+            .into_iter()
+            .fold(0usize, usize::saturating_add);
         Usage {
             used,
             dictionaries,

@@ -4,14 +4,14 @@
 //! lock. Writers that wait for memory wait in one place, [`Ledger::wait`],
 //! and a returned charge wakes them.
 //!
-//! Sources that change on every write (memtable usage and the pool's
-//! checked-out slack) are not charges: the engine adds them when it reads
-//! the total, so that a write shares no cache line with other writers.
+//! Pool slack is read from partitioned counters: changing used bytes shares
+//! no cache line with writers in other partitions. Memtable usage is still
+//! added by the engine when it reads the total.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// What a charge pays for.
@@ -27,6 +27,8 @@ pub(crate) enum Account {
     Cache,
     /// Chunks kept in the pool's free reserve.
     PoolReserve,
+    /// Checked-out chunk capacity beyond its logically charged used bytes.
+    PoolSlack,
     /// Immutable run backing, including metadata.
     Runs,
     /// Run backing removed from the live catalog but still referenced.
@@ -38,7 +40,7 @@ pub(crate) enum Account {
 }
 
 impl Account {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
 }
 
 /// One account's total, on a cache line of its own.
@@ -180,6 +182,9 @@ impl Admission {
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
     held: [Held; Account::COUNT],
+    /// Shares counters, not the pool itself, so chunks can outlive the pool
+    /// without a cycle or losing their final-drop accounting.
+    pool_slots: OnceLock<Arc<[crate::chunk::UsageSlot]>>,
     /// Threads inside [`Ledger::wait`]; a returned charge notifies only
     /// while it is not zero.
     waiting: AtomicUsize,
@@ -191,6 +196,22 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub(crate) fn new() -> Arc<Self> {
         Arc::default()
+    }
+
+    pub(crate) fn track_pool(&self, slots: Arc<[crate::chunk::UsageSlot]>) {
+        self.pool_slots.set(slots).expect("one pool per ledger");
+    }
+
+    pub(crate) fn return_chunk(&self, slot: usize, used: usize) {
+        self.pool_slots.get().expect("pool is registered")[slot].returned(used);
+    }
+
+    fn pool_slack(&self) -> usize {
+        self.pool_slots.get().map_or(0, |slots| {
+            slots
+                .iter()
+                .fold(0usize, |sum, slot| sum.saturating_add(slot.slack()))
+        })
     }
 
     /// Charges `bytes` to `account` until the returned charge drops.
@@ -349,12 +370,17 @@ impl Ledger {
 
     /// The bytes charged to `account`.
     pub(crate) fn held(&self, account: Account) -> usize {
+        if account == Account::PoolSlack {
+            return self.pool_slack();
+        }
         self.held[account as usize].0.load(SeqCst)
     }
 
     /// The bytes charged to every account, each read once.
     pub(crate) fn totals(&self) -> Totals {
-        Totals(self.held.each_ref().map(|held| held.0.load(SeqCst)))
+        let mut totals = self.held.each_ref().map(|held| held.0.load(SeqCst));
+        totals[Account::PoolSlack as usize] = self.pool_slack();
+        Totals(totals)
     }
 
     /// The bytes charged to every account.

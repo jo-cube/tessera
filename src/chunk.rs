@@ -30,18 +30,33 @@ impl State {
 /// partitions do not share a write cache line on every record.
 #[repr(align(128))]
 #[derive(Default, Debug)]
-struct UsageSlot {
+pub(crate) struct UsageSlot {
+    /// Checked-out chunk capacity assigned to this slot; changes per chunk.
+    capacity: AtomicUsize,
     /// Logically charged bytes across checked-out chunks assigned to this slot.
     used: AtomicUsize,
     /// Admitted key and value bytes ingested through this slot.
     ingested: AtomicU64,
 }
 
+impl UsageSlot {
+    pub(crate) fn slack(&self) -> usize {
+        self.capacity
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.used.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn returned(&self, used: usize) {
+        self.used.fetch_sub(used, Ordering::Relaxed);
+        self.capacity.fetch_sub(CHUNK_BYTES, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 struct Pool {
     state: Mutex<State>,
     /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
-    slots: Box<[UsageSlot]>,
+    slots: Arc<[UsageSlot]>,
     counters: Counters,
     /// The memory ledger of the engine this pool belongs to.
     ledger: Arc<Ledger>,
@@ -156,6 +171,8 @@ impl ChunkPool {
     pub(crate) fn with_slots(reserve_bytes: usize, slots: usize) -> Self {
         let count = slots.max(1);
         let ledger = Ledger::new();
+        let slots = (0..count).map(|_| UsageSlot::default()).collect();
+        ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
             state: Mutex::new(State {
                 free: Vec::new(),
@@ -163,7 +180,7 @@ impl ChunkPool {
                 in_use: 0,
                 limit: reserve_bytes / CHUNK_BYTES,
             }),
-            slots: (0..count).map(|_| UsageSlot::default()).collect(),
+            slots,
             counters: Counters::default(),
             ledger,
         }))
@@ -331,6 +348,9 @@ impl ChunkPool {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.in_use += 1;
+            self.0.slots[slot]
+                .capacity
+                .fetch_add(CHUNK_BYTES, Ordering::Relaxed);
             let reused = state.free.pop();
             state.reserve_changed();
             reused
@@ -341,6 +361,7 @@ impl ChunkPool {
             used: 0,
             slot,
             pool: Arc::downgrade(&self.0),
+            ledger: Some(Arc::clone(&self.0.ledger)),
         }
     }
 
@@ -382,6 +403,7 @@ impl ChunkPool {
             free
         };
         drop(dropped);
+        self.0.ledger.notify();
     }
 }
 
@@ -390,6 +412,9 @@ pub(crate) struct Chunk {
     pool: Weak<Pool>,
     used: usize,
     slot: usize,
+    /// Keeps the partition counters alive through final drop, even without
+    /// the pool. Exact allocations are charged by their holder instead.
+    ledger: Option<Arc<Ledger>>,
 }
 
 impl Chunk {
@@ -399,6 +424,7 @@ impl Chunk {
             pool: Weak::new(),
             used: 0,
             slot: 0,
+            ledger: None,
         }
     }
 
@@ -409,6 +435,7 @@ impl Chunk {
             pool: Weak::new(),
             used: 0,
             slot: 0,
+            ledger: None,
         }
     }
 
@@ -469,14 +496,17 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
             let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.slots[self.slot]
-                .used
-                .fetch_sub(self.used, Ordering::Relaxed);
+            pool.ledger.return_chunk(self.slot, self.used);
             state.in_use -= 1;
             if state.free.len() < state.limit {
                 state.free.push(std::mem::take(&mut self.bytes));
                 state.reserve_changed();
             }
+        } else if let Some(ledger) = &self.ledger {
+            ledger.return_chunk(self.slot, self.used);
+        }
+        if let Some(ledger) = &self.ledger {
+            ledger.notify();
         }
     }
 }
@@ -492,6 +522,47 @@ impl fmt::Debug for Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_ledger_counts_slack_through_reuse_clone_and_trim() {
+        let pool = ChunkPool::with_slots(CHUNK_BYTES, 3);
+        let check = || {
+            let (free, _, _, slack) = pool.accounting();
+            assert_eq!(pool.ledger().used(), free + slack);
+        };
+        check();
+        let mut first = pool.take_in(0);
+        let mut second = pool.take_in(2);
+        check();
+        first.set_used_in(&pool, 1000);
+        second.set_used_in(&pool, 3000);
+        check();
+        let copy = first.clone();
+        check();
+        first.set_used_in(&pool, 400);
+        check();
+        drop(second);
+        check();
+        let reused = pool.take_in(1);
+        check();
+        drop((first, copy, reused));
+        check();
+        pool.trim();
+        check();
+        assert_eq!(pool.ledger().used(), 0);
+    }
+
+    #[test]
+    fn pool_ledger_counts_slack_until_the_chunk_outliving_its_pool_drops() {
+        let pool = ChunkPool::new(CHUNK_BYTES);
+        let ledger = Arc::clone(pool.ledger());
+        let mut chunk = pool.take();
+        chunk.set_used_in(&pool, 123);
+        drop(pool);
+        assert_eq!(ledger.used(), CHUNK_BYTES - 123);
+        drop(chunk);
+        assert_eq!(ledger.used(), 0);
+    }
 
     #[test]
     fn reuse_returns_the_same_allocation_and_only_keeps_the_reserve() {
@@ -632,6 +703,7 @@ mod tests {
                 expected_chunks * CHUNK_BYTES - SLOTS * expected_used_per_slot
             );
             assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
+            assert_eq!(pool.ledger().used(), reserve + unaccounted);
             release_barrier.wait();
 
             for producer in producers {
@@ -646,5 +718,6 @@ mod tests {
             (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES, 0)
         );
         assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
+        assert_eq!(pool.ledger().used(), SLOTS * CHUNK_BYTES);
     }
 }

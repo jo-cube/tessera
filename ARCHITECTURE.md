@@ -327,6 +327,10 @@ retained account and the last backing reference returns it. Bounded views share
 one charge. Run usage needs no retired-source scan. Directory pages hold their
 own allocation charges through final drop; shared versions count each page once.
 Idle reader slots hold a charge that changes only with retained capacity.
+The ledger reads checked-out pool slack from shared partition counters;
+capacity changes only at chunk checkout and return, while appends update the
+partition's existing used-byte counter. Chunks keep those counters alive through
+final drop, including when they outlive the pool.
 Workspace upper bounds,
 dictionaries, record-cache shards and the chunk pool's free reserve also hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
