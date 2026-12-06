@@ -166,6 +166,32 @@ fn writers_under_memory_pressure_shed_the_cache() {
     assert!(used > 8 << 20, "shed before the soft limit at {used}");
 }
 
+/// Readers admit no block while the ledger already charges the whole
+/// `memory_limit`: a cached block is optional memory, not one of the
+/// documented overshoots.
+#[test]
+fn readers_cache_no_block_at_the_memory_limit() {
+    let limit = 16 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        ..cached(64 << 20)
+    })
+    .unwrap();
+    let ks = engine.ks();
+    load(&engine, &ks, 20_000);
+    let ledger = engine.core.chunks.ledger();
+    assert!(ledger.used() < limit);
+    let _rest = ledger.charge(Account::Runs, limit - ledger.used());
+    read_twice(&engine, &ks, 20_000);
+    let held = blocks(&engine).held_blocks();
+    assert_eq!(
+        held,
+        0,
+        "the cache took {held} bytes of blocks with {} charged against a {limit} limit",
+        ledger.used()
+    );
+}
+
 #[test]
 fn with_the_cache_off_every_thread_decodes_and_nothing_is_charged() {
     let engine = Engine::in_memory(cached(0)).unwrap();
