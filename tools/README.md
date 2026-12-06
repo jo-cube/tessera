@@ -170,5 +170,13 @@ read through a separate snapshot reader on the same settled store, and the
 actual randomized record-cache `hash,keyspace,key_hex,hash`
 and `check,requests,blocks_loaded,decoded_bytes,record_hits,record_misses`.
 The initial load skips source reads in this mode, leaving the record cache cold.
+
+For block-cache counts, add `--cache-kids PATH.csv` and optionally
+`--block-cache-bytes BYTES` (default off). The file holds `case,LABEL,READERS`
+lines, each followed by `kid,reader_index` rows, where a kid is a live key's
+position in keyspace and key order after settling. Each case starts from an
+empty block cache and fresh readers, runs serially like `--cache-requests`, and
+prints `kids,LABEL,READERS,gets,blocks_loaded,decoded_bytes,block_hits,block_misses`
+after a `kids_keys,COUNT` row.
 `--threads` sets builders and `--compression` sets compression in both modes.
 Standalone block-map export requires the record cache to be off so it cannot hide probes.
