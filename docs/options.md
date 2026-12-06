@@ -22,6 +22,9 @@ before any worker starts or file is touched; out-of-range values fail with
 An engine-wide writer admission budget in bytes, not a hard cap on process RSS.
 Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
 
+- Covers memtables, live and retained runs, directory pages, dictionaries,
+  record-cache entries, pool reserve and slack, and build output and workspace.
+  See [Memory and admission](guide.md#memory-and-admission) for accounting details.
 - Below 90%, writers proceed. Above 90%, writers evict record-cache entries
   worth the excess, then wait briefly for publication. At 100%, they flush and
   ask compaction to reclaim; writes fail with `ErrorKind::MemoryLimit` only

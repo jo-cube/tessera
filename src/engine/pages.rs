@@ -5,11 +5,15 @@ use std::ops::{Bound, Index, RangeBounds};
 use std::sync::Arc;
 
 use super::SharedRun;
+use crate::ledger::{Account, Charge, Ledger};
 
 const LEAF: usize = 64;
 const FANOUT: usize = 16;
 
 pub(super) trait Entry: Clone {
+    fn ledger(&self) -> Option<&Arc<Ledger>> {
+        None
+    }
     fn sequence(&self) -> u64;
     fn touches(count: usize);
     fn min_key(&self) -> &[u8] {
@@ -29,6 +33,10 @@ pub(super) trait Entry: Clone {
 }
 
 impl Entry for SharedRun {
+    fn ledger(&self) -> Option<&Arc<Ledger>> {
+        self.run.ledger()
+    }
+
     fn sequence(&self) -> u64 {
         self.run.max_seq()
     }
@@ -84,6 +92,8 @@ struct Page<T> {
     weight: usize,
     max_seq: u64,
     heap: usize,
+    // Own allocation only: shared children and nested pages charge themselves.
+    charge: Option<Charge>,
 }
 
 impl<T: Entry> Clone for Page<T> {
@@ -94,6 +104,10 @@ impl<T: Entry> Clone for Page<T> {
         });
         let mut page = Self {
             body: self.body.clone(),
+            charge: self
+                .charge
+                .as_ref()
+                .map(|c| c.ledger().charge(Account::Directory, 0)),
             first: self.first.clone(),
             last: self.last.clone(),
             max_end: self.max_end.clone(),
@@ -108,13 +122,14 @@ impl<T: Entry> Clone for Page<T> {
 }
 
 impl<T: Entry> Page<T> {
-    fn new(body: Body<T>) -> Self {
+    fn new(body: Body<T>, ledger: Option<&Arc<Ledger>>) -> Self {
         let last = match &body {
             Body::Leaf(entries) => entries.last().unwrap().clone(),
             Body::Branch(children) => children.last().unwrap().last.clone(),
         };
         let mut page = Self {
             body,
+            charge: ledger.map(|l| l.charge(Account::Directory, 0)),
             first: last.clone(),
             max_end: last.clone(),
             last,
@@ -166,6 +181,13 @@ impl<T: Entry> Page<T> {
         self.weight = weight;
         self.max_seq = seq;
         self.heap = size_of::<Self>() + heap;
+        if let Some(charge) = &mut self.charge {
+            let capacity = match &self.body {
+                Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
+                Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
+            };
+            charge.resize(size_of::<Self>() + 2 * size_of::<usize>() + capacity);
+        }
     }
 
     fn set(&mut self, mut at: usize, entry: T) {
@@ -264,7 +286,10 @@ impl<T: Entry> Page<T> {
                 Body::Leaf(entries) => Body::Leaf(entries.split_off(entries.len() / 2)),
                 Body::Branch(children) => Body::Branch(children.split_off(children.len() / 2)),
             };
-            Some(Arc::new(Self::new(body)))
+            Some(Arc::new(Self::new(
+                body,
+                self.charge.as_ref().map(Charge::ledger),
+            )))
         } else {
             None
         };
@@ -372,6 +397,10 @@ impl<T> Default for Pages<T> {
 }
 
 impl<T: Entry> Pages<T> {
+    pub(super) fn ledger(&self) -> Option<&Arc<Ledger>> {
+        self.0.as_ref()?.charge.as_ref().map(Charge::ledger)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.len)
     }
@@ -535,13 +564,21 @@ impl<T: Entry> Pages<T> {
         }
     }
     pub(super) fn insert(&mut self, at: usize, entry: T) {
+        let ledger = entry.ledger().cloned();
+        self.insert_in(at, entry, ledger.as_ref());
+    }
+    pub(super) fn insert_in(&mut self, at: usize, entry: T, ledger: Option<&Arc<Ledger>>) {
         assert!(at <= self.len());
         let Some(root) = &mut self.0 else {
-            self.0 = Some(Arc::new(Page::new(Body::Leaf(vec![entry]))));
+            self.0 = Some(Arc::new(Page::new(Body::Leaf(vec![entry]), ledger)));
             return;
         };
         if let Some(right) = Arc::make_mut(root).insert(at, entry) {
-            *root = Arc::new(Page::new(Body::Branch(vec![root.clone(), right])));
+            let ledger = root.charge.as_ref().map(|c| Arc::clone(c.ledger()));
+            *root = Arc::new(Page::new(
+                Body::Branch(vec![root.clone(), right]),
+                ledger.as_ref(),
+            ));
         }
     }
     pub(super) fn push(&mut self, entry: T) {
@@ -589,6 +626,16 @@ impl<T: Entry> Extend<T> for Pages<T> {
 impl<T: Entry> FromIterator<T> for Pages<T> {
     fn from_iter<I: IntoIterator<Item = T>>(entries: I) -> Self {
         let entries: Vec<_> = entries.into_iter().collect();
+        let ledger = entries.first().and_then(Entry::ledger).cloned();
+        Self::from_iter_in(entries, ledger.as_ref())
+    }
+}
+impl<T: Entry> Pages<T> {
+    pub(super) fn from_iter_in(
+        entries: impl IntoIterator<Item = T>,
+        ledger: Option<&Arc<Ledger>>,
+    ) -> Self {
+        let entries: Vec<_> = entries.into_iter().collect();
         if entries.is_empty() {
             return Self::default();
         }
@@ -598,9 +645,10 @@ impl<T: Entry> FromIterator<T> for Pages<T> {
         let mut pages = Vec::with_capacity(count);
         while count > 0 {
             let take = remaining.div_ceil(count);
-            pages.push(Arc::new(Page::new(Body::Leaf(
-                entries.by_ref().take(take).collect(),
-            ))));
+            pages.push(Arc::new(Page::new(
+                Body::Leaf(entries.by_ref().take(take).collect()),
+                ledger,
+            )));
             remaining -= take;
             count -= 1;
         }
@@ -611,9 +659,10 @@ impl<T: Entry> FromIterator<T> for Pages<T> {
             pages = Vec::with_capacity(count);
             while count > 0 {
                 let take = remaining.div_ceil(count);
-                pages.push(Arc::new(Page::new(Body::Branch(
-                    children.by_ref().take(take).collect(),
-                ))));
+                pages.push(Arc::new(Page::new(
+                    Body::Branch(children.by_ref().take(take).collect()),
+                    ledger,
+                )));
                 remaining -= take;
                 count -= 1;
             }
@@ -680,6 +729,35 @@ impl<'a, T: Entry> IntoIterator for &'a Pages<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_charges_follow_unique_allocations_through_shared_edits() {
+        fn expected(versions: &[&Pages<u64>]) -> usize {
+            let mut allocations = std::collections::BTreeMap::new();
+            for pages in versions {
+                pages.allocations(&mut allocations);
+            }
+            allocations.values().sum::<usize>() + allocations.len() * 2 * size_of::<usize>()
+        }
+        let ledger = Ledger::new();
+        let mut pages = Pages::from_iter_in(0..4096, Some(&ledger));
+        let before = ledger.held(Account::Directory);
+        assert_eq!(before, expected(&[&pages]));
+        let old = pages.clone();
+        assert_eq!(ledger.held(Account::Directory), before);
+        pages.set(100, 7);
+        for _ in 0..2048 {
+            pages.remove(0);
+        }
+        for n in 4096..6144 {
+            pages.push(n);
+        }
+        assert_eq!(ledger.held(Account::Directory), expected(&[&pages, &old]));
+        drop(pages);
+        assert_eq!(ledger.held(Account::Directory), expected(&[&old]));
+        drop(old);
+        assert_eq!(ledger.held(Account::Directory), 0);
+    }
 
     #[test]
     fn shared_edits_match_a_vector_and_keep_old_roots() {

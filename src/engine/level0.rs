@@ -26,6 +26,10 @@ pub(super) struct Interval {
 }
 
 impl Entry for Interval {
+    fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
+        self.run.run.ledger()
+    }
+
     fn sequence(&self) -> u64 {
         self.run.run.max_seq()
     }
@@ -53,6 +57,10 @@ pub(super) struct FlushGroup {
 }
 
 impl Entry for FlushGroup {
+    fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
+        self.runs.ledger()
+    }
+
     fn sequence(&self) -> u64 {
         self.runs.max_seq()
     }
@@ -121,8 +129,8 @@ impl Level0Index {
         ranked.sort_by(rank_cmp);
         Self {
             intervals: intervals.into_iter().collect(),
+            ranked: Pages::from_iter_in(ranked, groups.ledger()),
             groups,
-            ranked: ranked.into_iter().collect(),
         }
     }
 
@@ -141,7 +149,7 @@ impl Level0Index {
             bound: group.runs.max_seq(),
         };
         let at = self.ranked.partition_point(|r| rank_cmp(r, &rank).is_lt());
-        self.ranked.insert(at, rank);
+        self.ranked.insert_in(at, rank, group.runs.ledger());
     }
 
     /// The position of flush `tag` among the flushes, and whether it has runs.

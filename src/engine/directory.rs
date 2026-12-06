@@ -194,7 +194,7 @@ impl RunDirectory {
     /// Requested reachable page/array payloads, excluding runs, Arc control
     /// words, allocator rounding and the outer directory. Each version counts
     /// its shared pages in its standalone footprint. Summing versions is not
-    /// physical memory usage: a ledger should charge allocation through final
+    /// physical memory usage: each page charges its own allocation through final
     /// drop. Catalog pages include their nested run-list pages once; cached
     /// boundary descriptors add references, not another payload charge.
     #[cfg(test)]

@@ -30,10 +30,12 @@ pub(crate) enum Account {
     Runs,
     /// Run backing removed from the live catalog but still referenced.
     Retained,
+    /// Immutable directory pages, shared by catalog versions.
+    Directory,
 }
 
 impl Account {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 }
 
 /// One account's total, on a cache line of its own.
@@ -187,6 +189,10 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    pub(crate) fn ledger(&self) -> &Arc<Ledger> {
+        &self.ledger
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

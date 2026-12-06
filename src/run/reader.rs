@@ -726,6 +726,14 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// The ledger that owns this run backing.
+    pub(crate) fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
+        self.backing
+            .charge
+            .as_ref()
+            .map(crate::ledger::Charge::ledger)
+    }
+
     /// Moves the backing's charge when its last live alias is removed.
     pub(crate) fn retire(&self) {
         if let Some(charge) = &self.backing.charge {

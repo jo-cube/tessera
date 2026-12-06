@@ -190,6 +190,7 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
   history);
 - published runs with their filters, indexes and metadata (`Stats::stored_bytes`
   plus held metadata);
+- immutable directory pages, counted once across shared versions until final drop;
 - retired runs and memtables kept alive by snapshots and scans
   (`Stats::snapshot_bytes`);
 - the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
