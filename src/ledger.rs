@@ -5,8 +5,8 @@
 //! and a returned charge wakes them.
 //!
 //! Pool slack is read from partitioned counters: changing used bytes shares
-//! no cache line with writers in other partitions. Memtable usage is still
-//! added by the engine when it reads the total.
+//! no cache line with writers in other partitions. Memtable families carry
+//! their credit through rotation and the last snapshot's drop.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -37,10 +37,12 @@ pub(crate) enum Account {
     Directory,
     /// Retained Rust buffer capacity in thread-local reader slots.
     Readers,
+    /// Active credit and visible frozen tables, including pinned history.
+    Memtables,
 }
 
 impl Account {
-    const COUNT: usize = 10;
+    const COUNT: usize = 11;
 }
 
 /// One account's total, on a cache line of its own.

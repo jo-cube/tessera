@@ -62,6 +62,8 @@ use crate::run::TARGET_BLOCK_COMPRESSED;
 use crate::run::{Encoding, RECORD_INPUT_OVERHEAD, Run, RunBuilder};
 mod arena;
 use arena::{Arena, Location};
+pub(crate) mod credit;
+use credit::Credit;
 
 #[cfg(test)]
 mod tests;
@@ -443,6 +445,7 @@ struct Table {
     /// Keep this after `arena` and `root` so a snapshot drops both before
     /// releasing the family reference used by batch admission.
     family: Arc<()>,
+    credit: Credit,
 }
 
 /// An update [`Table::admit_checked`] accepted, and where it goes.
@@ -452,6 +455,7 @@ struct Admitted<'v> {
     grows: usize,
     released: usize,
     bytes: Option<&'v [u8]>,
+    needed: usize,
 }
 
 impl Table {
@@ -467,6 +471,7 @@ impl Table {
             detached: 0,
             views: VecDeque::new(),
             family: Arc::new(()),
+            credit: Credit::new(pool.ledger()),
         }
     }
 
@@ -564,6 +569,7 @@ impl Table {
         if self.views.is_empty() && Arc::get_mut(&mut self.family).is_some() {
             let used = self.arena.used() + self.len * ENTRY_OVERHEAD;
             if charge <= self.budget.saturating_sub(used) {
+                self.credit.reserve(charge);
                 let seq = alloc_seq();
                 if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
                     return Err(TableError::SequenceNotIncreasing { seq, last });
@@ -587,10 +593,13 @@ impl Table {
                     }
                 }
                 self.last_seq = Some(seq);
+                self.credit
+                    .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
                 return Ok(seq);
             }
         }
         let admitted = self.admit_checked(key, bytes, value_len, charge)?;
+        self.credit.reserve(admitted.needed);
         let seq = alloc_seq();
         if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
             return Err(TableError::SequenceNotIncreasing { seq, last });
@@ -606,6 +615,7 @@ impl Table {
             grows,
             released,
             bytes,
+            needed: _,
         } = admitted;
         let (replacement, copied) = Slot::new(key, seq, bytes, &mut self.arena);
         self.detached += copied;
@@ -629,6 +639,8 @@ impl Table {
         self.len += usize::from(new);
         self.live = self.live - released + grows;
         self.last_seq = Some(seq);
+        self.credit
+            .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
     }
 
     /// Remaining checks of [`Self::write`] when snapshots may share storage or
@@ -660,6 +672,7 @@ impl Table {
             grows,
             released,
             bytes,
+            needed,
         })
     }
 
@@ -709,7 +722,7 @@ impl Table {
 
     /// A tree sharing every node with this one, which this table's later
     /// writes do not change.
-    fn share(&self) -> Self {
+    fn share(&self, credit: Credit) -> Self {
         Self {
             arena: self.arena.clone(),
             root: Arc::clone(&self.root),
@@ -721,6 +734,7 @@ impl Table {
             detached: 0,
             views: VecDeque::new(),
             family: Arc::clone(&self.family),
+            credit,
         }
     }
 
@@ -982,14 +996,19 @@ impl Memtable {
             mark: self.0.detached,
             live: self.0.arena.used() + self.0.len * ENTRY_OVERHEAD,
         });
+        let credit = self.0.credit.view(
+            self.0.detached,
+            self.0.arena.used() + self.0.len * ENTRY_OVERHEAD,
+        );
         FrozenMemtable {
-            table: self.0.share(),
+            table: self.0.share(credit),
             _pin: Some(pin),
         }
     }
 
     /// Ends the table's mutable life, in constant time and without copying.
-    pub fn freeze(self) -> FrozenMemtable {
+    pub fn freeze(mut self) -> FrozenMemtable {
+        self.0.credit.freeze();
         FrozenMemtable {
             table: self.0,
             _pin: None,
@@ -1007,6 +1026,10 @@ pub struct FrozenMemtable {
 }
 
 impl FrozenMemtable {
+    /// Moves this family's charge when the table leaves the visible cohorts.
+    pub(crate) fn retire(&self) {
+        self.table.credit.retire();
+    }
     /// Returns the latest update of `key`, which may be a tombstone, or `None`
     /// if the table holds nothing for it.
     #[cfg(test)]

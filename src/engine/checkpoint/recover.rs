@@ -148,7 +148,6 @@ impl Loaded {
                     &core.chunks,
                     slot,
                 );
-                core.sync_memtable_charged(slot, part);
             }
             let mut state = core.write_shared();
             state.next_keyspace = self.next_keyspace;

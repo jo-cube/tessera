@@ -832,7 +832,7 @@ impl Core {
             let end = self.write_preallocated(p, &mut part, entry.request.as_op(), &mut next_seq);
             guard.completed.push((entry.slot, Ok(end)));
         }
-        let after = self.note_active_charged(p, &mut part);
+        let after = self.note_active_charged(&mut part);
         if was_below && after >= self.quiet_tail_min() {
             self.arm_quiet_tail();
         }

@@ -543,9 +543,8 @@ impl Engine {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn stats(&self) -> Stats {
-        let parts = self.core.read_all_partitions();
         let state = self.core.read_shared();
-        let usage = self.core.usage_parts(&parts, &state);
+        let usage = self.core.usage_stats(&state);
         let keyspaces: Vec<_> = state
             .names
             .iter()
@@ -820,7 +819,8 @@ pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
     /// and indexes, retained snapshot sources, real build output, admitted
     /// workspace, pool reserve, record-cache entries, directory pages and idle
-    /// reader buffers. An admission budget, not a process memory figure.
+    /// reader buffers, including unused active memtable credit. An admission
+    /// budget, not a process memory figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,

@@ -187,7 +187,8 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 
 - active and frozen memtables (arena bytes including overwritten payloads, plus
   80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
-  history);
+  history), plus unused active credit bounded as described in
+  [Memory accounting](../ARCHITECTURE.md#memory-accounting);
 - published runs with their filters, indexes and metadata (`Stats::stored_bytes`
   plus held metadata);
 - immutable directory pages, counted once across shared versions until final drop;

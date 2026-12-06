@@ -328,6 +328,7 @@ impl<'e> BuiltFlush<'e> {
         // visible cohorts, so readers always see either the cohort or its runs.
         let (cohort, _release) = claim.publish();
         for table in cohort.tables() {
+            table.retire();
             // `Cohort` holds the engine's sole `Arc<FrozenMemtable>` (queue,
             // job and reader caches share `Arc<Cohort>`), and snapshots clone
             // the table under `shared.read()`, so a count above 1 means a

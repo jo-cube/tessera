@@ -39,6 +39,8 @@ pub(super) struct Progress {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) read_locks: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) catalog_read_locks: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) read_lock_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_groups: std::sync::atomic::AtomicU64,
@@ -210,67 +212,35 @@ pub(super) struct Usage {
 }
 
 impl Core {
-    fn usage_with_memtables(&self, memtables: usize, shared: &SharedState) -> Usage {
-        let retired_memtables = shared.retained_memtables();
-        let (_, pool_in_use, pool_cap, pool_unaccounted) = self.chunks.accounting();
+    /// Samples accounting without partition, catalog, or pool locks.
+    pub(super) fn usage_all(&self) -> Usage {
         let ledger = self.chunks.ledger().totals();
-        let (build_output, build_workspace) = (
-            ledger.held(Account::BuildOutput)
-                + ledger
-                    .held(Account::Runs)
-                    .saturating_sub(shared.run_bytes + shared.held_bytes),
-            ledger.held(Account::BuildWorkspace),
-        );
-        let dictionaries = ledger.held(Account::Dictionaries);
-        let pool_reserve = ledger.held(Account::PoolReserve);
-        let snapshots = ledger.held(Account::Retained) + retired_memtables;
-        // The ledger's charges, then the sources read where they are kept.
-        let used = [ledger.used(), memtables, retired_memtables]
-            .into_iter()
-            .fold(0usize, usize::saturating_add);
         Usage {
-            used,
-            dictionaries,
-            memtables,
-            snapshots,
-            pool_unaccounted,
-            pool_reserve,
-            pool_in_use,
-            pool_cap,
-            build_output,
-            build_workspace,
+            used: ledger.used(),
+            dictionaries: ledger.held(Account::Dictionaries),
+            memtables: ledger.held(Account::Memtables),
+            snapshots: ledger.held(Account::Retained),
+            pool_unaccounted: ledger.held(Account::PoolSlack),
+            pool_reserve: ledger.held(Account::PoolReserve),
+            build_output: ledger.held(Account::BuildOutput),
+            build_workspace: ledger.held(Account::BuildWorkspace),
             directory: ledger.held(Account::Directory),
             readers: ledger.held(Account::Readers),
+            ..Usage::default()
         }
     }
 
-    pub(super) fn usage_parts<G: std::ops::Deref<Target = PartState>>(
-        &self,
-        parts: &[G],
-        shared: &SharedState,
-    ) -> Usage {
-        let memtables = parts
-            .iter()
-            .fold(self.cohorts.frozen_charged(), |sum, part| {
-                sum.saturating_add(part.active.memory().charged)
-            });
-        self.usage_with_memtables(memtables, shared)
-    }
-
-    pub(super) fn usage_all(&self) -> Usage {
-        let parts = self.read_all_partitions();
-        let shared = self.read_shared();
-        self.usage_parts(&parts, &shared)
-    }
-
-    fn approx_usage(&self, shared: &SharedState) -> Usage {
-        let memtables = self
-            .partitions
-            .iter()
-            .fold(self.cohorts.frozen_charged(), |sum, part| {
-                sum.saturating_add(part.memtable_charged.load(Ordering::Relaxed))
-            });
-        self.usage_with_memtables(memtables, shared)
+    pub(super) fn usage_stats(&self, shared: &SharedState) -> Usage {
+        let mut usage = self.usage_all();
+        let (_, in_use, cap, _) = self.chunks.accounting();
+        usage.pool_in_use = in_use;
+        usage.pool_cap = cap;
+        usage.build_output += self
+            .chunks
+            .ledger()
+            .held(Account::Runs)
+            .saturating_sub(shared.run_bytes + shared.held_bytes);
+        usage
     }
 
     pub(super) fn validate_record(
@@ -326,7 +296,7 @@ impl Core {
                 return Ok(part);
             };
             let soft = limit - limit / 10;
-            if self.approx_usage(&self.read_shared()).used < soft {
+            if self.chunks.ledger().totals().used() < soft {
                 return Ok(part);
             }
         }
@@ -382,22 +352,13 @@ impl Core {
             }
             let (usage, active_charged, epoch, pending_cohort) = {
                 let parts = self.read_all_partitions();
-                let shared = self.read_shared();
-                // Sample cohort state first: cleanup can release retired tables
-                // without taking `shared`, invalidating an earlier usage sample.
-                let (frozen_charged, epoch, pending_cohort) = self.cohorts.admission_state();
+                // Sample cohort state before usage: cleanup can release tables
+                // and their charges without taking partition locks.
+                let (epoch, pending_cohort) = self.cohorts.admission_state();
                 let active_charged = parts.iter().fold(0usize, |sum, part| {
                     sum.saturating_add(part.active.memory().charged)
                 });
-                (
-                    self.usage_with_memtables(
-                        active_charged.saturating_add(frozen_charged),
-                        &shared,
-                    ),
-                    active_charged,
-                    epoch,
-                    pending_cohort,
-                )
+                (self.usage_all(), active_charged, epoch, pending_cohort)
             };
             // Cleanup can return chunks to the free reserve after the trim
             // above. That reserve is freed on demand, so it never counts
@@ -567,6 +528,80 @@ mod tests {
         );
     }
 
+    /// Reconstruct the former sum without using the ledger's memtable figure.
+    fn assert_memtable_ledger(core: &Core, credit_bound: usize) {
+        let stats = core.stats();
+        let old_sum = stats.active.charged
+            + stats.frozen.map_or(0, |frozen| frozen.charged)
+            + stats.run_bytes
+            + stats.held_bytes
+            + stats.pool_reserve_bytes
+            + stats.pool_unaccounted_bytes
+            + core.read_shared().retained().bytes
+            + stats.build_output_bytes
+            + stats.build_workspace_bytes
+            + stats.directory_bytes
+            + stats.reader_bytes;
+        let ledger = core.chunks.ledger().used();
+        assert!(ledger >= old_sum, "ledger {ledger} < former sum {old_sum}");
+        assert!(
+            ledger - old_sum <= credit_bound,
+            "unused credit {}",
+            ledger - old_sum
+        );
+    }
+
+    #[test]
+    fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
+        let core = fixture(0);
+        let ledger = Arc::clone(core.chunks.ledger());
+        for key in 0u32..128 {
+            core.put(&key.to_be_bytes(), &[1; 64]).unwrap();
+            assert_memtable_ledger(&core, (64 << 10) - 1);
+        }
+        let before = core.snapshot();
+        core.put(b"later", &[2; 4096]).unwrap();
+        assert_memtable_ledger(&core, (64 << 10) - 1);
+        let job = core.begin_flush().unwrap();
+        assert_memtable_ledger(&core, 0);
+        job.build().publish();
+        assert_memtable_ledger(&core, 0);
+        drop(before);
+        assert_memtable_ledger(&core, 0);
+
+        core.put(b"whole", &[3; 4096]).unwrap();
+        let job = core.begin_flush().unwrap();
+        let after = core.snapshot();
+        job.build().publish();
+        assert_memtable_ledger(&core, 0);
+        drop(after);
+        assert_memtable_ledger(&core, 0);
+
+        core.put(b"last", b"value").unwrap();
+        let survivor = core.snapshot();
+        drop(core);
+        assert!(ledger.used() > 0);
+        drop(survivor);
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn limited_writes_with_room_take_no_catalog_read_lock() {
+        let core = Core::new(&Options {
+            memory_limit: Some(16 << 20),
+            ..Options::default()
+        });
+        let before = core.resources.catalog_read_locks.load(Ordering::Relaxed);
+        for key in 0u32..128 {
+            core.put(&key.to_be_bytes(), b"value").unwrap();
+        }
+        assert_eq!(
+            core.resources.catalog_read_locks.load(Ordering::Relaxed),
+            before
+        );
+    }
+
     #[test]
     fn writes_below_the_limit_proceed_and_account_for_pool_padding() {
         let engine = Engine::in_memory(Options {
@@ -580,7 +615,8 @@ mod tests {
         let stats = engine.engine_stats();
         assert!(stats.used < 16 << 20);
         assert!(stats.pool_unaccounted_bytes > stats.active.charged);
-        assert_eq!(stats.memtable_bytes, stats.active.charged);
+        assert!(stats.memtable_bytes >= stats.active.charged);
+        assert!(stats.memtable_bytes - stats.active.charged < crate::memtable::credit::STEP);
         assert_formula(stats);
     }
 
@@ -820,7 +856,8 @@ mod tests {
         core.put(b"key", b"new").unwrap();
         let stats = core.stats();
         assert!(stats.active.pinned > 0);
-        assert_eq!(stats.memtable_bytes, stats.active.charged);
+        assert!(stats.memtable_bytes >= stats.active.charged);
+        assert!(stats.memtable_bytes - stats.active.charged < crate::memtable::credit::STEP);
         assert_eq!(stats.snapshot_bytes, 0);
         let before = stats.used;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1080,7 +1117,10 @@ mod tests {
         });
         core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
         core.chunks.trim();
-        let limit = core.stats().used;
+        // Freezing returns unused active credit; pressure here must come
+        // from the table storage, which remains until publication cleanup.
+        let stats = core.stats();
+        let limit = stats.used - (stats.memtable_bytes - stats.active.charged);
         let (published_tx, published_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
@@ -1139,7 +1179,10 @@ mod tests {
         // `level0_stop` (4) while compression drops `used` below `limit`.
         core.put(b"compressible", &[0u8; 32 << 10]).unwrap();
         core.chunks.trim();
-        let limit = core.stats().used;
+        // Freezing returns unused active credit; pressure here must come
+        // from the table storage, which remains until publication cleanup.
+        let stats = core.stats();
+        let limit = stats.used - (stats.memtable_bytes - stats.active.charged);
         core.gates.level0_stop.store(4, Ordering::Release);
         let (build_tx, build_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel::<()>();

@@ -344,7 +344,7 @@ impl Core {
                     let was_below = est < self.quiet_tail_min();
                     let start = self.alloc_seqs(batch.len() as u64);
                     let end = self.write_batch_into(p, &mut part, batch, start);
-                    let after = self.note_active_charged(p, &mut part);
+                    let after = self.note_active_charged(&mut part);
                     if was_below && after >= self.quiet_tail_min() {
                         self.arm_quiet_tail();
                     }
@@ -471,7 +471,7 @@ impl Core {
                 seq += 1;
             }
             for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
-                self.note_active_charged(p, guard);
+                self.note_active_charged(guard);
                 self.chunks.ingested_in(p, payload_bytes[idx]);
                 shared_writes::note(Scope::Partition, 1);
             }

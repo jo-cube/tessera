@@ -475,6 +475,8 @@ pub struct Maintenance {
     pub write_lock_wait_ns: u64,
     /// Shared state-lock acquisitions.
     pub read_locks: u64,
+    /// Catalog read-lock acquisitions, including writer admission and readers.
+    pub catalog_read_locks: u64,
     /// Nanoseconds shared acquisitions spent from entry until they held the
     /// state lock, the writer-priority gate included.
     pub read_lock_wait_ns: u64,
@@ -521,6 +523,7 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_locks: p.write_locks.load(Relaxed),
         write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
         read_locks: p.read_locks.load(Relaxed),
+        catalog_read_locks: p.catalog_read_locks.load(Relaxed),
         read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),

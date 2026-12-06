@@ -337,9 +337,6 @@ impl PartState {
 #[repr(align(128))]
 struct Partition {
     state: RwLock<PartState>,
-    /// Charged active memtable bytes in this partition, mirrored for
-    /// lock-free admission checks.
-    memtable_charged: AtomicUsize,
     /// Gives writers priority: a writer holds it while waiting for `state`,
     /// and a reader passes through it only while a writer is waiting.
     gate: Mutex<()>,
@@ -358,7 +355,6 @@ impl Partition {
                 last_view: None,
                 ingest_gates: Vec::new(),
             }),
-            memtable_charged: AtomicUsize::new(0),
             gate: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
             combiner: combiner::WriteCombiner::default(),
@@ -466,16 +462,6 @@ impl SharedState {
                 },
             );
         }
-    }
-
-    /// Admission sums retired memtables. Runs sort after them and are
-    /// charged by their backing through final drop, so this visits no runs.
-    fn retained_memtables(&self) -> usize {
-        self.retired
-            .range(..(true, 0))
-            .filter(|(_, retired)| retired.source.strong_count() > 0)
-            .map(|(_, retired)| retired.bytes)
-            .sum()
     }
 
     /// Released sources still held, each counted once however many snapshots
@@ -918,14 +904,6 @@ impl Core {
         self.writes.last_seq.load(Ordering::Acquire)
     }
 
-    fn sync_memtable_charged(&self, slot: usize, part: &PartState) {
-        let charged = part.active.memory().charged;
-        shared_writes::note(Scope::Partition, 1);
-        self.partitions[slot]
-            .memtable_charged
-            .store(charged, Ordering::Relaxed);
-    }
-
     fn add_unreported(base: usize, part: &PartState) -> usize {
         let active = part.active.memory().charged;
         if active >= part.reported_active {
@@ -952,11 +930,10 @@ impl Core {
         )
     }
 
-    /// Updates partition `p`'s charge mirror and folds coarse active deltas
+    /// Folds coarse active deltas
     /// into `Core::active_charged`, returning the estimated global active total.
-    fn note_active_charged(&self, p: usize, part: &mut PartState) -> usize {
+    fn note_active_charged(&self, part: &mut PartState) -> usize {
         let active = part.active.memory().charged;
-        self.sync_memtable_charged(p, part);
         if self.partitions.len() == 1 {
             return active;
         }
@@ -1368,7 +1345,7 @@ impl Core {
         };
         part.accept(keyspace, key.key, value);
         part.last_seq = seq;
-        let after = self.note_active_charged(p, part);
+        let after = self.note_active_charged(part);
         self.chunks.ingested_in(p, key.key.len() + val_len);
         shared_writes::note(Scope::Partition, 1);
         if was_below && after >= self.quiet_tail_min() {
@@ -1409,16 +1386,9 @@ impl Core {
             drop(slot);
             return None;
         }
-        // Push the cohort before zeroing per-partition mirrors so lock-free
-        // admission never under-counts during the swap.
         let frozen =
             self.cohorts
                 .freeze(tables.into_boxed_slice(), accepted, timing, slot, claim_now);
-        for (p, part) in parts.iter().enumerate() {
-            if self.partitions[p].memtable_charged.load(Ordering::Relaxed) != 0 {
-                self.sync_memtable_charged(p, part);
-            }
-        }
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
         Some(frozen)
@@ -2181,7 +2151,7 @@ impl Core {
         let parts = self.read_all_partitions();
         let shared = self.read_shared();
         let retained = shared.retained();
-        let usage = self.usage_parts(&parts, &shared);
+        let usage = self.usage_stats(&shared);
         let spaces = self.keyspace_stats_in(&shared);
         let dictionaries: usize = shared
             .keyspaces
@@ -2247,7 +2217,7 @@ impl Core {
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
-            retained_bytes: retained.bytes + active.pinned + frozen.map_or(0, |f| f.pinned),
+            retained_bytes: usage.snapshots + active.pinned + frozen.map_or(0, |f| f.pinned),
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
             level0_flushes: shared.level0_flushes,
@@ -2363,6 +2333,10 @@ impl Core {
     }
 
     fn read_shared(&self) -> SharedReadGuard<'_> {
+        #[cfg(any(test, feature = "diagnostics"))]
+        self.resources
+            .catalog_read_locks
+            .fetch_add(1, Ordering::Relaxed);
         self.lock(LOCK_SHARED, || self.shared.read().expect(LOCK))
     }
 

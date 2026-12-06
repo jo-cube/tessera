@@ -316,7 +316,7 @@ from sorted records with bounded raw buffering.
 `memory_limit` is an admission budget, not an allocation hook; see
 [Memory and admission](docs/guide.md#memory-and-admission) for the components
 summed in `Stats::memory_used` and the 90%/100% thresholds. Shared sources
-count once. Admission checks usage before a write without pre-reserving, so one
+count once. Admission checks usage before a write, so one
 write or ingested batch can exceed the limit by its own size. Maintenance
 (flushes, compaction, checkpoints) is never refused so reclamation always makes
 progress.
@@ -331,11 +331,20 @@ The ledger reads checked-out pool slack from shared partition counters;
 capacity changes only at chunk checkout and return, while appends update the
 partition's existing used-byte counter. Chunks keep those counters alive through
 final drop, including when they outlive the pool.
-Workspace upper bounds,
-dictionaries, record-cache shards and the chunk pool's free reserve also hold
+Memtable credit is the family's charge: the active table reserves in 64 KiB
+steps before insertion and spends it under its existing partition lock. Unused
+credit is less than one step per active partition and is returned at freeze.
+Frozen tables carry exact charges; publication moves them to the retained
+account. The last whole-table reference releases its part, leaving the newest
+snapshot view's tree plus history pinned since the oldest view. View teardown
+updates this estimate and returns credit after releasing its nodes and arena.
+Unique families update credit without a mutex acquisition; families with views
+serialize accounting and view teardown under a family-local mutex.
+Workspace upper bounds, dictionaries, record-cache shards and the free reserve hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
-are read without a lock. Memtable usage and checked-out pool slack are
-added on read, so normal memtable writes touch no ledger state. A writer waiting
+are read without a lock. Memory admission reads only ledger totals, without
+catalog, partition or pool locks or a retired-memtable scan. Writes between
+credit refills make no shared ledger write. A writer waiting
 for memory waits on the ledger; returned charges and publications wake it.
 
 ## Checkpoints

@@ -25,7 +25,6 @@ pub(super) struct Cohort {
     pub(super) epoch: u64,
     tables: Box<[Option<Arc<FrozenMemtable>>]>,
     pub(super) accepted: BTreeMap<u32, usize>,
-    pub(super) charged: usize,
     pub(super) timing: bool,
 }
 
@@ -43,7 +42,6 @@ struct QueueState {
     /// `(cohort, building)` oldest first.
     entries: VecDeque<(Arc<Cohort>, bool)>,
     visible: Arc<[Arc<Cohort>]>,
-    frozen_charged: usize,
     frozen_epoch: u64,
     timing_rotations: u64,
     published_epoch: u64,
@@ -65,7 +63,6 @@ struct PaddedState(Mutex<QueueState>);
 #[repr(align(128))]
 pub(super) struct CohortQueue {
     has_frozen: AtomicBool,
-    frozen_charged: AtomicUsize,
     max_frozen: usize,
     state: PaddedState,
     work_cv: Condvar,
@@ -79,7 +76,6 @@ impl CohortQueue {
     pub(super) fn new(max_frozen: usize) -> Self {
         Self {
             has_frozen: AtomicBool::new(false),
-            frozen_charged: AtomicUsize::new(0),
             max_frozen,
             state: PaddedState::default(),
             work_cv: Condvar::new(),
@@ -102,8 +98,6 @@ impl CohortQueue {
             .map(|(c, _)| Arc::clone(c))
             .collect::<Vec<_>>()
             .into();
-        self.frozen_charged
-            .store(s.frozen_charged, Ordering::Release);
         self.has_frozen
             .store(!s.entries.is_empty(), Ordering::Release);
         debug_assert!(s.released_epoch <= s.published_epoch && s.published_epoch <= s.frozen_epoch);
@@ -135,9 +129,6 @@ impl CohortQueue {
 
     pub(super) fn has_frozen(&self) -> bool {
         self.has_frozen.load(Ordering::Acquire)
-    }
-    pub(super) fn frozen_charged(&self) -> usize {
-        self.frozen_charged.load(Ordering::Acquire)
     }
     pub(super) fn visible(&self) -> Arc<[Arc<Cohort>]> {
         if self.has_frozen() {
@@ -188,10 +179,6 @@ impl CohortQueue {
         mut slot: Option<SlotGuard<'_>>,
         claim_now: bool,
     ) -> (u64, Option<FlushClaim<'_>>) {
-        let charged = tables
-            .iter()
-            .flatten()
-            .fold(0usize, |sum, t| sum.saturating_add(t.memory().charged));
         let mut s = self.lock();
         if let Some(guard) = slot.as_mut() {
             debug_assert!(s.checkpoint_reserved);
@@ -201,12 +188,10 @@ impl CohortQueue {
         s.frozen_epoch += 1;
         s.timing_rotations += u64::from(timing);
         let epoch = s.frozen_epoch;
-        s.frozen_charged = s.frozen_charged.saturating_add(charged);
         let cohort = Arc::new(Cohort {
             epoch,
             tables,
             accepted,
-            charged,
             timing,
         });
         let claimed = claim_now && s.entries.is_empty();
@@ -276,16 +261,16 @@ impl CohortQueue {
         })
     }
 
-    /// Returns `(frozen_charged, frozen_epoch, pending_cohort)` where
+    /// Returns `(frozen_epoch, pending_cohort)` where
     /// `pending_cohort` is the oldest queued cohort or an unreleased published one.
-    pub(super) fn admission_state(&self) -> (usize, u64, Option<u64>) {
+    pub(super) fn admission_state(&self) -> (u64, Option<u64>) {
         let s = self.lock();
         let pending = s
             .entries
             .front()
             .map(|(c, _)| c.epoch)
             .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch));
-        (s.frozen_charged, s.frozen_epoch, pending)
+        (s.frozen_epoch, pending)
     }
 
     pub(super) fn stop(&self) {
@@ -334,7 +319,6 @@ impl<'a> FlushClaim<'a> {
             assert_eq!(epoch, s.published_epoch + 1, "cohorts publish oldest first");
             s.published_epoch = epoch;
             s.in_release.push(epoch);
-            s.frozen_charged = s.frozen_charged.saturating_sub(cohort.charged);
             self.0.sync_visible(&mut s);
             s.entries.front().is_some_and(|(_, b)| !*b)
         };

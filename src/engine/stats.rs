@@ -47,7 +47,8 @@ pub struct EngineStats {
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
-    /// Charged active and frozen memtables, including their pinned history.
+    /// Charged active and frozen memtables, including pinned history and
+    /// unused active credit.
     pub memtable_bytes: usize,
     /// Retired sources held by snapshots/readers, excluding history already in memtables.
     pub snapshot_bytes: usize,
