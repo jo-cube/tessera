@@ -53,7 +53,8 @@ impl Credits {
 
 impl Core {
     pub(super) fn level0_paced(&self) -> bool {
-        self.gates.level0_flushes.load(Ordering::Acquire) > COMPACTION_TRIGGER
+        self.background.is_some()
+            && self.gates.level0_flushes.load(Ordering::Acquire) > COMPACTION_TRIGGER
     }
 
     /// Pays prior input in credit-sized grants. A request can overshoot by
@@ -61,7 +62,7 @@ impl Core {
     /// Returns the first grant that needs published compaction progress.
     pub(super) fn pacing_due(&self, part: &mut PartState) -> Option<usize> {
         let depth = self.gates.level0_flushes.load(Ordering::Acquire);
-        if depth <= COMPACTION_TRIGGER {
+        if self.background.is_none() || depth <= COMPACTION_TRIGGER {
             part.pace_pending = 0;
             return None;
         }
@@ -102,6 +103,9 @@ impl Core {
     /// Direct ingestion pays its input before building, without holding a
     /// partition lock or a builder permit while waiting for compaction.
     pub(super) fn pace_input(&self, mut bytes: usize) -> Result<(), CompactionError> {
+        if self.background.is_none() {
+            return Ok(());
+        }
         while bytes != 0 {
             self.wait_for_level0_unlocked()?;
             let depth = self.gates.level0_flushes.load(Ordering::Acquire);
@@ -126,13 +130,7 @@ impl Core {
     pub(super) fn wait_for_pacing(&self, cost: usize) -> Result<(), CompactionError> {
         let ready =
             || !self.level0_paced() || self.pacing.available.load(Ordering::Acquire) >= cost;
-        let Some(signal) = &self.background else {
-            // Cores without a worker still have synchronous maintenance.
-            while !ready() {
-                self.compact(self.policy, &mut MergeWorkspace::new())?;
-            }
-            return Ok(());
-        };
+        let signal = self.background.as_ref().expect(WORKER);
         let target = signal.request();
         while !ready() {
             if signal.failed_or_stopped(target) {

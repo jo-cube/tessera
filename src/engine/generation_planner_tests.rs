@@ -263,14 +263,14 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
                     }
                 }
                 1 => {
-                    if l0 >= LEVEL0_STOP - 2 {
+                    if l0 >= COMPACTION_TRIGGER + 2 {
                         gate.resume();
                         wait_pass(&engine);
                         gate.pause();
                     }
                 }
                 _ => {
-                    if mid_cascade_pending || l0 >= LEVEL0_STOP - 2 {
+                    if mid_cascade_pending || l0 >= COMPACTION_TRIGGER + 2 {
                         gate.resume();
                         wait_pass(&engine);
                         gate.pause();
@@ -292,7 +292,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         if i == snap_at {
             let epoch = engine.core.cohorts.current_epoch();
             drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
-            if engine.engine_stats().level0_flushes >= LEVEL0_STOP - 1 {
+            if engine.engine_stats().level0_flushes >= COMPACTION_TRIGGER + 2 {
                 gate.resume();
                 wait_pass(&engine);
                 if pattern != 0 {

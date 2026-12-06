@@ -258,9 +258,10 @@ cohorts await flush.
 
 Above 8 level-0 flushes, writer grants also spend compaction credits. The
 fraction of each input byte charged rises linearly from zero at 8 flushes to
-one at 20, and stays at one beyond that. Input is paid in grants of up to 64 KiB per
-partition; an operation, batch or combiner wave can finish before its
-successor pays its input. Direct ingestion pays before building. The shared bucket holds at most four memtable budgets of credits.
+one at 20, and stays at one beyond that. Input is paid in grants of up to
+64 KiB per partition; an operation, batch or combiner wave can finish before
+its successor pays its input. Direct ingestion pays before building. The
+shared bucket holds at most four memtable budgets of credits.
 Each published compaction piece returns the logical level-0 input it
 consumed, including versions it discarded. Logical input counts key and
 value bytes plus 16 bytes per record. A notification alone grants no work;
