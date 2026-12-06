@@ -73,6 +73,17 @@ fn unhex(text: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
         .collect()
 }
+fn value_hash(op: u8, value: &[u8]) -> u64 {
+    if op == 2 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in value {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h.max(1)
+}
 fn oplog(path: &str, mut accept: impl FnMut(u8, usize, &[u8], &[u8])) -> usize {
     let mut stream = Stream::open(path);
     assert_eq!(stream.exact(8), b"TSOPLOG1");
@@ -163,48 +174,45 @@ pub fn run(
     options.compression = compression;
     let engine = Engine::in_memory(options).unwrap();
     println!("phase,load");
+    let mixed_limit: Option<usize> = std::env::var("TESSERA_CACHE_MIXED_MAX")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let run_mixed = mixed && mixed_limit != Some(0);
     let mut spaces = Vec::new();
     let mut order = Vec::new();
-    let initial_stamp = Rc::new(RefCell::new(None));
-    let initial_stamp_sink = Rc::clone(&initial_stamp);
     let initial_seen = Rc::new(RefCell::new(Vec::new()));
     let initial_block_sink = Rc::clone(&initial_seen);
     let mut initial_reader = engine.reader();
-    diagnostics::with_directory_observer(
-        Box::new(move |s| *initial_stamp_sink.borrow_mut() = Some(s)),
+    diagnostics::with_lookup_observer(
+        Box::new(move |b| initial_block_sink.borrow_mut().push(b)),
         || {
-            diagnostics::with_lookup_observer(
-                Box::new(move |b| initial_block_sink.borrow_mut().push(b)),
-                || {
-                    oplog(path, |op, ks, key, value| {
-                        while spaces.len() <= ks {
-                            spaces
-                                .push(engine.keyspace(&format!("space{}", spaces.len())).unwrap());
-                        }
-                        if requests.is_none() && (op == 3 || op == 4) {
-                            emit_get(
-                                "realget",
-                                ks,
-                                key,
-                                &spaces,
-                                &mut initial_reader,
-                                &initial_stamp,
-                                &initial_seen,
-                            );
-                        }
-                        match op {
-                            1 | 3 => spaces[ks].put(key, value).unwrap(),
-                            2 => spaces[ks].delete(key).unwrap(),
-                            4 => (),
-                            _ => unreachable!(),
-                        }
-                        if requests.is_none() && op != 4 {
-                            println!("write,{ks},{}", hex(key));
-                            order.push((ks, key.to_vec()));
-                        }
-                    });
-                },
-            );
+            oplog(path, |op, ks, key, value| {
+                while spaces.len() <= ks {
+                    spaces.push(engine.keyspace(&format!("space{}", spaces.len())).unwrap());
+                }
+                if requests.is_none() && mixed && (op == 3 || op == 4) {
+                    emit_get(
+                        "realget",
+                        ks,
+                        key,
+                        &spaces,
+                        &mut initial_reader,
+                        &initial_seen,
+                    );
+                }
+                match op {
+                    1 | 3 => spaces[ks].put(key, value).unwrap(),
+                    2 => spaces[ks].delete(key).unwrap(),
+                    4 => (),
+                    _ => unreachable!(),
+                }
+                if requests.is_none() && op != 4 {
+                    println!("write,{ks},{},{}", hex(key), value_hash(op, value));
+                    if run_mixed {
+                        order.push((ks, key.to_vec()));
+                    }
+                }
+            });
         },
     );
     engine.flush().unwrap();
@@ -278,41 +286,40 @@ pub fn run(
                         plans(&seen.borrow())
                     );
                     total += key.len() + len;
-                    live.insert((ks, key.to_vec()));
+                    if run_mixed {
+                        live.insert((ks, key.to_vec()));
+                    }
                 }
             }
         });
         println!("raw,{total}");
-        if mixed {
+        if run_mixed {
             order.retain(|key| live.contains(key));
             assert!(!order.is_empty());
             println!("phase,mixed");
             let mut at = 0;
-            let stamp = Rc::new(RefCell::new(None));
-            let stamp_sink = Rc::clone(&stamp);
             let seen = Rc::new(RefCell::new(Vec::new()));
             let block_sink = Rc::clone(&seen);
-            diagnostics::with_directory_observer(
-                Box::new(move |s| *stamp_sink.borrow_mut() = Some(s)),
+            diagnostics::with_lookup_observer(
+                Box::new(move |b| block_sink.borrow_mut().push(b)),
                 || {
-                    diagnostics::with_lookup_observer(
-                        Box::new(move |b| block_sink.borrow_mut().push(b)),
-                        || {
-                            oplog(path, |op, ks, key, value| {
-                                match op {
-                                    1 | 3 => spaces[ks].put(key, value).unwrap(),
-                                    2 => spaces[ks].delete(key).unwrap(),
-                                    4 => return,
-                                    _ => unreachable!(),
-                                }
-                                for _ in 0..10 {
-                                    let (ks, key) = &order[at % order.len()];
-                                    emit_get("get", *ks, key, &spaces, &mut reader, &stamp, &seen);
-                                    at += 1;
-                                }
-                            });
-                        },
-                    );
+                    oplog(path, |op, ks, key, value| {
+                        if mixed_limit.is_some_and(|max| at >= max) {
+                            return;
+                        }
+                        match op {
+                            1 | 3 => spaces[ks].put(key, value).unwrap(),
+                            2 => spaces[ks].delete(key).unwrap(),
+                            4 => return,
+                            _ => unreachable!(),
+                        }
+                        println!("write,{ks},{},{}", hex(key), value_hash(op, value));
+                        for _ in 0..10 {
+                            let (ks, key) = &order[at % order.len()];
+                            emit_get("get", *ks, key, &spaces, &mut reader, &seen);
+                            at += 1;
+                        }
+                    });
                 },
             );
             engine.flush().unwrap();
@@ -321,37 +328,23 @@ pub fn run(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_get(
     label: &str,
     ks: usize,
     key: &[u8],
     spaces: &[tessera::Keyspace],
     reader: &mut tessera::Reader<'_>,
-    stamp: &RefCell<Option<diagnostics::LookupDirectory>>,
     seen: &RefCell<Vec<LookupBlock>>,
 ) {
-    *stamp.borrow_mut() = None;
     seen.borrow_mut().clear();
     let before = reader.counters();
     let len = reader
         .get(&spaces[ks], key)
         .unwrap()
         .map_or(-1, |v| v.len() as i64);
-    let stamp = stamp.borrow();
-    let generation = stamp
-        .as_ref()
-        .map_or(String::new(), |s| s.generation.to_string());
-    let candidates = stamp.as_ref().map_or(String::new(), |s| {
-        s.candidates
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(";")
-    });
     let after = reader.counters();
     println!(
-        "{label},{ks},{},{generation},{len},{candidates},{},{},{}",
+        "{label},{ks},{},{len},{},{},{}",
         hex(key),
         plans(&seen.borrow()),
         after.blocks_loaded - before.blocks_loaded,

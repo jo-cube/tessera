@@ -766,59 +766,6 @@ pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
     engine.core.records.as_ref().map(|r| r.hash(&stored))
 }
 
-/// The directory a latest-state lookup actually used, after checking memtables.
-#[derive(Clone, Debug)]
-pub struct LookupDirectory {
-    /// Keyspace number.
-    pub keyspace: u32,
-    /// Record-cache generation.
-    pub generation: u64,
-    /// All range-admitted backing identities, before Bloom and sequence pruning.
-    pub candidates: Vec<u64>,
-}
-
-type DirectorySink = Box<dyn FnMut(LookupDirectory)>;
-thread_local! {
-    static DIRECTORY_SINK: std::cell::RefCell<Option<DirectorySink>> =
-        std::cell::RefCell::new(None);
-}
-
-/// Observes lookup directories on this thread. A memtable hit emits nothing.
-pub fn with_directory_observer<R>(sink: DirectorySink, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<DirectorySink>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DIRECTORY_SINK.with(|s| *s.borrow_mut() = self.0.take());
-        }
-    }
-    let _restore = Restore(DIRECTORY_SINK.with(|s| s.borrow_mut().replace(sink)));
-    f()
-}
-
-pub(super) fn observe_lookup(keyspace: u32, directory: &super::RunDirectory, key: &[u8]) {
-    DIRECTORY_SINK.with(|s| {
-        if let Some(sink) = &mut *s.borrow_mut() {
-            let mut candidates: Vec<_> = directory
-                .group_slices()
-                .flat_map(|(_, _, runs)| runs.iter())
-                .filter(|r| {
-                    r.run
-                        .key_range()
-                        .is_some_and(|range| range.min <= key && key <= range.max)
-                })
-                .map(|r| r.run.cache_identity())
-                .collect();
-            candidates.sort_unstable();
-            candidates.dedup();
-            sink(LookupDirectory {
-                keyspace,
-                generation: directory.generation(),
-                candidates,
-            });
-        }
-    });
-}
-
 #[cfg(test)]
 mod cache_trace_tests {
     use super::*;
@@ -845,43 +792,24 @@ mod cache_trace_tests {
             ks.put(b"active", b"in memory").unwrap();
             let outer = Rc::new(RefCell::new(Vec::new()));
             let inner = Rc::new(RefCell::new(Vec::new()));
-            let directories = Rc::new(RefCell::new(Vec::new()));
             let outer_sink = Rc::clone(&outer);
             let inner_sink = Rc::clone(&inner);
-            let directory_sink = Rc::clone(&directories);
             let mut reader = engine.reader();
-            with_directory_observer(
-                Box::new(move |s| directory_sink.borrow_mut().push(s)),
-                || {
+            with_lookup_observer(Box::new(move |b| outer_sink.borrow_mut().push(b)), || {
+                assert_eq!(reader.get(&ks, b"active").unwrap(), Some(&b"in memory"[..]));
+                assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     with_lookup_observer(
-                        Box::new(move |b| outer_sink.borrow_mut().push(b)),
+                        Box::new(move |b| inner_sink.borrow_mut().push(b)),
                         || {
-                            assert_eq!(
-                                reader.get(&ks, b"active").unwrap(),
-                                Some(&b"in memory"[..])
-                            );
                             assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    with_lookup_observer(
-                                        Box::new(move |b| inner_sink.borrow_mut().push(b)),
-                                        || {
-                                            assert!(
-                                                reader
-                                                    .get(&ks, &10u32.to_be_bytes())
-                                                    .unwrap()
-                                                    .is_some()
-                                            );
-                                            panic!("restore the outer observer");
-                                        },
-                                    );
-                                }));
-                            assert!(result.is_err());
-                            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                            panic!("restore the outer observer");
                         },
                     );
-                },
-            );
+                }));
+                assert!(result.is_err());
+                assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+            });
             assert_eq!(outer.borrow().len(), 2);
             assert_eq!(inner.borrow().len(), 1);
             let first = outer.borrow()[0];
@@ -890,11 +818,6 @@ mod cache_trace_tests {
             assert_eq!(first.compressed, compression == Compression::Zstd);
             assert_eq!(outer.borrow()[1].cache_id, first.cache_id);
             assert_eq!(inner.borrow()[0].block, first.block);
-            assert_eq!(directories.borrow().len(), 3);
-            for directory in directories.borrow().iter() {
-                assert_eq!(directory.candidates, [first.cache_id]);
-                assert_eq!(directory.generation, directories.borrow()[0].generation);
-            }
             assert_eq!(
                 reader.counters().blocks_loaded,
                 if first.compressed { 1 } else { 3 }

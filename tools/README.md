@@ -134,7 +134,8 @@ The CSV stream contains:
 
 - `phase,load|settled|mixed`: separates initial loading, the settled map, and
   the optional second mutation replay.
-- `write,keyspace,key_hex`: original mutation order, including deletes.
+- `write,keyspace,key_hex,value_hash`: original mutation order, including deletes
+  (value hash `0`).
 - `publication,keyspace,generation,removed`: a changed directory and semicolon
   separated backing identities absent from its new run set. A level-only move
   preserves the generation and emits no event. Removal from the directory does
@@ -144,22 +145,20 @@ The CSV stream contains:
   `cache_id:block:decoded_len:compressed:buffer:memo_hit`. Compression and memo
   hits are `0` or `1`. Backing identities never repeat within the process and
   are shared by bounded aliases. They are not persistent IDs across exports.
-- `realget,keyspace,key_hex,generation,value_len,candidates,probes,loads,raw`:
-  a get or the read half of an update in the original oplog, before its write.
-  A blank generation means memtables resolved the read. `candidates` lists all
-  range-admitted backing identities before Bloom and sequence pruning;
-  `probes` lists the blocks actually visited. A missing value has length `-1`.
-  The last two fields are actual reader counter deltas.
+- `realget,keyspace,key_hex,value_len,probes,loads,raw`:
+  a get or the read half of an update in the original oplog, before its write
+  (emitted with `--cache-mixed`). `probes` lists the blocks actually visited;
+  a missing value has length `-1`. The last two fields are actual reader
+  counter deltas.
 - `raw,bytes`: settled live key and value bytes, without record overhead.
 
 `--cache-mixed` additionally replays the mutations over the settled store,
-reading ten keys after each mutation. Reads cycle through the original mutation
-order restricted to settled live keys. These rows use `get` with the `realget`
-schema. Original source reads appear only in the initial `load` phase. This
-mode preserves real flush and compaction publications, rather than simulating
-an invalidation frequency. Rows may interleave with publication callbacks;
-each get names the immutable directory it actually read, even if a newer
-publication was printed before that get completed. Scans are not exported.
+reading ten keys after each mutation (`TESSERA_CACHE_MIXED_MAX` bounds the get
+count; `0` emits only `load` source reads). Reads cycle through the original
+mutation order restricted to settled live keys. These rows use `get` with the
+`realget` schema. Original source reads appear only in the initial `load`
+phase. This mode preserves real flush and compaction publications, rather than
+simulating an invalidation frequency. Scans are not exported.
 
 For a real-engine policy check, add `--cache-requests PATH.csv`, optionally
 `--cache-bytes BYTES` (default off) and `--cache-readers COUNT` (1–128). Each
