@@ -42,6 +42,7 @@ mod levels;
 mod live;
 mod multi;
 mod options;
+mod pacing;
 mod pages;
 mod pieces;
 mod read;
@@ -174,11 +175,12 @@ fn published(runs: Vec<Run<Vec<u8>>>) -> impl Iterator<Item = SharedRun> {
 
 // Internal scheduling defaults. None is an admission/refusal limit.
 const TARGET_RUN_LEN: usize = crate::memtable::TARGET_RUN_LEN; // 64 MiB logical input per run.
-// Writers wait here: room for one generation compacting, the next
-// accumulating, and a cascade's deeper steps. It bounds read amplification.
-const LEVEL0_STOP: usize = 2 * COMPACTION_TRIGGER + 4;
+// Pacing reaches one credit per input byte at 20 flushes. The hard stop
+// bounds read amplification even if compaction stops making progress.
+const LEVEL0_PACE_END: usize = 2 * COMPACTION_TRIGGER + 4;
+const LEVEL0_STOP: usize = 2 * LEVEL0_PACE_END;
 const _: () = assert!(
-    LEVEL0_STOP == 20,
+    LEVEL0_STOP == 40,
     "EngineStats::level0_flushes documents the stop"
 );
 const BULK_INGEST_DIVISOR: usize = 2; // Sorted ingestion at half a memtable.
@@ -294,6 +296,8 @@ struct PartState {
     /// Bytes of `active` already folded into `Core::active_charged`.
     reported_active: usize,
     accepted: BTreeMap<u32, usize>,
+    /// Input since the last pacing grant; protected by the partition lock.
+    pace_pending: usize,
     /// The latest snapshot of the active table and the `last_seq` it was
     /// taken at. Every write raises `last_seq`, so while it is unchanged the
     /// snapshot still equals the active table and can be shared.
@@ -314,7 +318,9 @@ fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
 
 impl PartState {
     fn accept(&mut self, keyspace: u32, key: &[u8], value: Value<'_>) {
-        *self.accepted.entry(keyspace).or_default() += accepted_bytes(keyspace, key, value);
+        let bytes = accepted_bytes(keyspace, key, value);
+        *self.accepted.entry(keyspace).or_default() += bytes;
+        self.pace_pending = self.pace_pending.saturating_add(bytes);
     }
 
     /// Whether an ingest's gate holds writes of `key` back. With no gate
@@ -353,6 +359,7 @@ impl Partition {
                 active,
                 reported_active: 0,
                 accepted: BTreeMap::new(),
+                pace_pending: 0,
                 last_view: None,
                 ingest_gates: Vec::new(),
             }),
@@ -610,6 +617,7 @@ struct Core {
     writes: WriteCounters,
     /// Read by every operation, written once per memtable's worth of writes.
     gates: Gates,
+    pacing: pacing::Credits,
     /// Its lock word is written by every scan, snapshot and publication.
     shared: RwLock<SharedState>,
     /// Per-partition delta before updating `active_charged`.
@@ -792,6 +800,9 @@ impl Core {
                 level0_stop: AtomicUsize::new(level0_stop),
                 dir_version: AtomicU64::new(0),
             },
+            pacing: pacing::Credits::new(
+                options.memtable_size.saturating_mul(COMPACTION_TRIGGER / 2),
+            ),
             active_charge_step,
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
@@ -1199,6 +1210,10 @@ impl Core {
         key: &[u8],
         value: Value<'_>,
     ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
+        part = match self.pace_at(part, p) {
+            Ok(part) => part,
+            Err(error) => return (Err(error), None),
+        };
         let prefix = KeyPrefix::new(keyspace);
         loop {
             if !live.load(Ordering::Acquire) {
@@ -1907,7 +1922,7 @@ impl Core {
         } else {
             self.write_shared()
         };
-        let fit = options.fit(self.target_run_len, self.level0_stop());
+        let fit = options.fit(self.target_run_len, self.level0_stop().min(LEVEL0_PACE_END));
         let Some((keyspace, residue)) =
             Self::choose_keyspace(&mut state, &fit, options.reclaim, quiet.is_some())
         else {
@@ -1943,12 +1958,15 @@ impl Core {
             Plan::Move { level, run } => {
                 #[cfg(test)]
                 let trace_input = space.levels.run_identities(std::slice::from_ref(&run));
+                let pacing_before = space.levels.level0().pacing_bytes();
                 if space.levels.move_down(level, &run).is_err() {
                     return Err(CompactionError::Stale);
                 }
                 if cfg!(any(test, debug_assertions)) {
                     space.levels.check(&space.runs);
                 }
+                self.pacing
+                    .release(pacing_before.saturating_sub(space.levels.level0().pacing_bytes()));
                 state.relabeled(
                     keyspace,
                     &self.gates.level0_flushes,
@@ -2129,9 +2147,10 @@ impl Core {
             .max()
             .unwrap_or(0);
         let others = Self::others(space, &inputs);
-        let estimated_run_bytes = space
-            .levels
-            .segment(&options.fit(self.target_run_len, self.level0_stop()), None);
+        let estimated_run_bytes = space.levels.segment(
+            &options.fit(self.target_run_len, self.level0_stop().min(LEVEL0_PACE_END)),
+            None,
+        );
         drop(state);
         serial.detach_order();
         Ok(CompactionJob {

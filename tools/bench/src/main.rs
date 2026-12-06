@@ -1374,6 +1374,7 @@ fn update_heavy(
         let mut batch = store.batch();
         let mut bytes = 0;
         let mut write_call_ns = 0u64;
+        let mut writer = hist();
         for pass in 0..3 {
             rng.shuffle(perm);
             for chunk in perm.chunks(256) {
@@ -1389,10 +1390,12 @@ fn update_heavy(
                 }
                 let started = Instant::now();
                 store.write(&mut batch);
-                write_call_ns = write_call_ns
-                    .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                write_call_ns = write_call_ns.saturating_add(elapsed);
+                writer.saturating_record(elapsed);
             }
         }
+        out.lat("update_heavy_writer", &writer);
         let ops = 3 * perm.len();
         let finish = |phase: &str| {
             let (u, s) = cpu();

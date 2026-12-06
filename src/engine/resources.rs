@@ -507,7 +507,7 @@ impl Core {
                 ..self.policy
             };
             let fit = options
-                .fit(self.target_run_len, self.level0_stop())
+                .fit(self.target_run_len, self.level0_stop().min(LEVEL0_PACE_END))
                 .with_block_size(self.target_block_compressed);
             let reclaim_idle = self
                 .read_shared()

@@ -670,8 +670,14 @@ impl<'e> CompactionJob<'e> {
         #[cfg(test)]
         let output_pieces = output.pieces;
         let outputs: Vec<SharedRun> = published(output.runs).collect();
+        let pacing_before = space.levels.level0().pacing_bytes();
         if space.levels.replace(inputs, &outputs, self.dest).is_err() {
             return Err(CompactionError::Stale);
+        }
+        if !matches!(self.dest, Dest::Level(0)) {
+            self.engine
+                .pacing
+                .release(pacing_before.saturating_sub(space.levels.level0().pacing_bytes()));
         }
         if let Some(key) = &self.cursor {
             space.levels.advance(self.level, key);

@@ -820,7 +820,9 @@ impl Core {
         } else {
             local_remaining
         };
-        let fast = self.memory_limit.is_none() && !part.active.has_shared_storage();
+        let fast = self.memory_limit.is_none()
+            && !self.level0_paced()
+            && !part.active.has_shared_storage();
         let gated = !part.ingest_gates.is_empty();
         let mut total_ops = 0u64;
         if let Some(req) = &first {

@@ -122,9 +122,9 @@ engine.drop_keyspace("win-0")?;
     peak memory, slower loads and more stored space while undrained.
   - Lower `level_ratio` or raise `background_threads` to absorb heavier update
     rates; use `Compression::Uncompressed` if data does not compress.
-- **Level-0 stop peak:** under heavy updates, level 0 can accumulate up to 20
-  flushes before writers stall (plus at most 2 pending frozen cohorts finishing
-  their flush), so budget peak RAM for that flush-size multiple.
+- **Level-0 peak:** heavy updates consume compaction credits before the
+  [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
+  pending frozen cohorts finishing their flush.
 
 ## Behaviour reference
 
@@ -250,12 +250,26 @@ Charged memory can exceed `L` by:
   plus the largest block per input run, so a wide merge of many small runs
   under a small `memory_limit` can exceed `L` by tens of MiB.
 
-**Waits:**
+### Waits
 
-- Reads, snapshots, checkpoints and background maintenance never wait on the
-  budget.
-- Regardless of `memory_limit`, writers wait while 2 frozen cohorts await flush
-  or while any keyspace's level 0 holds 20 flushes (`LEVEL0_STOP`).
+Reads, snapshots, checkpoints and background maintenance never wait on the
+writer budget. Regardless of `memory_limit`, writers wait while 2 frozen
+cohorts await flush.
+
+Above 8 level-0 flushes, writer grants also spend compaction credits. The
+fraction of each input byte charged rises linearly from zero at 8 flushes to
+one at 20, and stays at one beyond that. Input is paid in 64 KiB grants per
+partition; an operation or batch can finish before its successor pays its
+input. The shared bucket holds at most four memtable budgets of credits.
+Only compaction publication that removes a flush's final level-0 slice
+returns its accepted input as credits. A notification alone grants no work;
+falling back to 8 flushes clears pending pacing input. Pacing uses no clock.
+
+If compaction stalls, the finite credits run out and writers wait for drain.
+A hard backstop at 40 flushes (`LEVEL0_STOP`) also holds writers; at most 2
+already frozen cohorts may still publish. If the worker fails or stops,
+waiting writers try synchronous compaction and report its error if that
+fails.
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.

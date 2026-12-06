@@ -293,10 +293,14 @@ impl<'e> BuiltCompaction<'e> {
             job.engine.resources.changed();
             return Ok((CompactionReport::default(), job));
         };
+        let pacing_before = space.levels.level0().pacing_bytes();
         space
             .levels
             .replace_piece(sources, bottom, &outputs, job.dest)
             .map_err(|_| CompactionError::Stale)?;
+        job.engine
+            .pacing
+            .release(pacing_before.saturating_sub(space.levels.level0().pacing_bytes()));
         #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
         if let Dest::Level(level) = job.dest {
             let stored = output.output_bytes + output.held_bytes;

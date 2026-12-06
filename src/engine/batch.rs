@@ -345,6 +345,10 @@ impl Core {
         batch: &WriteBatch,
         charge: usize,
     ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
+        part = match self.pace_at(part, p) {
+            Ok(part) => part,
+            Err(error) => return (Err(error), None),
+        };
         loop {
             if let Err(error) = batch.check_live() {
                 return (Err(error), Some(part));
@@ -437,6 +441,12 @@ impl Core {
                 || (self.memory_limit.is_some() && self.chunks.ledger().totals().used() >= ceiling)
             {
                 drop(guards);
+                continue;
+            }
+            if let Some(cost) = guards.iter_mut().find_map(|part| self.pacing_due(part)) {
+                drop(guards);
+                self.wait_for_pacing(cost)
+                    .map_err(UpdateError::Compaction)?;
                 continue;
             }
             if guards.iter().any(|part| !part.ingest_gates.is_empty())
