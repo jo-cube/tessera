@@ -320,7 +320,9 @@ impl PartState {
     fn accept(&mut self, keyspace: u32, key: &[u8], value: Value<'_>) {
         let bytes = accepted_bytes(keyspace, key, value);
         *self.accepted.entry(keyspace).or_default() += bytes;
-        self.pace_pending = self.pace_pending.saturating_add(bytes);
+        self.pace_pending = self
+            .pace_pending
+            .saturating_add(crate::run::input_len(key, value));
     }
 
     /// Whether an ingest's gate holds writes of `key` back. With no gate
@@ -1958,15 +1960,12 @@ impl Core {
             Plan::Move { level, run } => {
                 #[cfg(test)]
                 let trace_input = space.levels.run_identities(std::slice::from_ref(&run));
-                let pacing_before = space.levels.level0().pacing_bytes();
                 if space.levels.move_down(level, &run).is_err() {
                     return Err(CompactionError::Stale);
                 }
                 if cfg!(any(test, debug_assertions)) {
                     space.levels.check(&space.runs);
                 }
-                self.pacing
-                    .release(pacing_before.saturating_sub(space.levels.level0().pacing_bytes()));
                 state.relabeled(
                     keyspace,
                     &self.gates.level0_flushes,

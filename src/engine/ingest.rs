@@ -214,6 +214,10 @@ impl Core {
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
         self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
+        let input = batch.records().fold(0usize, |sum, (_, key, value)| {
+            sum.saturating_add(crate::run::input_len(key, value))
+        });
+        self.pace_input(input).map_err(UpdateError::Compaction)?;
         batch.check_live()?;
         let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size

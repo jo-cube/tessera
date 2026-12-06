@@ -1233,3 +1233,29 @@ fn a_panicking_piece_keeps_running_peers_charged_until_they_finish() {
     {}
     check(&engine.snapshot(), &engine.ks(), ones);
 }
+
+#[test]
+fn pacing_credit_returns_before_the_last_source_slice() {
+    let engine = fixture();
+    engine.core.pacing.reset();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = builds.clone();
+    let weak = Arc::downgrade(&engine.core);
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 2 {
+            let core = weak.upgrade().unwrap();
+            assert_eq!(core.stats().level0_flushes, 1);
+            assert_eq!(
+                core.pacing.available(),
+                64 * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
+            );
+        }
+    }));
+    engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    *engine.core.after_build.lock().unwrap() = None;
+    assert!(builds.load(Ordering::SeqCst) > 2);
+    assert_eq!(
+        engine.core.pacing.available(),
+        usize::from(KEYS) * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
+    );
+}

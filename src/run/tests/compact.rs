@@ -420,6 +420,7 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
     let mut views: Vec<_> = runs.iter().map(Run::view).collect();
     views.push(runs[0].view());
     let cuts = OutputCuts {
+        progress_inputs: Vec::new(),
         at: vec![b"k03000".to_vec(), b"k09000".to_vec()],
         overlapped: (0..12)
             .map(|i| format!("k{:05}", i * 1000).into_bytes())

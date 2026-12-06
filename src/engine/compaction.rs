@@ -409,6 +409,22 @@ impl<'e> CompactionJob<'e> {
         workspace_bytes: usize,
         budget: Option<&Arc<crate::run::OutputBudget>>,
     ) -> BuildSpec {
+        let mut cuts = self.cuts.clone();
+        if self.level == 0 && !matches!(self.dest, Dest::Level(0)) {
+            let state = self.engine.read_shared();
+            if let Some(space) = state.keyspaces.get(&self.keyspace) {
+                cuts.progress_inputs = inputs
+                    .iter()
+                    .map(|input| {
+                        space.levels.level0().runs().any(|run| {
+                            let source = run.run.key_range().expect(NOT_EMPTY);
+                            let view = input.run.key_range().expect(NOT_EMPTY);
+                            run.id == input.id && source.min <= view.min && view.max <= source.max
+                        })
+                    })
+                    .collect();
+            }
+        }
         BuildSpec {
             inputs: inputs.to_vec(),
             others: self.others.clone(),
@@ -423,7 +439,7 @@ impl<'e> CompactionJob<'e> {
                 zero_seq: self.zero_seq,
                 copy_forward: self.copy_forward(),
             },
-            cuts: self.cuts.clone(),
+            cuts,
             chunks: self.engine.chunks.clone(),
             budget: budget.cloned(),
             #[cfg(feature = "diagnostics")]
@@ -670,14 +686,8 @@ impl<'e> CompactionJob<'e> {
         #[cfg(test)]
         let output_pieces = output.pieces;
         let outputs: Vec<SharedRun> = published(output.runs).collect();
-        let pacing_before = space.levels.level0().pacing_bytes();
         if space.levels.replace(inputs, &outputs, self.dest).is_err() {
             return Err(CompactionError::Stale);
-        }
-        if !matches!(self.dest, Dest::Level(0)) {
-            self.engine
-                .pacing
-                .release(pacing_before.saturating_sub(space.levels.level0().pacing_bytes()));
         }
         if let Some(key) = &self.cursor {
             space.levels.advance(self.level, key);
@@ -718,6 +728,7 @@ impl<'e> CompactionJob<'e> {
             &self.engine.gates.level0_flushes,
             &self.engine.gates.dir_version,
         );
+        self.engine.pacing.release(output.stats.source_input_bytes);
         state.retire_runs(self.keyspace, inputs);
         drop(state);
         self.engine.evict_reader_caches();

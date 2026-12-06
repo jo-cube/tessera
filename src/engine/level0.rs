@@ -343,14 +343,6 @@ impl Level0 {
         self.index.groups.len() + self.tail.map_or(0, |(_, tickets)| tickets - 1)
     }
 
-    /// Writer input represented by live flush tickets. A ticket returns its
-    /// work credit only when its final level-0 slice has been published away.
-    pub(super) fn pacing_bytes(&self) -> usize {
-        self.tickets
-            .values()
-            .fold(0usize, |sum, ticket| sum.saturating_add(ticket.accepted))
-    }
-
     /// The tickets of flushes level 0 holds runs of.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn tickets(&self) -> &BTreeMap<u64, FlushTicket> {

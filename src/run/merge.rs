@@ -402,7 +402,6 @@ impl<'a> MergeCursor<'a> {
     }
 
     /// The input position holding the current record.
-    #[cfg(feature = "diagnostics")]
     pub(super) fn current_input(&self) -> Option<usize> {
         Some(self.cursors[*self.heap.first()?].position())
     }
@@ -440,12 +439,21 @@ impl<'a> MergeCursor<'a> {
     /// Removes identical copies of the current internal key, rejecting any
     /// disagreement, and returns the number removed.
     pub(crate) fn collapse_copies(&mut self) -> Result<usize, ReadError> {
+        self.collapse_copies_with(|_, _| {})
+    }
+
+    /// Also counts work from each identical copy before advancing it.
+    pub(super) fn collapse_copies_with(
+        &mut self,
+        mut consumed: impl FnMut(usize, Record<'_>),
+    ) -> Result<usize, ReadError> {
         let mut count = 0;
         while let Some(at) = self.next_copy() {
-            if let Some([(first, record), (other, copy)]) = self.copies(at)
-                && record.value != copy.value
-            {
-                return Err(conflict(record.key, record.seq, first, other));
+            if let Some([(first, record), (other, copy)]) = self.copies(at) {
+                if record.value != copy.value {
+                    return Err(conflict(record.key, record.seq, first, other));
+                }
+                consumed(other, copy);
             }
             self.drop_copy(at)?;
             count += 1;

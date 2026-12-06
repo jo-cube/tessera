@@ -243,6 +243,9 @@ pub struct OutputCuts {
     pub single: bool,
     /// The destination is the bottom level at selection time.
     pub omit_filter: bool,
+    /// Inputs whose consumed logical bytes are returned as publication work.
+    /// Empty when the caller needs no input progress count.
+    pub(crate) progress_inputs: Vec<bool>,
 }
 
 /// What a compaction read and wrote.
@@ -250,6 +253,9 @@ pub struct OutputCuts {
 pub struct CompactStats {
     /// Physical records read, counting every copy.
     pub records_read: usize,
+    /// Logical input bytes consumed from the inputs selected for progress,
+    /// including older versions and identical copies dropped by the merge.
+    pub(crate) source_input_bytes: usize,
     /// Records written to the output.
     pub records_written: usize,
     /// Older versions of a key dropped because a newer one was read.
@@ -589,6 +595,7 @@ pub(crate) fn assemble_pieces<E>(
         out.held_bytes += part.held_bytes;
         out.logical_bytes += part.logical_bytes;
         out.stats.records_read += part.stats.records_read;
+        out.stats.source_input_bytes += part.stats.source_input_bytes;
         out.stats.records_written += part.stats.records_written;
         out.stats.versions_dropped += part.stats.versions_dropped;
         out.stats.copies_collapsed += part.stats.copies_collapsed;
@@ -752,7 +759,11 @@ fn compact_range_checked<'a>(
         && cuts.overlapped.is_empty();
     let copies: Vec<bool> = inputs
         .iter()
-        .map(|input| copy && input.copies_forward())
+        .enumerate()
+        .map(|(at, input)| {
+            copy && !cuts.progress_inputs.get(at).copied().unwrap_or(false)
+                && input.copies_forward()
+        })
         .collect();
     let mut forward = Forward {
         end: range.end,
@@ -795,13 +806,23 @@ fn compact_range_checked<'a>(
             break;
         }
         stats.records_read += 1;
+        if merge
+            .current_input()
+            .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false))
+        {
+            stats.source_input_bytes += super::input_len(record.key, record.value);
+        }
         let newest = !has_key || record.key != key.as_slice();
         if newest {
             key.clear();
             key.extend_from_slice(record.key);
             has_key = true;
         }
-        let copies = merge.collapse_copies()?;
+        let copies = merge.collapse_copies_with(|input, record| {
+            if cuts.progress_inputs.get(input).copied().unwrap_or(false) {
+                stats.source_input_bytes += super::input_len(record.key, record.value);
+            }
+        })?;
         stats.records_read += copies;
         stats.copies_collapsed += copies;
         #[cfg(feature = "diagnostics")]
