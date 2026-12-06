@@ -338,6 +338,8 @@ impl Core {
         ops.saturating_add(copy)
     }
 
+    /// Writes `batch` under `part`, a lock `admit_at` returned, admitting
+    /// again after any rotation.
     pub(super) fn apply_batch<'s>(
         &'s self,
         p: usize,
@@ -345,10 +347,6 @@ impl Core {
         batch: &WriteBatch,
         charge: usize,
     ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        part = match self.pace_at(part, p) {
-            Ok(part) => part,
-            Err(error) => return (Err(error), None),
-        };
         loop {
             if let Err(error) = batch.check_live() {
                 return (Err(error), Some(part));
@@ -434,19 +432,28 @@ impl Core {
             payload_bytes[idx] += op.key.len() + val_len;
         }
         let kind = resources::WriteKind::for_batch(batch);
+        // The admission of `admit_at`, over every partition the batch
+        // touches.
+        let mut ceiling = None;
         loop {
-            let ceiling = self.admit_unlocked(kind)?;
             let mut guards = self.write_partitions(&parts);
-            if self.level0_full()
-                || (self.memory_limit.is_some() && self.chunks.ledger().totals().used() >= ceiling)
-            {
+            let hold = if self.level0_full() {
+                Some(Hold::Stop)
+            } else {
+                guards
+                    .iter_mut()
+                    .find_map(|part| self.pacing_due(part))
+                    .map(Hold::Credit)
+            };
+            if let Some(hold) = hold {
                 drop(guards);
+                self.wait_for_progress(hold)
+                    .map_err(UpdateError::Compaction)?;
                 continue;
             }
-            if let Some(cost) = guards.iter_mut().find_map(|part| self.pacing_due(part)) {
+            if !self.memory_admits(&guards, kind, ceiling) {
                 drop(guards);
-                self.wait_for_pacing(cost)
-                    .map_err(UpdateError::Compaction)?;
+                ceiling = Some(self.admit_unlocked(kind)?);
                 continue;
             }
             if guards.iter().any(|part| !part.ingest_gates.is_empty())

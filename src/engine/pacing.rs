@@ -92,27 +92,6 @@ impl Core {
         None
     }
 
-    pub(super) fn pace_at<'s>(
-        &'s self,
-        mut part: PartWriteGuard<'s>,
-        p: usize,
-    ) -> Result<PartWriteGuard<'s>, UpdateError> {
-        loop {
-            if self.level0_full() {
-                drop(part);
-                self.wait_for_level0_unlocked()
-                    .map_err(UpdateError::Compaction)?;
-            } else if let Some(cost) = self.pacing_due(&mut part) {
-                drop(part);
-                self.wait_for_pacing(cost)
-                    .map_err(UpdateError::Compaction)?;
-            } else {
-                return Ok(part);
-            }
-            part = self.write_partition_at(p);
-        }
-    }
-
     /// Direct ingestion pays its input before building, without holding a
     /// partition lock or a builder permit while waiting for compaction.
     pub(super) fn pace_input(&self, mut bytes: usize) -> Result<(), CompactionError> {
@@ -120,7 +99,7 @@ impl Core {
             return Ok(());
         }
         while bytes != 0 {
-            self.wait_for_level0_unlocked()?;
+            self.wait_for_progress(Hold::Stop)?;
             let depth = self.gates.level0_flushes.load(Ordering::Acquire);
             if depth <= LEVEL0_PACE_START {
                 return Ok(());
@@ -130,37 +109,76 @@ impl Core {
             if self.pacing.take(cost) {
                 bytes -= step;
             } else {
-                self.wait_for_pacing(cost)?;
+                self.wait_for_progress(Hold::Credit(cost))?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn wait_for_pacing(&self, cost: usize) -> Result<(), CompactionError> {
-        let ready =
-            || !self.level0_paced() || self.pacing.available.load(Ordering::Acquire) >= cost;
+    fn holds(&self, hold: Hold) -> bool {
+        match hold {
+            Hold::Stop => self.level0_full(),
+            Hold::Credit(cost) => {
+                self.level0_paced() && self.pacing.available.load(Ordering::Acquire) < cost
+            }
+        }
+    }
+
+    /// Waits, holding no partition lock, until `hold` no longer holds back a
+    /// writer. Only compaction lifts either hold, so the wait asks for a pass
+    /// and for another whenever one ends with the hold in place; after a
+    /// failed pass or with the worker stopped, the writer compacts itself.
+    /// Its error goes to the caller, which has used no sequence number:
+    /// a damaged input or two copies of one update that disagree
+    /// ([`CompactionError::Read`]), a single range larger than the output
+    /// allowance under a tight `memory_limit` ([`CompactionError::OutputLimit`]),
+    /// or a defect ([`CompactionError::Stale`]).
+    ///
+    /// Every step, published piece and pass end notifies the ledger's wait.
+    pub(super) fn wait_for_progress(&self, hold: Hold) -> Result<(), CompactionError> {
+        if !self.holds(hold) {
+            return Ok(());
+        }
+        #[cfg(feature = "diagnostics")]
+        let _waiting = self.resources.waiting();
+        #[cfg(feature = "diagnostics")]
+        let _level0 = matches!(hold, Hold::Stop).then(|| self.resources.level0_waiting());
+        #[cfg(test)]
+        if matches!(hold, Hold::Stop) {
+            self.level0_waits.fetch_add(1, Ordering::SeqCst);
+        }
         let signal = self.background.as_ref().expect(WORKER);
-        let target = signal.request();
-        while !ready() {
-            if signal.failed_or_stopped(target) {
-                self.compact(self.policy, &mut MergeWorkspace::new())?;
+        let mut target = signal.request();
+        while self.holds(hold) {
+            if signal.pass_ended_or_stopped(target) {
+                if signal.failed_or_stopped(target) {
+                    self.compact(self.policy, &mut MergeWorkspace::new())?;
+                }
+                target = signal.request();
                 continue;
             }
             self.chunks.ledger().wait(
-                |_| ready() || signal.failed_or_stopped(target),
+                |_| !self.holds(hold) || signal.pass_ended_or_stopped(target),
                 None,
                 || {
                     #[cfg(test)]
                     if let Some(hook) = self.pacing.before_wait.lock().unwrap().clone() {
                         hook();
                     }
-                    #[cfg(feature = "diagnostics")]
-                    return self.resources.waiting();
                 },
             );
         }
         Ok(())
     }
+}
+
+/// What holds a writer back until compaction makes progress.
+#[derive(Clone, Copy)]
+pub(super) enum Hold {
+    /// Level 0 is at its stop: no grant until a step lowers it.
+    Stop,
+    /// Level 0 paces writes and the bucket holds less than this grant.
+    Credit(usize),
 }
 
 #[cfg(test)]

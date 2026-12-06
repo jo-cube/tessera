@@ -213,11 +213,13 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
-        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
+        // Memory is admitted after the pacing wait, against usage at the
+        // time the batch is built.
         let input = batch.records().fold(0usize, |sum, (_, key, value)| {
             sum.saturating_add(crate::run::input_len(key, value))
         });
         self.pace_input(input).map_err(UpdateError::Compaction)?;
+        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         batch.check_live()?;
         let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size
@@ -347,7 +349,7 @@ impl Core {
         loop {
             if self.level0_full() {
                 drop(guards);
-                self.wait_for_level0_unlocked()
+                self.wait_for_progress(Hold::Stop)
                     .map_err(UpdateError::Compaction)?;
             } else {
                 let visible = self.cohorts.visible();

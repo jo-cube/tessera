@@ -43,6 +43,7 @@ mod live;
 mod multi;
 mod options;
 mod pacing;
+use pacing::Hold;
 mod pages;
 mod pieces;
 mod read;
@@ -1202,6 +1203,8 @@ impl Core {
         self.apply_single(p, part, keyspace, live, key, value).0
     }
 
+    /// Writes one update under `part`, a lock `admit_at` returned, admitting
+    /// again after any rotation.
     fn apply_single<'s>(
         &'s self,
         p: usize,
@@ -1211,10 +1214,6 @@ impl Core {
         key: &[u8],
         value: Value<'_>,
     ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        part = match self.pace_at(part, p) {
-            Ok(part) => part,
-            Err(error) => return (Err(error), None),
-        };
         let prefix = KeyPrefix::new(keyspace);
         loop {
             if !live.load(Ordering::Acquire) {
@@ -1251,7 +1250,7 @@ impl Core {
                 return;
             }
             // The caller's next admission reports a failed level-0 wait.
-            if self.wait_for_level0_unlocked().is_err() {
+            if self.wait_for_progress(Hold::Stop).is_err() {
                 return;
             }
             let mut parts = self.write_all_partitions();
@@ -1315,32 +1314,6 @@ impl Core {
         while !self.cohorts.wait_released(target) {
             while self.flush_synchronously_up_to(target) {}
         }
-    }
-
-    /// Wait for compaction publication without holding any partition lock.
-    ///
-    /// After a worker panic or a failed pass, the writer compacts level 0
-    /// itself. That compaction can fail as the worker's did: a damaged input
-    /// or two copies of one update that disagree ([`CompactionError::Read`]),
-    /// a single range larger than the output allowance under a tight
-    /// `memory_limit` ([`CompactionError::OutputLimit`]), or a defect
-    /// ([`CompactionError::Stale`]). The error goes to the waiting caller,
-    /// which has used no sequence number.
-    fn wait_for_level0_unlocked(&self) -> Result<(), CompactionError> {
-        while self.level0_full() {
-            #[cfg(feature = "diagnostics")]
-            let _waiting = self.resources.waiting();
-            #[cfg(feature = "diagnostics")]
-            let _level0 = self.resources.level0_waiting();
-            #[cfg(test)]
-            self.level0_waits.fetch_add(1, Ordering::SeqCst);
-            let signal = self.background.as_ref().expect(WORKER);
-            if signal.wait_for(|| !self.level0_full()).is_err() {
-                // A worker panic does not prevent synchronous maintenance.
-                self.compact(self.policy, &mut MergeWorkspace::new())?;
-            }
-        }
-        Ok(())
     }
 
     /// Waits for any flush in progress and holds off others until the guard
@@ -1707,7 +1680,7 @@ impl Core {
     #[cfg(test)]
     fn begin_flush(&self) -> Option<FlushJob<'_>> {
         let serial = self.serialize_flush();
-        self.wait_for_level0_unlocked().unwrap();
+        self.wait_for_progress(Hold::Stop).unwrap();
         let mut parts = self.write_all_partitions();
         let claim = self
             .freeze_cohort(&mut parts, false, None, true)

@@ -766,15 +766,13 @@ impl Core {
                     }
                 };
                 guard.current = Some(entry.slot);
-                if self.memory_limit.is_some() {
-                    match self.admit_at(part, p, kind) {
-                        Ok(admitted) => part = admitted,
-                        Err(error) => {
-                            abort_error = Some(error.clone());
-                            let slot = guard.current.take().unwrap();
-                            guard.completed.push((slot, Err(error)));
-                            continue;
-                        }
+                match self.admit_at(part, p, kind) {
+                    Ok(admitted) => part = admitted,
+                    Err(error) => {
+                        abort_error = Some(error.clone());
+                        let slot = guard.current.take().unwrap();
+                        guard.completed.push((slot, Err(error)));
+                        continue;
                     }
                 }
                 let (result, next_part) = self.apply_op(p, part, entry.request.as_op());

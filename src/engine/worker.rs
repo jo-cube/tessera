@@ -196,59 +196,6 @@ impl Signal {
             && progress.quiet.is_none()
     }
 
-    /// Requests a pass and waits until `room` holds, a pass started after
-    /// the request has finished, or the worker has stopped, returning
-    /// `room`'s last answer. `room` is asked first, after every step the
-    /// worker publishes, and once more after the pass, each time without
-    /// this signal's lock, so it may take the engine's: a step published
-    /// between two answers is seen by the next, never missed.
-    ///
-    /// Without room at the end, the error is why, read with the end it
-    /// explains: the worker's panic, or the failure of the pass that
-    /// ended the wait. A pass that ended with nothing due leaves `Ok(false)`.
-    pub(super) fn wait_for(&self, mut room: impl FnMut() -> bool) -> Result<bool, BackgroundError> {
-        let ended = |progress: &Progress| match &progress.status.panic {
-            _ if progress.status.running => progress
-                .status
-                .last_failure
-                .clone()
-                .map(BackgroundError::Failed),
-            Some(message) => Some(BackgroundError::Panicked(message.clone())),
-            None => Some(BackgroundError::Panicked(String::new())),
-        };
-        let stopped = {
-            let progress = self.lock();
-            (!progress.status.running)
-                .then(|| ended(&progress))
-                .flatten()
-        };
-        if let Some(error) = stopped {
-            return if room() { Ok(true) } else { Err(error) };
-        }
-        let target = self.request();
-        loop {
-            let (steps, over) = {
-                let progress = self.lock();
-                let over = (!progress.status.running || progress.finished >= target)
-                    .then(|| ended(&progress));
-                (progress.status.compactions, over)
-            };
-            if room() {
-                return Ok(true);
-            }
-            if let Some(ended) = over {
-                return ended.map_or(Ok(false), Err);
-            }
-            let mut progress = self.lock();
-            while progress.status.running
-                && progress.finished < target
-                && progress.status.compactions == steps
-            {
-                progress = self.wait_on(progress);
-            }
-        }
-    }
-
     /// Requests a pass and waits until one started after the request has
     /// finished, or the worker has stopped.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]

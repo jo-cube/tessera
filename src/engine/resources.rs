@@ -357,42 +357,61 @@ impl Core {
         }
     }
 
-    /// Admits a writer to partition `p` for memory and level 0. The caller
-    /// checks ingest gates for its own keys under the returned lock.
+    /// Admits a writer to partition `p`: the one place a write waits before
+    /// it takes a sequence number. Under the partition lock it checks the
+    /// level-0 stop, the partition's pacing debt and memory, in that order;
+    /// a wait for any of them releases the lock, and all three are checked
+    /// again once it is retaken. The caller checks ingest gates for its own
+    /// keys under the returned lock.
     pub(super) fn admit_at<'s>(
         &'s self,
-        part: PartWriteGuard<'s>,
+        mut part: PartWriteGuard<'s>,
         p: usize,
         kind: WriteKind<'_>,
     ) -> Result<PartWriteGuard<'s>, UpdateError> {
-        if !self.level0_full() {
-            if self.memory_limit.is_none() {
-                return Ok(part);
-            }
-            let ledger = self.chunks.ledger();
-            let (writer_ceiling, delete_reserve) = ledger.writer_limits();
-            let used = ledger.totals().used();
-            if Ledger::writer_state(used, writer_ceiling, true) == WriterState::Open {
-                return Ok(part);
-            }
-            if kind.is_delete()
-                && used < writer_ceiling.saturating_add(delete_reserve)
-                && self.delete_keyspaces_have_data(kind, std::slice::from_ref(&part))
-            {
-                return Ok(part);
-            }
-        }
-        drop(part);
+        let mut ceiling = None;
         loop {
-            let ceiling = self.admit_unlocked(kind)?;
-            let part = self.write_partition_at(p);
-            if !self.level0_full()
-                && (self.memory_limit.is_none() || self.chunks.ledger().totals().used() < ceiling)
-            {
+            let hold = if self.level0_full() {
+                Some(Hold::Stop)
+            } else {
+                self.pacing_due(&mut part).map(Hold::Credit)
+            };
+            if let Some(hold) = hold {
+                drop(part);
+                self.wait_for_progress(hold)
+                    .map_err(UpdateError::Compaction)?;
+            } else if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling) {
+                drop(part);
+                ceiling = Some(self.admit_unlocked(kind)?);
+            } else {
                 return Ok(part);
             }
-            drop(part);
+            part = self.write_partition_at(p);
         }
+    }
+
+    /// Whether memory admits a write to the locked `parts`: under the ceiling
+    /// `admit_unlocked` granted, or without one under `W`, or `W + D` for a
+    /// delete of data held in `parts`, frozen cohorts or runs.
+    pub(super) fn memory_admits<G: std::ops::Deref<Target = PartState>>(
+        &self,
+        parts: &[G],
+        kind: WriteKind<'_>,
+        ceiling: Option<usize>,
+    ) -> bool {
+        if self.memory_limit.is_none() {
+            return true;
+        }
+        let ledger = self.chunks.ledger();
+        let used = ledger.totals().used();
+        if let Some(ceiling) = ceiling {
+            return used < ceiling;
+        }
+        let (writer_ceiling, delete_reserve) = ledger.writer_limits();
+        Ledger::writer_state(used, writer_ceiling, true) == WriterState::Open
+            || kind.is_delete()
+                && used < writer_ceiling.saturating_add(delete_reserve)
+                && self.delete_keyspaces_have_data(kind, parts)
     }
 
     /// Evicts cached records and blocks worth the usage above `ceiling`, the
@@ -423,19 +442,15 @@ impl Core {
         freed
     }
 
-    /// Admits a writer outside partition locks, returning the ceiling under
-    /// which it was admitted (`W`, or `W + D` for a qualifying delete, or
+    /// Admits a writer for memory outside partition locks, returning the
+    /// ceiling under which it was admitted (`W`, or `W + D` for a qualifying delete, or
     /// `usize::MAX` without a limit).
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
-        self.wait_for_level0_unlocked()
-            .map_err(UpdateError::Compaction)?;
         let Some(limit) = self.memory_limit else {
             return Ok(usize::MAX);
         };
         let (writer_ceiling, delete_reserve) = self.chunks.ledger().writer_limits();
         loop {
-            self.wait_for_level0_unlocked()
-                .map_err(UpdateError::Compaction)?;
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
             #[cfg(test)]
