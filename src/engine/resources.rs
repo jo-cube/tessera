@@ -1133,6 +1133,73 @@ mod tests {
         drop(job);
     }
 
+    /// Dictionary training frees no writer memory when it ends, so a writer
+    /// at the ceiling whose active table would bring usage back under it
+    /// rotates that table rather than waiting for training to finish.
+    #[test]
+    fn a_full_writer_rotates_rather_than_wait_for_dictionary_training() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            memtable_size: 4 << 20,
+            compression: Compression::Zstd,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("train").unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0..6_000u32 {
+            let mut out = format!("{{\"schema\":1,\"id\":{i},");
+            for field in 0..24 {
+                out.push_str(&format!(
+                    "\"field-{field}\":\"vocabulary-1-{:04}-shared-content\",",
+                    (i.wrapping_mul(2654435761) ^ field) % 2048
+                ));
+            }
+            out.push('}');
+            batch.put(&ks, &i.to_be_bytes(), out.as_bytes());
+        }
+        engine.write(&batch).unwrap();
+        engine.flush().unwrap();
+        engine.core.chunks.trim();
+        let training = engine
+            .core
+            .claim_training()
+            .expect("the keyspace is eligible for training");
+        let ledger = engine.core.chunks.ledger();
+        assert!(ledger.held(Account::BuildWorkspace) > 0);
+        // About 1 MiB of compressible input: above the quiet-tail minimum,
+        // and a flush frees most of it.
+        for i in 0..256u32 {
+            ks.put(&(100_000 + i).to_be_bytes(), &[7; 4096]).unwrap();
+        }
+        let (writer_ceiling, _) = ledger.writer_limits();
+        let _pin = ledger.charge(Account::Runs, writer_ceiling + (64 << 10) - ledger.used());
+        let epoch = engine.core.cohorts.current_epoch();
+        let waits = ledger.wait_count();
+        let (rotated, done) = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let ks = &ks;
+            let writer = scope.spawn(move || done_tx.send(ks.put(b"after", b"v")).unwrap());
+            let mut done = None;
+            crate::test_support::wait_until(|| {
+                done = done_rx.try_recv().ok();
+                done.is_some() || ledger.wait_count() > waits
+            });
+            // Whether the writer rotated before its first wait, or finished.
+            let rotated = engine.core.cohorts.current_epoch() != epoch;
+            drop(training);
+            let done = done.unwrap_or_else(|| done_rx.recv().unwrap());
+            writer.join().unwrap();
+            (rotated, done)
+        });
+        assert!(done.is_ok(), "{done:?}");
+        assert!(
+            rotated,
+            "the writer waited for dictionary training with its table unrotated"
+        );
+    }
+
     #[test]
     fn a_writer_at_the_limit_waits_for_stale_versions_and_resumes() {
         let core = fixture(3);
