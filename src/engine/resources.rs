@@ -500,20 +500,21 @@ impl Core {
             if self.chunks.ledger().totals().used() < ceiling {
                 return Ok(ceiling);
             }
-            if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
-                self.rotate_all(Some(epoch), 0, true, true);
-                continue;
-            }
             if reclaim_idle
                 && let Some(signal) = &self.background
                 && signal.is_busy()
             {
                 // A compaction pass can release its build charges and update
                 // `levels` before dropping its retired input references; wait
-                // for the pass to finish before declaring `Refused`.
+                // for the pass to finish before rotating a table or declaring
+                // `Refused`.
                 self.wait_for_memory(false, |ledger| {
                     ledger.totals().used() < ceiling || !signal.is_busy()
                 });
+                continue;
+            }
+            if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
+                self.rotate_all(Some(epoch), 0, true, true);
                 continue;
             }
             let fresh_used = self.chunks.ledger().totals().used();
