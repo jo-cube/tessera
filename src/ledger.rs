@@ -32,10 +32,12 @@ pub(crate) enum Account {
     Retained,
     /// Immutable directory pages, shared by catalog versions.
     Directory,
+    /// Retained Rust buffer capacity in thread-local reader slots.
+    Readers,
 }
 
 impl Account {
-    const COUNT: usize = 8;
+    const COUNT: usize = 9;
 }
 
 /// One account's total, on a cache line of its own.

@@ -231,7 +231,7 @@ impl Engine {
             workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
-            pool: Arc::new(read::Pool::new()),
+            pool: Arc::new(read::Pool::new(core.chunks.ledger())),
             metadata: Mutex::new(metadata),
             #[cfg(feature = "diagnostics")]
             last_checkpoint: Mutex::new(None),
@@ -819,8 +819,8 @@ impl fmt::Debug for Keyspace {
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
     /// and indexes, retained snapshot sources, real build output, admitted
-    /// workspace, pool reserve and record-cache entries. An admission budget, not a process memory
-    /// figure.
+    /// workspace, pool reserve, record-cache entries, directory pages and idle
+    /// reader buffers. An admission budget, not a process memory figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,

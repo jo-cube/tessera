@@ -7,6 +7,8 @@ use std::marker::PhantomData;
 use std::ops::{self, Bound, Deref};
 use std::sync::LazyLock;
 
+use crate::ledger::{Account, Charge, Ledger};
+
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
@@ -233,6 +235,17 @@ pub(super) struct Buffers {
 const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 
 impl Buffers {
+    fn retained_bytes(&self) -> usize {
+        self.logical.retained_bytes()
+            + self.multi.retained_bytes()
+            + self.value.capacity()
+            + self.lower.capacity()
+            + self.upper.capacity()
+            + self.keys.capacity() * size_of::<&[u8]>()
+            + self.results.capacity() * size_of::<Option<&[u8]>>()
+            + self.scan_tables.capacity() * size_of::<TableCursor<'static>>()
+    }
+
     fn trim(&mut self) {
         for buffer in [&mut self.value, &mut self.lower, &mut self.upper] {
             if buffer.capacity() > RETAINED_BYTES {
@@ -283,7 +296,45 @@ impl Drop for ResolvedKeys<'_, '_> {
     }
 }
 
-type BufferSlot = Mutex<Option<Buffers>>;
+type BufferSlot = Mutex<IdleBuffers>;
+
+struct IdleBuffers {
+    buffers: Option<Buffers>,
+    // Returned after the buffers are freed, also on thread exit.
+    charge: Charge,
+}
+
+impl IdleBuffers {
+    fn resize(&mut self, bytes: usize) {
+        let old = self.charge.bytes();
+        if old != bytes {
+            shared_writes::note(Scope::Global, 1);
+            self.charge.resize(bytes);
+            if bytes < old {
+                self.charge.ledger().notify();
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<Buffers> {
+        let buffers = self.buffers.take();
+        self.resize(0);
+        buffers
+    }
+}
+
+/// Reconcile capacity even if the lookup unwinds while borrowing its slot.
+struct IdleReturn<'a>(&'a mut IdleBuffers);
+
+impl Drop for IdleReturn<'_> {
+    fn drop(&mut self) {
+        if let Some(buffers) = &mut self.0.buffers {
+            buffers.trim();
+        }
+        self.0
+            .resize(self.0.buffers.as_ref().map_or(0, Buffers::retained_bytes));
+    }
+}
 
 struct LocalBuffers {
     owner: Weak<()>,
@@ -303,17 +354,19 @@ thread_local! {
 pub(super) struct Pool {
     owner: Arc<()>,
     slots: Mutex<Vec<Weak<BufferSlot>>>,
+    ledger: Arc<Ledger>,
 }
 
 impl Pool {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(ledger: &Arc<Ledger>) -> Self {
         Self {
+            ledger: Arc::clone(ledger),
             owner: Arc::new(()),
             slots: Mutex::new(Vec::new()),
         }
     }
 
-    fn local<R>(&self, f: impl FnOnce(&mut Option<Buffers>) -> R) -> Option<R> {
+    fn local<R>(&self, f: impl FnOnce(&mut IdleBuffers) -> R) -> Option<R> {
         LOCAL_BUFFERS
             .try_with(|local| {
                 let mut local = local.try_borrow_mut().expect(REENTERED);
@@ -324,7 +377,10 @@ impl Pool {
                     .position(|entry| entry.owner.as_ptr() == Arc::as_ptr(&self.owner))
                     .unwrap_or_else(|| {
                         local.retain(|entry| entry.owner.strong_count() != 0);
-                        let slot = Arc::new(Mutex::new(None));
+                        let slot = Arc::new(Mutex::new(IdleBuffers {
+                            buffers: None,
+                            charge: self.ledger.charge(Account::Readers, 0),
+                        }));
                         shared_writes::note(Scope::Global, 1);
                         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
                         slots.retain(|slot| slot.strong_count() != 0);
@@ -352,10 +408,9 @@ impl Pool {
     fn with_buffers<R>(&self, f: impl FnOnce(&mut Buffers) -> R) -> R {
         let mut f = Some(f);
         if let Some(result) = self.local(|slot| {
-            let buffers = slot.get_or_insert_with(Buffers::default);
-            let result = f.take().expect("called once")(buffers);
-            buffers.trim();
-            result
+            let returned = IdleReturn(slot);
+            let buffers = returned.0.buffers.get_or_insert_with(Buffers::default);
+            f.take().expect("called once")(buffers)
         }) {
             return result;
         }
@@ -364,18 +419,23 @@ impl Pool {
     }
 
     fn take(&self) -> Buffers {
-        self.local(Option::take).flatten().unwrap_or_default()
+        self.local(IdleBuffers::take).flatten().unwrap_or_default()
     }
 
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
-        self.local(|slot| *slot = Some(buffers));
+        self.local(|slot| {
+            let bytes = buffers.retained_bytes();
+            slot.buffers = Some(buffers);
+            slot.resize(bytes);
+        });
     }
 
     /// Idle buffer sets on this thread.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.local(|slot| usize::from(slot.is_some())).unwrap_or(0)
+        self.local(|slot| usize::from(slot.buffers.is_some()))
+            .unwrap_or(0)
     }
 
     /// Frees every thread's idle buffers. Under [`Pool::with_buffers`] on this

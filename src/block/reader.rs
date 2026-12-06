@@ -94,6 +94,10 @@ pub struct BlockPosition {
     value: Range<usize>,
 }
 impl BlockPosition {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.key.capacity()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

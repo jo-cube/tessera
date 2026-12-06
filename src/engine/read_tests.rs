@@ -54,6 +54,7 @@ fn engine_drop_frees_idle_buffers_on_a_living_thread() {
     ks.put(b"key", &[7; 1024]).unwrap();
     engine.flush().unwrap();
     let snapshot = engine.snapshot();
+    let ledger = Arc::clone(engine.core.chunks.ledger());
     let core = Arc::downgrade(&engine.core);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -63,13 +64,15 @@ fn engine_drop_frees_idle_buffers_on_a_living_thread() {
         let idle = slot();
         ready_tx.send(idle.clone()).unwrap();
         done_rx.recv().unwrap();
-        assert!(idle.upgrade().unwrap().lock().unwrap().is_none());
+        assert!(idle.upgrade().unwrap().lock().unwrap().buffers.is_none());
     });
     let idle = ready_rx.recv().unwrap();
-    assert!(idle.upgrade().unwrap().lock().unwrap().is_some());
+    assert!(ledger.held(Account::Readers) > 0);
+    assert!(idle.upgrade().unwrap().lock().unwrap().buffers.is_some());
     drop(engine);
     assert!(core.upgrade().is_none());
-    assert!(idle.upgrade().unwrap().lock().unwrap().is_none());
+    assert_eq!(ledger.held(Account::Readers), 0);
+    assert!(idle.upgrade().unwrap().lock().unwrap().buffers.is_none());
     done_tx.send(()).unwrap();
     worker.join().unwrap();
     assert!(idle.upgrade().is_none());
@@ -90,6 +93,7 @@ fn thread_exit_releases_buffers_while_engine_lives() {
     .unwrap();
     assert!(idle.upgrade().is_none());
     assert_eq!(engine.shared.pool.len(), 0);
+    assert_eq!(engine.core.chunks.ledger().held(Account::Readers), 0);
 }
 
 #[test]
@@ -218,4 +222,65 @@ fn clearing_buffers_under_a_point_lookup_names_the_rule() {
         .shared
         .pool
         .with_buffers(|_| engine.shared.pool.clear());
+}
+
+#[test]
+fn idle_reader_charges_follow_checkout_trim_clear_and_unwind() {
+    let engine = engine();
+    let pool = &engine.shared.pool;
+    let ledger = engine.core.chunks.ledger();
+    let before = engine.engine_stats().used;
+    pool.with_buffers(|buffers| buffers.value = vec![0; 4096]);
+    assert_eq!(ledger.held(Account::Readers), 4096);
+    assert_eq!(engine.engine_stats().used, before + 4096);
+    let mut reader = engine.reader();
+    assert_eq!(
+        ledger.held(Account::Readers),
+        0,
+        "checkout releases the idle charge"
+    );
+    reader.buffers.value = vec![0; RETAINED_BYTES + 1];
+    drop(reader);
+    assert_eq!(
+        ledger.held(Account::Readers),
+        0,
+        "oversized capacity is trimmed"
+    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.with_buffers(|buffers| {
+            buffers.value = vec![0; 8192];
+            panic!("lookup unwound");
+        });
+    }));
+    assert!(panic.is_err());
+    assert_eq!(ledger.held(Account::Readers), 8192);
+    pool.clear();
+    assert_eq!(ledger.held(Account::Readers), 0);
+}
+
+#[test]
+#[cfg(feature = "diagnostics")]
+fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    ks.put(b"key", &[7; 4096]).unwrap();
+    engine.flush().unwrap();
+    ks.get(b"key").unwrap();
+    let charged = engine.core.chunks.ledger().held(Account::Readers);
+    assert!(charged >= 4096);
+    let before = shared_writes::this_thread();
+    for _ in 0..100 {
+        assert_eq!(ks.get(b"key").unwrap().unwrap(), [7; 4096]);
+    }
+    let writes = shared_writes::this_thread() - before;
+    println!("warm_reader_shared_writes,100,{}", writes.global);
+    assert_eq!(writes.global, 0);
+    assert_eq!(engine.core.chunks.ledger().held(Account::Readers), charged);
+    // Make the counter demonstrate that a capacity change is observed.
+    let before = shared_writes::this_thread();
+    engine
+        .shared
+        .pool
+        .with_buffers(|buffers| buffers.lower = vec![0; 8192]);
+    assert_eq!((shared_writes::this_thread() - before).global, 1);
 }

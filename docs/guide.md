@@ -197,6 +197,8 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 - real output bytes of in-flight flush, ingest and compaction builds, plus
   their admitted workspace upper bounds;
 - record-cache entries, if enabled;
+- retained Rust buffer capacity in idle reader slots, including point, scan and
+  multi-get buffers;
 - shared dictionary bytes and prepared tables, including retired dictionaries
   retained by snapshots, and in-flight training workspace.
 
@@ -217,10 +219,11 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
-Reader buffers, queued write-combiner copies (up to 1 MiB per waiting writer),
+Checked-out reader buffers, queued write-combiner copies (up to 1 MiB per waiting writer),
 allocator overhead and native Zstandard contexts sit outside the budget.
 See [reader buffers](../ARCHITECTURE.md#reads-and-record-cache) for retained
-capacity and ownership. On Linux with glibc,
+capacity and ownership. Readers only charge retained capacity; they never wait
+on the budget. On Linux with glibc,
 freed buffers may remain resident; see
 [Linux resident memory](performance.md#linux-resident-memory).
 

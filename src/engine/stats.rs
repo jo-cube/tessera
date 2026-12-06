@@ -43,7 +43,7 @@ pub struct EngineStats {
     /// Total memory charged to writer admission: the sum of `memtable_bytes`,
     /// `run_bytes`, `held_bytes`, `snapshot_bytes`, `pool_reserve_bytes`,
     /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`
-    /// and the record cache (if enabled).
+    /// `directory_bytes`, `reader_bytes` and the record cache (if enabled).
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
@@ -57,6 +57,10 @@ pub struct EngineStats {
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,
+    /// Shared directory page allocations, including their vector capacity.
+    pub directory_bytes: usize,
+    /// Rust buffer capacity retained in idle reader slots.
+    pub reader_bytes: usize,
     /// The active memtable's accounting.
     pub active: MemoryUsage,
     /// The frozen memtables' accounting, summed, if any await flush.

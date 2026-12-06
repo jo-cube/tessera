@@ -2226,6 +2226,8 @@ impl Core {
             pool_unaccounted_bytes: usage.pool_unaccounted,
             build_output_bytes: usage.build_output,
             build_workspace_bytes: usage.build_workspace,
+            directory_bytes: usage.directory,
+            reader_bytes: usage.readers,
             pool_reserve_bytes: usage.pool_reserve,
             pool_in_use_bytes: usage.pool_in_use,
             pool_reserve_limit: usage.pool_cap,

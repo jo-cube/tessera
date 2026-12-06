@@ -125,6 +125,10 @@ pub(super) fn conflict(key: &[u8], seq: u64, lower: usize, higher: usize) -> Rea
 }
 
 impl LogicalWorkspace {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.merge.retained_bytes() + self.lookup.retained_bytes() + self.key.capacity()
+    }
+
     /// Creates an empty workspace, which allocates nothing until first used.
     #[cfg(test)]
     pub fn new() -> Self {

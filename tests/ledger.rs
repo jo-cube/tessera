@@ -141,6 +141,53 @@ fn ledger_charges_follow_allocations_through_flush_and_retirement() {
     );
     drop(another_snapshot);
     test_support::wait_until(|| engine.engine_stats().snapshot_bytes == 0);
+    // Each keyspace publishes distinct directory pages; the shared active
+    // memtable still holds all their writes before this flush.
+    for i in 0..256 {
+        let space = engine.keyspace(&format!("page-{i}")).unwrap();
+        space.put(b"key", &[b'p'; 4096]).unwrap();
+    }
+    ks.put(b"reader", &vec![b'r'; 512 << 10]).unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    test_support::wait_until(|| engine.engine_stats().snapshot_bytes == 0);
+    assert!(engine.engine_stats().directory_bytes > 0);
+    ratio(
+        "directory_pages",
+        engine.engine_stats(),
+        LIVE.load(SeqCst),
+        baseline,
+    );
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mut release = Vec::new();
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = mpsc::channel();
+            release.push(tx);
+            let ready = ready_tx.clone();
+            let ks = &ks;
+            readers.push(scope.spawn(move || {
+                assert_eq!(ks.get(b"reader").unwrap().unwrap().len(), 512 << 10);
+                ready.send(()).unwrap();
+                rx.recv().unwrap();
+            }));
+        }
+        for _ in 0..8 {
+            ready_rx.recv().unwrap();
+        }
+        let stats = engine.engine_stats();
+        let live = LIVE.load(SeqCst);
+        for tx in release {
+            tx.send(()).unwrap();
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert!(stats.reader_bytes >= 8 * (512 << 10));
+        ratio("reader_threads", stats, live, baseline);
+    });
+    assert_eq!(engine.engine_stats().reader_bytes, 0);
     drop(ks);
     engine.close().unwrap();
     *REACHED.lock().unwrap() = None;

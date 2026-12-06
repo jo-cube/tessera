@@ -262,8 +262,11 @@ from sorted records with bounded raw buffering.
   totals. Retirement pruning advances a bounded cursor. Recovery stages these
   owners before taking the shared lock.
 - **Reader buffers.** One idle set per thread and engine reuses decoding
-  storage, contexts, directory registration and result vectors. Taking and
-  returning buffers touches only that thread's slot after first registration.
+  storage, contexts, directory registration and result vectors. Its retained
+  Rust capacity is charged on return, and released on checkout, clearing or
+  thread exit. Convenience gets borrow the buffers in place: once warm, the
+  unchanged capacity makes no shared ledger write. Native contexts and
+  checked-out reader buffers are outside this charge.
   Engine drop clears registered idle slots; thread exit frees its slots. Weak
   lifetime tokens distinguish engines without keeping their state alive.
   The two point-lookup buffers also memoize decoded blocks by a never-reused
@@ -274,7 +277,7 @@ from sorted records with bounded raw buffering.
   buffers per idle thread/engine set), retaining no bytes beyond the scratch
   capacity already reused up to 1 MiB per buffer; larger single-record buffers
   are neither memoized nor retained on return. Scan and multi-get
-  workspaces keep their existing decode behavior and accounting.
+  workspaces include their retained Rust capacity in the same idle charge.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
@@ -317,7 +320,10 @@ progress.
 Builders charge emitted frame bytes and output metadata as they grow. Finishing
 hands the charge to the immutable run backing; retirement moves it to the
 retained account and the last backing reference returns it. Bounded views share
-one charge. Run usage needs no retired-source scan. Workspace upper bounds,
+one charge. Run usage needs no retired-source scan. Directory pages hold their
+own allocation charges through final drop; shared versions count each page once.
+Idle reader slots hold a charge that changes only with retained capacity.
+Workspace upper bounds,
 dictionaries, record-cache shards and the chunk pool's free reserve also hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
 are read without a lock. Memtable usage and checked-out pool slack are

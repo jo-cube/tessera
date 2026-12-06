@@ -914,6 +914,14 @@ pub struct ReadWorkspace {
 }
 
 impl ReadWorkspace {
+    /// Rust allocations retained beside the native decoding context.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.scratch.capacity()
+            + self.position.retained_bytes()
+            + self.prefix.capacity()
+            + self.end.capacity()
+    }
+
     /// Creates an empty workspace, which allocates nothing until it decodes a
     /// compressed block.
     pub fn new() -> Self {
@@ -1112,6 +1120,10 @@ enum Located<'a> {
 }
 
 impl LookupWorkspace {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.capacity() + self.candidates.capacity() * size_of::<(u64, usize, usize)>()
+    }
+
     /// Returns the bytes retained for decoded blocks.
     pub(crate) fn capacity(&self) -> usize {
         self.buffers.iter().map(Vec::capacity).sum()

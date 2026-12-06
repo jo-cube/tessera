@@ -23,7 +23,8 @@ An engine-wide writer admission budget in bytes, not a hard cap on process RSS.
 Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
 
 - Covers memtables, live and retained runs, directory pages, dictionaries,
-  record-cache entries, pool reserve and slack, and build output and workspace.
+  record-cache entries, pool reserve and slack, build output and workspace, and
+  [idle reader buffers](../ARCHITECTURE.md#reads-and-record-cache).
   See [Memory and admission](guide.md#memory-and-admission) for accounting details.
 - Below 90%, writers proceed. Above 90%, writers evict record-cache entries
   worth the excess, then wait briefly for publication. At 100%, they flush and

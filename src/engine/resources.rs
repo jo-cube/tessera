@@ -207,6 +207,8 @@ pub(super) struct Usage {
     pub pool_cap: usize,
     pub build_output: usize,
     pub build_workspace: usize,
+    pub directory: usize,
+    pub readers: usize,
 }
 
 impl Core {
@@ -244,6 +246,8 @@ impl Core {
             pool_cap,
             build_output,
             build_workspace,
+            directory: ledger.held(Account::Directory),
+            readers: ledger.held(Account::Readers),
         }
     }
 
@@ -560,6 +564,8 @@ mod tests {
                 + stats.snapshot_bytes
                 + stats.build_output_bytes
                 + stats.build_workspace_bytes
+                + stats.directory_bytes
+                + stats.reader_bytes
         );
     }
 

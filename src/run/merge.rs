@@ -22,6 +22,16 @@ pub struct MergeWorkspace {
 }
 
 impl MergeWorkspace {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.runs.capacity() * size_of::<ReadWorkspace>()
+            + self
+                .runs
+                .iter()
+                .map(ReadWorkspace::retained_bytes)
+                .sum::<usize>()
+            + (self.heap.capacity() + self.pending.capacity()) * size_of::<usize>()
+    }
+
     /// Creates an empty workspace, which allocates nothing until first used.
     pub fn new() -> Self {
         Self::default()

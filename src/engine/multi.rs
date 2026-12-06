@@ -28,6 +28,17 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn retained_bytes(&self) -> usize {
+        (self.order.capacity()
+            + self.probes.capacity()
+            + self.partitions.capacity()
+            + self.touched.capacity())
+            * size_of::<usize>()
+            + self.hits.capacity() * size_of::<Hit>()
+            + self.values.capacity()
+            + self.read.retained_bytes()
+    }
+
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn capacity(&self) -> usize {
         self.read.capacity()
