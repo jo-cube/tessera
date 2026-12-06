@@ -270,6 +270,8 @@ fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
             + detail.pool_unaccounted_bytes
             + detail.build_output_bytes
             + detail.build_workspace_bytes
+            + detail.directory_bytes
+            + detail.reader_bytes
     );
 }
 

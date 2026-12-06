@@ -1004,6 +1004,8 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
             + stats.pool_unaccounted_bytes
             + stats.build_output_bytes
             + stats.build_workspace_bytes
+            + stats.directory_bytes
+            + stats.reader_bytes
     );
     for i in 0..next_id {
         let (_, prefix) = &groups[(i as usize) % groups.len()];

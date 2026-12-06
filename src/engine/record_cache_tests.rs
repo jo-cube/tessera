@@ -259,6 +259,7 @@ fn the_cache_is_charged_and_shed_under_memory_pressure() {
     }
     engine.ingest_sorted(&batch).unwrap();
     let (used, charged) = (engine.stats().memory_used, records(&engine).charged());
+    let readers_before = engine.engine_stats().reader_bytes;
     let mut reader = engine.reader();
     for _ in 0..2 {
         for i in 0..2000u32 {
@@ -268,7 +269,10 @@ fn the_cache_is_charged_and_shed_under_memory_pressure() {
     drop(reader);
     let full = records(&engine).charged();
     assert!(full > charged + (1 << 19) && full <= 1 << 20, "{full}");
-    wait_until(|| engine.stats().memory_used == used + full - charged);
+    let readers_after = engine.engine_stats().reader_bytes;
+    wait_until(|| {
+        engine.stats().memory_used == used + full - charged + readers_after - readers_before
+    });
     let mut i = 0u32;
     while records(&engine).charged() == full {
         ks.put(&(i + 10_000).to_be_bytes(), &value).unwrap();

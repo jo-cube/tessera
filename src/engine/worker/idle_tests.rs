@@ -78,6 +78,8 @@ fn assert_accounting(engine: &Engine) {
             + s.pool_unaccounted_bytes
             + s.build_output_bytes
             + s.build_workspace_bytes
+            + s.directory_bytes
+            + s.reader_bytes
     );
 }
 
