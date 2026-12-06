@@ -220,13 +220,15 @@ Admission evaluates three states from ledger totals at grant time:
 
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
-  cache entries above the ceiling, trim the pool reserve, wait for any
-  pending flush or in-flight build, rotate active memtables, or request
+  cache entries above the ceiling, trim the pool reserve, wait for a pending
+  flush or for in-flight flush, reclaim or compaction builds (never for
+  dictionary training or ingest scratch), rotate active memtables, or request
   reclaiming compaction) and wait on the ledger until memory is freed. A
   delete (or a batch whose entries are all deletes) targeting keyspaces that
   hold data may spend the delete reserve while `used < W + D`; a delete in an
   empty keyspace at the ceiling is not eligible for the reserve.
-- **Refused:** `Full` with no frozen cohort, no in-flight build, and nothing
+- **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim or
+  compaction build, and nothing
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
   without consuming a sequence number.
 
@@ -268,6 +270,10 @@ Each published compaction piece returns the logical level-0 input it
 consumed, including versions it discarded. Logical input counts key and
 value bytes plus 16 bytes per record. A notification alone grants no work;
 falling back to 12 flushes clears pending pacing input. Pacing uses no clock.
+
+A write that waits at the level-0 stop, for credit or for memory is admitted
+again for all three before it lands, so no wait lets it past the writer
+ceiling.
 
 If compaction stalls, the finite credits run out and writers wait for drain.
 At the hard backstop (`LEVEL0_STOP`), at most 2 already frozen cohorts may

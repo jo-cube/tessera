@@ -364,10 +364,19 @@ Unique families update credit without a mutex acquisition; families with views
 serialize accounting and view teardown under a family-local mutex.
 Workspace upper bounds, dictionaries, cache shards and the free reserve hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
-are read without a lock. Memory admission reads only ledger totals, without
-catalog, partition or pool locks or a retired-memtable scan. Writes between
-credit refills make no shared ledger write. A writer waiting
-for memory waits on the ledger; returned charges and publications wake it.
+are read without a lock. Admitting an `Open` writer reads only ledger totals,
+without catalog or pool locks or a retired-memtable scan. Writes between
+credit refills make no shared ledger write.
+
+A writer is admitted in one loop (`admit_at`): under its partition lock it
+checks the level-0 stop, the partition's pacing debt and memory, in that
+order. Any wait releases the lock, and all three are checked again once it
+is retaken; puts, batches, multi-partition batches and combiner waves share
+it. The stop is a hold with no grant, and it and the credit hold share one
+wait: request a compaction pass, and another whenever one ends with the hold
+in place; after a failed pass or a stopped worker the writer compacts
+itself. All writer waits are on the ledger; returned charges, publications,
+compaction steps and pass ends wake it.
 
 ## Checkpoints
 
