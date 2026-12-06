@@ -508,11 +508,15 @@ impl Core {
                 });
                 continue;
             }
-            if usage.build_output != 0 || usage.build_workspace != 0 {
+            // Only flushes, reclaims, compaction pieces and their output free
+            // writer memory when they end; dictionary training and ingest
+            // scratch do not, so a writer rotates or reclaims past them.
+            let freeing = |ledger: &Ledger| {
+                ledger.held(Account::BuildOutput) != 0 || ledger.parallel_workspace() != 0
+            };
+            if freeing(self.chunks.ledger()) {
                 self.wait_for_memory(false, |ledger| {
-                    ledger.totals().used() < ceiling
-                        || (ledger.held(Account::BuildOutput) == 0
-                            && ledger.held(Account::BuildWorkspace) == 0)
+                    ledger.totals().used() < ceiling || !freeing(ledger)
                 });
                 continue;
             }

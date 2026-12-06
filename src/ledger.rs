@@ -355,8 +355,8 @@ impl Ledger {
     }
 
     /// Workspace currently charged in the parallelism lane (`Flush`, `Reclaim`,
-    /// `Piece`), excluding training's separate lane.
-    #[cfg(test)]
+    /// `Piece`), excluding training's separate lane and direct charges such as
+    /// ingest key scratch.
     pub(crate) fn parallel_workspace(&self) -> usize {
         self.background
             .lock()
