@@ -330,12 +330,14 @@ and snapshot gets. Multi-gets and scans do not use it.
   and can cost more than it saves. It does nothing for
   `Compression::Uncompressed`, whose values are read in place.
 - **Accounting:** each block charges its length plus `Arc` header rounded up
-  to 512 bytes, plus 96 bytes for its slot and map entry; each shard also keeps
+  to 512 bytes, plus 128 bytes for its slot, membership flag and map entry; each shard also keeps
   8 bytes per 4 KiB of capacity to remember first requests. A shard's charge
   moves in steps of a sixteenth of the shard (at most 1 MiB), so the charge
   exceeds the bytes held by less than `block_cache_size / 16`. A block a
-  reader still holds after eviction is not charged: each active reader holds
-  at most two, and returning a reader idle releases them.
+  reader still holds after eviction is not charged: each reader holds at most
+  two. Idle readers retain shared blocks only while the cache owns them; an
+  eviction after a reader went idle can pin up to two blocks per thread and
+  engine until its next read or thread exit.
 - **Stats:** `Stats::block_cache_hits`, `block_cache_misses` and
   `block_cache_bytes`.
 

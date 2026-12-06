@@ -280,7 +280,10 @@ from sorted records with bounded raw buffering.
   borrow an immutable block shared with the block cache; its payload
   contributes zero to reader capacity and the reader memory charge. Decoding
   into the slot drops the shared block and reuses the slot's owned scratch,
-  and returning buffers idle drops every shared block and its memo identity. Scan and multi-get
+  and returning buffers idle retains shared blocks only while the cache still
+  owns them, checked by an atomic membership flag rather than reference counts.
+  Eviction clears that flag; an idle set may pin up to two blocks evicted
+  after it went idle, uncharged, until its next read or thread exit. Scan and multi-get
   workspaces include their retained Rust capacity in the same idle charge.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
   partition read lock to probe the active memtable, releases the lock, checks

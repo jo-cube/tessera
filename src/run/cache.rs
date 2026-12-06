@@ -11,18 +11,45 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::engine::shared_writes::{self, Scope};
 use crate::ledger::{Account, Charge, Ledger};
+
+/// Shared bytes carry their cache membership independently of reader counts.
+#[derive(Debug)]
+pub(crate) struct CachedBlock {
+    bytes: Box<[u8]>,
+    resident: AtomicBool,
+}
+
+impl CachedBlock {
+    pub(super) fn new(bytes: &[u8], resident: bool) -> Self {
+        Self {
+            bytes: bytes.into(),
+            resident: AtomicBool::new(resident),
+        }
+    }
+
+    pub(super) fn is_resident(&self) -> bool {
+        self.resident.load(Ordering::Relaxed)
+    }
+}
+
+impl std::ops::Deref for CachedBlock {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// A block's identity: its backing's cache identity and its index.
 type Key = (u64, usize);
 
 /// Bytes charged per entry beside its block: the slot, the map entry and the
 /// `Arc` header.
-const ENTRY_OVERHEAD: usize = 96;
+const ENTRY_OVERHEAD: usize = 128;
 /// Allocations are charged in whole quanta of this many bytes.
 const ALLOCATION_QUANTUM: usize = 512;
 /// Cache bytes per doorkeeper word; each word costs 8 bytes.
@@ -137,7 +164,7 @@ struct Shard {
 
 struct Entry {
     key: Key,
-    block: Arc<[u8]>,
+    block: Arc<CachedBlock>,
     used: bool,
     residency: Option<Weak<ResidencyBits>>,
 }
@@ -145,7 +172,7 @@ struct Entry {
 /// What a lookup found.
 pub(crate) enum Probe {
     /// The block, shared without copying.
-    Hit(Arc<[u8]>),
+    Hit(Arc<CachedBlock>),
     /// Not cached, and requested before: offer it once decoded.
     Admit,
     /// Not cached, and not admitted.
@@ -329,7 +356,7 @@ impl BlockCache {
             return;
         }
         // Copied before locking; evicted blocks are freed after unlocking.
-        let block = Arc::<[u8]>::from(bytes);
+        let block = Arc::new(CachedBlock::new(bytes, true));
         let mut evicted = Vec::new();
         let mut shard = lock(self.shard(hash(key)));
         if shard.map.contains_key(&key) {
@@ -476,6 +503,14 @@ fn lock(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Drop for Shard {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            entry.block.resident.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Shard {
     /// Brings the ledger's charge to `charged` rounded up to a whole step.
     fn charge_in_ledger(&mut self) {
@@ -495,13 +530,14 @@ impl Shard {
         if let Some(bits) = entry.residency.as_ref().and_then(Weak::upgrade) {
             bits.clear(entry.key.1);
         }
+        entry.block.resident.store(false, Ordering::Relaxed);
         self.charged -= entry_charge(entry.block.len());
         entry
     }
 
     /// Evicts unmarked entries at the hand until at most `bytes` are
     /// charged or none is left, unmarking each marked entry passed over.
-    fn evict_to(&mut self, bytes: usize, evicted: &mut Vec<Arc<[u8]>>) {
+    fn evict_to(&mut self, bytes: usize, evicted: &mut Vec<Arc<CachedBlock>>) {
         while self.charged > bytes && !self.entries.is_empty() {
             if self.hand >= self.entries.len() {
                 self.hand = 0;

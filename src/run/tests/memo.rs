@@ -130,13 +130,16 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
     assert!(workspace.capacity() <= 2 * limit);
 }
 
-fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<[u8]> {
+fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<super::super::cache::CachedBlock> {
     let slot = &mut workspace.buffers[buffer];
     assert!(
         slot.shared.is_none(),
         "the block was decoded into owned scratch"
     );
-    let shared = Arc::<[u8]>::from(std::mem::take(&mut slot.owned));
+    let shared = Arc::new(super::super::cache::CachedBlock::new(
+        &std::mem::take(&mut slot.owned),
+        false,
+    ));
     slot.share(Arc::clone(&shared));
     shared
 }
@@ -263,8 +266,14 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
     let hits = cache.stats().hits;
     workspace.get(run.view(), &key(2), 0, Some(&cache)).unwrap();
     assert_eq!((workspace.blocks_loaded(), cache.stats().hits), (0, hits));
-    // An idle workspace holds no shared block.
-    drop(shared);
+    // Idle retains a resident block and the memo answers without probing.
+    workspace.trim(usize::MAX);
+    assert!(workspace.buffers[0].shared.is_some() && workspace.memo[0].is_some());
+    workspace.get(run.view(), &key(3), 0, Some(&cache)).unwrap();
+    assert_eq!(cache.stats().hits, hits);
+    // Another reader reference must not be mistaken for cache membership.
+    cache.shed(usize::MAX);
+    assert!(Arc::strong_count(&shared) > 1);
     workspace.trim(usize::MAX);
     assert!(workspace.buffers[0].shared.is_none() && workspace.memo[0].is_none());
 }

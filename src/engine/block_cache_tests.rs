@@ -269,3 +269,25 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     blocks(&engine).drain_retired();
     assert_eq!(blocks(&engine).held_blocks(), 0);
 }
+
+#[test]
+fn repeated_keyspace_gets_on_one_block_do_not_lock_the_cache() {
+    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
+    let ks = engine.ks();
+    load(&engine, &ks, 2000);
+    read_twice(&engine, &ks, 2000);
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                ks.get(&0u32.to_be_bytes()).unwrap();
+                let before = blocks(&engine).stats();
+                for key in 0..4u32 {
+                    assert_eq!(ks.get(&key.to_be_bytes()).unwrap(), Some(value(key)));
+                }
+                let after = blocks(&engine).stats();
+                assert_eq!((after.hits, after.misses), (before.hits, before.misses));
+            })
+            .join()
+            .unwrap()
+    });
+}

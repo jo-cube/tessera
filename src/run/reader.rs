@@ -11,7 +11,7 @@ use crate::block::{
     common_prefix_len,
 };
 
-use super::cache::{BlockCache, Probe, Residency};
+use super::cache::{BlockCache, CachedBlock, Probe, Residency};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
@@ -1159,7 +1159,7 @@ pub(crate) struct LookupWorkspace {
 #[derive(Default)]
 struct DecodeSlot {
     owned: Vec<u8>,
-    shared: Option<Arc<[u8]>>,
+    shared: Option<Arc<CachedBlock>>,
 }
 
 impl DecodeSlot {
@@ -1175,7 +1175,7 @@ impl DecodeSlot {
         &mut self.owned
     }
 
-    fn share(&mut self, block: Arc<[u8]>) {
+    fn share(&mut self, block: Arc<CachedBlock>) {
         self.shared = Some(block);
     }
 
@@ -1184,14 +1184,22 @@ impl DecodeSlot {
         self.owned.capacity()
     }
 
-    /// Releases shared bytes and oversized scratch on going idle.
+    /// Retains shared bytes only while the cache still owns them. A later
+    /// eviction may leave up to two uncharged blocks pinned per idle thread
+    /// and engine, until that thread reads again or exits.
     fn trim(&mut self, limit: usize) -> bool {
-        let shared = self.shared.take().is_some();
+        let shared = self
+            .shared
+            .as_ref()
+            .is_some_and(|block| !block.is_resident());
+        if shared {
+            self.shared = None;
+        }
         let oversized = self.owned.capacity() > limit;
         if oversized {
             self.owned = Vec::new();
         }
-        shared || oversized
+        shared || (oversized && self.shared.is_none())
     }
 }
 
@@ -1286,7 +1294,7 @@ impl LookupWorkspace {
         }
     }
 
-    /// Releases shared blocks and owned decoding buffers larger than `bytes`.
+    /// Releases evicted shared blocks and owned scratch larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
         self.candidates.clear();
         if self.candidates.capacity() * size_of::<(u64, usize, usize)>() > bytes {
