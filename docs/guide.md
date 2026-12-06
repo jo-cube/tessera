@@ -205,13 +205,13 @@ keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
 
 **Admission shares and states:**
 
-When `memory_limit` (`L`) is set, the budget is split into three shares:
+When `memory_limit` (`L`) is set:
 
-- **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
+- **Writer ceiling (`W`):** `L`.
+- **Background bound (`B`):** `min(64 MiB × background_threads, L / 8)` for
   parallel build workspace.
 - **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
-  and used only above the writer ceiling.
-- **Writer ceiling (`W`):** `L − B − D`.
+  and used only above `W` (up to `W + D`).
 
 Admission evaluates three states from ledger totals at grant time:
 
@@ -227,9 +227,9 @@ Admission evaluates three states from ledger totals at grant time:
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
   without consuming a sequence number.
 
-Optional dictionary training sizes its sample below `W − W / 10`, leaving 10%
-of the writer ceiling as headroom so training does not push writers into `Full`
-on its own.
+Optional dictionary training sizes its sample below `W − max(B, W / 10)`,
+leaving at least `max(B, W / 10)` of headroom below `W` so training does not
+push writers into `Full` on its own.
 
 Admitted memory can exceed `W` (or `W + D` with deletes) by up to one 64 KiB
 credit step per active partition (or a single larger record up to

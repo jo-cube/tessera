@@ -89,8 +89,9 @@ struct Admission {
     flush_reserve: usize,
     /// Optional engine memory limit (`L`), for the ledger ceiling check.
     limit: Option<usize>,
-    /// Ceiling for optional training (`W - W / 10`), leaving writers headroom
-    /// below the writer ceiling so training never pushes writers into `Full`.
+    /// Ceiling for optional training (`W - max(B, W / 10)`), leaving writers
+    /// headroom below the writer ceiling so training never pushes writers into
+    /// `Full` on its own.
     training_ceiling: Option<usize>,
     /// Workspace currently charged to the parallelism lane (`Flush`, `Reclaim`, `Piece`).
     parallel_charged: usize,
@@ -209,7 +210,7 @@ pub(crate) struct Ledger {
     /// Number of times [`Ledger::wait`] parked on `freed`.
     #[cfg(test)]
     waits: AtomicUsize,
-    /// Writer admission ceiling (`W = L - B - D`), or `usize::MAX` without a limit.
+    /// Writer admission ceiling (`W = L`), or `usize::MAX` without a limit.
     writer_ceiling: AtomicUsize,
     /// Engine-wide delete reserve (`D = min(memtable_size / 8, L / 16)`), used only above `W`.
     delete_reserve: AtomicUsize,
@@ -263,8 +264,9 @@ impl Ledger {
     ) {
         let (writer_ceiling, delete_reserve, training_ceiling) = match limit {
             Some(limit) => {
-                let writer_ceiling = limit.saturating_sub(bound).saturating_sub(delete_reserve);
-                let training_ceiling = writer_ceiling.saturating_sub(writer_ceiling / 10);
+                let writer_ceiling = limit;
+                let headroom = bound.max(writer_ceiling / 10);
+                let training_ceiling = writer_ceiling.saturating_sub(headroom);
                 (writer_ceiling, delete_reserve, Some(training_ceiling))
             }
             None => (usize::MAX, 0, None),
@@ -289,8 +291,8 @@ impl Ledger {
         )
     }
 
-    /// Ceiling for optional dictionary training (`W - W / 10`), or `None`
-    /// without a memory limit.
+    /// Ceiling for optional dictionary training (`W - max(B, W / 10)`), or
+    /// `None` without a memory limit.
     pub(crate) fn training_ceiling(&self) -> Option<usize> {
         self.background
             .lock()

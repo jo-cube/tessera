@@ -26,12 +26,11 @@ Minimum is 2 MiB so the active memtable can fill at least one 1 MiB pool chunk.
   record-cache entries, pool reserve and slack, build output and workspace, and
   [idle reader buffers](../ARCHITECTURE.md#reads-and-record-cache).
   See [Memory and admission](guide.md#memory-and-admission) for accounting details.
-- Carves out the build workspace bound (`B`) and an engine-wide delete reserve
-  (`D = min(memtable_size / 8, memory_limit / 16)`), leaving writers the
-  ceiling `W = memory_limit − B − D`. Below `W`, writers proceed without
-  waiting on memory; at or above `W`, they shed cache, trim the reserve, flush
-  and request reclaim, failing with `ErrorKind::MemoryLimit` only when nothing
-  can be reclaimed. Deletes in keyspaces holding data may use `D` above `W`.
+- Below `memory_limit`, writers proceed without waiting on memory; at or above
+  `memory_limit`, they shed cache, trim the reserve, flush and request reclaim,
+  failing with `ErrorKind::MemoryLimit` only when nothing can be reclaimed.
+  Deletes in keyspaces holding data may use an engine-wide delete reserve
+  (`min(memtable_size / 8, memory_limit / 16)`) above the writer ceiling.
   See [Memory and admission](guide.md#memory-and-admission) for states,
   training headroom and the overshoot bound.
 - Also caps `record_cache_size` at `memory_limit / 16`, caps automatic memtable

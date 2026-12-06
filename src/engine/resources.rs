@@ -980,21 +980,23 @@ mod tests {
         assert!(engine.engine_stats().run_bytes >= crate::run::MIN_STORED);
 
         let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
+        let bound = engine.core.resources.workspace_bound();
+        let headroom = bound.max(writer_ceiling / 10);
         let training_ceiling = engine.core.chunks.ledger().training_ceiling().unwrap();
-        assert_eq!(training_ceiling, writer_ceiling - writer_ceiling / 10);
+        assert_eq!(training_ceiling, writer_ceiling - headroom);
 
         // With usage just below `training_ceiling`, training is deferred even
-        // though plenty of room remains below `L - B`.
+        // though plenty of room remains below `W`.
         let tight_pin = training_ceiling.saturating_sub(engine.core.usage_all().used) - (1 << 20);
         let pin = engine.core.chunks.ledger().charge(Account::Runs, tight_pin);
         assert!(
             engine.core.claim_training().is_none(),
-            "training must defer when room below W - W/10 is too small"
+            "training must defer when room below training ceiling is too small"
         );
         drop(pin);
 
         // With room for a shrunk sample below `training_ceiling`, training
-        // claims and leaves at least W / 10 of headroom below `W`.
+        // claims and leaves at least `max(B, W / 10)` headroom below `W`.
         let room_target = 20 << 20;
         let partial_pin =
             training_ceiling.saturating_sub(engine.core.usage_all().used) - room_target;
@@ -1006,15 +1008,15 @@ mod tests {
         let job = engine
             .core
             .claim_training()
-            .expect("training should fit in 6 MiB below training ceiling");
+            .expect("training should fit in 20 MiB below training ceiling");
         let used_during = engine.core.usage_all().used;
         assert!(
             used_during <= training_ceiling,
             "training pushed used ({used_during}) above training ceiling ({training_ceiling})"
         );
         assert!(
-            writer_ceiling.saturating_sub(used_during) >= writer_ceiling / 10,
-            "training left less than W/10 headroom below W"
+            writer_ceiling.saturating_sub(used_during) >= headroom,
+            "training left less than max(B, W/10) headroom below W"
         );
         drop(job);
     }
@@ -1730,18 +1732,9 @@ mod tests {
         let core = fixture(3);
         core.put(b"tiny", b"1").unwrap();
         core.chunks.trim();
-        // Choose `limit` so the writer ceiling `W = limit - B - D` sits 1 KiB
-        // below current usage, so reclaiming the two stale 4 KiB runs drops
-        // usage below `W` without rotating the tiny active table.
-        let used = core.usage_all().used;
-        let limit = (used - 1024) * 8 / 7 + (core.memtable_budget / 8) * 8 / 7;
+        let limit = core.usage_all().used - 1024;
         let rotations_before = core.cohorts.current_epoch();
         let engine = start(core, limit);
-        let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
-        assert!(
-            used > writer_ceiling && used - writer_ceiling < 4096,
-            "used {used}, writer_ceiling {writer_ceiling}"
-        );
         engine.ks().put(b"after", b"2").unwrap();
         assert_eq!(
             engine.core.cohorts.current_epoch(),
