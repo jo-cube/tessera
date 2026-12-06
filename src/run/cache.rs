@@ -4,14 +4,15 @@
 //!
 //! An entry is keyed by its run backing's never-reused identity and block
 //! index, so it is a pure function of its key and never goes stale; entries
-//! of runs that compaction replaced age out through eviction. A block enters
+//! leave after their backing is finally dropped. A block enters
 //! on its second request, and eviction is CLOCK: a hit marks an entry, and
 //! the hand evicts the first unmarked entry it meets, unmarking those it
 //! passes. Decompression and copying happen outside the shard locks.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::engine::shared_writes::{self, Scope};
 use crate::ledger::{Account, Charge, Ledger};
@@ -40,8 +41,71 @@ const ENTRY_SHARE: usize = 8;
 const CHARGE_STEPS: usize = 16;
 const MAX_CHARGE_STEP: usize = 1 << 20;
 
+/// Lazily attached to a backing, so an uncached run allocates nothing.
+#[derive(Debug, Default)]
+pub(super) struct Residency(OnceLock<Box<Registration>>);
+
+#[derive(Debug)]
+struct Registration {
+    cache_id: u64,
+    bits: Arc<ResidencyBits>,
+    retired: Weak<RetiredQueue>,
+}
+
+#[derive(Debug)]
+struct ResidencyBits(Box<[AtomicU64]>);
+
+#[derive(Debug, Default)]
+struct RetiredQueue(Mutex<Vec<(u64, Arc<ResidencyBits>)>>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(queue) = self.retired.upgrade() {
+            // The consumer only swaps this queue; it never removes blocks
+            // while holding the producer's lock.
+            queue
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((self.cache_id, Arc::clone(&self.bits)));
+        }
+    }
+}
+
+impl Residency {
+    fn register(&self, cache: &BlockCache, cache_id: u64, blocks: usize) -> &Arc<ResidencyBits> {
+        &self
+            .0
+            .get_or_init(|| {
+                Box::new(Registration {
+                    cache_id,
+                    bits: Arc::new(ResidencyBits(
+                        (0..blocks.div_ceil(64))
+                            .map(|_| AtomicU64::new(0))
+                            .collect(),
+                    )),
+                    retired: Arc::downgrade(&cache.retired),
+                })
+            })
+            .bits
+    }
+}
+
+impl ResidencyBits {
+    fn set(&self, block: usize) {
+        self.0[block / 64].fetch_or(1 << (block % 64), Ordering::Relaxed);
+    }
+
+    fn clear(&self, block: usize) {
+        self.0[block / 64].fetch_and(!(1 << (block % 64)), Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct BlockCache {
     shards: Box<[Padded]>,
+    retired: Arc<RetiredQueue>,
+    #[cfg(test)]
+    drain_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `hash >> shift` picks the shard.
     shift: u32,
     /// The largest block admitted, in decoded bytes.
@@ -75,6 +139,7 @@ struct Entry {
     key: Key,
     block: Arc<[u8]>,
     used: bool,
+    residency: Option<Weak<ResidencyBits>>,
 }
 
 /// What a lookup found.
@@ -178,6 +243,9 @@ impl BlockCache {
             shift: 64 - shards.len().trailing_zeros(),
             shards,
             max_entry: capacity / ENTRY_SHARE,
+            retired: Arc::default(),
+            #[cfg(test)]
+            drain_hook: Mutex::default(),
         }
     }
 
@@ -226,7 +294,35 @@ impl BlockCache {
 
     /// Admits `bytes`, the decoded block `block` of backing `cache_id`, after
     /// a [`Probe::Admit`], evicting as needed.
+    #[cfg(test)]
     pub(crate) fn admit(&self, cache_id: u64, block: usize, bytes: &[u8]) {
+        self.insert(cache_id, block, bytes, None);
+    }
+
+    pub(super) fn admit_run(
+        &self,
+        cache_id: u64,
+        block: usize,
+        bytes: &[u8],
+        residency: &Residency,
+        blocks: usize,
+    ) {
+        self.insert(
+            cache_id,
+            block,
+            bytes,
+            Some(residency.register(self, cache_id, blocks)),
+        );
+    }
+
+    fn insert(
+        &self,
+        cache_id: u64,
+        block: usize,
+        bytes: &[u8],
+        residency: Option<&Arc<ResidencyBits>>,
+    ) {
+        self.drain_retired();
         let key = (cache_id, block);
         let charge = entry_charge(bytes.len());
         if charge > self.max_entry {
@@ -247,7 +343,11 @@ impl BlockCache {
             key,
             block,
             used: false,
+            residency: residency.map(Arc::downgrade),
         });
+        if let Some(residency) = residency {
+            residency.set(key.1);
+        }
         shard.map.insert(key, index);
         shard.charged += charge;
         shard.charge_in_ledger();
@@ -258,28 +358,85 @@ impl BlockCache {
     /// Evicts about `bytes`, spread over the shards, or all a shard holds;
     /// returns the bytes the ledger was charged less.
     pub(crate) fn shed(&self, bytes: usize) -> usize {
-        let share = bytes.div_ceil(self.shards.len());
-        self.shards
-            .iter()
-            .map(|shard| {
-                let mut evicted = Vec::new();
-                let mut shard = lock(&shard.0);
-                let before = shard.charge.bytes();
-                let target = shard.charged.saturating_sub(share);
-                shard.evict_to(target, &mut evicted);
-                if shard.entries.is_empty() {
-                    shard.charged -= size_of_val::<[u64]>(&shard.doorkeeper);
-                    shard.doorkeeper = Box::default();
-                    shard.map = HashMap::default();
-                    shard.entries = Vec::new();
+        let retired = self.drain_retired().0;
+        let share = bytes.saturating_sub(retired).div_ceil(self.shards.len());
+        retired
+            + self
+                .shards
+                .iter()
+                .map(|shard| {
+                    let mut evicted = Vec::new();
+                    let mut shard = lock(&shard.0);
+                    let before = shard.charge.bytes();
+                    let target = shard.charged.saturating_sub(share);
+                    shard.evict_to(target, &mut evicted);
+                    if shard.entries.is_empty() {
+                        shard.charged -= size_of_val::<[u64]>(&shard.doorkeeper);
+                        shard.doorkeeper = Box::default();
+                        shard.map = HashMap::default();
+                        shard.entries = Vec::new();
+                    }
+                    shard.charge_in_ledger();
+                    let freed = before - shard.charge.bytes();
+                    drop(shard);
+                    drop(evicted);
+                    freed
+                })
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retirement_queue_available(&self) -> bool {
+        self.retired.0.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Removal visits only the retired run's words and resident blocks.
+    /// Return released ledger bytes and work units (words + set bits).
+    pub(crate) fn drain_retired(&self) -> (usize, usize) {
+        let retired = std::mem::take(
+            &mut *self
+                .retired
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        #[cfg(test)]
+        if !retired.is_empty() {
+            let hook = self.drain_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let (mut freed, mut work) = (0, 0);
+        for (id, bits) in retired {
+            for (word, bits) in bits.0.iter().enumerate() {
+                work += 1;
+                let mut bits = bits.load(Ordering::Relaxed);
+                while bits != 0 {
+                    work += 1;
+                    let block = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let key = (id, block);
+                    let mut shard = lock(self.shard(hash(key)));
+                    let before = shard.charge.bytes();
+                    let entry = shard
+                        .map
+                        .get(&key)
+                        .copied()
+                        .map(|index| shard.remove(index as usize));
+                    shard.charge_in_ledger();
+                    freed += before - shard.charge.bytes();
+                    drop(shard);
+                    drop(entry);
                 }
-                shard.charge_in_ledger();
-                let freed = before - shard.charge.bytes();
-                drop(shard);
-                drop(evicted);
-                freed
-            })
-            .sum()
+            }
+        }
+        (freed, work)
     }
 
     /// Hits, misses and charged bytes, read under each shard's lock.
@@ -329,6 +486,19 @@ impl Shard {
         }
     }
 
+    fn remove(&mut self, index: usize) -> Entry {
+        let entry = self.entries.swap_remove(index);
+        self.map.remove(&entry.key);
+        if let Some(moved) = self.entries.get(index) {
+            *self.map.get_mut(&moved.key).expect("entries are mapped") = index as u32;
+        }
+        if let Some(bits) = entry.residency.as_ref().and_then(Weak::upgrade) {
+            bits.clear(entry.key.1);
+        }
+        self.charged -= entry_charge(entry.block.len());
+        entry
+    }
+
     /// Evicts unmarked entries at the hand until at most `bytes` are
     /// charged or none is left, unmarking each marked entry passed over.
     fn evict_to(&mut self, bytes: usize, evicted: &mut Vec<Arc<[u8]>>) {
@@ -341,12 +511,7 @@ impl Shard {
                 self.hand += 1;
                 continue;
             }
-            let entry = self.entries.swap_remove(self.hand);
-            self.map.remove(&entry.key);
-            if let Some(moved) = self.entries.get(self.hand) {
-                *self.map.get_mut(&moved.key).expect("entries are mapped") = self.hand as u32;
-            }
-            self.charged -= entry_charge(entry.block.len());
+            let entry = self.remove(self.hand);
             evicted.push(entry.block);
         }
         if self.map.capacity() > self.map.len().saturating_mul(4).max(64) {
@@ -364,6 +529,40 @@ mod tests {
         let ledger = Ledger::new();
         let cache = BlockCache::with_shards(bytes, shards, &ledger);
         (ledger, cache)
+    }
+
+    #[test]
+    fn retirement_removes_only_the_backings_resident_blocks() {
+        for other_blocks in [0, 200] {
+            let (_ledger, mut cache) = cache(1 << 20, 1);
+            // Unit steps make the exact entry charge observable.
+            cache.shards[0].0.get_mut().unwrap().step = 1;
+            let residency = Residency::default();
+            let block = [7; 1000];
+            for b in [0, 63, 64, 129] {
+                cache.admit_run(1, b, &block, &residency, 130);
+            }
+            // Eviction clears one bit before backing retirement.
+            {
+                let mut shard = lock(&cache.shards[0].0);
+                let index = shard.map[&(1, 63)];
+                shard.remove(index as usize);
+                shard.charge_in_ledger();
+            }
+            for b in 0..other_blocks {
+                cache.admit(2, b, &block);
+            }
+            let before = cache.stats().bytes;
+            drop(residency);
+            assert_eq!(cache.stats().bytes, before, "drop does no removal");
+            assert_eq!(
+                cache.drain_retired(),
+                (3 * entry_charge(block.len()), 3 + 3)
+            );
+            assert_eq!(cache.held_blocks(), other_blocks * block.len());
+            assert_eq!(cache.stats().bytes, before - 3 * entry_charge(block.len()));
+            assert_eq!(cache.drain_retired(), (0, 0));
+        }
     }
 
     #[test]

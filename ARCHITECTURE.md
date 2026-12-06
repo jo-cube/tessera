@@ -315,8 +315,14 @@ from sorted records with bounded raw buffering.
   and inserts it, evicting by CLOCK. Each shard charges the `Cache` ledger
   account in steps of a sixteenth of the shard, so steady traffic writes no
   shared ledger line. Writers that need memory shed both caches in proportion
-  to their charges. Runs that compaction replaced leave their blocks to age
-  out. Multi-gets, scans and uncompressed frames bypass the cache.
+  to their charges. A backing lazily allocates one residency bit per block on
+  its first admission. Admission sets the bit and eviction clears it under
+  the owning shard lock. Final backing drop queues its bitmap, after all
+  snapshots and bounded aliases release it. Admissions and shedding take
+  the retired queue and release its lock before removing blocks; publication
+  and backing drop never wait for removal. Removal visits only the retired
+  run's bitmap words and set bits. Multi-gets, scans and uncompressed frames
+  bypass the cache.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
   partitions. Scans merge memtable cursors with one cursor per disjoint

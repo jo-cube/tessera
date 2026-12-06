@@ -320,7 +320,8 @@ and snapshot gets. Multi-gets and scans do not use it.
   hand last passed.
 - **Freshness:** a block never changes, so nothing is invalidated: flushes and
   compactions leave cached blocks of unchanged runs in place. Blocks of runs
-  that compaction replaced are no longer read and age out through eviction.
+  whose backing is finally dropped are removed on the next cache admission
+  or shedding pass; snapshots and bounded aliases keep the backing live.
 - **When to use it:** many threads reading keys near each other, such as the
   children of one parent in a keyspace partitioned by a key prefix, or reads
   during frequent flushes and compactions. It holds whole raw blocks (up to

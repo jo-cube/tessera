@@ -11,7 +11,7 @@ use crate::block::{
     common_prefix_len,
 };
 
-use super::cache::{BlockCache, Probe};
+use super::cache::{BlockCache, Probe, Residency};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
@@ -182,6 +182,7 @@ pub struct Run<B> {
 #[derive(Debug)]
 struct RunBacking<B> {
     cache_id: u64,
+    residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
     data: RunData<B>,
     /// Pre-parsed region boundaries from the validated footer so `Run::view()`
@@ -249,6 +250,7 @@ impl RunLayout {
         let (table, keys) = index.split_at(self.table_len);
         RunView {
             cache_id: 0,
+            residency: None,
             dictionary_id: self.dictionary_id,
             dictionary: None,
             frames,
@@ -339,6 +341,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),
+                residency: Residency::default(),
                 data,
                 dictionary: None,
                 layout,
@@ -375,6 +378,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),
+                residency: Residency::default(),
                 data,
                 dictionary,
                 layout,
@@ -499,6 +503,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),
+                residency: Residency::default(),
                 data,
                 dictionary: self.backing.dictionary.clone(),
                 layout: self.backing.layout,
@@ -626,6 +631,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     pub fn view(&self) -> RunView<'_> {
         RunView {
             cache_id: self.backing.cache_id,
+            residency: Some(&self.backing.residency),
             dictionary: self.backing.dictionary.as_deref(),
             seq_override: self.seq_override,
             restart_heads: Some(&self.backing.restart_heads),
@@ -1178,8 +1184,7 @@ impl DecodeSlot {
         self.owned.capacity()
     }
 
-    /// Releases a shared block and scratch above `limit`; returns whether
-    /// that discarded the bytes the slot's memo names.
+    /// Releases shared bytes and oversized scratch on going idle.
     fn trim(&mut self, limit: usize) -> bool {
         let shared = self.shared.take().is_some();
         let oversized = self.owned.capacity() > limit;
@@ -1698,6 +1703,7 @@ impl<'a> RunCursor<'a> {
 pub struct RunView<'a> {
     /// Zero for borrowed validation views, which cannot populate a memo.
     cache_id: u64,
+    residency: Option<&'a Residency>,
     pub(crate) dictionary_id: u64,
     pub(crate) dictionary: Option<&'a SharedDictionary>,
     frames: Region<'a>,
@@ -1769,6 +1775,7 @@ impl<'a> RunView<'a> {
             .ok_or(invalid)?;
         let view = Self {
             cache_id: 0,
+            residency: None,
             dictionary_id,
             dictionary: None,
             frames,
@@ -2174,7 +2181,13 @@ impl<'a> RunView<'a> {
             }
             let bytes = decode(&frame, scratch.scratch(), decompressor)?;
             if let Some(cache) = admit {
-                cache.admit(self.cache_id, block, bytes);
+                cache.admit_run(
+                    self.cache_id,
+                    block,
+                    bytes,
+                    self.residency.expect("an owned view has residency"),
+                    self.block_count(),
+                );
             }
             *memo = (self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES)
                 .then_some(identity);

@@ -199,3 +199,73 @@ fn the_option_is_validated() {
     assert_eq!(error.kind(), ErrorKind::Config);
     assert!(error.to_string().contains("block_cache_size"), "{error}");
 }
+
+#[test]
+fn retired_blocks_wait_for_the_last_snapshot_then_leave_on_cache_activity() {
+    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
+    let ks = engine.keyspace("retiring").unwrap();
+    load(&engine, &ks, 2000);
+    read_twice(&engine, &ks, 2000);
+    let snapshot = engine.snapshot();
+    let before = blocks(&engine).held_blocks();
+    assert!(before > 0);
+    engine.drop_keyspace("retiring").unwrap();
+    blocks(&engine).drain_retired();
+    assert_eq!(blocks(&engine).held_blocks(), before);
+    let mut reader = snapshot.reader();
+    assert_eq!(
+        reader.get(&ks, &0u32.to_be_bytes()).unwrap(),
+        Some(&value(0)[..])
+    );
+    drop(reader);
+    drop(snapshot);
+    // Admission is the next slow-path cache activity.
+    blocks(&engine).admit(u64::MAX, 0, &[1; 1000]);
+    wait_until(|| blocks(&engine).held_blocks() == 1000);
+}
+
+#[test]
+fn publication_and_backing_drop_finish_while_removal_is_blocked() {
+    use std::sync::mpsc::channel;
+    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
+    let retiring = engine.keyspace("retiring").unwrap();
+    load(&engine, &retiring, 2000);
+    read_twice(&engine, &retiring, 2000);
+    engine.drop_keyspace("retiring").unwrap();
+    let ks = engine.ks();
+    load(&engine, &ks, 2000);
+    read_twice(&engine, &ks, 2000);
+    // The admission above drained the first run, so retire a second run now.
+    let other = engine.keyspace("other").unwrap();
+    load(&engine, &other, 2000);
+    read_twice(&engine, &other, 2000);
+    engine.drop_keyspace("other").unwrap();
+    let (entered, received) = channel();
+    let (release, resume) = channel();
+    blocks(&engine).on_drain(move || {
+        entered.send(()).unwrap();
+        resume.recv().unwrap();
+    });
+    thread::scope(|scope| {
+        let drain = scope.spawn(|| blocks(&engine).drain_retired());
+        received.recv().unwrap();
+        if !blocks(&engine).retirement_queue_available() {
+            release.send(()).unwrap();
+            drain.join().unwrap();
+            panic!("removal held the producer queue");
+        }
+        // Publish a replacement and release cached backing references while
+        // the cache's consumer is paused outside the queue lock.
+        load(&engine, &ks, 2000);
+        while engine
+            .compact(&mut MergeWorkspace::new())
+            .unwrap()
+            .is_some()
+        {}
+        // The default keyspace cannot be dropped; compaction releases its inputs.
+        release.send(()).unwrap();
+        drain.join().unwrap();
+    });
+    blocks(&engine).drain_retired();
+    assert_eq!(blocks(&engine).held_blocks(), 0);
+}
