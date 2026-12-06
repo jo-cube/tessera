@@ -215,3 +215,238 @@ fn pieces_beside_a_flush_keep_charged_workspace_within_the_bound() {
     assert!(engine.core.resources.peak_active.load(Ordering::Relaxed) >= 2);
     assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
 }
+
+#[test]
+fn a_flush_beside_pieces_at_the_bound_stays_within_the_bound() {
+    let options = piece_options(4, 64);
+    let raw_cap = crate::run::raw_block_cap(options.block_size);
+    let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
+    let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
+    // Two pieces fill `bound - flush_reserve`, leaving room for one flush slice.
+    let bound = flush_reserve + small * 2;
+    let engine = piece_engine(
+        Options {
+            memory_limit: Some(bound * 8),
+            ..options
+        },
+        4,
+        500,
+        0,
+    );
+    assert_eq!(engine.core.resources.workspace_bound(), bound);
+
+    // Enough active data for a multi-slice flush (min slice is 128 * 4 KiB = 512 KiB).
+    let payload = vec![b'f'; 512];
+    for key in 0..3_000u32 {
+        engine.ks().put(&long_key(key), &payload).unwrap();
+    }
+
+    let (pieces_tx, pieces_rx) = mpsc::channel();
+    let (release_pieces_tx, release_pieces_rx) = mpsc::channel::<()>();
+    let release_pieces_rx = Mutex::new(release_pieces_rx);
+    let parked_pieces = Arc::new(AtomicUsize::new(0));
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 2 {
+            if parked_pieces.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                pieces_tx.send(()).unwrap();
+            }
+            release_pieces_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+    }));
+
+    let (flush_tx, flush_rx) = mpsc::channel();
+    *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == 0 {
+            let _ = flush_tx.send(());
+        }
+        Box::new(())
+    }));
+
+    engine
+        .core
+        .resources
+        .peak_workspace
+        .store(0, Ordering::Relaxed);
+
+    std::thread::scope(|scope| {
+        let compact = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
+        // Wait until both pieces are parked at `bound - flush_reserve`.
+        pieces_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let flush = scope.spawn(|| engine.flush());
+        // The flush's first slice fits immediately in the reserved room.
+        flush_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mid_peak = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
+        assert!(
+            mid_peak <= bound,
+            "workspace {mid_peak} exceeded bound {bound} while pieces and flush overlapped"
+        );
+        // Release both parked pieces so the remaining slices and pieces finish.
+        release_pieces_tx.send(()).unwrap();
+        release_pieces_tx.send(()).unwrap();
+        flush.join().unwrap().unwrap();
+        compact.join().unwrap().unwrap().unwrap();
+    });
+
+    let peak = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
+    assert!(
+        peak <= bound,
+        "peak workspace {peak} exceeded bound {bound}"
+    );
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+}
+
+#[test]
+fn two_pieces_run_at_once_while_training_is_parked_at_two_builders() {
+    let options = piece_options(2, 1024);
+    let raw_cap = crate::run::raw_block_cap(options.block_size);
+    let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
+    let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
+    let bound = flush_reserve + small * 2 + small / 2;
+    // Limit large enough for `bound` plus a full training allowance (~18 MiB).
+    let limit = (bound * 8).max(160 << 20);
+    let engine = piece_engine(
+        Options {
+            memory_limit: Some(limit),
+            ..options
+        },
+        4,
+        500,
+        0,
+    );
+    // Populate a second keyspace with compressible records eligible for training.
+    let train_ks = engine.keyspace("train").unwrap();
+    let mut batch = WriteBatch::new();
+    for i in 0..6_000u32 {
+        let mut out = format!("{{\"schema\":1,\"id\":{i},");
+        for field in 0..24 {
+            out.push_str(&format!(
+                "\"field-{field}\":\"vocabulary-1-{:04}-shared-content\",",
+                (i.wrapping_mul(2654435761) ^ field) % 2048
+            ));
+        }
+        out.push('}');
+        batch.put(&train_ks, &i.to_be_bytes(), out.as_bytes());
+    }
+    engine.ingest_sorted(&batch).unwrap();
+
+    let (train_started_tx, train_started_rx) = mpsc::channel();
+    let (train_release_tx, train_release_rx) = mpsc::channel::<()>();
+    let train_release_rx = Mutex::new(train_release_rx);
+    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        train_started_tx.send(()).unwrap();
+        train_release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+    }));
+
+    *engine.core.before_piece.lock().unwrap() = Some(two_build_at_once(|index| index < 2));
+
+    std::thread::scope(|scope| {
+        let trainer = scope.spawn(|| engine.core.train_dictionary().unwrap());
+        train_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        // Training is parked with its workspace charged in its own lane.
+        assert!(engine.engine_stats().build_workspace_bytes > 0);
+        let compacted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut workspace = MergeWorkspace::new();
+            while engine.compact(&mut workspace)?.is_some() {}
+            Ok::<(), CompactionError>(())
+        }));
+        train_release_tx.send(()).unwrap();
+        assert!(trainer.join().unwrap());
+        compacted.unwrap().unwrap();
+    });
+
+    assert!(
+        engine.core.resources.peak_active.load(Ordering::Relaxed) >= 2,
+        "two pieces must run concurrently while training is parked"
+    );
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+}
+
+#[test]
+fn a_waiting_flush_is_admitted_before_any_further_piece() {
+    let options = piece_options(4, 1024);
+    let raw_cap = crate::run::raw_block_cap(options.block_size);
+    let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
+    let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
+    // `bound = flush_reserve + small` so a running flush blocks pieces
+    // (`flush_reserve + small > bound - flush_reserve = small`), making the
+    // admission order between the waiting flush and piece 1 deterministic.
+    let bound = flush_reserve + small;
+    let large = 4 << 20;
+    assert!(crate::run::workspace_estimate_for([large], options.block_size) > bound);
+    let engine = piece_engine(
+        Options {
+            memory_limit: Some(bound * 8),
+            ..options
+        },
+        3,
+        500,
+        large,
+    );
+    assert_eq!(engine.core.resources.workspace_bound(), bound);
+
+    for key in 0..32u32 {
+        engine.ks().put(&long_key(key), &noise(key, 2)).unwrap();
+    }
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let (piece0_tx, piece0_rx) = mpsc::channel();
+    let (release_piece0_tx, release_piece0_rx) = mpsc::channel::<()>();
+    let release_piece0_rx = Mutex::new(release_piece0_rx);
+    let piece_events = Arc::clone(&events);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index == 0 {
+            piece_events.lock().unwrap().push("piece0");
+            piece0_tx.send(()).unwrap();
+            release_piece0_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        } else {
+            piece_events.lock().unwrap().push("piece");
+        }
+    }));
+
+    let flush_events = Arc::clone(&events);
+    *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == 0 {
+            flush_events.lock().unwrap().push("flush");
+        }
+        Box::new(())
+    }));
+
+    std::thread::scope(|scope| {
+        let compact = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
+        // Piece 0 (oversized) is admitted alone via the progress rule and parks.
+        piece0_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let flush = scope.spawn(|| engine.flush());
+        // The flush cannot overshoot the oversized piece, so it queues to wait.
+        crate::test_support::wait_until(|| {
+            engine
+                .core
+                .chunks
+                .ledger()
+                .background_waiters(crate::ledger::BuildClass::Flush)
+                == 1
+        });
+        assert_eq!(*events.lock().unwrap(), vec!["piece0"]);
+        // Release piece 0; the waiting flush must run before any further piece.
+        release_piece0_tx.send(()).unwrap();
+        flush.join().unwrap().unwrap();
+        compact.join().unwrap().unwrap().unwrap();
+    });
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded, vec!["piece0", "flush", "piece", "piece"]);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+}
