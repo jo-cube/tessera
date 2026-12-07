@@ -101,7 +101,8 @@ fn filled_partitions(engine: &Engine) -> Vec<usize> {
 
 #[test]
 fn keys_the_rule_does_not_fit_spread_by_whole_key() {
-    let unfit: [(PartitionKey, fn(usize) -> String); 3] = [
+    type MakeKey = fn(usize) -> String;
+    let unfit: [(PartitionKey, MakeKey); 3] = [
         (PartitionKey::Prefix(8), |i| format!("s{i}")),
         (PartitionKey::Until(b':'), |i| format!("nodelim{i}")),
         (PartitionKey::Custom(custom_oversized), |i| {
