@@ -232,6 +232,11 @@ Admission evaluates three states from ledger totals at grant time:
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
   without consuming a sequence number.
 
+Caches admit a new entry only while the total charge, less the free pool
+reserve, stays at or below `W` with the entry added; otherwise the read returns
+its result without caching it. Cached entries therefore never take memory
+writers need and are not among the overshoots below.
+
 Background builds start only while their workspace fits below `L`. Optional
 dictionary training sizes its sample below `W − W / 10`, leaving a tenth of the
 writer ceiling as headroom so training does not push writers into `Full` on

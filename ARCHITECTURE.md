@@ -303,7 +303,8 @@ from sorted records with bounded raw buffering.
   second-chance eviction queue and second-miss admission filter. A latest-state
   get or multi-get that misses memtables probes the cache with the exact
   `RunDirectory::generation` it is about to read and stores found values or
-  absences tagged with that generation. Any publication that changes the run
+  absences tagged with that generation, if the ledger has room below the
+  writer ceiling. Any publication that changes the run
   set produces a new generation, so stale entries are never served and
   writes/publications do zero cache work. Older-generation inserts never
   overwrite newer entries. Dropping a keyspace sweeps its entries out of every
@@ -316,7 +317,8 @@ from sorted records with bounded raw buffering.
   multi-record blocks). A hit clones the block's `Arc` into the memo slot
   under the lock; a miss records the block's hash in the shard's doorkeeper,
   and a second miss decodes outside the lock, copies the block into an `Arc`
-  and inserts it, evicting by CLOCK. Each shard charges the `Cache` ledger
+  and inserts it, evicting by CLOCK, if the ledger has room below the writer
+  ceiling. Each shard charges the `Cache` ledger
   account in steps of a sixteenth of the shard, so steady traffic writes no
   shared ledger line. Writers that need memory shed both caches in proportion
   to their charges. A backing lazily allocates one residency bit per block on
@@ -364,7 +366,8 @@ Unique families update credit without a mutex acquisition; families with views
 serialize accounting and view teardown under a family-local mutex.
 Workspace upper bounds, dictionaries, cache shards and the free reserve hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
-are read without a lock. Admitting an `Open` writer reads only ledger totals,
+are read without a lock. Admitting an `Open` writer or a cache entry reads
+only ledger totals,
 without catalog or pool locks or a retired-memtable scan. Writes between
 credit refills make no shared ledger write.
 
@@ -375,7 +378,7 @@ is retaken; puts, batches, multi-partition batches and combiner waves share
 it. The stop is a hold with no grant, and it and the credit hold share one
 wait: request a compaction pass, and another whenever one ends with the hold
 in place; after a failed pass or a stopped worker the writer compacts
-itself. All writer waits are on the ledger; returned charges, publications,
+itself. All writer waits are on the ledger; returned or shrunk charges, publications,
 compaction steps and pass ends wake it.
 
 ## Checkpoints

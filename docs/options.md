@@ -123,7 +123,8 @@ update the length estimate as they are compressed. Ignored when
 
 Capacity in bytes of the point-read record cache (default `0`, off). Capped at
 `memory_limit / 16` when `memory_limit` is set, and charged to
-`Stats::memory_used`. See [Caches](guide.md#caches) for when to
+`Stats::memory_used`; entries are admitted only below the
+[writer ceiling](guide.md#memory-and-admission). See [Caches](guide.md#caches) for when to
 enable it, how entries invalidate and how charges are estimated.
 
 ### `block_cache_size`
@@ -133,7 +134,8 @@ thread (default `0`, off). A point get that misses its thread's last two
 decoded blocks looks here before decompressing; a block enters on its second
 request. Entries are raw blocks, up to 64 × `block_size` each. Capped at
 `memory_limit / 16` when `memory_limit` is set, separately from
-`record_cache_size`, and charged to `Stats::memory_used`. Pays when many
+`record_cache_size`, charged to `Stats::memory_used`, and admits blocks only
+below the [writer ceiling](guide.md#memory-and-admission). Pays when many
 threads read keys stored near each other; for scattered hot keys the record
 cache is denser. See [Caches](guide.md#caches).
 
