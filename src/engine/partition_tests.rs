@@ -1,6 +1,6 @@
 //! Tests for partition keys, routing, cuts, atomic multi-partition visibility,
-//! rule changes across reopens, and a randomized model-based oracle across
-//! K = 1, 4 and 8.
+//! rule changes across reopens, partition filters, and a randomized
+//! model-based oracle across K = 1, 4 and 8.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -16,6 +16,10 @@ fn custom_second_colon(key: &[u8]) -> Option<usize> {
     let first = key.iter().position(|&b| b == b':')?;
     let second = key[first + 1..].iter().position(|&b| b == b':')?;
     Some(first + 1 + second)
+}
+
+fn custom_until_slash(key: &[u8]) -> Option<usize> {
+    key.iter().position(|&b| b == b'/')
 }
 
 fn custom_oversized(key: &[u8]) -> Option<usize> {
@@ -234,6 +238,141 @@ fn reopening_with_another_rule_reads_everything_stored() {
         orders.delete(b"user42:order:2").unwrap();
         drop(orders);
         reopened.close().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Records and run blocks loaded by a prefix scan of `prefix`, and by a range
+/// scan of the same keys.
+fn scan_counts(engine: &Engine, ks: &Keyspace, prefix: &[u8]) -> [(usize, u64); 2] {
+    let upper = [prefix, &[0xff]].concat();
+    [false, true].map(|range| {
+        let mut reader = engine.reader();
+        let mut scan = if range {
+            reader.range(ks, prefix..upper.as_slice())
+        } else {
+            reader.prefix(ks, prefix)
+        };
+        let mut records = 0;
+        while scan.next().unwrap().is_some() {
+            records += 1;
+        }
+        drop(scan);
+        (records, reader.counters().blocks_loaded)
+    })
+}
+
+/// Writes items with even IDs below 64, keyed `<item:8 hex>/<location:4 hex>`,
+/// with `locations` each, and flushes them into one run.
+fn put_items(engine: &Engine, ks: &Keyspace, locations: impl Iterator<Item = u32> + Clone) {
+    for item in (0..64u32).step_by(2) {
+        for location in locations.clone() {
+            let key = format!("{item:08x}/{location:04x}");
+            ks.put(key.as_bytes(), b"location").unwrap();
+        }
+    }
+    engine.flush().unwrap();
+}
+
+#[test]
+fn scans_of_an_absent_partition_key_decode_no_block_of_a_run_that_rules_it_out() {
+    for rule in [
+        PartitionKey::Until(b'/'),
+        PartitionKey::Prefix(8),
+        PartitionKey::Custom(custom_until_slash),
+    ] {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(1),
+            partition_key: rule,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("items").unwrap();
+        // Two level-0 runs, each spanning every item.
+        put_items(&engine, &ks, (0..64).step_by(2));
+        put_items(&engine, &ks, (1..64).step_by(2));
+        for [present, absent] in [[(); 2]; 2].map(|_| {
+            [
+                scan_counts(&engine, &ks, b"00000020/"),
+                scan_counts(&engine, &ks, b"00000021/"),
+            ]
+        }) {
+            for (records, blocks) in present {
+                assert!(records == 64 && blocks > 0, "{rule:?}: {present:?}");
+            }
+            assert_eq!(absent, [(0, 0); 2], "{rule:?}");
+            // Into the bottom level, whose runs have no key filter and may
+            // copy blocks forward.
+            let mut ws = MergeWorkspace::new();
+            while engine.compact(&mut ws).unwrap().is_some() {}
+        }
+    }
+}
+
+#[test]
+fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
+    let dir = temp_dir("partition-filter");
+    let options = |rule| Options {
+        partitions: Some(1),
+        partition_key: rule,
+        background_compaction: None,
+        ..Options::default()
+    };
+    let until_slash = PartitionKey::Until(b'/');
+    // Keys `<item>:<kind>/<location>`: `/` finds `<item>:<kind>`, every
+    // other rule below finds `<item>`, which the filter does not hold.
+    let engine = Engine::in_memory(options(until_slash)).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    for item in (0..64u32).step_by(2) {
+        for kind in ['a', 'b'] {
+            for location in 0..32u32 {
+                let key = format!("{item:08x}:{kind}/{location:04x}");
+                ks.put(key.as_bytes(), b"location").unwrap();
+            }
+        }
+    }
+    engine.flush().unwrap();
+    engine.checkpoint_to(&dir).unwrap();
+    drop(ks);
+    engine.close().unwrap();
+    let run_files = || -> BTreeMap<_, _> {
+        std::fs::read_dir(dir.join("runs"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), std::fs::read(path).unwrap())
+            })
+            .collect()
+    };
+    let built = run_files();
+
+    for rule in [
+        until_slash,
+        PartitionKey::Until(b':'),
+        PartitionKey::Prefix(8),
+        PartitionKey::Custom(custom_prefix_4),
+        until_slash,
+    ] {
+        let engine = Engine::open(&dir, options(rule)).unwrap();
+        let ks = engine.existing_keyspace("items").unwrap().unwrap();
+        for (records, _) in scan_counts(&engine, &ks, b"00000020:") {
+            assert_eq!(records, 64, "{rule:?}");
+        }
+        if rule == until_slash {
+            assert_eq!(scan_counts(&engine, &ks, b"00000020:c/"), [(0, 0); 2]);
+        }
+        // Run files keep the filter whichever rule reads them.
+        ks.put(b"zzzz", b"later").unwrap();
+        engine.checkpoint().unwrap();
+        let files = run_files();
+        assert!(
+            built
+                .iter()
+                .all(|(path, bytes)| files.get(path) == Some(bytes))
+        );
+        drop(ks);
+        engine.close().unwrap();
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -381,6 +381,46 @@ mod tests {
         assert!(hashes.finish().is_none());
     }
 
+    #[test]
+    fn partition_filters_hold_partition_keys_shared_by_sixteen_records() {
+        let rule = PartitionKey::Until(b'/');
+        let build = |keys: usize, records: usize| {
+            let mut hashes = PartitionHashes::new(rule).unwrap();
+            for key in 0..keys {
+                for record in 0..records {
+                    hashes.add(format!("{key}/{record}").as_bytes());
+                }
+            }
+            // A key the rule does not fit adds nothing.
+            hashes.add(b"unfit");
+            hashes.finish(keys * records + 1)
+        };
+        let filter = build(10, 16).unwrap();
+        let usable = filter.usable().unwrap();
+        assert!((0..10).all(|key| usable.may_contain(hash(key.to_string().as_bytes()))));
+        assert_eq!(filter.tag(), rule.tag());
+        assert_eq!(usable.bytes(), 64);
+        assert!(build(10, 15).is_none());
+        assert!(PartitionHashes::new(PartitionKey::WholeKey).is_none());
+    }
+
+    #[test]
+    fn rules_finding_different_partition_keys_have_different_tags() {
+        fn custom(_: &[u8]) -> Option<usize> {
+            Some(1)
+        }
+        let tags = [
+            PartitionKey::Prefix(1).tag(),
+            PartitionKey::Prefix(2).tag(),
+            PartitionKey::Until(1).tag(),
+            PartitionKey::Until(2).tag(),
+        ];
+        assert!(tags.iter().all(|&tag| tag != 0));
+        assert!((1..tags.len()).all(|i| !tags[..i].contains(&tags[i])));
+        assert_eq!(PartitionKey::Custom(custom).tag(), 0);
+        assert_eq!(PartitionKey::WholeKey.tag(), 0);
+    }
+
     /// The buffer never holds more than its limit, nor much more than twice
     /// the keys seen.
     #[test]

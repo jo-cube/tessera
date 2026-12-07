@@ -445,3 +445,36 @@ fn incompatible_settled_blocks_are_not_decoded_twice() {
         "each input block must be decoded once when copy-forward is incompatible"
     );
 }
+
+#[test]
+fn copied_blocks_keep_the_output_partition_filter() {
+    // `Prefix(4)` finds one partition key per hundred keys.
+    let base = bottom(400, |_| 0, |_| false);
+    let touch = newer(&[key(150)]);
+    let views = [base.view(), touch.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: crate::PartitionKey::Prefix(4),
+        ..OutputCuts::default()
+    };
+    let [on, off] = [true, false].map(|copy| {
+        compact_erasing(
+            &views,
+            |_| true,
+            limits(Codec::Zstd.into(), copy),
+            &cuts,
+            &[],
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap()
+    });
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    let filters = |out: &Compacted| -> Vec<Vec<[u8; 8]>> {
+        (out.runs.iter())
+            .map(|run| run.partition_filter_words().collect())
+            .collect()
+    };
+    assert!(filters(&on).iter().all(|words| !words.is_empty()));
+    assert_eq!(filters(&on), filters(&off));
+}
