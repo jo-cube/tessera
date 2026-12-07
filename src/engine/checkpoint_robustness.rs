@@ -197,7 +197,10 @@ fn mutations(iterations: usize, seed: u64) {
             manifest.next_run_id = manifest.runs.len() as u64 + 1;
             fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
             assert!(!manifest.runs.is_empty());
-            assert_eq!(manifest.runs.iter().any(|r| r.len > r.run_len + 4), filters);
+            assert_eq!(
+                manifest.runs.iter().any(|r| r.len > r.run_len + 16),
+                filters
+            );
             let current_path = scratch.0.join(CURRENT);
             let current = fs::read(&current_path).unwrap();
             let original_manifest = fs::read(&manifest_path).unwrap();
