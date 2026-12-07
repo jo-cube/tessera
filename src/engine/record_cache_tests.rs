@@ -285,6 +285,45 @@ fn the_cache_is_charged_and_shed_under_memory_pressure() {
     );
 }
 
+/// Readers admit no record while the ledger already charges the whole
+/// `memory_limit`: a cached record is optional memory, not one of the
+/// documented overshoots.
+#[test]
+fn readers_cache_no_record_at_the_memory_limit() {
+    let limit = 16 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        record_cache_size: 64 << 20,
+        ..cached()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    let value = vec![7; 1000];
+    let mut batch = WriteBatch::new();
+    for i in 0..2000u32 {
+        batch.put(&ks, &i.to_be_bytes(), &value);
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    let ledger = engine.core.chunks.ledger();
+    assert!(ledger.used() < limit);
+    let _rest = ledger.charge(crate::ledger::Account::Runs, limit - ledger.used());
+    let before = records(&engine).charged();
+    let mut reader = engine.reader();
+    for _ in 0..2 {
+        for i in 0..2000u32 {
+            assert_eq!(reader.get(&ks, &i.to_be_bytes()).unwrap(), Some(&value[..]));
+        }
+    }
+    let after = records(&engine).charged();
+    assert_eq!(
+        after,
+        before,
+        "the cache took {} bytes of records with {} charged against a {limit} limit",
+        after - before,
+        ledger.used()
+    );
+}
+
 /// Dropping a keyspace frees its cached records at once; other keyspaces
 /// keep theirs.
 #[test]
