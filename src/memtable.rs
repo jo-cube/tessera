@@ -52,7 +52,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
 use crate::chunk::ChunkPool;
@@ -292,9 +292,11 @@ struct Path {
 /// Returns the node to change in place, copying it first if another tree
 /// shares it, and adds what the copy leaves to the sharers to `detached`.
 ///
-/// Only the writer adds references, and nodes have no weak ones, so a count
-/// above one can only fall before the copy is decided. It then counts a copy
-/// that is not made, which overstates `detached`, as the plan does.
+/// Snapshots, the only other source of references, need shared access to
+/// the table and so cannot be taken during a write, and nodes have no weak
+/// ones, so a count above one can only fall before the copy is decided. It
+/// then counts a copy that is not made, which overstates `detached`, as the
+/// plan does.
 fn unshare<'n>(node: &'n mut Arc<Node>, detached: &mut usize) -> &'n mut Node {
     if Arc::strong_count(node) > 1 {
         *detached += node.bytes();
@@ -424,6 +426,15 @@ impl View {
     }
 }
 
+/// The snapshots taken since the table last changed. All hold the tree as it
+/// is now, so each one's `mark` equals the table's `detached`.
+#[derive(Default)]
+struct Recent {
+    views: Vec<View>,
+    /// The latest of them, handed to every snapshot until the table changes.
+    latest: Weak<FrozenMemtable>,
+}
+
 /// The charge and pins of the trees of one table.
 struct Table {
     arena: Arena,
@@ -437,9 +448,15 @@ struct Table {
     /// Bytes this table has copied or replaced while another tree shared
     /// them, ever. Only grows.
     detached: usize,
-    /// Each snapshot not yet seen dropped, oldest first. What was detached
-    /// since the oldest live one may still be held.
+    /// Each snapshot not yet seen dropped, oldest first, except those still
+    /// in `recent`. What was detached since the oldest live one may still be
+    /// held. Only the writer changes it.
     views: VecDeque<View>,
+    /// Snapshots take shared access to the table, so they record themselves
+    /// here; the writer moves them to `views` before it changes anything.
+    /// Leaving them out of `views` until then changes no charge: their marks
+    /// equal `detached`, so they pin nothing yet.
+    recent: Mutex<Recent>,
     /// Held by the table and by every tree taken from it, so that a source
     /// handed to others can be followed until the last of them is dropped.
     /// Keep this after `arena` and `root` so a snapshot drops both before
@@ -470,8 +487,23 @@ impl Table {
             last_seq,
             detached: 0,
             views: VecDeque::new(),
+            recent: Mutex::default(),
             family: Arc::new(()),
             credit: Credit::new(pool.ledger()),
+        }
+    }
+
+    /// Moves the snapshots taken since the last change to `views`, so that
+    /// none is handed out again once the table changes.
+    fn settle_views(&mut self) {
+        let recent = self
+            .recent
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !recent.views.is_empty() {
+            self.views.retain(View::is_alive);
+            self.views.extend(recent.views.drain(..));
+            recent.latest = Weak::new();
         }
     }
 
@@ -561,6 +593,7 @@ impl Table {
                 budget: self.budget,
             });
         }
+        self.settle_views();
         while self.views.front().is_some_and(|view| !view.is_alive()) {
             self.views.pop_front();
         }
@@ -733,6 +766,7 @@ impl Table {
             last_seq: self.last_seq,
             detached: 0,
             views: VecDeque::new(),
+            recent: Mutex::default(),
             family: Arc::clone(&self.family),
             credit,
         }
@@ -988,26 +1022,36 @@ impl Memtable {
     /// table writable. Later updates do not change the snapshot; what
     /// they copy or replace for it is charged to this table as
     /// [`pinned`](MemoryUsage::pinned) until the snapshot is dropped.
-    pub fn snapshot(&mut self) -> FrozenMemtable {
-        self.0.views.retain(View::is_alive);
-        let pin = Arc::new(());
-        self.0.views.push_back(View {
-            pin: Arc::downgrade(&pin),
-            mark: self.0.detached,
-            live: self.0.arena.used() + self.0.len * ENTRY_OVERHEAD,
-        });
-        let credit = self.0.credit.view(
-            self.0.detached,
-            self.0.arena.used() + self.0.len * ENTRY_OVERHEAD,
-        );
-        FrozenMemtable {
-            table: self.0.share(credit),
-            _pin: Some(pin),
+    ///
+    /// Needs only shared access, so snapshots may be taken concurrently with
+    /// each other and with reads. Until the table changes, every snapshot is
+    /// the same one while any holder keeps it.
+    pub fn snapshot(&self) -> Arc<FrozenMemtable> {
+        let table = &self.0;
+        let mut recent = table.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(snapshot) = recent.latest.upgrade() {
+            return snapshot;
         }
+        recent.views.retain(View::is_alive);
+        let live = table.arena.used() + table.len * ENTRY_OVERHEAD;
+        let pin = Arc::new(());
+        recent.views.push(View {
+            pin: Arc::downgrade(&pin),
+            mark: table.detached,
+            live,
+        });
+        let credit = table.credit.view(table.detached, live);
+        let snapshot = Arc::new(FrozenMemtable {
+            table: table.share(credit),
+            _pin: Some(pin),
+        });
+        recent.latest = Arc::downgrade(&snapshot);
+        snapshot
     }
 
     /// Ends the table's mutable life, in constant time and without copying.
     pub fn freeze(mut self) -> FrozenMemtable {
+        self.0.settle_views();
         self.0.credit.freeze();
         FrozenMemtable {
             table: self.0,

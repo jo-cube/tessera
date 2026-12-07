@@ -4,6 +4,7 @@
 //! tests, never from the structure under test.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
 use crate::memtable::{
@@ -1076,7 +1077,7 @@ fn snapshots_keep_their_state_through_random_writes() {
         let mut table = Memtable::new(budget, None);
         let mut model = Model::new();
         let mut arena_bytes = 0;
-        let mut held: Vec<(FrozenMemtable, Vec<Entry>)> = Vec::new();
+        let mut held: Vec<(Arc<FrozenMemtable>, Vec<Entry>)> = Vec::new();
         let mut seq = 0;
 
         for op in 0..OPERATIONS {

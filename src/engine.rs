@@ -300,10 +300,6 @@ struct PartState {
     accepted: BTreeMap<u32, usize>,
     /// Input since the last pacing grant; protected by the partition lock.
     pace_pending: usize,
-    /// The latest snapshot of the active table and the `last_seq` it was
-    /// taken at. Every write raises `last_seq`, so while it is unchanged the
-    /// snapshot still equals the active table and can be shared.
-    last_view: Option<(u64, Weak<FrozenMemtable>)>,
     /// Keys of bulk ingests that hold their writers in this partition back
     /// until they publish; see [`Core::wait_for_ingest_gate`]. Nearly always
     /// empty.
@@ -364,7 +360,6 @@ impl Partition {
                 reported_active: 0,
                 accepted: BTreeMap::new(),
                 pace_pending: 0,
-                last_view: None,
                 ingest_gates: Vec::new(),
             }),
             gate: Mutex::new(()),
@@ -1494,13 +1489,6 @@ impl Core {
         }))
     }
 
-    fn reusable_view(part: &PartState) -> Option<Arc<FrozenMemtable>> {
-        part.last_view
-            .as_ref()
-            .filter(|(seq, _)| *seq == part.last_seq)
-            .and_then(|(_, view)| view.upgrade())
-    }
-
     /// A consistent view of a single partition `p`, for single-partition prefix
     /// and unpartitioned scans.
     fn snapshot_partition(&self, p: usize) -> View {
@@ -1512,101 +1500,53 @@ impl Core {
         self.snapshot_range(0..self.partitions.len(), true)
     }
 
+    /// Takes shared locks only: a snapshot of an active table needs no more,
+    /// so scans neither wait for nor hold back writers beyond the gate's
+    /// priority for them.
     fn snapshot_range(&self, slots: std::ops::Range<usize>, track_ranges: bool) -> View {
-        enum Guard<'a> {
-            Read(PartReadGuard<'a>),
-            Write(PartWriteGuard<'a>),
-        }
-        impl std::ops::Deref for Guard<'_> {
-            type Target = PartState;
-            fn deref(&self) -> &PartState {
-                match self {
-                    Self::Read(g) => g,
-                    Self::Write(g) => g,
-                }
-            }
-        }
         let len = slots.len();
-        let mut need_write = vec![false; len];
-        loop {
-            let mut guards: Vec<Guard<'_>> = slots
-                .clone()
-                .zip(&need_write)
-                .map(|(slot, &write)| {
-                    if write {
-                        Guard::Write(self.write_partition_at(slot))
-                    } else {
-                        Guard::Read(self.read_partition_at(slot))
-                    }
-                })
-                .collect();
-            let mut cached: Vec<Option<Arc<FrozenMemtable>>> = Vec::with_capacity(len);
-            let mut retry = false;
-            for (idx, guard) in guards.iter().enumerate() {
-                if matches!(guard, Guard::Read(_)) && !guard.active.is_empty() {
-                    if let Some(view) = Self::reusable_view(guard) {
-                        cached.push(Some(view));
-                    } else {
-                        need_write[idx] = true;
-                        retry = true;
-                    }
-                } else {
-                    cached.push(None);
+        let guards: Vec<PartReadGuard<'_>> = slots
+            .clone()
+            .map(|slot| self.read_partition_at(slot))
+            .collect();
+        let actives: Vec<Option<Arc<FrozenMemtable>>> = guards
+            .iter()
+            .map(|part| (!part.active.is_empty()).then(|| part.active.snapshot()))
+            .collect();
+        let shared = self.read_shared();
+        // Clone frozen table Arcs while holding `shared.read()` so every
+        // snapshot sees a consistent cut with `shared.directories` and
+        // publication sees accurate `Arc::strong_count` on retired tables.
+        let frozen = self.cohorts.visible();
+        let mut tables = Vec::new();
+        let mut ranges = track_ranges.then(|| Vec::with_capacity(len));
+        for (idx, active) in actives.into_iter().enumerate() {
+            let slot = slots.start + idx;
+            let start = tables.len();
+            if let Some(active) = active {
+                tables.push(active);
+            }
+            for cohort in frozen.iter().rev() {
+                if let Some(table) = cohort.table(slot) {
+                    tables.push(Arc::clone(table));
                 }
             }
-            if retry {
-                continue;
+            if let Some(r) = &mut ranges {
+                r.push(start..tables.len());
             }
-            let actives: Vec<Option<Arc<FrozenMemtable>>> = guards
-                .iter_mut()
-                .zip(cached)
-                .map(|(guard, active)| match guard {
-                    Guard::Read(_) => active,
-                    Guard::Write(part) if !part.active.is_empty() => {
-                        Some(Self::reusable_view(part).unwrap_or_else(|| {
-                            let snap = Arc::new(part.active.snapshot());
-                            part.last_view = Some((part.last_seq, Arc::downgrade(&snap)));
-                            snap
-                        }))
-                    }
-                    Guard::Write(_) => None,
-                })
-                .collect();
-            let shared = self.read_shared();
-            // Clone frozen table Arcs while holding `shared.read()` so every
-            // snapshot sees a consistent cut with `shared.directories` and
-            // publication sees accurate `Arc::strong_count` on retired tables.
-            let frozen = self.cohorts.visible();
-            let mut tables = Vec::new();
-            let mut ranges = track_ranges.then(|| Vec::with_capacity(len));
-            for (idx, active) in actives.into_iter().enumerate() {
-                let slot = slots.start + idx;
-                let start = tables.len();
-                if let Some(active) = active {
-                    tables.push(active);
-                }
-                for cohort in frozen.iter().rev() {
-                    if let Some(table) = cohort.table(slot) {
-                        tables.push(Arc::clone(table));
-                    }
-                }
-                if let Some(r) = &mut ranges {
-                    r.push(start..tables.len());
-                }
-            }
-            // Each table's reference count, and the directories' and live
-            // snapshots' counts.
-            shared_writes::note(Scope::Partition, tables.len() as u64);
-            shared_writes::note(Scope::Global, 2);
-            return View {
-                tables,
-                part_ranges: ranges.map(Vec::into_boxed_slice),
-                directories: Arc::clone(&shared.directories),
-                #[cfg(test)]
-                last_seq: self.current_seq(),
-                next_keyspace: shared.next_keyspace,
-                _live: Arc::clone(&self.snapshots),
-            };
+        }
+        // Each table's reference count, and the directories' and live
+        // snapshots' counts.
+        shared_writes::note(Scope::Partition, tables.len() as u64);
+        shared_writes::note(Scope::Global, 2);
+        View {
+            tables,
+            part_ranges: ranges.map(Vec::into_boxed_slice),
+            directories: Arc::clone(&shared.directories),
+            #[cfg(test)]
+            last_seq: self.current_seq(),
+            next_keyspace: shared.next_keyspace,
+            _live: Arc::clone(&self.snapshots),
         }
     }
 
@@ -2658,13 +2598,13 @@ mod tests {
     }
 
     #[test]
-    fn repeated_snapshot_without_writes_takes_no_exclusive_lock() {
+    fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         let extra = engine.keyspace("extra").unwrap();
         let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
+        let active = |snapshot: &Snapshot| Arc::clone(&snapshot.view.tables[0]);
 
-        // Empty active table needs only the shared read lock.
         let before = write_locks();
         let empty = engine.snapshot();
         assert_eq!(write_locks(), before);
@@ -2673,32 +2613,31 @@ mod tests {
         ks.put(b"k1", b"v1").unwrap();
         extra.put(b"e1", b"ev1").unwrap();
 
-        // First snapshot after a write takes the exclusive lock once to cache `last_view`.
+        // Snapshots after a write take only the shared lock, also while
+        // another shared holder is present, and share the unchanged table.
         let before = write_locks();
         let snap1 = engine.snapshot();
-        assert_eq!(write_locks(), before + 1);
-
-        // Repeated snapshots without intervening writes reuse `last_view` under the read lock.
         let snap2 = engine.snapshot();
         let held_read = engine.core.partition().state.read().unwrap();
         let snap3 = engine.snapshot();
         drop(held_read);
-        assert_eq!(write_locks(), before + 1);
+        assert_eq!(write_locks(), before);
+        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap2)));
+        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap3)));
         assert_eq!(snap2.reader().get(&ks, b"k1").unwrap(), Some(&b"v1"[..]));
         assert_eq!(
             snap3.reader().get(&extra, b"e1").unwrap(),
             Some(&b"ev1"[..])
         );
 
-        // Dropping a keyspace leaves `active` and `last_seq` unchanged, so reusing
-        // `last_view` under the read lock still observes the updated directory.
+        // Dropping a keyspace leaves the active table unchanged, so a shared
+        // view of it still observes the updated directory.
         assert!(engine.drop_keyspace("extra").unwrap());
         // Hold `flushing` so the flush worker woken by `drop_keyspace` cannot
-        // take `write_state` during the lock-count assertions below.
+        // rotate the active table during the checks below.
         let _flushing = engine.core.serialize_flush();
-        let after_drop = write_locks();
         let snap_after_drop = engine.snapshot();
-        assert_eq!(write_locks(), after_drop);
+        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap_after_drop)));
         assert_eq!(
             snap1.reader().get(&extra, b"e1").unwrap(),
             Some(&b"ev1"[..])
@@ -2716,19 +2655,20 @@ mod tests {
             Some(&b"v1"[..])
         );
 
-        // Once every snapshot holding `last_view` drops, the next snapshot recreates it.
+        // Once every holder drops it, the next snapshot is a new view.
+        let first = Arc::downgrade(&active(&snap1));
         drop((snap1, snap2, snap3, snap_after_drop));
-        let before = write_locks();
+        assert!(first.upgrade().is_none());
         let snap4 = engine.snapshot();
-        assert_eq!(write_locks(), before + 1);
 
-        // A new write advances `last_seq`, so the next snapshot creates a new view once.
+        // A write makes the next snapshot a new view, shared until the next.
         ks.put(b"k2", b"v2").unwrap();
         let before = write_locks();
         let snap5 = engine.snapshot();
-        assert_eq!(write_locks(), before + 1);
         let snap6 = engine.snapshot();
-        assert_eq!(write_locks(), before + 1);
+        assert_eq!(write_locks(), before);
+        assert!(!Arc::ptr_eq(&active(&snap4), &active(&snap5)));
+        assert!(Arc::ptr_eq(&active(&snap5), &active(&snap6)));
         assert_eq!(snap4.reader().get(&ks, b"k2").unwrap(), None);
         assert_eq!(snap5.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));
         assert_eq!(snap6.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));

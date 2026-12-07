@@ -96,13 +96,16 @@ impl Credit {
         });
     }
 
-    pub(super) fn view(&mut self, mark: usize, live: usize) -> Self {
-        let id = self.update(|family| {
+    /// A view of the family at `mark` holding `live` bytes. Needs only
+    /// shared access, so concurrent snapshots meet at the family's lock.
+    pub(super) fn view(&self, mark: usize, live: usize) -> Self {
+        let id = {
+            let mut family = self.family.lock().unwrap_or_else(PoisonError::into_inner);
             let id = family.next;
             family.next = id.checked_add(1).expect("snapshot ordinals are exhausted");
             family.views.push_back(View { id, mark, live });
             id
-        });
+        };
         Self {
             family: Arc::clone(&self.family),
             view: Some(id),
