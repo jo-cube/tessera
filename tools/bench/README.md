@@ -224,6 +224,7 @@ Additional selectable cases:
   groups, whose keyspace is hashed by whole key so every scan covers every
   partition. Writers overwrite single records; every scan must return its
   whole group. Reports `write_ops_s`, `scan_ops_s` and both latencies.
+  `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per second.
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.

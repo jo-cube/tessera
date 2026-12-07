@@ -673,7 +673,14 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
 /// whole key, so every scan covers every partition: `threads` writers and
 /// `threads` scanners for 1 and 4 threads over the scan groups, preloaded.
 /// Writes only overwrite, so every scan must return its whole group.
+/// `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per
+/// second instead of scanning back to back.
 pub fn scan_write(data: &Data, out: &Out) {
+    let pace = std::env::var("TESSERA_BENCH_SCAN_RATE").ok().map(|rate| {
+        let rate = rate.parse::<f64>().expect("scans per second");
+        assert!(rate.is_finite() && rate > 0.0);
+        Duration::from_secs_f64(1.0 / rate)
+    });
     let groups = &data.scan_groups;
     let records: Vec<usize> = groups
         .iter()
@@ -732,7 +739,14 @@ pub fn scan_write(data: &Data, out: &Out) {
                         while !go.load(Ordering::Acquire) {
                             thread::yield_now();
                         }
+                        let mut due = Instant::now();
                         while !stop.load(Ordering::Relaxed) {
+                            if let Some(pace) = pace {
+                                due += pace;
+                                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                    thread::sleep(wait);
+                                }
+                            }
                             let (start, end) = data.groups[groups[rng.n(groups.len())]];
                             let mut count = 0;
                             let t = Instant::now();
@@ -764,6 +778,10 @@ pub fn scan_write(data: &Data, out: &Out) {
         let scanned: usize = scanners.iter().map(|r| r.1).sum();
         let bad: usize = scanners.iter().map(|r| r.2).sum();
         out.emit(&case, "threads", threads);
+        if let Some(pace) = pace {
+            let rate = 1.0 / pace.as_secs_f64();
+            out.emit(&case, "offered_scans_per_thread", format!("{rate:.0}"));
+        }
         out.emit(
             &case,
             "write_ops_s",
