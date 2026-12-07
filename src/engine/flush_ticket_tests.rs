@@ -490,7 +490,8 @@ fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
 
 /// Finished runs are charged as runs, so between its build and publication an
 /// ingestion holds only its workspace and key scratch. A writer at the
-/// ceiling meanwhile waits for that charge to return rather than failing.
+/// ceiling meanwhile waits for that charge to shrink or return rather than
+/// failing.
 #[test]
 fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
     let engine = Engine::in_memory(Options {
@@ -527,9 +528,8 @@ fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
         // ingestion is held after its build.
         crate::test_support::wait_until(|| ledger.wait_count() > waits || later.is_finished());
         release_tx.send(()).unwrap();
-        let ingested = ingestion.join().unwrap();
-        let written = later.join().unwrap().unwrap();
-        assert!(ingested < written);
+        ingestion.join().unwrap();
+        later.join().unwrap().unwrap();
     });
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
 }
