@@ -1088,7 +1088,11 @@ impl<'c> Output<'c> {
             builder.partition_by(self.cuts.partition_key);
             // Partition keys are far fewer than keys wherever a run keeps
             // their filter; their hashes get a sixteenth of the room.
-            let partition_bytes = self.hash_bytes / 16;
+            let partition_bytes = if self.cuts.partition_key == crate::PartitionKey::WholeKey {
+                0
+            } else {
+                self.hash_bytes / 16
+            };
             builder.limit_partition_build_bytes(partition_bytes);
             builder.limit_filter_build_bytes(if self.cuts.omit_filter {
                 0
