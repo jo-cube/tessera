@@ -73,7 +73,7 @@ fn distinct_partition_keys(
 }
 
 #[test]
-fn empty_partitions_hold_no_arena_chunks_and_memory_limit_clamps_k() {
+fn empty_partitions_hold_no_arena_chunks() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
         background_compaction: None,
@@ -90,18 +90,6 @@ fn empty_partitions_hold_no_arena_chunks_and_memory_limit_clamps_k() {
         engine.engine_stats().pool_in_use_bytes,
         crate::chunk::CHUNK_BYTES
     );
-
-    // Memory limit clamps automatic K to <= memory_limit / 4 MiB (min 1).
-    let tight = Options {
-        memory_limit: Some(2 << 20),
-        ..Options::default()
-    };
-    assert_eq!(tight.partition_count(), 1);
-    let eight_mib = Options {
-        memory_limit: Some(8 << 20),
-        ..Options::default()
-    };
-    assert!(eight_mib.partition_count() <= 2 && eight_mib.partition_count() >= 1);
 }
 
 /// Partitions holding at least one record of the active memtables.

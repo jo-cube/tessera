@@ -109,8 +109,21 @@ impl Default for Options {
 
 /// Upper bound on automatic memtable partitions.
 const MAX_PARTITIONS: usize = 32;
-/// Minimum memory budget per automatic partition.
-const BYTES_PER_PARTITION: usize = 4 << 20;
+/// `memtable_size` per partition: each active partition may hold a partly
+/// filled 1 MiB chunk, so chunk slack stays within half the memtable.
+const MEMTABLE_BYTES_PER_PARTITION: usize = 2 * crate::chunk::CHUNK_BYTES;
+/// `memory_limit` per partition: chunk slack stays within an eighth of it.
+const LIMIT_BYTES_PER_PARTITION: usize = 8 * crate::chunk::CHUNK_BYTES;
+
+/// One partition per CPU, up to [`MAX_PARTITIONS`], and no more than the
+/// memtable and the memory limit each leave room for; at least one.
+fn partitions_for(cpus: usize, memtable_size: usize, memory_limit: Option<usize>) -> usize {
+    let limit = memory_limit.map_or(MAX_PARTITIONS, |l| l / LIMIT_BYTES_PER_PARTITION);
+    cpus.clamp(1, MAX_PARTITIONS)
+        .min(memtable_size / MEMTABLE_BYTES_PER_PARTITION)
+        .min(limit)
+        .max(1)
+}
 
 /// The largest share of `memory_limit` the record cache, and separately the
 /// block cache, takes.
@@ -134,12 +147,8 @@ impl Options {
         {
             return count.max(1);
         }
-        let mut count = std::thread::available_parallelism()
-            .map_or(1, |cpus| cpus.get().clamp(1, MAX_PARTITIONS));
-        if let Some(limit) = self.memory_limit {
-            count = count.min((limit / BYTES_PER_PARTITION).max(1));
-        }
-        count
+        let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+        partitions_for(cpus, self.memtable_size, self.memory_limit)
     }
     /// The record cache's capacity, or `None` for no cache.
     pub(super) fn record_cache_bytes(&self) -> Option<usize> {
@@ -309,6 +318,43 @@ impl Compression {
                 codec: Codec::Zstd,
                 raw_literals: true,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn partitions_follow_cpus_memtable_and_limit() {
+        // CPUs alone, capped.
+        assert_eq!(partitions_for(0, 64 * MIB, None), 1);
+        assert_eq!(partitions_for(1, 64 * MIB, None), 1);
+        assert_eq!(partitions_for(6, 64 * MIB, None), 6);
+        assert_eq!(partitions_for(96, 64 * MIB, None), 32);
+        // One per 2 MiB of memtable, at least one.
+        assert_eq!(partitions_for(32, 16 * MIB, None), 8);
+        assert_eq!(partitions_for(32, 4 * MIB, None), 2);
+        assert_eq!(partitions_for(32, 2 * MIB, None), 1);
+        assert_eq!(partitions_for(32, 4 << 10, None), 1);
+        // One per 8 MiB of limit, stepping by one, at least one.
+        assert_eq!(partitions_for(32, 64 * MIB, Some(2 * MIB)), 1);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(16 * MIB)), 2);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(24 * MIB)), 3);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(128 * MIB)), 16);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(1 << 40)), 32);
+        // Background threads play no part.
+        let options = Options {
+            background_threads: 1,
+            memtable_size: 64 * MIB,
+            ..Options::default()
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if std::env::var_os("TESSERA_TEST_PARTITIONS").is_none() {
+            assert_eq!(options.partition_count(), cpus.clamp(1, 32));
         }
     }
 }
