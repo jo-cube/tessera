@@ -331,7 +331,11 @@ from sorted records with bounded raw buffering.
   bypass the cache.
 - **Scans and conflicts.** Unpartitioned keyspaces and qualifying
   `Reader::prefix` scans snapshot one partition; broader scans snapshot all
-  partitions. Scans merge memtable cursors with one cursor per disjoint
+  partitions. A snapshot takes only shared partition locks: the active table
+  records it under a table-local mutex and hands the same view to every
+  snapshot until its next write, which moves the recorded views to its own
+  list under the exclusive lock. Scans therefore never take a writer's lock;
+  they wait only while a writer holds or awaits one. Scans merge memtable cursors with one cursor per disjoint
   directory group, deferring unopened runs until their key range reaches the
   merge frontier. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
@@ -363,7 +367,8 @@ account. The last whole-table reference releases its part, leaving the newest
 snapshot view's tree plus history pinned since the oldest view. View teardown
 updates this estimate and returns credit after releasing its nodes and arena.
 Unique families update credit without a mutex acquisition; families with views
-serialize accounting and view teardown under a family-local mutex.
+serialize accounting, view creation and view teardown under a family-local
+mutex.
 Workspace upper bounds, dictionaries, cache shards and the free reserve hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
 are read without a lock. Admitting an `Open` writer or a cache entry reads
