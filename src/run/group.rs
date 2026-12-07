@@ -29,7 +29,8 @@ pub(crate) trait RunList: fmt::Debug + Sync {
 #[derive(Debug)]
 pub(super) struct GroupCursor<'a> {
     cursor: RunCursor<'a>,
-    /// The list holding a group of several runs; `None` for a single run.
+    /// The list holding the group's runs; `None` for a run given alone, as a
+    /// view.
     runs: Option<&'a dyn RunList>,
     /// The positions of the group's runs.
     members: Range<usize>,
@@ -63,7 +64,7 @@ impl<'a> GroupCursor<'a> {
         let cursor = runs.run(members.start).view().cursor(workspace);
         Self {
             cursor,
-            runs: (members.len() > 1).then_some(runs),
+            runs: Some(runs),
             current: members.start,
             members,
             closed: false,
@@ -202,7 +203,7 @@ impl<'a> GroupCursor<'a> {
         self.cursor.head_key()
     }
 
-    /// The cursor of a group of one run, for copying its blocks forward.
+    /// The cursor of a run given alone, for copying its blocks forward.
     pub(super) fn single(&mut self) -> Option<&mut RunCursor<'a>> {
         self.runs.is_none().then_some(&mut self.cursor)
     }
