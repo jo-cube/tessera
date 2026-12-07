@@ -490,7 +490,7 @@ impl Span {
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
 const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
-    stream_state,view";
+    scan_write,stream_state,view";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -532,6 +532,10 @@ impl Filter {
         assert!(
             !wants(&f.cases, "stream_state") || (f.datasets == "C" && f.engines == "tessera"),
             "stream_state runs with --dataset C --engine tessera"
+        );
+        assert!(
+            !wants(&f.cases, "scan_write") || f.engines == "tessera",
+            "scan_write runs with --engine tessera"
         );
         assert!(
             !wants(&f.cases, "view")
@@ -944,6 +948,9 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         view::run(&data, outdir, &out);
     }
 
+    if engine == "tessera" && wants(cases, "scan_write") {
+        scaling::scan_write(&data, &out);
+    }
     if wants(cases, "writer_scale") {
         scaling::writer_scale(engine, &data, &dir, &out);
         let _ = fs::remove_dir_all(&dir);

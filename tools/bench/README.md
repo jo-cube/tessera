@@ -31,7 +31,7 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 ```
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
-`update_heavy`, `reader_scale`, `writer_scale`, `zipf`,
+`update_heavy`, `reader_scale`, `writer_scale`, `zipf`, `scan_write`,
 `stream_state` and `view` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
@@ -219,6 +219,11 @@ Additional selectable cases:
   records, on both disjoint per-thread key ranges and an overlapping 4,096-key
   pool, with post-drain oracle checks. On Tessera it also reports the flush
   and compaction workers' busy time (`flush_busy_s`, `merge_busy_s`).
+- `scan_write` (`--engine tessera` only): 1 and 4 writer threads with as
+  many prefix-scan threads, for 1.5 s on a fresh store holding the scan
+  groups, whose keyspace is hashed by whole key so every scan covers every
+  partition. Writers overwrite single records; every scan must return its
+  whole group. Reports `write_ops_s`, `scan_ops_s` and both latencies.
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.
