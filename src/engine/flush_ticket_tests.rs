@@ -488,6 +488,52 @@ fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
 }
 
+/// Finished runs are charged as runs, so between its build and publication an
+/// ingestion holds only its workspace and key scratch. A writer at the
+/// ceiling meanwhile waits for that charge to return rather than failing.
+#[test]
+fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 512,
+        memory_limit: Some(2 << 20),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("image").unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let core = Arc::clone(&engine.core);
+    *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        let ledger = core.chunks.ledger();
+        assert_eq!(ledger.held(crate::ledger::Account::BuildOutput), 0);
+        assert_eq!(ledger.parallel_workspace(), 0);
+        assert!(core.usage_all().used > core.memory_limit.unwrap());
+        ready_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let mut batch = WriteBatch::new();
+    for key in 0..8192u32 {
+        batch.put(&ks, &key.to_be_bytes(), &[7; 300]);
+    }
+    let ledger = Arc::clone(engine.core.chunks.ledger());
+    std::thread::scope(|scope| {
+        let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
+        ready_rx.recv().unwrap();
+        let waits = ledger.wait_count();
+        let later = scope.spawn(|| ks.put_seq(b"later", b"admitted"));
+        // The writer either parks on the ledger or returns while the
+        // ingestion is held after its build.
+        crate::test_support::wait_until(|| ledger.wait_count() > waits || later.is_finished());
+        release_tx.send(()).unwrap();
+        let ingested = ingestion.join().unwrap();
+        let written = later.join().unwrap().unwrap();
+        assert!(ingested < written);
+    });
+    assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
+}
+
 fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
     for threads in [1, 2, 4] {
         for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {

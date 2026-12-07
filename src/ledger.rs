@@ -221,6 +221,8 @@ pub(crate) struct Ledger {
     writer_ceiling: AtomicUsize,
     /// Engine-wide delete reserve (`D = min(memtable_size / 8, L / 16)`), used only above `W`.
     delete_reserve: AtomicUsize,
+    /// Ingestions holding an [`IngestCharge`].
+    ingests: AtomicUsize,
     room: Mutex<()>,
     freed: Condvar,
     background: Mutex<Admission>,
@@ -259,6 +261,18 @@ impl Ledger {
             account: AtomicUsize::new(account as usize),
             bytes,
         }
+    }
+
+    /// Charges an ingestion's build workspace and key scratch, returned when
+    /// it publishes or fails.
+    pub(crate) fn charge_ingest(self: &Arc<Self>, bytes: usize) -> IngestCharge {
+        self.ingests.fetch_add(1, SeqCst);
+        IngestCharge(self.charge(Account::BuildWorkspace, bytes))
+    }
+
+    /// Ingestions holding a charge, whose end returns writer memory.
+    pub(crate) fn ingests(&self) -> usize {
+        self.ingests.load(SeqCst)
     }
 
     /// Configures the engine-wide background and writer admission parameters.
@@ -646,6 +660,27 @@ impl Drop for Charge {
     fn drop(&mut self) {
         self.ledger.sub(*self.account.get_mut(), self.bytes);
         self.ledger.notify();
+    }
+}
+
+/// An ingestion's charge to [`Account::BuildWorkspace`], counted in
+/// [`Ledger::ingests`] until its bytes are returned.
+pub(crate) struct IngestCharge(Charge);
+
+impl IngestCharge {
+    pub(crate) fn resize(&mut self, bytes: usize) {
+        self.0.resize(bytes);
+    }
+}
+
+impl Drop for IngestCharge {
+    /// Returns the bytes before the count, so a waiter that finds no
+    /// ingestion in flight also finds its bytes returned.
+    fn drop(&mut self) {
+        self.0.resize(0);
+        let ledger = self.0.ledger();
+        ledger.ingests.fetch_sub(1, SeqCst);
+        ledger.notify();
     }
 }
 

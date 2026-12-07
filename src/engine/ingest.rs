@@ -225,8 +225,7 @@ impl Core {
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
-        let mut charge = self.chunks.ledger().charge(
-            crate::ledger::Account::BuildWorkspace,
+        let mut charge = self.chunks.ledger().charge_ingest(
             crate::run::workspace_estimate_for([], self.target_block_compressed)
                 .saturating_add(key_workspace),
         );

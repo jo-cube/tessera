@@ -226,14 +226,14 @@ Admission evaluates three states from ledger totals at grant time:
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
   cache entries above the ceiling, trim the pool reserve, wait for a pending
-  flush or for in-flight flush, reclaim or compaction builds (never for
-  dictionary training or ingest scratch), rotate active memtables, or request
+  flush or for in-flight flush, reclaim, compaction or ingestion builds
+  (never for dictionary training), rotate active memtables, or request
   reclaiming compaction) and wait on the ledger until memory is freed. A
   delete (or a batch whose entries are all deletes) targeting keyspaces that
   hold data may spend the delete reserve while `used < W + D`; a delete in an
   empty keyspace at the ceiling is not eligible for the reserve.
-- **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim or
-  compaction build, and nothing
+- **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim,
+  compaction or ingestion build, and nothing
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
   without consuming a sequence number.
 
