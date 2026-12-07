@@ -85,7 +85,7 @@ large write ─▶ private runs ────────────────
   and its physical bytes and flush tickets change only through its named
   operations (add a flush, replace a run, merge a tail). Bottom runs obey a
   normalisation invariant: every bottom run that no older overlapping run
-  contests holds zero sequence numbers, no Bloom filter, no tombstones and no
+  contests holds zero sequence numbers, no key filter, no tombstones and no
   dead versions, however its records arrived. Level 0 opens a generation
   cascade at 4 flush tickets when every deeper level is empty, otherwise at
   `COMPACTION_TRIGGER = 8`; writers stall at
@@ -148,8 +148,10 @@ allowance and reader buffer registrations are shared.
   cross-keyspace `WriteBatch` commits atomically in one sequence range.
   One engine-wide `Options::partition_key` routes every keyspace's keys: it
   hashes only the extracted slice (or the whole key when the rule finds none),
-  so matching entities co-locate across keyspaces. It is an open-time option,
-  not stored: runs hold no partitions, so a reopen may choose another rule.
+  so matching entities co-locate across keyspaces. It is an open-time option:
+  runs hold no partitions, so a reopen may choose another rule. Only run
+  partition filters (below) depend on it, and each records the rule that
+  built it.
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
@@ -239,7 +241,16 @@ from sorted records with bounded raw buffering.
   final key remains the exact maximum. Recovery checks both sides of each
   separator; copying a compressed block recovers its exact maximum with the
   existing merge workspace before indexing it in a new run. Non-bottom runs
-  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Every run records
+  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Under a
+  `partition_key` other than `WholeKey`, every run, bottom included, also
+  carries a partition filter: the same Bloom over the partition keys of its
+  records (10 bits per distinct partition key), kept only when at least 16
+  records share each, so it costs at most 0.625 bits per record. A copied block
+  is walked for its partition keys while its exact maximum is recovered. The
+  filter is tagged with its rule (`Prefix` and `Until` by their parameter;
+  `Custom` cannot be compared across opens); a recovered filter whose tag is
+  not the current rule's is kept for later checkpoints but never probed.
+  Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
 
@@ -338,7 +349,9 @@ from sorted records with bounded raw buffering.
   list under the exclusive lock. Scans therefore never take a writer's lock;
   they wait only while a writer holds or awaits one. Scans merge memtable cursors with one cursor per disjoint
   directory group, deferring unopened runs until their key range reaches the
-  merge frontier. Identical copies of an update deduplicate; differing copies
+  merge frontier. When every key in bounds shares one partition key, a group
+  whose run at the seek target rules that key out by its partition filter
+  decodes nothing: that run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting
@@ -393,7 +406,8 @@ A checkpoint pins one structural snapshot at a cohort rotation, flushes those
 tables with the normal builder and writes outside partition locks. At the
 frozen-cohort limit it first flushes one cohort and holds the freed slot, so
 writers cannot rotate into it and the rotation follows after one flush. Each run is
-written once under a stable `u128` ID (exact run bytes + Bloom words + CRC-32)
+written once under a stable `u128` ID (exact run bytes, key and partition
+filter words, the partition rule's tag, the key filter length and a CRC-32)
 and reused by later checkpoints. Commit protocol: sync new run and dictionary files, `runs/` and `dicts/`,
 `MANIFEST`, generation directory and parent; write and sync `CURRENT.tmp`,
 rename over `CURRENT`, sync parent; then GC files outside the union of the new
@@ -495,8 +509,10 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   Per-decode dictionary CRCs added noticeable write/read CPU on bytes already
   validated like run structure.
 - **Bounded buffering and non-bottom Bloom filters.** Raw prefixes are re-cut
-  using real encoder observations; bottom-level filters would cost the most
-  RAM where lookups usually hit.
+  using real encoder observations; bottom-level key filters would cost the most
+  RAM where lookups usually hit. Partition filters cost bits per partition key,
+  not per key, so they cover the bottom level too, where an entity scan would
+  otherwise decode a block of the run spanning an absent entity.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations
   (4 flushes for the first generation while deeper levels are empty) reduces

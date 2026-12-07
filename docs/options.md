@@ -167,9 +167,11 @@ whose two bounds share one; a `WriteBatch` whose keys share one locks one
 partition. Set it when the application scans or batches by a key group; see
 [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
 
-The rule is not stored. Reopening a directory with another rule changes only
-where new memtable writes land: runs hold no partitions, so nothing stored
-moves and every read sees the same data.
+Reopening a directory with another rule changes where new memtable writes
+land: runs hold no partitions, so nothing stored moves and every read sees the
+same data. Each run's partition filter records the rule that built it; under
+another rule, or after any reopen with `Custom`, scans do not use it until the
+run is rewritten by compaction.
 
 ### Partition count
 

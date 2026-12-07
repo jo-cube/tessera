@@ -168,7 +168,9 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   small item scans, a scan on a whole-key-hashed keyspace waits behind the
   writer longer than the scan itself takes, many times the cost of the same
   scan routed with `Until(b'/')`, and takes nearly half of the writer's
-  throughput where the routed scan takes about a tenth.
+  throughput where the routed scan takes about a tenth. Such a scan also skips
+  every run whose partition filter rules its partition key out, so scanning an
+  absent or small entity decodes no block of runs that do not hold it.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition and joins its combiner; one spanning partitions locks each in
   ascending order.
@@ -425,7 +427,7 @@ the last committed checkpoint.
 dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
-  runs/<32 hex digits>         immutable run image + Bloom words + CRC-32
+  runs/<32 hex digits>         immutable run image + filters + CRC-32
   dicts/<16 hex digits>        immutable trained dictionary + CRC-32
   ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, runs by level, metadata
 ```
