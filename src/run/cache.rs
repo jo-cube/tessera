@@ -137,6 +137,7 @@ pub(crate) struct BlockCache {
     shift: u32,
     /// The largest block admitted, in decoded bytes.
     max_entry: usize,
+    ledger: Arc<Ledger>,
 }
 
 /// One shard per cache line pair, so that shard locks do not share lines.
@@ -270,6 +271,7 @@ impl BlockCache {
             shift: 64 - shards.len().trailing_zeros(),
             shards,
             max_entry: capacity / ENTRY_SHARE,
+            ledger: Arc::clone(ledger),
             retired: Arc::default(),
             #[cfg(test)]
             drain_hook: Mutex::default(),
@@ -352,7 +354,7 @@ impl BlockCache {
         self.drain_retired();
         let key = (cache_id, block);
         let charge = entry_charge(bytes.len());
-        if charge > self.max_entry {
+        if charge > self.max_entry || !self.ledger.has_cache_room(charge) {
             return;
         }
         // Copied before locking; evicted blocks are freed after unlocking.

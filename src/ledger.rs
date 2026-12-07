@@ -301,6 +301,22 @@ impl Ledger {
         )
     }
 
+    /// Whether `bytes` more fit at or below the writer ceiling `W`, counting
+    /// the free pool reserve as free as writers do. Caches admit an entry
+    /// only then, so they never hold memory that writers need. Without a
+    /// limit this reads one atomic; with one, every account once.
+    pub(crate) fn has_cache_room(&self, bytes: usize) -> bool {
+        let ceiling = self.writer_ceiling.load(SeqCst);
+        if ceiling == usize::MAX {
+            return true;
+        }
+        let totals = self.totals();
+        let held = totals
+            .used()
+            .saturating_sub(totals.held(Account::PoolReserve));
+        held.saturating_add(bytes) <= ceiling
+    }
+
     /// Ceiling for optional dictionary training (`W - W / 10`), or `None`
     /// without a memory limit.
     pub(crate) fn training_ceiling(&self) -> Option<usize> {

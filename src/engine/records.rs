@@ -21,6 +21,7 @@ const MAX_MISSED_WORDS: usize = 1 << 20;
 pub(super) struct RecordCache {
     hasher: RandomState,
     shards: Box<[Shard]>,
+    ledger: Arc<Ledger>,
 }
 
 struct Shard {
@@ -95,6 +96,7 @@ impl RecordCache {
         Self {
             hasher: RandomState::new(),
             shards,
+            ledger: Arc::clone(ledger),
         }
     }
 
@@ -132,10 +134,15 @@ impl RecordCache {
 
     /// Records `value` as what stored key `key` reads in the directory with
     /// `generation`. An entry from a newer directory is kept, and a key not
-    /// cached enters on its second miss.
+    /// cached enters on its second miss. Nothing changes unless the ledger
+    /// has room for the entry below the writer ceiling; a stale entry left
+    /// then only misses.
     pub(super) fn insert(&self, key: &[u8], generation: u64, value: Option<&[u8]>) {
-        let (hash, shard) = self.shard(key);
         let charge = charge(key, value);
+        if !self.ledger.has_cache_room(charge) {
+            return;
+        }
+        let (hash, shard) = self.shard(key);
         let mut entries = shard.lock();
         let entries = &mut *entries;
         if charge > entries.capacity / 2 {
