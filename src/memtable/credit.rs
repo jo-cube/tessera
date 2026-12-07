@@ -42,11 +42,7 @@ impl Family {
         } else {
             used
         };
-        let released = bytes < self.charge.bytes();
         self.charge.resize(bytes);
-        if released {
-            self.charge.ledger().notify();
-        }
     }
 }
 

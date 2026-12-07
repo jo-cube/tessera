@@ -624,7 +624,8 @@ impl Charge {
         }
     }
 
-    /// Changes the bytes charged to `bytes`, without waking waiters.
+    /// Changes the bytes charged to `bytes`. A shrink wakes waiters, as a
+    /// drop does, so it may happen under any lock a drop may.
     pub(crate) fn resize(&mut self, bytes: usize) {
         if bytes == self.bytes {
             return;
@@ -632,10 +633,12 @@ impl Charge {
         if bytes > self.bytes {
             self.ledger
                 .grow(*self.account.get_mut(), bytes - self.bytes);
+            self.bytes = bytes;
         } else {
             self.ledger.sub(*self.account.get_mut(), self.bytes - bytes);
+            self.bytes = bytes;
+            self.ledger.notify();
         }
-        self.bytes = bytes;
     }
 }
 
@@ -825,5 +828,30 @@ mod tests {
             assert_eq!(seen, Ok(0), "a dropped charge must wake the waiter");
         });
         assert_eq!(ledger.used(), 0);
+    }
+
+    /// A thread waiting for memory wakes when a charge shrinks.
+    #[test]
+    fn a_shrunk_charge_wakes_a_waiter() {
+        let ledger = Ledger::new();
+        let mut charge = ledger.charge(Account::Cache, 4096);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiter = Arc::clone(&ledger);
+            scope.spawn(move || {
+                // Wakeups can be spurious; the caller rechecks.
+                while waiter.held(Account::Cache) > 1024 {
+                    waiter.wait(|l| l.held(Account::Cache) <= 1024, None, || ());
+                }
+                done_tx.send(waiter.held(Account::Cache)).unwrap();
+            });
+            crate::test_support::wait_until(|| ledger.waiting.load(SeqCst) > 0);
+            charge.resize(1024);
+            let seen = done_rx.recv_timeout(Duration::from_secs(5));
+            // Release a waiter the shrink did not wake, so the test fails
+            // instead of hanging at the end of the scope.
+            ledger.notify();
+            assert_eq!(seen, Ok(1024), "a shrunk charge must wake the waiter");
+        });
     }
 }

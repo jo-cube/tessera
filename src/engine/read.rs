@@ -327,13 +327,9 @@ struct IdleBuffers {
 
 impl IdleBuffers {
     fn resize(&mut self, bytes: usize) {
-        let old = self.charge.bytes();
-        if old != bytes {
+        if self.charge.bytes() != bytes {
             shared_writes::note(Scope::Global, 1);
             self.charge.resize(bytes);
-            if bytes < old {
-                self.charge.ledger().notify();
-            }
         }
     }
 
