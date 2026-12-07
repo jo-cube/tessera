@@ -349,6 +349,116 @@ fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
     });
 }
 
+/// A scan's snapshot needs only shared partition locks: after writes it takes
+/// no exclusive lock, it completes while other readers hold every partition,
+/// and concurrent snapshots of a partition share one view of it.
+#[test]
+fn scans_after_writes_take_shared_locks_and_share_views() {
+    const SCANNERS: usize = 3;
+    let engine = Engine::in_memory(Options {
+        partitions: Some(4),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine
+        .keyspace_with("items", PartitionKey::WholeKey)
+        .unwrap();
+    let picked = distinct_partition_keys(&ks, 4, |i| format!("k{i}").into_bytes());
+    let _flushing = engine.core.serialize_flush();
+    let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
+    let scan = |snapshot: &Snapshot| {
+        let mut reader = snapshot.reader();
+        let mut scan = reader.prefix(&ks, b"");
+        let mut rows = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            rows.push((k.to_vec(), v.to_vec()));
+        }
+        rows
+    };
+    let expected = |round: usize| {
+        let mut rows: Vec<_> = (picked.iter())
+            .map(|(_, key)| (key.clone(), format!("v{round}").into_bytes()))
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    for (_, key) in &picked {
+        ks.put(key, b"v0").unwrap();
+    }
+    let before = write_locks();
+    let mut reader = engine.reader();
+    let mut rows = Vec::new();
+    let mut live = reader.prefix(&ks, b"");
+    while let Some((k, v)) = live.next().unwrap() {
+        rows.push((k.to_vec(), v.to_vec()));
+    }
+    drop(live);
+    assert_eq!(rows, expected(0));
+    assert_eq!(
+        write_locks(),
+        before,
+        "a scan after writes locks exclusively"
+    );
+
+    for (_, key) in &picked {
+        ks.put(key, b"v1").unwrap();
+    }
+    let before = write_locks();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let start = Barrier::new(SCANNERS);
+    let engine = &engine;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _held: Vec<_> = (0..4).map(|p| engine.core.read_partition_at(p)).collect();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        for _ in 0..SCANNERS {
+            let done_tx = done_tx.clone();
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let snapshot = engine.snapshot();
+                let rows = scan(&snapshot);
+                done_tx.send((snapshot, rows)).unwrap();
+            });
+        }
+        // Every scanner finishes while every partition is read-locked.
+        let done: Vec<(Snapshot, _)> = (0..SCANNERS).map(|_| done_rx.recv().unwrap()).collect();
+        release_tx.send(()).unwrap();
+        assert_eq!(write_locks(), before);
+        let first = &done[0].0.view.tables;
+        assert_eq!(first.len(), 4);
+        for (snapshot, rows) in &done {
+            assert_eq!(rows, &expected(1));
+            let tables = &snapshot.view.tables;
+            assert!(first.iter().zip(tables).all(|(a, b)| Arc::ptr_eq(a, b)));
+        }
+
+        // A later write changes only the partition it touches.
+        ks.put(&picked[0].1, b"v2").unwrap();
+        let after = engine.snapshot();
+        let tables = &after.view.tables;
+        assert!(!Arc::ptr_eq(&first[0], &tables[0]));
+        assert!(
+            first[1..]
+                .iter()
+                .zip(&tables[1..])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(scan(&done[0].0), expected(1));
+        let mut rows = expected(1);
+        let changed = rows.iter_mut().find(|(k, _)| *k == picked[0].1).unwrap();
+        changed.1 = b"v2".to_vec();
+        assert_eq!(scan(&after), rows);
+    });
+}
+
 #[test]
 fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() {
     let engine = Engine::in_memory(Options {
