@@ -96,10 +96,10 @@ impl Workspace {
         self.table_filtered(keys, None, get);
     }
 
-    fn route_keys<K: AsRef<[u8]>>(&mut self, keys: &[K], rule: Option<PartitionKey>, count: usize) {
+    fn route_keys<K: AsRef<[u8]>>(&mut self, keys: &[K], rule: PartitionKey, count: usize) {
         self.partitions.clear();
         self.touched.clear();
-        if let Some(rule) = rule.filter(|_| count > 1) {
+        if count > 1 {
             self.partitions.reserve(keys.len());
             for key in keys {
                 let p = rule.partition_of(key.as_ref(), count);
@@ -275,7 +275,7 @@ impl Workspace {
         &mut self,
         keys: &[K],
         view: &View,
-        partition: Option<PartitionKey>,
+        partition: PartitionKey,
         prefix: KeyPrefix,
         runs: &RunDirectory,
     ) -> Result<(), ReadError> {
@@ -374,7 +374,6 @@ impl Core {
         &self,
         keyspace: u32,
         live: &std::sync::atomic::AtomicBool,
-        partition: Option<PartitionKey>,
         keys: &[K],
         cache_slot: &mut Option<Arc<ReaderCache>>,
         multi: &mut Workspace,
@@ -393,7 +392,7 @@ impl Core {
         let taken;
         {
             let prefix = KeyPrefix::new(keyspace);
-            multi.route_keys(keys, partition, self.partitions.len());
+            multi.route_keys(keys, self.partition_key, self.partitions.len());
             let filter = !multi.partitions.is_empty();
             let touched = std::mem::take(&mut multi.touched);
             let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];

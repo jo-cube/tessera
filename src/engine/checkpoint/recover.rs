@@ -1,7 +1,6 @@
 //! Opening and validating a committed checkpoint.
 
 use super::*;
-use crate::engine::SessionRule;
 use crate::engine::directory::RunDirectory;
 use crate::run::{MergeCursor, MergeWorkspace, ReadError};
 use std::sync::atomic::Ordering;
@@ -113,12 +112,7 @@ impl Loaded {
         let mut recovered = Vec::with_capacity(self.keyspaces.len());
         for keyspace in self.keyspaces {
             let name: Arc<str> = Arc::from(keyspace.name);
-            let mut space = KeyspaceState::new(
-                keyspace.id,
-                Arc::clone(&name),
-                options.level_ratio,
-                SessionRule::Unset,
-            );
+            let mut space = KeyspaceState::new(keyspace.id, Arc::clone(&name), options.level_ratio);
             let active_target = keyspace
                 .active_dictionary
                 .as_ref()

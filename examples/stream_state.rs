@@ -68,7 +68,6 @@ fn consume(
     polls: usize,
     checkpoint_every: usize,
 ) -> tessera::Result<usize> {
-    let rule = PartitionKey::Until(b'/');
     let mut next: Vec<u64> = (0..PARTITIONS)
         .map(|p| next_offset(offsets, p))
         .collect::<tessera::Result<_>>()?;
@@ -87,7 +86,7 @@ fn consume(
                 continue;
             }
             let window = *offset / WINDOW_SIZE;
-            let win_ks = engine.keyspace_with(&window_name(window), rule)?;
+            let win_ks = engine.keyspace(&window_name(window))?;
             let mut win_counts: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
             batch.clear();
             for o in *offset..end {
@@ -127,25 +126,28 @@ fn consume(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-stream-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let rule = PartitionKey::Until(b'/');
+    // Keys start with their stream partition (`p03/...`): route by it, so each
+    // poll's batch and its window reads lock one memtable partition.
+    let mut options = Options::default();
+    options.partition_key = PartitionKey::Until(b'/');
 
     // 1. Run 7 polls with a checkpoint at poll 5: window 0 closes and is
     // checkpointed; polls 6–7 are uncommitted when the process exits.
-    let engine = Engine::open(&dir, Options::default())?;
-    let state = engine.keyspace_with("state", rule)?;
-    let offsets = engine.keyspace_with("offsets", rule)?;
+    let engine = Engine::open(&dir, options)?;
+    let state = engine.keyspace("state")?;
+    let offsets = engine.keyspace("offsets")?;
     assert_eq!(consume(&engine, &state, &offsets, 7, 5)?, 7);
     engine.close()?;
 
-    // 2. Reopen after the crash: verify keyspaces, re-apply PartitionKey first,
+    // 2. Reopen after the crash: verify keyspaces,
     // confirm offsets rolled back to 500 and win-0 stays dropped, then resume.
-    let engine = Engine::open(&dir, Options::default())?;
+    let engine = Engine::open(&dir, options)?;
     let names = engine.keyspaces();
     assert!(names.contains(&"state".to_string()));
     assert!(names.contains(&"offsets".to_string()));
     assert!(!names.contains(&window_name(0)));
-    let state = engine.keyspace_with("state", rule)?;
-    let offsets = engine.keyspace_with("offsets", rule)?;
+    let state = engine.keyspace("state")?;
+    let offsets = engine.keyspace("offsets")?;
     for p in 0..PARTITIONS {
         assert_eq!(next_offset(&offsets, p)?, 500);
     }
@@ -156,8 +158,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Reopen and verify final state and the final open window against a
     // clean reference pass over the whole log.
-    let engine = Engine::open(&dir, Options::default())?;
-    let state = engine.keyspace_with("state", rule)?;
+    let engine = Engine::open(&dir, options)?;
+    let state = engine.keyspace("state")?;
     let last_win = engine
         .existing_keyspace(&window_name(LOG_LEN / WINDOW_SIZE - 1))?
         .expect("final window exists");

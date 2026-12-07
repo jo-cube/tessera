@@ -26,7 +26,7 @@ use std::time::Instant;
 use tessera::diagnostics::{
     self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics, SegmentSample,
 };
-use tessera::{Compression, Engine, Keyspace, Options, PartitionKey, WriteBatch};
+use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
 pub(crate) mod c2;
 mod cache_trace;
@@ -1251,9 +1251,7 @@ fn shared_writes() {
     let mut options = Options::default();
     options.record_cache_size = 1 << 20;
     let engine = Engine::in_memory(options).unwrap();
-    let ks = engine
-        .keyspace_with("rows", PartitionKey::WholeKey)
-        .unwrap();
+    let ks = engine.keyspace("rows").unwrap();
     for i in 0..OPS {
         ks.put(&i.to_be_bytes(), b"stored").unwrap();
     }

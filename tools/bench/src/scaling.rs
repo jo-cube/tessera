@@ -689,9 +689,7 @@ pub fn scan_write(data: &Data, out: &Out) {
     for threads in [1usize, 4] {
         let case = format!("scan_write_{threads}t");
         let engine = tessera::Engine::in_memory(Store::tessera_options()).unwrap();
-        let ks = engine
-            .keyspace_with("bench", tessera::PartitionKey::WholeKey)
-            .unwrap();
+        let ks = engine.keyspace("bench").unwrap();
         let store = Store::T(engine, ks);
         let mut b = store.batch();
         for chunk in records.chunks(256) {

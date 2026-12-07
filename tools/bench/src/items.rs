@@ -142,14 +142,16 @@ pub fn run(engine: &str, out: &Out) {
     let dir = format!("{}/items-{engine}", crate::MOUNT);
     let store = match engine {
         "tessera" => {
-            let e = tessera::Engine::in_memory(Store::tessera_options()).unwrap();
             let key = match rule.as_str() {
                 "hashed" => tessera::PartitionKey::WholeKey,
                 "until" => tessera::PartitionKey::Until(b'/'),
                 other => panic!("TESSERA_BENCH_ITEM_RULE=hashed|until, not {other}"),
             };
             out.emit(case, "rule", &rule);
-            let ks = e.keyspace_with("bench", key).unwrap();
+            let mut options = Store::tessera_options();
+            options.partition_key = key;
+            let e = tessera::Engine::in_memory(options).unwrap();
+            let ks = e.keyspace("bench").unwrap();
             Store::T(e, ks)
         }
         "r-small" => Store::rocks(&dir, 128 << 20),

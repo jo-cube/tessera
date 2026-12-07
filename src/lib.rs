@@ -53,8 +53,9 @@
 //! [`Engine::in_memory`] has no directory. `Engine`, [`Keyspace`] and
 //! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
 //! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
-//! and releases `LOCK` without writing. Open partitioned keyspaces with
-//! [`Engine::keyspace_with`] and [`PartitionKey`] to scale concurrent writers.
+//! and releases `LOCK` without writing. Writes spread across memtable
+//! partitions by [`Options::partition_key`]; if the application scans or
+//! batches by an entity prefix, set it to split there.
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!

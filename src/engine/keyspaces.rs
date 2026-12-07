@@ -10,68 +10,59 @@
 
 use super::*;
 
-/// How a keyspace extracts the bytes that route keys across memtable
-/// partitions, passed to [`Engine::keyspace_with`].
+/// Which bytes of a key route it to a memtable partition: the engine-wide
+/// rule set by [`Options::partition_key`].
 ///
-/// The engine hashes only the extracted slice, never the keyspace name or ID,
-/// so keys sharing a partition key co-locate in one partition across keyspaces
-/// and single-entity [`WriteBatch`] writes lock only that partition. Keys too
-/// short for the rule (or where [`Custom`](Self::Custom) returns `None` or a
-/// length past the key) route to partition 0, as do unpartitioned keyspaces.
+/// The engine hashes the routing bytes, never the keyspace name or ID, so
+/// keys sharing them land in one partition across all keyspaces. A key the
+/// rule does not fit (shorter than [`Prefix`](Self::Prefix), without the
+/// [`Until`](Self::Until) byte, or where [`Custom`](Self::Custom) returns
+/// `None` or a length past the key) is routed by its whole key instead.
 ///
-/// # Scans
+/// The rule decides what one partition can serve alone:
 ///
-/// - Unpartitioned keyspaces ([`Engine::keyspace`]) keep every scan on
-///   partition 0.
-/// - [`Reader::prefix`] stays on one partition whenever the scan prefix itself
-///   contains a complete partition key (for [`Prefix`](Self::Prefix),
-///   [`Until`](Self::Until), or a prefix-stable [`Custom`](Self::Custom)
-///   function).
-/// - Shorter prefixes, [`WholeKey`](Self::WholeKey), and [`Reader::range`]
-///   read across all partitions.
+/// - A [`WriteBatch`] whose keys share routing bytes locks one partition.
+/// - [`Reader::prefix`] reads one partition when its prefix contains a
+///   complete partition key, and [`Reader::range`] when the longest common
+///   prefix of its two bounds does. Other scans, and every scan under
+///   [`WholeKey`](Self::WholeKey), read all partitions.
 ///
 /// # Examples
 ///
 /// ```
 /// use tessera::{Engine, Options, PartitionKey};
 ///
-/// let engine = Engine::in_memory(Options::default())?;
+/// // Keys look like `user42/orders/17`: route by the part before `/`.
+/// let mut options = Options::default();
+/// options.partition_key = PartitionKey::Until(b'/');
+/// let engine = Engine::in_memory(options)?;
+/// let orders = engine.keyspace("orders")?;
+/// orders.put(b"user42/orders/17", b"open")?;
+/// // No `/`: routed by the whole key.
+/// orders.put(b"version", b"1")?;
 ///
-/// // Default: unpartitioned, all keys and scans stay on partition 0.
-/// let meta = engine.keyspace("meta")?;
-/// meta.put(b"version", b"1")?;
-///
-/// // Delimited key: `user42:orders:17` routes by `user42`.
-/// // Prefix scans for `user42:` stay on one partition.
-/// let orders = engine.keyspace_with("orders", PartitionKey::Until(b':'))?;
-/// orders.put(b"user42:orders:17", b"open")?;
-///
-/// // Fixed 8-byte group ID: prefix scans of at least 8 bytes stay on one partition.
-/// let events = engine.keyspace_with("events", PartitionKey::Prefix(8))?;
-/// let mut key = [0u8; 12];
-/// key[..8].copy_from_slice(&42u64.to_be_bytes());
-/// key[8..].copy_from_slice(&1u32.to_be_bytes());
-/// events.put(&key, b"payload")?;
+/// // A scan of `user42/` reads one partition.
+/// let mut reader = engine.reader();
+/// let mut scan = reader.prefix(&orders, b"user42/");
+/// assert_eq!(scan.next()?.map(|(key, _)| key.to_vec()), Some(b"user42/orders/17".to_vec()));
 /// # Ok::<(), tessera::Error>(())
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum PartitionKey {
+    /// The whole key (the default). Point writes and lookups spread across
+    /// partitions; prefix and range scans read all partitions.
+    #[default]
+    WholeKey,
     /// The first `n` bytes of the key.
     Prefix(usize),
     /// The bytes before the first occurrence of this delimiter byte.
     Until(u8),
-    /// The whole key. Point writes and lookups spread across partitions;
-    /// prefix and range scans merge all partitions.
-    WholeKey,
-    /// A pure function of the key returning the partition key's prefix length
-    /// (the engine hashes the key's first `n` bytes), or `None` if the key is
-    /// too short. Return the same length for any prefix containing a complete
-    /// partition key so [`Reader::prefix`] stays on one partition.
+    /// A pure function of the key returning the length of its partition key
+    /// (the engine hashes the key's first `n` bytes), or `None` if the key has
+    /// none. If it returns `n` for a scan prefix, it must return `n` for every
+    /// key starting with that prefix, or scans may miss keys.
     ///
     /// Rules compare equal by function identity ([`std::ptr::fn_addr_eq`]).
-    /// Pass the same non-generic function each time a keyspace is opened in a
-    /// session; a different function is refused with
-    /// [`ErrorKind::InvalidInput`].
     Custom(fn(&[u8]) -> Option<usize>),
 }
 
@@ -89,56 +80,36 @@ impl PartialEq for PartitionKey {
 impl Eq for PartitionKey {}
 
 impl PartitionKey {
-    fn slice<'a>(&self, bytes: &'a [u8], prefix_scan: bool) -> Option<&'a [u8]> {
-        match *self {
+    /// The routing bytes the rule finds in `bytes`, or `None` if it finds none.
+    fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
+        match self {
+            Self::WholeKey => None,
             Self::Prefix(n) => bytes.get(..n),
             Self::Until(delim) => bytes.iter().position(|&b| b == delim).map(|i| &bytes[..i]),
-            Self::WholeKey => (!prefix_scan).then_some(bytes),
             Self::Custom(f) => f(bytes).and_then(|n| bytes.get(..n)),
         }
     }
 
-    pub(super) fn partition_of(&self, key: &[u8], count: usize) -> usize {
+    /// The partition of `key` among `count`: its routing bytes hashed, or the
+    /// whole key hashed when the rule finds none.
+    pub(super) fn partition_of(self, key: &[u8], count: usize) -> usize {
         if count <= 1 {
             return 0;
         }
-        self.slice(key, false)
-            .map_or(0, |s| (crate::run::key_hash(s) as usize) % count)
+        let routed = self.slice(key).unwrap_or(key);
+        (crate::run::key_hash(routed) as usize) % count
     }
 
-    pub(super) fn prefix_partition(&self, prefix: &[u8], count: usize) -> Option<usize> {
+    /// The one partition holding every key that starts with `prefix`, or
+    /// `None` if they may lie in any. A key the rule does not fit cannot start
+    /// with a prefix it fits, so whole-key routing never hides one.
+    pub(super) fn scan_partition(self, prefix: Option<&[u8]>, count: usize) -> Option<usize> {
         if count <= 1 {
             return Some(0);
         }
-        self.slice(prefix, true)
+        prefix
+            .and_then(|prefix| self.slice(prefix))
             .map(|s| (crate::run::key_hash(s) as usize) % count)
-    }
-}
-
-/// A keyspace's partition rule for the current open session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SessionRule {
-    Unset,
-    Plain,
-    Key(PartitionKey),
-}
-
-impl SessionRule {
-    pub(super) fn partition_key(self) -> Option<PartitionKey> {
-        match self {
-            Self::Key(key) => Some(key),
-            Self::Unset | Self::Plain => None,
-        }
-    }
-
-    /// Resolves `requested` against this fixed rule, or `None` if still `Unset`.
-    pub(super) fn match_existing(self, requested: Option<PartitionKey>) -> Option<Result<(), ()>> {
-        match (self, requested) {
-            (Self::Unset, _) => None,
-            (Self::Plain | Self::Key(_), None) => Some(Ok(())),
-            (Self::Key(existing), Some(rule)) if existing == rule => Some(Ok(())),
-            (_, Some(_)) => Some(Err(())),
-        }
     }
 }
 
@@ -192,8 +163,6 @@ pub(super) struct KeyspaceState {
     pub(super) dictionaries: Arc<crate::run::DictionaryContext>,
     pub(super) name: Arc<str>,
     pub(super) prefix: KeyPrefix,
-    /// Partition rule fixed for this session (not persisted).
-    pub(super) rule: SessionRule,
     /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Shared so that a compaction can read its inputs without the lock while
@@ -222,12 +191,11 @@ impl KeyspaceState {
             .sum()
     }
 
-    pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize, rule: SessionRule) -> Self {
+    pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize) -> Self {
         Self {
             dictionaries: Arc::default(),
             name,
             prefix: KeyPrefix::new(id),
-            rule,
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             runs: super::live::LiveRuns::default(),
             directory: Arc::new(RunDirectory::empty()),
@@ -279,7 +247,6 @@ impl SharedState {
         &mut self,
         name: &str,
         level_ratio: usize,
-        rule: SessionRule,
         dir_version: &AtomicU64,
     ) -> Result<u32, UpdateError> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
@@ -290,7 +257,7 @@ impl SharedState {
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
-            .insert(id, KeyspaceState::new(id, name, level_ratio, rule));
+            .insert(id, KeyspaceState::new(id, name, level_ratio));
         self.refresh_directories(dir_version);
         Ok(id)
     }

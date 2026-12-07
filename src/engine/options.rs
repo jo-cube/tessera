@@ -57,6 +57,12 @@ pub struct Options {
     /// waiting for memory evict entries first. Worth it when threads read
     /// keys stored near each other; see the [guide](crate#caches).
     pub block_cache_size: usize,
+    /// Which bytes of a key pick its memtable partition, in every keyspace
+    /// (default [`PartitionKey::WholeKey`]). Set it to split where the
+    /// application groups keys, for example [`PartitionKey::Until`]`(b'/')`
+    /// for `entity/...` keys, when it scans or batches by that group; see
+    /// `docs/options.md`.
+    pub partition_key: PartitionKey,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -84,6 +90,7 @@ impl Default for Options {
             block_size: TARGET_BLOCK_COMPRESSED,
             record_cache_size: 0,
             block_cache_size: 0,
+            partition_key: PartitionKey::WholeKey,
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]

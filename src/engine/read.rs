@@ -666,7 +666,6 @@ impl<'a> Reader<'a> {
                     .multi_get(
                         keyspace.id(),
                         keyspace.live(),
-                        keyspace.partition(),
                         &resolved.keys,
                         dir_cache,
                         multi,
@@ -681,7 +680,7 @@ impl<'a> Reader<'a> {
                         multi.lookup_view(
                             &resolved.keys,
                             &snapshot.view,
-                            keyspace.partition(),
+                            keyspace.partition_key(),
                             KeyPrefix::new(keyspace.id()),
                             runs,
                         )?;

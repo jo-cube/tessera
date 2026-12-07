@@ -157,12 +157,8 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     })
     .unwrap();
     let spaces = [
-        engine
-            .keyspace_with("left", PartitionKey::WholeKey)
-            .unwrap(),
-        engine
-            .keyspace_with("right", PartitionKey::WholeKey)
-            .unwrap(),
+        engine.keyspace("left").unwrap(),
+        engine.keyspace("right").unwrap(),
     ];
     let mut keys = [Vec::new(), Vec::new()];
     for n in 0..2000u32 {

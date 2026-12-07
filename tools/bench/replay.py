@@ -13,9 +13,9 @@ import tempfile
 import time
 
 
-def run(binary, raw, header, out, label, threads, limit, scale, rules, oracle, timeout):
-    specs = [f"{name}={rules.get(name, 'whole')}" for name in header["keyspaces"]]
-    command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), *specs]
+def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout):
+    command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), rule,
+               *header["keyspaces"]]
     began = time.time()
     status = "ok"
     with (out / f"{label}.csv").open("w") as log:
@@ -36,7 +36,7 @@ def run(binary, raw, header, out, label, threads, limit, scale, rules, oracle, t
         status = "refused"
     if oracle and status == "ok" and metrics.get("oracle_pass") != 1:
         status = "oracle_missing"
-    result = dict(label=label, threads=threads, memory_limit=limit, rules=specs,
+    result = dict(label=label, threads=threads, memory_limit=limit, rule=rule,
                   scale=scale, oracle=oracle, start=began, end=time.time(),
                   status=status, metrics=metrics)
     (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--memory", default="off,tight")
     parser.add_argument("--partition", default="plain,partitioned")
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--rules", type=Path, help="JSON: workload -> keyspace -> whole/prefix:N/until:BYTE")
+    parser.add_argument("--rules", type=Path, help="JSON: workload -> whole/prefix:N/until:BYTE")
     parser.add_argument("--oracle", action="store_true")
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--delete-probe", action="store_true")
@@ -114,11 +114,10 @@ def main():
             (target / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
             limits = {}
             for partition in partitions:
-                rules = ({name: "plain" for name in header["keyspaces"]} if partition == "plain"
-                         else rule_map.get(header["workload"], {}))
+                rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
                 if "tight" in memories:
                     calibration = run(binary, raw, header, target, f"calibrate-{partition}",
-                                      1, 0, scale, rules, args.oracle, args.timeout)
+                                      1, 0, scale, rule, args.oracle, args.timeout)
                     if calibration["status"] != "ok":
                         raise RuntimeError("unlimited calibration failed")
                     stored = int(calibration["metrics"]["stored"])
@@ -129,12 +128,11 @@ def main():
             for rep in range(args.reps):
                 order = cells if rep % 2 == 0 else list(reversed(cells))
                 for partition, thread, memory in order:
-                    rules = ({name: "plain" for name in header["keyspaces"]} if partition == "plain"
-                             else rule_map.get(header["workload"], {}))
+                    rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
                     label = f"r{rep + 1}-{partition}-t{thread}-{memory}"
                     result = run(binary, raw, header, target, label, thread,
                                  0 if memory == "off" else limits[partition], scale,
-                                 rules, args.oracle, args.timeout)
+                                 rule, args.oracle, args.timeout)
                     failures += result["status"] != "ok"
                     with (out / "results.csv").open("a", newline="") as f:
                         writer = csv.writer(f)

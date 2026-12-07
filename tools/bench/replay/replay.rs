@@ -111,7 +111,7 @@ pub fn run() {
         delete_probe();
         return;
     }
-    // Prepared raw path, writers, limit bytes (0=off), scale, oracle, name=rule...
+    // Prepared raw path, writers, limit bytes (0=off), scale, oracle, rule, names...
     let data = std::fs::read(&args[1]).unwrap();
     let threads: usize = args[2].parse().unwrap();
     assert!(threads > 0);
@@ -124,10 +124,13 @@ pub fn run() {
         .parse()
         .unwrap();
     assert!(cycles > 0);
-    let specs: Vec<_> = args[6..]
-        .iter()
-        .map(|s| s.split_once('=').unwrap())
-        .collect();
+    let rule = match args[6].as_str() {
+        "whole" => PartitionKey::WholeKey,
+        r if r.starts_with("prefix:") => PartitionKey::Prefix(r[7..].parse().unwrap()),
+        r if r.starts_with("until:") => PartitionKey::Until(r[6..].parse().unwrap()),
+        _ => panic!("unknown partition rule"),
+    };
+    let specs = &args[7..];
     let (queues, oracle) = load(&data, specs.len(), threads, scale, check);
     let mut hists: Vec<_> = (0..threads)
         .map(|_| Histogram::<u64>::new_with_bounds(1, 3_600_000_000_000, 3).unwrap())
@@ -137,6 +140,7 @@ pub fn run() {
     let base_heap = super::memory::live();
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
+    options.partition_key = rule;
     if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
         options.background_threads = threads.parse().expect("integer builder count");
     }
@@ -148,16 +152,7 @@ pub fn run() {
     let engine = Engine::in_memory(options).unwrap();
     let spaces: Vec<_> = specs
         .iter()
-        .map(|(name, rule)| {
-            let rule = match *rule {
-                "plain" => return engine.keyspace(name).unwrap(),
-                "whole" => PartitionKey::WholeKey,
-                r if r.starts_with("prefix:") => PartitionKey::Prefix(r[7..].parse().unwrap()),
-                r if r.starts_with("until:") => PartitionKey::Until(r[6..].parse().unwrap()),
-                _ => panic!("unknown partition rule"),
-            };
-            engine.keyspace_with(name, rule).unwrap()
-        })
+        .map(|name| engine.keyspace(name).unwrap())
         .collect();
     let before = diagnostics::maintenance(&engine);
     let compacted_before = engine.background_status().unwrap().input_bytes;

@@ -921,9 +921,11 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// One partition, so every key meets the one combiner these tests watch.
     fn manual() -> Options {
         Options {
             background_compaction: None,
+            partitions: Some(1),
             ..Options::default()
         }
     }
@@ -1006,6 +1008,7 @@ mod tests {
         // two batches fit in `active` and the 6-writer group rotates mid-group,
         // pausing on `wait_for_flush` while the flush worker holds `frozen[0]`.
         let engine = Engine::in_memory(Options {
+            partitions: Some(1),
             memtable_size: 2048,
             max_frozen_memtables: 1,
             ..manual()
@@ -1284,6 +1287,7 @@ mod tests {
     #[test]
     fn group_hitting_memtable_full_mid_group_rotates_and_loses_nothing() {
         let engine = Engine::in_memory(Options {
+            partitions: Some(1),
             memtable_size: 16 << 10,
             ..Options::default()
         })
@@ -1474,7 +1478,7 @@ mod tests {
 
         // Concurrent Engine::close during an active combined group waits for
         // the in-flight group to finish, closes cleanly and rejects new writes.
-        let engine = Engine::in_memory(Options::default()).unwrap();
+        let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         let (entered_rx, release_tx) = pause_leader(&engine.core);
         let direct = engine.core.partition().combiner.try_enter_direct().unwrap();
@@ -1529,6 +1533,7 @@ mod tests {
         // Sequence exhaustion panics the leader inside the state lock while
         // applying the second request in a three-writer group.
         let engine = Engine::in_memory(Options {
+            partitions: Some(1),
             last_seq: u64::MAX - 1,
             ..manual()
         })
@@ -1605,6 +1610,7 @@ mod tests {
     #[test]
     fn byte_cap_break_in_drain_shards_hands_off_without_stranding() {
         let engine = Engine::in_memory(Options {
+            partitions: Some(1),
             memtable_size: 4 << 20,
             ..manual()
         })

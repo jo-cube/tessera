@@ -714,10 +714,12 @@ mod tests {
 
     #[test]
     fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
+        // One partition: one partition's unused credit, and its pinned bytes.
         let core = Core::new(&Options {
             memtable_size: 1 << 20,
             target_run_len: 8 << 10,
             compression: Compression::Uncompressed,
+            partitions: Some(1),
             ..Options::default()
         });
         let ledger = Arc::clone(core.chunks.ledger());
@@ -924,9 +926,7 @@ mod tests {
             ..Options::default()
         })
         .unwrap();
-        let ks = engine
-            .keyspace_with("bounded", PartitionKey::WholeKey)
-            .unwrap();
+        let ks = engine.keyspace("bounded").unwrap();
         // Pre-warm both partitions so each already holds a checked-out 1 MiB
         // chunk (no fresh chunk checkout from an empty reserve during the race).
         for i in 0..32u32 {

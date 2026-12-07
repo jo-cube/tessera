@@ -136,7 +136,7 @@ use crate::run::{
 
 use directory::RunDirectory;
 pub use keyspaces::PartitionKey;
-use keyspaces::{Directories, KeyPrefix, KeyspaceState, MAX_PREFIX_LEN, SessionRule};
+use keyspaces::{Directories, KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
 use levels::{Dest, Fit, Levels, Plan};
 
 type SharedRun = Arc<Published>;
@@ -632,6 +632,8 @@ struct Core {
     /// Builds the tasks of flushes and compactions; see [`builders`].
     builders: Arc<builders::Pool>,
     level_ratio: usize,
+    /// Routes keys to partitions; see [`Options::partition_key`].
+    partition_key: PartitionKey,
     /// Held by a checkpoint, so that checkpoints run one at a time.
     checkpointing: Mutex<()>,
     memtable_budget: usize,
@@ -826,6 +828,7 @@ impl Core {
             background_threads: options.background_threads,
             builders: Arc::default(),
             level_ratio: options.level_ratio,
+            partition_key: options.partition_key,
             checkpointing: Mutex::new(()),
             memtable_budget: options.memtable_size,
             cohorts: cohorts::CohortQueue::new(max_frozen_memtables),
@@ -902,6 +905,17 @@ impl Core {
 
     fn partition_at(&self, slot: usize) -> &Partition {
         &self.partitions[slot]
+    }
+
+    /// The partition `key` routes to.
+    fn partition_of(&self, key: &[u8]) -> usize {
+        self.partition_key.partition_of(key, self.partitions.len())
+    }
+
+    /// The one partition a scan of `prefix` reads, or `None` for all.
+    fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
+        self.partition_key
+            .scan_partition(prefix, self.partitions.len())
     }
 
     #[cfg(test)]
@@ -1124,13 +1138,13 @@ impl Core {
     #[cfg(test)]
     fn put(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
         let (id, live) = self.test_keyspace();
-        self.update(0, id, &live, key, Value::Bytes(value))
+        self.update(self.partition_of(key), id, &live, key, Value::Bytes(value))
     }
 
     #[cfg(test)]
     fn delete(&self, key: &[u8]) -> Result<u64, UpdateError> {
         let (id, live) = self.test_keyspace();
-        self.update(0, id, &live, key, Value::Tombstone)
+        self.update(self.partition_of(key), id, &live, key, Value::Tombstone)
     }
 
     /// Keyspace "test"'s ID and live flag, creating it if needed.
@@ -1140,12 +1154,7 @@ impl Core {
         let id = match shared.names.get("test") {
             Some(&id) => id,
             None => shared
-                .create_keyspace(
-                    "test",
-                    self.level_ratio,
-                    SessionRule::Plain,
-                    &self.gates.dir_version,
-                )
+                .create_keyspace("test", self.level_ratio, &self.gates.dir_version)
                 .unwrap(),
         };
         (id, Arc::clone(&shared.keyspaces[&id].live))
@@ -1489,8 +1498,8 @@ impl Core {
         }))
     }
 
-    /// A consistent view of a single partition `p`, for single-partition prefix
-    /// and unpartitioned scans.
+    /// A consistent view of a single partition `p`, for scans that one
+    /// partition serves alone.
     fn snapshot_partition(&self, p: usize) -> View {
         self.snapshot_range(p..p + 1, false)
     }
@@ -2470,9 +2479,11 @@ mod tests {
 
     /// The defaults without the background worker: these tests flush and
     /// compact by hand and count what each step leaves.
+    /// One partition, so every key meets the partition these tests lock.
     fn manual() -> Options {
         Options {
             background_compaction: None,
+            partitions: Some(1),
             ..Options::default()
         }
     }

@@ -1116,9 +1116,7 @@ mod tests {
     #[test]
     fn partition_spanning_writes_wait_only_for_batch_keys() {
         let engine = gate_engine(2);
-        let ks = engine
-            .keyspace_with("spread", PartitionKey::WholeKey)
-            .unwrap();
+        let ks = engine.keyspace("spread").unwrap();
         let mut by_partition = [Vec::new(), Vec::new()];
         for n in 0..64u8 {
             let key = vec![b'k', n];

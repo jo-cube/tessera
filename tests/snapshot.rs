@@ -302,8 +302,10 @@ fn frequent_snapshots_freeze_and_flush_nothing() {
 fn pinned_history_is_charged_to_the_budget_until_the_snapshot_is_dropped() {
     // Leave room for the snapshot's copied partial arena chunk before rotation.
     const BUDGET: usize = 80 << 10;
+    // One partition, so the charge is exact rather than rolled up per partition.
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
+        partitions: Some(1),
         ..manual()
     })
     .unwrap();

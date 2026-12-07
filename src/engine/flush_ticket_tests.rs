@@ -65,7 +65,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
     .unwrap();
     let spaces: Vec<_> = ["left", "right"]
         .into_iter()
-        .map(|name| engine.keyspace_with(name, PartitionKey::WholeKey).unwrap())
+        .map(|name| engine.keyspace(name).unwrap())
         .collect();
     let mut keys = [Vec::new(), Vec::new()];
     for n in 0..1000u32 {
@@ -242,8 +242,8 @@ fn accepted_mass_counts_batches_before_absorption_and_excludes_rejections() {
             ..Options::default()
         })
         .unwrap();
-        let a = engine.keyspace_with("a", PartitionKey::WholeKey).unwrap();
-        let b = engine.keyspace_with("b", PartitionKey::WholeKey).unwrap();
+        let a = engine.keyspace("a").unwrap();
+        let b = engine.keyspace("b").unwrap();
         let mut batch = WriteBatch::new();
         let mut expected = BTreeMap::<u32, usize>::new();
         for n in 0..16u32 {
@@ -415,9 +415,7 @@ fn ingestion_drains_cohorts_outside_its_partitions() {
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("image", PartitionKey::WholeKey)
-        .unwrap();
+    let ks = engine.keyspace("image").unwrap();
     let key = |p| {
         (0..1000u32)
             .map(u32::to_be_bytes)
@@ -502,9 +500,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                 ..Options::default()
             })
             .unwrap();
-            let ks = engine
-                .keyspace_with("image", PartitionKey::WholeKey)
-                .unwrap();
+            let ks = engine.keyspace("image").unwrap();
             let (ready_tx, ready_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let release_rx = Mutex::new(release_rx);

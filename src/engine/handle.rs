@@ -260,94 +260,28 @@ impl Engine {
     /// creating the keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace(&self, name: &str) -> Result<Keyspace> {
-        Ok(self.open_keyspace(name, None, true)?.unwrap())
+        Ok(self.open_keyspace(name, true)?.unwrap())
     }
 
-    /// Returns the keyspace `name`, creating it if it does not exist, and
-    /// routes its memtable writes and reads with `key`. Names follow the rules
-    /// of [`Engine::keyspace`].
-    ///
-    /// A keyspace's partition rule is fixed for the current open session on
-    /// its first handle ([`Engine::keyspace`], `keyspace_with`, or
-    /// [`Engine::existing_keyspace`]) and is not stored in checkpoints. A later
-    /// `keyspace_with` call with a different rule fails with
-    /// [`ErrorKind::InvalidInput`]; calling [`Engine::keyspace`] or
-    /// [`Engine::existing_keyspace`] reuses the fixed rule. Reopening from a
-    /// checkpoint starts a new session where a different rule may be chosen.
-    ///
-    /// ```
-    /// use tessera::{Engine, ErrorKind, Options, PartitionKey};
-    ///
-    /// let engine = Engine::in_memory(Options::default())?;
-    /// let orders = engine.keyspace_with("orders", PartitionKey::Until(b':'))?;
-    /// orders.put(b"user42:orders:17", b"open")?;
-    ///
-    /// // Plain handles reuse the session's rule; a conflicting rule fails.
-    /// let same = engine.keyspace("orders")?;
-    /// assert_eq!(same.get(b"user42:orders:17")?.as_deref(), Some(&b"open"[..]));
-    /// assert_eq!(
-    ///     engine.keyspace_with("orders", PartitionKey::WholeKey).unwrap_err().kind(),
-    ///     ErrorKind::InvalidInput,
-    /// );
-    /// # Ok::<(), tessera::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    /// [`ErrorKind::InvalidInput`] for an invalid name, when creating the
-    /// keyspace would exceed the limit, or when `name` already has a different
-    /// partition rule in this session; [`ErrorKind::Stopped`] after
-    /// [`Engine::close`].
-    pub fn keyspace_with(&self, name: &str, key: PartitionKey) -> Result<Keyspace> {
-        Ok(self.open_keyspace(name, Some(key), true)?.unwrap())
-    }
-
-    fn open_keyspace(
-        &self,
-        name: &str,
-        requested: Option<PartitionKey>,
-        create: bool,
-    ) -> Result<Option<Keyspace>> {
+    fn open_keyspace(&self, name: &str, create: bool) -> Result<Option<Keyspace>> {
         let _open = self.shared.enter()?;
         if !valid_name(name) {
             return Err(invalid_name(name));
         }
-        let fast = {
+        {
             let state = self.core.read_shared();
             match state.names.get(name) {
-                None if !create => Some(Ok(None)),
-                None => None,
-                Some(&id) => {
-                    let space = &state.keyspaces[&id];
-                    space.rule.match_existing(requested).map(|ok| {
-                        ok.map(|()| Some(self.handle(id, space)))
-                            .map_err(|()| conflicting_partition_key(name))
-                    })
-                }
+                None if !create => return Ok(None),
+                None => {}
+                Some(&id) => return Ok(Some(self.handle(id, &state.keyspaces[&id]))),
             }
-        };
-        if let Some(res) = fast {
-            return res;
         }
         let mut state = self.core.write_shared();
-        let rule = requested.map_or(SessionRule::Plain, SessionRule::Key);
         if let Some(&id) = state.names.get(name) {
-            let space = state.space_mut(id);
-            match space.rule.match_existing(requested) {
-                None => space.rule = rule,
-                Some(Ok(())) => {}
-                Some(Err(())) => return Err(conflicting_partition_key(name)),
-            }
-            return Ok(Some(self.handle(id, space)));
+            return Ok(Some(self.handle(id, &state.keyspaces[&id])));
         }
-        if !create {
-            return Ok(None);
-        }
-        let id = state.create_keyspace(
-            name,
-            self.core.level_ratio,
-            rule,
-            &self.core.gates.dir_version,
-        )?;
+        let id =
+            state.create_keyspace(name, self.core.level_ratio, &self.core.gates.dir_version)?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
@@ -369,7 +303,7 @@ impl Engine {
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     pub fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>> {
-        self.open_keyspace(name, None, false)
+        self.open_keyspace(name, false)
     }
 
     fn handle(&self, id: u32, space: &KeyspaceState) -> Keyspace {
@@ -378,7 +312,6 @@ impl Engine {
             id,
             name: Arc::clone(&space.name),
             live: Arc::clone(&space.live),
-            partition: space.rule.partition_key(),
         }
     }
 
@@ -667,13 +600,6 @@ fn invalid_name(name: &str) -> Error {
     )
 }
 
-fn conflicting_partition_key(name: &str) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        format!("keyspace {name:?} already has a different partition key in this session"),
-    )
-}
-
 /// A named keyspace of an [`Engine`]: a cheap, cloneable handle. Keys are
 /// independent across keyspaces. A handle keeps its engine running, as an
 /// [`Engine`] handle does. `Send + Sync`.
@@ -683,7 +609,6 @@ pub struct Keyspace {
     id: u32,
     name: Arc<str>,
     live: Arc<std::sync::atomic::AtomicBool>,
-    partition: Option<PartitionKey>,
 }
 
 impl Keyspace {
@@ -696,26 +621,17 @@ impl Keyspace {
         self.id
     }
 
-    pub(super) fn partition(&self) -> Option<PartitionKey> {
-        self.partition
+    /// The engine's partition rule.
+    pub(super) fn partition_key(&self) -> PartitionKey {
+        self.shared.core.partition_key
     }
 
     pub(super) fn partition_of(&self, key: &[u8]) -> usize {
-        self.partition.map_or(0, |rule| {
-            rule.partition_of(key, self.shared.core.partitions.len())
-        })
+        self.shared.core.partition_of(key)
     }
 
     pub(super) fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
-        let count = self.shared.core.partitions.len();
-        if count <= 1 {
-            return Some(0);
-        }
-        match (self.partition, prefix) {
-            (None, _) => Some(0),
-            (Some(rule), Some(prefix)) => rule.prefix_partition(prefix, count),
-            (Some(_), None) => None,
-        }
+        self.shared.core.scan_partition(prefix)
     }
 
     pub(super) fn engine_id(&self) -> u64 {

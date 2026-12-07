@@ -557,8 +557,10 @@ fn close_during_a_quiet_tail_flush_stops_cleanly() {
 
 #[test]
 fn quiet_tail_flush_clears_active_charge_and_lowers_memory_used() {
+    // One partition, so the warm-up fills the chunk the batch then uses.
     let engine = Engine::in_memory(Options {
         memtable_size: 2 << 20,
+        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();
@@ -665,8 +667,10 @@ fn quiet_tail_flush_aligns_cuts_to_oldest_level_0_flush_group() {
 
 #[test]
 fn rotation_during_quiet_tail_flush_re_signals_flusher_and_loses_nothing() {
+    // One partition, so each rotation freezes exactly one table.
     let engine = Engine::in_memory(Options {
         memtable_size: 4 << 10,
+        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();

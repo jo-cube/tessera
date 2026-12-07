@@ -282,7 +282,12 @@ fn a_flush_splits_output_at_the_configured_run_length() {
 
 #[test]
 fn a_report_describes_what_was_published() {
-    let engine = engine();
+    // One partition: both keys in one table.
+    let engine = Engine::in_memory(Options {
+        partitions: Some(1),
+        ..manual()
+    })
+    .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
     engine.ks().delete(b"b").unwrap();
     let report = engine.flush().unwrap();
@@ -773,6 +778,7 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
             record_cache_size: [0, 4 << 10, 1 << 20][rng.below(3)],
             memory_limit: None,
             partitions: None,
+            partition_key: crate::PartitionKey::WholeKey,
             block_cache_size: [0, 64 << 10, 1 << 20][rng.below(3)],
         })
         .unwrap();

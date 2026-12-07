@@ -80,10 +80,10 @@ separately when investigating whether run growth and memory flatten.
 `--oracle` builds a sequential reference before timing, then checks every
 written/deleted key and the total live-key count after draining.
 
-Plain uses `keyspace`; partitioned uses `keyspace_with(WholeKey)` unless
-`--rules` supplies a JSON object mapping workload names to keyspace/rule
-objects. Rules are `whole`, `prefix:N`, `until:BYTE` (decimal byte), or
-`plain`. Choose prefixes for the application's access pattern; a low-cardinality
+Plain sets `Options::partition_key` to `prefix:0`, which routes every key to
+one partition; partitioned uses `whole` unless `--rules` supplies a JSON object
+mapping workload names to a rule: `whole`, `prefix:N` or `until:BYTE` (decimal
+byte). Choose prefixes for the application's access pattern; a low-cardinality
 prefix can concentrate work. All engine options otherwise remain defaults.
 For each partition configuration, tight first calibrates with one unlimited
 writer, then fixes `memory_limit` to ceil(1.5 × drained stored bytes), with
