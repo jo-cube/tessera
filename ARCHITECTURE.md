@@ -14,8 +14,8 @@ this file explains how the parts fit and why they are shaped this way.
 
 ```text
 put / delete / write ─▶ Partition[0..K] active memtable ─cohort rotate─▶ frozen cohorts (≤ 2)
-  (routed by PartitionKey,  (keys prefixed by LEB128 keyspace ID,            │ flush worker,
-   default partition 0)      shared memtable_size cohort budget)             │ split by keyspace
+  (routed by partition_key, (keys prefixed by LEB128 keyspace ID,            │ flush worker,
+   default whole-key hash)   shared memtable_size cohort budget)             │ split by keyspace
                                                                              ▼
 large write ─▶ private runs ────────────────────────────────────▶ level 0 per keyspace (overlapping)
                                                                              │ compaction worker
@@ -23,8 +23,8 @@ large write ─▶ private runs ────────────────
                                                                   levels 1..n per keyspace (disjoint)
 ```
 
-- **Partitioned memtables.** At open, the engine creates `K` partitions
-  (`available_parallelism().clamp(1, 32)`, capped by `(memory_limit / 4 MiB).max(1)`).
+- **Partitioned memtables.** At open, the engine creates `K` partitions (see
+  [partition count](docs/options.md#partition-count)).
   Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
   chunk pool. Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
@@ -146,9 +146,10 @@ allowance and reader buffer registrations are shared.
   `LEB128(id) ++ key`, compared as composite `(prefix, key)` without allocation.
   Because LEB128 is prefix-free, keyspaces occupy disjoint ordered ranges and a
   cross-keyspace `WriteBatch` commits atomically in one sequence range.
-  `Engine::keyspace_with` attaches a session-scoped `PartitionKey` (`Unset` on
-  recovery, fixed to `Plain` or `Key` on first open handle) that hashes only the
-  extracted slice so matching entities co-locate across keyspaces.
+  One engine-wide `Options::partition_key` routes every keyspace's keys: it
+  hashes only the extracted slice (or the whole key when the rule finds none),
+  so matching entities co-locate across keyspaces. It is an open-time option,
+  not stored: runs hold no partitions, so a reopen may choose another rule.
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
@@ -329,9 +330,9 @@ from sorted records with bounded raw buffering.
   and backing drop never wait for removal. Removal visits only the retired
   run's bitmap words and set bits. Multi-gets, scans and uncompressed frames
   bypass the cache.
-- **Scans and conflicts.** Unpartitioned keyspaces and qualifying
-  `Reader::prefix` scans snapshot one partition; broader scans snapshot all
-  partitions. A snapshot takes only shared partition locks: the active table
+- **Scans and conflicts.** A scan whose prefix, or the common prefix of its
+  range bounds, contains a complete partition key snapshots one partition;
+  other scans snapshot all partitions. A snapshot takes only shared partition locks: the active table
   records it under a table-local mutex and hands the same view to every
   snapshot until its next write, which moves the recorded views to its own
   list under the exclusive lock. Scans therefore never take a writer's lock;
@@ -472,10 +473,15 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
 
 - **Partitioned memtables with cohort rotation.** One global write lock capped
   multi-writer scaling; replacing the copy-on-write B+ tree with a lock-free
-  tree was invasive. Partitioning by `PartitionKey` with per-partition
+  tree was invasive. Partitioning by `partition_key` with per-partition
   combiners scales partition-local writers while cohort rotation keeps one
   shared `memtable_size` budget and atomic multi-partition/cross-keyspace
   batches.
+- **One engine-wide partition rule.** A rule per keyspace had to be fixed per
+  session and reopened in order, since nothing stores it. Partitions are
+  shared by all keyspaces and runs hold none, so one open-time option routes
+  every keyspace, a key it does not fit hashes whole rather than crowding one
+  partition, and keyspaces that need different groups use `Custom`.
 - **Adaptive stored blocks with bounded raw decoding.** Actual dictionary
   compression determines the length estimate; the raw cap bounds point-read
   work independently of compression ratio.

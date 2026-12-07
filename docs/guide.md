@@ -16,12 +16,13 @@ checkpoints periodically so restarts replay only recent log events. Full
 program: [`examples/materialized_view.rs`](../examples/materialized_view.rs).
 For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-with-exact-resume).
 
-1. **Co-locate related keyspaces by entity partition.** Open keyspaces with
-   [`Engine::keyspace_with`](#keyspaces-and-partitioning) using the same
-   `PartitionKey` so every key for one entity hashes to the same memtable
-   partition across keyspaces. Keep each `WriteBatch` inside one partition:
-   single-partition batches lock only that partition and scale with writers,
-   while multi-partition batches lock every partition they touch.
+1. **Split partitions at the entity.** Start every key with its entity
+   (`ada/...`) and set
+   [`Options::partition_key`](#keyspaces-and-partitioning) to
+   `PartitionKey::Until(b'/')`, so all of one entity's keys share a memtable
+   partition across keyspaces. A `WriteBatch` for one entity then locks only
+   that partition and scales with writers, and a scan of one entity reads only
+   that partition.
 2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
    feed records in sorted batches charged at least `memtable_size / 2` to build
    runs directly outside partition locks, then call `engine.checkpoint()`.
@@ -39,10 +40,10 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
 ```rust,ignore
 let mut opts = Options::default();
 opts.record_cache_size = 8 << 20;
+opts.partition_key = PartitionKey::Until(b'/');
 let engine = Engine::open(&dir, opts)?;
-// On reopen, call keyspace_with before keyspace/existing_keyspace to set the session rule.
-let rows = engine.keyspace_with("rows", PartitionKey::Until(b'/'))?;
-let by_customer = engine.keyspace_with("by_customer", PartitionKey::Until(b'/'))?;
+let rows = engine.keyspace("rows")?;
+let by_customer = engine.keyspace("by_customer")?;
 
 // Single-partition, cross-keyspace atomic upsert for customer "ada":
 let mut batch = WriteBatch::new();
@@ -82,15 +83,18 @@ re-applying already-checkpointed offsets. Full program:
    Count each write as `key + value + 80` bytes and checkpoint after at least
    about one `memtable_size` of writes; checkpointing much more often
    multiplies compaction and disk I/O.
-4. **Reopen and resume.** On restart, verify expected keyspaces exist (using
-   `existing_keyspace` for unpartitioned keyspaces, or checking
-   `engine.keyspaces()` before calling `keyspace_with` for partitioned ones),
-   read each partition's recovered offset, and replay from there.
+4. **Reopen and resume.** On restart, verify expected keyspaces exist (with
+   `existing_keyspace` or `engine.keyspaces()`), read each partition's
+   recovered offset, and replay from there.
 
 ```rust,ignore
-let state = engine.keyspace_with("state", PartitionKey::Until(b'/'))?;
-let offsets = engine.keyspace_with("offsets", PartitionKey::Until(b'/'))?;
-let win = engine.keyspace_with("win-0", PartitionKey::Until(b'/'))?;
+// Keys start with their stream partition: each batch below locks one memtable partition.
+let mut opts = Options::default();
+opts.partition_key = PartitionKey::Until(b'/');
+let engine = Engine::open(&dir, opts)?;
+let state = engine.keyspace("state")?;
+let offsets = engine.keyspace("offsets")?;
+let win = engine.keyspace("win-0")?;
 
 let mut batch = WriteBatch::new();
 batch.put(&state, b"p0/user-7", b"count=3");
@@ -111,9 +115,9 @@ engine.drop_keyspace("win-0")?;
   cohort and room in level 0; if writers rewrite its keys meanwhile, later
   writes of those keys wait until it publishes, while other writes proceed (see
   [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
-- **Partition-local batches:** open write-heavy keyspaces with `keyspace_with`
-  and keep each batch's keys in one partition so concurrent writers lock
-  different partitions instead of serializing across them.
+- **Partition-local batches:** set `partition_key` to the key group each
+  batch writes, so concurrent writers lock different partitions instead of
+  serializing across the partitions every batch touches.
 - **Option levers** (see [docs/options.md](options.md) and
   [docs/performance.md](performance.md#tuning-trade-offs)):
   - Raise `block_size` (for example, 2–4 KiB) for faster bulk loads and
@@ -152,21 +156,22 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Keyspaces and partitioning
 
-- `Engine::keyspace(name)` opens or creates an unpartitioned keyspace (all keys
-  and scans route to partition 0).
-- `Engine::keyspace_with(name, key)` opens or creates a keyspace routed by a
-  [`PartitionKey`](options.md#keyspace-partitioning-partitionkey). Only the
-  extracted slice is hashed (never the keyspace name or ID), so matching keys
-  co-locate across keyspaces. Keys too short for the rule route to partition 0.
-- **Session scope:** a keyspace's partition rule is fixed on its first handle
-  in an open session and is not persisted in checkpoints. Calling `keyspace` or
-  `existing_keyspace` afterwards reuses the fixed rule; calling `keyspace_with`
-  with a different rule (or after `keyspace`/`existing_keyspace` fixed it as
-  plain) fails with `ErrorKind::InvalidInput`. Reopening starts a fresh session.
-- **Scan routing:** `Reader::prefix` stays on one partition whenever the prefix
-  contains a complete partition key (`Prefix`, `Until`, or prefix-stable
-  `Custom`); shorter prefixes, `WholeKey` and `Reader::range` merge all
-  partitions.
+- `Engine::keyspace(name)` opens or creates a keyspace. Memtables are split
+  into partitions shared by all keyspaces, and
+  [`Options::partition_key`](options.md#partition_key) routes every key to
+  one; by default the whole key is hashed, so writes spread evenly.
+- **If the application scans by an entity prefix, set `partition_key` to split
+  there.** A scan reads one partition only when its prefix, or the shared
+  prefix of its range bounds, contains a complete partition key; under the
+  default every scan reads all partitions and, with a writer running, waits
+  behind the writer's batches on each of them. Measured with one writer and
+  small item scans, a scan on a whole-key-hashed keyspace waits behind the
+  writer longer than the scan itself takes, many times the cost of the same
+  scan routed with `Until(b'/')`, and takes nearly half of the writer's
+  throughput where the routed scan takes about a tenth.
+- **Batches:** a `WriteBatch` whose keys share a partition key locks one
+  partition and joins its combiner; one spanning partitions locks each in
+  ascending order.
 - `Engine::existing_keyspace(name)` opens a keyspace only if it exists
   (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
   order.

@@ -15,6 +15,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
 | `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
+| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Until(byte)`, `Custom(fn)` | Writes spread evenly vs scans and batches of one key group locking one partition |
 
 ## Field details
 
@@ -36,8 +37,8 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
   shares, states, training headroom and how far charged memory can exceed
   `memory_limit`.
 - Also caps `record_cache_size` and `block_cache_size` each at
-  `memory_limit / 16`, caps automatic memtable
-  partitions at `(memory_limit / 4 MiB).max(1)`, caps the build workspace
+  `memory_limit / 16`, caps the [partition count](#partition-count) at one
+  per 8 MiB, caps the build workspace
   bound at `memory_limit / 8`, and controls checkpoint recovery concurrency
   (see [`background_threads`](#background_threads)).
 
@@ -46,8 +47,9 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
 Combined memtable charge across all partitions before the active cohort rotates
 for flushing (up to three cohorts in memory: one active, two frozen). It also
 caps a single record's charge (`key + value + 80 B + 1..=5 B` keyspace prefix),
-sets the sorted bulk-ingest threshold (`memtable_size / 2`), and scales each
-level-0 flush size.
+sets the sorted bulk-ingest threshold (`memtable_size / 2`), scales each
+level-0 flush size and caps the [partition count](#partition-count) at one per
+2 MiB.
 
 - **Raising it** writes fewer bytes per logical byte, at the cost of higher
   peak memory (more buffered cohorts and larger level-0 flushes), slower bulk
@@ -139,22 +141,41 @@ below the [writer ceiling](guide.md#memory-and-admission). Pays when many
 threads read keys stored near each other; for scattered hot keys the record
 cache is denser. See [Caches](guide.md#caches).
 
-## Keyspace partitioning (`PartitionKey`)
+### `partition_key`
 
-Memtable partitioning is configured per keyspace at open time with
-`Engine::keyspace_with(name, key)`, not in `Options`. The engine chooses its
-partition count automatically at open (`available_parallelism().clamp(1, 32)`,
-capped by `(memory_limit / 4 MiB).max(1)`).
+Which bytes of a key pick its memtable partition, in every keyspace. The
+engine hashes those bytes, never the keyspace, so keys sharing them land in one
+partition across keyspaces.
 
-- `PartitionKey::Prefix(n)`: hash the first `n` key bytes.
-- `PartitionKey::Until(delim)`: hash bytes before the first `delim` byte.
-- `PartitionKey::WholeKey`: hash the whole key (all scans merge every
-  partition).
-- `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the key's first `n`
-  bytes when the function returns `Some(n)`. The function must be a pure
-  function of the key. Rules match by function identity (`fn_addr_eq`); pass
-  the same non-generic function each time in a session, or `keyspace_with`
-  refuses it with `ErrorKind::InvalidInput`.
+- `PartitionKey::WholeKey` (default): hash the whole key. Point writes and
+  reads spread evenly; every prefix and range scan reads all partitions.
+- `PartitionKey::Prefix(n)`: hash the first `n` bytes.
+- `PartitionKey::Until(byte)`: hash the bytes before the first `byte`.
+- `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the first `n` bytes
+  when the function returns `Some(n)`. It must be a pure function of the key,
+  and if it returns `n` for a scan prefix it must return `n` for every key
+  starting with that prefix.
 
-See [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning) for
-session rules, batch locking and scan routing.
+A key the rule does not fit (shorter than `n`, without `byte`, or `None` or a
+length past the key from `Custom`) is hashed whole, so it spreads like any
+other key. Such a key never starts with a prefix the rule fits, so routed scans
+still see every key.
+
+With a rule other than `WholeKey`, a `Reader::prefix` whose prefix contains a
+complete partition key reads one partition, and so does a `Reader::range`
+whose two bounds share one; a `WriteBatch` whose keys share one locks one
+partition. Set it when the application scans or batches by a key group; see
+[Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
+
+The rule is not stored. Reopening a directory with another rule changes only
+where new memtable writes land: runs hold no partitions, so nothing stored
+moves and every read sees the same data.
+
+### Partition count
+
+The engine picks the number of memtable partitions at open: one per CPU, at
+most 32, at most one per 2 MiB of `memtable_size` and one per 8 MiB of
+`memory_limit`, and at least one. `background_threads` plays no part. Each
+active partition may hold a partly filled 1 MiB arena chunk, so these caps
+keep that slack within half of `memtable_size` and an eighth of
+`memory_limit`.

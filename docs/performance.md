@@ -91,9 +91,9 @@ defaults. Full option ranges live in [docs/options.md](options.md).
   read; lowering it reduces write amplification.
 - **`background_threads`:** raising it drains compaction faster at the cost of
   more concurrent CPU and transient build memory.
-- **`PartitionKey`:** partition write-heavy keyspaces with
-  `Engine::keyspace_with` and keep batches partition-local so concurrent
-  writers do not contend on shared partition locks.
+- **`partition_key`:** split at the key group that batches and scans use, so
+  concurrent writers and scans lock one partition each; see
+  [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
 - **`record_cache_size`:** reduces point-read CPU when hot read keys are cold
   for writes; see [Caches](guide.md#caches).
 - **`block_cache_size`:** reduces decompression when many threads read keys
