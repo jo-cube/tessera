@@ -238,7 +238,7 @@ fn reopening_with_another_rule_reads_everything_stored() {
 }
 
 #[test]
-fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
+fn entity_scans_and_multi_get_lock_only_touched_partitions() {
     let engine = Engine::in_memory(Options {
         partition_key: PartitionKey::Until(b':'),
         partitions: Some(4),
@@ -272,6 +272,16 @@ fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
         };
         let mut reader = engine.reader();
         let mut scan = reader.prefix(&ks, prefix0);
+        let mut rows = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            rows.push((k.to_vec(), v.to_vec()));
+        }
+        drop(scan);
+        assert_eq!(rows, vec![(picked[0].1.clone(), b"v0".to_vec())]);
+
+        // So does a range whose bounds share that partition key.
+        let end = [prefix0, b"\xff"].concat();
+        let mut scan = reader.range(&ks, (Bound::Included(prefix0), Bound::Excluded(&end[..])));
         let mut rows = Vec::new();
         while let Some((k, v)) = scan.next().unwrap() {
             rows.push((k.to_vec(), v.to_vec()));
@@ -571,7 +581,20 @@ fn check_reader_against_model(
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        drop(scan);
         assert_eq!(actual, expected, "prefix scan mismatch for {prefix:?}");
+
+        // The same keys as a range whose bounds share the prefix.
+        let end = [prefix.as_slice(), b"\xff"].concat();
+        let mut scan = reader.range(
+            ks,
+            (Bound::Included(&prefix[..]), Bound::Excluded(&end[..])),
+        );
+        let mut ranged = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            ranged.push((k.to_vec(), v.to_vec()));
+        }
+        assert_eq!(ranged, expected, "range mismatch for {prefix:?}");
     }
 
     // Range scan with random bounds

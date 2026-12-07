@@ -750,11 +750,7 @@ impl<'a> Reader<'a> {
             upper,
             ..
         } = buffers;
-        let prefix_bytes = match bounds {
-            Bounds::Prefix(prefix) => Some(prefix),
-            Bounds::Range(..) => None,
-        };
-        let single_part = keyspace.scan_partition(prefix_bytes);
+        let single_part = keyspace.scan_partition(bounds.shared_prefix());
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
@@ -1085,7 +1081,24 @@ enum Bounds<'a> {
     Range(Bound<&'a [u8]>, Bound<&'a [u8]>),
 }
 
-impl Bounds<'_> {
+impl<'a> Bounds<'a> {
+    /// Bytes every key within the bounds starts with: the prefix, or the
+    /// longest common prefix of two range bounds, since any key ordered
+    /// between two keys sharing a prefix shares it too.
+    fn shared_prefix(&self) -> Option<&'a [u8]> {
+        match *self {
+            Bounds::Prefix(prefix) => Some(prefix),
+            Bounds::Range(
+                Bound::Included(lo) | Bound::Excluded(lo),
+                Bound::Included(hi) | Bound::Excluded(hi),
+            ) => {
+                let shared = lo.iter().zip(hi).take_while(|(a, b)| a == b).count();
+                Some(&lo[..shared])
+            }
+            Bounds::Range(..) => None,
+        }
+    }
+
     /// Copies the bounds into the reader's buffers, for the scan to borrow.
     /// An upper bound longer than any key is cut to [`MAX_KEY_LEN`] bytes,
     /// inclusive, which admits the same keys.
