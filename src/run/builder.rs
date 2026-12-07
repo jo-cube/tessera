@@ -6,7 +6,7 @@
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
-use super::filter::KeyHashes;
+use super::filter::{KeyHashes, PartitionHashes};
 use super::frame::Frame;
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
@@ -95,6 +95,8 @@ pub struct RunBuilder {
     min_seq: u64,
     max_seq: u64,
     key_hashes: KeyHashes,
+    /// The partition keys' hashes, if the run gets a partition filter.
+    partition_hashes: Option<PartitionHashes>,
     output_budget: Option<Arc<OutputBudget>>,
     output_refused: bool,
     /// Per indexed block, its records if all have sequence 0 and a value,
@@ -150,6 +152,7 @@ impl RunBuilder {
             min_seq: 0,
             max_seq: 0,
             key_hashes: KeyHashes::new(),
+            partition_hashes: None,
             output_budget: None,
             output_refused: false,
             settled: Vec::new(),
@@ -262,6 +265,9 @@ impl RunBuilder {
         self.record_count += 1;
         self.max_seq = self.max_seq.max(seq);
         self.key_hashes.add(key);
+        if let Some(partitions) = &mut self.partition_hashes {
+            partitions.add(key);
+        }
         Ok(())
     }
     /// Whether the open block ends before this record.
@@ -322,10 +328,21 @@ impl RunBuilder {
             && self.compressor.dictionary.as_ref().map(|d| d.id) == frame.dictionary.map(|d| d.id)
     }
 
+    /// Builds a partition filter over the partition keys `rule` finds, as
+    /// [`PartitionHashes`] does. Set before the first record.
+    pub(crate) fn partition_by(&mut self, rule: crate::PartitionKey) {
+        assert!(
+            !self.has_records(),
+            "partition rule fixed before the first record"
+        );
+        self.partition_hashes = PartitionHashes::new(rule);
+    }
+
     /// Appends a compatible settled frame after draining the raw buffer.
     /// `first_key`, the frame's first key, is needed only if the run holds
-    /// no record yet. A full run or a required key filter declines copying.
-    /// A frame whose
+    /// no record yet; `partitions` are the hashes of its records' partition
+    /// keys under the rule set by [`partition_by`](Self::partition_by). A full run or a
+    /// required key filter declines copying. A frame whose
     /// stored bytes do not match its checksum is an error.
     pub(super) fn copy_frame(
         &mut self,
@@ -333,6 +350,7 @@ impl RunBuilder {
         last_key: &[u8],
         records: usize,
         first_key: Option<&[u8]>,
+        partitions: &[u64],
     ) -> Result<bool, CorruptRun> {
         if self.output_refused
             || !self.copy_compatible(frame)
@@ -395,6 +413,9 @@ impl RunBuilder {
         );
         self.settled
             .push(u32::try_from(records).expect("bounded block"));
+        if let Some(hashes) = &mut self.partition_hashes {
+            partitions.iter().for_each(|&hash| hashes.add_hash(hash));
+        }
         self.record_count += records;
         self.min_seq = 0;
         self.block.set_last_key(last_key);
@@ -413,6 +434,13 @@ impl RunBuilder {
 
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
+    }
+    /// Lowers the bytes partition-key hashes may hold; a run past it gets no
+    /// partition filter.
+    pub(crate) fn limit_partition_build_bytes(&mut self, bytes: usize) {
+        if let Some(hashes) = &mut self.partition_hashes {
+            hashes.limit_to(bytes / size_of::<u64>());
+        }
     }
     pub(super) fn limit_output(&mut self, budget: Arc<OutputBudget>) {
         self.output_budget = Some(budget);
@@ -505,7 +533,10 @@ impl RunBuilder {
             RunData::Segmented(data),
             charge,
             self.compressor.dictionary.clone(),
-            self.key_hashes.finish(),
+            (
+                self.key_hashes.finish(),
+                (self.partition_hashes).and_then(|hashes| hashes.finish(self.record_count)),
+            ),
             Seqs {
                 min: self.min_seq,
                 max: self.max_seq,

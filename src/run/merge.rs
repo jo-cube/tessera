@@ -286,13 +286,18 @@ impl<'a> MergeCursor<'a> {
         Ok(above(head) && above(pending))
     }
 
-    /// Recovers the exact maximum using the boundary cursor's existing workspace.
-    pub(super) fn block_max(&mut self, out: &mut Vec<u8>) -> Result<(), CorruptRun> {
+    /// Recovers the exact maximum using the boundary cursor's existing
+    /// workspace, passing every key of the block to `keys` if given.
+    pub(super) fn block_max(
+        &mut self,
+        out: &mut Vec<u8>,
+        keys: Option<&mut dyn FnMut(&[u8])>,
+    ) -> Result<(), CorruptRun> {
         let b = self.boundary.expect("standing before a block");
         self.cursors[b.input]
             .single()
             .expect("one run")
-            .block_max(out)
+            .block_max(out, keys)
     }
 
     /// Passes over the reported block undecoded. The caller takes only a
@@ -342,21 +347,25 @@ impl<'a> MergeCursor<'a> {
     /// Moves to the first record whose user key starts with `prefix` and
     /// iterates only while keys do, with the behavior of
     /// [`RunCursor::seek_prefix`](super::reader::RunCursor::seek_prefix)
-    /// applied to every input.
-    pub fn seek_prefix(&mut self, prefix: &[u8]) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_prefix(prefix))
+    /// applied to every input. `partition`, if known, is the hash of the
+    /// partition key every key with the prefix has: a group whose run there
+    /// rules it out by its partition filter decodes nothing.
+    pub fn seek_prefix(&mut self, prefix: &[u8], partition: Option<u64>) -> Result<(), CorruptRun> {
+        self.reposition(|cursor| cursor.seek_prefix(prefix, partition))
     }
 
     /// Moves every input before its first record at or above `target` and
     /// iterates only while keys are within `end`, with the behavior of
     /// [`RunCursor::seek_range`](super::reader::RunCursor::seek_range)
-    /// applied to every input.
+    /// applied to every input, and `partition` as for
+    /// [`seek_prefix`](Self::seek_prefix), for every key in bounds.
     pub fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
+        partition: Option<u64>,
     ) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_range(target, end))
+        self.reposition(|cursor| cursor.seek_range(target, end, partition))
     }
 
     fn reposition(

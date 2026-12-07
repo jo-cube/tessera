@@ -144,7 +144,7 @@ fn an_empty_set_and_empty_runs_hold_nothing() {
     assert_eq!(cursor.next_record().unwrap(), None);
     cursor.seek(b"a").unwrap();
     assert_eq!(cursor.next_record().unwrap(), None);
-    cursor.seek_prefix(b"").unwrap();
+    cursor.seek_prefix(b"", None).unwrap();
     assert_eq!(cursor.next_record().unwrap(), None);
 
     let inputs = vec![Vec::new(), Vec::new()];
@@ -381,7 +381,7 @@ fn a_conflict_reports_a_seekable_failure() {
     assert!(cursor.next_record().is_err());
     cursor.seek(b"m").unwrap();
     assert_eq!(rest(&mut cursor).unwrap(), vec![live(b"z", 1, b"z")]);
-    cursor.seek_prefix(b"k").unwrap();
+    cursor.seek_prefix(b"k", None).unwrap();
     assert!(cursor.next_record().is_err());
 }
 
@@ -434,7 +434,7 @@ fn seeks_and_prefixes_return_each_live_key_once() {
     let mut workspace = LogicalWorkspace::new();
     let mut cursor = RunSet::new(&views).cursor(&mut workspace);
 
-    cursor.seek_prefix(b"app/").unwrap();
+    cursor.seek_prefix(b"app/", None).unwrap();
     let found: Vec<Vec<u8>> = rest(&mut cursor)
         .unwrap()
         .into_iter()
@@ -453,9 +453,11 @@ fn seeks_and_prefixes_return_each_live_key_once() {
         [b"app/3".to_vec(), b"apple".to_vec(), b"bee".to_vec()]
     );
 
-    cursor.seek_prefix(b"nothing").unwrap();
+    cursor.seek_prefix(b"nothing", None).unwrap();
     assert_eq!(cursor.next_record().unwrap(), None);
-    cursor.seek_prefix(&vec![b'a'; MAX_KEY_LEN + 1]).unwrap();
+    cursor
+        .seek_prefix(&vec![b'a'; MAX_KEY_LEN + 1], None)
+        .unwrap();
     assert_eq!(cursor.next_record().unwrap(), None);
 }
 
@@ -491,7 +493,7 @@ fn binary_keys_and_0xff_prefixes_work() {
         &[0xFF, 0xFF, 0xFF, 0xFF],
     ] {
         let mut cursor = set.cursor(&mut workspace);
-        cursor.seek_prefix(prefix).unwrap();
+        cursor.seek_prefix(prefix, None).unwrap();
         let wanted: Vec<Live> = expected
             .iter()
             .filter(|r| r.0.starts_with(prefix))
@@ -531,7 +533,7 @@ fn long_version_chains_across_blocks_and_runs_resolve_to_one_record() {
             live(b"next", 1, b"after"),
         ]
     );
-    cursor.seek_prefix(b"chain").unwrap();
+    cursor.seek_prefix(b"chain", None).unwrap();
     assert_eq!(rest(&mut cursor).unwrap().len(), 1);
 }
 
@@ -604,7 +606,7 @@ fn cursors_reposition_and_stay_exhausted_until_moved() {
     assert_eq!(owned(cursor.next_record().unwrap().unwrap()), expected[50]);
     cursor.seek(b"key:00050").unwrap();
     assert_eq!(owned(cursor.next_record().unwrap().unwrap()), expected[50]);
-    cursor.seek_prefix(b"key:00050").unwrap();
+    cursor.seek_prefix(b"key:00050", None).unwrap();
     assert_eq!(owned(cursor.next_record().unwrap().unwrap()), expected[50]);
     assert_eq!(cursor.next_record().unwrap(), None);
 }
@@ -846,7 +848,7 @@ fn logical_reads_match_a_reference_model() {
             };
             let use_prefix = rng.below(2) == 0;
             let wanted: Vec<&Live> = if use_prefix {
-                cursor.seek_prefix(&probe).unwrap();
+                cursor.seek_prefix(&probe, None).unwrap();
                 expected
                     .iter()
                     .filter(|r| r.0.starts_with(&probe))

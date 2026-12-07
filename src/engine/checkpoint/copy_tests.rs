@@ -94,7 +94,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
 fn first_conflict(directory: &RunDirectory, lo: &[u8], hi: Bound<&[u8]>) -> Option<Vec<u8>> {
     let mut workspace = MergeWorkspace::new();
     let mut cursor = MergeCursor::grouped(directory, directory.groups(), &mut workspace);
-    cursor.seek_range(lo, hi).unwrap();
+    cursor.seek_range(lo, hi, None).unwrap();
     while cursor.next_record().unwrap().is_some() {
         match cursor.collapse_copies() {
             Ok(_) => {}

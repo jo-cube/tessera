@@ -345,7 +345,9 @@ impl Manifest {
                     found: run_len,
                 });
             }
-            let max_len = run_len + crate::run::MAX_FILTER_BYTES as u64 + 4;
+            let max_len = run_len
+                + 2 * crate::run::MAX_FILTER_BYTES as u64
+                + super::write::FILTER_TRAILER_LEN as u64;
             if len > max_len {
                 return Err(Damage::Length {
                     expected: max_len,
@@ -360,7 +362,7 @@ impl Manifest {
                 || (level > 0 && flush != 0)
                 || (position, level, flush) < previous
                 || flush == u64::MAX
-                || run_len > len.saturating_sub(4)
+                || run_len > len.saturating_sub(super::write::FILTER_TRAILER_LEN as u64)
                 || len < 4
             {
                 return Err(Damage::Order);

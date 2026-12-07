@@ -16,7 +16,7 @@ use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
 use super::filter::KeyHashes;
-use super::filter::{self as key_filter, KeyFilter};
+use super::filter::{self as key_filter, KeyFilter, PartitionFilter};
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
@@ -192,6 +192,8 @@ struct RunBacking<B> {
     restart_heads: Box<[u64]>,
     /// Boxed so that a run without one costs no more than a pointer.
     filter: Option<Box<KeyFilter>>,
+    /// The filter over the run's partition keys, boxed likewise.
+    partition: Option<Box<PartitionFilter>>,
     /// Where the smallest and largest user keys lie in `data`, or `None` for
     /// an empty run, found once so that a lookup can rule the run out
     /// without opening it.
@@ -331,7 +333,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN).
     #[cfg(test)]
     pub fn new(data: B) -> Result<Self, CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(data.as_ref(), None, None)?;
+        let (seqs, reclaimable, sizes) = validate(data.as_ref(), None, None, None)?;
         let data = RunData::Contiguous(data);
         let view = data.view().expect(VALIDATED);
         let layout = RunLayout::from_view(view);
@@ -347,6 +349,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: None,
+                partition: None,
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -365,7 +368,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         data: RunData<B>,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
-        filter: Option<KeyFilter>,
+        (filter, partition): (Option<KeyFilter>, Option<PartitionFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -384,6 +387,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: filter.map(Box::new),
+                partition: partition.map(Box::new),
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -458,16 +462,40 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.backing.filter.as_deref().map_or(0, KeyFilter::bytes)
     }
 
-    /// The bytes the builder held for key hashes while building the filter.
+    /// The bytes the builder held for key and partition-key hashes while
+    /// building the filters.
     pub(crate) fn filter_build_bytes(&self) -> usize {
         self.backing
             .filter
             .as_deref()
             .map_or(0, KeyFilter::build_bytes)
+            + self
+                .partition()
+                .map_or(0, |partition| partition.filter().build_bytes())
     }
 
     pub(crate) fn filter(&self) -> Option<&KeyFilter> {
         self.backing.filter.as_deref()
+    }
+
+    /// The run's partition filter, usable or not, as a checkpoint keeps it.
+    pub(crate) fn partition(&self) -> Option<&PartitionFilter> {
+        self.backing.partition.as_deref()
+    }
+
+    /// Returns the bytes of the run's partition filter, held beside the
+    /// stored bytes: about 1.25 per distinct partition key, or 0 without one.
+    pub fn partition_filter_bytes(&self) -> usize {
+        self.partition()
+            .map_or(0, |partition| partition.filter().bytes())
+    }
+
+    /// Whether the run provably holds no key whose partition key hashes to
+    /// `hash` under the engine's rule. Opens nothing.
+    pub(crate) fn excludes_partition(&self, hash: u64) -> bool {
+        self.partition()
+            .and_then(PartitionFilter::usable)
+            .is_some_and(|filter| !filter.may_contain(hash))
     }
 
     /// The run with one stored byte inverted and everything found at
@@ -509,6 +537,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout: self.backing.layout,
                 restart_heads: self.backing.restart_heads.clone(),
                 filter: self.backing.filter.clone(),
+                partition: self.backing.partition.clone(),
                 bounds: self.backing.bounds.clone(),
                 largest_block: self.backing.largest_block,
                 sample_weight: self.backing.sample_weight,
@@ -523,10 +552,11 @@ impl<B: AsRef<[u8]>> Run<B> {
         }
     }
 
-    /// Key filter, restart heads, settled block counts and physical segment
-    /// metadata, charged beside stored bytes.
+    /// Key and partition filters, restart heads, settled block counts and
+    /// physical segment metadata, charged beside stored bytes.
     pub fn held_bytes(&self) -> usize {
         self.filter_bytes()
+            + self.partition_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
             + self
                 .backing
@@ -834,6 +864,12 @@ impl<B: AsRef<[u8]>> Run<B> {
             .flat_map(|filter| filter.encoded())
     }
 
+    pub(crate) fn partition_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
+        self.partition()
+            .into_iter()
+            .flat_map(|partition| partition.filter().encoded())
+    }
+
     /// Contiguous serialization only for tests of the on-disk format.
     #[cfg(test)]
     pub fn as_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
@@ -858,7 +894,7 @@ impl Run<Vec<u8>> {
 
     #[cfg(test)]
     pub(crate) fn recover_in(data: Vec<u8>, pool: &ChunkPool) -> Result<(Self, u64), CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(&data, None, None)?;
+        let (seqs, reclaimable, sizes) = validate(&data, None, None, None)?;
         let mut hashes = KeyHashes::new();
         {
             let mut workspace = ReadWorkspace::new();
@@ -868,7 +904,8 @@ impl Run<Vec<u8>> {
                 hashes.add(record.key);
             }
         }
-        Self::pack_recovered(data, pool, None, hashes.finish(), seqs, reclaimable, sizes)
+        let filters = (hashes.finish(), None);
+        Self::pack_recovered(data, pool, None, filters, seqs, reclaimable, sizes)
     }
 
     #[cfg(test)]
@@ -880,29 +917,59 @@ impl Run<Vec<u8>> {
         Self::recover_with_dictionary(data, filter, pool, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_with_dictionary(
         data: Vec<u8>,
         filter: &[u8],
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
     ) -> Result<(Self, u64), CorruptRun> {
-        let filter = if filter.is_empty() {
-            None
-        } else {
-            Some(
-                KeyFilter::decode(filter)
-                    .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))?,
-            )
+        let filters = PersistedFilters {
+            keys: filter,
+            partition: &[],
+            tag: 0,
+            rule: crate::PartitionKey::WholeKey,
         };
-        let (seqs, reclaimable, sizes) = validate(&data, filter.as_ref(), dictionary.as_deref())?;
-        Self::pack_recovered(data, pool, dictionary, filter, seqs, reclaimable, sizes)
+        Self::recover_persisted(data, filters, pool, dictionary)
+    }
+
+    /// Checks `data` and its persisted filters as [`new`](Self::new) does,
+    /// and that every key and partition key is in its filter. A partition
+    /// filter that `filters.rule` did not build is kept unchecked and
+    /// unusable.
+    pub(crate) fn recover_persisted(
+        data: Vec<u8>,
+        filters: PersistedFilters<'_>,
+        pool: &ChunkPool,
+        dictionary: Option<Arc<SharedDictionary>>,
+    ) -> Result<(Self, u64), CorruptRun> {
+        let decode = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            KeyFilter::decode(bytes)
+                .map(Some)
+                .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
+        };
+        let filter = decode(filters.keys)?;
+        let usable = filters.tag != 0 && filters.tag == filters.rule.tag();
+        let partition = decode(filters.partition)?
+            .map(|filter| PartitionFilter::new(filter, filters.tag, usable));
+        let checked = partition
+            .as_ref()
+            .and_then(PartitionFilter::usable)
+            .map(|filter| (filter, filters.rule));
+        let (seqs, reclaimable, sizes) =
+            validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
+        let filters = (filter, partition);
+        Self::pack_recovered(data, pool, dictionary, filters, seqs, reclaimable, sizes)
     }
 
     fn pack_recovered(
         data: Vec<u8>,
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
-        filter: Option<KeyFilter>,
+        filter: (Option<KeyFilter>, Option<PartitionFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -930,6 +997,20 @@ impl Run<Vec<u8>> {
         );
         Ok((run, seqs.max))
     }
+}
+
+/// A run's filters as a checkpoint stores them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PersistedFilters<'a> {
+    /// The key filter's words, empty for none.
+    pub(crate) keys: &'a [u8],
+    /// The partition filter's words, empty for none.
+    pub(crate) partition: &'a [u8],
+    /// [`PartitionKey::tag`](crate::PartitionKey) of the rule that built the
+    /// partition filter.
+    pub(crate) tag: u64,
+    /// The rule the engine routes by now.
+    pub(crate) rule: crate::PartitionKey,
 }
 
 /// A run's smallest and largest user keys, bytewise.
@@ -1488,6 +1569,14 @@ impl<'a> RunCursor<'a> {
         self.workspace.admits(key)
     }
 
+    /// Moves past the last record with no bound, as a seek that finds no
+    /// key in bounds does. Decodes nothing.
+    pub(super) fn exhaust(&mut self) {
+        self.workspace.clear_bounds();
+        self.failure = None;
+        self.finish();
+    }
+
     /// Moves past the last record of the run.
     fn finish(&mut self) {
         self.head = None;
@@ -1604,13 +1693,17 @@ impl<'a> RunCursor<'a> {
         self.next_block += 1;
     }
 
-    pub(super) fn block_max(&mut self, out: &mut Vec<u8>) -> Result<(), CorruptRun> {
+    pub(super) fn block_max(
+        &mut self,
+        out: &mut Vec<u8>,
+        keys: Option<&mut dyn FnMut(&[u8])>,
+    ) -> Result<(), CorruptRun> {
         // Loading the next frame overwrites the previous frame's scratch.
         // A declined copy must resume by loading the next frame again.
         self.loaded = None;
         self.workspace.position.reset();
         self.view
-            .exact_block_max(self.next_block, self.workspace, out)
+            .exact_block_max(self.next_block, self.workspace, out, keys)
     }
 
     pub(super) fn view(&self) -> RunView<'a> {
@@ -1817,12 +1910,14 @@ impl<'a> RunView<'a> {
         Ok(view)
     }
 
-    /// Decodes the final restart interval to recover a block's exact maximum.
+    /// Decodes the final restart interval to recover a block's exact maximum,
+    /// or every record if `keys` is given, which sees each key in order.
     pub(super) fn exact_block_max(
         self,
         block: usize,
         workspace: &mut ReadWorkspace,
         out: &mut Vec<u8>,
+        mut keys: Option<&mut dyn FnMut(&[u8])>,
     ) -> Result<(), CorruptRun> {
         let mut position = std::mem::take(&mut workspace.position);
         let result = (|| {
@@ -1833,13 +1928,21 @@ impl<'a> RunView<'a> {
             if count == 0 {
                 return Err(frame.error(RunCorruption::EmptyBlock));
             }
+            let restart = if keys.is_some() {
+                0
+            } else {
+                (count - 1) / RESTART_INTERVAL
+            };
             position
-                .seek_restart(view, (count - 1) / RESTART_INTERVAL)
+                .seek_restart(view, restart)
                 .map_err(|e| frame.block_error(e))?;
             while let Some(record) = position
                 .next_record(view)
                 .map_err(|e| frame.block_error(e))?
             {
+                if let Some(keys) = keys.as_mut() {
+                    keys(record.key);
+                }
                 out.clear();
                 out.extend_from_slice(record.key);
             }
@@ -2353,6 +2456,7 @@ fn key_end(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
 fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
+    partition: Option<(&KeyFilter, crate::PartitionKey)>,
     dictionary: Option<&SharedDictionary>,
 ) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
     let view = RunView {
@@ -2395,6 +2499,7 @@ fn validate(
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
+        let mut last_partition: Option<u64> = None;
         previous_last.clone_from(&walk.key);
         let mut first_in_block = true;
         let mut separator_mismatch = false;
@@ -2417,6 +2522,14 @@ fn validate(
                         last_hashed = Some(hash);
                     }
                 }
+            }
+            if !filter_mismatch
+                && let Some((filter, rule)) = partition
+                && let Some(hash) = rule.hash_of(key)
+                && last_partition != Some(hash)
+            {
+                filter_mismatch = !filter.may_contain(hash);
+                last_partition = Some(hash);
             }
         })
         .map_err(|error| frame.block_error(error))?;

@@ -66,6 +66,7 @@ impl<'e> FlushJob<'e> {
             cohort,
             splits,
             target,
+            partition_key: engine.partition_key,
             chunks: engine.chunks.clone(),
             #[cfg(test)]
             hook: engine.before_flush_slice.lock().unwrap().clone(),
@@ -152,6 +153,8 @@ struct Slices {
     splits: Vec<Vec<u8>>,
     /// The run length, encoding and block size of flush runs.
     target: (usize, Encoding, usize),
+    /// The rule flush runs build their partition filters by.
+    partition_key: crate::PartitionKey,
     chunks: crate::chunk::ChunkPool,
     #[cfg(test)]
     hook: Option<SliceHook>,
@@ -167,6 +170,7 @@ impl Slices {
                 dictionaries: Some(dictionaries),
                 prefix: prefix.as_bytes(),
                 cuts,
+                partition_key: self.partition_key,
             })
             .collect();
         let start = at.checked_sub(1).map_or(&[][..], |i| &self.splits[i]);

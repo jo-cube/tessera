@@ -93,7 +93,7 @@ fn seek_all(runs: &[Run<Vec<u8>>], target: &[u8]) -> Vec<Owned> {
 fn scan_prefix(runs: &[Run<Vec<u8>>], prefix: &[u8]) -> Vec<Owned> {
     let mut workspace = MergeWorkspace::new();
     let mut cursor = MergeCursor::new(views(runs), &mut workspace);
-    cursor.seek_prefix(prefix).unwrap();
+    cursor.seek_prefix(prefix, None).unwrap();
     rest(&mut cursor).unwrap()
 }
 
@@ -147,7 +147,7 @@ fn no_inputs_and_empty_inputs_yield_nothing() {
     let mut cursor = MergeCursor::new(Vec::<RunView<'_>>::new(), &mut workspace);
     assert_eq!(cursor.next_record().unwrap(), None);
     cursor.seek(b"a").unwrap();
-    cursor.seek_prefix(b"").unwrap();
+    cursor.seek_prefix(b"", None).unwrap();
     assert_eq!(cursor.next_record().unwrap(), None);
 
     let empty = vec![build(Codec::Zstd, &[], SMALL_BLOCK); 3];
@@ -362,7 +362,7 @@ fn cursors_reposition_and_stay_exhausted_until_moved() {
     cursor.seek(b"key:00010").unwrap();
     assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[10]);
 
-    cursor.seek_prefix(b"key:0029").unwrap();
+    cursor.seek_prefix(b"key:0029", None).unwrap();
     assert_eq!(rest(&mut cursor).unwrap(), records[290..]);
     assert_eq!(cursor.next_record().unwrap(), None);
     assert_eq!(cursor.next_record().unwrap(), None);
@@ -381,7 +381,7 @@ fn a_new_cursor_on_the_same_workspace_starts_clean() {
     let runs = build_all(&inputs, &CODECS, SMALL_BLOCK);
     let mut workspace = MergeWorkspace::new();
     let mut cursor = MergeCursor::new(views(&runs), &mut workspace);
-    cursor.seek_prefix(b"key:0001").unwrap();
+    cursor.seek_prefix(b"key:0001", None).unwrap();
     assert_eq!(rest(&mut cursor).unwrap().len(), 10);
     let mut cursor = MergeCursor::new(views(&runs), &mut workspace);
     assert_eq!(rest(&mut cursor).unwrap(), records);
@@ -623,7 +623,7 @@ fn merges_match_a_reference_model() {
             };
             let use_prefix = rng.below(2) == 0;
             let wanted = if use_prefix {
-                cursor.seek_prefix(&probe).unwrap();
+                cursor.seek_prefix(&probe, None).unwrap();
                 prefix_of(&expected, &probe)
             } else {
                 cursor.seek(&probe).unwrap();

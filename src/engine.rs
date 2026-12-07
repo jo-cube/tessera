@@ -1965,6 +1965,7 @@ impl Core {
         let space = state.space_mut(keyspace);
         let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
+        cuts.partition_key = self.partition_key;
         cuts.dictionaries = Some(space.dictionaries.clone());
         let others = Self::others(space, &inputs);
         // Output into the bottom level erases the sequences no unselected
@@ -2224,7 +2225,9 @@ impl Core {
                     runs: space.runs.len(),
                     run_bytes: space.run_bytes + space.dictionary_storage(),
                     held_bytes: space.held_bytes,
-                    filter_bytes: physical.iter().map(|run| run.run.filter_bytes()).sum(),
+                    filter_bytes: (physical.iter())
+                        .map(|run| run.run.filter_bytes() + run.run.partition_filter_bytes())
+                        .sum(),
                     index_bytes: physical.iter().map(|run| run.run.index_bytes()).sum(),
                     chunk_bytes_held: physical.iter().map(|run| run.run.chunk_capacity()).sum(),
                     block_bytes_live: physical.iter().map(|run| run.run.frame_bytes()).sum(),

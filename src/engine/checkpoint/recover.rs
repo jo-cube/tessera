@@ -256,6 +256,7 @@ fn read_run(
     entry: &RunEntry,
     pool: &ChunkPool,
     dictionaries: &HashMap<u64, Arc<crate::run::SharedDictionary>>,
+    rule: crate::PartitionKey,
 ) -> Result<(Run<Vec<u8>>, u64), OpenError> {
     let file = dir.join(RUNS).join(run_name(entry.id));
     let mut data = read_bounded(&file, entry.len)?;
@@ -268,20 +269,40 @@ fn read_run(
             },
         ));
     }
+    // The manifest checked that the run leaves room for the trailer.
     let filter_at = entry.run_len as usize;
     let filter_end = data.len() - 4;
-    let filter = &data[filter_at..filter_end];
-    if crc(&[filter]).to_le_bytes() != data[filter_end..] {
+    let filters = &data[filter_at..filter_end];
+    if crc(&[filters]).to_le_bytes() != data[filter_end..] {
         return Err(corrupt(&file, Damage::FilterChecksum));
     }
     if crc(&[&data]) != entry.sum {
         return Err(corrupt(&file, Damage::Checksum));
     }
-    let filter = filter.to_vec();
+    let (words, fixed) = filters.split_at(filters.len() - (super::write::FILTER_TRAILER_LEN - 4));
+    let tag = u64::from_le_bytes(fixed[..8].try_into().unwrap());
+    let key_filter_len = u32::from_le_bytes(fixed[8..].try_into().unwrap()) as usize;
+    if key_filter_len > words.len() {
+        return Err(corrupt(
+            &file,
+            Damage::Length {
+                expected: words.len() as u64,
+                found: key_filter_len as u64,
+            },
+        ));
+    }
+    let words = words.to_vec();
     data.truncate(filter_at);
-    Run::recover_with_dictionary(
+    let (keys, partition) = words.split_at(key_filter_len);
+    let filters = crate::run::PersistedFilters {
+        keys,
+        partition,
+        tag,
+        rule,
+    };
+    Run::recover_persisted(
         data,
-        &filter,
+        filters,
         pool,
         dictionaries.get(&entry.dictionary).cloned(),
     )
@@ -330,7 +351,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             let entry = &entries[0];
             vec![
                 seen.insert(entry.id)
-                    .then(|| read_run(dir, entry, &pool, &dictionaries)),
+                    .then(|| read_run(dir, entry, &pool, &dictionaries, options.partition_key)),
             ]
         } else {
             std::thread::scope(|scope| -> Result<Vec<_>, OpenError> {
@@ -338,7 +359,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
                 for entry in entries {
                     let handle = if seen.insert(entry.id) {
                         Some(spawn_validator(scope, &manifest_path, || {
-                            read_run(dir, entry, &pool, &dictionaries)
+                            read_run(dir, entry, &pool, &dictionaries, options.partition_key)
                         })?)
                     } else {
                         None
@@ -522,7 +543,7 @@ fn validate_copy_range(
 ) -> Result<(), OpenError> {
     let mut cursor = MergeCursor::grouped(directory, directory.groups(), workspace);
     cursor
-        .seek_range(lo, hi)
+        .seek_range(lo, hi, None)
         .map_err(|error| corrupt(path, Damage::Run(error)))?;
     while cursor
         .next_record()

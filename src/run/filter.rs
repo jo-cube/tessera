@@ -1,10 +1,13 @@
-//! Run-local Bloom filters over user keys.
+//! Run-local Bloom filters over user keys, and over the partition keys
+//! [`PartitionKey`] finds in them.
 //!
 //! Filters accompany checkpoint run bytes with their own checksum. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
 //! format fixes the blocked layout and probe sequence below. Every version
-//! and tombstone contributes its key; a negative is exact.
+//! and tombstone contributes its key and its partition key; a negative is
+//! exact.
 
+use crate::PartitionKey;
 use std::fmt;
 
 /// Ten bits per distinct key in 512-bit blocks. With Poisson block occupancy,
@@ -166,10 +169,16 @@ impl KeyHashes {
     /// adjacent and hash alike. Two adjacent distinct keys with one hash are
     /// also kept once, which sets the same bits.
     pub(crate) fn add(&mut self, key: &[u8]) {
+        if !self.over {
+            self.add_hash(hash(key));
+        }
+    }
+
+    /// Notes a key by its hash, as [`add`](Self::add) does.
+    pub(crate) fn add_hash(&mut self, hash: u64) {
         if self.over {
             return;
         }
-        let hash = hash(key);
         if self.hashes.last() == Some(&hash) {
             return;
         }
@@ -204,6 +213,93 @@ impl KeyHashes {
             blocks,
             build_bytes: self.held_bytes(),
         })
+    }
+}
+
+/// A run keeps a partition filter only if it holds at least this many records
+/// per distinct partition key, so the filter costs at most 10/16 of a bit
+/// per record.
+const RECORDS_PER_PARTITION: usize = 16;
+
+/// A run's Bloom filter over the partition keys of its records, found by the
+/// rule `tag` names. A scan whose bounds share one partition key skips a run
+/// whose filter rules that key out.
+#[derive(Clone, Debug)]
+pub(crate) struct PartitionFilter {
+    filter: KeyFilter,
+    /// [`PartitionKey::tag`] of the rule that built the filter.
+    tag: u64,
+    /// Whether the rule the engine routes by now built it: always for a run
+    /// built since the engine opened, and for a recovered one if its tag is
+    /// the current rule's.
+    usable: bool,
+}
+
+impl PartitionFilter {
+    pub(crate) fn new(filter: KeyFilter, tag: u64, usable: bool) -> Self {
+        Self {
+            filter,
+            tag,
+            usable,
+        }
+    }
+
+    /// The filter, if the engine's rule built it.
+    pub(crate) fn usable(&self) -> Option<&KeyFilter> {
+        self.usable.then_some(&self.filter)
+    }
+
+    pub(crate) fn filter(&self) -> &KeyFilter {
+        &self.filter
+    }
+
+    pub(crate) fn tag(&self) -> u64 {
+        self.tag
+    }
+}
+
+/// The hashes of a run's distinct partition keys under `rule`, collected
+/// while it is built. Keys the rule does not fit add nothing: no scan the
+/// filter serves can match them.
+#[derive(Debug)]
+pub(crate) struct PartitionHashes {
+    rule: PartitionKey,
+    hashes: KeyHashes,
+}
+
+impl PartitionHashes {
+    /// Hashes for `rule`, or `None` for a rule that finds no partition keys.
+    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
+        (rule != PartitionKey::WholeKey).then(|| Self {
+            rule,
+            hashes: KeyHashes::new(),
+        })
+    }
+
+    pub(crate) fn add(&mut self, key: &[u8]) {
+        if let Some(hash) = self.rule.hash_of(key) {
+            self.hashes.add_hash(hash);
+        }
+    }
+
+    pub(crate) fn add_hash(&mut self, hash: u64) {
+        self.hashes.add_hash(hash);
+    }
+
+    pub(crate) fn limit_to(&mut self, limit: usize) {
+        self.hashes.limit_to(limit);
+    }
+
+    /// The filter for a run of `records` records, or `None` if no record has
+    /// a partition key, too many partition keys were seen, or fewer than
+    /// [`RECORDS_PER_PARTITION`] records share each.
+    pub(crate) fn finish(self, records: usize) -> Option<PartitionFilter> {
+        let distinct = self.hashes.hashes.len();
+        if distinct.saturating_mul(RECORDS_PER_PARTITION) > records {
+            return None;
+        }
+        let filter = self.hashes.finish()?;
+        Some(PartitionFilter::new(filter, self.rule.tag(), true))
     }
 }
 

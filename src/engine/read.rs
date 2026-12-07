@@ -190,7 +190,13 @@ impl Snapshot {
         let Visible::Live(runs) = self.view.visible(id) else {
             unreachable!("the keyspace is live in the view")
         };
-        let mut scan = Scan::new(&self.view.tables, runs, limit, &mut logical, &mut spare);
+        let mut scan = Scan::new(
+            &self.view.tables,
+            runs,
+            (limit, None),
+            &mut logical,
+            &mut spare,
+        );
         let mut out = Vec::new();
         while let Some(record) = scan.next_record().unwrap() {
             out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -750,7 +756,11 @@ impl<'a> Reader<'a> {
             upper,
             ..
         } = buffers;
-        let single_part = keyspace.scan_partition(bounds.shared_prefix());
+        let shared = bounds.shared_prefix();
+        let single_part = keyspace.scan_partition(shared);
+        // Every key in bounds has this partition key, so runs whose partition
+        // filter rules it out are skipped.
+        let partition = shared.and_then(|shared| keyspace.partition_key().hash_of(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
@@ -784,10 +794,12 @@ impl<'a> Reader<'a> {
             }),
         };
         match view {
-            Ok(Some((tables, runs))) => Scan::new(tables, runs, limit, logical, scan_tables),
-            Ok(None) => Scan::new(&[], &EMPTY, limit, logical, scan_tables),
+            Ok(Some((tables, runs))) => {
+                Scan::new(tables, runs, (limit, partition), logical, scan_tables)
+            }
+            Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
             Err(error) => {
-                let mut scan = Scan::new(&[], &EMPTY, limit, logical, scan_tables);
+                let mut scan = Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables);
                 scan.error = Some(error);
                 scan
             }
@@ -1233,21 +1245,23 @@ pub struct Scan<'r> {
 }
 
 impl<'r> Scan<'r> {
-    /// Starts a scan of `tables`, newest first, and `runs` within `limit`.
+    /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
+    /// where every key has the partition key hashing to `partition`, if
+    /// known.
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
-        limit: Limit<'r>,
+        (limit, partition): (Limit<'r>, Option<u64>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {
         let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
         // A failed seek is repeated by the first read of the cursor.
         let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded),
-            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper)),
-            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper)),
+            End::Prefix => cursor.seek_prefix(limit.start, partition),
+            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, partition),
+            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper), partition),
+            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper), partition),
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);

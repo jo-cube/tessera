@@ -348,7 +348,9 @@ impl Core {
     }
 }
 
-/// Visit the exact file bytes without allocating a contiguous serialization.
+/// Visit the exact file bytes without allocating a contiguous serialization:
+/// the run's chunks, then its filters and their trailer (see
+/// [`FILTER_TRAILER_LEN`]).
 pub(super) fn run_parts(
     run: &Run<Vec<u8>>,
     mut part: impl FnMut(&[u8]) -> io::Result<()>,
@@ -357,11 +359,27 @@ pub(super) fn run_parts(
         part(bytes)?;
     }
     let mut filter_sum = Hasher::new();
-    for word in run.filter_words() {
-        filter_sum.update(&word);
-        part(&word)?;
+    let mut filter_part = |bytes: &[u8]| {
+        filter_sum.update(bytes);
+        part(bytes)
+    };
+    for word in run.filter_words().chain(run.partition_filter_words()) {
+        filter_part(&word)?;
     }
+    let tag = run.partition().map_or(0, |partition| partition.tag());
+    filter_part(&tag.to_le_bytes())?;
+    let key_filter_len = u32::try_from(run.filter_bytes()).expect("bounded filter");
+    filter_part(&key_filter_len.to_le_bytes())?;
     part(&filter_sum.finalize().to_le_bytes())
+}
+
+/// The length of a run file beyond the run and its filters' words.
+pub(super) const FILTER_TRAILER_LEN: usize = 16;
+
+/// The length of `run`'s checkpoint file.
+pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
+    (run.stored_len() + run.filter_bytes() + run.partition_filter_bytes() + FILTER_TRAILER_LEN)
+        as u64
 }
 
 struct Written {
@@ -498,7 +516,7 @@ fn write_runs(
     let mut physical_sums = HashMap::new();
     for (keyspace, level, flush, published) in image_runs() {
         let run = &published.run;
-        let len = (run.stored_len() + run.filter_bytes() + 4) as u64;
+        let len = run_file_len(run);
         if let Some(&sum) = physical_sums.get(&published.id) {
             written.manifest.runs.push(RunEntry {
                 dictionary: run.dictionary().map_or(0, |d| d.id),

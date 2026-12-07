@@ -462,7 +462,7 @@ fn prefix_scan(runs: &[Run<Vec<u8>>], prefix: &[u8]) -> (Vec<Vec<u8>>, u64) {
     let views = views(runs);
     let mut workspace = LogicalWorkspace::new();
     let mut cursor = RunSet::new(&views).cursor(&mut workspace);
-    cursor.seek_prefix(prefix).unwrap();
+    cursor.seek_prefix(prefix, None).unwrap();
     let found = rest(&mut cursor).unwrap();
     (found, workspace.blocks_loaded())
 }
@@ -571,19 +571,19 @@ fn a_damaged_run_is_reported_only_by_reads_its_range_admits() {
     ));
 
     let mut cursor = set.cursor(&mut workspace);
-    cursor.seek_prefix(b"a").unwrap();
+    cursor.seek_prefix(b"a", None).unwrap();
     assert_eq!(
         cursor.next_record().unwrap(),
         None,
         "a prefix below the range"
     );
-    cursor.seek_prefix(b"z").unwrap();
+    cursor.seek_prefix(b"z", None).unwrap();
     assert_eq!(
         cursor.next_record().unwrap(),
         None,
         "a prefix above the range"
     );
-    cursor.seek_prefix(b"key:001").unwrap();
+    cursor.seek_prefix(b"key:001", None).unwrap();
     assert!(matches!(cursor.next_record(), Err(ReadError::Corrupt(_))));
 }
 
@@ -748,7 +748,7 @@ fn pruned_reads_match_a_reference_model_and_decode_no_excluded_run() {
         for _ in 0..40 {
             let probe = random_key(&mut rng);
             let (wanted, prefix): (Vec<_>, bool) = if rng.below(2) == 0 {
-                cursor.seek_prefix(&probe).unwrap();
+                cursor.seek_prefix(&probe, None).unwrap();
                 (
                     live.iter().filter(|r| r.0.starts_with(&probe)).collect(),
                     true,

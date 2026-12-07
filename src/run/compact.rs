@@ -241,8 +241,12 @@ pub struct OutputCuts {
     /// Write one run whatever its length: for merging two small runs into
     /// one, which must lower the run count to be worth doing.
     pub single: bool,
-    /// The destination is the bottom level at selection time.
+    /// The destination is the bottom level at selection time: output runs
+    /// get no key filter.
     pub omit_filter: bool,
+    /// The rule output runs build their partition filters by, at every
+    /// level.
+    pub(crate) partition_key: crate::PartitionKey,
     /// Inputs whose consumed logical bytes are returned as publication work.
     /// Empty when the caller needs no input progress count.
     pub(crate) progress_inputs: Vec<bool>,
@@ -771,6 +775,7 @@ fn compact_range_checked<'a>(
         copied_scope: false,
         stats: CopyStats::default(),
         last_key: Vec::new(),
+        partitions: Vec::new(),
     };
     if copies.contains(&true) {
         merge.copy_blocks(copies);
@@ -896,6 +901,8 @@ struct Forward<'e> {
     copied_scope: bool,
     stats: CopyStats,
     last_key: Vec<u8>,
+    /// The hashes of the partition keys in the block offered last.
+    partitions: Vec<u64>,
 }
 
 impl Forward<'_> {
@@ -936,8 +943,22 @@ impl Forward<'_> {
         if !output.copy_compatible(&frame) {
             return Ok(0);
         }
-        merge.block_max(&mut self.last_key)?;
-        if !output.copy(&frame, &self.last_key, records, first)? {
+        // The block is decoded for its last key; its partition keys are
+        // read from it too, so a copy keeps the output's partition filter.
+        let rule = output.cuts.partition_key;
+        let partitions = &mut self.partitions;
+        partitions.clear();
+        let mut note = |key: &[u8]| {
+            if let Some(hash) = rule.hash_of(key)
+                && partitions.last() != Some(&hash)
+            {
+                partitions.push(hash);
+            }
+        };
+        let keys =
+            (rule != crate::PartitionKey::WholeKey).then_some(&mut note as &mut dyn FnMut(&[u8]));
+        merge.block_max(&mut self.last_key, keys)?;
+        if !output.copy(&frame, &self.last_key, records, first, &self.partitions)? {
             return Ok(0);
         }
         self.stats.inherited += u64::from(!self.copied_scope);
@@ -1064,10 +1085,15 @@ impl<'c> Output<'c> {
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
             }
+            builder.partition_by(self.cuts.partition_key);
+            // Partition keys are far fewer than keys wherever a run keeps
+            // their filter; their hashes get a sixteenth of the room.
+            let partition_bytes = self.hash_bytes / 16;
+            builder.limit_partition_build_bytes(partition_bytes);
             builder.limit_filter_build_bytes(if self.cuts.omit_filter {
                 0
             } else {
-                self.hash_bytes
+                self.hash_bytes - partition_bytes
             });
             builder
         })
@@ -1079,12 +1105,14 @@ impl<'c> Output<'c> {
 
     /// Copies a compatible frame without extending a run beyond its target
     /// by more than a single frame. Returns whether the frame was copied.
+    /// `partitions` are the hashes of its records' partition keys.
     fn copy(
         &mut self,
         frame: &Frame<'_>,
         last: &[u8],
         records: usize,
         first: Option<&[u8]>,
+        partitions: &[u64],
     ) -> Result<bool, Halt> {
         if !self.builder().copy_compatible(frame) {
             return Ok(false);
@@ -1096,7 +1124,7 @@ impl<'c> Output<'c> {
             self.finish_run().map_err(|()| Halt::Refused)?;
         }
         let builder = self.builder();
-        let copied = builder.copy_frame(frame, last, records, first)?;
+        let copied = builder.copy_frame(frame, last, records, first, partitions)?;
         if builder.output_refused() {
             return Err(Halt::Refused);
         }

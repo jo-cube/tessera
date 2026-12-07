@@ -1209,6 +1209,7 @@ fn split_flush(tables: &[&FrozenMemtable], target: usize, cuts: &FlushCuts) -> V
             dictionaries: None,
             prefix: &[],
             cuts,
+            partition_key: crate::PartitionKey::WholeKey,
         }],
         (&[], None),
         &crate::chunk::ChunkPool::new(0),
@@ -1392,11 +1393,13 @@ fn a_flush_splits_spaces_strips_prefixes_and_leaves_out_the_rest() {
             dictionaries: None,
             prefix: b"\x01",
             cuts: &cuts,
+            partition_key: crate::PartitionKey::WholeKey,
         },
         FlushSpace {
             dictionaries: None,
             prefix: b"\x03",
             cuts: &cuts,
+            partition_key: crate::PartitionKey::WholeKey,
         },
     ];
     let built = flush_merged(

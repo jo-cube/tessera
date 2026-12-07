@@ -81,12 +81,32 @@ impl Eq for PartitionKey {}
 
 impl PartitionKey {
     /// The routing bytes the rule finds in `bytes`, or `None` if it finds none.
-    fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
+    pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
         match self {
             Self::WholeKey => None,
             Self::Prefix(n) => bytes.get(..n),
             Self::Until(delim) => bytes.iter().position(|&b| b == delim).map(|i| &bytes[..i]),
             Self::Custom(f) => f(bytes).and_then(|n| bytes.get(..n)),
+        }
+    }
+
+    /// The hash of the partition key the rule finds in `bytes`, as a run's
+    /// partition filter holds it, or `None` if it finds none.
+    pub(crate) fn hash_of(self, bytes: &[u8]) -> Option<u64> {
+        self.slice(bytes).map(crate::run::key_hash)
+    }
+
+    /// The rule as persisted beside a run's partition filter: equal tags
+    /// find equal routing bytes in every key. 0 for a rule that cannot be
+    /// compared across opens ([`Custom`](Self::Custom)) or builds no filter
+    /// ([`WholeKey`](Self::WholeKey)).
+    pub(crate) fn tag(self) -> u64 {
+        match self {
+            Self::WholeKey | Self::Custom(_) => 0,
+            // No key is longer than `u32::MAX` bytes, so longer prefixes
+            // find nothing alike.
+            Self::Prefix(n) => 1 | (n.min(u32::MAX as usize) as u64) << 8,
+            Self::Until(delim) => 2 | u64::from(delim) << 8,
         }
     }
 

@@ -6,11 +6,16 @@
 //! compactions proceed while files are written, outside the state lock.
 //!
 //! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
-//! by little-endian Bloom words and their CRC-32; `dicts/<16-hex-digit DictionaryId>`
+//! by the little-endian Bloom words of the key filter, then of the partition filter, the
+//! partition rule's tag (`u64`, 0 for none or a rule that cannot be compared across opens),
+//! the key filter's length in bytes (`u32`) and a CRC-32 of everything after the run;
+//! `dicts/<16-hex-digit DictionaryId>`
 //! holds each referenced trained dictionary (format 1) with its CRC-32. The manifest records both
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership, then
-//! checks copies across runs, without rebuilding filters.
+//! checks copies across runs, without rebuilding filters. A partition filter
+//! whose tag is not the opening engine's rule is kept for later checkpoints but
+//! neither checked nor used.
 //! `ckpt-<20-digit generation>/MANIFEST` (manifest format 2; see [`Manifest`])
 //! records the keyspaces with their IDs, names and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
@@ -317,7 +322,7 @@ mod tests {
         let (_, _, mut manifest) = committed_manifest(&dir).unwrap();
         for (run_len, len) in [
             (u32::MAX as u64 + 1, u32::MAX as u64 + 5),
-            (48, 48 + crate::run::MAX_FILTER_BYTES as u64 + 5),
+            (48, 48 + 2 * crate::run::MAX_FILTER_BYTES as u64 + 17),
             (48, u64::MAX),
         ] {
             manifest.runs[0].run_len = run_len;

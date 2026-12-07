@@ -391,7 +391,7 @@ fn declining_a_copy_after_reading_its_bound_reloads_the_next_block() {
     let previous = u32::from_be_bytes(cursor.head_key().unwrap().0.try_into().unwrap());
     cursor.consume_head();
     let mut last = Vec::new();
-    cursor.block_max(&mut last).unwrap();
+    cursor.block_max(&mut last, None).unwrap();
     // The output declines to copy this frame; resume ordinary decoding.
     for expected in previous + 1..30 {
         let record = cursor.next_record().unwrap().unwrap();

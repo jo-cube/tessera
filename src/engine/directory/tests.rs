@@ -207,7 +207,7 @@ fn grouped_scan(
     workspace: &mut LogicalWorkspace,
 ) -> Result<Vec<Live>, ReadError> {
     let mut cursor = LogicalCursor::grouped(directory, directory.groups(), workspace);
-    cursor.seek_prefix(prefix)?;
+    cursor.seek_prefix(prefix, None)?;
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record()? {
         out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -222,7 +222,7 @@ fn flat_scan(
     workspace: &mut LogicalWorkspace,
 ) -> Result<Vec<Live>, ReadError> {
     let mut cursor = LogicalCursor::over(runs.iter().map(|run| run.run.view()), workspace);
-    cursor.seek_prefix(prefix)?;
+    cursor.seek_prefix(prefix, None)?;
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record()? {
         out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -464,7 +464,7 @@ fn damage_is_reported_only_where_a_read_must_open_the_run() {
 
     // A scan that reaches the damaged run fails, and keeps failing.
     let mut cursor = LogicalCursor::grouped(&directory, directory.groups(), &mut logical);
-    cursor.seek_prefix(b"").unwrap();
+    cursor.seek_prefix(b"", None).unwrap();
     let mut failed = None;
     for _ in 0..10 {
         if let Err(error) = cursor.next_record() {

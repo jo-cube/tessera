@@ -14,12 +14,13 @@ pub struct FlushReport {
     pub runs: usize,
     /// Stored bytes published.
     pub run_bytes: usize,
-    /// Key filters and physical segment metadata held beside stored bytes.
-    /// Shared dictionary storage is counted at engine scope.
+    /// Key and partition filters and physical segment metadata held beside
+    /// stored bytes. Shared dictionary storage is counted at engine scope.
     pub held_bytes: usize,
-    /// High-water bytes one flush run's filter construction held for key hashes,
-    /// freed when that run finished. Aggregated flush reports retain the
-    /// engine's high-water mark; an empty report returns zero.
+    /// High-water bytes one flush run's filter construction held for key and
+    /// partition-key hashes, freed when that run finished. Aggregated flush
+    /// reports retain the engine's high-water mark; an empty report returns
+    /// zero.
     pub filter_build_bytes: usize,
 }
 
@@ -34,7 +35,7 @@ pub struct EngineStats {
     pub chunk_bytes_held: usize,
     /// Frame bytes referenced by published runs.
     pub block_bytes_live: usize,
-    /// Bloom filter payload bytes of published runs.
+    /// Bloom filter payload bytes of published runs: key and partition filters.
     pub filter_bytes: usize,
     /// Block index bytes (entries, keys and rebuilt restart heads) of published runs.
     pub index_bytes: usize,
@@ -72,8 +73,9 @@ pub struct EngineStats {
     pub runs: usize,
     /// Published run bytes and distinct live keyspace dictionary bytes.
     pub run_bytes: usize,
-    /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`, plus prepared tables and dictionaries pinned only by snapshots.
+    /// Key and partition filters, restart heads and physical segment
+    /// metadata beside `run_bytes`, plus prepared tables and dictionaries
+    /// pinned only by snapshots.
     pub held_bytes: usize,
     /// Unused 1 MiB chunks available for reuse by this engine.
     pub pool_reserve_bytes: usize,
@@ -136,10 +138,11 @@ pub struct KeyspaceDetail {
     pub runs: usize,
     /// Stored run bytes and distinct live dictionary bytes of this keyspace.
     pub run_bytes: usize,
-    /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`. Prepared dictionary tables are charged at engine scope.
+    /// Key and partition filters, restart heads and physical segment
+    /// metadata beside `run_bytes`. Prepared dictionary tables are charged
+    /// at engine scope.
     pub held_bytes: usize,
-    /// Bloom filter payload bytes of its runs.
+    /// Bloom filter payload bytes of its runs: key and partition filters.
     pub filter_bytes: usize,
     /// Block index bytes of its runs.
     pub index_bytes: usize,
