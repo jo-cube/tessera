@@ -1,0 +1,448 @@
+//! Item–location prefix scans: many items of 100 to 2,000 records each,
+//! where one query reads every record of one item. Keys and values are
+//! functions of the item and record index, so large datasets need no input
+//! held in memory. See README.md.
+use crate::data::{MIB, Rng, mix};
+use crate::store::{Reader, Store};
+use crate::{Out, Span, hist, rec};
+use hdrhistogram::Histogram;
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+use tessera::diagnostics::EngineDiagnostics;
+
+/// Key: 8 hex digits of item, `/`, 8 hex digits of location.
+const KEY_LEN: usize = 17;
+const WINDOW: Duration = Duration::from_secs(3);
+/// Query bins by record count: (name, smallest, largest).
+const BINS: [(&str, usize, usize); 3] = [
+    ("n100", 100, 110),
+    ("n500", 495, 505),
+    ("n2000", 1990, 2000),
+];
+const SCANS: usize = 3000;
+const COUNTED: usize = 300;
+
+fn records(item: u32) -> usize {
+    100 + (mix(0x6974_656d ^ u64::from(item)) % 1901) as usize
+}
+
+/// Stored item ids are even, so the odd id after an item is absent and sorts
+/// between it and the next item.
+fn prefix(item: u32) -> [u8; 9] {
+    id_prefix(item * 2)
+}
+
+fn id_prefix(id: u32) -> [u8; 9] {
+    let mut p = [b'/'; 9];
+    p[..8].copy_from_slice(format!("{id:08x}").as_bytes());
+    p
+}
+
+/// Location ids of one item are distinct: an odd step is a bijection mod 2^32.
+fn key(item: u32, j: usize) -> [u8; KEY_LEN] {
+    let loc = (mix(u64::from(item)) as u32).wrapping_add((j as u32).wrapping_mul(0x9e37_79b1));
+    let mut k = [0u8; KEY_LEN];
+    k[..9].copy_from_slice(&prefix(item));
+    k[9..].copy_from_slice(format!("{loc:08x}").as_bytes());
+    k
+}
+
+fn value(item: u32, j: usize, version: u32, buf: &mut Vec<u8>) {
+    let h = mix((u64::from(item) << 32) ^ j as u64 ^ (u64::from(version) << 60));
+    buf.clear();
+    buf.extend_from_slice(
+        format!(
+            "q={:04};t={:010}",
+            h % 10_000,
+            1_700_000_000 + (h >> 20) % 100_000_000
+        )
+        .as_bytes(),
+    );
+}
+
+/// Writes every record of `items`, in order, in 256-record batches.
+fn write_items(
+    store: &Store,
+    items: impl Iterator<Item = u32>,
+    version: u32,
+    stop: &AtomicBool,
+) -> usize {
+    let (mut b, mut v, mut n) = (store.batch(), Vec::new(), 0usize);
+    let mut keys = Vec::with_capacity(256);
+    let mut values = Vec::with_capacity(256);
+    for item in items {
+        for j in 0..records(item) {
+            value(item, j, version, &mut v);
+            keys.push(key(item, j));
+            values.push(v.clone());
+            if keys.len() == 256 {
+                keys.iter()
+                    .zip(&values)
+                    .for_each(|(k, v)| b.push(k, Some(v)));
+                store.write(&mut b);
+                (n, keys, values) = (n + 256, Vec::with_capacity(256), Vec::with_capacity(256));
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    if !keys.is_empty() {
+        n += keys.len();
+        keys.iter()
+            .zip(&values)
+            .for_each(|(k, v)| b.push(k, Some(v)));
+        store.write(&mut b);
+    }
+    n
+}
+
+/// Scans `item` and returns (records, returned key and value bytes).
+fn scan(store: &Store, r: &mut Reader, item: u32) -> (usize, usize) {
+    scan_prefix(store, r, &prefix(item))
+}
+
+fn scan_prefix(store: &Store, r: &mut Reader, prefix: &[u8]) -> (usize, usize) {
+    let (mut count, mut bytes) = (0, 0);
+    store.scan(prefix, r, |k, v| {
+        std::hint::black_box(v);
+        count += 1;
+        bytes += k.len() + v.len();
+    });
+    (count, bytes)
+}
+
+pub fn run(engine: &str, out: &Out) {
+    let scale: usize = std::env::var("TESSERA_BENCH_SCALE").map_or(1, |s| s.parse().unwrap());
+    let count: u32 = std::env::var("TESSERA_BENCH_ITEMS").map_or(8192, |s| s.parse().unwrap());
+    let count = (count as usize / scale).max(64) as u32;
+    let rule = std::env::var("TESSERA_BENCH_ITEM_RULE").unwrap_or_else(|_| "hashed".into());
+    let mut order: Vec<u32> = (0..count).collect();
+    Rng(0x6974_6f72 ^ u64::from(count)).shuffle(&mut order);
+    let n: usize = order.iter().map(|&i| records(i)).sum();
+    let raw = n * (KEY_LEN + 19);
+    let bins: Vec<Vec<u32>> = BINS
+        .iter()
+        .map(|&(_, lo, hi)| {
+            (0..count)
+                .filter(|&i| (lo..=hi).contains(&records(i)))
+                .collect()
+        })
+        .collect();
+    let case = "items";
+    out.emit(case, "items", count);
+    out.emit(case, "records", n);
+    out.emit(case, "raw_mib", format!("{:.0}", raw as f64 / MIB as f64));
+    let dir = format!("{}/items-{engine}", crate::MOUNT);
+    let store = match engine {
+        "tessera" => {
+            let e = tessera::Engine::in_memory(Store::tessera_options()).unwrap();
+            let key = match rule.as_str() {
+                "hashed" => tessera::PartitionKey::WholeKey,
+                "until" => tessera::PartitionKey::Until(b'/'),
+                other => panic!("TESSERA_BENCH_ITEM_RULE=hashed|until, not {other}"),
+            };
+            out.emit(case, "rule", &rule);
+            let ks = e.keyspace_with("bench", key).unwrap();
+            Store::T(e, ks)
+        }
+        "r-small" => Store::rocks(&dir, 128 << 20),
+        _ => Store::rocks(&dir, raw as u64 * 5 / 4),
+    };
+    thread::spawn(|| {
+        loop {
+            if crate::rss() + crate::disk_used() > crate::LIMIT {
+                eprintln!("ABORT: RSS + RAM disk exceeds the limit");
+                std::process::exit(79);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let span = Span::new();
+    write_items(&store, order.iter().copied(), 0, &AtomicBool::new(false));
+    store.drain();
+    span.finish(out, "items_load", n, raw);
+    if let Some(e) = store.engine() {
+        let s = e.engine_stats();
+        out.emit(case, "partitions", s.partitions);
+        out.emit(case, "level0_runs", s.level0_runs);
+        out.emit(case, "levels", s.levels);
+        out.emit(case, "runs", s.runs);
+        out.emit(
+            case,
+            "stored_mib",
+            format!("{:.1}", s.run_bytes as f64 / MIB as f64),
+        );
+        let shape = tessera::diagnostics::streaming_shape(e);
+        let per_level: Vec<String> = shape.runs_per_level.iter().map(usize::to_string).collect();
+        out.emit(case, "runs_per_level", per_level.join("|"));
+        out.emit(case, "max_overlap", s.max_overlap);
+    }
+
+    // After load and drain: latency, then counted scans per bin.
+    let mut rng = Rng(0x7363_616e ^ u64::from(count));
+    let mut r = store.reader();
+    for ((name, _, _), items) in BINS.iter().zip(&bins) {
+        if items.is_empty() {
+            continue;
+        }
+        let row = format!("items_{name}");
+        let picks: Vec<u32> = (0..SCANS).map(|_| items[rng.n(items.len())]).collect();
+        let (c0, b0, _) = r.read_counters();
+        let (mut h, mut bad, mut returned) = (hist(), 0, 0);
+        for &item in &picks {
+            let t = Instant::now();
+            let (got, bytes) = scan(&store, &mut r, item);
+            rec(&mut h, t);
+            bad += usize::from(got != records(item));
+            returned += bytes;
+        }
+        let (c1, b1, _) = r.read_counters();
+        out.emit(&row, "items_in_bin", items.len());
+        out.lat(&row, &h);
+        out.emit(&row, "mean_us", format!("{:.2}", h.mean() / 1e3));
+        out.emit(&row, "errors", bad);
+        if store.engine().is_some() {
+            let scans = picks.len() as f64;
+            out.emit(
+                &row,
+                "blocks_per_scan",
+                format!("{:.2}", (b1 - b0) as f64 / scans),
+            );
+            out.emit(
+                &row,
+                "decoded_kib_per_scan",
+                format!("{:.1}", (c1 - c0) as f64 / scans / 1024.0),
+            );
+            out.emit(
+                &row,
+                "returned_kib_per_scan",
+                format!("{:.1}", returned as f64 / scans / 1024.0),
+            );
+            out.emit(
+                &row,
+                "decoded_per_returned",
+                format!("{:.2}", (c1 - c0) as f64 / returned as f64),
+            );
+            counted(&store, &mut r, &picks[..COUNTED], &row, out);
+        }
+        assert_eq!(bad, 0, "items scan gate failed in {row}");
+    }
+    // Absent items: inside the key range, and above every key.
+    for (name, below) in [("miss_in", true), ("miss_out", false)] {
+        let row = format!("items_{name}");
+        let (c0, b0, _) = r.read_counters();
+        let mut h = hist();
+        for _ in 0..SCANS {
+            let id = if below {
+                rng.n(count as usize) as u32 * 2 + 1
+            } else {
+                u32::MAX
+            };
+            let t = Instant::now();
+            let (got, _) = scan_prefix(&store, &mut r, &id_prefix(id));
+            rec(&mut h, t);
+            assert_eq!(got, 0, "absent item found in {row}");
+        }
+        let (c1, b1, _) = r.read_counters();
+        out.lat(&row, &h);
+        out.emit(&row, "mean_us", format!("{:.2}", h.mean() / 1e3));
+        if store.engine().is_some() {
+            let scans = SCANS as f64;
+            out.emit(
+                &row,
+                "blocks_per_scan",
+                format!("{:.2}", (b1 - b0) as f64 / scans),
+            );
+            out.emit(
+                &row,
+                "decoded_kib_per_scan",
+                format!("{:.1}", (c1 - c0) as f64 / scans / 1024.0),
+            );
+        }
+    }
+    drop(r);
+
+    // One writer rewriting whole items while one scanner runs closed-loop.
+    let modes: &[&str] = if store.engine().is_some() {
+        &["write_only", "scan_hold", "scan_release", "write_only2"]
+    } else {
+        &["write_only", "scan_hold", "write_only2"]
+    };
+    for (version, mode) in modes.iter().enumerate() {
+        writer_phase(&store, &order, &bins, mode, version as u32 + 1, out);
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Distinct runs and blocks decoded per scan by level, through the block
+/// observer, outside the timed scans.
+fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
+    let e = store.engine().unwrap();
+    let (depth, levels) = tessera::diagnostics::run_levels(e);
+    let seen: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let sink = Rc::clone(&seen);
+    let (mut runs, mut by_level) = (0usize, vec![0usize; depth + 1]);
+    tessera::diagnostics::with_block_observer(
+        Box::new(move |ev| sink.borrow_mut().push(ev.run_id)),
+        || {
+            for &item in picks {
+                seen.borrow_mut().clear();
+                scan(store, r, item);
+                let ids = seen.borrow();
+                runs += ids.iter().collect::<HashSet<_>>().len();
+                for id in ids.iter() {
+                    by_level[levels.get(id).copied().unwrap_or(0)] += 1;
+                }
+            }
+        },
+    );
+    let scans = picks.len() as f64;
+    out.emit(
+        row,
+        "runs_decoded_per_scan",
+        format!("{:.2}", runs as f64 / scans),
+    );
+    let per: Vec<String> = by_level
+        .iter()
+        .map(|&b| format!("{:.2}", b as f64 / scans))
+        .collect();
+    out.emit(row, "blocks_by_level", per.join("|"));
+}
+
+fn writer_phase(
+    store: &Store,
+    order: &[u32],
+    bins: &[Vec<u32>],
+    mode: &str,
+    version: u32,
+    out: &Out,
+) {
+    let row = format!("items_w_{mode}");
+    let scanning = mode.starts_with("scan");
+    let release = mode == "scan_release";
+    let stop = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let (written, scanner) = thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let mut rng = Rng(0x7772_6974 ^ u64::from(version));
+            let items = std::iter::from_fn(|| Some(order[rng.n(order.len())]));
+            write_items(store, items, version, &stop)
+        });
+        let scanner = scanning.then(|| {
+            s.spawn(|| {
+                let mut rng = Rng(0x7363_6e72 ^ u64::from(version));
+                // One histogram and block count per bin, then the absent item.
+                let mut hs: Vec<Histogram<u64>> = (0..=BINS.len()).map(|_| hist()).collect();
+                let mut per_bin = vec![0u64; BINS.len() + 1];
+                let (mut bad, mut scans, mut pinned, mut samples) =
+                    (0usize, 0usize, 0usize, 0usize);
+                let (mut tables, mut parts, mut l0) = (0usize, 0usize, 0usize);
+                let (mut blocks, mut decoded) = (0u64, 0u64);
+                let mut r = Some(store.reader());
+                while t0.elapsed() < WINDOW {
+                    if let Some(e) = store.engine()
+                        && scans % 8 == 0
+                    {
+                        // What writes copied since the previous scan's view.
+                        let st = e.engine_stats();
+                        pinned += st.active.pinned;
+                        tables += st.frozen_tables;
+                        l0 += st.level0_runs;
+                        parts = st.partitions;
+                        samples += 1;
+                    }
+                    let mut bin = scans % (BINS.len() + 1);
+                    while bin < BINS.len() && bins[bin].is_empty() {
+                        bin += 1;
+                    }
+                    let (prefix, want) = match bins.get(bin) {
+                        Some(items) => {
+                            let item = items[rng.n(items.len())];
+                            (prefix(item), records(item))
+                        }
+                        None => (id_prefix(u32::MAX), 0),
+                    };
+                    let reader = r.get_or_insert_with(|| store.reader());
+                    let (c0, b0, _) = reader.read_counters();
+                    let t = Instant::now();
+                    let (got, _) = scan_prefix(store, reader, &prefix);
+                    let elapsed = t.elapsed();
+                    let (c1, b1, _) = reader.read_counters();
+                    (blocks, decoded) = (blocks + b1 - b0, decoded + c1 - c0);
+                    per_bin[bin] += b1 - b0;
+                    if release {
+                        r = None;
+                    }
+                    hs[bin].saturating_record(elapsed.as_nanos() as u64);
+                    bad += usize::from(got != want);
+                    scans += 1;
+                }
+                let shape = (samples, tables, parts, l0, blocks, decoded, per_bin);
+                (hs, bad, scans, pinned, shape)
+            })
+        });
+        thread::sleep(WINDOW.saturating_sub(t0.elapsed()));
+        stop.store(true, Ordering::Relaxed);
+        (writer.join().unwrap(), scanner.map(|h| h.join().unwrap()))
+    });
+    let wall = t0.elapsed().as_secs_f64();
+    out.emit(&row, "write_rec_s", format!("{:.0}", written as f64 / wall));
+    if let Some((hs, bad, scans, pinned, shape)) = scanner {
+        let (samples, tables, parts, l0, blocks, decoded, per_bin) = shape;
+        out.emit(&row, "scan_ops_s", format!("{:.0}", scans as f64 / wall));
+        let names = BINS.iter().map(|b| b.0).chain(["miss_out"]);
+        for ((name, h), blocks) in names.zip(&hs).zip(&per_bin) {
+            if h.len() > 0 {
+                out.lat(&format!("{row}_{name}"), h);
+                if store.engine().is_some() {
+                    let per = *blocks as f64 / h.len() as f64;
+                    out.emit(
+                        &format!("{row}_{name}"),
+                        "blocks_per_scan",
+                        format!("{per:.2}"),
+                    );
+                }
+            }
+        }
+        if samples > 0 {
+            out.emit(
+                &row,
+                "pinned_kib_at_scan",
+                format!("{:.0}", pinned as f64 / samples as f64 / 1024.0),
+            );
+            out.emit(
+                &row,
+                "frozen_tables",
+                format!("{:.2}", tables as f64 / samples as f64),
+            );
+            out.emit(&row, "partitions", parts);
+            out.emit(
+                &row,
+                "level0_runs",
+                format!("{:.2}", l0 as f64 / samples as f64),
+            );
+            out.emit(
+                &row,
+                "blocks_per_scan",
+                format!("{:.2}", blocks as f64 / scans as f64),
+            );
+            out.emit(
+                &row,
+                "decoded_kib_per_scan",
+                format!("{:.1}", decoded as f64 / scans as f64 / 1024.0),
+            );
+        }
+        out.emit(&row, "errors", bad);
+        assert_eq!(bad, 0, "items scan gate failed in {row}");
+    }
+    store.drain();
+}

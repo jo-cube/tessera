@@ -32,7 +32,7 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
 `update_heavy`, `reader_scale`, `writer_scale`, `zipf`, `scan_write`,
-`stream_state` and `view` when named via `--case`. Datasets
+`stream_state`, `view` and `items` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
 updated state first; `writer_scale` opens a fresh store per configuration.
@@ -225,6 +225,26 @@ Additional selectable cases:
   partition. Writers overwrite single records; every scan must return its
   whole group. Reports `write_ops_s`, `scan_ops_s` and both latencies.
   `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per second.
+- `items` (alone, with one `--dataset` that only labels the rows): item to
+  location scans. `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
+  `TESSERA_BENCH_SCALE`) of 100 to 2,000 records, uniform by item, keyed
+  `<item:8 hex>/<location:8 hex>` with 19-byte values. Every record is
+  generated from its item and index, so no input is held in memory. The load
+  writes items in shuffled order, each item's records together, in 256-record
+  batches, then drains. Scans of `<item>/` for items of 100–110, 495–505 and
+  1,990–2,000 records report latency and, on Tessera, blocks and decoded
+  bytes per scan, decoded per returned byte, and runs decoded and blocks per
+  level (block observer, outside the timed scans). Stored item ids are even;
+  `miss_in` scans an absent odd id inside the key range and `miss_out` one
+  above every key. Then one writer rewrites random whole items for 3 s each:
+  alone, beside a closed-loop scanner that keeps its `Reader` (`scan_hold`),
+  beside one that drops it after every scan (`scan_release`, Tessera only),
+  and alone again. The scanner cycles through the bins and `miss_out`. Rows
+  report writer records/s, scan rate and latency per bin, and on Tessera
+  blocks per scan per bin, and the active memtables' pinned bytes, frozen
+  tables and level-0 runs sampled before every eighth scan.
+  `TESSERA_BENCH_ITEM_RULE=hashed|until` keys the Tessera keyspace with
+  `WholeKey` (default) or `Until(b'/')`.
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.

@@ -2,6 +2,7 @@
 //! each dataset and engine in a child process with a deadline and memory guard.
 //! Results and oracle checks share deterministic inputs; see README.md.
 mod data;
+mod items;
 mod scaling;
 mod store;
 mod stream;
@@ -490,7 +491,7 @@ impl Span {
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
 const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
-    scan_write,stream_state,view";
+    scan_write,stream_state,view,items";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -536,6 +537,10 @@ impl Filter {
         assert!(
             !wants(&f.cases, "scan_write") || f.engines == "tessera",
             "scan_write runs with --engine tessera"
+        );
+        assert!(
+            !wants(&f.cases, "items") || (f.cases == "items" && !f.datasets.contains(',')),
+            "items runs alone with one --dataset, which only labels its rows"
         );
         assert!(
             !wants(&f.cases, "view")
@@ -715,6 +720,10 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
     let out = Out {
         prefix: format!("{ds},{engine}"),
     };
+    if cases == "items" {
+        items::run(engine, &out);
+        return;
+    }
     let t = Instant::now();
     let mut data = generate(ds);
     let n = data.recs.len();
