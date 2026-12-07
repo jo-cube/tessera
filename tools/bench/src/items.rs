@@ -10,11 +10,11 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
-use tessera::diagnostics::EngineDiagnostics;
+use tessera::diagnostics::{EngineDiagnostics, maintenance};
 
 /// Key: 8 hex digits of item, `/`, 8 hex digits of location.
 const KEY_LEN: usize = 17;
@@ -66,6 +66,24 @@ fn value(item: u32, j: usize, version: u32, buf: &mut Vec<u8>) {
     );
 }
 
+/// Whether the writer phase's scanner or pinner holds a view now. A scan
+/// drops its reader's previous view when it starts, so the flag is cleared
+/// before each scan and set once the scan has its new view.
+static VIEW_HELD: AtomicBool = AtomicBool::new(false);
+/// Writer batches; those with a view held when the write returned (so held
+/// when it took its locks: a snapshot cannot be taken while it holds them);
+/// and those with a view held before or after.
+static BATCHES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+fn write_batch(store: &Store, b: &mut crate::store::Batch) {
+    let before = VIEW_HELD.load(Ordering::SeqCst);
+    store.write(b);
+    let after = VIEW_HELD.load(Ordering::SeqCst);
+    BATCHES[0].fetch_add(1, Ordering::Relaxed);
+    BATCHES[1].fetch_add(usize::from(after), Ordering::Relaxed);
+    BATCHES[2].fetch_add(usize::from(before || after), Ordering::Relaxed);
+}
+
 /// Writes every record of `items`, in order, in 256-record batches.
 fn write_items(
     store: &Store,
@@ -85,7 +103,7 @@ fn write_items(
                 keys.iter()
                     .zip(&values)
                     .for_each(|(k, v)| b.push(k, Some(v)));
-                store.write(&mut b);
+                write_batch(store, &mut b);
                 (n, keys, values) = (n + 256, Vec::with_capacity(256), Vec::with_capacity(256));
             }
         }
@@ -98,7 +116,7 @@ fn write_items(
         keys.iter()
             .zip(&values)
             .for_each(|(k, v)| b.push(k, Some(v)));
-        store.write(&mut b);
+        write_batch(store, &mut b);
     }
     n
 }
@@ -110,7 +128,9 @@ fn scan(store: &Store, r: &mut Reader, item: u32) -> (usize, usize) {
 
 fn scan_prefix(store: &Store, r: &mut Reader, prefix: &[u8]) -> (usize, usize) {
     let (mut count, mut bytes) = (0, 0);
-    store.scan(prefix, r, |k, v| {
+    VIEW_HELD.store(false, Ordering::SeqCst);
+    let opened = || VIEW_HELD.store(true, Ordering::SeqCst);
+    store.scan_opened(prefix, r, opened, |k, v| {
         std::hint::black_box(v);
         count += 1;
         bytes += k.len() + v.len();
@@ -273,16 +293,25 @@ pub fn run(engine: &str, out: &Out) {
     drop(r);
 
     // One writer rewriting whole items while one scanner runs closed-loop.
-    let modes: &[&str] = if store.engine().is_some() {
-        &["write_only", "scan_hold", "scan_release", "write_only2"]
+    // TESSERA_BENCH_ITEM_MODES picks the phases (Tessera only for the snap
+    // and pin modes): see README.md.
+    let default_modes = if store.engine().is_some() {
+        "write_only,scan_hold,scan_release,write_only2"
     } else {
-        &["write_only", "scan_hold", "write_only2"]
+        "write_only,scan_hold,write_only2"
     };
-    for (version, mode) in modes.iter().enumerate() {
+    let modes = std::env::var("TESSERA_BENCH_ITEM_MODES").unwrap_or_else(|_| default_modes.into());
+    for (version, mode) in modes.split(',').enumerate() {
         writer_phase(&store, &order, &bins, mode, version as u32 + 1, out);
     }
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bytes the engine's memtable writes copied since their oldest live views.
+fn pinned_bytes(e: &tessera::Engine) -> usize {
+    let st = e.engine_stats();
+    st.active.pinned + st.frozen.map_or(0, |f| f.pinned)
 }
 
 /// Distinct runs and blocks decoded per scan by level, through the block
@@ -329,11 +358,57 @@ fn writer_phase(
     out: &Out,
 ) {
     let row = format!("items_w_{mode}");
-    let scanning = mode.starts_with("scan");
-    let release = mode == "scan_release";
+    // `snap_*` scans only an absent prefix above every key: a snapshot and
+    // no block decode. `pin<ms>` holds an engine snapshot, replaced every
+    // <ms> milliseconds (default 20), and does not scan.
+    let snap_only = mode.starts_with("snap");
+    let scanning = mode.starts_with("scan") || snap_only;
+    let release = mode.ends_with("_release");
+    let pin = mode.strip_prefix("pin").map(|ms| {
+        Duration::from_millis(if ms.is_empty() {
+            20
+        } else {
+            ms.parse().unwrap()
+        })
+    });
+    assert!(
+        scanning || pin.is_some() || mode.starts_with("write_only"),
+        "unknown items mode {mode}"
+    );
+    // Sampling takes every partition lock while the previous scan's view
+    // is still held, so it can make a write copy for that view: 0 turns it
+    // off.
+    let sample_every: usize =
+        std::env::var("TESSERA_BENCH_ITEM_SAMPLE").map_or(8, |s| s.parse().unwrap());
+    let before = store.engine().map(|e| (maintenance(e), e.engine_stats()));
+    VIEW_HELD.store(false, Ordering::SeqCst);
+    BATCHES.iter().for_each(|c| c.store(0, Ordering::Relaxed));
     let stop = AtomicBool::new(false);
     let t0 = Instant::now();
-    let (written, scanner) = thread::scope(|s| {
+    let (written, scanner, pins) = thread::scope(|s| {
+        let pinner = pin.map(|every| {
+            s.spawn(move || {
+                let e = store.engine().expect("pin mode needs Tessera");
+                let (mut pinned, mut samples, mut taken) = (0usize, 0usize, 0usize);
+                let mut held = None;
+                while t0.elapsed() < WINDOW {
+                    // `pin0` replaces its snapshot without pause or samples.
+                    if held.is_some() && !every.is_zero() {
+                        pinned += pinned_bytes(e);
+                        samples += 1;
+                    }
+                    held = Some(e.snapshot());
+                    taken += 1;
+                    VIEW_HELD.store(true, Ordering::SeqCst);
+                    if !every.is_zero() {
+                        thread::sleep(every);
+                    }
+                }
+                VIEW_HELD.store(false, Ordering::SeqCst);
+                drop(held);
+                (pinned, samples, taken)
+            })
+        });
         let writer = s.spawn(|| {
             let mut rng = Rng(0x7772_6974 ^ u64::from(version));
             let items = std::iter::from_fn(|| Some(order[rng.n(order.len())]));
@@ -352,17 +427,22 @@ fn writer_phase(
                 let mut r = Some(store.reader());
                 while t0.elapsed() < WINDOW {
                     if let Some(e) = store.engine()
-                        && scans % 8 == 0
+                        && sample_every > 0
+                        && scans % sample_every == 0
                     {
                         // What writes copied since the previous scan's view.
                         let st = e.engine_stats();
-                        pinned += st.active.pinned;
+                        pinned += st.active.pinned + st.frozen.map_or(0, |f| f.pinned);
                         tables += st.frozen_tables;
                         l0 += st.level0_runs;
                         parts = st.partitions;
                         samples += 1;
                     }
-                    let mut bin = scans % (BINS.len() + 1);
+                    let mut bin = if snap_only {
+                        BINS.len()
+                    } else {
+                        scans % (BINS.len() + 1)
+                    };
                     while bin < BINS.len() && bins[bin].is_empty() {
                         bin += 1;
                     }
@@ -383,6 +463,7 @@ fn writer_phase(
                     per_bin[bin] += b1 - b0;
                     if release {
                         r = None;
+                        VIEW_HELD.store(false, Ordering::SeqCst);
                     }
                     hs[bin].saturating_record(elapsed.as_nanos() as u64);
                     bad += usize::from(got != want);
@@ -394,13 +475,81 @@ fn writer_phase(
         });
         thread::sleep(WINDOW.saturating_sub(t0.elapsed()));
         stop.store(true, Ordering::Relaxed);
-        (writer.join().unwrap(), scanner.map(|h| h.join().unwrap()))
+        (
+            writer.join().unwrap(),
+            scanner.map(|h| h.join().unwrap()),
+            pinner.map(|h| h.join().unwrap()),
+        )
     });
     let wall = t0.elapsed().as_secs_f64();
     out.emit(&row, "write_rec_s", format!("{:.0}", written as f64 / wall));
+    out.emit(&row, "written", written);
+    out.emit(&row, "batches", BATCHES[0].load(Ordering::Relaxed));
+    out.emit(&row, "viewed_batches", BATCHES[1].load(Ordering::Relaxed));
+    out.emit(
+        &row,
+        "viewed_batches_hi",
+        BATCHES[2].load(Ordering::Relaxed),
+    );
+    out.emit(&row, "wall_s", format!("{wall:.3}"));
+    if let (Some(e), Some((m0, s0))) = (store.engine(), before) {
+        let (m1, s1) = (maintenance(e), e.engine_stats());
+        let ms = |a: u64, b: u64| format!("{:.2}", (b - a) as f64 / 1e6);
+        out.emit(&row, "write_locks", m1.write_locks - m0.write_locks);
+        out.emit(
+            &row,
+            "write_lock_wait_ms",
+            ms(m0.write_lock_wait_ns, m1.write_lock_wait_ns),
+        );
+        out.emit(&row, "read_locks", m1.read_locks - m0.read_locks);
+        out.emit(
+            &row,
+            "read_lock_wait_ms",
+            ms(m0.read_lock_wait_ns, m1.read_lock_wait_ns),
+        );
+        out.emit(&row, "gate_waits", m1.gate_waits - m0.gate_waits);
+        out.emit(
+            &row,
+            "writer_wait_ms",
+            ms(m0.writer_wait_ns, m1.writer_wait_ns),
+        );
+        out.emit(
+            &row,
+            "flush_wait_ms",
+            ms(m0.flush_wait_ns, m1.flush_wait_ns),
+        );
+        out.emit(
+            &row,
+            "memory_wait_ms",
+            ms(m0.memory_wait_ns, m1.memory_wait_ns),
+        );
+        out.emit(
+            &row,
+            "level0_wait_ms",
+            ms(m0.level0_wait_ns, m1.level0_wait_ns),
+        );
+        out.emit(&row, "flushes", s1.flushes - s0.flushes);
+        out.emit(
+            &row,
+            "flushed_mib",
+            format!(
+                "{:.1}",
+                (s1.flushed_bytes - s0.flushed_bytes) as f64 / MIB as f64
+            ),
+        );
+    }
+    if let Some((pinned, samples, taken)) = pins {
+        out.emit(&row, "pins", taken);
+        out.emit(
+            &row,
+            "pinned_kib_at_pin",
+            format!("{:.0}", pinned as f64 / samples.max(1) as f64 / 1024.0),
+        );
+    }
     if let Some((hs, bad, scans, pinned, shape)) = scanner {
         let (samples, tables, parts, l0, blocks, decoded, per_bin) = shape;
         out.emit(&row, "scan_ops_s", format!("{:.0}", scans as f64 / wall));
+        out.emit(&row, "scans", scans);
         let names = BINS.iter().map(|b| b.0).chain(["miss_out"]);
         for ((name, h), blocks) in names.zip(&hs).zip(&per_bin) {
             if h.len() > 0 {

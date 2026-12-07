@@ -364,10 +364,22 @@ impl Store {
             }
         }
     }
-    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, prefix: &[u8], r: &mut Reader, mut f: F) {
+    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, prefix: &[u8], r: &mut Reader, f: F) {
+        self.scan_opened(prefix, r, || (), f)
+    }
+    /// [`scan`](Self::scan), calling `opened` once Tessera's scan holds its
+    /// view, before the first record.
+    pub fn scan_opened<F: FnMut(&[u8], &[u8])>(
+        &self,
+        prefix: &[u8],
+        r: &mut Reader,
+        opened: impl FnOnce(),
+        mut f: F,
+    ) {
         match self {
             Self::T(_, ks) => {
                 let mut scan = r.t.as_mut().unwrap().prefix(ks, prefix);
+                opened();
                 while let Some((k, v)) = scan.next().unwrap() {
                     f(k, v)
                 }

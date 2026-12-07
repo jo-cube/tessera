@@ -241,10 +241,22 @@ Additional selectable cases:
   beside one that drops it after every scan (`scan_release`, Tessera only),
   and alone again. The scanner cycles through the bins and `miss_out`. Rows
   report writer records/s, scan rate and latency per bin, and on Tessera
-  blocks per scan per bin, and the active memtables' pinned bytes, frozen
-  tables and level-0 runs sampled before every eighth scan.
+  blocks per scan per bin, and the memtables' pinned bytes, frozen
+  tables and level-0 runs sampled before every eighth scan, plus each
+  phase's lock acquisitions and waits, writer waits and flushes.
   `TESSERA_BENCH_ITEM_RULE=hashed|until` keys the Tessera keyspace with
-  `WholeKey` (default) or `Until(b'/')`.
+  `WholeKey` (default) or `Until(b'/')`. `TESSERA_BENCH_ITEM_MODES` lists
+  the writer phases instead, in order; besides the above, on Tessera only:
+  `snap_hold` and `snap_release`, scanners of the `miss_out` prefix only (a
+  snapshot without block decodes), and `pin<ms>` (`pin` is `pin20`), which
+  holds an engine snapshot replaced every `<ms>` milliseconds and reports
+  the bytes writes copied while each was held (`pin0` replaces it
+  continuously and reports nothing). Every phase counts writer
+  batches and those that ran while the scanner or pinner held a view
+  (`viewed_batches`, a lower bound; `viewed_batches_hi`, an upper one).
+  `TESSERA_BENCH_ITEM_SAMPLE` sets the scanner's sampling interval (default
+  8; 0 turns it off, since a sample holds every partition lock while the
+  previous view is still alive).
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks.
