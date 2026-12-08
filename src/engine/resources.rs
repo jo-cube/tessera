@@ -6,6 +6,11 @@ use super::*;
 use crate::ledger::{Account, Admitted, BuildClass, Ledger, WriterState};
 use std::sync::atomic::Ordering;
 
+/// A full writer with nothing to reclaim rotates active tables only while
+/// they hold at least this fraction of the writer ceiling (or, if smaller,
+/// a quiet tail); a smaller table could free too little to be worth a flush.
+const MIN_TABLE_DIVISOR: usize = 32;
+
 /// What a writer asks admission for. Deletes whose keyspace holds data may use
 /// the engine-wide delete reserve above the writer ceiling.
 #[derive(Clone, Copy)]
@@ -570,7 +575,16 @@ impl Core {
                 });
                 continue;
             }
-            if active_charged > 0 && (active_charged >= self.quiet_tail_min() || reclaim_idle) {
+            // With nothing to reclaim, only rotation can free writer memory,
+            // and at most the active tables' bytes. Once everything else
+            // leaves them less than the smallest worth flushing, the engine is
+            // full: rotating would flush a table every few writes and merge
+            // each into the bottom level, so the writer is refused below.
+            let worth_flushing = (writer_ceiling / MIN_TABLE_DIVISOR).min(self.quiet_tail_min());
+            if active_charged > 0
+                && (active_charged >= self.quiet_tail_min()
+                    || reclaim_idle && active_charged >= worth_flushing)
+            {
                 self.rotate_all(Some(epoch), 0, true, true);
                 continue;
             }
@@ -1346,6 +1360,55 @@ mod tests {
         assert_eq!(released.snapshot_bytes, 0);
         assert!(released.used < held.used);
         assert_eq!(engine.ks().put_seq(b"new", b"value"), Ok(3));
+    }
+
+    /// When everything but the active table fills the writer ceiling and
+    /// nothing is reclaimable, a full writer is refused rather than flush a
+    /// table too small to matter. Overwriting one key otherwise flushes every
+    /// few writes forever: each flush frees the overwritten versions, so the
+    /// store never fills and the writer is never refused.
+    #[test]
+    fn a_full_writer_with_only_a_small_table_to_flush_is_refused() {
+        let mut core = Core::new(&Options {
+            memtable_size: 4 << 20,
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        });
+        let limit = 16 << 20;
+        core.memory_limit = Some(limit);
+        core.policy = CompactionPolicy::for_memory(Some(limit));
+        core.configure_ledger();
+        let (writer_ceiling, _) = core.chunks.ledger().writer_limits();
+        let worth_flushing = (writer_ceiling / MIN_TABLE_DIVISOR).min(core.quiet_tail_min());
+        let room = worth_flushing / 2;
+        // Stands in for runs with nothing to reclaim, leaving the table
+        // `room` below the ceiling, without allocating it.
+        let _runs = core
+            .chunks
+            .ledger()
+            .charge(Account::Runs, writer_ceiling - room - core.usage_all().used);
+        let options = Options {
+            background_compaction: None,
+            ..Options::default()
+        };
+        let engine = Engine::start(core, &options, None, None).unwrap();
+        let ks = engine.ks();
+        // Far more writes than `room` holds; without the refusal all succeed.
+        let mut admitted = 0;
+        let last = loop {
+            match ks.put_seq(b"key", &[7; 4096]) {
+                Ok(_) if admitted < 1_000 => admitted += 1,
+                last => break last,
+            }
+        };
+        assert!(admitted > 0, "the writer is open below the ceiling");
+        assert!(
+            matches!(last, Err(UpdateError::MemoryLimit { .. })),
+            "a full writer with only a small table to flush is refused: {last:?}"
+        );
+        let stats = engine.engine_stats();
+        assert_eq!(stats.run_bytes, 0, "no table was flushed");
+        assert!(stats.memtable_bytes < worth_flushing);
     }
 
     /// A writer over its ceiling when it samples usage is admitted once that

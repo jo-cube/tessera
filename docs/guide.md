@@ -238,7 +238,10 @@ pool reserve is freed on demand, so `used` here never includes it:
 - **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim,
   compaction or ingestion build, and nothing
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
-  without consuming a sequence number.
+  without consuming a sequence number. Active memtables holding less than
+  `min(W / 32, memtable_size / 8)` are not rotated first: flushing them could
+  free no more than that, so writers stop once runs and other charges come
+  within that margin of `W`.
 
 Caches admit a new entry only while the total charge, less the free pool
 reserve, stays at or below `W` with the entry added; otherwise the read returns
