@@ -306,7 +306,8 @@ fn two_pieces_run_at_once_while_training_is_parked_at_two_builders() {
     let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
     let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
     let bound = flush_reserve + small * 2 + small / 2;
-    // Limit large enough for `bound` plus a full training allowance (~16 MiB).
+    // Limit large enough for `bound` plus a training attempt the size of the
+    // pieces' share.
     let limit = (bound * 8).max(160 << 20);
     let engine = piece_engine(
         Options {
@@ -352,7 +353,7 @@ fn two_pieces_run_at_once_while_training_is_parked_at_two_builders() {
         train_started_rx
             .recv_timeout(Duration::from_secs(30))
             .unwrap();
-        // Training is parked with its workspace charged in its own lane.
+        // Training is parked with its workspace charged outside the bound.
         assert!(engine.engine_stats().build_workspace_bytes > 0);
         let compacted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut workspace = MergeWorkspace::new();

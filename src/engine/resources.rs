@@ -530,12 +530,11 @@ impl Core {
                 });
                 continue;
             }
-            // Flushes, reclaims, compaction pieces, their output and
-            // ingestions free writer memory when they end; dictionary
-            // training does not, so a writer rotates or reclaims past it.
+            // Flushes, reclaims, compaction pieces, dictionary training,
+            // their output and ingestions free writer memory when they end.
             let freeing = |ledger: &Ledger| {
                 ledger.held(Account::BuildOutput) != 0
-                    || ledger.parallel_workspace() != 0
+                    || ledger.held(Account::BuildWorkspace) != 0
                     || ledger.ingests() != 0
             };
             if freeing(self.chunks.ledger()) {
@@ -1122,10 +1121,13 @@ mod tests {
         );
     }
 
+    /// Writers hold memory up to `W`; dictionary training is a build and
+    /// fits the build share above it, so it still trains a dictionary.
     #[test]
-    fn training_room_leaves_writers_ten_percent_headroom() {
+    fn a_keyspace_trains_a_dictionary_with_writers_at_the_ceiling() {
+        let limit = 256 << 20;
         let engine = Engine::in_memory(Options {
-            memory_limit: Some(64 << 20),
+            memory_limit: Some(limit),
             compression: Compression::Zstd,
             background_compaction: None,
             ..Options::default()
@@ -1149,51 +1151,30 @@ mod tests {
         engine.core.chunks.trim();
         assert!(engine.engine_stats().run_bytes >= crate::run::MIN_STORED);
 
-        let (writer_ceiling, _) = engine.core.chunks.ledger().writer_limits();
-        let training_ceiling = engine.core.chunks.ledger().training_ceiling().unwrap();
-        assert_eq!(training_ceiling, writer_ceiling - writer_ceiling / 10);
-
-        // With usage just below `training_ceiling`, training is deferred even
-        // though plenty of room remains below `L - B`.
-        let tight_pin = training_ceiling.saturating_sub(engine.core.usage_all().used) - (1 << 20);
-        let pin = engine.core.chunks.ledger().charge(Account::Runs, tight_pin);
-        assert!(
-            engine.core.claim_training().is_none(),
-            "training must defer when room below W - W/10 is too small"
-        );
-        drop(pin);
-
-        // With room for a shrunk sample below `training_ceiling`, training
-        // claims and leaves at least W / 10 of headroom below `W`.
-        let room_target = 20 << 20;
-        let partial_pin =
-            training_ceiling.saturating_sub(engine.core.usage_all().used) - room_target;
-        let _pin = engine
-            .core
-            .chunks
-            .ledger()
-            .charge(Account::Runs, partial_pin);
+        let ledger = engine.core.chunks.ledger();
+        let (writer_ceiling, _) = ledger.writer_limits();
+        let _writers = ledger.charge(Account::Runs, writer_ceiling - ledger.used());
         let job = engine
             .core
             .claim_training()
-            .expect("training should fit in 6 MiB below training ceiling");
-        let used_during = engine.core.usage_all().used;
+            .expect("training claims with writers at the ceiling");
+        assert!(ledger.held(Account::BuildWorkspace) <= engine.core.resources.piece_bound());
         assert!(
-            used_during <= training_ceiling,
-            "training pushed used ({used_during}) above training ceiling ({training_ceiling})"
+            ledger.used() <= limit,
+            "training pushed usage over the limit"
         );
-        assert!(
-            writer_ceiling.saturating_sub(used_during) >= writer_ceiling / 10,
-            "training left less than W/10 headroom below W"
-        );
-        drop(job);
+        engine.core.train(job).unwrap();
+        let context = engine.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .clone();
+        assert!(context.active().is_some(), "no dictionary was adopted");
     }
 
-    /// Dictionary training frees no writer memory when it ends, so a writer
-    /// at the ceiling whose active table would bring usage back under it
-    /// rotates that table rather than waiting for training to finish.
+    /// Dictionary training is a build: its end returns its charge, so a
+    /// writer it holds at the ceiling waits for it, rather than rotating a
+    /// table or being refused, and resumes when it ends.
     #[test]
-    fn a_full_writer_rotates_rather_than_wait_for_dictionary_training() {
+    fn a_full_writer_waits_for_dictionary_training_and_resumes() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
             memtable_size: 4 << 20,
@@ -1224,8 +1205,8 @@ mod tests {
             .expect("the keyspace is eligible for training");
         let ledger = engine.core.chunks.ledger();
         assert!(ledger.held(Account::BuildWorkspace) > 0);
-        // About 1 MiB of compressible input: above the quiet-tail minimum,
-        // and a flush frees most of it.
+        // A table worth rotating: about 1 MiB of compressible input, above
+        // the quiet-tail minimum.
         for i in 0..256u32 {
             ks.put(&(100_000 + i).to_be_bytes(), &[7; 4096]).unwrap();
         }
@@ -1242,18 +1223,14 @@ mod tests {
                 done = done_rx.try_recv().ok();
                 done.is_some() || ledger.wait_count() > waits
             });
-            // Whether the writer rotated before its first wait, or finished.
-            let rotated = engine.core.cohorts.current_epoch() != epoch;
+            assert!(done.is_none(), "the writer passed the ceiling: {done:?}");
             drop(training);
-            let done = done.unwrap_or_else(|| done_rx.recv().unwrap());
+            let done = done_rx.recv().unwrap();
             writer.join().unwrap();
-            (rotated, done)
+            (engine.core.cohorts.current_epoch() != epoch, done)
         });
         assert!(done.is_ok(), "{done:?}");
-        assert!(
-            rotated,
-            "the writer waited for dictionary training with its table unrotated"
-        );
+        assert!(!rotated, "the writer rotated rather than wait for training");
     }
 
     #[test]

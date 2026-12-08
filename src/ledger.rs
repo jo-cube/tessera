@@ -71,8 +71,8 @@ pub(crate) enum BuildClass {
     Reclaim = 1,
     /// Ordinary compaction pieces.
     Piece = 2,
-    /// Dictionary training, in its own single-slot lane outside the
-    /// parallelism bound.
+    /// Dictionary training, sized to fit beside writers at `W` and outside
+    /// the parallelism bound, so no other build ever waits for its share.
     Training = 3,
 }
 
@@ -89,14 +89,8 @@ struct Admission {
     flush_reserve: usize,
     /// Optional engine memory limit (`L`), for the ledger ceiling check.
     limit: Option<usize>,
-    /// Ceiling for optional training (`W - W / 10`), leaving writers headroom
-    /// below the writer ceiling so training never pushes writers into `Full`
-    /// on its own.
-    training_ceiling: Option<usize>,
     /// Workspace currently charged to the parallelism lane (`Flush`, `Reclaim`, `Piece`).
     parallel_charged: usize,
-    /// Whether a `Training` job currently holds the single training lane.
-    training_active: bool,
     /// Next sequence number for FIFO ordering within each priority class.
     next_ticket: u64,
     /// Waiting blocking callers per class, in FIFO order.
@@ -109,9 +103,7 @@ impl Default for Admission {
             bound: usize::MAX,
             flush_reserve: 0,
             limit: None,
-            training_ceiling: None,
             parallel_charged: 0,
-            training_active: false,
             next_ticket: 0,
             waiters: std::array::from_fn(|_| VecDeque::new()),
         }
@@ -145,27 +137,20 @@ impl Admission {
                 }
             }
         }
-        // Training has its own single-slot lane outside the parallelism bound.
-        if class == BuildClass::Training {
-            if self.training_active {
-                return false;
-            }
-            return self
-                .training_ceiling
-                .is_none_or(|ceiling| used.saturating_add(workspace) <= ceiling);
-        }
-        // Progress: when nothing else is charged in the parallelism lane, the
+        // Progress: when nothing is charged in the parallelism lane, the
         // oldest highest-priority waiter runs, however large.
         if self.parallel_charged == 0 {
             return true;
         }
         // Parallelism bound: pieces never take the last flush slice's room.
+        // Training is sized to fit the pieces' share and stays outside the
+        // lane, so no other build waits for it.
         let cap = match class {
             BuildClass::Flush => self.bound,
             BuildClass::Reclaim | BuildClass::Piece => {
                 self.bound.saturating_sub(self.flush_reserve)
             }
-            BuildClass::Training => unreachable!(),
+            BuildClass::Training => usize::MAX,
         };
         if self.parallel_charged.saturating_add(workspace) > cap {
             return false;
@@ -176,17 +161,13 @@ impl Admission {
     }
 
     fn claim(&mut self, class: BuildClass, workspace: usize) {
-        if class == BuildClass::Training {
-            self.training_active = true;
-        } else {
+        if class != BuildClass::Training {
             self.parallel_charged = self.parallel_charged.saturating_add(workspace);
         }
     }
 
     fn release(&mut self, class: BuildClass, workspace: usize) {
-        if class == BuildClass::Training {
-            self.training_active = false;
-        } else {
+        if class != BuildClass::Training {
             self.parallel_charged = self.parallel_charged.saturating_sub(workspace);
         }
     }
@@ -283,15 +264,14 @@ impl Ledger {
         limit: Option<usize>,
         delete_reserve: usize,
     ) {
-        let (writer_ceiling, delete_reserve, training_ceiling) = match limit {
-            Some(limit) => {
-                // Background builds fit in `B` and deletes in `D` above `W`,
-                // so the total charge stays within `L`.
-                let writer_ceiling = limit.saturating_sub(bound).saturating_sub(delete_reserve);
-                let training_ceiling = writer_ceiling.saturating_sub(writer_ceiling / 10);
-                (writer_ceiling, delete_reserve, Some(training_ceiling))
-            }
-            None => (usize::MAX, 0, None),
+        let (writer_ceiling, delete_reserve) = match limit {
+            // Background builds fit in `B` and deletes in `D` above `W`, so
+            // the total charge stays within `L`.
+            Some(limit) => (
+                limit.saturating_sub(bound).saturating_sub(delete_reserve),
+                delete_reserve,
+            ),
+            None => (usize::MAX, 0),
         };
         self.writer_ceiling.store(writer_ceiling, SeqCst);
         self.delete_reserve.store(delete_reserve, SeqCst);
@@ -304,7 +284,6 @@ impl Ledger {
         admission.bound = bound;
         admission.flush_reserve = flush_reserve;
         admission.limit = limit;
-        admission.training_ceiling = training_ceiling;
     }
 
     /// Writer ceiling `W` and engine-wide delete reserve `D`.
@@ -329,15 +308,6 @@ impl Ledger {
             .used()
             .saturating_sub(totals.held(Account::PoolReserve));
         held.saturating_add(bytes) <= ceiling
-    }
-
-    /// Ceiling for optional dictionary training (`W - W / 10`), or `None`
-    /// without a memory limit.
-    pub(crate) fn training_ceiling(&self) -> Option<usize> {
-        self.background
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .training_ceiling
     }
 
     /// Pure writer state computed from accounted usage, the applicable
@@ -385,8 +355,9 @@ impl Ledger {
     }
 
     /// Workspace currently charged in the parallelism lane (`Flush`, `Reclaim`,
-    /// `Piece`), excluding training's separate lane and direct charges such as
-    /// ingest key scratch.
+    /// `Piece`), excluding training and direct charges such as ingest key
+    /// scratch.
+    #[cfg(test)]
     pub(crate) fn parallel_workspace(&self) -> usize {
         self.background
             .lock()
@@ -791,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn pieces_reserve_one_flush_slice_and_training_uses_its_own_lane() {
+    fn pieces_reserve_one_flush_slice_and_training_stays_outside_the_bound() {
         let ledger = Ledger::new();
         ledger.configure_limits(100, 20, None, 0);
         // Pieces can fill up to `bound - flush_reserve = 80`.
@@ -803,9 +774,8 @@ mod tests {
         let f1 = ledger.try_admit(BuildClass::Flush, 20).unwrap();
         assert!(ledger.try_admit(BuildClass::Flush, 20).is_none());
         assert_eq!(ledger.parallel_workspace(), 100);
-        // Training uses its own single-slot lane outside `bound`.
+        // Training stays outside `bound`; nothing else waits for its share.
         let t1 = ledger.try_admit(BuildClass::Training, 240).unwrap();
-        assert!(ledger.try_admit(BuildClass::Training, 10).is_none());
         assert_eq!(ledger.parallel_workspace(), 100);
         assert_eq!(ledger.held(Account::BuildWorkspace), 340);
         drop((p1, p2, f1, t1));
@@ -836,6 +806,26 @@ mod tests {
             assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(20));
         });
         assert_eq!(ledger.parallel_workspace(), 0);
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[test]
+    fn training_stays_within_the_limit_unless_the_lane_is_empty() {
+        let ledger = Ledger::new();
+        ledger.configure_limits(100, 20, Some(200), 0);
+        let writers = ledger.charge(Account::Memtables, 100);
+        // Beside a piece, training must fit under `L`.
+        let piece = ledger.try_admit(BuildClass::Piece, 30).unwrap();
+        assert!(ledger.try_admit(BuildClass::Training, 80).is_none());
+        let training = ledger.try_admit(BuildClass::Training, 70).unwrap();
+        // Outside the bound but not the limit: a piece beside it waits.
+        assert!(ledger.try_admit(BuildClass::Piece, 1).is_none());
+        drop((piece, training));
+        // With nothing in the lane, an attempt runs however large, and a
+        // piece is still alone in the lane beside it.
+        let training = ledger.try_admit(BuildClass::Training, 150).unwrap();
+        let piece = ledger.try_admit(BuildClass::Piece, 10).unwrap();
+        drop((piece, training, writers));
         assert_eq!(ledger.used(), 0);
     }
 

@@ -34,7 +34,7 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
   memory; at or above it, they shed cache, trim the reserve, flush and request
   reclaim, failing with `ErrorKind::MemoryLimit` only when nothing can be
   reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
-  shares, states, training headroom and how far charged memory can exceed
+  shares, states, dictionary training and how far charged memory can exceed
   `memory_limit`.
 - Also caps `record_cache_size` and `block_cache_size` each at
   `memory_limit / 16`, caps the [partition count](#partition-count) at one

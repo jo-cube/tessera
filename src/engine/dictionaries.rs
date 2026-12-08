@@ -21,7 +21,7 @@ const TRAINER_WORKSPACE: usize = 13 << 20;
 
 /// A claimed attempt: one keyspace's runs to sample, owned so that a builder
 /// thread can run it. Dropping it, run or not, ends the keyspace's claim and
-/// releases its training lane admission.
+/// releases its build admission.
 pub(super) struct Training {
     context: Arc<DictionaryContext>,
     live: Arc<AtomicBool>,
@@ -43,13 +43,21 @@ impl Drop for Training {
 }
 
 impl Core {
-    /// Captures one eligible keyspace. The state lock protects only selection;
-    /// sampling, training and the adoption comparisons all run outside it.
-    fn dictionary_training(&self, room: Option<usize>) -> Option<Training> {
+    /// Claims the next eligible keyspace's attempt for [`Self::train`]. The
+    /// state lock protects only selection; sampling, training and the adoption
+    /// comparisons all run outside it.
+    ///
+    /// An attempt's sample is sized so that it fits the pieces' share of the
+    /// build workspace bound, which sits above the writer ceiling; the
+    /// smallest sample is taken even when it does not fit. Like any build, it
+    /// starts only while it fits under the memory limit beside everything
+    /// charged, or while nothing else builds.
+    pub(super) fn claim_training(&self) -> Option<Training> {
         if self.encoding.codec != crate::run::Codec::Zstd {
             return None;
         }
         let min_sample = MIN_DICTIONARY * SAMPLE_MULTIPLE;
+        let cap = self.resources.piece_bound();
         let shared = self.read_shared();
         for space in shared.keyspaces.values() {
             if space.run_bytes < MIN_STORED {
@@ -65,16 +73,7 @@ impl Core {
                 .max()
                 .unwrap_or(0);
             let fixed = largest.saturating_add(TRAINER_WORKSPACE);
-            let sample = match room {
-                Some(room) => {
-                    let fit = room.saturating_sub(fixed) / 2;
-                    if fit < min_sample {
-                        continue;
-                    }
-                    desired.min(fit)
-                }
-                None => desired,
-            };
+            let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
             let allowance = sample.saturating_mul(2).saturating_add(fixed);
             let context = &space.dictionaries;
             let observed = context.observation();
@@ -156,19 +155,6 @@ impl Core {
             });
         }
         None
-    }
-
-    /// Claims the next eligible keyspace's attempt for [`Self::train`].
-    pub(super) fn claim_training(&self) -> Option<Training> {
-        // Training stays in its own lane outside the parallelism bound, sized
-        // below the training ceiling (`W - W / 10`) so optional training
-        // leaves writers headroom and never pushes them into `Full` on its own.
-        let room = self
-            .chunks
-            .ledger()
-            .training_ceiling()
-            .map(|ceiling| ceiling.saturating_sub(self.usage_all().used));
-        self.dictionary_training(room)
     }
 
     /// Claims and trains one keyspace here, returning whether one was eligible.

@@ -191,8 +191,7 @@ from sorted records with bounded raw buffering.
   No rewrite is scheduled to retire a dictionary.
   **Training opportunities follow compaction progress.** After every published
   compaction step and whenever nothing is due, the worker tries to claim an
-  eligible keyspace in ascending ID order, subject to available training
-  memory. Writers stop at the level-0 stop until a step publishes, bounding
+  eligible keyspace in ascending ID order, subject to build admission. Writers stop at the level-0 stop until a step publishes, bounding
   further flushes before another selection opportunity once any attempt in
   flight ends. This is not a per-keyspace service bound: earlier eligible
   keyspaces can win again. One attempt runs at a time, as a builder-pool task
@@ -209,7 +208,8 @@ from sorted records with bounded raw buffering.
   The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
   256 KiB stored. A bounded, evenly distributed sample contains at most
   `min(100 * target, 24 MiB)` raw bytes, including chunks across oversized
-  records. A cached bounded-byte weight per run selects evenly spaced block
+  records, and less where the build bound is smaller (see
+  [Memory and admission](docs/guide.md#memory-and-admission)). A cached bounded-byte weight per run selects evenly spaced block
   ordinals without walking every block header; sampling visits the run list
   and only the selected blocks. Recovery rebuilds two `u64` totals per run:
   bounded sampling weight and raw block bytes. Both are charged as held
@@ -367,7 +367,7 @@ from sorted records with bounded raw buffering.
 `memory_limit` caps charged memory at admission, not through an allocation
 hook; see [Memory and admission](docs/guide.md#memory-and-admission) for the
 components summed in `Stats::memory_used`, the shares, the
-`Open`/`Full`/`Refused` states, training headroom and the overshoot bound.
+`Open`/`Full`/`Refused` states, dictionary training and the overshoot bound.
 Shared sources count once. Maintenance (flushes, compaction, checkpoints) is
 never refused so reclamation always makes progress.
 

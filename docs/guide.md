@@ -229,8 +229,8 @@ pool reserve is freed on demand, so `used` here never includes it:
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
   cache entries above the ceiling, trim the pool reserve, wait for a pending
-  flush or for in-flight flush, reclaim, compaction or ingestion builds
-  (never for dictionary training), rotate active memtables, or request
+  flush or for in-flight flush, reclaim, compaction, dictionary training or
+  ingestion builds, rotate active memtables, or request
   reclaiming compaction) and wait on the ledger until memory is freed. A
   delete (or a batch whose entries are all deletes) targeting keyspaces that
   hold data may spend the delete reserve while `used < W + D`; a delete in an
@@ -251,10 +251,11 @@ reserve, stays at or below `W` with the entry added; otherwise the read returns
 its result without caching it. Cached entries therefore never take memory
 writers need and are not among the overshoots below.
 
-Background builds start only while their workspace fits below `L`. Optional
-dictionary training sizes its sample below `W − W / 10`, leaving a tenth of the
-writer ceiling as headroom so training does not push writers into `Full` on
-its own.
+Background builds start only while their workspace fits below `L`. A
+dictionary training attempt sizes its sample so that its workspace (twice the
+sample plus about 13 MiB) fits the pieces' share of `B`, above `W`, so it trains
+while writers sit at `W`. It never counts toward the parallel build bound: no
+flush or compaction waits for its share.
 
 Charged memory can exceed `L` by:
 
@@ -269,7 +270,10 @@ Charged memory can exceed `L` by:
 - a build started alone: when no other build is running, the oldest waiting
   one starts even if its workspace does not fit. Its workspace is about 1 MiB
   plus the largest block per input run, so a wide merge of many small runs
-  under a small `memory_limit` can exceed `L` by tens of MiB.
+  under a small `memory_limit` can exceed `L` by tens of MiB. Dictionary
+  training is not counted here, so such a build can run beside an attempt;
+  and below about 130 MiB, where `B` cannot hold the smallest attempt (about
+  16 MiB), an attempt starts only alone and can exceed `L` by the difference.
 
 ### Waits
 
