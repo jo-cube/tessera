@@ -135,7 +135,10 @@ before the engine opened), the engine's accounting (`held`, `memtable`,
 frames, dictionaries, index, filters, footer, physical metadata, blocks)
 and the live logical data from a full scan (`live_keys`, `live_key_bytes`,
 `live_value_bytes`). The one-second series adds memtable, held and RSS
-columns.
+columns. On macOS, `TESSERA_BENCH_REPLAY_VMMAP=1` also prints the
+process's `vmmap --summary` before the engine opens and at the settled point
+(`vmmap,base,...` and `vmmap,settled,...` lines): physical footprint and each
+malloc zone's resident, dirty, allocated and fragmented bytes.
 
 `--engine rocksdb` (or `tessera,rocksdb`) replays the same oplog into
 RocksDB through the regular harness's adapter, so it needs the RocksDB build

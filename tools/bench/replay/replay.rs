@@ -112,6 +112,22 @@ fn rss() -> u64 {
         * 1024
 }
 
+/// With `TESSERA_BENCH_REPLAY_VMMAP` set on macOS, prints the process's
+/// `vmmap --summary` (physical footprint and malloc zones), each line
+/// prefixed with `vmmap,<point>,`.
+fn vmmap(point: &str) {
+    if std::env::var_os("TESSERA_BENCH_REPLAY_VMMAP").is_none() {
+        return;
+    }
+    let out = std::process::Command::new("vmmap")
+        .args(["--summary", &std::process::id().to_string()])
+        .output()
+        .expect("vmmap");
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        println!("vmmap,{point},{line}");
+    }
+}
+
 #[repr(align(128))]
 struct Progress(AtomicU64);
 fn metric(name: &str, value: impl std::fmt::Display) {
@@ -152,6 +168,7 @@ pub fn run() {
     let mut results = vec![(0u64, 0u64, 0u64); threads];
     let base_heap = super::memory::live();
     let base_rss = rss();
+    vmmap("base");
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
@@ -407,6 +424,7 @@ pub fn run() {
 /// the live logical data they hold.
 fn footprint(engine: &Engine, spaces: &[tessera::Keyspace], base_rss: u64) {
     metric("rss", rss().saturating_sub(base_rss));
+    vmmap("settled");
     let s = engine.engine_stats();
     for (name, value) in [
         ("held", s.held_bytes),
