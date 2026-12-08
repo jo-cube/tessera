@@ -6,9 +6,9 @@ use super::*;
 use crate::ledger::{Account, Admitted, BuildClass, Ledger, WriterState};
 use std::sync::atomic::Ordering;
 
-/// A full writer with nothing to reclaim rotates active tables only while
-/// they hold at least this fraction of the writer ceiling (or, if smaller,
-/// a quiet tail); a smaller table could free too little to be worth a flush.
+/// A full put with nothing to reclaim rotates active tables only while their
+/// entries hold at least this fraction of the writer ceiling (or, if smaller,
+/// a quiet tail); a smaller table would net too little to be worth a flush.
 const MIN_TABLE_DIVISOR: usize = 32;
 
 /// What a writer asks admission for. Deletes whose keyspace holds data may use
@@ -575,15 +575,19 @@ impl Core {
                 });
                 continue;
             }
-            // With nothing to reclaim, only rotation can free writer memory,
-            // and at most the active tables' bytes. Once everything else
-            // leaves them less than the smallest worth flushing, the engine is
-            // full: rotating would flush a table every few writes and merge
-            // each into the bottom level, so the writer is refused below.
+            // With nothing to reclaim, only rotation can free writer memory.
+            // It also returns the tables' credit and unused chunk capacity,
+            // but the next writes take a fresh chunk and credit straight
+            // back, so a put nets at most the entries' bytes. Once everything
+            // else leaves them less than the smallest worth flushing, the
+            // engine is full: rotating would flush a table every few writes
+            // and merge each into the bottom level, so the put is refused
+            // below. A delete that may use the delete reserve rotates any
+            // non-empty table: the reserve promises it room.
             let worth_flushing = (writer_ceiling / MIN_TABLE_DIVISOR).min(self.quiet_tail_min());
             if active_charged > 0
                 && (active_charged >= self.quiet_tail_min()
-                    || reclaim_idle && active_charged >= worth_flushing)
+                    || reclaim_idle && (reserve_eligible || active_charged >= worth_flushing))
             {
                 self.rotate_all(Some(epoch), 0, true, true);
                 continue;

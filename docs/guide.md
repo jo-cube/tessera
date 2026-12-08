@@ -238,10 +238,13 @@ pool reserve is freed on demand, so `used` here never includes it:
 - **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim,
   compaction or ingestion build, and nothing
   reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
-  without consuming a sequence number. Active memtables holding less than
-  `min(W / 32, memtable_size / 8)` are not rotated first: flushing them could
-  free no more than that, so writers stop once runs and other charges come
-  within that margin of `W`.
+  without consuming a sequence number. For puts and mixed batches, active
+  memtables whose entries hold less than `min(W / 32, memtable_size / 8)` are
+  not rotated first: a rotation also returns their credit and unused chunk
+  capacity, but the next writes take that straight back, so it nets no more
+  than the entries. Puts therefore stop once runs and other charges come
+  within that margin of `W`. A delete eligible for the delete reserve rotates
+  any non-empty active memtable first.
 
 Caches admit a new entry only while the total charge, less the free pool
 reserve, stays at or below `W` with the entry added; otherwise the read returns
