@@ -202,6 +202,7 @@ pub fn run(engine: &str, out: &Out) {
             "stored_mib",
             format!("{:.1}", s.run_bytes as f64 / MIB as f64),
         );
+        out.emit(case, "held_bytes", s.held_bytes);
         let shape = tessera::diagnostics::streaming_shape(e);
         let per_level: Vec<String> = shape.runs_per_level.iter().map(usize::to_string).collect();
         out.emit(case, "runs_per_level", per_level.join("|"));

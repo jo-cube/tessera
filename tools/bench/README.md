@@ -231,8 +231,10 @@ Additional selectable cases:
   `<item:8 hex>/<location:8 hex>` with 19-byte values. Every record is
   generated from its item and index, so no input is held in memory. The load
   writes items in shuffled order, each item's records together, in 256-record
-  batches, then drains. Scans of `<item>/` for items of 100–110, 495–505 and
-  1,990–2,000 records report latency and, on Tessera, blocks and decoded
+  batches, then drains; on Tessera it reports stored MiB and the held bytes
+  beside them (filters, index heads, segment metadata). Scans of `<item>/` for
+  items of 100–110, 495–505 and 1,990–2,000 records report latency and, on
+  Tessera, blocks and decoded
   bytes per scan, decoded per returned byte, and runs decoded and blocks per
   level (block observer, outside the timed scans). Stored item ids are even;
   `miss_in` scans an absent odd id inside the key range and `miss_out` one
