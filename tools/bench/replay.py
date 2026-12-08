@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -13,20 +14,27 @@ import tempfile
 import time
 
 
-def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout):
+def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
     command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), rule,
                *header["keyspaces"]]
+    env = None
+    if engine == "rocksdb":
+        command[1:1] = ["replay"]
+        db = Path("/Volumes/tessbench") / f"{out.name}-{label}"
+        env = dict(os.environ, TESSERA_BENCH_REPLAY_DB=str(db))
     began = time.time()
     status = "ok"
     with (out / f"{label}.csv").open("w") as log:
         try:
-            child = subprocess.run(command, stdout=log, stderr=subprocess.PIPE, timeout=timeout)
+            child = subprocess.run(command, stdout=log, stderr=subprocess.PIPE, timeout=timeout, env=env)
             if child.returncode:
                 status = f"exit:{child.returncode}"
             (out / f"{label}.stderr").write_bytes(child.stderr)
         except subprocess.TimeoutExpired as error:
             status = "timeout"
             (out / f"{label}.stderr").write_bytes(error.stderr or b"")
+    if engine == "rocksdb" and db.exists():
+        shutil.rmtree(db)
     metrics = {}
     for line in (out / f"{label}.csv").read_text().splitlines():
         if line.startswith("metric,"):
@@ -34,7 +42,7 @@ def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, ti
             metrics[name] = float(value)
     if metrics.get("errors", 0):
         status = "refused"
-    if oracle and status == "ok" and metrics.get("oracle_pass") != 1:
+    if oracle and engine == "tessera" and status == "ok" and metrics.get("oracle_pass") != 1:
         status = "oracle_missing"
     result = dict(label=label, threads=threads, memory_limit=limit, rule=rule,
                   scale=scale, oracle=oracle, start=began, end=time.time(),
@@ -57,8 +65,11 @@ def main():
     parser.add_argument("--delete-probe", action="store_true")
     # Accept the regular harness selection flags only when selecting this case.
     parser.add_argument("--case", choices=["replay"], default="replay")
-    parser.add_argument("--engine", choices=["tessera"], default="tessera")
+    parser.add_argument("--engine", default="tessera", help="tessera,rocksdb")
     args = parser.parse_args()
+    engines = args.engine.split(",")
+    if set(engines) - {"tessera", "rocksdb"}:
+        parser.error("engine is tessera,rocksdb")
     if not args.oplog and os.environ.get("TESSERA_BENCH_OPLOG"):
         args.oplog = [Path(os.environ["TESSERA_BENCH_OPLOG"])]
     if not args.oplog and not args.delete_probe:
@@ -77,6 +88,7 @@ def main():
     out = Path(os.environ.get("TESSERA_BENCH_OUT", root / "target" / "bench" / f"replay-{time.time_ns()}"))
     out.mkdir(parents=True, exist_ok=False)
     binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "tessera-replay"
+    rocks_binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "tessera-bench"
     rule_map = json.loads(args.rules.read_text()) if args.rules else {}
     (out / "environment.json").write_text(json.dumps(dict(
         commit=sha, dirty=bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])),
@@ -88,13 +100,14 @@ def main():
         options="Options::default except memory_limit; actual options in child CSV",
         instrument_sha256={str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in [Path(__file__).resolve(), root / "tools/bench/replay/replay.rs",
-                                     root / "tools/bench/replay/main.rs", root / "tools/bench/replay/Cargo.lock"]},
+                                     root / "tools/bench/replay/main.rs", root / "tools/bench/replay/Cargo.lock",
+                                     root / "tools/bench/src/replay.rs", root / "tools/bench/native.cc"]},
     ), indent=2) + "\n")
     failures = 0
     for index, path in enumerate(args.oplog):
         target = out / f"workload-{index}"
         target.mkdir()
-        with tempfile.TemporaryDirectory(prefix="stage-", dir=out) as tmp:
+        with tempfile.TemporaryDirectory(prefix="stage-", dir=os.environ.get("TESSERA_BENCH_STAGE", out)) as tmp:
             raw = Path(tmp) / "oplog"
             with raw.open("wb") as f:
                 subprocess.run(["zstd", "-dc", "--long=27", "--", str(path)], stdout=f, check=True)
@@ -124,15 +137,21 @@ def main():
                     limits[partition] = int(os.environ.get("TESSERA_BENCH_REPLAY_LIMIT", max(2 << 20, (3 * stored + 1) // 2)))
                     if limits[partition] < 2 << 20: raise ValueError("replay limit must be at least 2 MiB")
             (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
-            cells = list(itertools.product(partitions, threads, memories))
+            cells = [("tessera", *cell) for cell in itertools.product(partitions, threads, memories)
+                     if "tessera" in engines]
+            # RocksDB: one writer, no limit, one column family per keyspace.
+            if "rocksdb" in engines:
+                cells.append(("rocksdb", "plain", 1, "off"))
             for rep in range(args.reps):
                 order = cells if rep % 2 == 0 else list(reversed(cells))
-                for partition, thread, memory in order:
+                for engine, partition, thread, memory in order:
                     rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
                     label = f"r{rep + 1}-{partition}-t{thread}-{memory}"
-                    result = run(binary, raw, header, target, label, thread,
-                                 0 if memory == "off" else limits[partition], scale,
-                                 rule, args.oracle, args.timeout)
+                    if engine == "rocksdb":
+                        label = f"r{rep + 1}-rocksdb"
+                    result = run(rocks_binary if engine == "rocksdb" else binary, raw, header, target,
+                                 label, thread, 0 if memory == "off" else limits[partition], scale,
+                                 rule, args.oracle, args.timeout, engine)
                     failures += result["status"] != "ok"
                     with (out / "results.csv").open("a", newline="") as f:
                         writer = csv.writer(f)
@@ -141,7 +160,7 @@ def main():
                         rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
                         for metric, value in result["metrics"].items():
                             writer.writerow([f"{header['workload']}.{header['variant']}.{digest.hexdigest()[:16]}",
-                                             "tessera", f"replay_{partition}_t{thread}_{memory}",
+                                             engine, f"replay_{partition}_t{thread}_{memory}",
                                              rename.get(metric, metric), value])
     if args.delete_probe:
         with (out / "delete-probe.csv").open("w") as f:

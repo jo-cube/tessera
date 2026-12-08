@@ -128,6 +128,31 @@ with the input hash in the dataset identity. With `ab.py`, pass replay
 
 `TESSERA_BENCH_OUT` names the output directory instead; it must not exist.
 
+Settled rows also split the footprint: `rss` (resident set growth since
+before the engine opened), the engine's accounting (`held`, `memtable`,
+`pool_reserve`, `chunk_bytes_held`, `index_bytes`, `filter_bytes`,
+`directory` and others), one `level` line per level (runs, records, raw,
+frames, dictionaries, index, filters, footer, physical metadata, blocks)
+and the live logical data from a full scan (`live_keys`, `live_key_bytes`,
+`live_value_bytes`). The one-second series adds memtable, held and RSS
+columns.
+
+`--engine rocksdb` (or `tessera,rocksdb`) replays the same oplog into
+RocksDB through the regular harness's adapter, so it needs the RocksDB build
+above and runs on a RAM disk, which `run.sh` attaches (4 GiB, or
+`TESSERA_BENCH_DISK_GIB`); the decompressed oplog is staged there too, as it
+is for any replay given `TESSERA_BENCH_DISK_GIB`. RocksDB runs one writer
+without a limit and with one column family per keyspace, settings chosen to
+match Tessera's defaults: Zstandard level 3 at every level with a trained
+dictionary (`TESSERA_BENCH_ROCKS_DICT`, default 64 KiB), 10-bit Bloom
+filters except on the bottom level, index and filters held in table readers,
+no block cache, 64 MiB write buffers. `TESSERA_BENCH_ROCKS_BLOCK` sets its
+raw block size (default 16 KiB; Tessera's adaptive raw blocks are smaller).
+After draining it waits the same 7 seconds and reports SST, data, index,
+filter, raw and uncompressed bytes, table-reader memory, RSS, native heap
+and physical footprint growth; `TESSERA_BENCH_ROCKS_FULL=1` then compacts
+everything into the bottom level and reports the same with a `full_` prefix.
+
 ## A/B comparisons
 
 `tools/bench/ab.py` runs two sides of a comparison as interleaved replicates

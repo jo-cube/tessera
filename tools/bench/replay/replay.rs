@@ -99,6 +99,19 @@ fn load(
     (queues, oracle)
 }
 
+/// Resident set size in bytes, from `ps` (macOS and Linux).
+fn rss() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .expect("ps rss in KiB")
+        * 1024
+}
+
 #[repr(align(128))]
 struct Progress(AtomicU64);
 fn metric(name: &str, value: impl std::fmt::Display) {
@@ -138,6 +151,7 @@ pub fn run() {
     let progress: Vec<_> = (0..threads).map(|_| Progress(AtomicU64::new(0))).collect();
     let mut results = vec![(0u64, 0u64, 0u64); threads];
     let base_heap = super::memory::live();
+    let base_rss = rss();
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
@@ -211,7 +225,7 @@ pub fn run() {
         let sampler = scope.spawn(move || {
             let mut peak = 0;
             let mut previous = (started, 0u64);
-            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns");
+            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss");
             loop {
                 let heap = super::memory::live().saturating_sub(base_heap);
                 peak = peak.max(heap);
@@ -219,9 +233,10 @@ pub fn run() {
                 let now = Instant::now();
                 let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
-                println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{}",
+                println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{}",
                     phase.load(Relaxed), now.duration_since(started).as_secs_f64(), stats.runs,
-                    stats.level0_flushes, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns);
+                    stats.level0_flushes, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
+                    stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss));
                 previous = (now, ops);
                 if receiver.recv_timeout(Duration::from_secs(1)).is_ok() { break; }
             }
@@ -279,8 +294,14 @@ pub fn run() {
             "drained_merge_thread_busy_ns",
             settled.merge_thread_busy_ns - before.merge_thread_busy_ns,
         );
-        metric("drained_compaction_input_bytes", compacted - compacted_before);
-        metric("piece_retries", settled.piece_retries - before.piece_retries);
+        metric(
+            "drained_compaction_input_bytes",
+            compacted - compacted_before,
+        );
+        metric(
+            "piece_retries",
+            settled.piece_retries - before.piece_retries,
+        );
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
@@ -351,6 +372,7 @@ pub fn run() {
     metric("rust_heap", settled_heap);
     metric("sampled_peak_rust_heap", peak);
     metric("errors", errors.len());
+    footprint(&engine, &spaces, base_rss);
     for error in &errors {
         println!("error,{error}");
     }
@@ -379,6 +401,65 @@ pub fn run() {
         metric("oracle_live_keys", actual);
         metric("oracle_pass", 1);
     }
+}
+
+/// The settled footprint, split: engine accounting, each level's runs and
+/// the live logical data they hold.
+fn footprint(engine: &Engine, spaces: &[tessera::Keyspace], base_rss: u64) {
+    metric("rss", rss().saturating_sub(base_rss));
+    let s = engine.engine_stats();
+    for (name, value) in [
+        ("held", s.held_bytes),
+        ("memtable", s.memtable_bytes),
+        ("snapshot", s.snapshot_bytes),
+        ("retained", s.retained_bytes),
+        ("pool_reserve", s.pool_reserve_bytes),
+        ("pool_in_use", s.pool_in_use_bytes),
+        ("pool_unaccounted", s.pool_unaccounted_bytes),
+        ("chunk_bytes_held", s.chunk_bytes_held),
+        ("block_bytes_live", s.block_bytes_live),
+        ("filter_bytes", s.filter_bytes),
+        ("index_bytes", s.index_bytes),
+        ("directory", s.directory_bytes),
+        ("reader", s.reader_bytes),
+        ("build_output", s.build_output_bytes),
+        ("build_workspace", s.build_workspace_bytes),
+        ("level0_runs", s.level0_runs),
+        ("levels", s.levels),
+    ] {
+        metric(name, value);
+    }
+    println!(
+        "level,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
+    );
+    for (i, l) in diagnostics::levels(engine).iter().enumerate() {
+        println!(
+            "level,{i},{},{},{},{},{},{},{},{},{},{}",
+            l.runs,
+            l.records,
+            l.raw,
+            l.frames,
+            l.dictionaries,
+            l.index,
+            l.filters,
+            l.footer,
+            l.physical,
+            l.blocks
+        );
+    }
+    let mut reader = engine.reader();
+    let (mut keys, mut key_bytes, mut value_bytes) = (0usize, 0usize, 0usize);
+    for ks in spaces {
+        let mut scan = reader.prefix(ks, b"");
+        while let Some((k, v)) = scan.next().unwrap() {
+            keys += 1;
+            key_bytes += k.len();
+            value_bytes += v.len();
+        }
+    }
+    metric("live_keys", keys);
+    metric("live_key_bytes", key_bytes);
+    metric("live_value_bytes", value_bytes);
 }
 
 fn delete_probe() {

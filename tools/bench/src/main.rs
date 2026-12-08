@@ -3,6 +3,7 @@
 //! Results and oracle checks share deterministic inputs; see README.md.
 mod data;
 mod items;
+mod replay;
 mod scaling;
 mod store;
 mod stream;
@@ -38,6 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("all") => all(&args[2], &Filter::parse(&args[3..])),
+        Some("replay") => replay::run(&args[2..]),
         Some("case") => case(
             args[2].chars().next().unwrap(),
             &args[3],
@@ -61,6 +63,11 @@ fn footprint() -> u64 {
 
 fn live_heap() -> u64 {
     unsafe { store::tb_live_heap() }
+}
+
+/// RSS, live native heap and physical footprint, in bytes.
+fn memory_now() -> (u64, u64, u64) {
+    (rss(), live_heap(), footprint())
 }
 
 #[derive(Clone, Copy)]

@@ -11,12 +11,17 @@ fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # The portable replay runner needs neither RocksDB nor a RAM disk.
 replay_case=0
+replay_rocks=0
 previous=
 for arg in "$@"; do
   if [[ "$previous" == --case && "$arg" == replay ]]; then replay_case=1; fi
+  if [[ "$previous" == --engine && ",$arg," == *,rocksdb,* ]]; then replay_rocks=1; fi
   previous=$arg
 done
-if [[ "$replay_case" == 1 ]]; then
+# A RocksDB replay, or any replay given TESSERA_BENCH_DISK_GIB, stages the
+# decompressed oplog on a RAM disk.
+[ -z "${TESSERA_BENCH_DISK_GIB:-}" ] || replay_rocks=1
+if [[ "$replay_case" == 1 && "$replay_rocks" == 0 ]]; then
   export CARGO_TARGET_DIR=$root/target
   cargo build --release --locked --quiet --manifest-path "$root/tools/bench/replay/Cargo.toml"
   exec python3 "$root/tools/bench/replay.py" "$@"
@@ -26,6 +31,18 @@ rocks=$HOME/.cache/tessera-bench/rocksdb-11.13.2
 export ROCKSDB_DIR=$rocks CARGO_TARGET_DIR=$root/target
 export MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0
 cargo build --release --locked --quiet --manifest-path "$root/tools/bench/Cargo.toml"
+# A RocksDB replay keeps its SST files on the RAM disk, like the regular suite.
+if [[ "$replay_case" == 1 ]]; then
+  cargo build --release --locked --quiet --manifest-path "$root/tools/bench/replay/Cargo.toml"
+  [ ! -e /Volumes/tessbench ] || { echo "/Volumes/tessbench already exists" >&2; exit 1; }
+  disk_gib=${TESSERA_BENCH_DISK_GIB:-4}
+  [[ "$disk_gib" =~ ^[1-9][0-9]*$ ]] || { echo "invalid RAM-disk GiB: $disk_gib" >&2; exit 1; }
+  dev=$(hdiutil attach -nomount ram://$((disk_gib * 2097152)) | awk '{print $1}')
+  trap 'hdiutil detach "$dev" >/dev/null || hdiutil detach -force "$dev" >/dev/null' EXIT
+  diskutil erasevolume APFS tessbench "$dev" >/dev/null
+  TESSERA_BENCH_STAGE=/Volumes/tessbench python3 "$root/tools/bench/replay.py" "$@"
+  exit
+fi
 
 sha=$(git -C "$root" rev-parse --short HEAD)
 out=$root/target/bench/$(date +%Y-%m-%d)-$sha${TESSERA_BENCH_SCALE:+-scale$TESSERA_BENCH_SCALE}${1:+-$(date +%H%M%S)}
