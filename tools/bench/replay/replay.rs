@@ -113,8 +113,9 @@ fn rss() -> u64 {
 }
 
 /// With `TESSERA_BENCH_REPLAY_VMMAP` set on macOS, prints the process's
-/// `vmmap --summary` (physical footprint and malloc zones), each line
-/// prefixed with `vmmap,<point>,`.
+/// `vmmap --summary` (malloc zones) and `footprint -f bytes` (physical
+/// footprint by category, exact), each line prefixed with `vmmap,<point>,`
+/// or `footprint,<point>,`.
 fn vmmap(point: &str) {
     if std::env::var_os("TESSERA_BENCH_REPLAY_VMMAP").is_none() {
         return;
@@ -125,6 +126,14 @@ fn vmmap(point: &str) {
         .expect("vmmap");
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         println!("vmmap,{point},{line}");
+    }
+    // The same footprint in exact bytes, per memory category.
+    let out = std::process::Command::new("footprint")
+        .args(["-f", "bytes", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("footprint");
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        println!("footprint,{point},{line}");
     }
 }
 
