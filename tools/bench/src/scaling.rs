@@ -15,6 +15,8 @@ use std::{
 const SCALE_WINDOW: Duration = Duration::from_millis(1500);
 const WARMUP: Duration = Duration::from_millis(150);
 const BG_WRITER_RATE: f64 = 20_000.0;
+/// Operations in each zipf read/update mix, per live key.
+const ZIPF_MIX_OPS_PER_LIVE_KEY: usize = 16;
 
 fn live_indices(data: &Data) -> Vec<u32> {
     (0..data.recs.len() as u32)
@@ -530,6 +532,10 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     }
 
     // (b) Zipfian read+update mixes: 95% read / 5% update and 50% read / 50% update.
+    // Each runs a fixed number of operations, claimed in chunks by four
+    // threads, so faster code writes no more for the next mix to inherit.
+    const CHUNK: usize = 1024;
+    let total = n_live * ZIPF_MIX_OPS_PER_LIVE_KEY;
     struct MixPart {
         rh: Histogram<u64>,
         wh: Histogram<u64>,
@@ -540,39 +546,45 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     }
     for &(case, write_pct) in &[("zipf_mix_95_5", 5usize), ("zipf_mix_50_50", 50)] {
         let before = store.counters();
-        let stop = AtomicBool::new(false);
+        let claimed = AtomicUsize::new(0);
         let m0 = store.maintenance();
         let span = Span::new();
         let parts: Vec<MixPart> = thread::scope(|s| {
             let handles: Vec<_> = (0..4u64)
                 .map(|tid| {
-                    let (live, zgen, stop) = (&live, &zgen, &stop);
+                    let (live, zgen, claimed) = (&live, &zgen, &claimed);
                     s.spawn(move || {
                         let mut r = store.reader();
                         let mut b = store.batch();
                         let mut rng = Rng(0x7a6d_6978_0000 ^ (tid << 16) ^ (write_pct as u64));
                         let (mut rh, mut wh) = (hist(), hist());
                         let (mut reads, mut writes, mut bad) = (0u64, 0u64, 0usize);
-                        while !stop.load(Ordering::Relaxed) {
-                            let idx = live[zgen.sample(rng.unit())] as usize;
-                            if rng.n(100) < write_pct {
-                                let val = if data.recs[idx].has_update() {
-                                    data.update(idx)
+                        loop {
+                            let start = claimed.fetch_add(CHUNK, Ordering::Relaxed);
+                            if start >= total {
+                                break;
+                            }
+                            for _ in start..(start + CHUNK).min(total) {
+                                let idx = live[zgen.sample(rng.unit())] as usize;
+                                if rng.n(100) < write_pct {
+                                    let val = if data.recs[idx].has_update() {
+                                        data.update(idx)
+                                    } else {
+                                        data.value(idx)
+                                    };
+                                    b.push(data.recs[idx].key(), Some(val));
+                                    let t = Instant::now();
+                                    store.write(&mut b);
+                                    rec(&mut wh, t);
+                                    writes += 1;
                                 } else {
-                                    data.value(idx)
-                                };
-                                b.push(data.recs[idx].key(), Some(val));
-                                let t = Instant::now();
-                                store.write(&mut b);
-                                rec(&mut wh, t);
-                                writes += 1;
-                            } else {
-                                let t = Instant::now();
-                                let got =
-                                    store.get(data.recs[idx].key(), &mut r, |v| v.map(<[u8]>::len));
-                                rec(&mut rh, t);
-                                bad += (!valid_value_len(data, idx, got)) as usize;
-                                reads += 1;
+                                    let t = Instant::now();
+                                    let got = store
+                                        .get(data.recs[idx].key(), &mut r, |v| v.map(<[u8]>::len));
+                                    rec(&mut rh, t);
+                                    bad += (!valid_value_len(data, idx, got)) as usize;
+                                    reads += 1;
+                                }
                             }
                         }
                         let (dec, _, _) = r.read_counters();
@@ -587,8 +599,6 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
                     })
                 })
                 .collect();
-            thread::sleep(Duration::from_secs(10));
-            stop.store(true, Ordering::Relaxed);
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let total_reads: u64 = parts.iter().map(|p| p.reads).sum();

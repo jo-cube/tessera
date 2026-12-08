@@ -265,7 +265,9 @@ Additional selectable cases:
   previous view is still alive).
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
-  with live and post-drain oracle checks.
+  with live and post-drain oracle checks. Each mix runs 16 operations per
+  live key, shared by the threads, rather than a fixed time, so faster code
+  leaves no more writes for the next mix.
 - `stream_state` (`--dataset C --engine tessera` only): stream-processing
   state with checkpoints, a simulated crash, reopen and replay. Each
   configuration runs in its own child on a fresh `Engine::open` directory on
