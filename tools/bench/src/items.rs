@@ -18,7 +18,10 @@ use tessera::diagnostics::{EngineDiagnostics, maintenance};
 
 /// Key: 8 hex digits of item, `/`, 8 hex digits of location.
 const KEY_LEN: usize = 17;
-const WINDOW: Duration = Duration::from_secs(3);
+/// Records each writer phase writes, as a share of the loaded records: a
+/// fixed amount of work, so a faster writer leaves no more behind for the
+/// next phase, and scans compare at equal write progress.
+const PHASE_SHARE: usize = 2;
 /// Query bins by record count: (name, smallest, largest).
 const BINS: [(&str, usize, usize); 3] = [
     ("n100", 100, 110),
@@ -85,12 +88,7 @@ fn write_batch(store: &Store, b: &mut crate::store::Batch) {
 }
 
 /// Writes every record of `items`, in order, in 256-record batches.
-fn write_items(
-    store: &Store,
-    items: impl Iterator<Item = u32>,
-    version: u32,
-    stop: &AtomicBool,
-) -> usize {
+fn write_items(store: &Store, items: impl Iterator<Item = u32>, version: u32) -> usize {
     let (mut b, mut v, mut n) = (store.batch(), Vec::new(), 0usize);
     let mut keys = Vec::with_capacity(256);
     let mut values = Vec::with_capacity(256);
@@ -106,9 +104,6 @@ fn write_items(
                 write_batch(store, &mut b);
                 (n, keys, values) = (n + 256, Vec::with_capacity(256), Vec::with_capacity(256));
             }
-        }
-        if stop.load(Ordering::Relaxed) {
-            break;
         }
     }
     if !keys.is_empty() {
@@ -159,6 +154,8 @@ pub fn run(engine: &str, out: &Out) {
     out.emit(case, "items", count);
     out.emit(case, "records", n);
     out.emit(case, "raw_mib", format!("{:.0}", raw as f64 / MIB as f64));
+    let phase_records = n / PHASE_SHARE;
+    out.emit(case, "phase_records", phase_records);
     let dir = format!("{}/items-{engine}", crate::MOUNT);
     let store = match engine {
         "tessera" => {
@@ -188,7 +185,7 @@ pub fn run(engine: &str, out: &Out) {
     });
 
     let span = Span::new();
-    write_items(&store, order.iter().copied(), 0, &AtomicBool::new(false));
+    write_items(&store, order.iter().copied(), 0);
     store.drain();
     span.finish(out, "items_load", n, raw);
     if let Some(e) = store.engine() {
@@ -303,7 +300,8 @@ pub fn run(engine: &str, out: &Out) {
     };
     let modes = std::env::var("TESSERA_BENCH_ITEM_MODES").unwrap_or_else(|_| default_modes.into());
     for (version, mode) in modes.split(',').enumerate() {
-        writer_phase(&store, &order, &bins, mode, version as u32 + 1, out);
+        let version = version as u32 + 1;
+        writer_phase(&store, &order, &bins, mode, version, phase_records, out);
     }
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
@@ -350,12 +348,15 @@ fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
     out.emit(row, "blocks_by_level", per.join("|"));
 }
 
+/// One writer phase in `mode`: the writer writes `quota` records (whole
+/// items, so a little past) with `version`; any scanner or pinner runs until it ends.
 fn writer_phase(
     store: &Store,
     order: &[u32],
     bins: &[Vec<u32>],
     mode: &str,
     version: u32,
+    quota: usize,
     out: &Out,
 ) {
     let row = format!("items_w_{mode}");
@@ -384,15 +385,15 @@ fn writer_phase(
     let before = store.engine().map(|e| (maintenance(e), e.engine_stats()));
     VIEW_HELD.store(false, Ordering::SeqCst);
     BATCHES.iter().for_each(|c| c.store(0, Ordering::Relaxed));
-    let stop = AtomicBool::new(false);
+    let stop = &AtomicBool::new(false);
     let t0 = Instant::now();
-    let (written, scanner, pins) = thread::scope(|s| {
+    let (written, wall, scanner, pins) = thread::scope(|s| {
         let pinner = pin.map(|every| {
             s.spawn(move || {
                 let e = store.engine().expect("pin mode needs Tessera");
                 let (mut pinned, mut samples, mut taken) = (0usize, 0usize, 0usize);
                 let mut held = None;
-                while t0.elapsed() < WINDOW {
+                while !stop.load(Ordering::Relaxed) {
                     // `pin0` replaces its snapshot without pause or samples.
                     if held.is_some() && !every.is_zero() {
                         pinned += pinned_bytes(e);
@@ -412,8 +413,15 @@ fn writer_phase(
         });
         let writer = s.spawn(|| {
             let mut rng = Rng(0x7772_6974 ^ u64::from(version));
-            let items = std::iter::from_fn(|| Some(order[rng.n(order.len())]));
-            write_items(store, items, version, &stop)
+            let mut left = quota;
+            let items = std::iter::from_fn(|| {
+                (left > 0).then(|| {
+                    let item = order[rng.n(order.len())];
+                    left = left.saturating_sub(records(item));
+                    item
+                })
+            });
+            write_items(store, items, version)
         });
         let scanner = scanning.then(|| {
             s.spawn(|| {
@@ -426,7 +434,7 @@ fn writer_phase(
                 let (mut tables, mut parts, mut l0) = (0usize, 0usize, 0usize);
                 let (mut blocks, mut decoded) = (0u64, 0u64);
                 let mut r = Some(store.reader());
-                while t0.elapsed() < WINDOW {
+                while !stop.load(Ordering::Relaxed) {
                     if let Some(e) = store.engine()
                         && sample_every > 0
                         && scans % sample_every == 0
@@ -474,15 +482,17 @@ fn writer_phase(
                 (hs, bad, scans, pinned, shape)
             })
         });
-        thread::sleep(WINDOW.saturating_sub(t0.elapsed()));
+        // The phase ends when the writer has written its records.
+        let written = writer.join().unwrap();
+        let wall = t0.elapsed().as_secs_f64();
         stop.store(true, Ordering::Relaxed);
         (
-            writer.join().unwrap(),
+            written,
+            wall,
             scanner.map(|h| h.join().unwrap()),
             pinner.map(|h| h.join().unwrap()),
         )
     });
-    let wall = t0.elapsed().as_secs_f64();
     out.emit(&row, "write_rec_s", format!("{:.0}", written as f64 / wall));
     out.emit(&row, "written", written);
     out.emit(&row, "batches", BATCHES[0].load(Ordering::Relaxed));

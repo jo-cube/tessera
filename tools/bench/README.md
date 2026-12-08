@@ -238,10 +238,14 @@ Additional selectable cases:
   bytes per scan, decoded per returned byte, and runs decoded and blocks per
   level (block observer, outside the timed scans). Stored item ids are even;
   `miss_in` scans an absent odd id inside the key range and `miss_out` one
-  above every key. Then one writer rewrites random whole items for 3 s each:
+  above every key. Then one writer rewrites random whole items in phases:
   alone, beside a closed-loop scanner that keeps its `Reader` (`scan_hold`),
   beside one that drops it after every scan (`scan_release`, Tessera only),
-  and alone again. The scanner cycles through the bins and `miss_out`. Rows
+  and alone again. Each phase writes a fixed amount, half the loaded records
+  (`phase_records`), in a sequence of items fixed per phase, and the scanner
+  runs until the writer is done: a faster writer finishes sooner but leaves
+  no more behind for the next phase, and scans compare at equal write
+  progress. The scanner cycles through the bins and `miss_out`. Rows
   report writer records/s, scan rate and latency per bin, and on Tessera
   blocks per scan per bin, and the memtables' pinned bytes, frozen
   tables and level-0 runs sampled before every eighth scan, plus each
