@@ -106,8 +106,11 @@ and acquisition times. Write latency includes the read in read-then-put;
 write-call wall and stall exclude that read. One-second samples include
 completed operations, interval throughput, run count, L0 flush depth, charged
 memory, stored bytes and Rust heap through replay and drain. Progress updates
-once per 1,024 operations per writer; final totals are exact. Drain flushes,
-compacts and waits for stable accounting, with a bounded settling interval.
+once per 1,024 operations per writer; final totals are exact. Drain flushes
+and compacts (`drained_stored` is sampled here), then waits until run and
+memtable accounting have held still for 7 seconds, at most 60: longer than the
+engine's 5 idle seconds before it promotes level-0 residue, so `stored` is the
+settled size.
 
 Heap uses the existing counters tool's counting allocator: requested live
 Rust allocations relative to input/oracle/queues/histograms prepared before

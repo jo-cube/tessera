@@ -271,6 +271,7 @@ pub fn run() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let drained = started.elapsed().as_secs_f64();
+        metric("drained_stored", engine.engine_stats().run_bytes);
         // Compaction work over the whole replay, the drain included.
         let settled = diagnostics::maintenance(&engine);
         let compacted = engine.background_status().unwrap().input_bytes;
@@ -283,9 +284,12 @@ pub fn run() {
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
+        // The engine promotes level-0 residue after 5 idle seconds, so the
+        // state counts as settled only once it has held still for longer.
         let mut last = None;
+        let mut still = 0;
         let mut stable = false;
-        for _ in 0..30 {
+        for _ in 0..60 {
             std::thread::sleep(Duration::from_secs(1));
             let s = engine.engine_stats();
             let signature = (
@@ -295,14 +299,24 @@ pub fn run() {
                 s.build_output_bytes,
                 s.build_workspace_bytes,
             );
-            if last == Some(signature) && s.build_output_bytes == 0 && s.build_workspace_bytes == 0
-            {
+            let idle = s.build_output_bytes == 0 && s.build_workspace_bytes == 0;
+            still = if idle && last == Some(signature) {
+                still + 1
+            } else {
+                0
+            };
+            if still == 7 {
                 stable = true;
                 break;
             }
             last = Some(signature);
         }
         metric("settle_stable", u8::from(stable));
+        let compacted = engine.background_status().unwrap().input_bytes;
+        metric(
+            "settled_compaction_input_bytes",
+            compacted - compacted_before,
+        );
         stop.send(()).unwrap();
         (elapsed, sampler.join().unwrap())
     });

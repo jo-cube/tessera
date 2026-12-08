@@ -120,7 +120,7 @@ def main():
                                       1, 0, scale, rule, args.oracle, args.timeout)
                     if calibration["status"] != "ok":
                         raise RuntimeError("unlimited calibration failed")
-                    stored = int(calibration["metrics"]["stored"])
+                    stored = int(calibration["metrics"]["drained_stored"])
                     limits[partition] = int(os.environ.get("TESSERA_BENCH_REPLAY_LIMIT", max(2 << 20, (3 * stored + 1) // 2)))
                     if limits[partition] < 2 << 20: raise ValueError("replay limit must be at least 2 MiB")
             (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
