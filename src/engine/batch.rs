@@ -317,24 +317,40 @@ impl Core {
         self.apply_batch(p, part, batch, charge).0
     }
 
+    /// The memtable charge of the operations of `batch` (those of partition
+    /// `filter`, if given) in `part`, for admission against `room` bytes.
+    /// While a view shares the table, an upper bound that descends no tree;
+    /// only when it exceeds `room`, the sum of each operation's exact charge
+    /// in the current tree, which bounds the batch's charge as well.
     fn batch_needed_for(
         part: &mut PartState,
         batch: &WriteBatch,
         filter: Option<usize>,
         base_charge: usize,
+        room: usize,
     ) -> usize {
         if !part.active.has_shared_storage() {
             return base_charge;
         }
-        let (ops, copy) = batch
-            .operations
-            .iter()
-            .filter(|op| filter.is_none_or(|p| usize::from(op.partition) == p))
-            .fold((0usize, 0usize), |(ops, copy), op| {
-                let (ks, key, val) = batch.operation_record(op);
-                let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-                (ops.saturating_add(op_c), copy.max(chunk))
-            });
+        let in_part = |op: &&Operation| filter.is_none_or(|p| usize::from(op.partition) == p);
+        let ops = match filter {
+            None => batch.operations.len(),
+            Some(_) => batch.operations.iter().filter(in_part).count(),
+        };
+        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops));
+        if bound <= room {
+            return bound;
+        }
+        let (ops, copy) =
+            batch
+                .operations
+                .iter()
+                .filter(in_part)
+                .fold((0usize, 0usize), |(ops, copy), op| {
+                    let (ks, key, val) = batch.operation_record(op);
+                    let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
+                    (ops.saturating_add(op_c), copy.max(chunk))
+                });
         ops.saturating_add(copy)
     }
 
@@ -354,12 +370,18 @@ impl Core {
             if part.gated_batch(batch) {
                 self.wait_for_ingest_gate(part);
             } else {
-                let needed = Self::batch_needed_for(&mut part, batch, None, charge);
                 let memory = part.active.memory();
                 let est = self.est_active_charged(&part);
-                let local_fits = needed <= memory.budget.saturating_sub(memory.charged);
-                let global_fits =
-                    est <= memory.charged || needed <= self.memtable_budget.saturating_sub(est);
+                let local_room = memory.budget.saturating_sub(memory.charged);
+                let global_room = if est <= memory.charged {
+                    usize::MAX
+                } else {
+                    self.memtable_budget.saturating_sub(est)
+                };
+                let room = local_room.min(global_room);
+                let needed = Self::batch_needed_for(&mut part, batch, None, charge, room);
+                let local_fits = needed <= local_room;
+                let global_fits = needed <= global_room;
                 if local_fits && global_fits {
                     let was_below = est < self.quiet_tail_min();
                     let start = self.alloc_seqs(batch.len() as u64);
@@ -467,18 +489,25 @@ impl Core {
                 continue;
             }
             batch.check_live()?;
-            let mut local_full = false;
-            let mut total_needed = 0usize;
-            for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
-                let needed = Self::batch_needed_for(guard, batch, Some(p), base_charges[idx]);
-                let mem = guard.active.memory();
-                if needed > mem.budget.saturating_sub(mem.charged) {
-                    local_full = true;
-                }
-                total_needed = total_needed.saturating_add(needed);
-            }
             let est = self.est_active_charged_multi(&guards);
-            let global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
+            let (mut local_full, mut global_full, mut total_needed) = (false, false, 0usize);
+            // Bounds first; exact charges if their sum does not fit.
+            for exact in [false, true] {
+                (local_full, total_needed) = (false, 0);
+                for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
+                    let mem = guard.active.memory();
+                    let local_room = mem.budget.saturating_sub(mem.charged);
+                    let room = if exact { 0 } else { local_room };
+                    let needed =
+                        Self::batch_needed_for(guard, batch, Some(p), base_charges[idx], room);
+                    local_full |= needed > local_room;
+                    total_needed = total_needed.saturating_add(needed);
+                }
+                global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
+                if !global_full {
+                    break;
+                }
+            }
             if local_full || global_full {
                 let seen = self.cohorts.current_epoch();
                 let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
@@ -560,6 +589,42 @@ mod tests {
             error.to_string().contains("\"foreign\""),
             "expected foreign keyspace in error, got: {error}"
         );
+    }
+
+    /// A batch written while a snapshot shares the active tables, in one
+    /// partition and across several, descends a tree once per record.
+    #[test]
+    fn a_batch_under_a_snapshot_descends_once_per_record() {
+        for partitions in [1, 4] {
+            let engine = Engine::in_memory(Options {
+                partitions: Some(partitions),
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine.keyspace("data").unwrap();
+            let mut batch = WriteBatch::new();
+            for i in 0..4_000u32 {
+                batch.put(&ks, &i.wrapping_mul(2_654_435_761).to_be_bytes(), b"old");
+            }
+            engine.write(&batch).unwrap();
+            let snapshot = engine.snapshot();
+            let mut batch = WriteBatch::new();
+            for i in 0..256u32 {
+                batch.put(
+                    &ks,
+                    &(i * 7).wrapping_mul(2_654_435_761).to_be_bytes(),
+                    b"new",
+                );
+            }
+            let before = crate::memtable::descents();
+            engine.write(&batch).unwrap();
+            assert_eq!(crate::memtable::descents() - before, 256, "{partitions}");
+            assert_eq!(
+                snapshot.reader().get(&ks, &0u32.to_be_bytes()).unwrap(),
+                Some(&b"old"[..])
+            );
+        }
     }
 
     #[test]

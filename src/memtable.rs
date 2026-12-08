@@ -913,6 +913,14 @@ impl Memtable {
         Arc::get_mut(&mut self.0.family).is_none()
     }
 
+    /// What `ops` more updates can copy while a snapshot shares the table,
+    /// without descending it: every node on each one's path and the shared
+    /// partial chunk, which is copied at most once.
+    pub(crate) fn shared_write_bound(&self, ops: usize) -> usize {
+        ops.saturating_mul(self.0.detach_bound())
+            .saturating_add(self.0.arena.copy_charge(1))
+    }
+
     /// A conservative upper bound on the charge of one additional update,
     /// split into its per-operation cost (including nodes a live snapshot
     /// could pin) and the one-time copy of a shared active arena chunk.

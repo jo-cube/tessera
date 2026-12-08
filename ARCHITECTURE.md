@@ -29,7 +29,13 @@ large write ─▶ private runs ────────────────
   chunk pool. Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
-  overhead, and its 1–5 B keyspace prefix. All partitions share one
+  overhead, and its 1–5 B keyspace prefix. A write descends its tree once,
+  copying the shared nodes on its path, and the shared partly filled chunk,
+  as it goes; copies are charged as counted. While a snapshot shares the
+  table, admission first checks a bound that needs no descent (every node on
+  each write's path, plus the chunk once); only when that does not fit are
+  exact charges planned, a descent per write, so refusals and rotations follow
+  exact charges. All partitions share one
   `memtable_size` (default 64 MiB) rotation budget, tracked via atomic rollups
   with step `min(64 KiB, max(1, memtable_size / (16 * K)))`.
 - **Cohort rotation and flush.** When combined active charge reaches
