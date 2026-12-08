@@ -15,6 +15,9 @@ const DRIFT_LOSS: f64 = 0.20;
 const GAIN_LOSS: f64 = 0.40;
 /// Reserve a tenth of sampled blocks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
+/// The trainer's own peak beside its sample: FastCover's frequency tables and
+/// the contexts that score candidates, about the same for any sample size.
+const TRAINER_WORKSPACE: usize = 13 << 20;
 
 /// A claimed attempt: one keyspace's runs to sample, owned so that a builder
 /// thread can run it. Dropping it, run or not, ends the keyspace's claim and
@@ -55,16 +58,16 @@ impl Core {
             let target = (space.run_bytes / crate::run::DICTIONARY_MULTIPLE)
                 .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
             let desired = (target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
-            // Sample copies and FastCover's byte-indexed work arrays, plus one
-            // decoded block and the independent compression probe context.
+            // The sample and its training copy, the trainer's own peak, and
+            // one decoded block.
             let largest = physical_runs(&space.runs)
                 .map(|r| r.largest_block)
                 .max()
                 .unwrap_or(0);
-            let overhead = largest.saturating_add(2 << 20);
+            let fixed = largest.saturating_add(TRAINER_WORKSPACE);
             let sample = match room {
                 Some(room) => {
-                    let fit = room.saturating_sub(overhead) / 10;
+                    let fit = room.saturating_sub(fixed) / 2;
                     if fit < min_sample {
                         continue;
                     }
@@ -72,7 +75,7 @@ impl Core {
                 }
                 None => desired,
             };
-            let allowance = 10usize.saturating_mul(sample).saturating_add(overhead);
+            let allowance = sample.saturating_mul(2).saturating_add(fixed);
             let context = &space.dictionaries;
             let observed = context.observation();
             let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);

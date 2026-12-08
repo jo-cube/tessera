@@ -306,7 +306,7 @@ fn two_pieces_run_at_once_while_training_is_parked_at_two_builders() {
     let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
     let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
     let bound = flush_reserve + small * 2 + small / 2;
-    // Limit large enough for `bound` plus a full training allowance (~18 MiB).
+    // Limit large enough for `bound` plus a full training allowance (~16 MiB).
     let limit = (bound * 8).max(160 << 20);
     let engine = piece_engine(
         Options {
