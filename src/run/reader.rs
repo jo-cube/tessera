@@ -27,6 +27,9 @@ use super::{
 };
 use crate::chunk::ChunkPool;
 
+/// Called with each key of a block the copy path walks.
+pub(super) type KeyVisitor<'a> = &'a mut dyn FnMut(&[u8]);
+
 #[cfg(test)]
 #[path = "tests/memo.rs"]
 mod memo_tests;
@@ -1696,7 +1699,7 @@ impl<'a> RunCursor<'a> {
     pub(super) fn block_max(
         &mut self,
         out: &mut Vec<u8>,
-        keys: Option<&mut dyn FnMut(&[u8])>,
+        keys: Option<KeyVisitor<'_>>,
     ) -> Result<(), CorruptRun> {
         // Loading the next frame overwrites the previous frame's scratch.
         // A declined copy must resume by loading the next frame again.
@@ -1917,7 +1920,7 @@ impl<'a> RunView<'a> {
         block: usize,
         workspace: &mut ReadWorkspace,
         out: &mut Vec<u8>,
-        mut keys: Option<&mut dyn FnMut(&[u8])>,
+        mut keys: Option<KeyVisitor<'_>>,
     ) -> Result<(), CorruptRun> {
         let mut position = std::mem::take(&mut workspace.position);
         let result = (|| {

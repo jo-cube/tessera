@@ -291,7 +291,7 @@ impl<'a> MergeCursor<'a> {
     pub(super) fn block_max(
         &mut self,
         out: &mut Vec<u8>,
-        keys: Option<&mut dyn FnMut(&[u8])>,
+        keys: Option<super::reader::KeyVisitor<'_>>,
     ) -> Result<(), CorruptRun> {
         let b = self.boundary.expect("standing before a block");
         self.cursors[b.input]
