@@ -40,6 +40,12 @@
 //! Overwrites and deletes append key/value bytes and never free old payloads.
 //! A full table must be rotated even when an overwrite would shrink its value.
 //!
+//! A write descends the tree once, copying shared nodes as it goes. While
+//! snapshots share storage, it is admitted on an upper bound, every node on
+//! its path and the partial arena chunk, and only when that does not fit on
+//! its exact charge, which takes one more descent; a refusal always reports
+//! the exact charge.
+//!
 //! Copied nodes and the used part of a copied arena chunk are charged as
 //! [`MemoryUsage::pinned`] until the oldest snapshot needing them is gone.
 //! This is an upper estimate when snapshots are dropped out of order; it
@@ -282,11 +288,22 @@ impl Branch {
     }
 }
 
-/// Where a write goes: the child taken at each branch, root first, and the
-/// position in the leaf, found once so that the write compares no keys.
-struct Path {
-    routes: [usize; MAX_DEPTH],
-    leaf: Result<usize, usize>,
+#[cfg(test)]
+thread_local! {
+    /// Root-to-leaf descents that writes on this thread made: plans and writes.
+    static DESCENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one descent of a write on this thread.
+fn note_descent() {
+    #[cfg(test)]
+    DESCENTS.with(|count| count.set(count.get() + 1));
+}
+
+/// The descents writes on this thread have made so far.
+#[cfg(test)]
+pub(crate) fn descents() -> usize {
+    DESCENTS.with(std::cell::Cell::get)
 }
 
 /// Returns the node to change in place, copying it first if another tree
@@ -304,96 +321,55 @@ fn unshare<'n>(node: &'n mut Arc<Node>, detached: &mut usize) -> &'n mut Node {
     Arc::make_mut(node)
 }
 
-/// Writes `slot` at `path` below `node`, `level` branches down, returning
-/// the right half and its separator if `node` split. `edge` says whether
-/// `node` is on the right edge.
-fn insert(
-    node: &mut Arc<Node>,
-    path: &Path,
-    level: usize,
-    slot: Slot,
-    edge: bool,
-    detached: &mut usize,
-    arena: &Arena,
-) -> Option<(Arc<[u8]>, Arc<Node>)> {
-    match unshare(node, detached) {
-        Node::Leaf(leaf) => match path.leaf {
-            Ok(at) => {
-                leaf.slots[at] = slot;
-                None
-            }
-            Err(at) => {
-                if leaf.slots.capacity() <= NODE_CAPACITY {
-                    leaf.slots
-                        .reserve_exact(NODE_CAPACITY + 1 - leaf.slots.len());
-                }
-                leaf.slots.insert(at, slot);
-                (leaf.slots.len() > NODE_CAPACITY)
-                    .then(|| leaf.split(edge && at == NODE_CAPACITY, arena))
-            }
-        },
-        Node::Branch(branch) => {
-            let at = path.routes[level];
-            let last = at + 1 == branch.children.len();
-            let (separator, right) = insert(
-                &mut branch.children[at],
-                path,
-                level + 1,
-                slot,
-                edge && last,
-                detached,
-                arena,
-            )?;
-            branch.separators.insert(at, separator);
-            branch.children.insert(at + 1, right);
-            let full = branch.children.len() > NODE_CAPACITY;
-            full.then(|| branch.split(edge && at + 1 == NODE_CAPACITY))
-        }
-    }
-}
-
 type Split = (Arc<[u8]>, Arc<Node>);
 
-/// Single-pass write into a uniquely owned tree (no live snapshots).
-/// Returns the overwritten value's byte length if the key existed, and the
-/// right half and its separator if `node` split.
-fn insert_unique(
+/// Writes the update of `key` below `node` in one descent, copying every
+/// shared node on its path and adding what the copies leave to the sharers,
+/// the partial arena chunk's included, to `detached`. Returns the overwritten
+/// value's byte length if the key existed, and the right half and its
+/// separator if `node` split. `edge` says whether `node` is on the right edge.
+fn insert(
     node: &mut Arc<Node>,
     key: Key<'_>,
     seq: u64,
     value: Option<&[u8]>,
     edge: bool,
+    detached: &mut usize,
     arena: &mut Arena,
 ) -> (Option<usize>, Option<Split>) {
-    match Arc::get_mut(node).expect("no live snapshots share this tree") {
-        Node::Leaf(leaf) => match leaf.search(key, arena) {
-            Ok(at) => {
-                let released = leaf.slots[at].value_len(arena);
-                let (slot, _) = Slot::new(key, seq, value, arena);
-                leaf.slots[at] = slot;
-                (Some(released), None)
-            }
-            Err(at) => {
-                let (slot, _) = Slot::new(key, seq, value, arena);
-                if leaf.slots.capacity() <= NODE_CAPACITY {
-                    leaf.slots
-                        .reserve_exact(NODE_CAPACITY + 1 - leaf.slots.len());
+    match unshare(node, detached) {
+        Node::Leaf(leaf) => {
+            let found = leaf.search(key, arena);
+            let released = found.ok().map(|at| leaf.slots[at].value_len(arena));
+            let (slot, copied) = Slot::new(key, seq, value, arena);
+            *detached += copied;
+            match found {
+                Ok(at) => {
+                    leaf.slots[at] = slot;
+                    (released, None)
                 }
-                leaf.slots.insert(at, slot);
-                let split = (leaf.slots.len() > NODE_CAPACITY)
-                    .then(|| leaf.split(edge && at == NODE_CAPACITY, arena));
-                (None, split)
+                Err(at) => {
+                    if leaf.slots.capacity() <= NODE_CAPACITY {
+                        leaf.slots
+                            .reserve_exact(NODE_CAPACITY + 1 - leaf.slots.len());
+                    }
+                    leaf.slots.insert(at, slot);
+                    let split = (leaf.slots.len() > NODE_CAPACITY)
+                        .then(|| leaf.split(edge && at == NODE_CAPACITY, arena));
+                    (None, split)
+                }
             }
-        },
+        }
         Node::Branch(branch) => {
             let at = branch.route(key);
             let last = at + 1 == branch.children.len();
-            let (released, split) = insert_unique(
+            let (released, split) = insert(
                 &mut branch.children[at],
                 key,
                 seq,
                 value,
                 edge && last,
+                detached,
                 arena,
             );
             let Some((separator, right)) = split else {
@@ -465,16 +441,6 @@ struct Table {
     credit: Credit,
 }
 
-/// An update [`Table::admit_checked`] accepted, and where it goes.
-struct Admitted<'v> {
-    path: Path,
-    new: bool,
-    grows: usize,
-    released: usize,
-    bytes: Option<&'v [u8]>,
-    needed: usize,
-}
-
 impl Table {
     fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
         Self {
@@ -526,35 +492,29 @@ impl Table {
             .map_or(0, |view| view.live + self.pinned())
     }
 
-    /// Finds where `key` goes, its slot if it has one, and what writing it
-    /// would detach: every node from the first shared one down.
-    /// Others can only drop references, so the write itself detaches no more
-    /// than this.
-    fn plan(&self, key: Key<'_>) -> (Path, Option<&Slot>, usize) {
-        let mut routes = [0; MAX_DEPTH];
-        let (mut node, mut level, mut shared, mut detach) = (&self.root, 0, false, 0);
+    /// Whether `key` has a slot, and what writing it would detach: every
+    /// node from the first shared one down. Others can only drop references,
+    /// so the write itself detaches no more than this.
+    fn plan(&self, key: Key<'_>) -> (bool, usize) {
+        note_descent();
+        let (mut node, mut shared, mut detach) = (&self.root, false, 0);
         loop {
             shared |= Arc::strong_count(node) > 1;
             if shared {
                 detach += node.bytes();
             }
             match &**node {
-                Node::Branch(branch) => {
-                    routes[level] = branch.route(key);
-                    node = &branch.children[routes[level]];
-                    level += 1;
-                }
-                Node::Leaf(leaf) => {
-                    let found = leaf.search(key, &self.arena);
-                    let slot = found.ok().map(|at| &leaf.slots[at]);
-                    let path = Path {
-                        routes,
-                        leaf: found,
-                    };
-                    return (path, slot, detach);
-                }
+                Node::Branch(branch) => node = &branch.children[branch.route(key)],
+                Node::Leaf(leaf) => return (leaf.search(key, &self.arena).is_ok(), detach),
             }
         }
+    }
+
+    /// The most nodes one write can detach: every node on its path. Nodes a
+    /// write creates are its own, so a path holds no more shared nodes than
+    /// the tree had levels before the write.
+    fn detach_bound(&self) -> usize {
+        (self.depth - 1) * BRANCH_BYTES + LEAF_BYTES
     }
 
     fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
@@ -586,7 +546,8 @@ impl Table {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
         // Both lengths are within the limits above, so this cannot overflow.
-        let charge = key.len() + value_len + ENTRY_OVERHEAD;
+        let appended = key.len() + value_len;
+        let charge = appended + ENTRY_OVERHEAD;
         if charge > self.budget {
             return Err(TableError::RecordExceedsBudget {
                 charge,
@@ -597,70 +558,46 @@ impl Table {
         while self.views.front().is_some_and(|view| !view.is_alive()) {
             self.views.pop_front();
         }
-        // Without live snapshots, every node and arena chunk is uniquely owned,
-        // so an update that fits even as a new entry can descend once in place.
-        if self.views.is_empty() && Arc::get_mut(&mut self.family).is_some() {
-            let used = self.arena.used() + self.len * ENTRY_OVERHEAD;
-            if charge <= self.budget.saturating_sub(used) {
-                self.credit.reserve(charge);
-                let seq = alloc_seq();
-                if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
-                    return Err(TableError::SequenceNotIncreasing { seq, last });
-                }
-                let (released, split) =
-                    insert_unique(&mut self.root, key, seq, bytes, true, &mut self.arena);
-                if let Some((separator, right)) = split {
-                    let left = Arc::clone(&self.root);
-                    self.root = Arc::new(Node::Branch(Branch {
-                        separators: node_buffer(&[separator]),
-                        children: node_buffer(&[left, right]),
-                    }));
-                    self.depth += 1;
-                    assert!(self.depth < MAX_DEPTH, "a budget cannot fill a deeper tree");
-                }
-                match released {
-                    Some(old_value_len) => self.live = self.live - old_value_len + value_len,
-                    None => {
-                        self.len += 1;
-                        self.live += charge;
-                    }
-                }
-                self.last_seq = Some(seq);
-                self.credit
-                    .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
-                return Ok(seq);
+        let available = self.budget.saturating_sub(self.memory().charged);
+        // An upper bound that needs no descent: a new entry and, while another
+        // tree may share storage, every node on the path and the partial
+        // chunk. Only when it does not fit is the exact charge planned, so
+        // refusals follow the exact charge.
+        let shared = !self.views.is_empty() || Arc::get_mut(&mut self.family).is_none();
+        let bound = if shared {
+            charge + self.detach_bound() + self.arena.copy_charge(appended)
+        } else {
+            charge
+        };
+        let reserve = if bound <= available {
+            bound
+        } else {
+            let (found, detach) = self.plan(key);
+            let needed = appended
+                + usize::from(!found) * ENTRY_OVERHEAD
+                + detach
+                + self.arena.copy_charge(appended);
+            if needed > available {
+                return Err(TableError::BudgetExceeded { needed, available });
             }
-        }
-        let admitted = self.admit_checked(key, bytes, value_len, charge)?;
-        self.credit.reserve(admitted.needed);
+            needed
+        };
+        self.credit.reserve(reserve);
         let seq = alloc_seq();
         if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
-        self.insert(key, seq, admitted);
-        Ok(seq)
-    }
-
-    fn insert(&mut self, key: Key<'_>, seq: u64, admitted: Admitted<'_>) {
-        let Admitted {
-            path,
-            new,
-            grows,
-            released,
-            bytes,
-            needed: _,
-        } = admitted;
-        let (replacement, copied) = Slot::new(key, seq, bytes, &mut self.arena);
-        self.detached += copied;
-        if let Some((separator, right)) = insert(
+        note_descent();
+        let (released, split) = insert(
             &mut self.root,
-            &path,
-            0,
-            replacement,
+            key,
+            seq,
+            bytes,
             true,
             &mut self.detached,
-            &self.arena,
-        ) {
+            &mut self.arena,
+        );
+        if let Some((separator, right)) = split {
             let left = Arc::clone(&self.root);
             self.root = Arc::new(Node::Branch(Branch {
                 separators: node_buffer(&[separator]),
@@ -669,44 +606,17 @@ impl Table {
             self.depth += 1;
             assert!(self.depth < MAX_DEPTH, "a budget cannot fill a deeper tree");
         }
-        self.len += usize::from(new);
-        self.live = self.live - released + grows;
+        match released {
+            Some(old_value_len) => self.live = self.live - old_value_len + value_len,
+            None => {
+                self.len += 1;
+                self.live += charge;
+            }
+        }
         self.last_seq = Some(seq);
         self.credit
             .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
-    }
-
-    /// Remaining checks of [`Self::write`] when snapshots may share storage or
-    /// the budget is tight enough that an overwrite may still fit.
-    fn admit_checked<'v>(
-        &mut self,
-        key: Key<'_>,
-        bytes: Option<&'v [u8]>,
-        value_len: usize,
-        charge: usize,
-    ) -> Result<Admitted<'v>, TableError> {
-        let (path, slot, detach) = self.plan(key);
-        let (grows, released) = match slot {
-            Some(slot) => (value_len, slot.value_len(&self.arena)),
-            None => (charge, 0),
-        };
-        let appended = key.len() + value_len;
-        let needed = appended
-            + usize::from(slot.is_none()) * ENTRY_OVERHEAD
-            + detach
-            + self.arena.copy_charge(appended);
-        let available = self.budget.saturating_sub(self.memory().charged);
-        if needed > available {
-            return Err(TableError::BudgetExceeded { needed, available });
-        }
-        Ok(Admitted {
-            path,
-            new: slot.is_none(),
-            grows,
-            released,
-            bytes,
-            needed,
-        })
+        Ok(seq)
     }
 
     fn get(&self, key: Key<'_>) -> Option<Version<'_>> {
@@ -1014,7 +924,7 @@ impl Memtable {
         let len = key.len().saturating_add(bytes);
         let op = len
             .saturating_add(ENTRY_OVERHEAD)
-            .saturating_add(self.0.plan(key).2);
+            .saturating_add(self.0.plan(key).1);
         (op, self.0.arena.copy_charge(len))
     }
 

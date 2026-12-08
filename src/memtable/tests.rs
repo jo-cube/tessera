@@ -7,9 +7,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
+use crate::chunk::ChunkPool;
+use crate::ledger::Account;
+use crate::memtable::credit::STEP;
 use crate::memtable::{
     ENTRY_OVERHEAD, FlushCuts, FlushSpace, FrozenMemtable, Key, MAX_TARGET_RUN_LEN, MemoryUsage,
-    Memtable, TARGET_RUN_LEN, TableError, flush_merged,
+    Memtable, TARGET_RUN_LEN, TableError, descents, flush_merged,
 };
 use crate::run::{
     Codec, LogicalWorkspace, MergeCursor, MergeWorkspace, RECORD_INPUT_OVERHEAD, ReadWorkspace,
@@ -1193,6 +1196,81 @@ fn a_snapshot_pins_copied_nodes_and_the_partial_arena_chunk() {
     drop(snapshot);
     assert_eq!(table.memory().pinned, 0);
     assert_eq!(table.memory().charged, charged + 3 * 101);
+}
+
+/// What an exact plan says a write will be charged: its appended bytes, its
+/// entry if the key is new, every shared node on its path and the shared
+/// partial chunk it copies.
+fn planned_charge(table: &Memtable, key: &[u8], value: &[u8]) -> usize {
+    let (op, copy) = table.write_charge(Key::plain(key), Value::Bytes(value));
+    let held = if table.get(key).is_some() {
+        ENTRY_OVERHEAD
+    } else {
+        0
+    };
+    op - held + copy
+}
+
+/// While snapshots share a table, each write descends its tree once and is
+/// charged, in the table and the ledger, exactly what its plan predicts.
+#[test]
+fn a_write_under_a_snapshot_descends_once_and_is_charged_as_planned() {
+    let pool = ChunkPool::new(0);
+    let mut table = Memtable::in_pool(ROOMY, None, &pool);
+    let mut held = Vec::new();
+    for i in 0..6_000u32 {
+        if i % 400 == 0 {
+            held.push(table.snapshot());
+        }
+        let key = (i.wrapping_mul(2_654_435_761) % 4_000).to_be_bytes();
+        let value = [i as u8; 24];
+        let planned = planned_charge(&table, &key, &value);
+        let (charged, before) = (table.memory().charged, descents());
+        table.put(&key, u64::from(i), &value).unwrap();
+        assert_eq!(descents() - before, 1, "write {i}");
+        let memory = table.memory();
+        assert_eq!(memory.charged - charged, planned, "write {i}");
+        let ledger = pool.ledger().held(Account::Memtables);
+        assert_eq!(ledger, memory.charged.div_ceil(STEP) * STEP, "write {i}");
+    }
+    assert!(table.memory().pinned > 0);
+    drop(held);
+    assert_eq!(table.memory().pinned, 0);
+}
+
+/// Near a full budget under a snapshot, a write is admitted exactly when its
+/// planned charge fits and charged that, and a refusal reports it and
+/// changes nothing.
+#[test]
+fn a_write_under_a_snapshot_is_refused_only_when_its_planned_charge_does_not_fit() {
+    let mut table = Memtable::new(120_000, None);
+    let mut held = Vec::new();
+    let (mut admitted, mut refused) = (0, 0);
+    for i in 0..3_000u32 {
+        if i % 50 == 0 {
+            held.truncate(2);
+            held.insert(0, table.snapshot());
+        }
+        let key = (i.wrapping_mul(2_654_435_761) % 1_500).to_be_bytes();
+        let value = vec![i as u8; i as usize % 40];
+        let planned = planned_charge(&table, &key, &value);
+        let before = state(&table);
+        let available = before.1.budget - before.1.charged;
+        match table.put(&key, u64::from(i), &value) {
+            Ok(()) => {
+                assert!(planned <= available, "write {i}");
+                assert_eq!(table.memory().charged - before.1.charged, planned);
+                admitted += 1;
+            }
+            Err(error) => {
+                let needed = planned;
+                assert_eq!(error, TableError::BudgetExceeded { needed, available });
+                assert_eq!(state(&table), before, "write {i}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(admitted > 100 && refused > 100, "{admitted} {refused}");
 }
 
 // Flush splitting.
