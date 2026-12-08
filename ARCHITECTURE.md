@@ -245,7 +245,9 @@ from sorted records with bounded raw buffering.
   `partition_key` other than `WholeKey`, every run, bottom included, also
   carries a partition filter: the same Bloom over the partition keys of its
   records (10 bits per distinct partition key), kept only when at least 16
-  records share each, so it costs at most 0.625 bits per record. A copied block
+  records share each, so it costs at most 0.625 bits per record. Building it
+  holds 8 bytes per distinct partition key; a compaction builder may hold up to
+  64 KiB of these beyond its admitted workspace. A copied block
   is walked for its partition keys while its exact maximum is recovered. The
   filter is tagged with its rule (`Prefix` and `Until` by their parameter;
   `Custom` cannot be compared across opens); a recovered filter whose tag is

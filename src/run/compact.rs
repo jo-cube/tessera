@@ -18,6 +18,11 @@ use super::{
     RECORD_INPUT_OVERHEAD, ReadError, Run, RunBuilder, RunView,
 };
 
+/// Bytes an output builder may hold for partition-key hashes even where the
+/// workspace leaves no room for filter scratch: 8,192 partition keys per run,
+/// beyond the admitted workspace by at most this much per builder.
+const PARTITION_HASH_FLOOR: usize = 64 << 10;
+
 const BUILDABLE: &str = "merged records are ordered, within the limits, and fit in one run";
 
 /// Internal run sizing and workspace policy.
@@ -1087,17 +1092,19 @@ impl<'c> Output<'c> {
             }
             builder.partition_by(self.cuts.partition_key);
             // Partition keys are far fewer than keys wherever a run keeps
-            // their filter; their hashes get a sixteenth of the room.
+            // their filter; their hashes get a sixteenth of the room, and at
+            // least the floor, which bottom-level jobs often leave no room
+            // for.
             let partition_bytes = if self.cuts.partition_key == crate::PartitionKey::WholeKey {
                 0
             } else {
-                self.hash_bytes / 16
+                (self.hash_bytes / 16).max(PARTITION_HASH_FLOOR)
             };
             builder.limit_partition_build_bytes(partition_bytes);
             builder.limit_filter_build_bytes(if self.cuts.omit_filter {
                 0
             } else {
-                self.hash_bytes - partition_bytes
+                self.hash_bytes.saturating_sub(partition_bytes)
             });
             builder
         })

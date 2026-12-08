@@ -457,11 +457,16 @@ fn copied_blocks_keep_the_output_partition_filter() {
         partition_key: crate::PartitionKey::Prefix(4),
         ..OutputCuts::default()
     };
+    // A workspace with no room beside the merge still holds the hashes.
+    let tight = |copy| CompactLimits {
+        max_workspace_bytes: 0,
+        ..limits(Codec::Zstd.into(), copy)
+    };
     let [on, off] = [true, false].map(|copy| {
         compact_erasing(
             &views,
             |_| true,
-            limits(Codec::Zstd.into(), copy),
+            tight(copy),
             &cuts,
             &[],
             &mut MergeWorkspace::new(),
