@@ -10,7 +10,7 @@ use crate::chunk::ChunkPool;
 use std::sync::Arc;
 
 use super::codec::CDICT_ALLOWANCE;
-use super::filter::{self as key_filter, KeyFilter};
+use super::filter::{self as key_filter, KeyFilter, PartitionChanges};
 use super::frame::Frame;
 use super::merge::Step;
 use super::{
@@ -781,6 +781,7 @@ fn compact_range_checked<'a>(
         stats: CopyStats::default(),
         last_key: Vec::new(),
         partitions: Vec::new(),
+        changes: PartitionChanges::new(cuts.partition_key),
     };
     if copies.contains(&true) {
         merge.copy_blocks(copies);
@@ -908,6 +909,8 @@ struct Forward<'e> {
     last_key: Vec<u8>,
     /// The hashes of the partition keys in the block offered last.
     partitions: Vec<u64>,
+    /// Finds them, under the output's partition rule.
+    changes: Option<PartitionChanges>,
 }
 
 impl Forward<'_> {
@@ -950,18 +953,13 @@ impl Forward<'_> {
         }
         // The block is decoded for its last key; its partition keys are
         // read from it too, so a copy keeps the output's partition filter.
-        let rule = output.cuts.partition_key;
         let partitions = &mut self.partitions;
         partitions.clear();
-        let mut note = |key: &[u8]| {
-            if let Some(hash) = rule.hash_of(key)
-                && partitions.last() != Some(&hash)
-            {
-                partitions.push(hash);
-            }
-        };
-        let keys =
-            (rule != crate::PartitionKey::WholeKey).then_some(&mut note as &mut dyn FnMut(&[u8]));
+        let mut note = self
+            .changes
+            .as_mut()
+            .map(|changes| move |key: &[u8]| partitions.extend(changes.hash_if_new(key)));
+        let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
         if !output.copy(&frame, &self.last_key, records, first, &self.partitions)? {
             return Ok(0);

@@ -263,21 +263,23 @@ impl PartitionFilter {
 /// filter serves can match them.
 #[derive(Debug)]
 pub(crate) struct PartitionHashes {
-    rule: PartitionKey,
+    changes: PartitionChanges,
     hashes: KeyHashes,
 }
 
 impl PartitionHashes {
     /// Hashes for `rule`, or `None` for a rule that finds no partition keys.
     pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
-        (rule != PartitionKey::WholeKey).then(|| Self {
-            rule,
+        Some(Self {
+            changes: PartitionChanges::new(rule)?,
             hashes: KeyHashes::new(),
         })
     }
 
     pub(crate) fn add(&mut self, key: &[u8]) {
-        if let Some(hash) = self.rule.hash_of(key) {
+        if !self.hashes.over
+            && let Some(hash) = self.changes.hash_if_new(key)
+        {
             self.hashes.add_hash(hash);
         }
     }
@@ -299,7 +301,42 @@ impl PartitionHashes {
             return None;
         }
         let filter = self.hashes.finish()?;
-        Some(PartitionFilter::new(filter, self.rule.tag(), true))
+        Some(PartitionFilter::new(filter, self.changes.rule.tag(), true))
+    }
+}
+
+/// The partition keys `rule` finds in keys seen in order, hashed only where
+/// one differs from the previous key's: in sorted keys a partition key
+/// usually spans many records.
+#[derive(Debug)]
+pub(crate) struct PartitionChanges {
+    rule: PartitionKey,
+    last: Vec<u8>,
+    seen: bool,
+}
+
+impl PartitionChanges {
+    /// Changes under `rule`, or `None` for a rule that finds no partition
+    /// keys.
+    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
+        (rule != PartitionKey::WholeKey).then(|| Self {
+            rule,
+            last: Vec::new(),
+            seen: false,
+        })
+    }
+
+    /// The hash of `key`'s partition key, unless the rule finds none or it is
+    /// the previous key's.
+    pub(crate) fn hash_if_new(&mut self, key: &[u8]) -> Option<u64> {
+        let slice = self.rule.slice(key)?;
+        if self.seen && self.last == slice {
+            return None;
+        }
+        self.seen = true;
+        self.last.clear();
+        self.last.extend_from_slice(slice);
+        Some(hash(slice))
     }
 }
 
