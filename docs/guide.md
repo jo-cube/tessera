@@ -223,7 +223,8 @@ When `memory_limit` (`L`) is set, it is split into three shares:
   and used only above the writer ceiling.
 - **Writer ceiling (`W`):** `L − B − D`.
 
-Admission evaluates three states from ledger totals at grant time:
+Admission evaluates three states from ledger totals at grant time. The free
+pool reserve is freed on demand, so `used` here never includes it:
 
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict

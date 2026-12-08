@@ -321,6 +321,23 @@ impl Core {
         self.chunks.ledger().wait(ready, None, waiting);
     }
 
+    /// Whether a writer fits under `ceiling` now, or else the usage it is
+    /// held to. The free reserve is freed on demand, so it never counts,
+    /// however late cleanup returned it; a writer that fits only without it
+    /// frees it first.
+    fn writer_room(&self, ceiling: usize) -> Result<(), usize> {
+        let totals = self.chunks.ledger().totals();
+        let used = totals.used();
+        let held = used.saturating_sub(totals.held(Account::PoolReserve));
+        if held >= ceiling {
+            return Err(held);
+        }
+        if used >= ceiling {
+            self.chunks.trim();
+        }
+        Ok(())
+    }
+
     /// Whether every keyspace referenced by a delete `kind` holds data in the
     /// given active partition(s), frozen cohorts, or published runs.
     fn delete_keyspaces_have_data<G: std::ops::Deref<Target = PartState>>(
@@ -453,13 +470,6 @@ impl Core {
         loop {
             // Free reserve is immediately reclaimable and must never cause refusal.
             self.chunks.trim();
-            #[cfg(test)]
-            {
-                let hook = self.after_admit_trim.lock().unwrap().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
             let (usage, active_charged, epoch, pending_cohort, reserve_eligible) = {
                 let parts = self.read_all_partitions();
                 // Sample cohort state before usage: cleanup can release tables
@@ -478,6 +488,13 @@ impl Core {
                     reserve_eligible,
                 )
             };
+            #[cfg(test)]
+            {
+                let hook = self.after_admit_sample.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let ceiling = if reserve_eligible {
                 writer_ceiling.saturating_add(delete_reserve)
             } else {
@@ -537,7 +554,7 @@ impl Core {
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle));
             // A concurrent flush or compaction may have finished and freed
             // memory between sampling `usage` above and reading `reclaim_idle`.
-            if self.chunks.ledger().totals().used() < ceiling {
+            if self.writer_room(ceiling).is_ok() {
                 return Ok(ceiling);
             }
             if reclaim_idle
@@ -557,10 +574,10 @@ impl Core {
                 self.rotate_all(Some(epoch), 0, true, true);
                 continue;
             }
-            let fresh_used = self.chunks.ledger().totals().used();
-            if fresh_used < ceiling {
-                return Ok(ceiling);
-            }
+            let fresh_used = match self.writer_room(ceiling) {
+                Ok(()) => return Ok(ceiling),
+                Err(held) => held,
+            };
             if Ledger::writer_state(fresh_used, ceiling, !reclaim_idle) == WriterState::Refused {
                 return Err(UpdateError::MemoryLimit {
                     used: fresh_used,
@@ -1291,7 +1308,7 @@ mod tests {
         let counted = Arc::clone(&passes);
         // Each pass returns one chunk after the trim, as a concurrent cleanup
         // would. Past the bound it stops, so a restarting loop ends and fails.
-        *core.after_admit_trim.lock().unwrap() = Some(Arc::new(move || {
+        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
             if counted.fetch_add(1, Ordering::SeqCst) < BOUND {
                 drop(pool.take());
             }
@@ -1329,6 +1346,43 @@ mod tests {
         assert_eq!(released.snapshot_bytes, 0);
         assert!(released.used < held.used);
         assert_eq!(engine.ks().put_seq(b"new", b"value"), Ok(3));
+    }
+
+    /// A writer over its ceiling when it samples usage is admitted once that
+    /// memory is freed, though a finished build returned a chunk to the free
+    /// reserve after the writer's trim: the reserve never counts against it.
+    #[test]
+    fn a_chunk_returned_after_the_trim_does_not_refuse_a_writer_that_fits() {
+        let mut core = fixture(1);
+        let snapshot = core.snapshot();
+        core.put(b"key", &[9; 4096]).unwrap();
+        core.begin_flush().unwrap().build().publish();
+        settle(&core);
+        let held = core.stats();
+        assert!(held.snapshot_bytes > 0);
+        let limit = held.used - held.snapshot_bytes / 2;
+        let pool = core.chunks.clone();
+        let snapshot = Mutex::new(Some(snapshot));
+        // Once, after the writer sampled usage over its ceiling: the
+        // snapshot that held it there goes, and a chunk enters the reserve.
+        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(snapshot) = snapshot.lock().unwrap().take() {
+                drop(snapshot);
+                drop(pool.take());
+            }
+        }));
+        core.memory_limit = Some(limit);
+        core.policy = CompactionPolicy::for_memory(Some(limit));
+        core.configure_ledger();
+        // No worker, so no pass can end the writer's loop differently.
+        let options = Options {
+            background_compaction: None,
+            ..Options::default()
+        };
+        let engine = Engine::start(core, &options, None, None).unwrap();
+        assert_eq!(engine.ks().put_seq(b"new", b"value"), Ok(3));
+        let stats = engine.engine_stats();
+        assert_eq!((stats.snapshot_bytes, stats.pool_reserve_bytes), (0, 0));
     }
 
     /// The publisher stops after releasing the state lock, while its job
