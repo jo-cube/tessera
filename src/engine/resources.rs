@@ -1397,12 +1397,12 @@ mod tests {
 
     /// Holds the worker before it takes relief rounds until four puts, one
     /// per partition and each over its ceiling, have asked for relief, then
-    /// lets it run and calls `then`. Returns the puts' results, the reliefs
-    /// the worker ran and the last sequence number.
+    /// lets it run and calls `then`. Returns the puts' results, the relief
+    /// rounds asked for and reliefs finished, and the last sequence number.
     fn writers_at_the_ceiling(
         core: Core,
         then: impl FnOnce(),
-    ) -> (Vec<Result<u64, UpdateError>>, u64, u64) {
+    ) -> (Vec<Result<u64, UpdateError>>, (u64, u64), u64) {
         let (open_tx, open_rx) = mpsc::channel::<()>();
         let gate = Mutex::new(Some(open_rx));
         *core.before_relief.lock().unwrap() = Some(Arc::new(move || {
@@ -1439,7 +1439,7 @@ mod tests {
         });
         (
             results,
-            signal.relief_counts().1,
+            signal.relief_counts(),
             engine.engine_stats().last_seq,
         )
     }
@@ -1454,7 +1454,7 @@ mod tests {
         settle(&core);
         let limit = core.stats().used;
         let before = core.stats().last_seq;
-        let (results, reliefs, after) = writers_at_the_ceiling(limited(core, limit), || {});
+        let (results, counts, after) = writers_at_the_ceiling(limited(core, limit), || {});
         assert_eq!(results.len(), 4);
         for result in &results {
             assert!(
@@ -1462,12 +1462,13 @@ mod tests {
                 "{result:?}"
             );
         }
-        assert_eq!(reliefs, 1, "one relief answers every waiting writer");
+        assert_eq!(counts, (4, 1), "one relief answers every waiting writer");
         assert_eq!(after, before);
     }
 
     /// Writers waiting at the ceiling for a build to end are all admitted
-    /// by the one relief that waits for it.
+    /// once it ends, each after asking for relief once: the relief that
+    /// waits for the build answers them, or the freed memory does first.
     #[test]
     fn writers_at_the_ceiling_are_released_together_by_one_relief() {
         let core = limited(four_partitions(), 64 << 20);
@@ -1478,12 +1479,12 @@ mod tests {
             Account::BuildWorkspace,
             writer_ceiling + (1 << 20) - ledger.used(),
         );
-        let (results, reliefs, _) = writers_at_the_ceiling(core, || drop(build));
+        let (results, (asked, _), _) = writers_at_the_ceiling(core, || drop(build));
         assert_eq!(results.len(), 4);
         for result in &results {
             assert!(result.is_ok(), "{result:?}");
         }
-        assert_eq!(reliefs, 1, "one relief answers every waiting writer");
+        assert_eq!(asked, 4, "no writer asked twice");
     }
 
     /// A writer over its ceiling when it samples usage is admitted once that
