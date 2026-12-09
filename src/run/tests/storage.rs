@@ -366,4 +366,30 @@ fn bounded_views_cover_empty_single_binary_and_maximum_key_edges() {
         assert!(invalid.restore_slice(vec![0, 1], vec![1]).is_err());
         assert!(invalid.restore_slice(vec![1], vec![0]).is_err());
     }
+    // Index entries are separators, which may be shorter than any key: a
+    // view ending just before a block still ends at a key, so a checkpoint
+    // can restore it.
+    let long: Vec<Vec<u8>> = (0..16u8)
+        .map(|i| [&[i][..], &[0xaa; 16]].concat())
+        .collect();
+    for codec in [Codec::None, Codec::Zstd] {
+        let mut builder = RunBuilder::with_raw_block_target(codec, 32);
+        for key in &long {
+            builder.add(key, 1, Value::Bytes(b"v")).unwrap();
+        }
+        let run = builder.finish();
+        let mut ws = ReadWorkspace::new();
+        for at in 1..long.len() {
+            let bounded = run
+                .bounded(None, Some(&long[at]), &mut ws)
+                .unwrap()
+                .unwrap();
+            let range = bounded.key_range().unwrap();
+            assert_eq!(range.max, long[at - 1].as_slice(), "{codec:?} {at}");
+            let mut restored = run.clone();
+            restored
+                .restore_slice(range.min.to_vec(), range.max.to_vec())
+                .unwrap();
+        }
+    }
 }

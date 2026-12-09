@@ -712,14 +712,12 @@ impl<B: AsRef<[u8]>> Run<B> {
         };
         let mut last = range.max.to_vec();
         if let Some(hi) = hi.filter(|hi| *hi <= range.max) {
+            // Index entries are separators, not keys, so the last key below
+            // `hi` is found by walking from the block before `hi`'s.
             let block = view.locate(hi)?.expect("hi lies within the run");
             let mut cursor = view.cursor(workspace);
-            cursor.load_block(block)?;
-            last = if block > 0 {
-                view.last_key(block - 1)?.to_vec()
-            } else {
-                first.clone()
-            };
+            cursor.load_block(block.saturating_sub(1))?;
+            last.clone_from(&first);
             loop {
                 cursor.fill_head()?;
                 let Some(record) = cursor.head_record() else {
@@ -728,8 +726,10 @@ impl<B: AsRef<[u8]>> Run<B> {
                 if record.key >= hi {
                     break;
                 }
-                last.clear();
-                last.extend_from_slice(record.key);
+                if record.key > first.as_slice() {
+                    last.clear();
+                    last.extend_from_slice(record.key);
+                }
                 cursor.head = None;
             }
         }
