@@ -225,7 +225,10 @@ from sorted records with bounded raw buffering.
   keyspace's runs held raw at that attempt, so a growing or rewritten keyspace
   is reconsidered each time its data doubles or turns over; after one that
   kept it, once twice as many bytes are encoded as that attempt waited for,
-  so unchanged data is reconsidered ever more rarely. A 20% stored/raw ratio
+  so unchanged data is reconsidered ever more rarely. Either wait is at least
+  16 times the bytes the attempt sampled: training costs more per byte than
+  encoding, so this bounds repeated training by a share of the encoding
+  between attempts. A 20% stored/raw ratio
   rise together with a 40% loss of dictionary gain, or with no active
   dictionary a 20% ratio change, also makes one due. Each reopened keyspace
   may attempt once. The byte baseline is captured when training is claimed, so encodes completed during training

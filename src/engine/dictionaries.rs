@@ -8,6 +8,10 @@ use crate::run::{
 
 const WINDOW_MIN: u64 = 32 << 20;
 const WINDOW_MULTIPLE: u64 = 128;
+/// Encoded bytes between attempts, at least, per byte an attempt sampled.
+/// Training costs more per byte than encoding, so this bounds the training
+/// CPU of repeated attempts by a share of the encoding between them.
+const SAMPLE_INTERVAL: u64 = 16;
 /// Require savings beyond sample noise and the dictionary's amortized bytes.
 const ADOPTION_GAIN: f64 = 0.03;
 /// Retrain only after both absolute ratio and dictionary benefit deteriorate.
@@ -277,8 +281,9 @@ impl Core {
             .fetch_add(1, Ordering::Relaxed);
         // A changed choice is reconsidered once as many bytes as the keyspace
         // held have been encoded again; a kept one, once twice as many bytes
-        // as this attempt waited for.
-        state.interval = job.waited.saturating_mul(2).max(job.held);
+        // as this attempt waited for. Either waits for many times the sample.
+        let floor = SAMPLE_INTERVAL.saturating_mul(bytes as u64);
+        state.interval = job.waited.saturating_mul(2).max(job.held).max(floor);
         if new.is_some_and(|new| {
             new < none * (1.0 - ADOPTION_GAIN) && new < old * (1.0 - ADOPTION_GAIN)
         }) {
@@ -286,12 +291,12 @@ impl Core {
             self.resources
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
-            state.interval = job.held;
+            state.interval = job.held.max(floor);
             state.active = candidate;
             state.base_ratio = new.unwrap() / raw.max(1) as f64;
             state.base_gain = 1.0 - new.unwrap() / none.max(1.0);
         } else if none < old * (1.0 - ADOPTION_GAIN) {
-            state.interval = job.held;
+            state.interval = job.held.max(floor);
             state.active = None;
             state.base_ratio = none / raw.max(1) as f64;
             state.base_gain = 0.0;

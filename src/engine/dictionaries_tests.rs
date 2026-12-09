@@ -94,10 +94,13 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     );
     let snapshot = engine.snapshot();
     let weak = Arc::downgrade(&first);
-    // New encodes advance the cooldown while a new schema expands stored data.
-    fill(&engine, &space, 200, false);
-    // Growth is also a legitimate retraining signal after several encodes.
-    for _ in 0..6 {
+    // A new schema expands stored data until the adoption's wait has been
+    // encoded.
+    let due = {
+        let state = context.state.lock().unwrap();
+        state.last_attempt + state.interval
+    };
+    while context.observation().raw < due {
         fill(&engine, &space, 200, false);
     }
     engine.core.train_dictionary().unwrap();
@@ -185,11 +188,14 @@ fn encodes_during_training_count_toward_the_next_window() {
     std::thread::scope(|scope| {
         let task = scope.spawn(|| engine.core.train_dictionary().unwrap());
         ready.recv().unwrap();
-        // Grow the stored data and complete a full byte window while the
-        // trainer holds the immutable sample from before these encodes.
+        // Grow the stored data and encode the longest wait an adoption can
+        // set, many times the bytes sampled, which were at most those held,
+        // while the trainer holds the immutable sample from before these
+        // encodes.
         let window = super::WINDOW_MIN.max(super::WINDOW_MULTIPLE * MAX_DICTIONARY as u64);
+        let wait = window.max(super::SAMPLE_INTERVAL * claimed.raw);
         let mut seed = 2;
-        while context.observation().raw - claimed.raw < window {
+        while context.observation().raw - claimed.raw < wait {
             fill(&engine, &space, seed, true);
             seed += 1;
         }
@@ -252,34 +258,32 @@ fn recovery_rejects_dictionary_file_corruption() {
 }
 
 #[test]
-fn unchanged_data_retries_after_twice_the_bytes_of_its_last_wait() {
+fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
     let engine = Engine::in_memory(manual()).unwrap();
     let context = context_of(&engine, &engine.ks());
-    let encode_until = |bytes: u64| {
-        while context.observation().raw < bytes {
-            fill(&engine, &engine.ks(), 2, true);
-            compact(&engine);
-        }
-    };
     fill(&engine, &engine.ks(), 2, true);
     let first = context.observation().raw;
     assert!(engine.core.train_dictionary().unwrap());
     assert!(context.active().is_none());
-    // Unchanged data is reconsidered after the minimum window, then after
-    // twice the bytes encoded between the last two attempts.
-    encode_until(first + super::WINDOW_MIN);
-    let second = context.observation().raw;
+    // The whole keyspace was sampled: its bytes encoded twice would make a
+    // kept choice due, but the wait is many times the sample.
+    let wait = context.state.lock().unwrap().interval;
+    assert!(wait > 2 * first, "the wait is many times the sample");
+    while context.observation().raw < first + wait {
+        assert!(
+            !engine.core.train_dictionary().unwrap(),
+            "unchanged data is not due before its wait"
+        );
+        fill(&engine, &engine.ks(), 2, true);
+        compact(&engine);
+    }
     assert!(engine.core.train_dictionary().unwrap());
     assert!(context.active().is_none());
-    let waited = second - first;
-    encode_until(second + super::WINDOW_MIN);
-    assert!(context.observation().raw < second + 2 * waited);
+    let state = context.state.lock().unwrap();
     assert!(
-        !engine.core.train_dictionary().unwrap(),
+        state.interval >= 2 * (state.last_attempt - first),
         "a kept choice waits twice as many bytes as its attempt did"
     );
-    encode_until(second + 2 * waited);
-    assert!(engine.core.train_dictionary().unwrap());
 }
 
 #[test]
@@ -443,7 +447,7 @@ fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
     let space = engine.keyspace("data").unwrap();
     let rewrite = |shifted| {
         let mut batch = WriteBatch::new();
-        for i in 0..20_000u32 {
+        for i in 0..5_000u32 {
             batch.put(&space, &i.to_be_bytes(), &drifted(i, shifted));
         }
         engine.ingest_sorted(&batch).unwrap();
@@ -454,10 +458,15 @@ fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
     let context = context_of(&engine, &space);
     let first = context.active().expect("initial dictionary");
     // Each rewrite moves one more field to its newer vocabulary: the stored
-    // ratio rises by a few percent at a time, never by the drift rule's fifth.
-    for shifted in 1..=4 {
+    // ratio rises by a few percent at a time, never by the drift rule's
+    // fifth. An attempt is due once rewrites have encoded many times the
+    // bytes the last one sampled.
+    for shifted in 1..=24 {
         rewrite(shifted);
         engine.core.train_dictionary().unwrap();
+        if context.active().is_some_and(|active| active.id != first.id) {
+            break;
+        }
     }
     let active = context.active().expect("a dictionary stays active");
     assert_ne!(
