@@ -1756,6 +1756,19 @@ impl Core {
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
+        self.compact_before(options, workspace, quiet, || Ok(()))
+    }
+
+    /// [`Self::compact_when`], calling `before` once a step that builds runs
+    /// is chosen, before it builds them. The step runs whatever `before`
+    /// returns; an error it returns is reported after the step.
+    fn compact_before(
+        &self,
+        options: CompactionPolicy,
+        workspace: &mut MergeWorkspace,
+        quiet: Option<WriteActivity>,
+        before: impl FnOnce() -> Result<(), CompactionError>,
+    ) -> Result<Option<CompactionReport>, CompactionError> {
         #[cfg(test)]
         if self.fail_compaction.load(Ordering::SeqCst) {
             return Err(CompactionError::Stale);
@@ -1769,7 +1782,12 @@ impl Core {
             _ => (false, false),
         };
         let report = match begun {
-            Some(Begun::Job(job)) => Some(job.execute(workspace)?),
+            Some(Begun::Job(job)) => {
+                let waited = before();
+                let report = job.execute(workspace)?;
+                waited?;
+                Some(report)
+            }
             Some(Begun::Done(report)) => Some(report),
             None => None,
         };
@@ -2125,7 +2143,8 @@ impl Core {
     /// Requests a complete compaction pass and waits for it: each keyspace's
     /// full generations of the level-0 tickets published so far are merged
     /// and cascaded, then the remaining tickets merge with each other only
-    /// into one level-0 tail run.
+    /// into one level-0 tail run. A training attempt may still be in
+    /// flight.
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         let Some(signal) = &self.background else {

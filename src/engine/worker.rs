@@ -443,11 +443,9 @@ fn run(core: &Arc<Core>) {
             None
         });
         progress.arm_quiet(activity);
-        // A pass that leaves its training attempt in flight for newer work
-        // has not finished: waiters wait for the pass that work starts.
-        if training.is_none() || failure.is_some() {
-            progress.finished = progress.started;
-        }
+        // A training attempt may still be in flight: what it adopts changes
+        // only later builds, so waiters do not wait for it.
+        progress.finished = progress.started;
         progress.status.busy = false;
         progress.status.passes += 1;
         progress.status.failures += u64::from(failure.is_some());
@@ -512,35 +510,44 @@ fn pass<'a>(
         }
         // Keep no uncharged decode buffers or native contexts while idle.
         let mut workspace = MergeWorkspace::new();
-        let result = core.compact_when(options, &mut workspace, quiet);
+        let result = core.compact_before(options, &mut workspace, quiet, || {
+            finish_training(core, signal, options, training).map(drop)
+        });
         drop(workspace);
+        // Writers stop at the level-0 stop until a step publishes, so a
+        // claim after every step bounds the flushes an eligible keyspace
+        // waits for, however busy level 0 is. With nothing due, the pass
+        // ends without waiting for the attempt it claims: only a later step
+        // would encode with what it adopts.
+        if collect_training(signal, training)? {
+            *training = start_training(core, signal);
+        }
         let Some(report) = result? else {
-            // Nothing is due: claim an attempt if none is in flight, and wait.
-            if training.is_none() {
-                *training = start_training(core, signal);
-            }
-            if training.is_none() || !finish_training(core, signal, options, training)? {
-                break;
-            }
-            continue;
+            break;
         };
         signal.stepped(&report);
         core.resources.changed();
-        // Writers stop at the level-0 stop until a step publishes, so a
-        // claim after every step bounds the flushes an eligible keyspace
-        // waits for, however busy level 0 is.
-        if training.is_none() {
-            *training = start_training(core, signal);
-        }
-        finish_training(core, signal, options, training)?;
     }
     Ok(())
 }
 
-/// Waits for the attempt in flight, if any, so that the next step encodes
-/// with what it adopts, unless waiting would hold up writers: level 0 at the
-/// compaction trigger, well before the stop, or a writer asking for relief.
-/// Returns whether no attempt is left in flight.
+/// Takes the result of the attempt in flight if it has ended. Returns
+/// whether no attempt is left in flight.
+fn collect_training(
+    signal: &Signal,
+    training: &mut Option<Training<'_>>,
+) -> Result<bool, CompactionError> {
+    if training.is_some() && !signal.lock().training {
+        let batch = training.take().expect("an attempt in flight");
+        batch.next().transpose()?;
+    }
+    Ok(training.is_none())
+}
+
+/// Waits for the attempt in flight, if any, before a step that builds runs,
+/// so that the step encodes with what it adopts, unless waiting would hold up
+/// writers: level 0 at the compaction trigger, well before the stop, or a
+/// writer asking for relief. Returns whether no attempt is left in flight.
 fn finish_training(
     core: &Core,
     signal: &Signal,

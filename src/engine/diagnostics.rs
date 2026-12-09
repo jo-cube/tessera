@@ -33,7 +33,9 @@ pub trait EngineDiagnostics {
     /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
     /// worker panicked.
     fn flush(&self) -> crate::Result<FlushReport>;
-    /// Requests a complete compaction pass and waits for it.
+    /// Requests a complete compaction pass and waits for it. It returns once
+    /// no compaction is due, possibly with a dictionary training attempt in
+    /// flight: what that adopts changes only later builds.
     ///
     /// # Errors
     /// A worker panic or the failure that ended the pass.

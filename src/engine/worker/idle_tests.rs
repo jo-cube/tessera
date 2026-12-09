@@ -874,15 +874,35 @@ fn flushes_and_compactions_go_on_while_training_runs() {
     assert!(signal.status().compactions >= compactions + 2);
     assert!(signal.lock().training, "the attempt is still held");
 
-    // A pass cannot finish with the attempt in flight, so the wait sees it
-    // adopted.
+    // What the attempt adopts is in place once it ends.
     release.send(()).unwrap();
-    wait_pass(&engine);
+    wait_for(signal, |progress| !progress.training);
     let context = engine.core.read_shared().keyspaces[&data.id()]
         .dictionaries
         .clone();
     assert!(context.active().is_some());
-    assert!(!signal.lock().training);
+    engine.close().unwrap();
+}
+
+#[test]
+fn a_pass_with_nothing_due_does_not_wait_for_training() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let signal = signal_for(&engine);
+    let data = engine.keyspace("data").unwrap();
+    let (started, release) = hold_training(&engine);
+    ingest_json(&engine, &data, 0, 24_000);
+    signal.request();
+    started.recv_timeout(TEST_TIMEOUT).unwrap();
+    // No step would encode with what the attempt adopts, so waiters return
+    // while it is held.
+    wait_pass(&engine);
+    assert!(signal.lock().training, "the attempt is still held");
+    release.send(()).unwrap();
+    wait_for(signal, |progress| !progress.training);
+    let context = engine.core.read_shared().keyspaces[&data.id()]
+        .dictionaries
+        .clone();
+    assert!(context.active().is_some());
     engine.close().unwrap();
 }
 
@@ -902,7 +922,7 @@ fn a_keyspace_dropped_during_pool_training_adopts_nothing() {
     let recreated = engine.keyspace("doomed").unwrap();
     recreated.put(b"key", b"new keyspace").unwrap();
     release.send(()).unwrap();
-    wait_pass(&engine);
+    wait_for(signal, |progress| !progress.training);
     assert!(!context.state.lock().unwrap().training);
     assert!(context.active().is_none());
     let current = engine.core.read_shared().keyspaces[&recreated.id()]

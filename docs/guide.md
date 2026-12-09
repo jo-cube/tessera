@@ -264,7 +264,10 @@ Background builds start only while their workspace fits below `L`. A
 dictionary training attempt sizes its sample so that its workspace (twice the
 sample plus about 13 MiB) fits the pieces' share of `B`, above `W`, so it trains
 while writers sit at `W`. It never counts toward the parallel build bound: no
-flush or compaction waits for its share.
+flush or compaction waits for its share. Waiting for compaction (the
+`diagnostics` feature's `wait_for_compaction`) returns once no compaction is
+due, possibly with an attempt still training; what it adopts changes only
+later builds, not the runs already stored.
 
 Charged memory can exceed `L` by:
 
