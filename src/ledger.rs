@@ -183,6 +183,9 @@ pub(crate) struct Ledger {
     /// Background share `B`, for [`Ledger::take_peak`].
     #[cfg(test)]
     background_share: AtomicUsize,
+    /// Highest build workspace charged at once.
+    #[cfg(feature = "diagnostics")]
+    workspace_peak: AtomicUsize,
     /// Writer admission ceiling (`W = L - B - D - R`), or `usize::MAX`
     /// without a limit.
     writer_ceiling: AtomicUsize,
@@ -282,6 +285,14 @@ impl Ledger {
             return true;
         }
         self.totals().used().saturating_add(bytes) <= ceiling
+    }
+
+    /// Resets the highest build workspace charged at once to the current
+    /// charge and returns it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn take_workspace_peak(&self) -> usize {
+        let current = self.held(Account::BuildWorkspace);
+        self.workspace_peak.swap(current, SeqCst)
     }
 
     /// Number of times [`Ledger::wait`] has parked on `freed`.
@@ -494,9 +505,16 @@ impl Ledger {
     }
 
     fn add(&self, account: usize, bytes: usize) {
-        let _ = self.held[account]
+        let _held = self.held[account]
             .0
             .fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_add(bytes)));
+        #[cfg(feature = "diagnostics")]
+        if account == Account::BuildWorkspace as usize
+            && let Ok(held) = _held
+        {
+            self.workspace_peak
+                .fetch_max(held.saturating_add(bytes), SeqCst);
+        }
     }
 
     /// Adds `bytes` to `account` as new charge (not a move between accounts).

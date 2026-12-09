@@ -563,6 +563,12 @@ pub fn take_max_level0_flushes(engine: &Engine) -> usize {
     std::mem::replace(&mut shared.max_level0_flushes, current)
 }
 
+/// Resets the recorded peak of charged build workspace to the current
+/// charge and returns it.
+pub fn take_peak_build_workspace(engine: &Engine) -> usize {
+    engine.core.chunks.ledger().take_workspace_peak()
+}
+
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
 pub fn level0_flushes(engine: &Engine) -> usize {
     engine.core.read_shared().level0_flushes
