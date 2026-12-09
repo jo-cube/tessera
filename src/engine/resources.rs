@@ -531,11 +531,9 @@ impl Core {
                 continue;
             }
             // Flushes, reclaims, compaction pieces, dictionary training,
-            // their output and ingestions free writer memory when they end.
+            // ingestions and their output free writer memory when they end.
             let freeing = |ledger: &Ledger| {
-                ledger.held(Account::BuildOutput) != 0
-                    || ledger.held(Account::BuildWorkspace) != 0
-                    || ledger.ingests() != 0
+                ledger.held(Account::BuildOutput) != 0 || ledger.held(Account::BuildWorkspace) != 0
             };
             if freeing(self.chunks.ledger()) {
                 self.wait_for_memory(false, |ledger| {
