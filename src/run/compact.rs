@@ -209,17 +209,17 @@ pub fn workspace_estimate_for(
     block_size: usize,
 ) -> usize {
     let raw_cap = super::raw_block_cap(block_size);
-    let mut total = CONTEXT_ALLOWANCE + CDICT_ALLOWANCE;
-    let mut largest = 0;
-    for block in largest_blocks {
-        largest = largest.max(block);
-        total = total.saturating_add(block.saturating_add(1 << 20));
-    }
+    let total = largest_blocks
+        .into_iter()
+        .fold(CONTEXT_ALLOWANCE + CDICT_ALLOWANCE, |total, block| {
+            total.saturating_add(block.saturating_add(1 << 20))
+        });
     // Streaming single-block builder: open block, sealed/re-cut scratch and
-    // frame buffer sized from the configured raw cap (or largest input block
-    // for oversized records), plus open-block metadata entries.
+    // frame buffer sized from the configured raw cap, plus open-block
+    // metadata entries. A block holding one record longer than the raw cap
+    // is charged by its builder while it holds it.
     total
-        .saturating_add(largest.max(raw_cap).saturating_mul(6))
+        .saturating_add(raw_cap.saturating_mul(6))
         .saturating_add(crate::block::BlockBuilder::metadata_allowance(raw_cap))
 }
 

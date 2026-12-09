@@ -206,7 +206,9 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
   (`Stats::snapshot_bytes`);
 - the chunk pool's unused checked-out capacity;
 - real output bytes of in-flight flush, ingest and compaction builds, plus
-  their admitted workspace upper bounds;
+  their admitted workspace upper bounds and, while a builder holds a block of
+  one record longer than the [raw cap](options.md#block_size), three times
+  that block;
 - record- and block-cache entries, if enabled;
 - retained Rust buffer capacity in idle reader slots, including point, scan and
   multi-get buffers;
@@ -274,6 +276,8 @@ Charged memory can exceed `L` by:
   a build can add up to its inputs' stored size: a flush up to its cohort, a
   bottom-level piece about one run, another compaction its source runs
   (at most `L / 8`) and what they overlap;
+- a record longer than the raw cap, whose block a builder charges as it
+  reaches it, without waiting, until the block is written;
 - a build started alone: when no other build is running, the oldest waiting
   one starts even if its workspace does not fit. Its workspace is about 1 MiB
   plus the largest block per input run, so a wide merge of many small runs

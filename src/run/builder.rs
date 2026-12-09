@@ -20,6 +20,7 @@ use crate::block::{
     common_prefix_len,
 };
 use crate::chunk::ChunkPool;
+use crate::ledger::{Account, Charge, Ledger};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -104,6 +105,11 @@ pub struct RunBuilder {
     settled: Vec<u32>,
     /// Whether every record of the open block has sequence 0 and a value.
     open_settled: bool,
+    /// The ledger the pool charges, which also holds [`Self::oversized`].
+    ledger: Arc<Ledger>,
+    /// Build workspace charged while the open block holds one record longer
+    /// than the raw cap; see [`Self::charge_oversized`].
+    oversized: Option<Charge>,
 }
 
 impl Default for RunBuilder {
@@ -157,6 +163,8 @@ impl RunBuilder {
             output_refused: false,
             settled: Vec::new(),
             open_settled: true,
+            ledger: Arc::clone(pool.ledger()),
+            oversized: None,
         }
     }
     /// Fixed targets used by physical reader tests, including tiny blocks.
@@ -245,6 +253,7 @@ impl RunBuilder {
             self.shorten_index(key);
         }
         self.block.append_projected(key, seq, value, projection)?;
+        self.charge_oversized();
         if self.record_count == 0 {
             self.keys.extend_from_slice(key);
             self.min_key_len = key.len();
@@ -269,6 +278,20 @@ impl RunBuilder {
             partitions.add(key);
         }
         Ok(())
+    }
+    /// Charges build workspace for an open block longer than the raw cap,
+    /// which holds one record: the workspace estimate covers only blocks up
+    /// to the raw cap. Until the block is emitted, the builder holds its
+    /// record in the open block, then a sealed copy and the frame encoded from
+    /// it, each about the block's length.
+    fn charge_oversized(&mut self) {
+        let len = self.block.encoded_len();
+        if len > self.raw_cap && self.oversized.is_none() {
+            self.oversized = Some(
+                self.ledger
+                    .charge(Account::BuildWorkspace, len.saturating_mul(3)),
+            );
+        }
     }
     /// Whether the open block ends before this record.
     fn cuts_before(&self, key: &[u8], value: Value<'_>, projected: usize) -> bool {
@@ -721,6 +744,7 @@ impl RunBuilder {
         let _ = self.compress_block(number, 0..len);
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
+        self.oversized = None;
     }
     /// Compresses the pending bytes of block `number` into its frame and
     /// records the frame's offset in the index. Returns the stored frame

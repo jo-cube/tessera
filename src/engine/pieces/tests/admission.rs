@@ -148,7 +148,7 @@ fn an_oversized_piece_runs_alone_while_smaller_pieces_build_together() {
     let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
     let small = crate::run::workspace_estimate_for([raw_cap; 2], options.block_size);
     let bound = flush_reserve + small * 2 + small / 2;
-    let large = 4 << 20;
+    let large = bound;
     assert!(crate::run::workspace_estimate_for([large], options.block_size) > bound);
     let (runs, keys_per_run) = (4, 500);
     let engine = piece_engine(
@@ -382,7 +382,7 @@ fn a_waiting_flush_is_admitted_before_any_further_piece() {
     // (`flush_reserve + small > bound - flush_reserve = small`), making the
     // admission order between the waiting flush and piece 1 deterministic.
     let bound = flush_reserve + small;
-    let large = 4 << 20;
+    let large = bound;
     assert!(crate::run::workspace_estimate_for([large], options.block_size) > bound);
     let engine = piece_engine(
         Options {
