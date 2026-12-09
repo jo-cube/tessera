@@ -1,8 +1,11 @@
 //! The background compaction worker: one thread per engine that compacts
-//! when requested and promotes level-0 residue after a quiet period.
+//! when requested, promotes level-0 residue after a quiet period, and
+//! relieves writers at the memory ceiling.
 //!
 //! Requests are counted, not queued. A request made while a pass is running
-//! causes one more pass after it, however many requests arrive.
+//! causes one more pass after it, however many requests arrive. Writers at the
+//! memory ceiling ask for relief in rounds the same way: one relief, run
+//! before the worker's next step, answers every round asked before it began.
 
 use std::any::Any;
 use std::fmt;
@@ -16,7 +19,19 @@ use std::time::{Duration, Instant};
 use crate::run::MergeWorkspace;
 
 use super::builders::{Batch, Priority};
-use super::{CompactionError, CompactionPolicy, Core, WriteActivity};
+use super::{CompactionError, CompactionPolicy, CompactionReport, Core, WriteActivity};
+
+/// How relief answers writers waiting at the memory ceiling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Relief {
+    /// Memory was freed, or relief was cut short: writers check again.
+    Retry,
+    /// Nothing is in flight and nothing more can be freed: a writer still
+    /// over its ceiling is refused.
+    Refused,
+    /// A flush or compaction that would have freed memory failed.
+    Failed(CompactionError),
+}
 
 /// Allow short read-only intervals between write phases to pass while
 /// their pending runs can still collect more updates.
@@ -96,6 +111,17 @@ struct Progress {
     quiet_pending: Option<WriteActivity>,
     /// Whether a dictionary training attempt is on the builder pool.
     training: bool,
+    /// Relief rounds asked for by writers at the memory ceiling.
+    pressed: u64,
+    /// The value of `pressed` when the latest finished relief started, and
+    /// its answer.
+    answered: (u64, Option<Relief>),
+    /// Whether a waiting round holds a delete that may use the delete
+    /// reserve, for which relief rotates any non-empty table.
+    any_table: bool,
+    /// Reliefs finished.
+    #[cfg(test)]
+    reliefs: u64,
     #[cfg(test)]
     clock: Option<Instant>,
     #[cfg(test)]
@@ -112,6 +138,11 @@ impl Progress {
 
     fn arm_quiet(&mut self, activity: Option<WriteActivity>) {
         self.quiet = activity.map(|activity| (self.now() + QUIET_PERIOD, activity));
+    }
+
+    /// Whether a relief round waits for an answer.
+    fn pressing(&self) -> bool {
+        self.pressed != self.answered.0
     }
 }
 
@@ -133,6 +164,57 @@ impl Signal {
         progress.requested += 1;
         self.changed.notify_all();
         progress.requested
+    }
+
+    /// Asks for relief at the memory ceiling, after any relief in progress;
+    /// `any_table` for a delete that may use the delete reserve. Returns the
+    /// round whose answer [`Signal::relief`] gives. Never blocks on relief.
+    pub(super) fn press(&self, any_table: bool) -> u64 {
+        let mut progress = self.lock();
+        progress.pressed += 1;
+        progress.any_table |= any_table;
+        self.changed.notify_all();
+        progress.pressed
+    }
+
+    /// The answer of a relief that started after `round` was asked for.
+    pub(super) fn relief(&self, round: u64) -> Option<Relief> {
+        let (answered, relief) = &self.lock().answered;
+        relief.clone().filter(|_| *answered >= round)
+    }
+
+    /// Takes the rounds asked for so far: their number and whether any of
+    /// them may rotate any table.
+    fn take_pressure(&self) -> (u64, bool) {
+        let mut progress = self.lock();
+        (progress.pressed, std::mem::take(&mut progress.any_table))
+    }
+
+    /// Counts a published compaction step and wakes a writer waiting for
+    /// level 0 to check again.
+    pub(super) fn stepped(&self, report: &CompactionReport) {
+        let mut progress = self.lock();
+        progress.status.compactions += 1;
+        progress.status.input_bytes += report.input_bytes as u64;
+        progress.status.output_bytes += report.output_bytes as u64;
+        self.changed.notify_all();
+    }
+
+    fn answer(&self, round: u64, relief: Relief) {
+        let mut progress = self.lock();
+        progress.answered = (round, Some(relief));
+        #[cfg(test)]
+        {
+            progress.reliefs += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Relief rounds asked for, and reliefs finished.
+    #[cfg(test)]
+    pub(super) fn relief_counts(&self) -> (u64, u64) {
+        let progress = self.lock();
+        (progress.pressed, progress.reliefs)
     }
 
     /// Arms the quiet deadline when the worker is idle with no deadline set,
@@ -165,10 +247,6 @@ impl Signal {
         self.lock().status.running
     }
 
-    pub(super) fn is_busy(&self) -> bool {
-        self.lock().status.busy
-    }
-
     /// Whether the pass started after `target` has finished, or the worker has stopped.
     pub(super) fn pass_ended_or_stopped(&self, target: u64) -> bool {
         let progress = self.lock();
@@ -182,7 +260,6 @@ impl Signal {
             || (progress.finished >= target && progress.status.last_failure.is_some())
     }
 
-    #[cfg(test)]
     pub(super) fn stop_requested(&self) -> bool {
         self.lock().stop
     }
@@ -221,7 +298,7 @@ impl Signal {
             if progress.stop {
                 return None;
             }
-            if progress.requested != progress.started {
+            if progress.requested != progress.started || progress.pressing() {
                 break None;
             }
             let Some((deadline, activity)) = progress.quiet else {
@@ -397,7 +474,7 @@ fn pass<'a>(
     tests::fault_point(core);
     if let Some(activity) = quiet {
         let progress = signal.lock();
-        if progress.stop || progress.requested != progress.started {
+        if progress.stop || progress.requested != progress.started || progress.pressing() {
             return Ok(());
         }
         drop(progress);
@@ -406,20 +483,33 @@ fn pass<'a>(
         };
         quiet = Some(next);
     }
-    let reclaim = quiet.is_none()
-        && core
-            .reclaim
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
-    let options = CompactionPolicy {
-        reclaim,
-        ..core.policy
-    };
+    let options = core.policy;
     loop {
         let progress = signal.lock();
-        if progress.stop || quiet.is_some() && progress.requested != progress.started {
+        if progress.stop
+            || quiet.is_some() && (progress.requested != progress.started || progress.pressing())
+        {
             break;
         }
+        let pressing = progress.pressing();
         drop(progress);
+        if pressing {
+            // Its own training attempt ends first, so that relief never
+            // waits for a build that only this thread would run.
+            if let Some(batch) = training.take() {
+                batch.next().transpose()?;
+            }
+            #[cfg(test)]
+            tests::before_relief(core);
+            let (round, any_table) = signal.take_pressure();
+            let relief = core.relieve(any_table, Some(signal));
+            signal.answer(round, relief.clone());
+            core.resources.changed();
+            if let Relief::Failed(error) = relief {
+                return Err(error);
+            }
+            continue;
+        }
         // Keep no uncharged decode buffers or native contexts while idle.
         let mut workspace = MergeWorkspace::new();
         let result = core.compact_when(options, &mut workspace, quiet);
@@ -434,30 +524,22 @@ fn pass<'a>(
             }
             continue;
         };
-        let mut progress = signal.lock();
-        progress.status.compactions += 1;
-        progress.status.input_bytes += report.input_bytes as u64;
-        progress.status.output_bytes += report.output_bytes as u64;
-        // A writer waiting for level 0 checks again after every step.
-        signal.changed.notify_all();
-        drop(progress);
+        signal.stepped(&report);
         core.resources.changed();
         // Writers stop at the level-0 stop until a step publishes, so a
         // claim after every step bounds the flushes an eligible keyspace
         // waits for, however busy level 0 is.
-        if !reclaim {
-            if training.is_none() {
-                *training = start_training(core, signal);
-            }
-            finish_training(core, signal, options, training)?;
+        if training.is_none() {
+            *training = start_training(core, signal);
         }
+        finish_training(core, signal, options, training)?;
     }
     Ok(())
 }
 
 /// Waits for the attempt in flight, if any, so that the next step encodes
 /// with what it adopts, unless waiting would hold up writers: level 0 at the
-/// compaction trigger, well before the stop, or a writer waiting for memory.
+/// compaction trigger, well before the stop, or a writer asking for relief.
 /// Returns whether no attempt is left in flight.
 fn finish_training(
     core: &Core,
@@ -469,9 +551,8 @@ fn finish_training(
         return Ok(true);
     };
     let trigger = options.max_overlap.min(core.level0_stop());
-    let urgent = |_: &Progress| {
-        core.gates.level0_flushes.load(Ordering::Acquire) >= trigger
-            || core.reclaim.load(Ordering::SeqCst)
+    let urgent = |progress: &Progress| {
+        core.gates.level0_flushes.load(Ordering::Acquire) >= trigger || progress.pressing()
     };
     if !signal.await_training(urgent) {
         return Ok(false);
@@ -529,6 +610,14 @@ pub(super) mod tests {
     pub(super) fn fault_point(core: &Core) {
         if core.panic_worker.load(Ordering::Relaxed) {
             panic!("injected worker failure");
+        }
+    }
+
+    /// Runs the test's hook when relief is asked for.
+    pub(super) fn before_relief(core: &Core) {
+        let hook = core.before_relief.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }

@@ -261,21 +261,14 @@ impl CohortQueue {
         })
     }
 
-    /// Returns `(frozen_epoch, pending_cohort)` where
-    /// `pending_cohort` is the oldest queued cohort or an unreleased published one.
-    pub(super) fn admission_state(&self) -> (u64, Option<u64>) {
+    /// The oldest queued cohort or, if none, the newest published cohort
+    /// whose tables have not all dropped.
+    pub(super) fn pending(&self) -> Option<u64> {
         let s = self.lock();
-        let pending = s
-            .entries
+        s.entries
             .front()
             .map(|(c, _)| c.epoch)
-            .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch));
-        (s.frozen_epoch, pending)
-    }
-
-    /// Whether every cohort `<= target` has been published and its tables dropped.
-    pub(super) fn is_released(&self, target: u64) -> bool {
-        self.lock().released_epoch >= target
+            .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch))
     }
 
     /// Whether the flush worker failed while a cohort `<= target` is still unpublished.

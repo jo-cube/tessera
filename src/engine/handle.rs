@@ -102,6 +102,8 @@ impl Shared {
         self.core.cohorts.stop();
         if let Some(signal) = &self.core.background {
             signal.stop();
+            // Relief may be waiting on the ledger for a flush.
+            self.core.resources.changed();
         }
         if let Some(handle) = workers.flush.take() {
             let _ = handle.join();

@@ -48,18 +48,6 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
-/// Writer admission state, computed from ledger totals at grant time rather
-/// than stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriterState {
-    /// Below the writer ceiling (`used < ceiling`).
-    Open,
-    /// At or above the ceiling with memory that can still be freed.
-    Full,
-    /// At or above the ceiling with nothing reclaimable.
-    Refused,
-}
-
 /// Priority order for background build admission: lower discriminant wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BuildClass {
@@ -294,19 +282,6 @@ impl Ledger {
             return true;
         }
         self.totals().used().saturating_add(bytes) <= ceiling
-    }
-
-    /// Pure writer state computed from accounted usage, the applicable
-    /// ceiling (`W`, or `W + D` for a qualifying delete), and whether any
-    /// memory can still be reclaimed.
-    pub(crate) fn writer_state(used: usize, ceiling: usize, reclaimable: bool) -> WriterState {
-        if used < ceiling {
-            WriterState::Open
-        } else if reclaimable {
-            WriterState::Full
-        } else {
-            WriterState::Refused
-        }
     }
 
     /// Number of times [`Ledger::wait`] has parked on `freed`.

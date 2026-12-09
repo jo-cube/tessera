@@ -201,7 +201,7 @@ from sorted records with bounded raw buffering.
   (the sample below), not bytes ingested. The worker waits for the attempt,
   so that its next step encodes with what it adopts, until it ends or waiting
   would hold up writers: level 0 reaches the compaction trigger, well before
-  the stop, or a writer requests memory reclamation. Flush coordination can
+  the stop, or a writer asks for memory relief. Flush coordination can
   continue while training occupies a builder.
   A pass does not finish with an attempt in flight. Sampling and training run outside catalog locks;
   explicit flushes and compactions continue using the captured dictionary.
@@ -405,8 +405,16 @@ is retaken; puts, batches, multi-partition batches and combiner waves share
 it. The stop is a hold with no grant, and it and the credit hold share one
 wait: request a compaction pass, and another whenever one ends with the hold
 in place; after a failed pass or a stopped worker the writer compacts
-itself. All writer waits are on the ledger; returned or shrunk charges, publications,
-compaction steps and pass ends wake it.
+itself. Memory has one wait too: a writer over its ceiling asks for relief
+and waits; the compaction worker relieves before its next step, freeing
+memory or deciding that nothing more can be freed, and one relief answers
+every writer waiting when it starts (see
+[Memory and admission](docs/guide.md#memory-and-admission)). Relief never
+waits for the worker itself: it rotates without waiting for cohort room,
+compacts first while level 0 is at its stop, and finishes the worker's own
+training attempt before it waits for builds in flight. All writer waits are
+on the ledger; returned or shrunk charges, publications, compaction steps,
+relief answers and pass ends wake it.
 
 ## Checkpoints
 

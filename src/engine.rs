@@ -655,7 +655,6 @@ struct Core {
     blocks: Option<Arc<BlockCache>>,
     policy: CompactionPolicy,
     resources: resources::Progress,
-    reclaim: std::sync::atomic::AtomicBool,
     /// Test fixtures can suspend the compaction worker.
     background: Option<Arc<worker::Signal>>,
     /// Makes the worker panic at the start of its next pass.
@@ -714,10 +713,13 @@ struct Core {
     after_ingest_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_combine: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs on each pass of a writer's admission loop, after the pool trim
-    /// and the usage sample.
+    /// Runs when a writer over its ceiling has sampled usage.
     #[cfg(test)]
     after_admit_sample: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs on the worker when relief is asked for, before it takes the
+    /// rounds asked for so far.
+    #[cfg(test)]
+    before_relief: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -854,7 +856,6 @@ impl Core {
             }),
             policy,
             resources: resources::Progress::new(ledger),
-            reclaim: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_worker: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -897,6 +898,8 @@ impl Core {
             before_combine: Mutex::new(None),
             #[cfg(test)]
             after_admit_sample: Mutex::new(None),
+            #[cfg(test)]
+            before_relief: Mutex::new(None),
             #[cfg(test)]
             after_multi_batch_partition: Mutex::new(None),
             #[cfg(test)]
@@ -1290,6 +1293,22 @@ impl Core {
             self.freeze_cohort(&mut parts, timing, None, false);
             return;
         }
+    }
+
+    /// Freezes every non-empty active table together as one cohort if
+    /// `worth` holds for their charge. Returns `None` if it does not, else
+    /// whether the frozen-cohort queue had room. Never waits.
+    fn freeze_if(&self, worth: impl FnOnce(usize) -> bool) -> Option<bool> {
+        let mut parts = self.write_all_partitions();
+        let active = self.sync_all_active_charged(&mut parts);
+        if active == 0 || !worth(active) {
+            return None;
+        }
+        let room = self.cohorts.has_room();
+        if room {
+            self.freeze_cohort(&mut parts, true, None, false);
+        }
+        Some(room)
     }
 
     /// Releases `guards`, among them a partition whose ingest gate holds one

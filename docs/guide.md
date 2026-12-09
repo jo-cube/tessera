@@ -231,24 +231,27 @@ When `memory_limit` (`L`) is set, it is split into four shares:
 Admission evaluates three states from ledger totals at grant time:
 
 - **Open (`used < W`):** writers proceed without waiting on memory.
-- **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
-  cache entries above the ceiling, wait for a pending
-  flush or for in-flight flush, reclaim, compaction, dictionary training or
-  ingestion builds, rotate active memtables, or request
-  reclaiming compaction) and wait on the ledger until memory is freed. A
+- **Full (`used >= W`):** a put or mixed batch evicts cache entries above its
+  ceiling, then waits once, on the ledger, until usage falls below the ceiling
+  or relief answers. Relief runs on the compaction worker before its next
+  step (or in the writer when no worker runs), and one relief answers every
+  writer waiting when it starts. It frees memory one step at a time until
+  `used < W`: a compaction that lowers level 0 at its stop, waiting for a
+  pending flush or for in-flight flush, compaction, dictionary training or
+  ingestion builds, rotating active memtables, or a reclaiming compaction. A
   delete (or a batch whose entries are all deletes) targeting keyspaces that
   hold data may spend the delete reserve while `used < W + D`; a delete in an
   empty keyspace at the ceiling is not eligible for the reserve.
-- **Refused:** `Full` with no frozen cohort, no in-flight flush, reclaim,
-  compaction or ingestion build, and nothing
-  reclaimable in any keyspace fails the write with `ErrorKind::MemoryLimit`
-  without consuming a sequence number. For puts and mixed batches, active
-  memtables whose entries hold less than `min(W / 32, memtable_size / 8)` are
-  not rotated first: a rotation also returns their credit and unused chunk
-  capacity, but the next writes take that straight back, so it nets no more
-  than the entries. Puts therefore stop once runs and other charges come
-  within that margin of `W`. A delete eligible for the delete reserve rotates
-  any non-empty active memtable first.
+- **Refused:** relief finds no frozen cohort, no in-flight build, no active
+  memtable worth rotating and nothing reclaimable in any keyspace; each
+  writer it answers that is still over its ceiling fails with
+  `ErrorKind::MemoryLimit` without consuming a sequence number. Active
+  memtables whose entries hold less than `min(W / 32, memtable_size / 8)`
+  are not worth rotating: a rotation also returns their credit and unused
+  chunk capacity, but the next writes take that straight back, so it nets no
+  more than the entries. Puts therefore stop once runs and other charges
+  come within that margin of `W`. For a waiting delete eligible for the
+  delete reserve, relief rotates any non-empty active memtable.
 
 Caches admit a new entry only while the total charge stays at or below `W`
 with the entry added; otherwise the read returns

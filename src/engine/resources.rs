@@ -2,11 +2,13 @@
 //! Shared sources are charged once; workspace bounds reserve transient room.
 //! Maintenance can finish above the budget so it can reclaim writer space.
 
+use super::worker::{Relief, Signal};
 use super::*;
-use crate::ledger::{Account, Admitted, BuildClass, Ledger, WriterState};
+use crate::ledger::{Account, Admitted, BuildClass, Ledger};
+#[cfg(any(test, feature = "diagnostics"))]
 use std::sync::atomic::Ordering;
 
-/// A full put with nothing to reclaim rotates active tables only while their
+/// With nothing to reclaim, relief rotates active tables only while their
 /// entries hold at least this fraction of the writer ceiling (or, if smaller,
 /// a quiet tail); a smaller table would net too little to be worth a flush.
 const MIN_TABLE_DIVISOR: usize = 32;
@@ -306,24 +308,21 @@ impl Core {
         error.map_or(Ok(()), |error| Err(UpdateError::Rejected(error)))
     }
 
-    /// Waits on the ledger's one wait until a charge is returned, a publication
-    /// or worker state change notifies it, or `ready` already holds.
-    fn wait_for_memory(&self, flush_wait: bool, ready: impl FnOnce(&Ledger) -> bool) {
-        #[cfg(feature = "diagnostics")]
-        let waiting = || {
-            let w = self.resources.waiting();
-            let detail = if flush_wait {
-                self.resources.flush_waiting()
-            } else {
-                self.resources.memory_waiting()
+    /// Waits on the ledger until `ready` holds: woken by returned charges,
+    /// publications and worker state changes. A writer's wait is timed as a
+    /// memory wait; the worker's is not.
+    fn wait_for_memory(&self, writer: bool, ready: impl Fn(&Ledger) -> bool) {
+        let ledger = self.chunks.ledger();
+        while !ready(ledger) {
+            #[cfg(feature = "diagnostics")]
+            let waiting =
+                || writer.then(|| (self.resources.waiting(), self.resources.memory_waiting()));
+            #[cfg(not(feature = "diagnostics"))]
+            let waiting = || {
+                let _ = writer;
             };
-            (w, detail)
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let waiting = || {
-            let _ = flush_wait;
-        };
-        self.chunks.ledger().wait(ready, None, waiting);
+            ledger.wait(&ready, None, waiting);
+        }
     }
 
     /// Whether every keyspace referenced by a delete `kind` holds data in the
@@ -413,15 +412,15 @@ impl Core {
             return used < ceiling;
         }
         let (writer_ceiling, delete_reserve) = ledger.writer_limits();
-        Ledger::writer_state(used, writer_ceiling, true) == WriterState::Open
+        used < writer_ceiling
             || kind.is_delete()
                 && used < writer_ceiling.saturating_add(delete_reserve)
                 && self.delete_keyspaces_have_data(kind, parts)
     }
 
     /// Evicts cached records and blocks worth the usage above `ceiling`, the
-    /// first memory a `Full` writer takes back, from each cache in proportion
-    /// to its charge; returns the bytes freed.
+    /// first memory a writer at its ceiling takes back, from each cache in
+    /// proportion to its charge; returns the bytes freed.
     pub(super) fn shed_caches(&self, used: usize, ceiling: usize) -> usize {
         let Some(excess) = used.checked_sub(ceiling) else {
             return 0;
@@ -448,31 +447,24 @@ impl Core {
     }
 
     /// Admits a writer for memory outside partition locks, returning the
-    /// ceiling under which it was admitted (`W`, or `W + D` for a qualifying delete, or
-    /// `usize::MAX` without a limit).
+    /// ceiling to check again under the partition lock: `W`, or `W + D` for
+    /// a delete of data the engine holds, or `usize::MAX` without a limit.
+    ///
+    /// A writer over its ceiling sheds caches, then waits once: until usage
+    /// falls below its ceiling or relief answers its round. The worker runs
+    /// relief; without a running worker the writer runs it itself. It is
+    /// refused only when relief finds nothing more to free.
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
         let Some(limit) = self.memory_limit else {
             return Ok(usize::MAX);
         };
-        let (writer_ceiling, delete_reserve) = self.chunks.ledger().writer_limits();
+        let ledger = self.chunks.ledger();
+        let (writer_ceiling, delete_reserve) = ledger.writer_limits();
         loop {
-            let (usage, active_charged, epoch, pending_cohort, reserve_eligible) = {
+            let (used, reserve_eligible) = {
                 let parts = self.read_all_partitions();
-                // Sample cohort state before usage: cleanup can release tables
-                // and their charges without taking partition locks.
-                let (epoch, pending_cohort) = self.cohorts.admission_state();
-                let active_charged = parts.iter().fold(0usize, |sum, part| {
-                    sum.saturating_add(part.active.memory().charged)
-                });
-                let reserve_eligible =
-                    kind.is_delete() && self.delete_keyspaces_have_data(kind, &parts);
-                (
-                    self.usage_all(),
-                    active_charged,
-                    epoch,
-                    pending_cohort,
-                    reserve_eligible,
-                )
+                let eligible = kind.is_delete() && self.delete_keyspaces_have_data(kind, &parts);
+                (ledger.totals().used(), eligible)
             };
             #[cfg(test)]
             {
@@ -486,111 +478,140 @@ impl Core {
             } else {
                 writer_ceiling
             };
-            // Every pass below either returns, rotates, or waits on the ledger.
-            let shed = self.shed_caches(usage.used, ceiling);
-            if Ledger::writer_state(usage.used - shed, ceiling, true) == WriterState::Open {
+            if used - self.shed_caches(used, ceiling) < ceiling {
                 return Ok(ceiling);
             }
-            if let Some(target) = pending_cohort {
-                if self.cohorts.has_unpublished_failure(target) {
-                    while self.flush_synchronously_up_to(target) {}
-                    continue;
+            let relief = match self.background.as_deref() {
+                Some(signal) if signal.is_running() => {
+                    let round = signal.press(reserve_eligible);
+                    self.wait_for_memory(true, |ledger| {
+                        ledger.totals().used() < ceiling
+                            || signal.relief(round).is_some()
+                            || !signal.is_running()
+                    });
+                    // A stopped worker answers nothing: the next turn relieves.
+                    signal.relief(round).unwrap_or(Relief::Retry)
                 }
-                self.wait_for_memory(true, |ledger| {
-                    ledger.totals().used() < ceiling
-                        || self.cohorts.is_released(target)
-                        || self.cohorts.has_unpublished_failure(target)
+                _ => self.relieve(reserve_eligible, None),
+            };
+            let used = ledger.totals().used();
+            match relief {
+                _ if used < ceiling => return Ok(ceiling),
+                Relief::Retry => {}
+                Relief::Refused => return Err(UpdateError::MemoryLimit { used, limit }),
+                Relief::Failed(error) => return Err(UpdateError::Compaction(error)),
+            }
+        }
+    }
+
+    /// Frees writer memory until usage is below the writer ceiling `W`, or
+    /// decides that nothing more can be freed: the one place a writer's
+    /// refusal is decided. Run by the worker (`worker`, whose stop cuts it
+    /// short) or, without a running worker, by the writer.
+    ///
+    /// Each turn takes the first step that applies: a step that lowers level
+    /// 0 at its stop; the wait for a cohort's flush and builds in flight; a
+    /// rotation of active tables worth a flush (any non-empty
+    /// table if `any_table`, for a delete that may use the delete reserve);
+    /// a compaction that reclaims memory. Only compaction lowers level 0, so
+    /// it never rotates at the stop while a step can, and every wait ends
+    /// when level 0 reaches it.
+    pub(super) fn relieve(&self, any_table: bool, worker: Option<&Signal>) -> Relief {
+        let ledger = self.chunks.ledger();
+        let (writer_ceiling, _) = ledger.writer_limits();
+        let room = |ledger: &Ledger| ledger.totals().used() < writer_ceiling;
+        let stopping = || worker.is_some_and(Signal::stop_requested);
+        // A frozen or unreleased cohort, and flushes, compactions, dictionary
+        // training and ingestions with their output, free writer memory when
+        // they end; a cohort left by a failed flusher does not.
+        let failed = |target| self.cohorts.has_unpublished_failure(target);
+        let in_flight = |ledger: &Ledger| {
+            self.cohorts.pending().is_some_and(|target| !failed(target))
+                || ledger.held(Account::BuildOutput) != 0
+                || ledger.held(Account::BuildWorkspace) != 0
+        };
+        let options = CompactionPolicy {
+            reclaim: true,
+            max_overlap: 1,
+            ..self.policy
+        };
+        let fit = options
+            .fit(self.target_run_len, self.level0_stop())
+            .with_block_size(self.target_block_compressed);
+        let worth_flushing = (writer_ceiling / MIN_TABLE_DIVISOR).min(self.quiet_tail_min());
+        let stepped = |report: CompactionReport| {
+            if let Some(signal) = worker {
+                signal.stepped(&report);
+            }
+            self.resources.changed();
+        };
+        loop {
+            if room(ledger) || stopping() {
+                return Relief::Retry;
+            }
+            let mut stuck = false;
+            if self.level0_full() {
+                match self.compact(self.policy, &mut MergeWorkspace::new()) {
+                    Ok(Some(report)) => {
+                        stepped(report);
+                        continue;
+                    }
+                    Ok(None) => stuck = true,
+                    Err(error) => return Relief::Failed(error),
+                }
+            }
+            let level0 = || !stuck && self.level0_full();
+            if let Some(target) = self.cohorts.pending().filter(|&target| failed(target)) {
+                while self.flush_synchronously_up_to(target) {}
+                continue;
+            }
+            if in_flight(ledger) {
+                self.wait_for_memory(worker.is_none(), |ledger| {
+                    room(ledger) || !in_flight(ledger) || level0() || stopping()
                 });
                 continue;
             }
-            // Flushes, reclaims, compaction pieces, dictionary training,
-            // ingestions and their output free writer memory when they end.
-            let freeing = |ledger: &Ledger| {
-                ledger.held(Account::BuildOutput) != 0 || ledger.held(Account::BuildWorkspace) != 0
-            };
-            if freeing(self.chunks.ledger()) {
-                self.wait_for_memory(false, |ledger| {
-                    ledger.totals().used() < ceiling || !freeing(ledger)
-                });
-                continue;
-            }
-            let options = CompactionPolicy {
-                reclaim: true,
-                max_overlap: 1,
-                ..self.policy
-            };
-            let fit = options
-                .fit(self.target_run_len, self.level0_stop())
-                .with_block_size(self.target_block_compressed);
             let reclaim_idle = self
                 .read_shared()
                 .keyspaces
                 .values()
                 .all(|space| matches!(space.levels.plan_reclaim(&fit), Plan::Idle));
-            // A concurrent flush or compaction may have finished and freed
-            // memory between sampling `usage` above and reading `reclaim_idle`.
-            if self.chunks.ledger().totals().used() < ceiling {
-                return Ok(ceiling);
-            }
-            if reclaim_idle
-                && let Some(signal) = &self.background
-                && signal.is_busy()
-            {
-                // A compaction pass can release its build charges and update
-                // `levels` before dropping its retired input references; wait
-                // for the pass to finish before rotating a table or declaring
-                // `Refused`.
-                self.wait_for_memory(false, |ledger| {
-                    ledger.totals().used() < ceiling || !signal.is_busy()
-                });
-                continue;
-            }
-            // With nothing to reclaim, only rotation can free writer memory.
-            // It also returns the tables' credit and unused chunk capacity,
-            // but the next writes take a fresh chunk and credit straight
-            // back, so a put nets at most the entries' bytes. Once everything
-            // else leaves them less than the smallest worth flushing, the
-            // engine is full: rotating would flush a table every few writes
-            // and merge each into the bottom level, so the put is refused
-            // below. A delete that may use the delete reserve rotates any
-            // non-empty table: the reserve promises it room.
-            let worth_flushing = (writer_ceiling / MIN_TABLE_DIVISOR).min(self.quiet_tail_min());
-            if active_charged > 0
-                && (active_charged >= self.quiet_tail_min()
-                    || reclaim_idle && (reserve_eligible || active_charged >= worth_flushing))
-            {
-                self.rotate_all(Some(epoch), 0, true, true);
-                continue;
-            }
-            let fresh_used = self.chunks.ledger().totals().used();
-            if Ledger::writer_state(fresh_used, ceiling, !reclaim_idle) == WriterState::Refused {
-                return Err(UpdateError::MemoryLimit {
-                    used: fresh_used,
-                    limit,
-                });
-            }
-            self.reclaim.store(true, Ordering::SeqCst);
-            let Some(signal) = &self.background else {
-                self.compact(options, &mut MergeWorkspace::new())
-                    .map_err(UpdateError::Compaction)?;
-                continue;
+            // Rotation returns the tables' credit and unused chunk capacity
+            // too, but the next writes take a fresh chunk and credit straight
+            // back, so it nets at most the entries' bytes. A table smaller
+            // than worth flushing would flush every few writes and merge each
+            // into the bottom level, never filling the store, so it is not
+            // rotated once nothing is reclaimable.
+            let worth = |active| {
+                active >= self.quiet_tail_min()
+                    || reclaim_idle && (any_table || active >= worth_flushing)
             };
-            if !signal.is_running() {
-                // Maintenance can still run after a worker panic. A corrupt
-                // input cannot reclaim memory and must not leave a writer
-                // waiting; the writer learns what failed.
-                self.compact(options, &mut MergeWorkspace::new())
-                    .map_err(UpdateError::Compaction)?;
-                continue;
+            match self.freeze_if(worth) {
+                Some(true) => continue,
+                Some(false) => {
+                    // A checkpoint holds the last cohort slot until its
+                    // flush publishes.
+                    self.wait_for_memory(worker.is_none(), |ledger| {
+                        room(ledger) || self.cohorts.has_room() || level0() || stopping()
+                    });
+                    continue;
+                }
+                None => {}
             }
-            let target = signal.request();
-            self.wait_for_memory(false, |ledger| {
-                ledger.totals().used() < ceiling || signal.pass_ended_or_stopped(target)
-            });
-            if signal.failed_or_stopped(target) && self.usage_all().used >= ceiling {
-                self.compact(options, &mut MergeWorkspace::new())
-                    .map_err(UpdateError::Compaction)?;
+            if !reclaim_idle {
+                match self.compact(options, &mut MergeWorkspace::new()) {
+                    Ok(Some(report)) => {
+                        stepped(report);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Relief::Failed(error),
+                }
             }
+            if room(ledger) {
+                return Relief::Retry;
+            }
+            return Relief::Refused;
         }
     }
 }
@@ -648,11 +669,15 @@ mod tests {
         core
     }
 
-    fn start(mut core: Core, limit: usize) -> Engine {
+    fn limited(mut core: Core, limit: usize) -> Core {
         core.memory_limit = Some(limit);
         core.policy = CompactionPolicy::for_memory(Some(limit));
         core.configure_ledger();
-        Engine::start(core, &Options::default(), None, None).unwrap()
+        core
+    }
+
+    fn start(core: Core, limit: usize) -> Engine {
+        Engine::start(limited(core, limit), &Options::default(), None, None).unwrap()
     }
 
     /// Compacts until nothing is due, keeping key filters.
@@ -1358,6 +1383,109 @@ mod tests {
         assert!(stats.memtable_bytes < worth_flushing);
     }
 
+    /// A core with four partitions, each writer in the tests below one of
+    /// them, so that no writer joins another's write group.
+    fn four_partitions() -> Core {
+        Core::new(&Options {
+            memtable_size: 64 << 10,
+            target_run_len: 8 << 10,
+            compression: Compression::Uncompressed,
+            partitions: Some(4),
+            ..Options::default()
+        })
+    }
+
+    /// Holds the worker before it takes relief rounds until four puts, one
+    /// per partition and each over its ceiling, have asked for relief, then
+    /// lets it run and calls `then`. Returns the puts' results, the reliefs
+    /// the worker ran and the last sequence number.
+    fn writers_at_the_ceiling(
+        core: Core,
+        then: impl FnOnce(),
+    ) -> (Vec<Result<u64, UpdateError>>, u64, u64) {
+        let (open_tx, open_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(Some(open_rx));
+        *core.before_relief.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(open) = gate.lock().unwrap().take() {
+                open.recv().unwrap();
+            }
+        }));
+        let engine = Engine::start(core, &Options::default(), None, None).unwrap();
+        let partitions = engine.core.partitions.len();
+        let mut keys: Vec<Option<[u8; 4]>> = vec![None; partitions];
+        for key in (0u32..).map(u32::to_be_bytes) {
+            keys[engine.core.partition_of(&key)].get_or_insert(key);
+            if keys.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        let signal = Arc::clone(engine.core.background.as_ref().unwrap());
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = keys
+                .iter()
+                .flatten()
+                .map(|key| {
+                    let engine = &engine;
+                    scope.spawn(move || engine.ks().put_seq(key, b"v"))
+                })
+                .collect();
+            crate::test_support::wait_until(|| signal.relief_counts().0 == partitions as u64);
+            open_tx.send(()).unwrap();
+            then();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        (
+            results,
+            signal.relief_counts().1,
+            engine.engine_stats().last_seq,
+        )
+    }
+
+    /// Writers waiting at the ceiling with nothing left to free are refused
+    /// by one relief, without a sequence number.
+    #[test]
+    fn writers_at_the_ceiling_are_refused_together_by_one_relief() {
+        let core = four_partitions();
+        core.put(b"key", &[1; 4096]).unwrap();
+        core.begin_flush().unwrap().build().publish();
+        settle(&core);
+        let limit = core.stats().used;
+        let before = core.stats().last_seq;
+        let (results, reliefs, after) = writers_at_the_ceiling(limited(core, limit), || {});
+        assert_eq!(results.len(), 4);
+        for result in &results {
+            assert!(
+                matches!(result, Err(UpdateError::MemoryLimit { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(reliefs, 1, "one relief answers every waiting writer");
+        assert_eq!(after, before);
+    }
+
+    /// Writers waiting at the ceiling for a build to end are all admitted
+    /// by the one relief that waits for it.
+    #[test]
+    fn writers_at_the_ceiling_are_released_together_by_one_relief() {
+        let core = limited(four_partitions(), 64 << 20);
+        let ledger = Arc::clone(core.chunks.ledger());
+        let (writer_ceiling, _) = ledger.writer_limits();
+        // A build in flight, holding usage 1 MiB over the ceiling.
+        let build = ledger.charge(
+            Account::BuildWorkspace,
+            writer_ceiling + (1 << 20) - ledger.used(),
+        );
+        let (results, reliefs, _) = writers_at_the_ceiling(core, || drop(build));
+        assert_eq!(results.len(), 4);
+        for result in &results {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_eq!(reliefs, 1, "one relief answers every waiting writer");
+    }
+
     /// A writer over its ceiling when it samples usage is admitted once that
     /// memory is freed, though a finished build meanwhile returned a chunk to
     /// the pool: free chunks are not charged.
@@ -1842,7 +1970,6 @@ mod tests {
         }));
         let engine = start(core, limit);
         let ks = engine.ks();
-        let compact_hold = engine.core.compacting.lock().unwrap();
 
         std::thread::scope(|scope| {
             let resume = resume_tx;
@@ -1851,7 +1978,10 @@ mod tests {
             let writer = scope.spawn(move || {
                 tx.send(ks.put_seq(b"past-stop", b"x")).unwrap();
             });
+            // Relief rotated the table; hold compaction from here, so that
+            // level 0 stays at its stop once the flush publishes.
             build_rx.recv().unwrap();
+            let compact_hold = engine.core.compacting.lock().unwrap();
             crate::test_support::wait_until(|| engine.core.chunks.ledger().wait_count() > 0);
             resume.send(()).unwrap();
             crate::test_support::wait_until(|| {
