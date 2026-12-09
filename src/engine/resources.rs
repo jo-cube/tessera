@@ -104,6 +104,10 @@ pub(super) struct Progress {
     pub(super) tail_compaction_bytes: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) neighbour_merges: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) dictionary_trainings: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) dictionary_adoptions: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "diagnostics")]

@@ -366,6 +366,15 @@ pub fn run() {
             "settled_compaction_input_bytes",
             compacted - compacted_before,
         );
+        let trained = diagnostics::maintenance(&engine);
+        metric(
+            "dictionary_trainings",
+            trained.dictionary_trainings - before.dictionary_trainings,
+        );
+        metric(
+            "dictionary_adoptions",
+            trained.dictionary_adoptions - before.dictionary_adoptions,
+        );
         stop.send(()).unwrap();
         (elapsed, sampler.join().unwrap())
     });

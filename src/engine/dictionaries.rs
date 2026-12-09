@@ -275,9 +275,17 @@ impl Core {
         if !job.live.load(Ordering::Acquire) {
             return Ok(());
         }
+        #[cfg(any(test, feature = "diagnostics"))]
+        self.resources
+            .dictionary_trainings
+            .fetch_add(1, Ordering::Relaxed);
         if new.is_some_and(|new| {
             new < none * (1.0 - ADOPTION_GAIN) && new < old * (1.0 - ADOPTION_GAIN)
         }) {
+            #[cfg(any(test, feature = "diagnostics"))]
+            self.resources
+                .dictionary_adoptions
+                .fetch_add(1, Ordering::Relaxed);
             state.active = candidate;
             state.target = job.target;
             state.base_ratio = new.unwrap() / raw.max(1) as f64;

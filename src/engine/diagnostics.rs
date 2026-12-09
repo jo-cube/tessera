@@ -492,6 +492,10 @@ pub struct Maintenance {
     pub tail_compaction_bytes: u64,
     /// Merges of two small neighbouring runs.
     pub neighbour_merges: u64,
+    /// Dictionary training attempts that compared a candidate.
+    pub dictionary_trainings: u64,
+    /// Of those, attempts that adopted the candidate.
+    pub dictionary_adoptions: u64,
     /// Record cache lookups that hit and missed, and the bytes it is charged.
     pub record_cache_hits: u64,
     pub record_cache_misses: u64,
@@ -531,6 +535,8 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
         tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
         neighbour_merges: p.neighbour_merges.load(Relaxed),
+        dictionary_trainings: p.dictionary_trainings.load(Relaxed),
+        dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
         record_cache_misses: misses,
         record_cache_bytes: records.map_or(0, |records| records.charged()),

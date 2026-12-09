@@ -110,7 +110,9 @@ once per 1,024 operations per writer; final totals are exact. Drain flushes
 and compacts (`drained_stored` is sampled here), then waits until run and
 memtable accounting have held still for 7 seconds, at most 60: longer than the
 engine's 5 idle seconds before it promotes level-0 residue, so `stored` is the
-settled size.
+settled size. `dictionary_trainings` and `dictionary_adoptions` count the
+training attempts that compared a candidate, and those that adopted it, up to
+that point.
 
 Heap uses the existing counters tool's counting allocator: requested live
 Rust allocations relative to input/oracle/queues/histograms prepared before
