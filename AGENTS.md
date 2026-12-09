@@ -19,8 +19,8 @@ maps the repository and states the rules that apply to every change.
 - `src/chunk.rs`: pooled 1 MiB chunk allocator and counters.
 - `tests/`: integration suites (`api`, `batch`, `checkpoint`, `compaction`,
   `engine`, `keyspaces`, `process`, `snapshot`, plus `diagnostics`-gated
-  `lookup_allocations` and `retention`). Most engine unit suites live in
-  `src/engine/*_tests.rs`.
+  `lookup_allocations`, `retention`, `ledger` and `workspace`). Most engine
+  unit suites live in `src/engine/*_tests.rs`.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,
   `hot_reads`, `materialized_view`, `stream_state`).
 - `tools/`: `counters.rs` (`diagnostics` counters), `tools/bench/` (macOS

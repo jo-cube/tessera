@@ -20,7 +20,7 @@ clippy:
 test:
     cargo test --locked
     cargo test --locked --features diagnostics --lib diagnostics
-    cargo test --locked --features diagnostics --test lookup_allocations --test retention --test ledger
+    cargo test --locked --features diagnostics --test lookup_allocations --test retention --test ledger --test workspace
 
 doc:
     RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --locked --no-deps
