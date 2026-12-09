@@ -251,7 +251,7 @@ pub fn run() {
         let sampler = scope.spawn(move || {
             let mut peak = 0;
             let mut previous = (started, 0u64);
-            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss");
+            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
             loop {
                 let heap = super::memory::live().saturating_sub(base_heap);
                 peak = peak.max(heap);
@@ -259,10 +259,12 @@ pub fn run() {
                 let now = Instant::now();
                 let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
-                println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{}",
+                println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{},{},{},{},{},{},{}",
                     phase.load(Relaxed), now.duration_since(started).as_secs_f64(), stats.runs,
                     stats.level0_flushes, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
-                    stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss));
+                    stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss),
+                    stats.snapshot_bytes, stats.pool_unaccounted_bytes, stats.build_output_bytes,
+                    stats.build_workspace_bytes, stats.directory_bytes, stats.reader_bytes);
                 previous = (now, ops);
                 if receiver.recv_timeout(Duration::from_secs(1)).is_ok() { break; }
             }
