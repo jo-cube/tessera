@@ -15,7 +15,7 @@
 use super::super::keyspaces::{KeyPrefix, MAX_PREFIX_LEN};
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
-use crate::memtable::{FrozenMemtable, Key, Memtable};
+use crate::memtable::FrozenMemtable;
 use std::collections::BTreeMap;
 
 const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x01";
@@ -105,7 +105,7 @@ pub(super) fn encode_table<'a>(
 }
 
 /// Checks table file `bytes` against `entry` and returns its records in
-/// sequence order.
+/// file order.
 pub(super) fn decode_table<'a>(
     bytes: &'a [u8],
     entry: &TableEntry,
@@ -167,8 +167,9 @@ pub(super) fn decode_table<'a>(
     if records.len() as u64 != entry.records {
         return Err(Damage::Table);
     }
-    records.sort_unstable_by_key(|record| record.seq);
-    if records.windows(2).any(|pair| pair[0].seq == pair[1].seq) {
+    let mut seqs: Vec<u64> = records.iter().map(|record| record.seq).collect();
+    seqs.sort_unstable();
+    if seqs.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Damage::Table);
     }
     Ok(records)
@@ -181,58 +182,36 @@ pub(super) struct RecoveredCohort {
     pub(super) accepted: BTreeMap<u32, usize>,
 }
 
-/// A checkpoint's unflushed records, rebuilt into one table per partition.
-pub(super) struct RecoveredTables {
-    tables: Vec<Memtable>,
-    accepted: BTreeMap<u32, usize>,
-    /// The highest sequence number loaded so far.
-    last: u64,
-}
-
-impl RecoveredTables {
-    /// Empty tables, one for each of `partitions`, for the files `entries`
-    /// lists. They hold whatever was unflushed at the checkpoint, so each may
-    /// hold every record: a file's bytes bound its records' keys and values.
-    pub(super) fn new(partitions: usize, pool: &ChunkPool, entries: &[TableEntry]) -> Self {
-        let budget = entries
-            .iter()
-            .map(|entry| {
-                (entry.len as usize).saturating_add(
-                    (entry.records as usize).saturating_mul(crate::memtable::ENTRY_OVERHEAD),
-                )
-            })
-            .fold(0usize, usize::saturating_add)
-            .max(1);
-        Self {
-            tables: (0..partitions)
-                .map(|slot| Memtable::in_pool_slot(budget, None, pool, slot))
-                .collect(),
-            accepted: BTreeMap::new(),
-            last: 0,
-        }
-    }
-
-    /// Loads `entry`'s file from `dir`. Its records must all follow those
-    /// loaded before; records of keyspaces `manifest` does not list but whose
-    /// IDs it has handed out belong to dropped keyspaces and are skipped.
-    pub(super) fn load(
-        &mut self,
-        dir: &Path,
-        entry: &TableEntry,
-        manifest: &Manifest,
-        partition_key: crate::PartitionKey,
-    ) -> Result<(), OpenError> {
-        let path = dir.join(TABLES).join(run_name(entry.id));
-        let damaged = |damage| corrupt(&path, damage);
-        let bytes = read_bounded(&path, entry.len)?;
-        let records = decode_table(&bytes, entry).map_err(damaged)?;
-        if records
-            .first()
-            .is_some_and(|record| record.seq <= self.last)
-        {
+/// Rebuilds the records of the table files `manifest` lists in `dir` into
+/// one frozen table per partition, routed by `partition_key`, or `None` if
+/// they hold no records of live keyspaces. Each file's records must all
+/// follow those of the files before it; records of keyspaces `manifest`
+/// does not list but whose IDs it has handed out belong to dropped
+/// keyspaces and are skipped.
+pub(super) fn recover_tables(
+    dir: &Path,
+    manifest: &Manifest,
+    (partitions, partition_key): (usize, crate::PartitionKey),
+    pool: &ChunkPool,
+) -> Result<Option<RecoveredCohort>, OpenError> {
+    let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
+    let files = (manifest.tables.iter())
+        .map(|entry| read_bounded(&path(entry), entry.len))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut parts = vec![Vec::new(); partitions];
+    let mut accepted = BTreeMap::new();
+    // The highest sequence number loaded so far.
+    let mut last = 0;
+    for (entry, bytes) in manifest.tables.iter().zip(&files) {
+        let damaged = |damage| corrupt(&path(entry), damage);
+        let records = decode_table(bytes, entry).map_err(damaged)?;
+        let (first, high) = (records.iter()).fold((u64::MAX, 0), |(low, high), record| {
+            (low.min(record.seq), high.max(record.seq))
+        });
+        if first <= last {
             return Err(damaged(Damage::Order));
         }
-        let partitions = self.tables.len();
+        last = last.max(high);
         for record in records {
             let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
                 return Err(damaged(Damage::Table));
@@ -240,42 +219,33 @@ impl RecoveredTables {
             if keyspace >= manifest.next_keyspace {
                 return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
             }
-            if manifest
-                .keyspaces
+            if (manifest.keyspaces)
                 .binary_search_by_key(&keyspace, |space| space.id)
                 .is_err()
             {
                 continue;
             }
-            let prefix = &record.key[..record.key.len() - key.len()];
-            let slot = partition_key.partition_of(key, partitions);
-            self.tables[slot]
-                .write(Key { prefix, key }, record.seq, record.value)
-                .map_err(|_| damaged(Damage::Table))?;
+            parts[partition_key.partition_of(key, partitions)].push(record);
             let value_len = match record.value {
                 Value::Bytes(bytes) => bytes.len(),
                 Value::Tombstone => 0,
             };
-            *self.accepted.entry(keyspace).or_default() +=
+            *accepted.entry(keyspace).or_default() +=
                 record.key.len() + value_len + crate::memtable::ENTRY_OVERHEAD;
-            self.last = record.seq;
         }
-        Ok(())
     }
-
-    /// The tables as one frozen cohort, or `None` if every table is empty.
-    pub(super) fn freeze(self) -> Option<RecoveredCohort> {
-        if self.accepted.is_empty() {
-            return None;
-        }
-        let tables = self
-            .tables
-            .into_iter()
-            .map(|table| (!table.is_empty()).then(|| Arc::new(table.freeze())))
-            .collect();
-        Some(RecoveredCohort {
-            tables,
-            accepted: self.accepted,
+    if accepted.is_empty() {
+        return Ok(None);
+    }
+    let tables = (parts.into_iter().enumerate())
+        .map(|(slot, mut records)| {
+            // Each file holds each partition's records in key order, so the
+            // sort mostly merges; the newest version of a key comes first.
+            records.sort_by(|a, b| a.key.cmp(b.key).then(b.seq.cmp(&a.seq)));
+            records.dedup_by(|later, kept| later.key == kept.key);
+            (!records.is_empty())
+                .then(|| Arc::new(FrozenMemtable::from_sorted(records, pool, slot)))
         })
-    }
+        .collect();
+    Ok(Some(RecoveredCohort { tables, accepted }))
 }

@@ -494,10 +494,12 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             },
         ));
     }
-    let mut tables = RecoveredTables::new(options.partition_count(), &pool, &manifest.tables);
-    for entry in &manifest.tables {
-        tables.load(dir, entry, &manifest, options.partition_key)?;
-    }
+    let tables = recover_tables(
+        dir,
+        &manifest,
+        (options.partition_count(), options.partition_key),
+        &pool,
+    )?;
     let mut keyspaces = Vec::with_capacity(manifest.keyspaces.len());
     let mut workspace = MergeWorkspace::new();
     for (keyspace, runs) in manifest.keyspaces.into_iter().zip(runs_by_keyspace) {
@@ -518,7 +520,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         next_run_id: manifest.next_run_id,
         next_keyspace: manifest.next_keyspace,
         keyspaces,
-        tables: tables.freeze(),
+        tables,
         pool,
     })
 }

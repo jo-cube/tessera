@@ -444,9 +444,10 @@ dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation
 directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
 sync parent; then GC files outside the union of the new and previous
 manifests. Recovery reads only `CURRENT` and validates every frame,
-dictionary, record, filter and cross-run copy, then loads the table files in
-manifest order into one table per partition (the opening engine's partition
-count), skipping dropped keyspaces' records, and freezes them as one cohort
+dictionary, record, filter and cross-run copy, then routes the table files'
+records to the opening engine's partitions, skipping dropped keyspaces'
+records, sorts each partition's by key, keeps each key's newest record and
+builds a frozen table from them leaf by leaf. These tables form one cohort
 that the flush worker publishes once it starts.
 
 Table file format 1 (little-endian): magic `TSRTBL\0\x01`, file ID and cohort

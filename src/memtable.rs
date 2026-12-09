@@ -988,6 +988,75 @@ pub struct FrozenMemtable {
 }
 
 impl FrozenMemtable {
+    /// A frozen table of `records`, whose stored keys must ascend strictly,
+    /// in any sequence order. It is built leaf by leaf, so every node off the
+    /// right edge is full, and its last sequence number is the highest of
+    /// theirs. Charged like a table that admitted them by writes.
+    pub(crate) fn from_sorted<'a>(
+        records: impl IntoIterator<Item = Record<'a>>,
+        pool: &ChunkPool,
+        slot: usize,
+    ) -> Self {
+        let mut table = Table::new(0, None, pool, slot);
+        // One tree level at a time: its nodes and the first key of each but
+        // the first.
+        let mut level = Vec::new();
+        let mut separators: Vec<Arc<[u8]>> = Vec::new();
+        let mut leaf = Vec::with_capacity(NODE_CAPACITY + 1);
+        let mut previous: Option<&[u8]> = None;
+        for record in records {
+            assert!(
+                previous.is_none_or(|key| key < record.key),
+                "keys ascend strictly"
+            );
+            previous = Some(record.key);
+            if leaf.len() == NODE_CAPACITY {
+                let full = std::mem::replace(&mut leaf, Vec::with_capacity(NODE_CAPACITY + 1));
+                level.push(Arc::new(Node::Leaf(Leaf { slots: full })));
+                separators.push(Arc::from(record.key));
+            }
+            let value = match record.value {
+                Value::Bytes(bytes) => Some(bytes),
+                Value::Tombstone => None,
+            };
+            let key = Key::plain(record.key);
+            leaf.push(Slot::new(key, record.seq, value, &mut table.arena).0);
+            table.len += 1;
+            table.live += key.len() + value.map_or(0, <[u8]>::len) + ENTRY_OVERHEAD;
+            table.last_seq = table.last_seq.max(Some(record.seq));
+        }
+        level.push(Arc::new(Node::Leaf(Leaf { slots: leaf })));
+        while level.len() > 1 {
+            let (mut children, mut keys) = (level.into_iter(), separators.into_iter());
+            (level, separators) = (Vec::new(), Vec::new());
+            loop {
+                let mut group = Vec::with_capacity(NODE_CAPACITY + 1);
+                group.extend(children.by_ref().take(NODE_CAPACITY));
+                if group.is_empty() {
+                    break;
+                }
+                let mut inner = Vec::with_capacity(NODE_CAPACITY + 1);
+                inner.extend(keys.by_ref().take(group.len() - 1));
+                level.push(Arc::new(Node::Branch(Branch {
+                    separators: inner,
+                    children: group,
+                })));
+                separators.extend(keys.next());
+            }
+            table.depth += 1;
+        }
+        assert!(
+            table.depth < MAX_DEPTH,
+            "a budget cannot fill a deeper tree"
+        );
+        table.root = level.pop().expect("a tree has a root");
+        table.budget = table.live;
+        table
+            .credit
+            .spent(table.arena.used() + table.len * ENTRY_OVERHEAD, 0);
+        Memtable(table).freeze()
+    }
+
     /// Moves this family's charge when the table leaves the visible cohorts.
     pub(crate) fn retire(&self) {
         self.table.credit.retire();

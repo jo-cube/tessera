@@ -548,6 +548,74 @@ fn freezing_preserves_contents_and_accounting() {
     assert_eq!(frozen.get(b"d"), None);
 }
 
+/// Pushes the entry count of each leaf below `node`, left to right, and
+/// returns its height.
+fn leaves(node: &super::Node, sizes: &mut Vec<usize>) -> usize {
+    match node {
+        super::Node::Leaf(leaf) => {
+            sizes.push(leaf.slots.len());
+            1
+        }
+        super::Node::Branch(branch) => {
+            let heights: Vec<_> = (branch.children.iter())
+                .map(|child| leaves(child, sizes))
+                .collect();
+            assert!(heights.iter().all(|&h| h == heights[0]));
+            heights[0] + 1
+        }
+    }
+}
+
+/// A table built from key-sorted records in any sequence order holds what
+/// writes of them would, with the same charge in the table and the ledger,
+/// and every leaf full but the last.
+#[test]
+fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record() {
+    for count in [0u32, 1, 32, 33, 40_000] {
+        let keys: Vec<_> = (0..count).map(|i| (i * 3).to_be_bytes()).collect();
+        let seq = |i: u32| u64::from((i * 7919) % (count + 1)) + 10;
+        let records: Vec<_> = (0..count)
+            .map(|i| Record {
+                key: &keys[i as usize],
+                seq: seq(i),
+                value: if i % 5 == 0 {
+                    Value::Tombstone
+                } else {
+                    Value::Bytes(&keys[i as usize][2..])
+                },
+            })
+            .collect();
+        let mut written = table();
+        let mut by_seq = records.clone();
+        by_seq.sort_by_key(|record| record.seq);
+        for record in &by_seq {
+            written
+                .write(Key::plain(record.key), record.seq, record.value)
+                .unwrap();
+        }
+        let written = written.freeze();
+        let pool = ChunkPool::new(0);
+        let built = FrozenMemtable::from_sorted(records.iter().copied(), &pool, 0);
+        assert_eq!(frozen_contents(&built), frozen_contents(&written));
+        assert_eq!(built.last_seq(), written.last_seq());
+        let (memory, expected) = (built.memory(), written.memory());
+        assert_eq!(
+            (memory.payload, memory.arena_bytes, memory.charged),
+            (expected.payload, expected.arena_bytes, expected.charged)
+        );
+        assert_eq!(pool.ledger().held(Account::Memtables), memory.charged);
+        for record in &records {
+            assert_eq!(built.get(record.key).unwrap().seq, record.seq);
+        }
+        let mut sizes = Vec::new();
+        let height = leaves(&built.table.root, &mut sizes);
+        assert_eq!(height, built.table.depth);
+        let (last, full) = sizes.split_last().unwrap();
+        assert!(full.iter().all(|&size| size == 32), "{count}");
+        assert!(*last <= 32 && (*last > 0 || count == 0));
+    }
+}
+
 #[test]
 fn a_frozen_table_traverses_the_same_way_every_time() {
     let (table, expected) = sample();

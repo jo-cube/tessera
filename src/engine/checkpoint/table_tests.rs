@@ -300,8 +300,8 @@ fn table_records_outside_their_range_or_framing_are_table_damage() {
         decode_table(&damaged, &entry).map(|records| records.len())
     };
     // The first record's sequence number above the range, then at its
-    // lower bound; a tombstone with a value; a count that disagrees; a
-    // header naming another cohort.
+    // lower bound; a tombstone with a value; a sequence number repeated; a
+    // count that disagrees; a header naming another cohort.
     for (at, value) in [(64, 7u64), (64, 4)] {
         let damaged = resealed(&|bytes| bytes[at..at + 8].copy_from_slice(&value.to_le_bytes()));
         assert_eq!(damaged.unwrap_err(), Damage::Table, "seq {value}");
@@ -311,6 +311,8 @@ fn table_records_outside_their_range_or_framing_are_table_damage() {
         resealed(&|bytes| bytes[second + 4] = 1).unwrap_err(),
         Damage::Table
     );
+    let repeated = |bytes: &mut Vec<u8>| bytes[second + 8] = 5;
+    assert_eq!(resealed(&repeated).unwrap_err(), Damage::Table);
     let count = bytes.len() - 12;
     assert_eq!(
         resealed(&|bytes| bytes[count] = 3).unwrap_err(),
