@@ -6,11 +6,14 @@
 //! Invariants:
 //! - `0 <= released_epoch <= published_epoch <= frozen_epoch`, and `entries`
 //!   holds epochs `published_epoch + 1 ..= frozen_epoch` oldest first.
-//! - Writers freeze only while `entries.len() < max_frozen`.
+//! - Writers freeze only while `entries.len() < max_frozen`; recovery may
+//!   queue more before any writer starts.
 //! - Each cohort takes the ID its tables had while active; the successors
-//!   get a fresh one at the same freeze.
-//! - Every entry into `Frozen` (`freeze` or unpublished [`FlushClaim::drop`])
-//!   wakes `work_cv`; publication wakes `work_cv` if another entry waits.
+//!   get a fresh one at the same freeze. A recovered cohort keeps the ID its
+//!   table files name.
+//! - Every entry into `Frozen` (`freeze`, `restore` or unpublished
+//!   [`FlushClaim::drop`]) wakes `work_cv`; publication wakes `work_cv` if
+//!   another entry waits.
 //! - Publication pops `entries.front()` (`epoch == published_epoch + 1`) under
 //!   `shared.write()` after installing runs and bumping `dir_version`.
 //! - `in_release` and `released_epoch` track table drops via [`ReleaseGuard`]
@@ -199,6 +202,29 @@ impl CohortQueue {
         }
         self.room_cv.notify_all();
         (epoch, claim)
+    }
+
+    /// Queues a recovered cohort as `Frozen` under the ID its tables had,
+    /// before any writer starts; the active tables keep their ID.
+    pub(super) fn restore(
+        &self,
+        id: u128,
+        tables: Box<[Option<Arc<FrozenMemtable>>]>,
+        accepted: BTreeMap<u32, usize>,
+    ) {
+        let mut s = self.lock();
+        s.frozen_epoch += 1;
+        let cohort = Arc::new(Cohort {
+            epoch: s.frozen_epoch,
+            id,
+            tables,
+            accepted,
+            timing: false,
+        });
+        s.entries.push_back((cohort, false));
+        self.sync_visible(&mut s);
+        drop(s);
+        self.work_cv.notify_one();
     }
 
     /// Blocks the flush worker until the oldest cohort is `Frozen` or stopped.

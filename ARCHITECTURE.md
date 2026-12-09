@@ -45,7 +45,8 @@ large write ─▶ private runs ────────────────
   `Frozen → Building → Published → Released`, with dedicated condition variables
   for flush work, frozen-slot room (at most 2 cohorts awaiting flush) and
   post-publication table release. Each cohort keeps the `u128` ID its tables
-  had while active, which checkpoints use to name its table files.
+  had while active, which checkpoints use to name its table files; a cohort
+  recovered from table files keeps theirs.
   Freezing always enqueues the cohort for the flush worker, and dropping an
   unpublished `FlushClaim` returns it to `Frozen` and wakes the worker. A
   dedicated flush worker merges the oldest cohort outside partition locks,
@@ -444,11 +445,12 @@ dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation
 directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
 sync parent; then GC files outside the union of the new and previous
 manifests. Recovery reads only `CURRENT` and validates every frame,
-dictionary, record, filter and cross-run copy, then routes the table files'
-records to the opening engine's partitions, skipping dropped keyspaces'
-records, sorts each partition's by key, keeps each key's newest record and
-builds a frozen table from them leaf by leaf. These tables form one cohort
-that the flush worker publishes once it starts.
+dictionary, record, filter and cross-run copy. Then, for each cohort in the
+table files, it routes the records to the opening engine's partitions,
+skipping dropped keyspaces' records, sorts each partition's by key, keeps
+each key's newest record and builds a frozen table from them leaf by leaf.
+The cohort returns frozen under its ID, so checkpoints list its files again,
+writing nothing for it, until the flush worker publishes it.
 
 Table file format 1 (little-endian): magic `TSRTBL\0\x01`, file ID and cohort
 ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`

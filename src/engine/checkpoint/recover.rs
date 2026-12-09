@@ -153,8 +153,8 @@ pub(super) struct Loaded {
     next_run_id: u64,
     next_keyspace: u32,
     keyspaces: Vec<LoadedKeyspace>,
-    /// The table files' records, if any.
-    tables: Option<RecoveredCohort>,
+    /// The table files' cohorts, oldest first.
+    tables: Vec<RecoveredCohort>,
     pool: ChunkPool,
 }
 
@@ -202,15 +202,14 @@ impl Loaded {
             state.refresh_directories(&core.gates.dir_version);
             state.levels_changed(&core.gates.level0_flushes);
             drop(state);
-            // The records the checkpoint's memtables held become one frozen
-            // cohort, which the flush worker publishes once it starts.
-            if let Some(cohort) = self.tables {
+            // The checkpoint's unflushed cohorts return frozen, under their
+            // IDs, for the flush worker to publish once it starts.
+            for cohort in self.tables {
                 assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
-                core.cohorts.freeze(
+                (core.cohorts).restore(
+                    cohort.id,
                     cohort.tables.into_boxed_slice(),
                     cohort.accepted,
-                    false,
-                    false,
                 );
             }
         }

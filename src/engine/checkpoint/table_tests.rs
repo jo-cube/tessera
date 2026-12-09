@@ -38,7 +38,9 @@ fn partitions(count: usize) -> Options {
 /// Puts and deletes in runs, a frozen cohort and the active tables of
 /// several keyspaces, one of them dropped: the checkpoint changes no run,
 /// table or charge, and recovery, under another partition count, holds
-/// the same records, before and after it flushes the unflushed ones.
+/// the same records, before and after it flushes the unflushed ones. Until
+/// then, the recovered cohorts keep their table files: a checkpoint lists
+/// them again and writes none.
 #[test]
 fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     let dir = scratch("tables-unflushed");
@@ -76,13 +78,23 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     assert_eq!(tables.iter().map(|t| t.records).sum::<u64>(), 7);
     drop(pause);
 
-    let recovered = Engine::open(&dir, partitions(3)).unwrap();
+    let (core, _) = recover(&dir, &partitions(3)).unwrap().unwrap();
+    // Held until resumed below, so the recovered cohorts stay unflushed.
+    std::mem::forget(core.cohorts.pause_worker());
+    let recovered = Engine::start(core, &partitions(3), None, None).unwrap();
     assert_eq!(recovered.keyspaces(), ["a", "b"]);
     assert_eq!(every_keyspace(&recovered), expected);
+    let cohorts = recovered.core.cohorts.visible();
+    let ids: Vec<_> = cohorts.iter().map(|cohort| cohort.id).collect();
+    assert_eq!(ids, [tables[0].cohort, tables[1].cohort]);
+    drop(cohorts);
+    recovered.checkpoint_to(&dir).unwrap();
+    assert_eq!(manifest(&dir).tables, tables);
+    drop(recovered.core.cohorts.pause_worker());
     recovered.flush().unwrap();
     assert_eq!(recovered.engine_stats().frozen_tables, 0);
     assert_eq!(every_keyspace(&recovered), expected);
-    recovered.checkpoint().unwrap();
+    recovered.checkpoint_to(&dir).unwrap();
     assert!(manifest(&dir).tables.is_empty());
     recovered.close().unwrap();
     let reopened = Engine::open(&dir, manual()).unwrap();

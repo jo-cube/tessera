@@ -1937,7 +1937,10 @@ mod tests {
         drop(pause);
         engine.flush().unwrap();
         crate::test_support::wait_until(|| accounting() == baseline);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let (core, _) = recover(&dir, &manual()).unwrap().unwrap();
+        // Held until the end, so the recovered cohorts stay unflushed.
+        std::mem::forget(core.cohorts.pause_worker());
+        let recovered = Engine::start(core, &manual(), None, None).unwrap();
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();
@@ -1954,9 +1957,9 @@ mod tests {
             let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
             (groups, stored, held)
         };
-        // The frozen and active tables' records are a frozen cohort again.
+        // The frozen and active tables' records are frozen cohorts again.
         assert_eq!(groups, [(0, 0)]);
-        assert_eq!(recovered.engine_stats().frozen_tables, 1);
+        assert_eq!(recovered.core.cohorts.visible().len(), 2);
         assert!(
             at_image.retained_run_bytes >= doomed_stored,
             "kept runs of dropped keyspace uncharged: retained {} < stored {}",
@@ -1970,6 +1973,7 @@ mod tests {
             doomed_stored + doomed_held
         );
         drop(r_doomed);
+        drop(recovered.core.cohorts.pause_worker());
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

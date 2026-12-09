@@ -175,77 +175,88 @@ pub(super) fn decode_table<'a>(
     Ok(records)
 }
 
-/// The tables of a recovered cohort, frozen, by partition, and each
+/// A recovered cohort: its ID, its tables, frozen, by partition, and each
 /// keyspace's accepted bytes.
 pub(super) struct RecoveredCohort {
+    pub(super) id: u128,
     pub(super) tables: Vec<Option<Arc<FrozenMemtable>>>,
     pub(super) accepted: BTreeMap<u32, usize>,
 }
 
-/// Rebuilds the records of the table files `manifest` lists in `dir` into
-/// one frozen table per partition, routed by `partition_key`, or `None` if
-/// they hold no records of live keyspaces. Each file's records must all
-/// follow those of the files before it; records of keyspaces `manifest`
-/// does not list but whose IDs it has handed out belong to dropped
-/// keyspaces and are skipped.
+/// Rebuilds each cohort the table files `manifest` lists in `dir` under
+/// its ID, oldest first, as one frozen table per partition routed by
+/// `partition_key`; a cohort with no records of live keyspaces is left out.
+/// Each file's records must all follow those of the files before it;
+/// records of keyspaces `manifest` does not list but whose IDs it has handed
+/// out belong to dropped keyspaces and are skipped.
 pub(super) fn recover_tables(
     dir: &Path,
     manifest: &Manifest,
     (partitions, partition_key): (usize, crate::PartitionKey),
     pool: &ChunkPool,
-) -> Result<Option<RecoveredCohort>, OpenError> {
+) -> Result<Vec<RecoveredCohort>, OpenError> {
     let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
-    let files = (manifest.tables.iter())
-        .map(|entry| read_bounded(&path(entry), entry.len))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut parts = vec![Vec::new(); partitions];
-    let mut accepted = BTreeMap::new();
+    let mut cohorts = Vec::new();
     // The highest sequence number loaded so far.
     let mut last = 0;
-    for (entry, bytes) in manifest.tables.iter().zip(&files) {
-        let damaged = |damage| corrupt(&path(entry), damage);
-        let records = decode_table(bytes, entry).map_err(damaged)?;
-        let (first, high) = (records.iter()).fold((u64::MAX, 0), |(low, high), record| {
-            (low.min(record.seq), high.max(record.seq))
+    // A manifest lists each cohort's files together.
+    for entries in manifest.tables.chunk_by(|a, b| a.cohort == b.cohort) {
+        let files = (entries.iter())
+            .map(|entry| read_bounded(&path(entry), entry.len))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut parts = vec![Vec::new(); partitions];
+        let mut accepted = BTreeMap::new();
+        for (entry, bytes) in entries.iter().zip(&files) {
+            let damaged = |damage| corrupt(&path(entry), damage);
+            let records = decode_table(bytes, entry).map_err(damaged)?;
+            let (first, high) = (records.iter()).fold((u64::MAX, 0), |(low, high), record| {
+                (low.min(record.seq), high.max(record.seq))
+            });
+            if first <= last {
+                return Err(damaged(Damage::Order));
+            }
+            last = last.max(high);
+            for record in records {
+                let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
+                    return Err(damaged(Damage::Table));
+                };
+                if keyspace >= manifest.next_keyspace {
+                    return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
+                }
+                if (manifest.keyspaces)
+                    .binary_search_by_key(&keyspace, |space| space.id)
+                    .is_err()
+                {
+                    continue;
+                }
+                parts[partition_key.partition_of(key, partitions)].push(record);
+                let value_len = match record.value {
+                    Value::Bytes(bytes) => bytes.len(),
+                    Value::Tombstone => 0,
+                };
+                *accepted.entry(keyspace).or_default() +=
+                    record.key.len() + value_len + crate::memtable::ENTRY_OVERHEAD;
+            }
+        }
+        if accepted.is_empty() {
+            continue;
+        }
+        let tables = (parts.into_iter().enumerate())
+            .map(|(slot, mut records)| {
+                // Each file holds each partition's records in key order, so
+                // the sort mostly merges; the newest version of a key comes
+                // first.
+                records.sort_by(|a, b| a.key.cmp(b.key).then(b.seq.cmp(&a.seq)));
+                records.dedup_by(|later, kept| later.key == kept.key);
+                (!records.is_empty())
+                    .then(|| Arc::new(FrozenMemtable::from_sorted(records, pool, slot)))
+            })
+            .collect();
+        cohorts.push(RecoveredCohort {
+            id: entries[0].cohort,
+            tables,
+            accepted,
         });
-        if first <= last {
-            return Err(damaged(Damage::Order));
-        }
-        last = last.max(high);
-        for record in records {
-            let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
-                return Err(damaged(Damage::Table));
-            };
-            if keyspace >= manifest.next_keyspace {
-                return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
-            }
-            if (manifest.keyspaces)
-                .binary_search_by_key(&keyspace, |space| space.id)
-                .is_err()
-            {
-                continue;
-            }
-            parts[partition_key.partition_of(key, partitions)].push(record);
-            let value_len = match record.value {
-                Value::Bytes(bytes) => bytes.len(),
-                Value::Tombstone => 0,
-            };
-            *accepted.entry(keyspace).or_default() +=
-                record.key.len() + value_len + crate::memtable::ENTRY_OVERHEAD;
-        }
     }
-    if accepted.is_empty() {
-        return Ok(None);
-    }
-    let tables = (parts.into_iter().enumerate())
-        .map(|(slot, mut records)| {
-            // Each file holds each partition's records in key order, so the
-            // sort mostly merges; the newest version of a key comes first.
-            records.sort_by(|a, b| a.key.cmp(b.key).then(b.seq.cmp(&a.seq)));
-            records.dedup_by(|later, kept| later.key == kept.key);
-            (!records.is_empty())
-                .then(|| Arc::new(FrozenMemtable::from_sorted(records, pool, slot)))
-        })
-        .collect();
-    Ok(Some(RecoveredCohort { tables, accepted }))
+    Ok(cohorts)
 }
