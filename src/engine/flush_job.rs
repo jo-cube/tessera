@@ -229,14 +229,6 @@ pub(super) struct BuiltFlush<'e> {
     pub(super) spaces: Vec<(u32, crate::memtable::SpaceRuns)>,
 }
 
-/// One keyspace's kept flush runs, and their level-0 flush number if
-/// published to the live state.
-pub(super) struct Kept {
-    pub(super) keyspace: u32,
-    pub(super) flush: Option<u64>,
-    pub(super) runs: Vec<SharedRun>,
-}
-
 impl<'e> BuiltFlush<'e> {
     /// The runs built, over every keyspace.
     #[cfg(test)]
@@ -247,25 +239,16 @@ impl<'e> BuiltFlush<'e> {
     /// Publishes the runs and removes the frozen tables in one step.
     ///
     pub(super) fn publish(self) -> FlushReport {
-        self.publish_inner(true, false).0
+        self.publish_inner(true)
     }
 
     /// Publishes a quiet tail flush run by the compaction worker itself,
     /// without queuing an ordinary compaction request ahead of its settle.
     pub(super) fn publish_quiet(self) -> FlushReport {
-        self.publish_inner(false, false).0
+        self.publish_inner(false)
     }
 
-    /// The checkpoint keeps the exact outputs and serializes its next cohort.
-    pub(super) fn publish_kept(self) -> (FlushReport, Vec<Kept>, LockGuard<MutexGuard<'e, ()>>) {
-        self.publish_inner(true, true)
-    }
-
-    fn publish_inner(
-        self,
-        notify_compaction: bool,
-        keep: bool,
-    ) -> (FlushReport, Vec<Kept>, LockGuard<MutexGuard<'e, ()>>) {
+    fn publish_inner(self, notify_compaction: bool) -> FlushReport {
         let Self { job, spaces } = self;
         let FlushJob {
             engine,
@@ -286,35 +269,19 @@ impl<'e> BuiltFlush<'e> {
         let raw: usize = runs().map(Run::raw_len).sum();
         let mut shared = engine.write_shared();
         let mut published_ids = Vec::with_capacity(spaces.len());
-        let mut kept = Vec::new();
         for (keyspace, space) in spaces {
-            // A dropped keyspace's outputs belong only to the checkpoint.
-            // Its ID is never reused, so a re-created keyspace is not matched.
-            let target = shared.keyspaces.get_mut(&keyspace);
-            if target.is_none() && !keep {
+            // A dropped keyspace's outputs are discarded. Its ID is never
+            // reused, so a re-created keyspace is not matched.
+            let Some(target) = shared.keyspaces.get_mut(&keyspace) else {
                 continue;
-            }
+            };
             let runs: Vec<SharedRun> = published(space.runs).collect();
-            let flush = target.map(|target| {
-                let flush = target.levels.next_flush();
-                target.levels.push_flush(&runs, space.logical);
-                target
-                    .levels
-                    .record_ticket(claim.cohort().accepted[&keyspace], claim.cohort().timing);
-                target.runs.extend(runs.iter().cloned());
-                published_ids.push(keyspace);
-                flush
-            });
-            if flush.is_none() {
-                shared.retire_runs(keyspace, &runs);
-            }
-            if keep {
-                kept.push(Kept {
-                    keyspace,
-                    flush,
-                    runs,
-                });
-            }
+            target.levels.push_flush(&runs, space.logical);
+            target
+                .levels
+                .record_ticket(claim.cohort().accepted[&keyspace], claim.cohort().timing);
+            target.runs.extend(runs.iter().cloned());
+            published_ids.push(keyspace);
         }
         if !published_ids.is_empty() {
             shared.published(
@@ -373,7 +340,8 @@ impl<'e> BuiltFlush<'e> {
         drop(_cohort);
         drop(_release);
         engine.resources.changed();
-        (report, kept, _serial)
+        drop(_serial);
+        report
     }
 }
 

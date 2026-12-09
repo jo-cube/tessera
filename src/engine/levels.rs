@@ -311,6 +311,7 @@ impl Levels {
         runs
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn next_flush(&self) -> u64 {
         self.level0.next_tag()
     }

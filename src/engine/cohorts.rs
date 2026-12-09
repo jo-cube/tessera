@@ -1,13 +1,14 @@
-//! Single owner of frozen cohorts, flush scheduling, checkpoint slot
-//! reservation and cohort-level waits.
+//! Single owner of frozen cohorts, flush scheduling, cohort IDs and
+//! cohort-level waits.
 //!
 //! Lifecycle: `Active -> Frozen -> Building -> Published -> Released`.
 //!
 //! Invariants:
 //! - `0 <= released_epoch <= published_epoch <= frozen_epoch`, and `entries`
 //!   holds epochs `published_epoch + 1 ..= frozen_epoch` oldest first.
-//! - Non-checkpoint freezes require `entries.len() + reserved < max_frozen`;
-//!   a checkpoint holding [`SlotGuard`] consumes its reservation on freeze.
+//! - Writers freeze only while `entries.len() < max_frozen`.
+//! - Each cohort takes the ID its tables had while active; the successors
+//!   get a fresh one at the same freeze.
 //! - Every entry into `Frozen` (`freeze` or unpublished [`FlushClaim::drop`])
 //!   wakes `work_cv`; publication wakes `work_cv` if another entry waits.
 //! - Publication pops `entries.front()` (`epoch == published_epoch + 1`) under
@@ -23,6 +24,9 @@ use std::sync::Condvar;
 /// cloning the inner `Arc<FrozenMemtable>`s.
 pub(super) struct Cohort {
     pub(super) epoch: u64,
+    /// Names the cohort's tables from their start as the active tables, in
+    /// the run-ID space, so a checkpoint can tell them from any other's.
+    pub(super) id: u128,
     tables: Box<[Option<Arc<FrozenMemtable>>]>,
     pub(super) accepted: BTreeMap<u32, usize>,
     pub(super) timing: bool,
@@ -47,7 +51,8 @@ struct QueueState {
     published_epoch: u64,
     in_release: Vec<u64>,
     released_epoch: u64,
-    checkpoint_reserved: bool,
+    /// The ID the active tables take when they freeze.
+    active_id: u128,
     stop: bool,
     failure: Option<BackgroundError>,
     #[cfg(test)]
@@ -77,7 +82,10 @@ impl CohortQueue {
         Self {
             has_frozen: AtomicBool::new(false),
             max_frozen,
-            state: PaddedState::default(),
+            state: PaddedState(Mutex::new(QueueState {
+                active_id: super::checkpoint::new_run_id(),
+                ..QueueState::default()
+            })),
             work_cv: Condvar::new(),
             room_cv: Condvar::new(),
             released_cv: Condvar::new(),
@@ -140,9 +148,13 @@ impl CohortQueue {
     pub(super) fn current_epoch(&self) -> u64 {
         self.lock().frozen_epoch
     }
+    /// The ID of the active tables' cohort-to-be; stable while the caller
+    /// holds every partition lock, since freezing needs them all.
+    pub(super) fn active_id(&self) -> u128 {
+        self.lock().active_id
+    }
     pub(super) fn has_room(&self) -> bool {
-        let s = self.lock();
-        s.entries.len() + usize::from(s.checkpoint_reserved) < self.max_frozen
+        self.lock().entries.len() < self.max_frozen
     }
     pub(super) fn failure(&self) -> Option<BackgroundError> {
         self.lock().failure.clone()
@@ -153,43 +165,25 @@ impl CohortQueue {
         (s.frozen_epoch, s.timing_rotations)
     }
 
-    /// If at `max_frozen` cohorts, ensures `slot` holds a checkpoint
-    /// reservation and returns `true`.
-    pub(super) fn reserve_if_at_limit<'a>(&'a self, slot: &mut Option<SlotGuard<'a>>) -> bool {
-        let mut s = self.lock();
-        if s.entries.len() < self.max_frozen {
-            return false;
-        }
-        if slot.is_none() {
-            debug_assert!(!s.checkpoint_reserved);
-            s.checkpoint_reserved = true;
-            *slot = Some(SlotGuard(Some(self)));
-        }
-        true
-    }
-
-    /// Freezes tables into a new cohort, consuming any checkpoint `slot`. When
-    /// `claim_now` is true and the queue is empty, claims it immediately in
-    /// `Building`; otherwise wakes the flush worker if oldest is `Frozen`.
+    /// Freezes tables into a new cohort that takes the active ID, and gives
+    /// their successors a new one. When `claim_now` is true and the queue is
+    /// empty, claims it immediately in `Building`; otherwise wakes the flush
+    /// worker if oldest is `Frozen`.
     pub(super) fn freeze(
         &self,
         tables: Box<[Option<Arc<FrozenMemtable>>]>,
         accepted: BTreeMap<u32, usize>,
         timing: bool,
-        mut slot: Option<SlotGuard<'_>>,
         claim_now: bool,
     ) -> (u64, Option<FlushClaim<'_>>) {
         let mut s = self.lock();
-        if let Some(guard) = slot.as_mut() {
-            debug_assert!(s.checkpoint_reserved);
-            s.checkpoint_reserved = false;
-            guard.0 = None;
-        }
         s.frozen_epoch += 1;
         s.timing_rotations += u64::from(timing);
         let epoch = s.frozen_epoch;
+        let id = std::mem::replace(&mut s.active_id, super::checkpoint::new_run_id());
         let cohort = Arc::new(Cohort {
             epoch,
+            id,
             tables,
             accepted,
             timing,
@@ -240,7 +234,7 @@ impl CohortQueue {
     /// failed with a frozen cohort still queued.
     pub(super) fn wait_room(&self, seen: Option<u64>) -> bool {
         self.wait_while(&self.room_cv, true, |s| {
-            let room = s.entries.len() + usize::from(s.checkpoint_reserved) < self.max_frozen;
+            let room = s.entries.len() < self.max_frozen;
             if seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {
@@ -290,17 +284,6 @@ impl CohortQueue {
     pub(super) fn pause_worker(&self) -> WorkerPause<'_> {
         self.lock().worker_paused = true;
         WorkerPause(self)
-    }
-}
-
-/// Reserves one frozen cohort slot for a checkpoint; cleared on freeze or drop.
-pub(super) struct SlotGuard<'a>(Option<&'a CohortQueue>);
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(queue) = self.0.take() {
-            queue.lock().checkpoint_reserved = false;
-            queue.room_cv.notify_all();
-        }
     }
 }
 
@@ -380,15 +363,14 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    fn empty_cohort(q: &CohortQueue, slot: Option<SlotGuard<'_>>) -> u64 {
-        q.freeze(Box::new([]), BTreeMap::new(), false, slot, false)
-            .0
+    fn empty_cohort(q: &CohortQueue) -> u64 {
+        q.freeze(Box::new([]), BTreeMap::new(), false, false).0
     }
 
     #[test]
     fn abandoned_claim_requeues_cohort_and_wakes_worker() {
         let q = CohortQueue::new(1);
-        assert_eq!(empty_cohort(&q, None), 1);
+        assert_eq!(empty_cohort(&q), 1);
         let claim = q.claim(u64::MAX, false).expect("oldest frozen");
         assert!(q.claim(u64::MAX, false).is_none());
         std::thread::scope(|scope| {
@@ -404,34 +386,25 @@ mod tests {
     }
 
     #[test]
-    fn slot_guard_blocks_room_until_consumed_or_dropped() {
-        let q = CohortQueue::new(1);
-        let e1 = empty_cohort(&q, None);
-        let mut slot = None;
-        assert!(q.reserve_if_at_limit(&mut slot));
-        assert!(slot.is_some());
-        let (_cohort, release) = q.claim(e1, false).unwrap().publish();
-        drop(release);
-        // Queue is empty, yet the reserved checkpoint slot keeps `has_room()` false.
-        assert!(!q.has_room());
-        std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            let q_ref = &q;
-            scope.spawn(move || {
-                tx.send(q_ref.wait_room(None)).unwrap();
-            });
-            crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
-            assert!(rx.try_recv().is_err());
-            drop(slot);
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        });
-        assert!(q.has_room());
+    fn each_cohort_takes_the_active_id_and_its_successor_a_new_one() {
+        let q = CohortQueue::new(2);
+        let first = q.active_id();
+        empty_cohort(&q);
+        let second = q.active_id();
+        assert_ne!(first, second);
+        empty_cohort(&q);
+        let visible = q.visible();
+        assert_eq!(
+            visible.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_ne!(q.active_id(), second);
     }
 
     #[test]
     fn wait_released_waits_for_published_tables_even_after_worker_failure() {
         let q = CohortQueue::new(2);
-        let e1 = empty_cohort(&q, None);
+        let e1 = empty_cohort(&q);
         let (_cohort, release) = q.claim(e1, false).unwrap().publish();
         q.mark_failed(BackgroundError::Panicked("boom".into()));
         std::thread::scope(|scope| {
@@ -450,8 +423,8 @@ mod tests {
     #[test]
     fn out_of_order_releases_advance_watermark_monotonically() {
         let q = CohortQueue::new(2);
-        let e1 = empty_cohort(&q, None);
-        let e2 = empty_cohort(&q, None);
+        let e1 = empty_cohort(&q);
+        let e2 = empty_cohort(&q);
         let (_c1, r1) = q.claim(e1, false).unwrap().publish();
         let (_c2, r2) = q.claim(e2, false).unwrap().publish();
         // Dropping r2 first leaves e1 unreleased, so wait_released(e2) still waits.

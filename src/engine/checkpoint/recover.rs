@@ -99,6 +99,8 @@ pub(super) struct Loaded {
     next_run_id: u64,
     next_keyspace: u32,
     keyspaces: Vec<LoadedKeyspace>,
+    /// The table files' records, if any.
+    tables: Option<RecoveredCohort>,
     pool: ChunkPool,
 }
 
@@ -145,12 +147,24 @@ impl Loaded {
 
             state.refresh_directories(&core.gates.dir_version);
             state.levels_changed(&core.gates.level0_flushes);
+            drop(state);
+            // The records the checkpoint's memtables held become one frozen
+            // cohort, which the flush worker publishes once it starts.
+            if let Some(cohort) = self.tables {
+                assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
+                core.cohorts.freeze(
+                    cohort.tables.into_boxed_slice(),
+                    cohort.accepted,
+                    false,
+                    false,
+                );
+            }
         }
         core
     }
 }
 
-fn corrupt(path: &Path, damage: Damage) -> OpenError {
+pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
     OpenError::Corrupt {
         path: path.to_owned(),
         damage,
@@ -443,6 +457,10 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             },
         ));
     }
+    let mut tables = RecoveredTables::new(options.partition_count(), &pool, &manifest.tables);
+    for entry in &manifest.tables {
+        tables.load(dir, entry, &manifest, options.partition_key)?;
+    }
     let mut keyspaces = Vec::with_capacity(manifest.keyspaces.len());
     let mut workspace = MergeWorkspace::new();
     for (keyspace, runs) in manifest.keyspaces.into_iter().zip(runs_by_keyspace) {
@@ -463,6 +481,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         next_run_id: manifest.next_run_id,
         next_keyspace: manifest.next_keyspace,
         keyspaces,
+        tables: tables.freeze(),
         pool,
     })
 }

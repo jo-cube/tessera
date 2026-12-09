@@ -144,7 +144,13 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     assert!(report.runs > 1, "split at the target run length");
     assert_eq!(
         checkpoint_dirs(&scratch.0),
-        ["CURRENT", "ckpt-00000000000000000001", "dicts", "runs"]
+        [
+            "CURRENT",
+            "ckpt-00000000000000000001",
+            "dicts",
+            "runs",
+            "tables"
+        ]
     );
 
     let recovered = Engine::open(&scratch.0, manual()).unwrap();
@@ -198,7 +204,8 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
             "ckpt-00000000000000000001",
             "ckpt-00000000000000000002",
             "dicts",
-            "runs"
+            "runs",
+            "tables"
         ]
     );
     let expected = contents(&recovered, b"");
@@ -460,7 +467,7 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
         .map(|i| {
-            let at = 88 + table + i * 80;
+            let at = 92 + table + i * 80;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
             let len = u64::from_le_bytes(manifest[at + 52..at + 60].try_into().unwrap()) as usize;
             (dir.join("runs").join(format!("{id:032x}")), len)
@@ -723,7 +730,7 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
             .windows(2)
             .all(|pair| pair[0].last_seq <= pair[1].last_seq)
     );
-    assert_eq!(checkpoint_dirs(&scratch.0).len(), 5);
+    assert_eq!(checkpoint_dirs(&scratch.0).len(), 6);
 }
 
 #[test]
@@ -911,6 +918,7 @@ fn multi_buffer_checkpoint_streams_one_run_and_recovers() {
                 .put(&i.to_be_bytes(), &vec![(i % 19) as u8; 1024])
                 .unwrap();
         }
+        engine.flush().unwrap();
         let report = engine.checkpoint_to(&scratch.0).unwrap();
         assert_eq!((report.runs, report.records), (1, 9_000));
         assert_eq!(run_versions(&scratch.0), vec![4]);

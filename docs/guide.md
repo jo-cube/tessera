@@ -78,11 +78,10 @@ re-applying already-checkpointed offsets. Full program:
 2. **Use one keyspace per tumbling window and drop closed ones.** Once a window
    closes and its final scan finishes, call `engine.drop_keyspace(name)` to
    reclaim its runs immediately (unless held by a live snapshot).
-3. **Checkpoint at most once per `memtable_size` of writes.** Each checkpoint
-   flushes the active memtable into level 0 regardless of how full it is.
-   Count each write as `key + value + 80` bytes and checkpoint after at least
-   about one `memtable_size` of writes; checkpointing much more often
-   multiplies compaction and disk I/O.
+3. **Checkpoint at each commit barrier.** A checkpoint flushes nothing: it
+   writes the records changed since the previous checkpoint beside the files
+   it already holds. Its cost follows the writes since the previous one, and
+   checkpointing often adds no flushes or compaction.
 4. **Reopen and resume.** On restart, verify expected keyspaces exist (with
    `existing_keyspace` or `engine.keyspaces()`), read each partition's
    recovered offset, and replay from there.
@@ -101,7 +100,7 @@ batch.put(&state, b"p0/user-7", b"count=3");
 batch.put(&win, b"p0/user-7", b"1");
 batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
 engine.write(&batch)?;
-// Checkpoint after ~memtable_size of writes; drop old windows after scanning:
+// Checkpoint at each commit barrier; drop old windows after scanning:
 engine.drop_keyspace("win-0")?;
 ```
 
@@ -182,8 +181,8 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   (snapshots taken before keep reading it); its handles and batches fail with
   `KeyspaceDropped`. Recreating the name starts an empty keyspace with a new
   internal ID. Creations and drops become durable at the next checkpoint that
-  starts after they return (a checkpoint already past its rotation keeps the
-  catalog at its cut).
+  starts after they return (a checkpoint already past its cut keeps the
+  catalog at that cut).
 - **Overhead:** each keyspace owns its own levels and runs, so a flush touching
   *k* keyspaces publishes at least *k* runs (each with index and filter).
   Useful trained dictionaries are shared across each keyspace's runs; see
@@ -430,9 +429,12 @@ Nothing is written to disk except by `Engine::checkpoint` and
 `Engine::checkpoint_with`. Closing, dropping or crashing loses all writes since
 the last committed checkpoint.
 
-- **Commit protocol:** a checkpoint pins state at a cohort rotation, flushes
-  those tables and writes files outside partition locks while writes continue.
-  Unchanged run files are reused by stable ID. Every new file and directory is
+- **Commit protocol:** a checkpoint takes the runs and the unflushed
+  memtables at one sequence ceiling, flushing nothing, and writes files
+  outside partition locks while writes continue. Unchanged run files are
+  reused by stable ID; memtable records go to table files, each holding one
+  memtable cohort's records written since that cohort's previous table file.
+  Every new file and directory is
   synced before atomically renaming `CURRENT.tmp` over `CURRENT`; the previous
   generation's files remain until the next commit. A failure before commit
   leaves the previous checkpoint intact; on `ErrorKind::Io`, check
@@ -446,13 +448,15 @@ the last committed checkpoint.
   generation. Recovery verifies lengths, checksums, frames, dictionaries,
   records, Bloom filter membership, sequence bounds and cross-run consistency
   before returning; any failure returns `ErrorKind::Corruption` without
-  starting workers.
+  starting workers. Table files' records return to memtables, which the
+  engine flushes in the background after opening.
 
 ```text
 dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
   runs/<32 hex digits>         immutable run image + filters + CRC-32
+  tables/<32 hex digits>       unflushed memtable records + CRC-32
   dicts/<16 hex digits>        immutable trained dictionary + CRC-32
   ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, runs by level, metadata
 ```

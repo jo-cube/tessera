@@ -124,6 +124,9 @@ pub(crate) enum Damage {
         /// The ceiling.
         ceiling: u64,
     },
+    /// A table file's header, record framing or sequence numbers disagree
+    /// with its format or its manifest entry.
+    Table,
     /// The runs hold a different number of records than the manifest says.
     #[non_exhaustive]
     Records {
@@ -172,6 +175,7 @@ impl fmt::Display for Damage {
                 f,
                 "sequence number {seq} is above the checkpoint's ceiling {ceiling}"
             ),
+            Self::Table => f.write_str("invalid table file"),
             Self::Records { expected, found } => write!(
                 f,
                 "the runs hold {found} records where the manifest says {expected}"

@@ -169,6 +169,21 @@ impl KeyPrefix {
         &self.bytes[..usize::from(self.len)]
     }
 
+    /// The keyspace ID and the caller's key of a key as the memtables store
+    /// it, or `None` if it does not start with a prefix [`Self::new`] makes.
+    pub(super) fn split(stored: &[u8]) -> Option<(u32, &[u8])> {
+        let mut id = 0u64;
+        for (at, &byte) in stored.iter().take(MAX_PREFIX_LEN).enumerate() {
+            id |= u64::from(byte & 0x7f) << (7 * at);
+            if byte & 0x80 == 0 {
+                let id = u32::try_from(id).ok()?;
+                let len = at + 1;
+                return (Self::new(id).as_bytes() == &stored[..len]).then(|| (id, &stored[len..]));
+            }
+        }
+        None
+    }
+
     /// `key` in this keyspace, as the memtables store it.
     pub(super) fn key<'a>(&'a self, key: &'a [u8]) -> Key<'a> {
         Key {
@@ -449,6 +464,26 @@ mod tests {
             KeyPrefix::new(u32::MAX).as_bytes(),
             [0xff, 0xff, 0xff, 0xff, 0x0f]
         );
+        for (id, key) in [
+            (0, &b""[..]),
+            (127, b"k"),
+            (128, b"key"),
+            (u32::MAX, b"\x80"),
+        ] {
+            let mut stored = KeyPrefix::new(id).as_bytes().to_vec();
+            stored.extend_from_slice(key);
+            assert_eq!(KeyPrefix::split(&stored), Some((id, key)));
+        }
+        // Empty, unterminated, over-long, above `u32::MAX` and non-canonical.
+        for stored in [
+            &b""[..],
+            &[0x80],
+            &[0xff; 6],
+            &[0xff, 0xff, 0xff, 0xff, 0x1f],
+            &[0x80, 0x00],
+        ] {
+            assert_eq!(KeyPrefix::split(stored), None, "{stored:?}");
+        }
         let prefixes: Vec<_> = (0..300u32)
             .chain([16_383, 16_384, 1 << 21, 1 << 28, u32::MAX])
             .map(KeyPrefix::new)

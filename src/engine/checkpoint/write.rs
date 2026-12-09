@@ -1,6 +1,6 @@
 //! Committing checkpoints: run files, manifests, CURRENT and reclamation.
 
-use super::super::cohorts;
+use super::super::keyspaces::KeyPrefix;
 use super::*;
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
@@ -144,23 +144,31 @@ fn generations(dir: &Path) -> Result<Vec<u64>, CheckpointError> {
     Ok(found)
 }
 
-/// GC runs only after the new CURRENT and its parent are durable. The previous
-/// committed manifest is retained even if abandoned attempts lie between it
-/// and the new generation.
+/// GC runs only after the new CURRENT and its parent are durable. Run,
+/// table and dictionary files and generations outside the new and previous
+/// committed manifests are removed; the previous one is retained even if
+/// abandoned attempts lie between it and the new generation.
 fn reclaim(
     dir: &Path,
     found: &[u64],
     manifest: &Manifest,
     previous: Option<&Manifest>,
 ) -> (usize, usize, usize) {
-    let keep: HashSet<_> = manifest
-        .runs
-        .iter()
-        .chain(previous.into_iter().flat_map(|m| &m.runs))
+    let manifests = || std::iter::once(manifest).chain(previous);
+    let keep_runs: HashSet<_> = manifests()
+        .flat_map(|m| &m.runs)
         .map(|r| run_name(r.id))
         .collect();
+    let keep_tables: HashSet<_> = manifests()
+        .flat_map(|m| &m.tables)
+        .map(|t| run_name(t.id))
+        .collect();
     let (mut files, mut directories, mut failed) = (0, 0, 0);
-    if let Ok(entries) = fs::read_dir(dir.join(RUNS)) {
+    for (kind, keep) in [(RUNS, keep_runs), (TABLES, keep_tables)] {
+        let Ok(entries) = fs::read_dir(dir.join(kind)) else {
+            failed += 1;
+            continue;
+        };
         for entry in entries {
             let Ok(entry) = entry else {
                 failed += 1;
@@ -179,8 +187,6 @@ fn reclaim(
                 }
             }
         }
-    } else {
-        failed += 1;
     }
     let keep_dicts: HashSet<_> = manifest
         .keyspaces
@@ -233,117 +239,70 @@ struct ImageKeyspace {
     runs: Vec<(usize, u64, SharedRun)>,
 }
 
+/// One unflushed cohort of a checkpoint image: its frozen tables, or
+/// snapshots of the active tables.
+struct ImageCohort {
+    id: u128,
+    tables: Vec<Arc<crate::memtable::FrozenMemtable>>,
+}
+
 struct Image {
     /// The keyspaces live at the ceiling, by ID.
     keyspaces: Vec<ImageKeyspace>,
+    /// The cohorts not yet flushed at the ceiling, oldest first, the active
+    /// tables last.
+    cohorts: Vec<ImageCohort>,
     next_keyspace: u32,
     ceiling: u64,
     _live: Arc<()>,
 }
 
 impl Core {
-    /// Use the normal flush job, keeping precisely the run image at rotation.
-    /// Taking a later snapshot of the state would include runs published by
-    /// concurrent ingestion, or miss pre-ceiling runs replaced by compaction.
+    /// The runs and unflushed tables at one sequence ceiling, taken in one
+    /// section that writers, flush publication and ingestion cannot enter.
+    /// Level 0 is left as it is.
     fn checkpoint_image(&self) -> Image {
-        let mut slot: Option<cohorts::SlotGuard<'_>> = None;
-        loop {
-            let serial = self.serialize_flush();
-            let mut parts = self.write_all_partitions();
-            let shared = self.read_shared();
-            let has_active = parts.iter().any(|p| !p.active.is_empty());
-            // Respect the ordinary frozen-cohort bound before rotating active.
-            // Holding a `SlotGuard` keeps writers and explicit flushes from
-            // refilling the slot this flush frees, so the next pass freezes
-            // the checkpoint's cohort whatever writers do.
-            if has_active && self.cohorts.reserve_if_at_limit(&mut slot) {
-                let claim = self
-                    .cohorts
-                    .claim(u64::MAX, false)
-                    .expect("at frozen limit");
-                let job = FlushJob::new(self, serial, claim, &shared, false);
-                drop(shared);
-                drop(parts);
-                job.build().publish();
-                #[cfg(test)]
-                AT_FROZEN_LIMIT.with(|hook| {
-                    if let Some(hook) = hook.borrow_mut().as_mut() {
-                        hook();
-                    }
-                });
-                continue;
-            }
-            let mut image = Image {
-                keyspaces: shared
-                    .keyspaces
-                    .iter()
-                    .map(|(&id, space)| ImageKeyspace {
-                        active_dictionary: space.dictionaries.active(),
-                        id,
-                        name: Arc::clone(&space.name),
-                        depth: space.levels.depth(),
-                        runs: space.levels.checkpoint_runs(),
-                    })
-                    .collect(),
-                next_keyspace: shared.next_keyspace,
-                ceiling: self.current_seq(),
-                _live: Arc::clone(&self.snapshots),
-            };
-            if has_active {
-                self.freeze_cohort(&mut parts, false, slot.take(), false);
-            } else {
-                drop(slot.take());
-            }
-            let target = self.cohorts.current_epoch();
-            let Some(claim) = self.cohorts.claim(target, false) else {
-                return image;
-            };
-            let mut job = FlushJob::new(self, serial, claim, &shared, false);
-            let spaces = job.spaces.clone();
-            drop(shared);
-            drop(parts);
-            #[cfg(test)]
-            AFTER_ROTATION.with(|hook| {
-                if let Some(hook) = hook.borrow_mut().take() {
-                    hook();
-                }
+        let parts = self.write_all_partitions();
+        let shared = self.read_shared();
+        // Freezing needs every partition lock and publication needs the
+        // shared write lock, so the visible cohorts, the active tables and
+        // the runs are one cut.
+        let mut cohorts: Vec<ImageCohort> = self
+            .cohorts
+            .visible()
+            .iter()
+            .map(|cohort| ImageCohort {
+                id: cohort.id,
+                tables: cohort.tables().cloned().collect(),
+            })
+            .collect();
+        let active: Vec<_> = parts
+            .iter()
+            .filter(|part| !part.active.is_empty())
+            .map(|part| part.active.snapshot())
+            .collect();
+        if !active.is_empty() {
+            cohorts.push(ImageCohort {
+                id: self.cohorts.active_id(),
+                tables: active,
             });
-            let mut kept = Vec::new();
-            loop {
-                let (_, flushed, serial) = job.build().publish_kept();
-                kept.extend(flushed);
-                let Some(claim) = self.cohorts.claim(target, false) else {
-                    break;
-                };
-                let shared = self.read_shared();
-                job = FlushJob::new(self, serial, claim, &shared, false);
-                // Keep the ceiling's keyspaces even if a live one was dropped.
-                job.spaces.clone_from(&spaces);
-            }
-            for kept in kept {
-                // The flush began in the section the image was taken in, so
-                // its keyspaces are the image's, even if dropped meanwhile.
-                let at = image
-                    .keyspaces
-                    .binary_search_by_key(&kept.keyspace, |space| space.id)
-                    .expect("a flushed keyspace is in the image");
-                let space = &mut image.keyspaces[at];
-                // An unpublished flush follows every level-0 flush in the image.
-                let flush = kept.flush.unwrap_or_else(|| {
-                    space
-                        .runs
-                        .iter()
-                        .filter(|(level, _, _)| *level == 0)
-                        .map(|(_, flush, _)| flush + 1)
-                        .max()
-                        .unwrap_or(0)
-                });
-                space
-                    .runs
-                    .extend(kept.runs.into_iter().map(|run| (0, flush, run)));
-                space.runs.sort_by_key(|(level, _, _)| *level);
-            }
-            return image;
+        }
+        Image {
+            keyspaces: shared
+                .keyspaces
+                .iter()
+                .map(|(&id, space)| ImageKeyspace {
+                    active_dictionary: space.dictionaries.active(),
+                    id,
+                    name: Arc::clone(&space.name),
+                    depth: space.levels.depth(),
+                    runs: space.levels.checkpoint_runs(),
+                })
+                .collect(),
+            cohorts,
+            next_keyspace: shared.next_keyspace,
+            ceiling: self.current_seq(),
+            _live: Arc::clone(&self.snapshots),
         }
     }
 }
@@ -403,7 +362,8 @@ impl Written {
         CheckpointReport {
             generation,
             last_seq: self.manifest.last_seq,
-            records: self.manifest.records,
+            records: self.manifest.records
+                + self.manifest.tables.iter().map(|t| t.records).sum::<u64>(),
             runs: self.manifest.runs.len(),
             bytes_written: self.bytes,
             bytes_reused: self.bytes_reused,
@@ -417,11 +377,86 @@ impl Written {
     }
 }
 
+/// Lists each image cohort's table files: the previous commit's for the
+/// same cohort if all are intact, then a new one with the cohort's records
+/// written since them, if any. A cohort whose earlier files are not all
+/// intact is written again in full.
+fn write_tables(
+    image: &Image,
+    dir: &Path,
+    previous: Option<&Manifest>,
+    written: &mut Written,
+) -> Result<(), Failure> {
+    let tables_dir = dir.join(TABLES);
+    fs::create_dir_all(&tables_dir).map_err(io_error(&tables_dir))?;
+    let live: HashSet<u32> = image.keyspaces.iter().map(|space| space.id).collect();
+    for cohort in &image.cohorts {
+        let mut carried: Vec<&TableEntry> = previous
+            .into_iter()
+            .flat_map(|manifest| &manifest.tables)
+            .filter(|entry| entry.cohort == cohort.id)
+            .collect();
+        for entry in &carried {
+            let path = tables_dir.join(run_name(entry.id));
+            match fs::metadata(&path) {
+                Ok(found) if found.len() == entry.len => {}
+                Ok(_) => {
+                    carried.clear();
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    carried.clear();
+                    break;
+                }
+                Err(e) => return Err(io_error(&path)(e).into()),
+            }
+        }
+        let from = carried.last().map_or(0, |entry| entry.to);
+        for entry in carried {
+            written.bytes_reused += entry.len;
+            written.manifest.tables.push(entry.clone());
+        }
+        // A frozen cohort's files may already hold all its records.
+        if cohort
+            .tables
+            .iter()
+            .all(|table| table.last_seq().is_none_or(|last| last <= from))
+        {
+            continue;
+        }
+        let mut records = cohort
+            .tables
+            .iter()
+            .flat_map(|table| table.iter())
+            .filter(|record| {
+                record.seq > from
+                    && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
+            })
+            .peekable();
+        if records.peek().is_none() {
+            continue;
+        }
+        let id = new_run_id();
+        let file = tables_dir.join(run_name(id));
+        let tmp = tables_dir.join(format!("{}.tmp", run_name(id)));
+        let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
+        let entry = encode_table(&mut output, id, cohort.id, (from, image.ceiling), records)
+            .map_err(io_error(&tmp))?;
+        output.flush().map_err(io_error(&tmp))?;
+        output.get_ref().sync_all().map_err(io_error(&tmp))?;
+        fs::rename(&tmp, &file).map_err(io_error(&file))?;
+        written.bytes += entry.len;
+        written.manifest.tables.push(entry);
+    }
+    sync_dir(&tables_dir).map_err(io_error(&tables_dir))?;
+    Ok(())
+}
+
 fn write_runs(
     image: &Image,
     dir: &Path,
     generation: u64,
-    previous: u64,
+    previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
     let dicts_dir = dir.join(DICTS);
@@ -454,7 +489,7 @@ fn write_runs(
                 ))
                 .max()
                 .unwrap(),
-            previous,
+            previous: previous.map_or(0, |m| m.generation),
             next_keyspace: image.next_keyspace,
             keyspaces: image
                 .keyspaces
@@ -469,6 +504,7 @@ fn write_runs(
                 .collect(),
             metadata: metadata.map(<[u8]>::to_vec),
             runs: Vec::with_capacity(image_runs().count()),
+            tables: Vec::new(),
         },
         bytes: 0,
         bytes_reused: 0,
@@ -602,6 +638,10 @@ fn write_runs(
         });
     }
     sync_dir(&runs_dir).map_err(io_error(&runs_dir))?;
+    write_tables(image, dir, previous, &mut written)?;
+    // Table files take IDs from the same counter as runs.
+    let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
+    written.manifest.next_run_id = written.manifest.next_run_id.max(counter);
     let path = checkpoint_dir(dir, generation);
     let file = path.join(MANIFEST);
     let manifest = written.manifest.encode().map_err(io_error(&file))?;
@@ -621,9 +661,9 @@ fn write_runs(
 }
 
 impl Core {
-    /// Flushes and commits the state at one sequence ceiling into `dir`,
-    /// with `metadata` if any. Existing run files are reused; file I/O
-    /// holds no state lock. Keeps one previous generation. The caller holds
+    /// Commits the state at one sequence ceiling into `dir`, with
+    /// `metadata` if any, flushing nothing. Existing run and table files are
+    /// reused; file I/O holds no state lock. Keeps one previous generation. The caller holds
     /// `dir`'s lock and the checkpoint serializer.
     pub(in crate::engine) fn checkpoint_into(
         &self,
@@ -660,13 +700,7 @@ impl Core {
                 hook();
             }
         });
-        let built = write_runs(
-            &image,
-            dir,
-            generation,
-            previous.as_ref().map_or(0, |m| m.generation),
-            metadata,
-        );
+        let built = write_runs(&image, dir, generation, previous.as_ref(), metadata);
         let written = match built {
             Ok(written) => written,
             Err(Failure::Error(error)) => {
@@ -735,6 +769,7 @@ impl Core {
         let (files_deleted, reclaimed, unreclaimed) =
             reclaim(dir, &found, &written.manifest, previous.as_ref());
         let _ = sync_dir(&dir.join(RUNS));
+        let _ = sync_dir(&dir.join(TABLES));
         let _ = sync_dir(&dir.join(DICTS));
         let _ = sync_dir(dir);
         Ok(written.report(generation, files_deleted, reclaimed, unreclaimed))
@@ -743,8 +778,5 @@ impl Core {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static AFTER_ROTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_IMAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    /// Runs after each flush a checkpoint makes to get below the frozen limit.
-    pub(super) static AT_FROZEN_LIMIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }

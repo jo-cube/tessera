@@ -43,8 +43,9 @@ large write ─▶ private runs ────────────────
   partition together into one immutable `Cohort` owned by `CohortQueue`
   (`src/engine/cohorts.rs`). Each cohort progresses through
   `Frozen → Building → Published → Released`, with dedicated condition variables
-  for flush work, frozen-slot room (at most 2 cohorts awaiting flush, including
-  any checkpoint `SlotGuard` reservation) and post-publication table release.
+  for flush work, frozen-slot room (at most 2 cohorts awaiting flush) and
+  post-publication table release. Each cohort keeps the `u128` ID its tables
+  had while active, which checkpoints use to name its table files.
   Freezing always enqueues the cohort for the flush worker, and dropping an
   unpublished `FlushClaim` returns it to `Frozen` and wakes the worker. A
   dedicated flush worker merges the oldest cohort outside partition locks,
@@ -425,20 +426,38 @@ relief answers and pass ends wake it.
 
 ## Checkpoints
 
-A checkpoint pins one structural snapshot at a cohort rotation, flushes those
-tables with the normal builder and writes outside partition locks. At the
-frozen-cohort limit it first flushes one cohort and holds the freed slot, so
-writers cannot rotate into it and the rotation follows after one flush. Each run is
-written once under a stable `u128` ID (exact run bytes, key and partition
-filter words, the partition rule's tag, the key filter length and a CRC-32)
-and reused by later checkpoints. Commit protocol: sync new run and dictionary files, `runs/` and `dicts/`,
-`MANIFEST`, generation directory and parent; write and sync `CURRENT.tmp`,
-rename over `CURRENT`, sync parent; then GC files outside the union of the new
-and previous manifests. Recovery reads only `CURRENT` and validates every frame,
-dictionary, record, filter and cross-run copy before starting workers.
+A checkpoint flushes nothing. In one section under every partition lock and
+the shared state lock it pins the runs, the frozen cohorts not yet published
+and a COW snapshot of each active table at one sequence ceiling, then writes
+files outside those locks; level 0 is unchanged. Each run is written once
+under a stable `u128` ID (exact run bytes, key and partition filter words, the
+partition rule's tag, the key filter length and a CRC-32) and reused by later
+checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
+from the run-ID space, taken when its tables become the active ones. For each
+unflushed cohort, a checkpoint lists the previous commit's table files of that
+cohort (if all are present at their lengths; otherwise it writes the cohort
+in full) and adds one file with the cohort's records whose sequence numbers
+lie above them. So a checkpoint writes the records changed since the previous
+one. A cohort published since is in the runs and leaves the manifest; its
+files are collected like runs. Commit protocol: sync new run, table and
+dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation
+directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
+sync parent; then GC files outside the union of the new and previous
+manifests. Recovery reads only `CURRENT` and validates every frame,
+dictionary, record, filter and cross-run copy, then loads the table files in
+manifest order into one table per partition (the opening engine's partition
+count), skipping dropped keyspaces' records, and freezes them as one cohort
+that the flush worker publishes once it starts.
 
-Run format 4, manifest format 2, dictionary file format 1 and CURRENT format 1
-are accepted; older run and manifest formats are rejected. Dictionary files
+Table file format 1 (little-endian): magic `TSRTBL\0\x01`, file ID and cohort
+ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`
+(bit 31 tombstone), value length `u32`, sequence `u64`, stored key (keyspace
+prefix and key) and value, each with a sequence in `(from, to]`; record count
+`u64` and a CRC-32 of everything before it.
+
+Run format 4, manifest format 3, table file format 1, dictionary file format 1
+and CURRENT format 1 are accepted; older run and manifest formats are
+rejected. Dictionary files
 contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
 trailing CRC-32. Recovery validates them before any run. The manifest lists
 each keyspace's active ID and every dictionary referenced by its runs.
@@ -446,23 +465,27 @@ each keyspace's active ID and every dictionary referenced by its runs.
 Manifest format (all little-endian, trailing CRC-32):
 
 ```text
-header (88 bytes)  magic "TSRCKPT\x01", version 2, flags (bit 0: metadata present);
-                   generation, sequence ceiling, records, next run ID, previous
-                   generation (u64 each); next keyspace ID, keyspace count,
-                   keyspace-table bytes, run count (u32 each); bounds bytes,
-                   metadata bytes (u64 each)
+header (92 bytes)  magic "TSRCKPT\x01", version 3, flags (bit 0: metadata present);
+                   generation, sequence ceiling, run records, next run ID,
+                   previous generation (u64 each); next keyspace ID, keyspace
+                   count, keyspace-table bytes, run count (u32 each); bounds
+                   bytes, metadata bytes (u64 each); table-file count (u32)
 keyspace table     per keyspace, ascending ID: ID u32, level depth u32,
                    active dictionary ID u64, dictionary count u32, name length
                    u8, name; dictionary entries (ID u64, file length u32, CRC u32)
 run entries        80 bytes each: run ID u128, keyspace u32, level, flags,
                    sequence override, flush group, file length, run length,
                    CRC, two bound lengths, dictionary ID; grouped by keyspace, level, flush
+table entries      68 bytes each: file ID u128, cohort ID u128, from, to, records,
+                   file length (u64 each), CRC u32; cohorts oldest first, each
+                   cohort's files together with adjoining ranges
 bounds, metadata   bounded views' keys, then the application metadata blob
 ```
 
 Recovery checks version before length and rejects unknown/duplicate keyspaces,
 IDs `>= next_keyspace`, malformed tables (`> 4096` keyspaces, bad names, zero
-depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
+depth, unsorted IDs), out-of-order runs, and table files whose framing, ranges
+or sequence order disagree as `ErrorKind::Corruption`.
 
 ## Concurrency
 

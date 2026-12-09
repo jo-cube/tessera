@@ -333,7 +333,7 @@ impl Core {
             let mut all = self.write_all_partitions();
             let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
                 && self.cohorts.has_room())
-            .then(|| self.freeze_cohort(&mut all, false, None, false))
+            .then(|| self.freeze_cohort(&mut all, false, false))
             .flatten()
             .map(|(epoch, _)| epoch);
             drop(all);
@@ -679,7 +679,7 @@ mod tests {
             if full {
                 engine.ks().put(b"b", b"old unrelated").unwrap();
                 let mut parts = engine.core.write_all_partitions();
-                engine.core.freeze_cohort(&mut parts, false, None, false);
+                engine.core.freeze_cohort(&mut parts, false, false);
             }
             let during = Arc::clone(&engine);
             *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {

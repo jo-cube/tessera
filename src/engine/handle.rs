@@ -395,8 +395,7 @@ impl Engine {
     /// leaves the previous one intact.
     ///
     /// # Panics
-    /// Panics if the state lock is poisoned or a synchronous flush build
-    /// panics.
+    /// Panics if the state lock is poisoned.
     pub fn checkpoint(&self) -> Result<()> {
         self.commit(None)
     }
@@ -1095,7 +1094,7 @@ mod close_tests {
         }));
         {
             let mut parts = engine.core.write_all_partitions();
-            engine.core.freeze_cohort(&mut parts, false, None, false);
+            engine.core.freeze_cohort(&mut parts, false, false);
         }
         flush_started_rx.recv().unwrap();
 

@@ -92,8 +92,9 @@
 //! # Checkpoints
 //!
 //! [`Engine::checkpoint`] and [`Engine::checkpoint_with`] persist every
-//! keyspace incrementally while writes continue, reusing unchanged run files
-//! and committing atomically by renaming `CURRENT`. Recovery validates every
+//! keyspace incrementally while writes continue, flushing nothing: they reuse
+//! unchanged run files, write the memtable records changed since the previous
+//! checkpoint and commit atomically by renaming `CURRENT`. Recovery validates every
 //! checksum, frame, dictionary, record, filter and cross-run copy before
 //! returning. Durability assumes a local POSIX filesystem with working `fsync`.
 //!

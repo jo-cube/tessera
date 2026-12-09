@@ -83,6 +83,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
             depth: 1,
         }],
         metadata: None,
+        tables: Vec::new(),
         runs: entries,
     };
     let path = checkpoint_dir(dir, 1).join(MANIFEST);

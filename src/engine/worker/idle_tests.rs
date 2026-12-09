@@ -312,6 +312,9 @@ fn a_checkpoint_during_idle_compaction_recovers_its_captured_runs() {
     advance_clock(signal_for(&engine), QUIET_PERIOD);
     built.recv_timeout(TEST_TIMEOUT).unwrap();
     ks.put(b"tail", b"checkpointed").unwrap();
+    // Flushed beside the paused build, so that the checkpoint captures a
+    // level 0 the build has not yet replaced.
+    engine.flush().unwrap();
     engine.checkpoint_to(&dir.0).unwrap();
     release.send(()).unwrap();
 

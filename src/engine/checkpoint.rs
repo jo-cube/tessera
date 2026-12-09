@@ -1,9 +1,23 @@
-//! Incremental checkpoints of immutable runs, with no re-encoding or recompression.
+//! Incremental checkpoints of immutable runs and unflushed memtables, with no
+//! re-encoding, recompression or flush.
 //!
-//! At flush rotation a checkpoint pins the existing runs and the tables being
-//! flushed. The normal flush builder publishes those tables, completing the
-//! structural snapshot at that rotation's sequence ceiling. Later writes and
-//! compactions proceed while files are written, outside the state lock.
+//! In one section under every partition lock and the shared state lock, a
+//! checkpoint pins the runs, the frozen cohorts not yet published and a
+//! snapshot of each active table, at that section's sequence ceiling. Level
+//! 0 stays as it is. Later writes, flushes and compactions proceed while files
+//! are written, outside those locks.
+//!
+//! Each cohort carries an ID from the run-ID space, taken when its tables
+//! start as the active ones. A cohort's records go to table files
+//! (`tables/<32-hex-digit file ID>`, format in the `tables` module): a checkpoint lists the
+//! previous commit's files for each cohort still unflushed, if all are
+//! present at their lengths, and adds one file with the cohort's records
+//! whose sequence numbers lie above them, if any; otherwise it writes the
+//! cohort in full. A cohort published since is in the runs, so its files are
+//! no longer listed. Recovery loads every listed file, in manifest order, into
+//! one table per partition and freezes them as one cohort, which the flush
+//! worker publishes once it starts; records of keyspaces dropped before the
+//! ceiling are left out.
 //!
 //! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
 //! by the little-endian Bloom words of the key filter, then of the partition filter, the
@@ -16,23 +30,24 @@
 //! checks copies across runs, without rebuilding filters. A partition filter
 //! whose tag is not the opening engine's rule is kept for later checkpoints but
 //! neither checked nor used.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 2; see [`Manifest`])
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 3; see [`Manifest`])
 //! records the keyspaces with their IDs, names and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
-//! sequence overrides, ceiling, next run ID counter and application metadata.
+//! sequence overrides, the table files, ceiling, next run ID counter and
+//! application metadata.
 //!
-//! Publication uses the LOCK/CURRENT protocol: sync every new run file,
-//! its directory, the manifest, its directory and the parent; write and sync
-//! CURRENT.tmp, rename over CURRENT (the commit point), then sync the parent.
-//! Only after that sync does GC remove files outside the union of the new and
-//! previous manifests. Before rename an error leaves the old commit intact;
+//! Publication uses the LOCK/CURRENT protocol: sync every new run and table
+//! file, their directories, the manifest, its directory and the parent; write
+//! and sync CURRENT.tmp, rename over CURRENT (the commit point), then sync the
+//! parent. Only after that sync does GC remove files outside the union of the
+//! new and previous manifests. Before rename an error leaves the old commit intact;
 //! after rename a sync error retains both generations. A rename that reports
 //! an error is judged by reading CURRENT back: if it names the new
 //! generation, the commit stands and both generations are retained; if it
 //! cannot be read, the new generation is kept but reported as not committed,
 //! and the next commit reclaims it unless CURRENT names it. Atomic
-//! temporary run files prevent an interrupted write from becoming a reusable
-//! final file. A reused run file of the wrong length is rewritten from memory
+//! temporary run and table files prevent an interrupted write from becoming a
+//! reusable final file. A reused run file of the wrong length is rewritten from memory
 //! the same way; damage that keeps the length is found only by recovery.
 //!
 //! LOCK is an advisory exclusive file lock, released on close or process exit.
@@ -48,6 +63,8 @@
 //! restart also prevents collisions with abandoned or forked recovery branches.
 //! File names remain unchanged for recovered runs. A checkpoint retains one
 //! structural snapshot, but builds no additional copy of an existing run.
+//! Recovered memtables may exceed their budget: they hold what was unflushed
+//! at the ceiling, under the partition count of the opening engine.
 //! Recovery holds at most one contiguous file per validation thread while packing
 //! frames into pool chunks (or one file with a memory limit), plus one merge
 //! workspace per validation thread during parallel copy validation. Application
@@ -70,19 +87,19 @@ use std::sync::OnceLock;
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
 use super::levels::Levels;
-use super::{
-    Core, FlushJob, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Published, SharedRun,
-};
+use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Published, SharedRun};
 
 mod errors;
 mod manifest;
 mod recover;
+mod tables;
 mod write;
 
 pub(super) use errors::{CheckpointError, Damage, OpenError};
 use manifest::*;
 pub(super) use recover::recover;
 use recover::*;
+use tables::*;
 #[cfg(test)]
 use write::*;
 
@@ -95,13 +112,15 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
-const MANIFEST_HEADER_LEN: usize = 88;
+const MANIFEST_HEADER_LEN: usize = 92;
 const MANIFEST_ENTRY_LEN: usize = 80;
+const TABLE_ENTRY_LEN: usize = 68;
 const RUNS: &str = "runs";
 const DICTS: &str = "dicts";
+const TABLES: &str = "tables";
 // Keep namespace and counter together, including when recovery advances the
 // counter to the end of its range. Rollover starts a fresh namespace.
 static RUN_IDS: Mutex<(Option<u64>, u64)> = Mutex::new((None, 1));
@@ -129,19 +148,23 @@ pub struct CheckpointReport {
     /// Every update through this sequence ceiling is included; later
     /// updates are excluded.
     pub last_seq: u64,
-    /// Physical records, including retained versions and tombstones.
+    /// Physical records in runs and table files, including retained
+    /// versions and tombstones.
     pub records: u64,
     /// Total referenced run files.
     pub runs: usize,
-    /// New run-file, dictionary-file and manifest bytes, excluding CURRENT.
+    /// New run-file, table-file, dictionary-file and manifest bytes,
+    /// excluding CURRENT.
     pub bytes_written: u64,
-    /// Existing run-file and dictionary-file bytes skipped, including filters.
+    /// Existing run-file, table-file and dictionary-file bytes skipped,
+    /// including filters.
     pub bytes_reused: u64,
     /// New run files written.
     pub runs_written: usize,
     /// Existing run files skipped.
     pub runs_reused: usize,
-    /// Obsolete run and dictionary files (including temporary files) deleted.
+    /// Obsolete run, table and dictionary files (including temporary files)
+    /// deleted.
     pub files_deleted: usize,
     /// Largest referenced run file, including its filter.
     pub largest_run_bytes: usize,
@@ -287,7 +310,6 @@ mod robustness;
 mod tests {
     use super::*;
     use crate::engine::{Engine, ErrorKind};
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn an_unsupported_manifest_version_is_rejected_with_a_valid_checksum() {
@@ -317,6 +339,7 @@ mod tests {
         let dir = scratch("format-allocation-bounds");
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"key", b"value").unwrap();
+        engine.flush().unwrap();
         engine.checkpoint_to(&dir).unwrap();
         engine.close().unwrap();
         let (_, _, mut manifest) = committed_manifest(&dir).unwrap();
@@ -544,6 +567,7 @@ mod tests {
         let dir = scratch("unlimited-run-length");
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"key", b"value").unwrap();
+        engine.flush().unwrap();
         engine.checkpoint_to(&dir).unwrap();
         engine.close().unwrap();
         let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
@@ -558,7 +582,7 @@ mod tests {
 
     /// The defaults without the background worker: these tests flush and
     /// compact by hand and count what each step leaves.
-    fn manual() -> Options {
+    pub(super) fn manual() -> Options {
         Options {
             background_compaction: None,
             ..Options::default()
@@ -662,6 +686,26 @@ mod tests {
                     bounds: None,
                 },
             ],
+            tables: vec![
+                TableEntry {
+                    id: 1,
+                    cohort: 9 << 64 | 5,
+                    from: 0,
+                    to: 10,
+                    records: 2,
+                    len: min_table_len(2),
+                    sum: 5,
+                },
+                TableEntry {
+                    id: 2,
+                    cohort: 9 << 64 | 5,
+                    from: 10,
+                    to: 1 << 40,
+                    records: 1,
+                    len: 100,
+                    sum: 6,
+                },
+            ],
         };
         let bytes = manifest.encode().unwrap();
         assert_eq!(Manifest::decode(&bytes).unwrap(), manifest);
@@ -724,6 +768,26 @@ mod tests {
                     bounds: None,
                 },
             ],
+            tables: vec![
+                TableEntry {
+                    id: 1,
+                    cohort: 4,
+                    from: 0,
+                    to: 40,
+                    records: 1,
+                    len: min_table_len(1),
+                    sum: 0,
+                },
+                TableEntry {
+                    id: 2,
+                    cohort: 4,
+                    from: 40,
+                    to: 42,
+                    records: 1,
+                    len: min_table_len(1),
+                    sum: 0,
+                },
+            ],
         };
         let bytes = manifest.encode().unwrap();
         for end in 0..bytes.len() {
@@ -735,10 +799,21 @@ mod tests {
             bytes[end..].copy_from_slice(&sum.to_le_bytes());
         };
         // The run entries follow the header and the keyspace table, whose
-        // one entry is 21 bytes and the name.
+        // one entry is 21 bytes and the name; the table-file entries follow
+        // the two run entries.
         let entries = MANIFEST_HEADER_LEN + 21 + "test".len();
+        let tables = entries + 2 * MANIFEST_ENTRY_LEN;
+        let second = tables + TABLE_ENTRY_LEN;
         for (at, replacement) in [
-            (40, 0u64),               // exhausted/invalid next counter
+            (tables, 0u64),           // a table file ID of zero
+            (second, 1),              // two table files share an ID
+            (second, 3),              // a table file ID not below the next one
+            (tables + 48, 0),         // a table file of no records
+            (tables + 56, 10),        // a table file too short for its records
+            (second + 32, 39),        // a cohort's ranges that do not adjoin
+            (second + 40, 43),        // a range above the ceiling
+            (tables + 32, 40),        // an empty range
+            (40, 0),                  // exhausted/invalid next counter
             (48, 2),                  // previous is not older
             (80, u64::MAX),           // unbounded metadata length
             (72, u64::MAX),           // unbounded bounds length
@@ -758,18 +833,21 @@ mod tests {
         assert_eq!(Manifest::decode(&duplicate), Err(Damage::Order));
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("tessera-crash-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         path
     }
 
-    fn state(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(super) fn state(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
         snapshot_state(&engine.snapshot(), &engine.ks())
     }
 
-    fn snapshot_state(snapshot: &crate::Snapshot, ks: &crate::Keyspace) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(super) fn snapshot_state(
+        snapshot: &crate::Snapshot,
+        ks: &crate::Keyspace,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut reader = snapshot.reader();
         let mut scan = reader.range(ks, ..);
         let mut out = Vec::new();
@@ -818,6 +896,8 @@ mod tests {
                 engine.ks().put(&i.to_be_bytes(), b"new").unwrap();
             }
             engine.ks().delete(&7u32.to_be_bytes()).unwrap();
+            // Flushed, so that the checkpoint writes runs to crash between.
+            engine.flush().unwrap();
             let new = state(&engine);
 
             CRASH_AT.with(|at| at.set(Some(crash)));
@@ -839,7 +919,8 @@ mod tests {
                     format!("{PREFIX}{:020}", if committed { 2 } else { 1 }),
                     format!("{PREFIX}{:020}", 3),
                     DICTS.to_owned(),
-                    RUNS.to_owned()
+                    RUNS.to_owned(),
+                    TABLES.to_owned()
                 ],
                 "{crash:?}"
             );
@@ -950,7 +1031,8 @@ mod tests {
 
         engine.ks().put(b"c", b"later").unwrap();
         let report = engine.checkpoint_to(&dir).unwrap();
-        assert_eq!((report.runs_written, report.runs_reused), (2, 1));
+        // The damaged run is rewritten, the other reused; `c` is in a table file.
+        assert_eq!((report.runs_written, report.runs_reused), (1, 1));
         assert_eq!(fs::metadata(&damaged).unwrap().len(), runs[0].len);
         assert!(
             !dir.join(RUNS)
@@ -965,10 +1047,10 @@ mod tests {
     }
 
     /// A keyspace's name and records.
-    type NamedRecords = (String, Vec<(Vec<u8>, Vec<u8>)>);
+    pub(super) type NamedRecords = (String, Vec<(Vec<u8>, Vec<u8>)>);
 
     /// Every live keyspace's records, by name.
-    fn every_keyspace(engine: &Engine) -> Vec<NamedRecords> {
+    pub(super) fn every_keyspace(engine: &Engine) -> Vec<NamedRecords> {
         let snapshot = engine.snapshot();
         engine
             .keyspaces()
@@ -1115,6 +1197,8 @@ mod tests {
         ] {
             let dir = scratch(&format!("rich-{crash:?}"));
             let engine = rich_engine();
+            // Flushed, so that the recovered run shapes are the engine's.
+            engine.flush().unwrap();
             engine.checkpoint_to(&dir).unwrap();
             let (old, old_shape) = (every_keyspace(&engine), shape(&engine));
             for key in 0..16u16 {
@@ -1125,6 +1209,8 @@ mod tests {
             engine.ingest_sorted(&batch).unwrap();
             assert!(engine.drop_keyspace("gone").unwrap());
             engine.keyspace("again").unwrap().put(b"a", b"new").unwrap();
+            // Flushed, so that the checkpoint writes runs to crash between.
+            engine.flush().unwrap();
             let new = every_keyspace(&engine);
 
             CRASH_AT.with(|at| at.set(Some(crash)));
@@ -1188,6 +1274,7 @@ mod tests {
         let dir = scratch("error-between-runs");
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"a", b"committed").unwrap();
+        engine.flush().unwrap();
         engine.checkpoint_to(&dir).unwrap();
         let old = state(&engine);
         for key in [b"b", b"c"] {
@@ -1232,7 +1319,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn manifest(dir: &Path) -> Manifest {
+    pub(super) fn manifest(dir: &Path) -> Manifest {
         committed_manifest(dir).unwrap().2
     }
 
@@ -1493,6 +1580,8 @@ mod tests {
             engine.ks().put(b"a", b"one").unwrap();
             engine.checkpoint_with(b"one").unwrap();
             engine.ks().put(b"b", b"two").unwrap();
+            // Flushed, so that the checkpoint writes a run to crash in.
+            engine.flush().unwrap();
             CRASH_AT.with(|at| at.set(Some(crash)));
             let error = engine.checkpoint_with(b"two").unwrap_err();
             CRASH_AT.with(|at| at.set(None));
@@ -1687,11 +1776,14 @@ mod tests {
         let dir = scratch("recovery-branches");
         let seed = Engine::in_memory(manual()).unwrap();
         seed.ks().put(b"shared", b"base").unwrap();
+        seed.flush().unwrap();
         seed.checkpoint_to(&dir).unwrap();
         let left = branch(&dir);
         let right = branch(&dir);
         left.ks().put(b"branch", b"left").unwrap();
         right.ks().put(b"branch", b"right").unwrap();
+        left.flush().unwrap();
+        right.flush().unwrap();
         left.checkpoint_to(&dir).unwrap();
         let left_manifest = manifest(&dir);
         right.checkpoint_to(&dir).unwrap();
@@ -1769,148 +1861,8 @@ mod tests {
     }
 
     #[test]
-    fn writes_during_the_checkpoint_flush_are_excluded_and_ingestion_waits() {
-        for frozen_limit in [1, 2] {
-            checkpoint_flush_ceiling(frozen_limit);
-        }
-    }
-
-    fn checkpoint_flush_ceiling(frozen_limit: usize) {
-        let dir = scratch("flush-ceiling");
-        let engine = Arc::new(
-            Engine::in_memory(Options {
-                max_frozen_memtables: frozen_limit,
-                ..manual()
-            })
-            .unwrap(),
-        );
-        let _pause = engine.core.cohorts.pause_worker();
-        engine.ks().put(b"a", b"base").unwrap();
-        // Leave a frozen cohort and a nonempty successor. The checkpoint
-        // drains first only if the frozen-cohort limit requires it.
-        drop(engine.core.begin_flush().unwrap());
-        engine.ks().put(b"b", b"checkpointed").unwrap();
-        let expected = state(&engine);
-        let ceiling = engine.engine_stats().last_seq;
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        let checkpoint_engine = Arc::clone(&engine);
-        let checkpoint_dir = dir.clone();
-        let checkpoint = std::thread::spawn(move || {
-            AFTER_ROTATION.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    ready_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                }))
-            });
-            checkpoint_engine.checkpoint_to(&checkpoint_dir)
-        });
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        assert_eq!(
-            engine.engine_stats().frozen_tables,
-            frozen_limit,
-            "checkpoint respects the frozen-table limit"
-        );
-        // The memtable write finishes while checkpoint compression is paused.
-        // Ingestion must wait for the earlier frozen checkpoint cohorts.
-        assert!(engine.ks().put_seq(b"z", b"later").unwrap() > ceiling);
-        let mut batch = super::super::WriteBatch::new();
-        batch.put(&engine.ks(), b"zz", b"published-before-checkpoint-flush");
-        let waits = engine.core.cohorts.waits.load(Ordering::SeqCst);
-        let ingest_engine = Arc::clone(&engine);
-        let ingestion = std::thread::spawn(move || ingest_engine.ingest_sorted(&batch));
-        crate::test_support::wait_until(|| {
-            engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
-        });
-        resume_tx.send(()).unwrap();
-        let report = checkpoint.join().unwrap().unwrap();
-        assert!(ingestion.join().unwrap().unwrap() > ceiling);
-        assert_eq!(report.last_seq, ceiling);
-        let recovered = Engine::open(&dir, manual()).unwrap();
-        assert_eq!(state(&recovered), expected);
-        recovered.close().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A checkpoint at the frozen-cohort limit flushes once and then freezes
-    /// its own cohort, even if a writer tries to rotate after that flush.
-    #[test]
-    fn a_checkpoint_at_the_frozen_limit_finishes_while_writers_rotate() {
-        const BOUND: usize = 8;
-        let dir = scratch("frozen-limit-race");
-        let engine = Arc::new(
-            Engine::in_memory(Options {
-                max_frozen_memtables: 1,
-                ..manual()
-            })
-            .unwrap(),
-        );
-        let _pause = engine.core.cohorts.pause_worker();
-        engine.ks().put(b"a", b"base").unwrap();
-        drop(engine.core.begin_flush().unwrap());
-        engine.ks().put(b"b", b"checkpointed").unwrap();
-        let expected = state(&engine);
-        let ceiling = engine.engine_stats().last_seq;
-        let (command_tx, command_rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let writer_engine = Arc::clone(&engine);
-        // Rotates and writes again on each command, as a writer blocked at
-        // the frozen limit would right after a flush.
-        let writer = std::thread::spawn(move || {
-            for (n, ()) in command_rx.into_iter().enumerate() {
-                writer_engine.core.rotate_all(None, 0, true, true);
-                writer_engine.ks().put(&n.to_be_bytes(), b"w").unwrap();
-                // The hook may be gone once the checkpoint has finished.
-                let _ = done_tx.send(());
-            }
-        });
-        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&rounds);
-        let hook_engine = Arc::clone(&engine);
-        let checkpoint_engine = Arc::clone(&engine);
-        let checkpoint_dir = dir.clone();
-        let checkpoint = std::thread::spawn(move || {
-            AT_FROZEN_LIMIT.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    if counted.fetch_add(1, Ordering::SeqCst) >= BOUND {
-                        return;
-                    }
-                    let waits = hook_engine.core.cohorts.waits.load(Ordering::SeqCst);
-                    command_tx.send(()).unwrap();
-                    // The writer either rotates and writes, or waits.
-                    crate::test_support::wait_until(|| {
-                        done_rx.try_recv().is_ok()
-                            || hook_engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
-                    });
-                }));
-            });
-            let report = checkpoint_engine.checkpoint_to(&checkpoint_dir);
-            AT_FROZEN_LIMIT.with(|hook| drop(hook.borrow_mut().take()));
-            report
-        });
-        let report = checkpoint.join().unwrap().unwrap();
-        writer.join().unwrap();
-        assert_eq!(
-            rounds.load(Ordering::SeqCst),
-            1,
-            "flushes at the frozen limit"
-        );
-        assert_eq!(report.last_seq, ceiling);
-        let recovered = Engine::open(&dir, manual()).unwrap();
-        assert_eq!(state(&recovered), expected);
-        recovered.close().unwrap();
-        assert_eq!(
-            engine.ks().get(&0usize.to_be_bytes()).unwrap().as_deref(),
-            Some(&b"w"[..])
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_drop_during_the_checkpoint_flush_keeps_the_keyspace_at_the_cut() {
-        let dir = scratch("drop-during-checkpoint-flush");
+    fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
+        let dir = scratch("drop-during-checkpoint-writes");
         let engine = Arc::new(Engine::in_memory(manual()).unwrap());
         let kept = engine.keyspace("kept").unwrap();
         kept.put(b"k", b"kept").unwrap();
@@ -1940,7 +1892,7 @@ mod tests {
         doomed.put(b"b", b"old").unwrap();
         doomed.put(b"c", b"deleted").unwrap();
         engine.flush().unwrap();
-        let _pause = engine.core.cohorts.pause_worker();
+        let pause = engine.core.cohorts.pause_worker();
         doomed.put(b"d", b"second run").unwrap();
         drop(engine.core.begin_flush().unwrap());
         doomed.put(b"b", b"in memory").unwrap();
@@ -1949,21 +1901,14 @@ mod tests {
         let expected = every_keyspace(&engine);
         let ceiling = engine.engine_stats().last_seq;
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        let (image_tx, image_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let checkpoint_engine = Arc::clone(&engine);
         let checkpoint_dir = dir.clone();
         let checkpoint = std::thread::spawn(move || {
-            let stats_engine = Arc::clone(&checkpoint_engine);
-            AFTER_ROTATION.with(|hook| {
+            AFTER_IMAGE.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     ready_tx.send(()).unwrap();
                     resume_rx.recv().unwrap();
-                }))
-            });
-            AFTER_IMAGE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    image_tx.send(stats_engine.engine_stats()).unwrap();
                 }))
             });
             checkpoint_engine.checkpoint_to(&checkpoint_dir)
@@ -1972,19 +1917,22 @@ mod tests {
         assert!(engine.drop_keyspace("doomed").unwrap());
         assert!(
             !checkpoint.is_finished(),
-            "the drop returned before the flush"
+            "the drop returned before the files were written"
         );
         assert_eq!(engine.keyspaces(), ["kept"]);
         assert_eq!(
             doomed.get(b"a").unwrap_err().kind(),
             ErrorKind::KeyspaceDropped
         );
-        assert!(engine.engine_stats().retained_run_bytes > 0);
+        let at_image = engine.engine_stats();
+        assert!(at_image.retained_run_bytes > 0);
         resume_tx.send(()).unwrap();
-        let at_image = image_rx.recv().unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
         assert_eq!(engine.keyspaces(), ["kept"]);
+        // The dropped keyspace's unflushed records leave with their flush.
+        drop(pause);
+        engine.flush().unwrap();
         crate::test_support::wait_until(|| accounting() == baseline);
         let recovered = Engine::open(&dir, manual()).unwrap();
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
@@ -2003,7 +1951,9 @@ mod tests {
             let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
             (groups, stored, held)
         };
-        assert_eq!(groups, [(0, 0), (0, 1), (0, 2)]);
+        // The frozen and active tables' records are a frozen cohort again.
+        assert_eq!(groups, [(0, 0)]);
+        assert_eq!(recovered.engine_stats().frozen_tables, 1);
         assert!(
             at_image.retained_run_bytes >= doomed_stored,
             "kept runs of dropped keyspace uncharged: retained {} < stored {}",
@@ -2052,70 +2002,6 @@ mod tests {
             Some(&b"2"[..])
         );
         recovered.close().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn explicit_flush_respects_reserved_checkpoint_slot() {
-        let dir = scratch("flush-respects-checkpoint-slot");
-        let engine = Arc::new(
-            Engine::in_memory(Options {
-                max_frozen_memtables: 1,
-                ..manual()
-            })
-            .unwrap(),
-        );
-        let pause = engine.core.cohorts.pause_worker();
-        engine.ks().put(b"a", b"base").unwrap();
-        drop(engine.core.begin_flush().unwrap());
-        engine.ks().put(b"b", b"checkpointed").unwrap();
-
-        let stolen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (flusher_tx, flusher_rx) = std::sync::mpsc::channel();
-        let hook_engine = Arc::clone(&engine);
-        let hook_stolen = Arc::clone(&stolen);
-        let hook_rounds = Arc::clone(&rounds);
-        let checkpoint_engine = Arc::clone(&engine);
-        let checkpoint_dir = dir.clone();
-
-        let checkpoint = std::thread::spawn(move || {
-            AT_FROZEN_LIMIT.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    if hook_rounds.fetch_add(1, Ordering::SeqCst) > 0 {
-                        return;
-                    }
-                    let rot_before = hook_engine.core.cohorts.current_epoch();
-                    let waits_before = hook_engine.core.cohorts.waits.load(Ordering::SeqCst);
-                    let flush_engine = Arc::clone(&hook_engine);
-                    let handle = std::thread::spawn(move || flush_engine.flush());
-                    flusher_tx.send(handle).unwrap();
-                    crate::test_support::wait_until(|| {
-                        hook_engine.core.cohorts.current_epoch() > rot_before
-                            || hook_engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
-                    });
-                    if hook_engine.core.cohorts.current_epoch() > rot_before {
-                        hook_stolen.store(true, Ordering::SeqCst);
-                    }
-                }));
-            });
-            let report = checkpoint_engine.checkpoint_to(&checkpoint_dir);
-            AT_FROZEN_LIMIT.with(|hook| drop(hook.borrow_mut().take()));
-            report
-        });
-
-        let report = checkpoint.join().unwrap().unwrap();
-        drop(pause);
-        let flush_handle = flusher_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        flush_handle.join().unwrap().unwrap();
-        assert!(
-            !stolen.load(Ordering::SeqCst),
-            "explicit flush stole the reserved checkpoint slot"
-        );
-        assert_eq!(rounds.load(Ordering::SeqCst), 1);
-        assert!(report.last_seq >= 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

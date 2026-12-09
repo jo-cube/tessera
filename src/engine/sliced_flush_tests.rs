@@ -169,10 +169,7 @@ fn hold_first_slice(engine: &Engine) -> mpsc::Sender<()> {
     }));
     write(engine);
     let mut parts = engine.core.write_all_partitions();
-    engine
-        .core
-        .freeze_cohort(&mut parts, false, None, false)
-        .unwrap();
+    engine.core.freeze_cohort(&mut parts, false, false).unwrap();
     drop(parts);
     building.recv_timeout(Duration::from_secs(10)).unwrap();
     release
@@ -206,17 +203,19 @@ fn dropping_the_engine_waits_for_slices_being_built() {
     assert!(core.read_shared().flushes >= 1);
 }
 
+/// A checkpoint neither waits for a flush being built nor includes its
+/// runs: it holds the cohort's records, which recovery flushes again.
 #[test]
 fn a_checkpoint_during_a_sliced_flush_recovers_every_record() {
     let engine = Engine::in_memory(options(4)).unwrap();
     let scratch = crate::test_support::Scratch::new("sliced-flush-checkpoint");
     let release = hold_first_slice(&engine);
-    std::thread::scope(|scope| {
-        let checkpoint = scope.spawn(|| engine.checkpoint_to(&scratch.0).unwrap());
-        release.send(()).unwrap();
-        checkpoint.join().unwrap();
-    });
+    let report = engine.checkpoint_to(&scratch.0).unwrap();
+    assert_eq!(report.runs, 0);
+    release.send(()).unwrap();
     let recovered = Engine::open(&scratch.0, options(4)).unwrap();
+    expect_all(&recovered);
+    recovered.flush().unwrap();
     expect_all(&recovered);
     let runs: usize = (recovered.core.read_shared().keyspaces.values())
         .map(|space| space.runs.len())

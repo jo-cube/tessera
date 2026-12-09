@@ -348,6 +348,8 @@ fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     }
     engine.drop_keyspace("b").unwrap();
     engine.keyspace("b").unwrap().put(b"k", b"b2").unwrap();
+    // Flushed, so that runs name the keyspaces.
+    engine.flush().unwrap();
     engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
     let (_, _, manifest) = committed_manifest(&scratch.0).unwrap();
@@ -381,6 +383,7 @@ fn recovery_rejects_each_damaged_keyspace_table() {
         let mut copy = Manifest {
             keyspaces: manifest.keyspaces.clone(),
             runs: manifest.runs.clone(),
+            tables: manifest.tables.clone(),
             metadata: manifest.metadata.clone(),
             ..manifest
         };

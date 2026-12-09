@@ -1290,7 +1290,7 @@ impl Core {
             }
             let timing =
                 timing || seen.is_none() || parts.iter_mut().any(|p| p.active.has_shared_storage());
-            self.freeze_cohort(&mut parts, timing, None, false);
+            self.freeze_cohort(&mut parts, timing, false);
             return;
         }
     }
@@ -1306,7 +1306,7 @@ impl Core {
         }
         let room = self.cohorts.has_room();
         if room {
-            self.freeze_cohort(&mut parts, true, None, false);
+            self.freeze_cohort(&mut parts, true, false);
         }
         Some(room)
     }
@@ -1416,7 +1416,6 @@ impl Core {
         &self,
         parts: &mut [PartWriteGuard<'_>],
         timing: bool,
-        slot: Option<cohorts::SlotGuard<'_>>,
         claim_now: bool,
     ) -> Option<(u64, Option<cohorts::FlushClaim<'_>>)> {
         let mut tables: Vec<Option<Arc<FrozenMemtable>>> = Vec::with_capacity(parts.len());
@@ -1438,12 +1437,11 @@ impl Core {
             any = true;
         }
         if !any {
-            drop(slot);
             return None;
         }
-        let frozen =
-            self.cohorts
-                .freeze(tables.into_boxed_slice(), accepted, timing, slot, claim_now);
+        let frozen = self
+            .cohorts
+            .freeze(tables.into_boxed_slice(), accepted, timing, claim_now);
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
         Some(frozen)
@@ -1634,9 +1632,7 @@ impl Core {
                 continue;
             }
             break if has_active {
-                self.freeze_cohort(&mut parts, false, None, false)
-                    .unwrap()
-                    .0
+                self.freeze_cohort(&mut parts, false, false).unwrap().0
             } else {
                 self.cohorts.current_epoch()
             };
@@ -1657,7 +1653,7 @@ impl Core {
         self.wait_for_progress(Hold::Stop).unwrap();
         let mut parts = self.write_all_partitions();
         let claim = self
-            .freeze_cohort(&mut parts, false, None, true)
+            .freeze_cohort(&mut parts, false, true)
             .and_then(|(_, claim)| claim)
             .or_else(|| self.cohorts.claim(u64::MAX, false))?;
         let shared = self.read_shared();
@@ -1735,7 +1731,7 @@ impl Core {
         if !self.cohorts.has_room() {
             return None;
         }
-        let (_, claim) = self.freeze_cohort(&mut parts, true, None, true)?;
+        let (_, claim) = self.freeze_cohort(&mut parts, true, true)?;
         let claim = claim.expect("just froze quiet tail");
         let job = FlushJob::new(self, serial, claim, &shared, true);
         drop((shared, parts));

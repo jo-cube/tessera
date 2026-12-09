@@ -310,6 +310,7 @@ impl Level0 {
     }
 
     /// The tag the next flush gets.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn next_tag(&self) -> u64 {
         self.next_tag
     }

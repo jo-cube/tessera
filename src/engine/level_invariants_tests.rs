@@ -235,6 +235,7 @@ fn recovery_preserves_run_ids_and_levels() {
             engine.ks().put(&key, &value(index)).unwrap();
             model.insert(key, value(index));
         }
+        engine.flush().unwrap();
         let mut steps = Steps::default();
         settle(&engine, &mut steps);
         engine.checkpoint_to(&dir).unwrap();
