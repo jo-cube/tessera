@@ -53,7 +53,7 @@
 //! workspace per validation thread during parallel copy validation. Application
 //! metadata is bounded at 16 MiB.
 
-use crate::chunk::{ChunkPool, RESERVE_BYTES};
+use crate::chunk::{ChunkPool, free_reserve};
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};

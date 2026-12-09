@@ -204,7 +204,7 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
 - immutable directory pages, counted once across shared versions until final drop;
 - retired runs and memtables kept alive by snapshots and scans
   (`Stats::snapshot_bytes`);
-- the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
+- the chunk pool's unused checked-out capacity;
 - real output bytes of in-flight flush, ingest and compaction builds, plus
   their admitted workspace upper bounds;
 - record- and block-cache entries, if enabled;
@@ -215,20 +215,24 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
 
 **Admission shares and states:**
 
-When `memory_limit` (`L`) is set, it is split into three shares:
+When `memory_limit` (`L`) is set, it is split into four shares:
 
 - **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
   the workspace of parallel builds.
 - **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
   and used only above the writer ceiling.
-- **Writer ceiling (`W`):** `L − B − D`.
+- **Free chunk reserve (`R`):** `min(32 MiB, L / 32)` in whole 1 MiB chunks:
+  free pool chunks kept for reuse. They are not charged, so they never hold
+  writers back; writers stop up to `R` below `L − B − D` instead (8 MiB at a
+  256 MiB limit, 32 MiB from 1 GiB). Without a limit the pool keeps up to
+  32 MiB.
+- **Writer ceiling (`W`):** `L − B − D − R`.
 
-Admission evaluates three states from ledger totals at grant time. The free
-pool reserve is freed on demand, so `used` here never includes it:
+Admission evaluates three states from ledger totals at grant time:
 
 - **Open (`used < W`):** writers proceed without waiting on memory.
 - **Full (`used >= W`):** puts and mixed batches escalate once per wake (evict
-  cache entries above the ceiling, trim the pool reserve, wait for a pending
+  cache entries above the ceiling, wait for a pending
   flush or for in-flight flush, reclaim, compaction, dictionary training or
   ingestion builds, rotate active memtables, or request
   reclaiming compaction) and wait on the ledger until memory is freed. A
@@ -246,8 +250,8 @@ pool reserve is freed on demand, so `used` here never includes it:
   within that margin of `W`. A delete eligible for the delete reserve rotates
   any non-empty active memtable first.
 
-Caches admit a new entry only while the total charge, less the free pool
-reserve, stays at or below `W` with the entry added; otherwise the read returns
+Caches admit a new entry only while the total charge stays at or below `W`
+with the entry added; otherwise the read returns
 its result without caching it. Cached entries therefore never take memory
 writers need and are not among the overshoots below.
 
@@ -261,7 +265,7 @@ Charged memory can exceed `L` by:
 
 - one 64 KiB credit step per active partition (or one larger record, up to
   `memtable_size`), plus one 1 MiB chunk per partition and per running build
-  when the pool reserve is empty;
+  when the free chunk reserve is empty;
 - build output, which is charged as it is written and stays beside the build's
   inputs until publication retires them. `B` covers workspace, not output, so
   a build can add up to its inputs' stored size: a flush up to its cohort, a

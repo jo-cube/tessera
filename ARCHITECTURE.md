@@ -391,7 +391,7 @@ updates this estimate and returns credit after releasing its nodes and arena.
 Unique families update credit without a mutex acquisition; families with views
 serialize accounting, view creation and view teardown under a family-local
 mutex.
-Workspace upper bounds, dictionaries, cache shards and the free reserve hold
+Workspace upper bounds, dictionaries and cache shards hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
 are read without a lock. Admitting an `Open` writer or a cache entry reads
 only ledger totals,

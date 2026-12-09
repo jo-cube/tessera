@@ -320,7 +320,10 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
-    let pool = ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1);
+    let pool = ChunkPool::with_slots(
+        free_reserve(options.memory_limit),
+        options.partition_count() + 1,
+    );
     let mut dictionaries = HashMap::new();
     for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
         if dictionaries.contains_key(&entry.id) {

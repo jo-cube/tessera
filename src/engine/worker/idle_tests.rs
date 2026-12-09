@@ -74,7 +74,6 @@ fn assert_accounting(engine: &Engine) {
             + s.run_bytes
             + s.held_bytes
             + s.snapshot_bytes
-            + s.pool_reserve_bytes
             + s.pool_unaccounted_bytes
             + s.build_output_bytes
             + s.build_workspace_bytes

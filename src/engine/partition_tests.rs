@@ -1208,7 +1208,6 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
             + stats.run_bytes
             + stats.held_bytes
             + stats.snapshot_bytes
-            + stats.pool_reserve_bytes
             + stats.pool_unaccounted_bytes
             + stats.build_output_bytes
             + stats.build_workspace_bytes

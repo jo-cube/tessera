@@ -1,5 +1,6 @@
 //! Compare admission charges with live Rust allocations at stable boundaries.
-//! Workspace remains a conservative bound; native Zstd mallocs, reader buffers
+//! Free pool chunks are not charged (the limit sets a share aside for them),
+//! so they are added to the charge. Workspace remains a conservative bound; native Zstd mallocs, reader buffers
 //! and directory pages are outside the measured/charged intersection. Large
 //! values and a single builder keep these differences within [0.90, 1.15].
 
@@ -74,8 +75,9 @@ fn observe(reason: &str, stats: EngineStats) {
 
 fn ratio(stage: &str, stats: EngineStats, allocated: usize, baseline: usize) {
     let allocated = allocated.checked_sub(baseline).unwrap();
-    let ratio = stats.used as f64 / allocated as f64;
-    println!("ledger_ratio,{stage},{},{allocated},{ratio:.6}", stats.used);
+    let held = stats.used + stats.pool_reserve_bytes;
+    let ratio = held as f64 / allocated as f64;
+    println!("ledger_ratio,{stage},{held},{allocated},{ratio:.6}");
     assert!(
         (0.90..=1.15).contains(&ratio),
         "{stage}: charged/allocated = {ratio:.6}"

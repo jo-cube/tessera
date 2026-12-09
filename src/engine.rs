@@ -125,7 +125,7 @@ use std::sync::{
 };
 
 use crate::block::{Record, Value, Version};
-use crate::chunk::{ChunkPool, RESERVE_BYTES};
+use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{
     FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, TableError, flush_merged,
 };
@@ -733,7 +733,10 @@ impl Core {
         // Slots 0..K belong to partitions 0..K; slot K serves run builders and bulk ingest.
         Self::with_pool(
             options,
-            ChunkPool::with_slots(RESERVE_BYTES, options.partition_count() + 1),
+            ChunkPool::with_slots(
+                free_reserve(options.memory_limit),
+                options.partition_count() + 1,
+            ),
         )
     }
 
@@ -785,6 +788,7 @@ impl Core {
             flush_reserve,
             options.memory_limit,
             delete_reserve,
+            free_reserve(options.memory_limit),
         );
         let active_charge_step =
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
@@ -1189,6 +1193,7 @@ impl Core {
             crate::run::workspace_estimate_for([], self.target_block_compressed),
             self.memory_limit,
             delete_reserve,
+            free_reserve(self.memory_limit),
         );
     }
 

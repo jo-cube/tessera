@@ -25,8 +25,6 @@ pub(crate) enum Account {
     Dictionaries,
     /// The record cache's entries and remembered misses.
     Cache,
-    /// Chunks kept in the pool's free reserve.
-    PoolReserve,
     /// Checked-out chunk capacity beyond its logically charged used bytes.
     PoolSlack,
     /// Immutable run backing, including metadata.
@@ -42,7 +40,7 @@ pub(crate) enum Account {
 }
 
 impl Account {
-    const COUNT: usize = 11;
+    const COUNT: usize = 10;
 }
 
 /// One account's total, on a cache line of its own.
@@ -197,8 +195,8 @@ pub(crate) struct Ledger {
     /// Background share `B`, for [`Ledger::take_peak`].
     #[cfg(test)]
     background_share: AtomicUsize,
-    /// Writer admission ceiling (`W = L - B - D`), or `usize::MAX` without a
-    /// limit.
+    /// Writer admission ceiling (`W = L - B - D - R`), or `usize::MAX`
+    /// without a limit.
     writer_ceiling: AtomicUsize,
     /// Engine-wide delete reserve (`D = min(memtable_size / 8, L / 16)`), used only above `W`.
     delete_reserve: AtomicUsize,
@@ -242,19 +240,25 @@ impl Ledger {
         }
     }
 
-    /// Configures the engine-wide background and writer admission parameters.
+    /// Configures the engine-wide background and writer admission
+    /// parameters. `free_reserve` is the bound `R` on the chunk pool's free
+    /// reserve, which is not charged.
     pub(crate) fn configure_limits(
         &self,
         bound: usize,
         flush_reserve: usize,
         limit: Option<usize>,
         delete_reserve: usize,
+        free_reserve: usize,
     ) {
         let (writer_ceiling, delete_reserve) = match limit {
-            // Background builds fit in `B` and deletes in `D` above `W`, so
-            // the total charge stays within `L`.
+            // Background builds fit in `B`, deletes in `D` above `W` and free
+            // chunks in `R`, so charged and free memory stay within `L`.
             Some(limit) => (
-                limit.saturating_sub(bound).saturating_sub(delete_reserve),
+                limit
+                    .saturating_sub(bound)
+                    .saturating_sub(delete_reserve)
+                    .saturating_sub(free_reserve),
                 delete_reserve,
             ),
             None => (usize::MAX, 0),
@@ -280,20 +284,16 @@ impl Ledger {
         )
     }
 
-    /// Whether `bytes` more fit at or below the writer ceiling `W`, counting
-    /// the free pool reserve as free as writers do. Caches admit an entry
-    /// only then, so they never hold memory that writers need. Without a
-    /// limit this reads one atomic; with one, every account once.
+    /// Whether `bytes` more fit at or below the writer ceiling `W`. Caches
+    /// admit an entry only then, so they never hold memory that writers
+    /// need. Without a limit this reads one atomic; with one, every account
+    /// once.
     pub(crate) fn has_cache_room(&self, bytes: usize) -> bool {
         let ceiling = self.writer_ceiling.load(SeqCst);
         if ceiling == usize::MAX {
             return true;
         }
-        let totals = self.totals();
-        let held = totals
-            .used()
-            .saturating_sub(totals.held(Account::PoolReserve));
-        held.saturating_add(bytes) <= ceiling
+        self.totals().used().saturating_add(bytes) <= ceiling
     }
 
     /// Pure writer state computed from accounted usage, the applicable
@@ -531,16 +531,12 @@ impl Ledger {
         self.peak.fetch_max(self.within_shares(), SeqCst);
     }
 
-    /// The total charge less the free pool reserve, which writers trim on
-    /// demand and which briefly holds a released table's chunks before its
-    /// credit returns, and less build charge above the background share.
+    /// The total charge less build charge above the background share.
     #[cfg(test)]
     fn within_shares(&self) -> usize {
         let totals = self.totals();
         let builds = totals.held(Account::BuildOutput) + totals.held(Account::BuildWorkspace);
-        totals.used()
-            - totals.held(Account::PoolReserve)
-            - builds.saturating_sub(self.background_share.load(SeqCst))
+        totals.used() - builds.saturating_sub(self.background_share.load(SeqCst))
     }
 
     fn sub(&self, account: usize, bytes: usize) {
@@ -729,7 +725,7 @@ mod tests {
     #[test]
     fn pieces_reserve_one_flush_slice_and_training_stays_outside_the_bound() {
         let ledger = Ledger::new();
-        ledger.configure_limits(100, 20, None, 0);
+        ledger.configure_limits(100, 20, None, 0, 0);
         // Pieces can fill up to `bound - flush_reserve = 80`.
         let p1 = ledger.try_admit(BuildClass::Piece, 50).unwrap();
         assert!(ledger.try_admit(BuildClass::Piece, 31).is_none());
@@ -751,7 +747,7 @@ mod tests {
     #[test]
     fn progress_admits_oversized_alone_and_waiting_flush_blocks_lower_classes() {
         let ledger = Ledger::new();
-        ledger.configure_limits(100, 20, Some(120), 0);
+        ledger.configure_limits(100, 20, Some(120), 0, 0);
         // An oversized piece runs alone via the progress rule.
         let big = ledger.try_admit(BuildClass::Piece, 150).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
@@ -777,7 +773,7 @@ mod tests {
     #[test]
     fn training_stays_within_the_limit_unless_the_lane_is_empty() {
         let ledger = Ledger::new();
-        ledger.configure_limits(100, 20, Some(200), 0);
+        ledger.configure_limits(100, 20, Some(200), 0, 0);
         let writers = ledger.charge(Account::Memtables, 100);
         // Beside a piece, training must fit under `L`.
         let piece = ledger.try_admit(BuildClass::Piece, 30).unwrap();

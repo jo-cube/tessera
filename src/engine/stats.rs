@@ -42,7 +42,7 @@ pub struct EngineStats {
     /// The last sequence number used.
     pub last_seq: u64,
     /// Total memory charged to writer admission: the sum of `memtable_bytes`,
-    /// `run_bytes`, `held_bytes`, `snapshot_bytes`, `pool_reserve_bytes`,
+    /// `run_bytes`, `held_bytes`, `snapshot_bytes`,
     /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`
     /// `directory_bytes`, `reader_bytes` and the record cache (if enabled).
     pub used: usize,
@@ -77,14 +77,16 @@ pub struct EngineStats {
     /// metadata beside `run_bytes`, plus prepared tables and dictionaries
     /// pinned only by snapshots.
     pub held_bytes: usize,
-    /// Unused 1 MiB chunks available for reuse by this engine.
+    /// Unused 1 MiB chunks available for reuse by this engine. Not charged:
+    /// `memory_limit` sets aside `pool_reserve_limit` for them.
     pub pool_reserve_bytes: usize,
     /// Capacity of checked-out pool chunks, including padding and chunks held
     /// by builders, memtables or snapshots. Exact run tails and oversized
     /// allocations are excluded.
     pub pool_in_use_bytes: usize,
-    /// Maximum free reserve: 32 MiB, independent of job size. The pool does
-    /// not preallocate this amount. Reserve bytes are resident engine memory.
+    /// Maximum free reserve: `min(32 MiB, memory_limit / 32)` in whole
+    /// chunks, or 32 MiB without a limit. The pool does not preallocate this
+    /// amount. Reserve bytes are resident engine memory.
     pub pool_reserve_limit: usize,
     /// The most published runs whose key ranges share one key: the most
     /// blocks a point read of a key absent from the memtables may decode.

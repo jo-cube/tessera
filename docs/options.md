@@ -26,12 +26,13 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
 1 MiB pool chunk.
 
 - Covers memtables, live and retained runs, directory pages, dictionaries,
-  record- and block-cache entries, pool reserve and slack, build output and
-  workspace, and [idle reader buffers](../ARCHITECTURE.md#reads-and-caches).
+  record- and block-cache entries, free and unused pool chunks, build output
+  and workspace, and [idle reader buffers](../ARCHITECTURE.md#reads-and-caches).
   See [Memory and admission](guide.md#memory-and-admission) for accounting details.
-- Is split into shares for background build workspace, a delete reserve and
-  writers. Below the writer ceiling, writers proceed without waiting on
-  memory; at or above it, they shed cache, trim the reserve, flush and request
+- Is split into shares for background build workspace, a delete reserve, free
+  pool chunks (`min(32 MiB, memory_limit / 32)`, so writers stop up to that
+  much earlier) and writers. Below the writer ceiling, writers proceed without
+  waiting on memory; at or above it, they shed cache, flush and request
   reclaim, failing with `ErrorKind::MemoryLimit` only when nothing can be
   reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
   shares, states, dictionary training and how far charged memory can exceed
