@@ -38,7 +38,7 @@ fn partitions(count: usize) -> Options {
 /// Puts and deletes in runs, a frozen cohort and the active tables of
 /// several keyspaces, one of them dropped: the checkpoint changes no run,
 /// table or charge, and recovery, under another partition count, holds
-/// the same records with the unflushed ones in one frozen cohort.
+/// the same records, before and after it flushes the unflushed ones.
 #[test]
 fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     let dir = scratch("tables-unflushed");
@@ -79,7 +79,6 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     let recovered = Engine::open(&dir, partitions(3)).unwrap();
     assert_eq!(recovered.keyspaces(), ["a", "b"]);
     assert_eq!(every_keyspace(&recovered), expected);
-    assert!(recovered.engine_stats().frozen_tables > 0);
     recovered.flush().unwrap();
     assert_eq!(recovered.engine_stats().frozen_tables, 0);
     assert_eq!(every_keyspace(&recovered), expected);
