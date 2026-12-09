@@ -322,3 +322,34 @@ fn table_records_outside_their_range_or_framing_are_table_damage() {
         Damage::Table
     );
 }
+
+/// Once the ID counter starts a fresh namespace, a later checkpoint still
+/// lists earlier table files below its next ID.
+#[test]
+fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
+    let dir = scratch("tables-rollover");
+    let engine = Engine::in_memory(manual()).unwrap();
+    engine.ks().put(b"a", b"before").unwrap();
+    {
+        // Far ahead of the fresh namespace's first IDs.
+        let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.1 = ids.1.max(1 << 40);
+    }
+    engine.checkpoint_to(&dir).unwrap();
+    RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1 = u64::MAX;
+    // Taken elsewhere in the process, this ID starts the fresh namespace.
+    new_run_id();
+    engine.ks().put(b"b", b"after").unwrap();
+    engine.checkpoint_to(&dir).unwrap();
+    let manifest = manifest(&dir);
+    assert_eq!(manifest.tables.len(), 2);
+    assert!(
+        (manifest.tables.iter()).all(|table| (table.id as u64) < manifest.next_run_id),
+        "{manifest:?}"
+    );
+    let expected = state(&engine);
+    let recovered = Engine::open(&dir, manual()).unwrap();
+    assert_eq!(state(&recovered), expected);
+    recovered.close().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

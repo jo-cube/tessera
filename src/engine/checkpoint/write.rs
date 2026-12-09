@@ -639,9 +639,14 @@ fn write_runs(
     }
     sync_dir(&runs_dir).map_err(io_error(&runs_dir))?;
     write_tables(image, dir, previous, &mut written)?;
-    // Table files take IDs from the same counter as runs.
+    // Table files take IDs from the same counter as runs, and the counter
+    // stays above every listed ID even after it starts a fresh namespace.
     let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
-    written.manifest.next_run_id = written.manifest.next_run_id.max(counter);
+    written.manifest.next_run_id = (written.manifest.tables.iter())
+        .map(|table| table.id as u64 + 1)
+        .chain([written.manifest.next_run_id, counter])
+        .max()
+        .unwrap();
     let path = checkpoint_dir(dir, generation);
     let file = path.join(MANIFEST);
     let manifest = written.manifest.encode().map_err(io_error(&file))?;
