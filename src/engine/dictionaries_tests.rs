@@ -252,21 +252,34 @@ fn recovery_rejects_dictionary_file_corruption() {
 }
 
 #[test]
-fn rejected_stationary_data_waits_for_growth_or_a_ratio_change() {
+fn unchanged_data_retries_after_twice_the_bytes_of_its_last_wait() {
     let engine = Engine::in_memory(manual()).unwrap();
-    fill(&engine, &engine.ks(), 2, true);
-    assert!(engine.core.train_dictionary().unwrap());
     let context = context_of(&engine, &engine.ks());
+    let encode_until = |bytes: u64| {
+        while context.observation().raw < bytes {
+            fill(&engine, &engine.ks(), 2, true);
+            compact(&engine);
+        }
+    };
+    fill(&engine, &engine.ks(), 2, true);
+    let first = context.observation().raw;
+    assert!(engine.core.train_dictionary().unwrap());
     assert!(context.active().is_none());
-    for _ in 0..12 {
-        fill(&engine, &engine.ks(), 2, true);
-    }
-    compact(&engine);
-    assert!(context.observation().raw > 32 << 20);
+    // Unchanged data is reconsidered after the minimum window, then after
+    // twice the bytes encoded between the last two attempts.
+    encode_until(first + super::WINDOW_MIN);
+    let second = context.observation().raw;
+    assert!(engine.core.train_dictionary().unwrap());
+    assert!(context.active().is_none());
+    let waited = second - first;
+    encode_until(second + super::WINDOW_MIN);
+    assert!(context.observation().raw < second + 2 * waited);
     assert!(
         !engine.core.train_dictionary().unwrap(),
-        "a byte cooldown alone cannot justify training unchanged data again"
+        "a kept choice waits twice as many bytes as its attempt did"
     );
+    encode_until(second + 2 * waited);
+    assert!(engine.core.train_dictionary().unwrap());
 }
 
 #[test]
@@ -407,5 +420,48 @@ fn a_sliced_flush_keeps_its_captured_dictionary_during_adoption() {
             .runs()
             .all(|run| run.dictionary().is_some_and(|d| d.id == dictionary.id)),
         "every slice must use the dictionary captured by the flush"
+    );
+}
+
+/// A record of 24 tokens, each one of 128 random words of its field; the
+/// first `shifted` fields draw from a newer vocabulary.
+fn drifted(i: u32, shifted: usize) -> Vec<u8> {
+    let mut random = crate::test_support::Rng(u64::from(i));
+    let mut out = format!("{i}:");
+    for field in 0..24u64 {
+        let generation = u64::from(field < shifted as u64);
+        let word = random.next() % 128;
+        let mut vocabulary = crate::test_support::Rng((generation << 40) | (field << 20) | word);
+        out.push_str(&format!("{:016x} ", vocabulary.next()));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
+    let engine = Engine::in_memory(manual()).unwrap();
+    let space = engine.keyspace("data").unwrap();
+    let rewrite = |shifted| {
+        let mut batch = WriteBatch::new();
+        for i in 0..20_000u32 {
+            batch.put(&space, &i.to_be_bytes(), &drifted(i, shifted));
+        }
+        engine.ingest_sorted(&batch).unwrap();
+        compact(&engine);
+    };
+    rewrite(0);
+    assert!(engine.core.train_dictionary().unwrap());
+    let context = context_of(&engine, &space);
+    let first = context.active().expect("initial dictionary");
+    // Each rewrite moves one more field to its newer vocabulary: the stored
+    // ratio rises by a few percent at a time, never by the drift rule's fifth.
+    for shifted in 1..=4 {
+        rewrite(shifted);
+        engine.core.train_dictionary().unwrap();
+    }
+    let active = context.active().expect("a dictionary stays active");
+    assert_ne!(
+        active.id, first.id,
+        "rewritten data must retrain and adopt a dictionary that matches it"
     );
 }

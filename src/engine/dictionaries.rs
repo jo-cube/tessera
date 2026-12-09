@@ -29,6 +29,8 @@ pub(super) struct Training {
     target: usize,
     sample: usize,
     raw: u64,
+    held: u64,
+    waited: u64,
     _charge: resources::BuildCharge,
 }
 
@@ -84,15 +86,8 @@ impl Core {
             {
                 continue;
             }
-            let active_len = state
-                .active
-                .as_ref()
-                .map_or(0, |d| d.bytes.len().max(state.target));
-            let growth = if active_len == 0 {
-                !state.attempted || space.run_bytes >= state.last_stored.saturating_mul(2)
-            } else {
-                target >= active_len.saturating_mul(2)
-            };
+            let encoded = observed.raw.saturating_sub(state.last_attempt);
+            let due = !state.attempted || encoded >= state.interval;
             let raw = observed.raw.saturating_sub(state.previous.raw);
             let stored = observed.stored.saturating_sub(state.previous.stored);
             let probe = observed.probe.saturating_sub(state.previous.probe);
@@ -105,7 +100,7 @@ impl Core {
                 && probe != 0
                 && ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
                 && gain < state.base_gain * (1.0 - GAIN_LOSS);
-            let changed = active_len == 0
+            let changed = state.active.is_none()
                 && raw >= window
                 && state.base_ratio > 0.0
                 && (ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
@@ -117,7 +112,7 @@ impl Core {
                 }
                 state.previous = observed;
             }
-            if !growth && !drift && !changed {
+            if !due && !drift && !changed {
                 continue;
             }
             let charge = self
@@ -128,10 +123,9 @@ impl Core {
             // Keep the baseline at claim time so encodes completed during
             // training count toward the next observation and retry window.
             state.last_attempt = observed.raw;
-            state.last_stored = space.run_bytes;
-            state.target = target;
             state.previous = observed;
             let mut runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
+            let held = runs.iter().map(|r| r.run.raw_block_bytes()).sum();
             if drift || changed {
                 // New traffic triggered this attempt. Old schemas remain in
                 // their immutable runs; they must not swamp its sample.
@@ -151,6 +145,8 @@ impl Core {
                 target,
                 sample,
                 raw,
+                held,
+                waited: encoded,
                 _charge: charge,
             });
         }
@@ -279,6 +275,10 @@ impl Core {
         self.resources
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
+        // A changed choice is reconsidered once as many bytes as the keyspace
+        // held have been encoded again; a kept one, once twice as many bytes
+        // as this attempt waited for.
+        state.interval = job.waited.saturating_mul(2).max(job.held);
         if new.is_some_and(|new| {
             new < none * (1.0 - ADOPTION_GAIN) && new < old * (1.0 - ADOPTION_GAIN)
         }) {
@@ -286,13 +286,13 @@ impl Core {
             self.resources
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
+            state.interval = job.held;
             state.active = candidate;
-            state.target = job.target;
             state.base_ratio = new.unwrap() / raw.max(1) as f64;
             state.base_gain = 1.0 - new.unwrap() / none.max(1.0);
         } else if none < old * (1.0 - ADOPTION_GAIN) {
+            state.interval = job.held;
             state.active = None;
-            state.target = 0;
             state.base_ratio = none / raw.max(1) as f64;
             state.base_gain = 0.0;
         } else if state.active.is_none() {

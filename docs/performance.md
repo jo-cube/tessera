@@ -14,8 +14,8 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
   (16–256 KiB, kept within one sixteenth of stored bytes) in the background
   once stored runs reach 256 KiB and held-out blocks confirm a net saving.
   Runs capture the active immutable dictionary and share its prepared tables;
-  growth or compression drift retrains a new generation without rewriting
-  existing runs, and retired dictionaries free once their last run and snapshot
+  new data as large as the keyspace, or compression drift, retrains a new
+  generation without rewriting existing runs, and retired dictionaries free once their last run and snapshot
   drop. Incompressible keyspaces keep no dictionary.
 - **Indexes and filters:** a sparse prefix-compressed index holds each block's
   last key. Blocked Bloom filters (10 bits per key, 512-bit blocks) exist only

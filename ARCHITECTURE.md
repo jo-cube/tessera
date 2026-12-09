@@ -219,14 +219,16 @@ from sorted records with bounded raw buffering.
   both the current dictionary and no dictionary by 3%, including amortized
   dictionary bytes over the same raw block representation; otherwise the
   current choice remains, or becomes no dictionary if that improves it by 3%.
-  Encoders probe without a dictionary every 64th block. After at least
-  `max(32 MiB, 128 * target)` newly encoded bytes, doubling the dictionary
-  target or a 20% stored/raw ratio rise together with a 40% loss of dictionary
-  gain allows retraining. After a rejection with no active dictionary, stored
-  data must double or its observed ratio must change by 20% before retrying;
-  an unchanged keyspace does not train again solely because bytes were encoded.
-  The same byte window separates attempts, including rejections. Its baseline
-  is captured when training is claimed, so encodes completed during training
+  Encoders probe without a dictionary every 64th block. Attempts are at least
+  `max(32 MiB, 128 * target)` newly encoded bytes apart. After an attempt that
+  changed the choice, the next is due once as many bytes are encoded as the
+  keyspace's runs held raw at that attempt, so a growing or rewritten keyspace
+  is reconsidered each time its data doubles or turns over; after one that
+  kept it, once twice as many bytes are encoded as that attempt waited for,
+  so unchanged data is reconsidered ever more rarely. A 20% stored/raw ratio
+  rise together with a 40% loss of dictionary gain, or with no active
+  dictionary a 20% ratio change, also makes one due. Each reopened keyspace
+  may attempt once. The byte baseline is captured when training is claimed, so encodes completed during training
   count toward the next window. Recovery establishes a fresh observation baseline.
   Bytes and owned prepared compression/decompression tables are charged once
   through a shared ledger, including retired dictionaries held by snapshots.

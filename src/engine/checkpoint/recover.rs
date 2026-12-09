@@ -113,15 +113,7 @@ impl Loaded {
         for keyspace in self.keyspaces {
             let name: Arc<str> = Arc::from(keyspace.name);
             let mut space = KeyspaceState::new(keyspace.id, Arc::clone(&name), options.level_ratio);
-            let active_target = keyspace
-                .active_dictionary
-                .as_ref()
-                .map_or(0, |d| d.bytes.len());
-            {
-                let mut dict = space.dictionaries.state.lock().unwrap();
-                dict.active = keyspace.active_dictionary;
-                dict.target = active_target;
-            }
+            space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
             space.runs = keyspace
                 .runs
                 .iter()

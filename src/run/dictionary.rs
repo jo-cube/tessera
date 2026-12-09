@@ -33,11 +33,11 @@ pub(crate) struct DictionaryObservation {
 #[derive(Default, Debug)]
 pub(crate) struct DictionaryState {
     pub(crate) active: Option<Arc<SharedDictionary>>,
-    pub(crate) target: usize,
     pub(crate) training: bool,
     pub(crate) attempted: bool,
     pub(crate) last_attempt: u64,
-    pub(crate) last_stored: usize,
+    /// Encoded raw bytes after `last_attempt` that make the next attempt due.
+    pub(crate) interval: u64,
     pub(crate) previous: DictionaryObservation,
     pub(crate) base_ratio: f64,
     pub(crate) base_gain: f64,
