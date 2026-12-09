@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::directory::RunDirectory;
 use crate::run::{MergeCursor, MergeWorkspace, ReadError};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
@@ -45,6 +45,60 @@ where
             path: path.to_owned(),
             error,
         })
+}
+
+/// `read` of each item on up to `threads` workers, each holding one item at
+/// a time, in item order. Once one fails, workers take no further items, so
+/// every result is present up to the first failure, which is the lowest
+/// failing item's, and some after it are `None`.
+fn read_in_order<I: Sync, T: Send>(
+    items: &[I],
+    threads: usize,
+    path: &Path,
+    read: impl Fn(&I) -> Result<T, OpenError> + Sync,
+) -> Result<Vec<Option<Result<T, OpenError>>>, OpenError> {
+    let workers = threads.min(items.len());
+    if workers <= 1 {
+        let mut failed = false;
+        return Ok(items
+            .iter()
+            .map(|item| {
+                (!failed).then(|| {
+                    let result = read(item);
+                    failed = result.is_err();
+                    result
+                })
+            })
+            .collect());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Acquire) {
+            let at = next.fetch_add(1, Ordering::AcqRel);
+            let Some(item) = items.get(at) else { break };
+            let result = read(item);
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            done.push((at, result));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(spawn_validator(scope, path, work)?);
+        }
+        let mut results: Vec<_> = items.iter().map(|_| None).collect();
+        for handle in handles {
+            for (at, result) in handle.join().unwrap() {
+                results[at] = Some(result);
+            }
+        }
+        Ok(results)
+    })
 }
 
 /// Recovers the checkpoint `CURRENT` names in `dir`, which the caller has
@@ -352,101 +406,84 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         options,
         std::thread::available_parallelism().map_or(1, usize::from),
     );
+    // Slices of one flush share a file: each file is read once, in parallel.
     let mut seen = HashSet::new();
-    // Each batch holds at most one file buffer per worker. Consume results in
-    // manifest order, including errors, before starting the next batch.
-    for entries in manifest.runs.chunks(threads) {
-        let batch = if entries.len() == 1 {
-            let entry = &entries[0];
-            vec![
-                seen.insert(entry.id)
-                    .then(|| read_run(dir, entry, &pool, &dictionaries, options.partition_key)),
-            ]
+    let files: Vec<&RunEntry> = (manifest.runs.iter())
+        .filter(|entry| seen.insert(entry.id))
+        .collect();
+    let mut read = read_in_order(&files, threads, &manifest_path, |entry| {
+        read_run(dir, entry, &pool, &dictionaries, options.partition_key)
+    })?
+    .into_iter();
+    for entry in &manifest.runs {
+        let file = dir.join(RUNS).join(run_name(entry.id));
+        // Decoding checked that the keyspace is listed.
+        let at = manifest
+            .keyspaces
+            .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
+            .map_err(|_| {
+                corrupt(
+                    &manifest_path,
+                    Damage::UnknownKeyspace { id: entry.keyspace },
+                )
+            })?;
+        let runs = &mut runs_by_keyspace[at];
+        let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
+            (backing.clone(), backing.max_seq())
         } else {
-            std::thread::scope(|scope| -> Result<Vec<_>, OpenError> {
-                let mut handles = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let handle = if seen.insert(entry.id) {
-                        Some(spawn_validator(scope, &manifest_path, || {
-                            read_run(dir, entry, &pool, &dictionaries, options.partition_key)
-                        })?)
-                    } else {
-                        None
-                    };
-                    handles.push(handle);
-                }
-                Ok(handles
-                    .into_iter()
-                    .map(|handle| handle.map(|h| h.join().unwrap()))
-                    .collect())
-            })?
+            // Results are consumed in order, so a failure returns first.
+            let (run, max_seq) = read
+                .next()
+                .flatten()
+                .expect("only files after a failure are skipped")?;
+            records += run.len() as u64;
+            backings.insert(entry.id, run.clone());
+            (run, max_seq)
         };
-        for (entry, recovered) in entries.iter().zip(batch) {
-            let file = dir.join(RUNS).join(run_name(entry.id));
-            // Decoding checked that the keyspace is listed.
-            let at = manifest
-                .keyspaces
-                .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
-                .map_err(|_| {
-                    corrupt(
-                        &manifest_path,
-                        Damage::UnknownKeyspace { id: entry.keyspace },
-                    )
-                })?;
-            let runs = &mut runs_by_keyspace[at];
-            let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
-                (backing.clone(), backing.max_seq())
-            } else {
-                let (run, max_seq) = recovered.unwrap()?;
-                records += run.len() as u64;
-                backings.insert(entry.id, run.clone());
-                (run, max_seq)
-            };
-            if max_seq > manifest.last_seq
-                || entry
-                    .seq_override
-                    .is_some_and(|seq| seq > manifest.last_seq)
-            {
-                return Err(corrupt(
-                    &file,
-                    Damage::Sequence {
-                        seq: max_seq.max(entry.seq_override.unwrap_or(0)),
-                        ceiling: manifest.last_seq,
-                    },
-                ));
-            }
-            if let Some(seq) = entry.seq_override {
-                if max_seq != 0 {
-                    return Err(corrupt(&file, Damage::Order));
-                }
-                run.set_seq_override(seq);
-            }
-            if let Some((min, max)) = &entry.bounds {
-                run.restore_slice(min.clone(), max.clone())
-                    .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-            }
-            let Some(range) = run.key_range() else {
-                return Err(corrupt(&file, Damage::Order));
-            };
-            if runs.last().is_some_and(|(level, tag, previous)| {
-                *level == entry.level
-                    && (entry.level > 0 || *tag == entry.flush)
-                    && previous.run.key_range().unwrap().max >= range.min
-            }) {
-                return Err(corrupt(&file, Damage::Order));
-            }
-            let largest_block = run.largest_block();
-            runs.push((
-                entry.level,
-                entry.flush,
-                Arc::new(Published {
-                    id: entry.id,
-                    checkpoint_crc: OnceLock::from(entry.sum),
-                    run,
-                    largest_block,
-                }),
+        if max_seq > manifest.last_seq
+            || entry
+                .seq_override
+                .is_some_and(|seq| seq > manifest.last_seq)
+        {
+            return Err(corrupt(
+                &file,
+                Damage::Sequence {
+                    seq: max_seq.max(entry.seq_override.unwrap_or(0)),
+                    ceiling: manifest.last_seq,
+                },
             ));
         }
+        if let Some(seq) = entry.seq_override {
+            if max_seq != 0 {
+                return Err(corrupt(&file, Damage::Order));
+            }
+            run.set_seq_override(seq);
+        }
+        if let Some((min, max)) = &entry.bounds {
+            run.restore_slice(min.clone(), max.clone())
+                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
+        }
+        let Some(range) = run.key_range() else {
+            return Err(corrupt(&file, Damage::Order));
+        };
+        if runs.last().is_some_and(|(level, tag, previous)| {
+            *level == entry.level
+                && (entry.level > 0 || *tag == entry.flush)
+                && previous.run.key_range().unwrap().max >= range.min
+        }) {
+            return Err(corrupt(&file, Damage::Order));
+        }
+        let largest_block = run.largest_block();
+        runs.push((
+            entry.level,
+            entry.flush,
+            Arc::new(Published {
+                id: entry.id,
+                checkpoint_crc: OnceLock::from(entry.sum),
+                run,
+                largest_block,
+            }),
+        ));
     }
     if records != manifest.records {
         return Err(corrupt(

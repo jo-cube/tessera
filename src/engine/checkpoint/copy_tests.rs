@@ -258,6 +258,26 @@ fn recovery_parallelism_has_a_cpu_floor_without_a_memory_limit() {
     );
 }
 
+/// Files are read in parallel but reported in order: every result up to the
+/// lowest failing file's is present, whichever worker finished first.
+#[test]
+fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
+    let path = Path::new("manifest");
+    let items: Vec<usize> = (0..40).collect();
+    for threads in [1, 4] {
+        let read = |&at: &usize| match at {
+            13 | 29 => Err(corrupt(path, Damage::Order)),
+            _ => Ok(at * 2),
+        };
+        let results = read_in_order(&items, threads, path, read).unwrap();
+        assert_eq!(results.len(), items.len());
+        for (at, result) in results.iter().enumerate().take(13) {
+            assert_eq!(result.as_ref().unwrap().as_ref().unwrap(), &(at * 2));
+        }
+        assert!(results[13].as_ref().unwrap().is_err(), "threads={threads}");
+    }
+}
+
 #[test]
 fn spawn_failure_during_recovery_returns_io_without_panicking() {
     let scratch = Scratch::new("recovery-spawn-failure");
@@ -268,7 +288,7 @@ fn spawn_failure_during_recovery_returns_io_without_panicking() {
         background_compaction: None,
         ..Options::default()
     };
-    // Spawns 0..4 read the first 4-run batch (the 5th run runs inline);
+    // Spawns 0..4 start the workers that read the 5 run files;
     // spawns 4..8 validate copy ranges across the 4 cut segments.
     for fail_at in [0, 1, 4, 5] {
         FAIL_SPAWN.with(|fail| fail.set(Some(fail_at)));
