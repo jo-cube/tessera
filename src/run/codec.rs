@@ -310,8 +310,9 @@ fn block_decoded_bounds(stored: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// One reusable context per reader, with no prepared dictionary or block cache,
-/// and the frame rebuilt from the stored payload.
+/// One reusable context per reader. A frame compressed with a shared
+/// dictionary decodes with that dictionary's prepared `DDict`; the frame is
+/// rebuilt from the stored payload into a reused buffer.
 #[derive(Default)]
 pub(super) struct Decompressor {
     zstd: Option<DCtx<'static>>,
