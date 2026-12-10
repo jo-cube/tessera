@@ -5,7 +5,9 @@
 //! level. Readers share immutable versions of these pages through the run
 //! directory, resolving versions by sequence rather than level number.
 //! Checkpoints preserve membership and level-0 flush tags. Scheduling cursors
-//! and size estimates restart on recovery. Level 0 is kept by its own owner,
+//! and size estimates restart on recovery, except that a multi-level store
+//! seeds its bottom merge ratio from the recovered bottom runs. Level 0 is
+//! kept by its own owner,
 //! [`Level0`]; named edits maintain physical backing counts per deeper level
 //! without whole-level walks.
 
@@ -376,6 +378,9 @@ impl Levels {
         for (level, _, run) in runs.iter().filter(|&&(level, _, _)| level > 0) {
             levels.deeper[level - 1].push(Arc::clone(run));
             levels.backings[level - 1].acquire(run);
+            if depth > 1 && *level == depth {
+                levels.record_merge(*level, run.run.logical_len(), bytes_of(run));
+            }
         }
         levels.level0 = Level0::recovered(
             runs.iter()
@@ -848,9 +853,10 @@ impl Levels {
             .map_or(target, |scaled| (scaled as usize).clamp(1, target))
     }
 
-    /// Level 1's least target: [`BASE_SEGMENTS`] of its full runs.
+    /// Level 1's least target: [`BASE_SEGMENTS`] full runs at the bottom
+    /// level's compression ratio.
     fn base(&self, fit: &Fit, cutoff: Option<u64>) -> usize {
-        BASE_SEGMENTS.saturating_mul(self.level_segment(1, fit, cutoff))
+        BASE_SEGMENTS.saturating_mul(self.level_segment(self.depth(), fit, cutoff))
     }
 
     fn target(&self, level: usize, base: usize) -> usize {
@@ -1601,6 +1607,81 @@ mod generation_tests {
             Plan::Merge { dests, .. } => assert!(dests.is_empty()),
             other => panic!("expected Merge with no dests, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn level_one_floor_tracks_bottom_ratio_across_sparse_upper_merges_and_recovery() {
+        // Compressible bottom runs (~16x) vs poorly-compressed level-1 runs (~1x).
+        let make = |id: u128, start: u32, count: u32, payload: &[u8], codec: Codec| -> SharedRun {
+            let mut builder = RunBuilder::new(codec);
+            for i in start..start + count {
+                let mut val = payload.to_vec();
+                val[..4].copy_from_slice(&i.to_be_bytes());
+                builder
+                    .add(&i.to_be_bytes(), 0, Value::Bytes(&val))
+                    .unwrap();
+            }
+            let r = builder.finish();
+            Arc::new(Published {
+                id,
+                largest_block: r.largest_block(),
+                run: r,
+                checkpoint_crc: OnceLock::new(),
+            })
+        };
+        let zstd = Codec::Zstd;
+        let repeated = vec![b'a'; 256];
+        let mut dense = Vec::new();
+        for g in 0..50u32 {
+            dense.push(make(g as u128 + 1, g * 400, 400, &repeated, zstd));
+        }
+        // Incompressible level-1 run (Codec::None) holding ~18% of bottom bytes.
+        let bottom_bytes: usize = dense.iter().map(bytes_of).sum();
+        let mut upper = Vec::new();
+        let mut upper_bytes = 0usize;
+        let mut id = 100u128;
+        let mut start = 0u32;
+        while upper_bytes * 100 < bottom_bytes * 18 {
+            let r = make(id, start, 64, &repeated, Codec::None);
+            upper_bytes += bytes_of(&r);
+            upper.push(r);
+            id += 1;
+            start += 100;
+        }
+        let target_run_len = 32 << 10;
+        let fit = CompactionPolicy::default().fit(target_run_len, 20);
+
+        // Recovered depth-2 store, followed by a poorly-compressed flush and
+        // poorly-compressed level-1 merges.
+        let mut recovered: Vec<(usize, u64, SharedRun)> = upper
+            .iter()
+            .map(|r| (1, 0, Arc::clone(r)))
+            .chain(dense.iter().map(|r| (2, 0, Arc::clone(r))))
+            .collect();
+        let mut levels = Levels::recovered(&recovered, 2, 10);
+        let flush_run = make(999, 0, 64, &repeated, Codec::None);
+        levels.push_flush(&[Arc::clone(&flush_run)], flush_run.run.logical_len());
+        levels.commit_flush_bytes(None);
+        levels.record_merge(1, target_run_len * 4, target_run_len * 4);
+
+        let base = levels.base(&fit, None);
+        let target = levels.target(1, base);
+        assert!(
+            target * 100 <= bottom_bytes * 12,
+            "level-1 target {target} exceeds 12% of bottom {bottom_bytes} (base={base})"
+        );
+        assert!(
+            levels.due_deeper(base).is_some_and(|(lvl, _, _)| lvl == 1),
+            "level 1 ({upper_bytes} B, >15% of bottom {bottom_bytes} B) should be due (target={target}, base={base})"
+        );
+
+        // Growth to depth 3 is not delayed by level 1's poor compression.
+        for g in 50..500u32 {
+            recovered.push((2, 0, make(g as u128 + 1000, g * 400, 400, &repeated, zstd)));
+        }
+        let mut large = Levels::recovered(&recovered, 2, 10);
+        large.record_merge(1, target_run_len * 4, target_run_len * 4);
+        assert_eq!(large.insert_levels(&fit, None), 1, "should add depth 3");
     }
 }
 
