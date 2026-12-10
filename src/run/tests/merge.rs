@@ -1,4 +1,6 @@
-//! Merged iteration over several runs.
+//! Merged iteration over several runs: copies in input order, the blocks a
+//! merge loads, damage and workspaces. Merges of generated runs are the
+//! model's, in `model.rs`.
 //!
 //! The expected stream is a sorted reference model built only from the input
 //! records: internal order, then input position for identical internal keys.

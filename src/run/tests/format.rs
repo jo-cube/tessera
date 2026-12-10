@@ -1,10 +1,11 @@
-//! Executable specification of the run format and its readers.
+//! The run format: its documented bytes, block layout, builder refusals,
+//! workspaces, and how damage is found. Reads over generated runs of every
+//! encoding are the model's, in `model.rs`.
 //!
-//! Logical behavior is checked once per codec by looping over `CODECS`. Every
-//! loop that retains data has an explicit bound, so a broken reader fails an
-//! assertion instead of exhausting memory. Bytes are assembled by hand, using
-//! the codec libraries directly, where a test must not depend on the crate's
-//! own encoder or decoder.
+//! Every loop that retains data has an explicit bound, so a broken reader
+//! fails an assertion instead of exhausting memory. Bytes are assembled by
+//! hand, using the codec libraries directly, where a test must not depend on
+//! the crate's own encoder or decoder.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

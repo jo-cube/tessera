@@ -1,8 +1,10 @@
-//! Seeking and prefix-bounded iteration over runs.
+//! Seeking over runs: the blocks a cursor loads, and how a damaged frame
+//! fails a seek until a later one succeeds. Seek results over generated runs
+//! are the model's, in `model.rs`.
 //!
-//! Each behavior is checked once per codec. Every collecting loop has an
-//! explicit bound, so a cursor that stops advancing fails an assertion instead
-//! of exhausting memory. Blocks are kept small so most operations cross them.
+//! Every collecting loop has an explicit bound, so a cursor that stops
+//! advancing fails an assertion instead of exhausting memory. Blocks are kept
+//! small so most operations cross them.
 
 use crate::block::{Record, Value};
 use crate::run::{
