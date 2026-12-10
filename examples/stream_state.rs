@@ -126,7 +126,7 @@ fn consume(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-stream-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    // Keys start with their stream partition (`p03/...`): route by it, so each
+    // Keys start with their stream partition (`p0/...`): route by it, so each
     // poll's batch and its window reads lock one memtable partition.
     let mut options = Options::default();
     options.partition_key = PartitionKey::Until(b'/');

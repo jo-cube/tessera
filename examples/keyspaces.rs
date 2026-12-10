@@ -2,9 +2,9 @@
 //! step by cross-keyspace batches, read through one consistent snapshot, then
 //! checkpointed and reopened.
 
-use tessera::{Engine, Keyspace, Options, WriteBatch};
+use tessera::{Engine, Keyspace, Options, PartitionKey, WriteBatch};
 
-/// Adds an order and its index entry in one atomic batch.
+/// Adds an order and its index entry in one atomic, partition-local batch.
 fn place(
     engine: &Engine,
     orders: &Keyspace,
@@ -13,14 +13,14 @@ fn place(
     customer: &str,
     total: u32,
 ) -> tessera::Result<()> {
-    let order = format!("order/{id:06}");
+    let key = format!("{customer}/order/{id:06}");
     let mut batch = WriteBatch::new();
     batch.put(
         orders,
-        order.as_bytes(),
+        key.as_bytes(),
         format!("{customer},{total}").as_bytes(),
     );
-    batch.put(by_customer, format!("{customer}/{order}").as_bytes(), b"");
+    batch.put(by_customer, key.as_bytes(), b"");
     engine.write(&batch)
 }
 
@@ -37,8 +37,7 @@ fn customer_total(
     let mut scan = index.prefix(by_customer, format!("{customer}/").as_bytes());
     let (mut count, mut total) = (0, 0);
     while let Some((key, _)) = scan.next()? {
-        let order = &key[customer.len() + 1..];
-        let value = values.get(orders, order)?.expect("indexed order exists");
+        let value = values.get(orders, key)?.expect("indexed order exists");
         let value = std::str::from_utf8(value).expect("UTF-8 order");
         total += value.rsplit(',').next().unwrap().parse::<u64>().unwrap();
         count += 1;
@@ -50,7 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-keyspaces-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let engine = Engine::open(&dir, Options::default())?;
+    // Route by customer prefix (`{customer}/...`) so per-customer batches and
+    // prefix scans touch one memtable partition and skip unrelated runs.
+    let mut options = Options::default();
+    options.partition_key = PartitionKey::Until(b'/');
+
+    let engine = Engine::open(&dir, options)?;
     let orders = engine.keyspace("orders")?;
     let by_customer = engine.keyspace("orders.by-customer")?;
     for id in 0..1000 {
@@ -74,7 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Moving an order to another customer touches both keyspaces at once.
     let mut batch = WriteBatch::new();
-    batch.put(&orders, b"order/000000", b"grace,0");
+    batch.delete(&orders, b"ada/order/000000");
+    batch.put(&orders, b"grace/order/000000", b"grace,0");
     batch.delete(&by_customer, b"ada/order/000000");
     batch.put(&by_customer, b"grace/order/000000", b"");
     engine.write(&batch)?;
@@ -82,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.checkpoint()?;
     engine.close()?;
 
-    let engine = Engine::open(&dir, Options::default())?;
+    let engine = Engine::open(&dir, options)?;
     assert_eq!(engine.keyspaces(), ["orders", "orders.by-customer"]);
     // After a reopen, look the keyspaces up rather than create them, so a
     // misspelt name fails instead of reading an empty keyspace.

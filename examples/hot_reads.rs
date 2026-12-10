@@ -15,6 +15,11 @@ fn key(i: u32) -> Vec<u8> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Both caches stay off by default here: continuous writes invalidate the
+    // record cache, and scattered keys gain little from the block cache. For
+    // read-heavy workloads, enable `record_cache_size` when hot read keys are
+    // cold for writes, or `block_cache_size` when threads read neighbouring
+    // keys.
     let engine = Engine::in_memory(Options::default())?;
     let items = engine.keyspace("items")?;
     let mut batch = WriteBatch::new();
