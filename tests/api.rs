@@ -686,3 +686,181 @@ fn background_compaction_runs_for_a_handle_and_stops_with_it() {
     drop(ks);
     engine.close().unwrap();
 }
+
+/// Converted to [`std::io::Error`], an error keeps the kind of an underlying
+/// I/O failure, maps every other kind to the closest I/O kind, and carries
+/// itself as the source.
+#[test]
+fn errors_convert_to_io_errors_of_the_closest_kind() {
+    use std::io;
+    let check = |error: crate::Error, expected: io::ErrorKind| {
+        let kind = error.kind();
+        let converted = io::Error::from(error);
+        assert_eq!(converted.kind(), expected, "{kind:?}");
+        let inner = converted.get_ref().unwrap();
+        assert_eq!(inner.downcast_ref::<crate::Error>().unwrap().kind(), kind);
+    };
+    let scratch = Scratch::new("io-errors");
+    std::fs::create_dir_all(&scratch.0).unwrap();
+    let file = scratch.0.join("file");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let failed = Engine::open(file.join("engine"), manual()).unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Io);
+    let underlying = std::error::Error::source(&failed)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .unwrap()
+        .kind();
+    check(failed, underlying);
+
+    let dir = scratch.0.join("engine");
+    let engine = Engine::open(&dir, manual()).unwrap();
+    check(
+        Engine::open(&dir, manual()).unwrap_err(),
+        io::ErrorKind::ResourceBusy,
+    );
+    let ks = engine.keyspace("data").unwrap();
+    check(
+        ks.put(&vec![0; MAX_KEY_LEN + 1], b"").unwrap_err(),
+        io::ErrorKind::InvalidInput,
+    );
+    let foreign = Engine::in_memory(manual())
+        .unwrap()
+        .keyspace("data")
+        .unwrap();
+    check(
+        engine.reader().get(&foreign, b"k").unwrap_err(),
+        io::ErrorKind::InvalidInput,
+    );
+    let zero_blocks = Options {
+        block_size: 0,
+        ..manual()
+    };
+    check(
+        Engine::in_memory(zero_blocks).unwrap_err(),
+        io::ErrorKind::InvalidInput,
+    );
+    engine.drop_keyspace("data").unwrap();
+    check(ks.put(b"k", b"v").unwrap_err(), io::ErrorKind::NotFound);
+    engine.clone().close().unwrap();
+    check(engine.checkpoint().unwrap_err(), io::ErrorKind::Other);
+}
+
+/// A custom rule names each key's partition key by its length: keys of one
+/// tenant share a partition and scan together, keys the rule does not fit
+/// hash whole, and a reopen under another rule reads everything.
+#[test]
+fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
+    /// The tenant before the first `/` of keys that start with `t`.
+    fn tenant(key: &[u8]) -> Option<usize> {
+        if key.first() != Some(&b't') {
+            return None;
+        }
+        key.iter().position(|&byte| byte == b'/')
+    }
+    let scratch = Scratch::new("custom-partition-key");
+    let options = Options {
+        partitions: Some(4),
+        partition_key: crate::PartitionKey::Custom(tenant),
+        ..manual()
+    };
+    let engine = Engine::open(&scratch.0, options).unwrap();
+    let ks = engine.keyspace("data").unwrap();
+    let mut model = Model::new();
+    for tenant in 0..8 {
+        for item in 0..20 {
+            let key = format!("t{tenant}/item{item:02}").into_bytes();
+            ks.put(&key, &key).unwrap();
+            model.insert(key.clone(), key);
+        }
+    }
+    for other in ["shared", "t-without-slash"] {
+        ks.put(other.as_bytes(), b"whole").unwrap();
+        model.insert(other.as_bytes().to_vec(), b"whole".to_vec());
+    }
+    for tenant in 0..8 {
+        let prefix = format!("t{tenant}/");
+        let partitions: std::collections::BTreeSet<usize> = model
+            .keys()
+            .filter(|key| key.starts_with(prefix.as_bytes()))
+            .map(|key| ks.partition_of(key))
+            .collect();
+        assert_eq!(partitions.len(), 1, "{prefix}");
+        let found = collect(engine.reader().prefix(&ks, prefix.as_bytes()));
+        assert_eq!(found, oracle_prefix(&model, prefix.as_bytes()));
+    }
+    let tenants: std::collections::BTreeSet<usize> = (0..8)
+        .map(|tenant| ks.partition_of(format!("t{tenant}/").as_bytes()))
+        .collect();
+    assert!(tenants.len() > 1, "every tenant in one partition");
+    engine.flush().unwrap();
+    assert_eq!(collect(engine.reader().range(&ks, ..)), model);
+    engine.checkpoint().unwrap();
+    engine.close().unwrap();
+
+    let engine = Engine::open(
+        &scratch.0,
+        Options {
+            partitions: Some(2),
+            ..manual()
+        },
+    )
+    .unwrap();
+    let ks = engine.keyspace("data").unwrap();
+    assert_eq!(collect(engine.reader().range(&ks, ..)), model);
+    assert_eq!(
+        collect(engine.reader().prefix(&ks, b"t3/")),
+        oracle_prefix(&model, b"t3/")
+    );
+}
+
+fn oracle_prefix(model: &Model, prefix: &[u8]) -> Model {
+    model
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Every block records how it is stored, so an engine reads runs built
+/// under any compression setting, and compaction merges them.
+#[test]
+fn an_engine_reads_runs_built_under_every_compression_setting() {
+    use crate::Compression::{Uncompressed, Zstd, ZstdFastDecode};
+    let scratch = Scratch::new("compression-settings");
+    let mut model = Model::new();
+    for (round, compression) in [ZstdFastDecode, Zstd, Uncompressed, ZstdFastDecode]
+        .into_iter()
+        .enumerate()
+    {
+        let options = Options {
+            compression,
+            block_size: 256,
+            ..manual()
+        };
+        let engine = Engine::open(&scratch.0, options).unwrap();
+        let ks = engine.keyspace("data").unwrap();
+        assert_eq!(
+            collect(engine.reader().range(&ks, ..)),
+            model,
+            "{compression:?}"
+        );
+        for i in 0..400u32 {
+            let key = format!("key{:05}", i * 7 % 1000).into_bytes();
+            let value = format!("{{\"round\":{round},\"item\":{i},\"note\":\"shared words\"}}");
+            ks.put(&key, value.as_bytes()).unwrap();
+            model.insert(key, value.into_bytes());
+        }
+        engine.flush().unwrap();
+        if round == 2 {
+            let mut workspace = crate::engine::MergeWorkspace::new();
+            while engine.compact(&mut workspace).unwrap().is_some() {}
+        }
+        assert_eq!(
+            collect(engine.reader().range(&ks, ..)),
+            model,
+            "{compression:?}"
+        );
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+    }
+}
