@@ -383,13 +383,10 @@ impl Core {
                 let local_fits = needed <= local_room;
                 let global_fits = needed <= global_room;
                 if local_fits && global_fits {
-                    let was_below = est < self.quiet_tail_min();
                     let start = self.alloc_seqs(batch.len() as u64);
                     let end = self.write_batch_into(p, &mut part, batch, start);
                     let after = self.note_active_charged(&mut part);
-                    if was_below && after >= self.quiet_tail_min() {
-                        self.arm_quiet_tail();
-                    }
+                    self.crossed_quiet_tail(est, after);
                     return (Ok(end), Some(part));
                 }
                 let seen = self.cohorts.current_epoch();
@@ -515,7 +512,6 @@ impl Core {
                 self.rotate_all(Some(seen), total_needed, local_full, timing);
                 continue;
             }
-            let was_below = est < self.quiet_tail_min();
             let start = self.alloc_seqs(batch.len() as u64);
             let mut seq = start;
             #[cfg(test)]
@@ -550,9 +546,7 @@ impl Core {
                 self.chunks.ingested_in(p, payload_bytes[idx]);
                 shared_writes::note(Scope::Partition, 1);
             }
-            if was_below && self.est_active_charged_multi(&guards) >= self.quiet_tail_min() {
-                self.arm_quiet_tail();
-            }
+            self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
             return Ok(seq - 1);
         }
     }

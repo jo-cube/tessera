@@ -1402,7 +1402,6 @@ impl Core {
         if est > local_charged && est.saturating_add(need) > self.memtable_budget {
             return Err((need, false, part.active.has_shared_storage()));
         }
-        let was_below = est < self.quiet_tail_min();
         let seq = match part.active.write_with(key, value, || self.alloc_seqs(1)) {
             Ok(seq) => seq,
             Err(TableError::BudgetExceeded { .. }) => {
@@ -1415,9 +1414,7 @@ impl Core {
         let after = self.note_active_charged(part);
         self.chunks.ingested_in(p, key.key.len() + val_len);
         shared_writes::note(Scope::Partition, 1);
-        if was_below && after >= self.quiet_tail_min() {
-            self.arm_quiet_tail();
-        }
+        self.crossed_quiet_tail(est, after);
         Ok(seq)
     }
 
@@ -1694,8 +1691,11 @@ impl Core {
         total >= self.quiet_tail_min()
     }
 
-    fn arm_quiet_tail(&self) {
-        if !self.cohorts.has_frozen()
+    fn crossed_quiet_tail(&self, before: usize, after: usize) {
+        let min = self.quiet_tail_min();
+        if before < min
+            && after >= min
+            && !self.cohorts.has_frozen()
             && let Some(signal) = &self.background
         {
             signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));

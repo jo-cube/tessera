@@ -847,7 +847,6 @@ impl Core {
         if total_ops == 0 {
             return (None, Some(part));
         }
-        let was_below = est < self.quiet_tail_min();
         let mut next_seq = self.alloc_seqs(total_ops);
         let leader =
             first.map(|req| Ok(self.write_preallocated(p, &mut part, req.as_op(), &mut next_seq)));
@@ -857,9 +856,7 @@ impl Core {
             guard.completed.push((entry.slot, Ok(end)));
         }
         let after = self.note_active_charged(&mut part);
-        if was_below && after >= self.quiet_tail_min() {
-            self.arm_quiet_tail();
-        }
+        self.crossed_quiet_tail(est, after);
         (leader, Some(part))
     }
 
