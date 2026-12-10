@@ -85,9 +85,10 @@ scripts/validate.sh exec 60 CMD  # run any command under the same limits
 `-C instrument-coverage` in a target directory of their own, runs them, and
 writes `DIR/coverage.txt` (default `target/coverage`): covered and total
 lines for each library file and directory, from the image's `llvm-profdata`
-and `llvm-cov`. Test code, `#[cfg(test)]` modules and `tests/`, is left out,
-so removing a test lowers a number only if a library line loses its last
-test.
+and `llvm-cov`, and `DIR/uncovered.txt`: each library line no test reached,
+as `path:line`, to compare two runs line by line. Test code, `#[cfg(test)]`
+modules and `tests/`, is left out, so removing a test lowers a number only if
+a library line loses its last test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
 written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which

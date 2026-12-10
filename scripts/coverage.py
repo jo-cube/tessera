@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the default tests with coverage and write a per-file line summary.
 
+Beside the summary, `uncovered.txt` lists each library line no test reached,
+as `path:line`, so two runs can be compared line by line.
+
 Test code is left out of the counts: files of `#[cfg(test)]` modules, inline
 `#[cfg(test)] mod` blocks and `tests/`. What remains is the library as it
 ships, so removing a test changes a number only if the library loses lines.
@@ -89,8 +92,10 @@ def tool(name):
 
 
 def summarise(lcov, root, excluded):
-    """Per-file (covered, total) line counts from lcov, test lines removed."""
+    """Per-file (covered, total) line counts from lcov, test lines removed,
+    and the library lines no test reached."""
     files = {}
+    missed = []
     path = None
     for line in lcov.splitlines():
         if line.startswith("SF:"):
@@ -108,7 +113,9 @@ def summarise(lcov, root, excluded):
                 continue
             covered, total = files.get(relative.as_posix(), (0, 0))
             files[relative.as_posix()] = (covered + (count > 0), total + 1)
-    return files
+            if count == 0:
+                missed.append((relative.as_posix(), number))
+    return files, missed
 
 
 def report(files):
@@ -154,7 +161,10 @@ def main():
     command += [part for path in sorted(set(objects)) for part in ("-object", path)]
     lcov = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True).stdout
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "coverage.txt").write_text(report(summarise(lcov, root, test_lines(root))))
+    files, missed = summarise(lcov, root, test_lines(root))
+    (args.out / "coverage.txt").write_text(report(files))
+    (args.out / "uncovered.txt").write_text(
+        "".join(f"{name}:{number}\n" for name, number in sorted(set(missed))))
     print(f"coverage written to {args.out / 'coverage.txt'}; tests exit={status}")
     return status
 
