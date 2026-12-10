@@ -27,7 +27,7 @@ const TOMBSTONE: u32 = 1 << 31;
 
 /// The shortest table file holding `records` records.
 pub(super) fn min_table_len(records: u64) -> u64 {
-    (HEADER_LEN + TRAILER_LEN) as u64 + records.saturating_mul(RECORD_LEN as u64)
+    ((HEADER_LEN + TRAILER_LEN) as u64).saturating_add(records.saturating_mul(RECORD_LEN as u64))
 }
 
 /// A table file as a manifest lists it.
