@@ -247,7 +247,8 @@ from sorted records with bounded raw buffering.
   encoding uses a private prepared compression context; normal encoding and
   all decoding share the immutable prepared tables. Training reserves
   `10 * sample_limit + largest_block + 2 MiB` workspace and is skipped when
-  this does not fit the admission budget.
+  this does not fit the admission budget; a refused admission leaves the
+  current observation window open rather than consuming it.
 - **Frames, index and filters.** A frame carries an 8-byte header: two
   layout bits and 30 decoded-length bits, then CRC-32. Zstd payloads store
   no header byte the frame header or index determines: the frame header is

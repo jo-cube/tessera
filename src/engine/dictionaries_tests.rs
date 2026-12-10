@@ -122,7 +122,7 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     // encoded.
     let due = {
         let state = context.state.lock().unwrap();
-        state.last_attempt + state.interval
+        state.last_attempt.unwrap() + state.interval
     };
     let schema = batch(&space, 200, false);
     while context.observation().raw < due {
@@ -182,7 +182,6 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
     std::thread::scope(|scope| {
         let task = scope.spawn(|| engine.core.train_dictionary().unwrap());
         ready.recv().unwrap();
-        assert!(context.state.lock().unwrap().training);
         engine.drop_keyspace("doomed").unwrap();
         let recreated = engine.keyspace("doomed").unwrap();
         recreated.put(b"key", b"new keyspace").unwrap();
@@ -190,7 +189,6 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
         assert!(task.join().unwrap());
         assert!(context_of(&engine, &recreated).active().is_none());
     });
-    assert!(!context.state.lock().unwrap().training);
     assert!(context.active().is_none());
 }
 
@@ -230,8 +228,7 @@ fn encodes_during_training_count_toward_the_next_window() {
     );
     {
         let state = context.state.lock().unwrap();
-        assert!(!state.training);
-        assert_eq!(state.last_attempt, claimed.raw);
+        assert_eq!(state.last_attempt, Some(claimed.raw));
         assert_eq!(
             (
                 state.previous.raw,
@@ -307,8 +304,71 @@ fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
     assert!(context.active().is_none());
     let state = context.state.lock().unwrap();
     assert!(
-        state.interval >= 2 * (state.last_attempt - first),
+        state.interval >= 2 * (state.last_attempt.unwrap() - first),
         "a kept choice waits twice as many bytes as its attempt did"
+    );
+}
+
+#[test]
+fn a_refused_training_admission_keeps_its_drift_window() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        ..manual()
+    })
+    .unwrap();
+    engine
+        .core
+        .dictionary_window_min
+        .store(1 << 20, Ordering::Relaxed);
+    let space = engine.ks();
+    let context = context_of(&engine, &space);
+    // First attempt on noise sets a high ratio baseline and a long retry interval.
+    fill(&engine, &space, 2, true);
+    assert!(engine.core.train_dictionary().unwrap());
+    assert!(context.active().is_none());
+    let first = context.state.lock().unwrap().last_attempt.unwrap();
+    let wait = context.state.lock().unwrap().interval;
+    let target = (engine.core.read_shared().keyspaces[&space.id()].run_bytes
+        / crate::run::DICTIONARY_MULTIPLE)
+        .clamp(crate::run::MIN_DICTIONARY, crate::run::MAX_DICTIONARY);
+    let window = (1 << 20).max(super::WINDOW_MULTIPLE * target as u64);
+    assert!(wait > window, "interval must exceed one observation window");
+
+    // Encode one observation window of highly compressible data: ratio drops
+    // past the 20% change threshold while the retry interval has not elapsed.
+    grow(&engine, &space, window + (1 << 20));
+    let observed = context.observation().raw;
+    let target_after = (engine.core.read_shared().keyspaces[&space.id()].run_bytes
+        / crate::run::DICTIONARY_MULTIPLE)
+        .clamp(crate::run::MIN_DICTIONARY, crate::run::MAX_DICTIONARY);
+    let window_after = (1 << 20).max(super::WINDOW_MULTIPLE * target_after as u64);
+    assert!(
+        observed - first >= window_after && observed - first < wait,
+        "attempt must be triggered by ratio change, not interval expiry"
+    );
+
+    // Hold a build at the memory ceiling so training admission is refused.
+    let held = engine
+        .core
+        .resources
+        .try_admit_build(crate::ledger::BuildClass::Piece, 64 << 20)
+        .expect("piece build admitted");
+    let before_refusal = context.state.lock().unwrap().previous.raw;
+    assert!(
+        engine.core.claim_training().is_none(),
+        "training must be refused while the build bound is occupied"
+    );
+    assert_eq!(
+        context.state.lock().unwrap().previous.raw,
+        before_refusal,
+        "a refused admission must not advance the observation window"
+    );
+    drop(held);
+
+    // Once admission opens, the same observation window still triggers training.
+    assert!(
+        engine.core.claim_training().is_some(),
+        "a refused admission must not consume the window that showed drift"
     );
 }
 

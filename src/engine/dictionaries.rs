@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::run::{
-    DictionaryContext, MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_MULTIPLE,
-    SharedDictionary,
+    DictionaryBaseline, DictionaryContext, MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED,
+    SAMPLE_MULTIPLE, SharedDictionary,
 };
 
 pub(super) const WINDOW_MIN: u64 = 32 << 20;
@@ -24,8 +24,7 @@ const HELD_OUT_EVERY: usize = 10;
 const TRAINER_WORKSPACE: usize = 13 << 20;
 
 /// A claimed attempt: one keyspace's runs to sample, owned so that a builder
-/// thread can run it. Dropping it, run or not, ends the keyspace's claim and
-/// releases its build admission.
+/// thread can run it. Dropping it, run or not, releases its build admission.
 pub(super) struct Training {
     context: Arc<DictionaryContext>,
     live: Arc<AtomicBool>,
@@ -36,16 +35,6 @@ pub(super) struct Training {
     held: u64,
     waited: u64,
     _charge: resources::BuildCharge,
-}
-
-impl Drop for Training {
-    fn drop(&mut self) {
-        self.context
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .training = false;
-    }
 }
 
 impl Core {
@@ -89,13 +78,16 @@ impl Core {
             #[cfg(not(test))]
             let window_min = WINDOW_MIN;
             let window = window_min.max(WINDOW_MULTIPLE * target as u64);
-            if state.training
-                || state.attempted && observed.raw.saturating_sub(state.last_attempt) < window
-            {
-                continue;
-            }
-            let encoded = observed.raw.saturating_sub(state.last_attempt);
-            let due = !state.attempted || encoded >= state.interval;
+            let (encoded, due) = match state.last_attempt {
+                Some(last) => {
+                    let encoded = observed.raw.saturating_sub(last);
+                    if encoded < window {
+                        continue;
+                    }
+                    (encoded, encoded >= state.interval)
+                }
+                None => (observed.raw, true),
+            };
             let raw = observed.raw.saturating_sub(state.previous.raw);
             let stored = observed.stored.saturating_sub(state.previous.stored);
             let probe = observed.probe.saturating_sub(state.previous.probe);
@@ -106,31 +98,35 @@ impl Core {
             let gain = 1.0 - current as f64 / probe.max(1) as f64;
             let drift = raw >= window
                 && probe != 0
-                && ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
-                && gain < state.base_gain * (1.0 - GAIN_LOSS);
+                && state.baseline.is_some_and(|base| {
+                    ratio > base.ratio * (1.0 + DRIFT_LOSS) && gain < base.gain * (1.0 - GAIN_LOSS)
+                });
             let changed = state.active.is_none()
                 && raw >= window
-                && state.base_ratio > 0.0
-                && (ratio > state.base_ratio * (1.0 + DRIFT_LOSS)
-                    || ratio < state.base_ratio * (1.0 - DRIFT_LOSS));
-            if raw >= window {
-                if state.base_ratio == 0.0 {
-                    state.base_ratio = ratio;
-                    state.base_gain = gain;
-                }
-                state.previous = observed;
-            }
+                && state.baseline.is_some_and(|base| {
+                    ratio > base.ratio * (1.0 + DRIFT_LOSS)
+                        || ratio < base.ratio * (1.0 - DRIFT_LOSS)
+                });
             if !due && !drift && !changed {
+                if raw >= window {
+                    state
+                        .baseline
+                        .get_or_insert(DictionaryBaseline { ratio, gain });
+                    state.previous = observed;
+                }
                 continue;
             }
             let charge = self
                 .resources
                 .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
-            state.training = true;
-            state.attempted = true;
+            if raw >= window {
+                state
+                    .baseline
+                    .get_or_insert(DictionaryBaseline { ratio, gain });
+            }
             // Keep the baseline at claim time so encodes completed during
             // training count toward the next observation and retry window.
-            state.last_attempt = observed.raw;
+            state.last_attempt = Some(observed.raw);
             state.previous = observed;
             let mut runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
             let held = runs.iter().map(|r| r.run.raw_block_bytes()).sum();
@@ -297,16 +293,22 @@ impl Core {
                 .fetch_add(1, Ordering::Relaxed);
             state.interval = job.held.max(floor);
             state.active = candidate;
-            state.base_ratio = new.unwrap() / raw.max(1) as f64;
-            state.base_gain = 1.0 - new.unwrap() / none.max(1.0);
+            state.baseline = Some(DictionaryBaseline {
+                ratio: new.unwrap() / raw.max(1) as f64,
+                gain: 1.0 - new.unwrap() / none.max(1.0),
+            });
         } else if none < old * (1.0 - ADOPTION_GAIN) {
             state.interval = job.held.max(floor);
             state.active = None;
-            state.base_ratio = none / raw.max(1) as f64;
-            state.base_gain = 0.0;
+            state.baseline = Some(DictionaryBaseline {
+                ratio: none / raw.max(1) as f64,
+                gain: 0.0,
+            });
         } else if state.active.is_none() {
-            state.base_ratio = none / raw.max(1) as f64;
-            state.base_gain = 0.0;
+            state.baseline = Some(DictionaryBaseline {
+                ratio: none / raw.max(1) as f64,
+                gain: 0.0,
+            });
         }
         Ok(())
     }

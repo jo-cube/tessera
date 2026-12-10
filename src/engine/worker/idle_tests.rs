@@ -644,14 +644,17 @@ fn every_step_claims_dictionary_training_however_busy_level_0_is() {
     let signal = Arc::new(Signal::new());
     let stop = Arc::clone(&signal);
     *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |_| stop.stop()));
-    let mut training = None;
+    let mut training = Attempt::None;
     pass(&engine.core, &signal, None, &mut training).unwrap();
     assert_eq!(signal.status().compactions, 1);
-    let attempt = training.expect("the step claims training");
+    assert!(
+        matches!(training, Attempt::Running(_)),
+        "the step claims training"
+    );
     let level0 = started.recv_timeout(TEST_TIMEOUT).unwrap();
     assert!(level0 >= 2, "level 0 was busy when training ran: {level0}");
     release.send(()).unwrap();
-    attempt.next().unwrap().unwrap();
+    training.join().unwrap();
     let context = engine.core.read_shared().keyspaces[&data.id()]
         .dictionaries
         .clone();
@@ -700,14 +703,14 @@ fn flushes_and_compactions_go_on_while_training_runs() {
         wait_for(signal, |progress| progress.status.compactions > before);
     }
     assert!(signal.status().compactions >= compactions + 2);
-    assert!(signal.lock().training, "the attempt is still held");
-
-    // What the attempt adopts is in place once it ends.
-    release.send(()).unwrap();
-    wait_for(signal, |progress| !progress.training);
     let context = engine.core.read_shared().keyspaces[&data.id()]
         .dictionaries
         .clone();
+    assert!(context.active().is_none(), "the attempt is still held");
+
+    // What the attempt adopts is in place once it ends.
+    release.send(()).unwrap();
+    wait_for(signal, |_| context.active().is_some());
     assert!(context.active().is_some());
     engine.close().unwrap();
 }
@@ -724,12 +727,12 @@ fn a_pass_with_nothing_due_does_not_wait_for_training() {
     // No step would encode with what the attempt adopts, so waiters return
     // while it is held.
     wait_pass(&engine);
-    assert!(signal.lock().training, "the attempt is still held");
-    release.send(()).unwrap();
-    wait_for(signal, |progress| !progress.training);
     let context = engine.core.read_shared().keyspaces[&data.id()]
         .dictionaries
         .clone();
+    assert!(context.active().is_none(), "the attempt is still held");
+    release.send(()).unwrap();
+    wait_for(signal, |_| context.active().is_some());
     assert!(context.active().is_some());
     engine.close().unwrap();
 }

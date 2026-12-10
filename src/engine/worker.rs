@@ -109,8 +109,6 @@ struct Progress {
     status: BackgroundStatus,
     quiet: Option<(Instant, WriteActivity)>,
     quiet_pending: Option<WriteActivity>,
-    /// Whether a dictionary training attempt is on the builder pool.
-    training: bool,
     /// Relief rounds asked for by writers at the memory ceiling.
     pressed: u64,
     /// The value of `pressed` when the latest finished relief started, and
@@ -339,12 +337,16 @@ impl Signal {
     /// Waits until the training attempt in flight ends, returning `true`, or
     /// until `enough` holds or the worker is told to stop. Every publication
     /// wakes the wait to ask `enough` again.
-    fn await_training(&self, enough: impl Fn(&Progress) -> bool) -> bool {
+    fn await_training(
+        &self,
+        batch: &Batch<'_, Result<(), CompactionError>>,
+        enough: impl Fn(&Progress) -> bool,
+    ) -> bool {
         let mut progress = self.lock();
-        while progress.training && !progress.stop && !enough(&progress) {
+        while !batch.is_done() && !progress.stop && !enough(&progress) {
             progress = self.wait_on(progress);
         }
-        !progress.training
+        batch.is_done()
     }
 
     fn lock(&self) -> MutexGuard<'_, Progress> {
@@ -427,7 +429,7 @@ fn run(core: &Arc<Core>) {
             progress.arm_quiet(activity);
         }
     }
-    let mut training = None;
+    let mut training = Attempt::None;
     while let Some(quiet) = signal.start_pass() {
         let failure = pass(core, signal, quiet, &mut training).err();
         signal.lock().quiet_pending = None;
@@ -466,7 +468,7 @@ fn pass<'a>(
     core: &'a Arc<Core>,
     signal: &Arc<Signal>,
     mut quiet: Option<WriteActivity>,
-    training: &mut Option<Training<'a>>,
+    training: &mut Attempt<'a>,
 ) -> Result<(), CompactionError> {
     #[cfg(test)]
     tests::fault_point(core);
@@ -494,9 +496,7 @@ fn pass<'a>(
         if pressing {
             // Its own training attempt ends first, so that relief never
             // waits for a build that only this thread would run.
-            if let Some(batch) = training.take() {
-                batch.next().transpose()?;
-            }
+            training.join()?;
             #[cfg(test)]
             tests::before_relief(core);
             let (round, any_table) = signal.take_pressure();
@@ -511,7 +511,7 @@ fn pass<'a>(
         // Keep no uncharged decode buffers or native contexts while idle.
         let mut workspace = MergeWorkspace::new();
         let result = core.compact_before(options, &mut workspace, quiet, || {
-            finish_training(core, signal, options, training).map(drop)
+            training.finish(core, signal, options).map(drop)
         });
         drop(workspace);
         // Writers stop at the level-0 stop until a step publishes, so a
@@ -519,8 +519,8 @@ fn pass<'a>(
         // waits for, however busy level 0 is. With nothing due, the pass
         // ends without waiting for the attempt it claims: only a later step
         // would encode with what it adopts.
-        if collect_training(signal, training)? {
-            *training = start_training(core, signal);
+        if training.collect()? {
+            training.start(core, signal);
         }
         let Some(report) = result? else {
             break;
@@ -531,76 +531,81 @@ fn pass<'a>(
     Ok(())
 }
 
-/// Takes the result of the attempt in flight if it has ended. Returns
-/// whether no attempt is left in flight.
-fn collect_training(
-    signal: &Signal,
-    training: &mut Option<Training<'_>>,
-) -> Result<bool, CompactionError> {
-    if training.is_some() && !signal.lock().training {
-        let batch = training.take().expect("an attempt in flight");
-        batch.next().transpose()?;
-    }
-    Ok(training.is_none())
-}
-
-/// Waits for the attempt in flight, if any, before a step that builds runs,
-/// so that the step encodes with what it adopts, unless waiting would hold up
-/// writers: level 0 at the compaction trigger, well before the stop, or a
-/// writer asking for relief. Returns whether no attempt is left in flight.
-fn finish_training(
-    core: &Core,
-    signal: &Signal,
-    options: CompactionPolicy,
-    training: &mut Option<Training<'_>>,
-) -> Result<bool, CompactionError> {
-    let Some(batch) = training.as_ref() else {
-        return Ok(true);
-    };
-    let trigger = options.max_overlap.min(core.level0_stop());
-    let urgent = |progress: &Progress| {
-        core.gates.level0_flushes.load(Ordering::Acquire) >= trigger || progress.pressing()
-    };
-    if !signal.await_training(urgent) {
-        return Ok(false);
-    }
-    let trained = batch.next();
-    *training = None;
-    trained.transpose().map(|_| true)
-}
-
 /// A dictionary training attempt on the builder pool; one at a time.
-type Training<'a> = Batch<'a, Result<(), CompactionError>>;
-
-/// Claims the next eligible keyspace's dictionary training and hands it to
-/// the builder pool in the compaction queue: flush tasks go first, and
-/// compaction tasks submitted later wait behind it. A coordinator builds its
-/// own tasks when no thread is free, so no job waits for it; the worker waits
-/// for it only while that holds up no writer (see [`finish_training`]).
-fn start_training<'a>(core: &'a Arc<Core>, signal: &Arc<Signal>) -> Option<Training<'a>> {
-    #[cfg(test)]
-    if core.manual_training.load(Ordering::Relaxed) {
-        return None;
-    }
-    let job = core.claim_training()?;
-    signal.lock().training = true;
-    let attempt = Attempt(Arc::clone(signal));
-    let trainer = Arc::clone(core);
-    let batch = Batch::new(&core.builders, Priority::Compaction);
-    batch.submit(move || {
-        let _attempt = attempt;
-        trainer.train(job)
-    });
-    Some(batch)
+enum Attempt<'a> {
+    None,
+    Running(Batch<'a, Result<(), CompactionError>>),
 }
 
-/// Wakes the worker when an attempt ends: trained, panicked or discarded.
-struct Attempt(Arc<Signal>);
+impl<'a> Attempt<'a> {
+    /// Takes the result of the attempt in flight if it has ended. Returns
+    /// whether no attempt is left in flight.
+    fn collect(&mut self) -> Result<bool, CompactionError> {
+        if let Self::Running(batch) = self {
+            if !batch.is_done() {
+                return Ok(false);
+            }
+            self.join()?;
+        }
+        Ok(true)
+    }
 
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        self.0.lock().training = false;
-        self.0.changed.notify_all();
+    /// Waits for the attempt in flight, if any, to finish and takes its result.
+    fn join(&mut self) -> Result<(), CompactionError> {
+        if let Self::Running(batch) = std::mem::replace(self, Self::None) {
+            batch.next().transpose()?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the attempt in flight, if any, before a step that builds runs,
+    /// so that the step encodes with what it adopts, unless waiting would hold
+    /// up writers: level 0 at the compaction trigger, well before the stop, or
+    /// a writer asking for relief. Returns whether no attempt is left in flight.
+    fn finish(
+        &mut self,
+        core: &Core,
+        signal: &Signal,
+        options: CompactionPolicy,
+    ) -> Result<bool, CompactionError> {
+        let Self::Running(batch) = self else {
+            return Ok(true);
+        };
+        let trigger = options.max_overlap.min(core.level0_stop());
+        let urgent = |progress: &Progress| {
+            core.gates.level0_flushes.load(Ordering::Acquire) >= trigger || progress.pressing()
+        };
+        if !signal.await_training(batch, urgent) {
+            return Ok(false);
+        }
+        self.join()?;
+        Ok(true)
+    }
+
+    /// Claims the next eligible keyspace's dictionary training and hands it to
+    /// the builder pool in the compaction queue: flush tasks go first, and
+    /// compaction tasks submitted later wait behind it. A coordinator builds its
+    /// own tasks when no thread is free, so no job waits for it; the worker
+    /// waits for it only while that holds up no writer (see [`Self::finish`]).
+    fn start(&mut self, core: &'a Arc<Core>, signal: &Arc<Signal>) {
+        #[cfg(test)]
+        if core.manual_training.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(job) = core.claim_training() else {
+            return;
+        };
+        let trainer = Arc::clone(core);
+        let wake = Arc::clone(signal);
+        let batch = Batch::new(&core.builders, Priority::Compaction);
+        batch.submit_notifying(
+            move || trainer.train(job),
+            move || {
+                let _progress = wake.lock();
+                wake.changed.notify_all();
+            },
+        );
+        *self = Self::Running(batch);
     }
 }
 

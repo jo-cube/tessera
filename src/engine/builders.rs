@@ -191,6 +191,14 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
     }
 
     pub(super) fn submit(&self, task: impl FnOnce() -> T + Send + 'static) {
+        self.submit_notifying(task, || {});
+    }
+
+    pub(super) fn submit_notifying(
+        &self,
+        task: impl FnOnce() -> T + Send + 'static,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
         lock(&self.shared).unstarted.push_back(Box::new(task));
         let shared = Arc::clone(&self.shared);
         let ticket = Box::new(move || {
@@ -206,6 +214,7 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             state.done.push_back(result);
             drop(state);
             shared.1.notify_all();
+            notify();
         });
         let mut queues = self.pool.lock();
         if !queues.stopped {
@@ -213,6 +222,12 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             drop(queues);
             self.pool.wake.notify_one();
         }
+    }
+
+    /// Whether every submitted task has finished, without blocking.
+    pub(super) fn is_done(&self) -> bool {
+        let state = lock(&self.shared);
+        state.unstarted.is_empty() && state.running == 0
     }
 
     /// The next finished result, in completion order, or `None` once every
