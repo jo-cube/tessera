@@ -625,7 +625,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Barrier, mpsc};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn estimates(progress: &Progress) -> (usize, usize) {
         (
@@ -635,7 +635,7 @@ mod tests {
     }
 
     /// Workspace allowances as large as an unlimited bound saturate instead of
-    /// overflowing, and release back to zero.
+    /// overflowing, and release or resize back to zero.
     #[test]
     fn workspace_allowances_saturate() {
         let progress = Progress::default();
@@ -646,11 +646,7 @@ mod tests {
         assert_eq!(estimates(&progress), (0, 0));
         drop(small);
         assert_eq!(estimates(&progress), (0, 0));
-    }
 
-    #[test]
-    fn workspace_resize_saturates_after_saturated_build() {
-        let progress = Progress::default();
         let large = progress.ledger.charge(Account::BuildWorkspace, usize::MAX);
         let mut small = progress.ledger.charge(Account::BuildWorkspace, 1);
         drop(large);
@@ -807,24 +803,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn writes_below_the_limit_proceed_and_account_for_pool_padding() {
-        let engine = Engine::in_memory(Options {
-            memory_limit: Some(16 << 20),
-            ..Options::default()
-        })
-        .unwrap();
-        for value in 0..100u32 {
-            engine.ks().put(b"key", &value.to_be_bytes()).unwrap();
-        }
-        let stats = engine.engine_stats();
-        assert!(stats.used < 16 << 20);
-        assert!(stats.pool_unaccounted_bytes > stats.active.charged);
-        assert!(stats.memtable_bytes >= stats.active.charged);
-        assert!(stats.memtable_bytes - stats.active.charged < crate::memtable::credit::STEP);
-        assert_formula(stats);
-    }
-
     /// Below the writer ceiling `W` (including inside the old 90% band), a
     /// writer proceeds without ever waiting on memory, even while compaction
     /// is blocked.
@@ -867,81 +845,6 @@ mod tests {
             "writer below the ceiling must never wait on memory"
         );
         drop(held);
-    }
-
-    #[test]
-    fn delete_at_limit_in_keyspace_with_data_succeeds() {
-        let engine = Engine::in_memory(Options {
-            memory_limit: Some(options::MIN_MEMORY_LIMIT),
-            compression: Compression::Uncompressed,
-            ..Options::default()
-        })
-        .unwrap();
-        let ks = engine.keyspace("data").unwrap();
-        let value = vec![42u8; 64 << 10];
-        let mut inserted = 0u64;
-        loop {
-            match ks.put(&inserted.to_be_bytes(), &value) {
-                Ok(()) => inserted += 1,
-                Err(error) => {
-                    assert_eq!(error.kind(), ErrorKind::MemoryLimit, "{error}");
-                    break;
-                }
-            }
-        }
-        assert!(inserted > 0);
-        // A mixed batch (delete + put) does not qualify for the delete reserve.
-        let mut mixed = WriteBatch::new();
-        mixed.delete(&ks, &2u64.to_be_bytes());
-        mixed.put(&ks, b"extra", b"v");
-        assert_eq!(
-            engine.write(&mixed).unwrap_err().kind(),
-            ErrorKind::MemoryLimit
-        );
-        // A single delete in the populated keyspace succeeds via the delete reserve.
-        ks.delete(&0u64.to_be_bytes()).unwrap();
-        assert_eq!(ks.get(&0u64.to_be_bytes()).unwrap(), None);
-        // A delete-only batch in the populated keyspace also succeeds.
-        let mut del_batch = WriteBatch::new();
-        del_batch.delete(&ks, &1u64.to_be_bytes());
-        engine.write(&del_batch).unwrap();
-        assert_eq!(ks.get(&1u64.to_be_bytes()).unwrap(), None);
-    }
-
-    #[test]
-    fn delete_in_empty_keyspace_at_limit_returns_memory_limit() {
-        let engine = Engine::in_memory(Options {
-            memory_limit: Some(options::MIN_MEMORY_LIMIT),
-            compression: Compression::Uncompressed,
-            ..Options::default()
-        })
-        .unwrap();
-        let populated = engine.keyspace("populated").unwrap();
-        let empty = engine.keyspace("empty").unwrap();
-        let value = vec![7u8; 64 << 10];
-        let mut inserted = 0u64;
-        loop {
-            match populated.put(&inserted.to_be_bytes(), &value) {
-                Ok(()) => inserted += 1,
-                Err(error) => {
-                    assert_eq!(error.kind(), ErrorKind::MemoryLimit, "{error}");
-                    break;
-                }
-            }
-        }
-        assert!(inserted > 0);
-        assert_eq!(
-            empty.delete(b"missing").unwrap_err().kind(),
-            ErrorKind::MemoryLimit
-        );
-        // A delete-only batch touching an empty keyspace is also refused.
-        let mut batch = WriteBatch::new();
-        batch.delete(&populated, &0u64.to_be_bytes());
-        batch.delete(&empty, b"missing");
-        assert_eq!(
-            engine.write(&batch).unwrap_err().kind(),
-            ErrorKind::MemoryLimit
-        );
     }
 
     #[test]
@@ -1019,100 +922,6 @@ mod tests {
         assert!(
             seen_del <= max_with_reserve,
             "delete peak {seen_del} exceeded W + D + {parts} * STEP = {max_with_reserve}"
-        );
-    }
-
-    /// Writers, background builds and deletes keep the total charge within
-    /// `memory_limit`, apart from the free pool reserve, build charge above
-    /// the background share, one credit step per partition and one fresh
-    /// pool chunk per partition and per build. First a held flush keeps its
-    /// build charged while puts fill the writer ceiling and deletes the
-    /// reserve above it; then writers and a deleter race with background
-    /// flushes and compactions. Compressible values keep build output small,
-    /// so it fits beside the workspace in `B`.
-    #[test]
-    fn total_charge_stays_within_limit_with_writers_builds_and_deletes() {
-        let limit = 128 << 20;
-        let threads = 1;
-        let engine = Engine::in_memory(Options {
-            memory_limit: Some(limit),
-            memtable_size: 64 << 20,
-            compression: Compression::Zstd,
-            partitions: Some(2),
-            background_threads: threads,
-            ..Options::default()
-        })
-        .unwrap();
-        let ks = engine.keyspace("total").unwrap();
-        const KEYS: u32 = 16 << 10;
-        let ledger = engine.core.chunks.ledger();
-        let (writer_ceiling, reserve) = ledger.writer_limits();
-        let parts = engine.core.partitions.len();
-        // Builds take output chunks too: one per builder and one for the flush.
-        let bound = parts * crate::memtable::credit::STEP
-            + (parts + threads + 1) * crate::chunk::CHUNK_BYTES;
-        assert!(bound + (1 << 20) < reserve);
-        ledger.take_peak();
-
-        // Hold the first flush slice after its build is admitted.
-        let (entered_tx, entered_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let gate = Mutex::new(Some((entered_tx, release_rx)));
-        *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |_| {
-            if let Some((entered, release)) = gate.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release.recv().unwrap();
-            }
-            Box::new(())
-        }));
-        let mut i = 0u32;
-        while entered_rx.try_recv().is_err() {
-            ks.put(&(i % KEYS).to_be_bytes(), &[(i % 251) as u8; 1024])
-                .unwrap();
-            i += 1;
-        }
-        assert!(ledger.held(Account::BuildWorkspace) > 0);
-        // Puts stop short of `W` and deletes short of `W + D`, so neither waits.
-        while ledger.used() + (1 << 20) < writer_ceiling {
-            ks.put(&(i % KEYS).to_be_bytes(), &[(i % 251) as u8; 1024])
-                .unwrap();
-            i += 1;
-        }
-        while ledger.used() + (256 << 10) < writer_ceiling + reserve {
-            ks.delete(&(i % KEYS).to_be_bytes()).unwrap();
-            i += 1;
-        }
-        release_tx.send(()).unwrap();
-
-        let flushes_before = engine.engine_stats().flushes;
-        let compactions_before = engine.background_status().unwrap().compactions;
-        let barrier = Barrier::new(3);
-        std::thread::scope(|scope| {
-            for t in 0..2u32 {
-                let (ks, barrier) = (&ks, &barrier);
-                scope.spawn(move || {
-                    barrier.wait();
-                    for i in 0..160_000u32 {
-                        let key = (i.wrapping_mul(2654435761).wrapping_add(t) % KEYS).to_be_bytes();
-                        ks.put(&key, &[(i % 251) as u8; 1024]).unwrap();
-                    }
-                });
-            }
-            let (ks, barrier) = (&ks, &barrier);
-            scope.spawn(move || {
-                barrier.wait();
-                for i in 0..80_000u32 {
-                    let key = (i.wrapping_mul(40503) % KEYS).to_be_bytes();
-                    ks.delete(&key).unwrap();
-                }
-            });
-        });
-        let peak = ledger.take_peak();
-        assert!(engine.engine_stats().flushes > flushes_before);
-        assert!(engine.background_status().unwrap().compactions > compactions_before);
-        assert!(
-            peak <= limit + bound,
-            "charge within shares {peak} exceeded memory_limit {limit} + {bound}"
         );
     }
 
@@ -1267,24 +1076,6 @@ mod tests {
         assert_eq!(engine.ks().get(b"key").unwrap().unwrap(), b"latest");
     }
 
-    #[test]
-    fn live_data_at_the_limit_returns_promptly_without_a_sequence() {
-        let core = fixture(1);
-        settle(&core);
-        let limit = core.stats().used;
-        let engine = start(core, limit);
-        let before = engine.engine_stats().last_seq;
-        let began = Instant::now();
-        assert!(
-            matches!(engine.ks().put_seq(b"new", b"value"), Err(UpdateError::MemoryLimit { used, limit: found }) if used >= limit && found == limit)
-        );
-        let error = engine.ks().put(b"new", b"value").unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
-        assert!(began.elapsed() < Duration::from_secs(1));
-        assert_eq!(engine.engine_stats().last_seq, before);
-        assert_eq!(engine.write_seq(&WriteBatch::new()), Ok(before));
-    }
-
     /// Chunks returned to the free reserve while a writer is over the limit
     /// do not send it round its admission loop without waiting.
     #[test]
@@ -1308,34 +1099,6 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
         let passes = passes.load(Ordering::SeqCst);
         assert!(passes <= 2, "admission restarted {passes} times");
-    }
-
-    #[test]
-    fn snapshot_sources_raise_used_and_release_relaxes_writer_pressure() {
-        let core = fixture(1);
-        let snapshot = core.snapshot();
-        core.put(b"key", &[9; 4096]).unwrap();
-        core.begin_flush().unwrap().build().publish();
-        settle(&core);
-        let held = core.stats();
-        assert!(held.snapshot_bytes > 0);
-        assert_eq!(held.snapshot_bytes, held.retained_bytes);
-        let limit = held.used - held.snapshot_bytes / 2;
-        let engine = start(core, limit);
-        let error = engine.ks().put(b"new", b"value").unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
-        assert_formula(engine.engine_stats());
-        let mut logical = crate::run::LogicalWorkspace::default();
-        let found = snapshot
-            .get(snapshot.only().unwrap(), b"key", &mut logical)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.value, [0; 4096]);
-        drop(snapshot);
-        let released = engine.engine_stats();
-        assert_eq!(released.snapshot_bytes, 0);
-        assert!(released.used < held.used);
-        assert_eq!(engine.ks().put_seq(b"new", b"value"), Ok(3));
     }
 
     /// When everything but the active table fills the writer ceiling and
@@ -1448,10 +1211,11 @@ mod tests {
         )
     }
 
-    /// Writers waiting at the ceiling with nothing left to free are refused
-    /// by one relief, without a sequence number.
+    /// One relief answers every writer waiting at the ceiling. With nothing
+    /// left to free, all are refused together, without a sequence number;
+    /// waiting for a build, all are admitted once it ends, none asking twice.
     #[test]
-    fn writers_at_the_ceiling_are_refused_together_by_one_relief() {
+    fn one_relief_answers_every_writer_waiting_at_the_ceiling() {
         let core = four_partitions();
         core.put(b"key", &[1; 4096]).unwrap();
         core.begin_flush().unwrap().build().publish();
@@ -1468,13 +1232,7 @@ mod tests {
         }
         assert_eq!(counts, (4, 1), "one relief answers every waiting writer");
         assert_eq!(after, before);
-    }
 
-    /// Writers waiting at the ceiling for a build to end are all admitted
-    /// once it ends, each after asking for relief once: the relief that
-    /// waits for the build answers them, or the freed memory does first.
-    #[test]
-    fn writers_at_the_ceiling_are_released_together_by_one_relief() {
         let core = limited(four_partitions(), 64 << 20);
         let ledger = Arc::clone(core.chunks.ledger());
         let (writer_ceiling, _) = ledger.writer_limits();

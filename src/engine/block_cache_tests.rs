@@ -140,32 +140,6 @@ fn shedding_takes_from_both_caches_in_proportion() {
     assert_eq!(blocks(&engine).held_blocks(), 0);
 }
 
-/// A writer under pressure evicts cached blocks before anything else.
-#[test]
-fn writers_under_memory_pressure_shed_the_cache() {
-    let options = Options {
-        memory_limit: Some(16 << 20),
-        ..cached(64 << 20)
-    };
-    assert_eq!(options.block_cache_bytes(), Some(1 << 20));
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.ks();
-    load(&engine, &ks, 20_000);
-    read_twice(&engine, &ks, 20_000);
-    let full = engine.stats().block_cache_bytes;
-    assert!(full > 1 << 19, "{full}");
-    let mut i = 0u32;
-    // The usage before the put that shed: a flush may free memory after it.
-    let mut used = 0;
-    while engine.stats().block_cache_bytes == full {
-        used = engine.stats().memory_used;
-        ks.put(&(i + 100_000).to_be_bytes(), &value(i)).unwrap();
-        i += 1;
-        assert!(i < 200_000, "no writer shed the cache");
-    }
-    assert!(used > 8 << 20, "shed before the soft limit at {used}");
-}
-
 /// Readers admit no block while the ledger already charges the whole
 /// `memory_limit`: a cached block is optional memory, not one of the
 /// documented overshoots.

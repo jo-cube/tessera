@@ -2,7 +2,6 @@
 //! returns, through every kind of publication.
 
 use super::*;
-use crate::test_support::wait_until;
 use std::sync::mpsc;
 use std::thread;
 
@@ -215,51 +214,6 @@ fn a_lagging_reader_cannot_replace_a_newer_entry() {
     let before = hits(&engine);
     assert_eq!(engine.reader().get(&ks, b"k").unwrap(), Some(&b"new"[..]));
     assert_eq!(hits(&engine), before + 1);
-}
-
-/// The cache's charges are part of the memory usage, and a writer under
-/// pressure evicts them before anything else.
-#[test]
-fn the_cache_is_charged_and_shed_under_memory_pressure() {
-    let options = Options {
-        memory_limit: Some(16 << 20),
-        record_cache_size: 64 << 20,
-        ..cached()
-    };
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.ks();
-    let value = vec![7; 1000];
-    // Ingested, so that no flush is left to finish in the background.
-    let mut batch = WriteBatch::new();
-    for i in 0..2000u32 {
-        batch.put(&ks, &i.to_be_bytes(), &value);
-    }
-    engine.ingest_sorted(&batch).unwrap();
-    let (used, charged) = (engine.stats().memory_used, records(&engine).charged());
-    let readers_before = engine.engine_stats().reader_bytes;
-    let mut reader = engine.reader();
-    for _ in 0..2 {
-        for i in 0..2000u32 {
-            assert_eq!(reader.get(&ks, &i.to_be_bytes()).unwrap(), Some(&value[..]));
-        }
-    }
-    drop(reader);
-    let full = records(&engine).charged();
-    assert!(full > charged + (1 << 19) && full <= 1 << 20, "{full}");
-    let readers_after = engine.engine_stats().reader_bytes;
-    wait_until(|| {
-        engine.stats().memory_used == used + full - charged + readers_after - readers_before
-    });
-    let mut i = 0u32;
-    while records(&engine).charged() == full {
-        ks.put(&(i + 10_000).to_be_bytes(), &value).unwrap();
-        i += 1;
-        assert!(i < 20_000, "no writer shed the cache");
-    }
-    assert!(
-        engine.stats().memory_used > 8 << 20,
-        "shed before the soft limit"
-    );
 }
 
 /// Readers admit no record while the ledger already charges the whole

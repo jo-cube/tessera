@@ -5,6 +5,25 @@
 //! documented overshoots, that a refused write fails with `MemoryLimit`,
 //! changes nothing and takes no sequence, that reads, snapshots and
 //! checkpoints never wait, and that the contents equal the model's.
+//!
+//! One worked example names each rule:
+//! - concurrent writers stay within the writer ceiling by a credit step per
+//!   partition: `resources::admitted_charge_respects_ceiling_reserve_and_credit_step_bound`;
+//! - below the ceiling writers never wait: `resources::writer_below_ceiling_never_waits_on_memory`;
+//! - at the ceiling a writer waits for relief and resumes, and is refused
+//!   only when nothing is left to free, one relief answering every waiting
+//!   writer: `resources::a_writer_at_the_limit_waits_for_stale_versions_and_resumes`,
+//!   `resources::a_full_writer_with_only_a_small_table_to_flush_is_refused`,
+//!   `resources::one_relief_answers_every_writer_waiting_at_the_ceiling`;
+//! - the delete reserve takes deletes of held data only:
+//!   [`the_delete_reserve_takes_deletes_of_held_data_only`];
+//! - reads, snapshots and checkpoints finish beside writers at the limit:
+//!   `resources::writers_readers_snapshots_and_checkpoints_finish_at_the_limit`;
+//! - caches admit below the ceiling and are shed first, in proportion:
+//!   `record_cache_tests::readers_cache_no_record_at_the_memory_limit`,
+//!   `block_cache_tests::shedding_takes_from_both_caches_in_proportion`;
+//! - `Stats` report each charged component: `resources::memtable_ledger_follows_writes_freeze_views_and_final_drop`,
+//!   `tests/ledger.rs` against live allocations, `api::stats_cover_each_live_keyspace`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -12,7 +31,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::chunk::CHUNK_BYTES;
-use crate::engine::{CompactionPolicy, Engine, Keyspace, Options, UpdateError, WriteBatch};
+use crate::engine::options::MIN_MEMORY_LIMIT;
+use crate::engine::{
+    CompactionPolicy, Compression, Engine, ErrorKind, Keyspace, Options, UpdateError, WriteBatch,
+};
 use crate::ledger::{Account, Ledger};
 use crate::memtable::{ENTRY_OVERHEAD, credit::STEP};
 use crate::test_support::{Rng, Scratch, campaign_seed, edge_keys};
@@ -639,4 +661,50 @@ fn long_memory_model_seeds_3_through_8() {
         };
         memory_model(campaign_seed(seed), 4000, options, None);
     }
+}
+
+/// Deletes may spend the delete reserve above the writer ceiling only in
+/// keyspaces that hold data: there a delete or a delete-only batch
+/// succeeds, while a mixed batch, a delete in an empty keyspace and a batch
+/// naming one are refused.
+#[test]
+fn the_delete_reserve_takes_deletes_of_held_data_only() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(MIN_MEMORY_LIMIT),
+        compression: Compression::Uncompressed,
+        ..Options::default()
+    })
+    .unwrap();
+    let data = engine.keyspace("data").unwrap();
+    let empty = engine.keyspace("empty").unwrap();
+    let mut inserted = 0u64;
+    let refusal = loop {
+        match data.put(&inserted.to_be_bytes(), &[42; 64 << 10]) {
+            Ok(()) => inserted += 1,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(refusal.kind(), ErrorKind::MemoryLimit, "{refusal}");
+    assert!(inserted > 1);
+    let refused = |result: crate::Result<()>| {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::MemoryLimit);
+    };
+    let mut mixed = WriteBatch::new();
+    mixed.delete(&data, &0u64.to_be_bytes());
+    mixed.put(&data, b"extra", b"v");
+    refused(engine.write(&mixed));
+    refused(empty.delete(b"missing"));
+    let mut naming_empty = WriteBatch::new();
+    naming_empty.delete(&data, &0u64.to_be_bytes());
+    naming_empty.delete(&empty, b"missing");
+    refused(engine.write(&naming_empty));
+
+    data.delete(&0u64.to_be_bytes()).unwrap();
+    let mut deletes = WriteBatch::new();
+    deletes.delete(&data, &1u64.to_be_bytes());
+    engine.write(&deletes).unwrap();
+    for key in [0u64, 1] {
+        assert_eq!(data.get(&key.to_be_bytes()).unwrap(), None);
+    }
+    assert!(data.get(&2u64.to_be_bytes()).unwrap().is_some());
 }
