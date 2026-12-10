@@ -509,8 +509,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   and a FIFO queue of tickets under one mutex (`src/engine/write_queue.rs`).
   When the queue is `Idle`, a writer transitions it to `Applying` and runs
   `apply_group` directly on its borrowed request without copying or allocating
-  a ticket. Under contention, writers enqueue a FIFO ticket and park on its
-  condvar; the active applier drains up to 64 groupable requests (capped at
+  a ticket. Under contention, writers enqueue a FIFO ticket and poll its reply
+  briefly with `try_lock` before parking on its condvar; the active applier
+  drains up to 64 groupable requests (capped at
   1 MiB of payload), admits the group once, applies each fitting run in one
   sequence allocation, and hands `Lead` to the next waiting ticket (or returns
   to `Idle`). Requests larger than 1 MiB (or batches at or above
@@ -600,4 +601,6 @@ or sequence order disagree as `ErrorKind::Corruption`.
 - **Per-partition FIFO write queue.** One mutex-guarded phase enum and FIFO
   ticket queue per partition amortises exclusive partition-lock acquisitions
   under contention while keeping uncontended writes zero-copy and bounding
-  waiting writers' tail latency without sharded bitmasks or busy-spinning.
+  waiting writers' tail latency without sharded bitmasks; a brief `try_lock`
+  poll avoids kernel park/wake latency on short in-memory groups while parking
+  on longer stalls.

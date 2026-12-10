@@ -19,6 +19,16 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Longest time a queued writer polls its ticket reply with `try_lock` before
+/// parking on the condvar. A short in-memory group finishes well within this
+/// bound, avoiding kernel park/wake overhead; longer waits (flushes, large
+/// batches, level-0 stop, memory waits) park once the bound elapses.
+const FOLLOWER_POLL_TIME: Duration = Duration::from_micros(20);
+
+/// Spin hints between `try_lock` polls while waiting for a short group.
+const FOLLOWER_POLL_SPINS: u32 = 32;
 
 /// Maximum requests applied in one combined group (applier plus drained
 /// tickets). Bounds exclusive state-lock hold time for waiting readers and
@@ -104,24 +114,47 @@ impl Outcome {
     }
 }
 
+struct WaiterState {
+    reply: Reply,
+    parked: bool,
+}
+
 struct Waiter {
-    state: Mutex<Reply>,
+    state: Mutex<WaiterState>,
     ready: Condvar,
 }
 
 impl Waiter {
     fn new() -> Self {
         Self {
-            state: Mutex::new(Reply::Waiting),
+            state: Mutex::new(WaiterState {
+                reply: Reply::Waiting,
+                parked: false,
+            }),
             ready: Condvar::new(),
         }
     }
 
     fn wait(&self) -> Reply {
+        let start = Instant::now();
+        loop {
+            if let Ok(mut guard) = self.state.try_lock()
+                && !matches!(guard.reply, Reply::Waiting)
+            {
+                return std::mem::replace(&mut guard.reply, Reply::Waiting);
+            }
+            for _ in 0..FOLLOWER_POLL_SPINS {
+                std::hint::spin_loop();
+            }
+            if start.elapsed() >= FOLLOWER_POLL_TIME {
+                break;
+            }
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            match std::mem::replace(&mut *guard, Reply::Waiting) {
+            match std::mem::replace(&mut guard.reply, Reply::Waiting) {
                 Reply::Waiting => {
+                    guard.parked = true;
                     guard = self
                         .ready
                         .wait(guard)
@@ -133,14 +166,18 @@ impl Waiter {
     }
 
     fn complete(&self, reply: Reply) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        debug_assert!(
-            matches!(*guard, Reply::Waiting),
-            "ticket reply written more than once"
-        );
-        *guard = reply;
-        drop(guard);
-        self.ready.notify_one();
+        let parked = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(
+                matches!(guard.reply, Reply::Waiting),
+                "ticket reply written more than once"
+            );
+            guard.reply = reply;
+            guard.parked
+        };
+        if parked {
+            self.ready.notify_one();
+        }
     }
 }
 
@@ -602,6 +639,9 @@ impl Core {
             }
         }
         let part = self.write_partition_at(p);
+        if groupable {
+            queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
+        }
 
         let mut first_outcome: Option<Outcome> = None;
         let mut part_opt = self.admit_remaining(p, part, first, &mut first_outcome, &mut guard);
@@ -712,6 +752,13 @@ impl Core {
             }
             let after = self.note_active_charged(&mut part);
             self.crossed_quiet_tail(est, after);
+            if first_outcome.is_some()
+                && guard.pending.is_empty()
+                && groupable
+                && self.memory_limit.is_none()
+            {
+                queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
+            }
             part_opt = Some(part);
         }
 
