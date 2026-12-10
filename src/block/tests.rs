@@ -1,6 +1,5 @@
 //! Executable specification of the block format and its API.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -10,7 +9,6 @@ use crate::block::{
 };
 
 type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
-type Model = BTreeMap<(Vec<u8>, Reverse<u64>), Option<Vec<u8>>>;
 
 fn value_of(value: &Option<Vec<u8>>) -> Value<'_> {
     match value {
@@ -384,26 +382,6 @@ fn a_validated_block_and_its_view_agree() {
     assert_eq!(block.view().get(b"a"), Ok(block.get(b"a")));
 }
 
-/// Sorted, versioned records with collisions and shared prefixes.
-fn random_model(rng: &mut Rng, target: usize) -> Model {
-    const ALPHABET: [u8; 4] = [0x00, 0x01, b'a', 0xff];
-    let mut model = BTreeMap::new();
-    for _ in 0..target {
-        let key: Vec<u8> = (0..rng.below(7)).map(|_| ALPHABET[rng.below(4)]).collect();
-        let seq = rng.below(20) as u64 * (1 << rng.below(58));
-        let value = (rng.below(4) != 0).then(|| vec![rng.next() as u8; rng.below(12)]);
-        model.insert((key, Reverse(seq)), value);
-    }
-    model
-}
-
-fn flatten(model: &Model) -> Vec<Owned> {
-    model
-        .iter()
-        .map(|((key, Reverse(seq)), value)| (key.clone(), *seq, value.clone()))
-        .collect()
-}
-
 fn assert_matches_model(bytes: &[u8], records: &[Owned], rng: &mut Rng) {
     let block = Block::new(bytes).unwrap();
     assert_eq!(block.len(), records.len());
@@ -435,14 +413,171 @@ fn assert_matches_model(bytes: &[u8], records: &[Owned], rng: &mut Rng) {
     }
 }
 
-#[test]
-fn builder_output_matches_a_reference_model() {
-    for seed in 0..64 {
-        let mut rng = Rng(seed);
-        let target = 1 + rng.below(800);
-        let records = flatten(&random_model(&mut rng, target));
-        assert_matches_model(&build(&records), &records, &mut rng);
+/// Records for one block over edge keys, in internal order, in one of the
+/// shapes that select the block's flags: every sequence 0 (one version per
+/// key), every value one width, every key and shared prefix under 256
+/// bytes, or none of these. Chains may span several restart intervals, and
+/// sequence numbers reach both ends of their range.
+fn edge_block(rng: &mut Rng) -> Vec<Owned> {
+    let max_len = [12, 96, 600, MAX_KEY_LEN][rng.below(4)];
+    let count = 1 + rng.below(200);
+    let mut keys = crate::test_support::edge_keys(rng, count, max_len);
+    if max_len == MAX_KEY_LEN {
+        keys.push(vec![0xff; MAX_KEY_LEN]);
+        keys.dedup();
     }
+    let zero = rng.below(4) == 0;
+    let width = match rng.below(4) {
+        0 => Some(None),
+        1 => Some(Some([rng.below(70), 127, 128, 4095, 16_384][rng.below(5)])),
+        _ => None,
+    };
+    let mut records = Vec::new();
+    for key in keys {
+        let versions = match (zero, rng.below(16)) {
+            (true, _) => 1,
+            (_, 0) => RESTART_INTERVAL * 2 + rng.below(RESTART_INTERVAL * 2),
+            (_, 1..5) => 2 + rng.below(3),
+            _ => 1,
+        };
+        let mut seqs = std::collections::BTreeSet::new();
+        while seqs.len() < versions {
+            seqs.insert(match (zero, rng.below(6)) {
+                (true, _) => 0,
+                (_, 0) => [0, 1, 1 << 63, u64::MAX][rng.below(4)],
+                _ => rng.next() >> rng.below(64),
+            });
+        }
+        for seq in seqs.into_iter().rev() {
+            let value = match width {
+                Some(width) => width.map(|len| vec![seq as u8; len]),
+                None => match rng.below(8) {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    2 => Some(vec![seq as u8; 300 + rng.below(3000)]),
+                    _ => Some(vec![seq as u8; rng.below(12)]),
+                },
+            };
+            records.push((key.clone(), seq, value));
+        }
+    }
+    records
+}
+
+/// The flags the layout calls for: sequences only if one is not zero, a
+/// common value tag if every record has one, and one-byte key lengths if
+/// every shared prefix and suffix is under 256 bytes.
+fn expected_flags(records: &[Owned]) -> u8 {
+    let tag = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, |v| v.len() + 1);
+    let zero = records.iter().all(|r| r.1 == 0);
+    let fixed = records.iter().all(|r| tag(&r.2) == tag(&records[0].2));
+    let mut small = true;
+    for (at, record) in records.iter().enumerate() {
+        let shared = match at % RESTART_INTERVAL {
+            0 => 0,
+            _ => super::common_prefix_len(&records[at - 1].0, &record.0),
+        };
+        small &= shared < 256 && record.0.len() - shared < 256;
+    }
+    if records.is_empty() {
+        return 0;
+    }
+    (u8::from(zero) * super::ZERO_SEQ)
+        | (u8::from(fixed) * super::FIXED_VALUE)
+        | (u8::from(small) * super::U8_META)
+}
+
+/// A probe near `keys`: a key, the empty key, a run of `0xff`, or a key cut
+/// short, extended by a zero byte or with its last byte raised.
+fn near(rng: &mut Rng, records: &[Owned]) -> Vec<u8> {
+    let Some(record) = records.get(rng.below(records.len().max(1))) else {
+        return Vec::new();
+    };
+    let mut key = record.0.clone();
+    match rng.below(7) {
+        0 => key.clear(),
+        1 => key = vec![0xff; 1 + rng.below(4)],
+        2 => key.truncate(rng.below(key.len() + 1)),
+        3 => key.push(0),
+        4 => match key.last_mut() {
+            Some(last) if *last < 0xff => *last += 1,
+            _ => key.push(1),
+        },
+        _ => {}
+    }
+    key
+}
+
+/// A validated block and an unchecked view of `bytes` both iterate exactly
+/// `records` and find the newest version of every key and nothing near
+/// them; one position, reused in any direction, seeks to the first record
+/// at or above every key and probe.
+fn assert_reads_like(bytes: &[u8], records: &[Owned], position: &mut BlockPosition, rng: &mut Rng) {
+    let block = Block::new(bytes).unwrap();
+    assert_eq!(block.len(), records.len());
+    assert_eq!(collect(&block), records);
+    let view = BlockView::open(bytes).unwrap();
+    assert_eq!(walk(view).as_deref(), Ok(records));
+
+    let mut newest = BTreeMap::new();
+    for (key, seq, value) in records.iter().rev() {
+        newest.insert(key.clone(), (*seq, value_of(value)));
+    }
+    let mut probes: Vec<Vec<u8>> = newest.keys().cloned().collect();
+    probes.extend((0..100).map(|_| near(rng, records)));
+    for probe in &probes {
+        let expected = newest
+            .get(probe)
+            .map(|&(seq, value)| Version { seq, value });
+        assert_eq!(block.get(probe), expected, "{probe:02x?}");
+        assert_eq!(view.get(probe), Ok(expected), "{probe:02x?}");
+
+        position.seek(view, probe).unwrap();
+        let at = records.partition_point(|r| r.0 < *probe);
+        for want in records[at..].iter().take(1 + rng.below(3)) {
+            let found = position.next_record(view).unwrap().map(owned_record);
+            assert_eq!(found.as_ref(), Some(want), "seek {probe:02x?}");
+        }
+        if at == records.len() {
+            assert!(position.is_finished(view));
+            assert_eq!(position.next_record(view), Ok(None));
+        }
+    }
+}
+
+/// Builds blocks over edge keys in every flag shape, with chains across
+/// restart intervals, tombstones, empty and large values and extreme
+/// sequence numbers. Each block takes the flags its records call for, is
+/// the same bytes when built again, and its length is announced before it
+/// is finished, and it reads like its records; one position serves every
+/// block.
+fn blocks(seed: u64, cases: usize) {
+    let mut rng = Rng(seed);
+    let mut seen = [false; 8];
+    let mut position = BlockPosition::new();
+    for case in 0..cases {
+        let mut records = edge_block(&mut rng);
+        if case % 32 == 31 {
+            records.clear();
+        }
+        let bytes = build(&records);
+        assert_eq!(build(&records), bytes, "case {case}");
+        assert_eq!(bytes[0], expected_flags(&records), "case {case}");
+        seen[usize::from(bytes[0])] = true;
+        assert_reads_like(&bytes, &records, &mut position, &mut rng);
+    }
+    assert!(seen.iter().all(|&seen| seen), "flag combinations {seen:?}");
+}
+
+#[test]
+fn blocks_read_like_their_records_in_every_flag_shape() {
+    blocks(0x626c_6f63, 160);
+}
+
+#[test]
+#[ignore = "long block model campaign"]
+fn long_blocks_read_like_their_records_in_every_flag_shape() {
+    blocks(crate::test_support::campaign_seed(0x626c_6f63), 4_000);
 }
 
 // Seeking within one block.
@@ -539,27 +674,6 @@ fn seek_repositions_in_any_direction_and_reuses_the_position() {
         position.seek(view, target).unwrap();
         let record = position.next_record(view).unwrap().map(owned_record);
         assert_eq!(record.as_ref(), expected_from(&records, target).first());
-    }
-}
-
-#[test]
-fn seek_matches_a_reference_model() {
-    for seed in 0..64 {
-        let mut rng = Rng(2000 + seed);
-        let target = 1 + rng.below(600);
-        let records = flatten(&random_model(&mut rng, target));
-        let bytes = build(&records);
-        let view = BlockView::open(&bytes).unwrap();
-        for _ in 0..100 {
-            let probe: Vec<u8> = (0..rng.below(8))
-                .map(|_| [0x00, 0x01, b'a', b'b', 0xff][rng.below(5)])
-                .collect();
-            assert_eq!(
-                from_seek(view, &probe).as_ref(),
-                Ok(&expected_from(&records, &probe)),
-                "seed {seed} probe {probe:02x?}"
-            );
-        }
     }
 }
 
