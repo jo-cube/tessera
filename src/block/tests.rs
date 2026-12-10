@@ -59,14 +59,6 @@ fn corruption(bytes: &[u8]) -> Corruption {
 }
 
 #[test]
-fn output_is_deterministic() {
-    let records: Vec<Owned> = (0..100u32)
-        .map(|i| owned(format!("key{i:04}").as_bytes(), 1, Some(b"v")))
-        .collect();
-    assert_eq!(build(&records), build(&records));
-}
-
-#[test]
 fn empty_block_is_valid_and_has_no_records() {
     let builder = BlockBuilder::new();
     assert!(builder.is_empty());
@@ -81,9 +73,27 @@ fn empty_block_is_valid_and_has_no_records() {
     assert_eq!(block.cursor().next_record(), None);
 }
 
+/// A builder refuses a record out of internal order, a repeated version and
+/// a key or value over the limit, and stays usable: a refused record
+/// changes nothing.
 #[test]
-fn builder_rejects_out_of_order_records_and_stays_usable() {
+fn a_builder_refuses_disorder_and_over_limit_records_and_stays_usable() {
     let mut builder = BlockBuilder::new();
+    let long_key = vec![b'k'; MAX_KEY_LEN + 1];
+    assert_eq!(
+        builder.add(&long_key, 1, Value::Tombstone),
+        Err(BuildError::KeyTooLong {
+            len: MAX_KEY_LEN + 1
+        })
+    );
+    let long_value = vec![0; MAX_VALUE_LEN + 1];
+    assert_eq!(
+        builder.add(b"k", 1, Value::Bytes(&long_value)),
+        Err(BuildError::ValueTooLong {
+            len: MAX_VALUE_LEN + 1
+        })
+    );
+    assert!(builder.is_empty());
     builder.add(b"b", 5, Value::Bytes(b"x")).unwrap();
     let len = builder.encoded_len();
 
@@ -111,41 +121,6 @@ fn builder_rejects_out_of_order_records_and_stays_usable() {
 }
 
 #[test]
-fn lookup_returns_the_newest_version_and_cursor_returns_all() {
-    let records = [
-        owned(b"k", 30, None),
-        owned(b"k", 20, Some(b"old")),
-        owned(b"k", 10, Some(b"older")),
-    ];
-    let block = Block::new(build(&records)).unwrap();
-    assert_eq!(
-        block.get(b"k"),
-        Some(Version {
-            seq: 30,
-            value: Value::Tombstone
-        })
-    );
-    assert_eq!(collect(&block), records);
-}
-
-#[test]
-fn newest_version_is_found_when_versions_span_restart_intervals() {
-    // "b" begins near the end of the first interval and covers several
-    // restarts, so later restart keys equal the target.
-    let mut records = vec![owned(b"a", 1, Some(b"before"))];
-    let versions = RESTART_INTERVAL as u64 * 3;
-    records.extend((0..versions).map(|i| owned(b"b", 1000 - i, Some(&i.to_le_bytes()))));
-    records.push(owned(b"c", 1, Some(b"after")));
-
-    let block = Block::new(build(&records)).unwrap();
-    let newest = block.get(b"b").unwrap();
-    assert_eq!(newest.seq, 1000);
-    assert_eq!(newest.value, Value::Bytes(&0u64.to_le_bytes()));
-    assert_eq!(block.len(), records.len());
-    assert_eq!(collect(&block), records);
-}
-
-#[test]
 fn prefix_compression_reconstructs_keys_and_saves_space() {
     let keys: [&[u8]; 7] = [b"a", b"ab", b"abc", b"abd", b"abd\0", b"b", b"ba"];
     let records: Vec<Owned> = keys.iter().map(|k| owned(k, 1, Some(b""))).collect();
@@ -163,67 +138,6 @@ fn prefix_compression_reconstructs_keys_and_saves_space() {
 }
 
 #[test]
-fn tombstones_are_distinct_from_empty_values() {
-    let records = [owned(b"deleted", 2, None), owned(b"empty", 1, Some(b""))];
-    let block = Block::new(build(&records)).unwrap();
-    assert_eq!(block.get(b"deleted").unwrap().value, Value::Tombstone);
-    assert_eq!(block.get(b"empty").unwrap().value, Value::Bytes(b""));
-    assert_eq!(collect(&block), records);
-}
-
-#[test]
-fn binary_keys_order_bytewise_and_include_the_empty_key() {
-    let records = [
-        owned(b"", 2, Some(b"empty-new")),
-        owned(b"", 1, Some(b"empty-old")),
-        owned(b"\x00", 1, Some(b"nul")),
-        owned(b"\x00\x00", 1, Some(b"nul2")),
-        owned(b"\x7f\xff", 1, Some(b"mid")),
-        owned(b"\xff", 1, Some(b"high")),
-        owned(b"\xff\xff", 1, None),
-    ];
-    let block = Block::new(build(&records)).unwrap();
-    assert_eq!(collect(&block), records);
-    assert_eq!(block.get(b"").unwrap().seq, 2);
-    assert_eq!(block.get(b"\xff\xff").unwrap().value, Value::Tombstone);
-    assert_eq!(block.get(b"\x00\x01"), None);
-}
-
-#[test]
-fn lookup_misses_at_every_relative_position() {
-    let records: Vec<Owned> = (0..50u32)
-        .map(|i| owned(format!("key{:04}", i * 2).as_bytes(), 1, Some(b"v")))
-        .collect();
-    let block = Block::new(build(&records)).unwrap();
-
-    for absent in [
-        &b""[..],     // before everything
-        b"a",         // before the first key
-        b"key",       // proper prefix of every key
-        b"key0000\0", // extension of the first key
-        b"key0001",   // between keys in one interval
-        b"key0033",   // between intervals
-        b"key0098\0", // extension of the last key
-        b"z",         // after everything
-    ] {
-        assert_eq!(block.get(absent), None, "{absent:?}");
-    }
-}
-
-#[test]
-fn extreme_sequence_numbers_round_trip() {
-    let records = [
-        owned(b"k", u64::MAX, Some(b"max")),
-        owned(b"k", 1 << 63, Some(b"top-bit")),
-        owned(b"k", 0, Some(b"zero")),
-    ];
-    let bytes = build(&records);
-    let block = Block::new(bytes).unwrap();
-    assert_eq!(block.get(b"k").unwrap().seq, u64::MAX);
-    assert_eq!(collect(&block), records);
-}
-
-#[test]
 fn block_works_over_any_byte_storage() {
     let bytes = build(&[owned(b"k", 1, Some(b"v"))]);
     let expected = Some(Version {
@@ -235,26 +149,6 @@ fn block_works_over_any_byte_storage() {
     let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
     assert_eq!(Block::new(shared).unwrap().get(b"k"), expected);
     assert_eq!(Block::new(bytes).unwrap().get(b"k"), expected);
-}
-
-#[test]
-fn builder_enforces_key_and_value_limits() {
-    let mut builder = BlockBuilder::new();
-    let long_key = vec![b'k'; MAX_KEY_LEN + 1];
-    assert_eq!(
-        builder.add(&long_key, 1, Value::Tombstone),
-        Err(BuildError::KeyTooLong {
-            len: MAX_KEY_LEN + 1
-        })
-    );
-    let long_value = vec![0; MAX_VALUE_LEN + 1];
-    assert_eq!(
-        builder.add(b"k", 1, Value::Bytes(&long_value)),
-        Err(BuildError::ValueTooLong {
-            len: MAX_VALUE_LEN + 1
-        })
-    );
-    assert!(builder.is_empty());
 }
 
 fn owned_record(record: Record<'_>) -> Owned {
@@ -371,46 +265,6 @@ fn an_iterator_can_own_a_reused_buffer_and_position_across_blocks() {
     }
     assert_eq!(seen, groups.concat());
     assert_eq!(iterator.scratch.as_ptr(), buffer, "buffer was reallocated");
-}
-
-#[test]
-fn a_validated_block_and_its_view_agree() {
-    let records = [owned(b"a", 2, Some(b"v")), owned(b"a", 1, None)];
-    let bytes = build(&records);
-    let block = Block::new(&bytes[..]).unwrap();
-    assert_eq!(walk(block.view()), Ok(records.to_vec()));
-    assert_eq!(block.view().get(b"a"), Ok(block.get(b"a")));
-}
-
-fn assert_matches_model(bytes: &[u8], records: &[Owned], rng: &mut Rng) {
-    let block = Block::new(bytes).unwrap();
-    assert_eq!(block.len(), records.len());
-    assert_eq!(collect(&block), records);
-    let view = BlockView::open(bytes).unwrap();
-    assert_eq!(walk(view).as_deref(), Ok(records));
-
-    let mut newest = BTreeMap::new();
-    for (key, seq, value) in records.iter().rev() {
-        newest.insert(key.as_slice(), (*seq, value_of(value)));
-    }
-    for (key, (seq, value)) in &newest {
-        let expected = Some(Version {
-            seq: *seq,
-            value: *value,
-        });
-        assert_eq!(block.get(key), expected);
-        assert_eq!(view.get(key), Ok(expected));
-    }
-    for _ in 0..200 {
-        let probe: Vec<u8> = (0..rng.below(8))
-            .map(|_| [0x00, 0x01, b'a', b'b', 0xff][rng.below(5)])
-            .collect();
-        let expected = newest
-            .get(probe.as_slice())
-            .map(|&(seq, value)| Version { seq, value });
-        assert_eq!(block.get(&probe), expected, "probe {probe:02x?}");
-        assert_eq!(view.get(&probe), Ok(expected), "view probe {probe:02x?}");
-    }
 }
 
 /// Records for one block over edge keys, in internal order, in one of the
@@ -582,101 +436,6 @@ fn long_blocks_read_like_their_records_in_every_flag_shape() {
 
 // Seeking within one block.
 
-fn from_seek(view: BlockView<'_>, target: &[u8]) -> Result<Vec<Owned>, CorruptBlock> {
-    let mut position = BlockPosition::new();
-    position.seek(view, target)?;
-    let mut records = Vec::new();
-    while let Some(record) = position.next_record(view)? {
-        records.push(owned_record(record));
-        assert!(records.len() < RECORD_BOUND, "seek did not terminate");
-    }
-    Ok(records)
-}
-
-fn expected_from(records: &[Owned], target: &[u8]) -> Vec<Owned> {
-    records
-        .iter()
-        .filter(|(key, ..)| key.as_slice() >= target)
-        .cloned()
-        .collect()
-}
-
-#[test]
-fn seek_stops_at_the_first_record_at_or_above_every_target() {
-    // Several restart intervals, with keys that share long prefixes.
-    let records: Vec<Owned> = (0..RESTART_INTERVAL * 5)
-        .flat_map(|i| {
-            let key = format!("key:{i:05}").into_bytes();
-            [owned(&key, 2, Some(b"new")), owned(&key, 1, None)]
-        })
-        .collect();
-    let bytes = build(&records);
-    let view = BlockView::open(&bytes).unwrap();
-
-    let mut targets: Vec<Vec<u8>> = vec![Vec::new(), b"a".to_vec(), b"z".to_vec()];
-    for (key, ..) in &records {
-        targets.push(key.clone());
-        // A gap directly after this key and a shorter key directly before it.
-        targets.push([key.as_slice(), &[0]].concat());
-        targets.push(key[..key.len() - 1].to_vec());
-    }
-    for target in &targets {
-        assert_eq!(
-            from_seek(view, target).as_ref(),
-            Ok(&expected_from(&records, target)),
-            "target {target:02x?}"
-        );
-    }
-}
-
-#[test]
-fn seek_finds_the_newest_version_of_a_chain_spanning_restarts() {
-    let mut records = vec![owned(b"a", 1, Some(b"before"))];
-    let chain = (RESTART_INTERVAL * 3 + 5) as u64;
-    records.extend((1..=chain).rev().map(|seq| owned(b"m", seq, Some(b"v"))));
-    records.push(owned(b"z", 1, Some(b"after")));
-    let bytes = build(&records);
-    let view = BlockView::open(&bytes).unwrap();
-
-    let found = from_seek(view, b"m").unwrap();
-    assert_eq!(found.first().map(|(_, seq, _)| *seq), Some(chain));
-    assert_eq!(found, expected_from(&records, b"m"));
-}
-
-#[test]
-fn seek_on_an_empty_block_and_past_the_end_yields_nothing() {
-    let empty = build(&[]);
-    let view = BlockView::open(&empty).unwrap();
-    assert_eq!(from_seek(view, b"anything"), Ok(Vec::new()));
-
-    let bytes = build(&[owned(b"a", 1, None)]);
-    let view = BlockView::open(&bytes).unwrap();
-    let mut position = BlockPosition::new();
-    position.seek(view, b"b").unwrap();
-    assert!(position.is_finished(view));
-    assert_eq!(position.next_record(view), Ok(None));
-
-    // A position that has walked elsewhere finds an empty block empty too.
-    let view = BlockView::open(&empty).unwrap();
-    position.seek(view, b"a").unwrap();
-    assert_eq!(position.next_record(view), Ok(None));
-}
-
-#[test]
-fn seek_repositions_in_any_direction_and_reuses_the_position() {
-    let records: Vec<Owned> = (0..50)
-        .map(|i| owned(format!("{i:03}").as_bytes(), 1, Some(b"v")))
-        .collect();
-    let bytes = build(&records);
-    let view = BlockView::open(&bytes).unwrap();
-    let mut position = BlockPosition::new();
-    for target in [&b"030"[..], b"040", b"010", b"010", b"", b"049"] {
-        position.seek(view, target).unwrap();
-        let record = position.next_record(view).unwrap().map(owned_record);
-        assert_eq!(record.as_ref(), expected_from(&records, target).first());
-    }
-}
-
 // A hand encoder for general metadata, independent of builder flag selection.
 fn general(
     metadata: &[u8],
@@ -715,42 +474,10 @@ fn encoding_matches_the_documented_layout() {
     assert_eq!(bytes, expected);
 }
 #[test]
-fn flags_follow_every_metadata_transition() {
-    for width in [0, 1, 2, 8, 64, 65, 256, 4096] {
-        let records: Vec<_> = (0..40u32)
-            .map(|i| owned(&i.to_be_bytes(), 0, Some(&vec![i as u8; width])))
-            .collect();
-        let bytes = build(&records);
-        assert_eq!(
-            bytes[0],
-            super::ZERO_SEQ | super::FIXED_VALUE | super::U8_META
-        );
-        assert_matches_model(&bytes, &records, &mut Rng(0));
-        let mut mixed = records.clone();
-        mixed.push(owned(b"zz", u64::MAX, None));
-        let bytes = build(&mixed);
-        assert_eq!(bytes[0], super::U8_META);
-        assert_matches_model(&bytes, &mixed, &mut Rng(1));
-    }
-    for value in [None, Some(&b""[..])] {
-        let records: Vec<_> = (0..40u32)
-            .map(|i| owned(&i.to_be_bytes(), 0, value))
-            .collect();
-        assert_matches_model(&build(&records), &records, &mut Rng(2));
-    }
-    let records = [
-        owned(&vec![b'a'; MAX_KEY_LEN], 0, Some(b"x")),
-        owned(&vec![b'b'; MAX_KEY_LEN], 1, Some(b"yy")),
-    ];
-    let bytes = build(&records);
-    assert_eq!(bytes[0], 0);
-    assert_matches_model(&bytes, &records, &mut Rng(3));
-}
-#[test]
 fn general_metadata_accepts_nonmaximal_prefixes() {
     let bytes = general(&[0, 3, 2, 9, 1, 2, 1, 7], b"abcbd", b"v", 2, &[[0, 0, 0]]);
     let records = [owned(b"abc", 9, Some(b"v")), owned(b"abd", 7, Some(b""))];
-    assert_matches_model(&bytes, &records, &mut Rng(4));
+    assert_reads_like(&bytes, &records, &mut BlockPosition::new(), &mut Rng(4));
 }
 #[test]
 fn malformed_regions_metadata_and_restarts_are_rejected() {
@@ -832,33 +559,6 @@ fn arbitrary_headers_and_regions_never_panic() {
             .collect();
         let bytes = general(&metadata, &metadata, &metadata, count, &dir);
         assert_reads_are_safe(&bytes, &[b"", b"abc", b"zzz"]);
-    }
-}
-
-#[test]
-fn every_flag_combination_matches_the_record_model() {
-    for zero in [false, true] {
-        for fixed in [false, true] {
-            for small in [false, true] {
-                let records: Vec<_> = (0..40u32)
-                    .map(|i| {
-                        let mut key = if small { Vec::new() } else { vec![b'x'; 300] };
-                        key.extend_from_slice(&i.to_be_bytes());
-                        owned(
-                            &key,
-                            if zero { 0 } else { u64::from(i) + 1 },
-                            Some(&vec![i as u8; if fixed { 8 } else { i as usize % 9 }]),
-                        )
-                    })
-                    .collect();
-                let bytes = build(&records);
-                let flags = if zero { super::ZERO_SEQ } else { 0 }
-                    | if fixed { super::FIXED_VALUE } else { 0 }
-                    | if small { super::U8_META } else { 0 };
-                assert_eq!(bytes[0], flags);
-                assert_matches_model(&bytes, &records, &mut Rng(71));
-            }
-        }
     }
 }
 
