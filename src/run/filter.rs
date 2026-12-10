@@ -407,15 +407,76 @@ mod tests {
         assert_eq!(hashes.finish().unwrap().bytes(), 64);
     }
 
+    /// Over edge keys with repeated versions, key limits drawn below and
+    /// above the keys seen, and partition rules of every kind: a key filter
+    /// exists only for some keys within its limit and holds every key, as
+    /// does the same filter decoded from its words; a partition filter exists
+    /// only where at least sixteen records share each partition key, carries
+    /// its rule's tag, and holds every partition key the rule finds, built or
+    /// decoded.
     #[test]
-    fn no_filter_without_keys_or_beyond_the_limit() {
-        assert!(KeyHashes::new().finish().is_none());
-        let mut hashes = KeyHashes::with_limit(2);
-        for key in [&b"a"[..], b"b", b"c"] {
-            hashes.add(key);
+    fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
+        let mut rng = crate::test_support::Rng(0x6669_6c74);
+        let rules = [
+            PartitionKey::Prefix(1),
+            PartitionKey::Prefix(3),
+            PartitionKey::Until(0xff),
+            PartitionKey::Until(b'/'),
+        ];
+        let mut reach = [0; 3];
+        for case in 0..240 {
+            let max_len = [12, 96, 600][rng.below(3)];
+            let count = rng.below(400);
+            let keys = match count {
+                0 => Vec::new(),
+                _ => crate::test_support::edge_keys(&mut rng, count, max_len),
+            };
+            let limit = [count / 2, count, MAX_FILTER_KEYS][rng.below(3)];
+            let rule = rules[rng.below(rules.len())];
+            let mut hashes = KeyHashes::with_limit(limit);
+            let mut partitions = PartitionHashes::new(rule).unwrap();
+            let mut records = 0;
+            for key in &keys {
+                for _ in 0..1 + rng.below(40) {
+                    hashes.add(key);
+                    partitions.add(key);
+                    records += 1;
+                }
+            }
+            let context = format!("case {case} {rule:?} limit {limit}");
+
+            let filter = hashes.finish();
+            assert_eq!(filter.is_some(), count > 0 && count <= limit, "{context}");
+            if let Some(filter) = filter {
+                let words: Vec<u8> = filter.encoded().flatten().collect();
+                let decoded = KeyFilter::decode(&words).unwrap();
+                for key in &keys {
+                    let hash = hash(key);
+                    assert!(filter.may_contain(hash), "{context} {key:02x?}");
+                    assert!(decoded.may_contain(hash), "{context} {key:02x?}");
+                }
+                reach[0] += 1;
+            }
+
+            let mut slices: Vec<&[u8]> = keys.iter().filter_map(|key| rule.slice(key)).collect();
+            slices.dedup();
+            let partition = partitions.finish(records);
+            let shared = !slices.is_empty() && slices.len() * RECORDS_PER_PARTITION <= records;
+            assert_eq!(partition.is_some(), shared, "{context}");
+            reach[1 + usize::from(shared)] += 1;
+            if let Some(partition) = partition {
+                assert_eq!(partition.tag(), rule.tag(), "{context}");
+                let usable = partition.usable().unwrap();
+                let words: Vec<u8> = usable.encoded().flatten().collect();
+                let decoded = KeyFilter::decode(&words).unwrap();
+                for slice in slices {
+                    let hash = hash(slice);
+                    assert!(usable.may_contain(hash), "{context} {slice:02x?}");
+                    assert!(decoded.may_contain(hash), "{context} {slice:02x?}");
+                }
+            }
         }
-        assert!(hashes.hashes.is_empty());
-        assert!(hashes.finish().is_none());
+        assert!(reach.iter().all(|&n| n > 0), "{reach:?}");
     }
 
     #[test]
