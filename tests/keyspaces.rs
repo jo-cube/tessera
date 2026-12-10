@@ -588,8 +588,16 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         0 => vec![step as u8; options.memtable_size / 4],
         _ => step.to_be_bytes().to_vec(),
     };
-    let cache_hits = |engine: &Engine| engine.core.records.as_ref().map_or(0, |r| r.lookups().0);
-    let mut hits = 0;
+    let cache_hits = |engine: &Engine| {
+        let records = engine.core.records.as_ref().map_or(0, |r| r.lookups().0);
+        let blocks = engine.core.blocks.as_ref().map_or(0, |b| b.stats().hits);
+        [records, blocks]
+    };
+    let mut hits = [0; 2];
+    let add = |hits: &mut [u64; 2], more: [u64; 2]| {
+        hits[0] += more[0];
+        hits[1] += more[1];
+    };
     // Checkpoints taken inside each job, and those with a bounded view.
     let mut inside = [0; 3];
     let mut views = 0;
@@ -827,7 +835,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         if reopen {
             snapshots.clear();
             handles.clear();
-            hits += cache_hits(&engine);
+            add(&mut hits, cache_hits(&engine));
             engine.close().unwrap();
             engine = Engine::open(&dir, options).unwrap();
             pause.install(&engine);
@@ -837,7 +845,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
             // A crash: what was written after the checkpoint is lost.
             snapshots.clear();
             handles.clear();
-            hits += cache_hits(&engine);
+            add(&mut hits, cache_hits(&engine));
             drop(std::mem::replace(&mut engine, copied));
             std::fs::remove_dir_all(&dir).unwrap();
             dir = copy;
@@ -857,8 +865,13 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
             }
         }
     }
-    hits += cache_hits(&engine);
-    assert_eq!(hits > 0, options.record_cache_size > 0, "{hits} cache hits");
+    add(&mut hits, cache_hits(&engine));
+    let caches = [options.record_cache_size, options.block_cache_size];
+    for (hits, size) in hits.into_iter().zip(caches) {
+        assert_eq!(hits > 0, size > 0, "{hits} hits in a cache of {size} bytes");
+    }
+    snapshots.clear();
+    drop_every_keyspace(&engine, &model);
     // The model reaches every state it checkpoints inside.
     assert!(
         inside.iter().all(|&n| n > 0),
@@ -870,6 +883,45 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         assert!(dictionary_cuts > 0, "no checkpoint held a dictionary run");
     }
     engine.close().unwrap();
+}
+
+/// Drops every keyspace while a snapshot holds them all. Their cached
+/// records are forgotten at once; their cached blocks stay while the
+/// snapshot still reads them and leave once nothing holds their runs.
+fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
+    let spaces: Vec<_> = engine
+        .keyspaces()
+        .into_iter()
+        .map(|name| engine.keyspace(&name).unwrap())
+        .collect();
+    let blocks = engine.core.blocks.as_deref();
+    let held = engine.snapshot();
+    let cached = blocks.map_or(0, |blocks| {
+        blocks.drain_retired();
+        blocks.held_blocks()
+    });
+    for ks in &spaces {
+        assert!(engine.drop_keyspace(ks.name()).unwrap());
+    }
+    if let Some(records) = &engine.core.records {
+        assert_eq!(records.len(), 0);
+    }
+    let Some(blocks) = blocks else {
+        return;
+    };
+    blocks.drain_retired();
+    assert_eq!(blocks.held_blocks(), cached);
+    let mut reader = held.reader();
+    for ks in &spaces {
+        assert_eq!(&contents(&mut reader, ks), &model[ks.name()]);
+    }
+    drop(reader);
+    drop(held);
+    // A discarded job of the worker's releases its inputs as it ends.
+    crate::test_support::wait_until(|| {
+        blocks.drain_retired();
+        blocks.held_blocks() == 0
+    });
 }
 
 /// [`small`], with blocks small enough that runs hold many and index
@@ -896,22 +948,23 @@ fn every_state_of_the_keyspace_model_recovers_exactly() {
     keyspace_model(1, 1000, 1024, false, modelled());
 }
 
-/// [`modelled`], with a record cache.
+/// [`modelled`], with a record cache and a block cache.
 fn cached() -> Options {
     Options {
         record_cache_size: 64 << 10,
+        block_cache_size: 256 << 10,
         ..modelled()
     }
 }
 
 #[test]
-fn every_state_of_the_keyspace_model_recovers_with_the_record_cache_on() {
+fn every_state_of_the_keyspace_model_recovers_with_both_caches_on() {
     keyspace_model(3, 1000, 1024, false, cached());
 }
 
 #[test]
 #[ignore = "long keyspace model campaign"]
-fn long_keyspace_model_with_the_record_cache_on() {
+fn long_keyspace_model_with_both_caches_on() {
     for seed in [2, 4] {
         keyspace_model(campaign_seed(seed), 1500, 1024, false, cached());
     }

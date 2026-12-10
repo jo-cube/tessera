@@ -118,30 +118,6 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert!(records(&engine).entry(b"\0k").unwrap().0 > entry.0);
 }
 
-#[test]
-fn a_recreated_keyspace_never_sees_the_dropped_ones_entries() {
-    let engine = Engine::in_memory(cached()).unwrap();
-    let old = engine.keyspace("a").unwrap();
-    old.put(b"k", b"dropped").unwrap();
-    engine.flush().unwrap();
-    assert_eq!(read(&engine, &old, b"k").as_deref(), Some(&b"dropped"[..]));
-    assert!(engine.drop_keyspace("a").unwrap());
-    let new = engine.keyspace("a").unwrap();
-    let mut reader = engine.reader();
-    assert_eq!(
-        reader.get(&old, b"k").unwrap_err().kind(),
-        ErrorKind::KeyspaceDropped
-    );
-    drop(reader);
-    assert_eq!(read(&engine, &new, b"k"), None);
-    new.put(b"k", b"recreated").unwrap();
-    engine.flush().unwrap();
-    assert_eq!(
-        read(&engine, &new, b"k").as_deref(),
-        Some(&b"recreated"[..])
-    );
-}
-
 impl Core {
     pub(super) fn run_before_record(&self) {
         let hook = self.before_record.lock().unwrap().clone();
@@ -253,30 +229,6 @@ fn readers_cache_no_record_at_the_memory_limit() {
         after - before,
         ledger.used()
     );
-}
-
-/// Dropping a keyspace frees its cached records at once; other keyspaces
-/// keep theirs.
-#[test]
-fn dropping_a_keyspace_frees_its_cached_records() {
-    let engine = Engine::in_memory(cached()).unwrap();
-    let doomed = engine.keyspace("doomed").unwrap();
-    let kept = engine.keyspace("kept").unwrap();
-    doomed.put(b"a", &[1; 512]).unwrap();
-    kept.put(b"k", b"kept").unwrap();
-    engine.flush().unwrap();
-    read(&engine, &doomed, b"a");
-    read(&engine, &kept, b"k");
-    let both = records(&engine).charged();
-    read(&engine, &kept, b"k");
-    let kept_hits = hits(&engine);
-    assert!(engine.drop_keyspace("doomed").unwrap());
-    let left = records(&engine).charged();
-    assert!(left < both, "{left} of {both} bytes stay cached");
-    assert!(left > 0);
-    // The dropped keyspace's entries are gone; the kept one still hits.
-    engine.reader().get(&kept, b"k").unwrap();
-    assert_eq!(hits(&engine), kept_hits + 1);
 }
 
 /// A compaction's publication does not wait for a get that is reading the

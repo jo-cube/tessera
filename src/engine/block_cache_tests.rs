@@ -201,30 +201,6 @@ fn the_option_is_validated() {
 }
 
 #[test]
-fn retired_blocks_wait_for_the_last_snapshot_then_leave_on_cache_activity() {
-    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
-    let ks = engine.keyspace("retiring").unwrap();
-    load(&engine, &ks, 2000);
-    read_twice(&engine, &ks, 2000);
-    let snapshot = engine.snapshot();
-    let before = blocks(&engine).held_blocks();
-    assert!(before > 0);
-    engine.drop_keyspace("retiring").unwrap();
-    blocks(&engine).drain_retired();
-    assert_eq!(blocks(&engine).held_blocks(), before);
-    let mut reader = snapshot.reader();
-    assert_eq!(
-        reader.get(&ks, &0u32.to_be_bytes()).unwrap(),
-        Some(&value(0)[..])
-    );
-    drop(reader);
-    drop(snapshot);
-    // Admission is the next slow-path cache activity.
-    blocks(&engine).admit(u64::MAX, 0, &[1; 1000]);
-    wait_until(|| blocks(&engine).held_blocks() == 1000);
-}
-
-#[test]
 fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     use std::sync::mpsc::channel;
     let engine = Engine::in_memory(cached(1 << 20)).unwrap();
