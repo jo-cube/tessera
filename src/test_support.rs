@@ -46,6 +46,29 @@ pub(crate) fn edge_keys(rng: &mut Rng, count: usize, max_len: usize) -> Vec<Vec<
     keys.into_iter().collect()
 }
 
+/// A probe near `keys`, or the empty key if there are none: one of the
+/// keys, the empty key, a run of `0xff`, or a key cut short, extended by a
+/// zero byte or with its last byte raised. These sit at every boundary the
+/// keys make.
+pub(crate) fn near(rng: &mut Rng, keys: &[Vec<u8>]) -> Vec<u8> {
+    let Some(key) = keys.get(rng.below(keys.len().max(1))) else {
+        return Vec::new();
+    };
+    let mut key = key.clone();
+    match rng.below(7) {
+        0 => key.clear(),
+        1 => key = vec![0xff; 1 + rng.below(4)],
+        2 => key.truncate(rng.below(key.len() + 1)),
+        3 => key.push(0),
+        4 => match key.last_mut() {
+            Some(last) if *last < 0xff => *last += 1,
+            _ => key.push(1),
+        },
+        _ => {}
+    }
+    key
+}
+
 /// The seed a long campaign uses in place of its fixed `seed`: `seed` itself
 /// unless `TESSERA_TEST_SEED` holds a `u64`, and otherwise one derived from
 /// both, so that each of a campaign's streams still differs.

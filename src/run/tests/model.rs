@@ -13,31 +13,13 @@ use crate::run::{
     Codec, CompactLimits, Encoding, LogicalWorkspace, MergeCursor, MergeWorkspace,
     PersistedFilters, ReadWorkspace, Run, RunSet, RunView, SharedDictionary, compact, latest_in,
 };
-use crate::test_support::Rng;
+use crate::test_support::{Rng, near};
 
 /// Bounds a collecting loop, so a cursor that stops advancing fails.
 const RECORD_BOUND: usize = 200_000;
 
 fn dictionary() -> Arc<SharedDictionary> {
     super::dictionary::trained(5, Arc::default())
-}
-
-/// A probe near `keys`: a key, the empty key, a run of `0xff`, or a key cut
-/// short, extended by a zero byte or with its last byte raised.
-pub(super) fn near(rng: &mut Rng, keys: &[Vec<u8>]) -> Vec<u8> {
-    let mut key = keys[rng.below(keys.len())].clone();
-    match rng.below(7) {
-        0 => key.clear(),
-        1 => key = vec![0xff; 1 + rng.below(4)],
-        2 => key.truncate(rng.below(key.len() + 1)),
-        3 => key.push(0),
-        4 => match key.last_mut() {
-            Some(last) if *last < 0xff => *last += 1,
-            _ => key.push(1),
-        },
-        _ => {}
-    }
-    key
 }
 
 const RULES: [PartitionKey; 4] = [

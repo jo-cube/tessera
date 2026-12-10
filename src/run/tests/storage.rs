@@ -277,23 +277,9 @@ fn versions_of(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Version> {
     out
 }
 
-/// A bound near `keys`: none, a key, the empty key, a run of `0xff`, or a
-/// key cut short, extended by a zero byte or with its last byte raised.
+/// A bound near `keys`, or none.
 fn near(rng: &mut Rng, keys: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let mut key = keys[rng.below(keys.len())].clone();
-    match rng.below(8) {
-        0 => return None,
-        1 => key.clear(),
-        2 => key = vec![0xff; 1 + rng.below(4)],
-        3 => key.truncate(rng.below(key.len() + 1)),
-        4 => key.push(0),
-        5 => match key.last_mut() {
-            Some(last) if *last < 0xff => *last += 1,
-            _ => key.push(1),
-        },
-        _ => {}
-    }
-    Some(key)
+    (rng.below(8) != 0).then(|| crate::test_support::near(rng, keys))
 }
 
 /// Builds runs over keys of every shape and takes bounded views of them,

@@ -341,27 +341,6 @@ fn expected_flags(records: &[Owned]) -> u8 {
         | (u8::from(small) * super::U8_META)
 }
 
-/// A probe near `keys`: a key, the empty key, a run of `0xff`, or a key cut
-/// short, extended by a zero byte or with its last byte raised.
-fn near(rng: &mut Rng, records: &[Owned]) -> Vec<u8> {
-    let Some(record) = records.get(rng.below(records.len().max(1))) else {
-        return Vec::new();
-    };
-    let mut key = record.0.clone();
-    match rng.below(7) {
-        0 => key.clear(),
-        1 => key = vec![0xff; 1 + rng.below(4)],
-        2 => key.truncate(rng.below(key.len() + 1)),
-        3 => key.push(0),
-        4 => match key.last_mut() {
-            Some(last) if *last < 0xff => *last += 1,
-            _ => key.push(1),
-        },
-        _ => {}
-    }
-    key
-}
-
 /// A validated block and an unchecked view of `bytes` both iterate exactly
 /// `records` and find the newest version of every key and nothing near
 /// them; one position, reused in any direction, seeks to the first record
@@ -378,7 +357,8 @@ fn assert_reads_like(bytes: &[u8], records: &[Owned], position: &mut BlockPositi
         newest.insert(key.clone(), (*seq, value_of(value)));
     }
     let mut probes: Vec<Vec<u8>> = newest.keys().cloned().collect();
-    probes.extend((0..100).map(|_| near(rng, records)));
+    let keys = probes.clone();
+    probes.extend((0..100).map(|_| crate::test_support::near(rng, &keys)));
     for probe in &probes {
         let expected = newest
             .get(probe)
