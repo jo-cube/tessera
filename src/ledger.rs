@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! {
+    /// Times [`Ledger::wait`] parked this thread.
+    static THREAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a charge pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Account {
@@ -301,6 +307,13 @@ impl Ledger {
         self.waits.load(SeqCst)
     }
 
+    /// Number of times [`Ledger::wait`] has parked the calling thread, on
+    /// any ledger.
+    #[cfg(test)]
+    pub(crate) fn thread_waits() -> usize {
+        THREAD_WAITS.with(std::cell::Cell::get)
+    }
+
     /// Highest [`Ledger::within_shares`] seen after any charge grew, and
     /// resets it to the current value.
     #[cfg(test)]
@@ -473,7 +486,10 @@ impl Ledger {
         self.waiting.fetch_add(1, SeqCst);
         if !ready(self) {
             #[cfg(test)]
-            self.waits.fetch_add(1, SeqCst);
+            {
+                self.waits.fetch_add(1, SeqCst);
+                THREAD_WAITS.with(|waits| waits.set(waits.get() + 1));
+            }
             let _waiting = waiting();
             match timeout {
                 Some(timeout) => drop(
