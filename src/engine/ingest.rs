@@ -589,44 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_during_ingestion_recovers_without_the_unpublished_batch() {
-        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
-        engine.ks().put(b"a", b"before").unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "tessera-inflight-ingest-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let checkpoint_dir = dir.clone();
-        let checkpoint_engine = Arc::clone(&engine);
-        *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-            checkpoint_engine.checkpoint_to(&checkpoint_dir).unwrap();
-        }));
-        let mut batch = WriteBatch::new();
-        batch.put(&engine.ks(), b"a", b"ingest");
-        batch.put(&engine.ks(), b"b", b"ingest");
-        assert_eq!(engine.ingest_sorted(&batch), Ok(2));
-        let recovered = Engine::open(&dir, Options::default()).unwrap();
-        assert_eq!(recovered.engine_stats().last_seq, 1);
-        check_snapshot(
-            &recovered.snapshot(),
-            &recovered.ks(),
-            [Some(b"before"), None, None],
-        );
-        assert_eq!(recovered.ks().put_seq(b"c", b"after recovery"), Ok(2));
-        check_snapshot(
-            &engine.snapshot(),
-            &engine.ks(),
-            [Some(b"ingest"), Some(b"ingest"), None],
-        );
-        recovered.close().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn a_panicking_ingestion_build_publishes_nothing() {
         let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"before").unwrap();

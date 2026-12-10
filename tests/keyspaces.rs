@@ -888,14 +888,14 @@ fn largest_keys() -> Options {
 }
 
 #[test]
-fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
+fn every_state_of_the_keyspace_model_recovers_exactly() {
     for seed in [1, 2] {
         keyspace_model(seed, 1500, 1024, false, modelled());
     }
 }
 
 #[test]
-fn a_keyspace_model_agrees_with_the_record_cache_on() {
+fn every_state_of_the_keyspace_model_recovers_with_the_record_cache_on() {
     let options = Options {
         record_cache_size: 64 << 10,
         ..modelled()

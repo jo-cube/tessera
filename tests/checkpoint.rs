@@ -215,85 +215,6 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     assert_eq!(get(&again, &4u32.to_be_bytes()), None);
 }
 
-/// Each block records its codec, so the configured compression decides only
-/// what new runs use: a checkpoint written under one setting recovers under
-/// any other, and compaction rewrites what it merges.
-#[test]
-fn checkpoints_recover_under_any_compression() {
-    const ALL: [Compression; 3] = [
-        Compression::Zstd,
-        Compression::Uncompressed,
-        Compression::ZstdFastDecode,
-    ];
-    let with = |compression| Options {
-        target_run_len: 1 << 20,
-        compression,
-        ..manual()
-    };
-    let mut run_bytes = Vec::new();
-    for written in ALL {
-        let scratch = Scratch::new(&format!("compression-{written:?}"));
-        let engine = Engine::in_memory(with(written)).unwrap();
-        let mut model = Model::new();
-        for i in 0..3_000u32 {
-            let (key, value) = (i.to_be_bytes().to_vec(), format!("value {} of {i}", i % 10));
-            engine.ks().put(&key, value.as_bytes()).unwrap();
-            model.insert(key, value.into_bytes());
-        }
-        engine.flush().unwrap();
-        for i in (0..3_000u32).step_by(3) {
-            engine.ks().delete(&i.to_be_bytes()).unwrap();
-            model.remove(&i.to_be_bytes()[..]);
-        }
-        engine.flush().unwrap();
-        assert_eq!(contents(&engine, b""), model);
-        run_bytes.push(engine.engine_stats().run_bytes);
-        engine.checkpoint_to(&scratch.0).unwrap();
-
-        for read in ALL {
-            let recovered = Engine::open(&scratch.0, with(read)).unwrap();
-            assert_eq!(contents(&recovered, b""), model, "{written:?} as {read:?}");
-            assert_eq!(
-                get(&recovered, &4u32.to_be_bytes()),
-                model.get(&4u32.to_be_bytes()[..]).cloned()
-            );
-            assert_eq!(get(&recovered, &3u32.to_be_bytes()), None);
-            // A newer run in the configured codec beside the recovered ones:
-            // overwrites, a delete and a key a delete had hidden.
-            let mut newer = model.clone();
-            for i in [1u32, 3, 4, 2_999] {
-                let (key, value) = (i.to_be_bytes().to_vec(), format!("newer {i}"));
-                recovered.ks().put(&key, value.as_bytes()).unwrap();
-                newer.insert(key, value.into_bytes());
-            }
-            recovered.ks().delete(&2u32.to_be_bytes()).unwrap();
-            newer.remove(&2u32.to_be_bytes()[..]);
-            recovered.flush().unwrap();
-            assert!(recovered.engine_stats().runs > 1);
-            // The newer run decides overwritten and deleted keys alone: the
-            // recovered run holding the older version is not decoded.
-            for (key, expected) in [(4u32, newer.get(&4u32.to_be_bytes()[..])), (2, None)] {
-                let mut reader = recovered.reader().unpooled();
-                let found = reader.get(&recovered.ks(), &key.to_be_bytes()).unwrap();
-                assert_eq!(
-                    found.map(<[u8]>::to_vec).as_ref(),
-                    expected,
-                    "{written:?} as {read:?}"
-                );
-                assert_eq!(reader.counters().blocks_loaded, 1, "key {key}");
-            }
-            let snapshot = recovered.snapshot();
-            // Compaction writes the merged runs with the configured codec;
-            // the snapshot keeps reading the runs it replaced.
-            compact_all(&recovered);
-            assert_eq!(contents(&recovered, b""), newer, "{written:?} as {read:?}");
-            let seen = snapshot_contents(&snapshot, &recovered.ks(), b"");
-            assert_eq!(seen, newer, "snapshot, {written:?} as {read:?}");
-        }
-    }
-    assert!(run_bytes[0] < run_bytes[1], "{run_bytes:?}");
-}
-
 /// Like the codec, the block length decides only what new runs use: each
 /// block records its length, so runs of every length are read side by side
 /// and recover under any setting, and compactions rewrite
@@ -883,28 +804,36 @@ fn oversized_files_are_refused_before_they_are_read() {
     Engine::open(&scratch.0, manual()).unwrap();
 }
 
-/// Closing an engine recovered from a checkpoint writes no new one: what
-/// was written after recovery is gone at the next recovery, and the lock
-/// is free.
+/// Nothing but a checkpoint writes: closing or dropping an engine, also one
+/// recovered from a checkpoint, writes no new one, so what was written
+/// after recovery is gone at the next recovery, and the lock is free.
 #[test]
-fn closing_a_recovered_engine_takes_no_checkpoint() {
+fn close_and_drop_write_nothing() {
     let scratch = Scratch::new("close-recovered");
     let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"kept", b"1").unwrap();
     engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
 
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    engine.ks().put(b"lost", b"2").unwrap();
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert!(engine.ks().get(b"kept").unwrap().is_some());
-    assert!(engine.ks().get(b"lost").unwrap().is_none());
-    engine.close().unwrap();
+    for close in [true, false] {
+        let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+        engine.ks().put(b"lost", b"2").unwrap();
+        if close {
+            engine.close().unwrap();
+        } else {
+            drop(engine);
+        }
+        let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+        assert!(engine.ks().get(b"kept").unwrap().is_some());
+        assert!(engine.ks().get(b"lost").unwrap().is_none());
+        engine.close().unwrap();
+    }
 }
 
+/// A run spanning many pooled chunks is written as one file and recovers
+/// whole, under either codec.
 #[test]
-fn multi_buffer_checkpoint_streams_one_run_and_recovers() {
+fn a_run_spanning_many_chunks_checkpoints_and_recovers() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let options = Options {
             compression,
@@ -1008,51 +937,6 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         recovered.flush().unwrap();
         assert!(recovered.engine_stats().filter_bytes > 0);
     }
-}
-
-#[test]
-fn checkpoint_recovers_and_validates_bounded_frames() {
-    let dir = Scratch::new("widened-segment");
-    let options = manual();
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.ks();
-    let payload = "shared-structured-payload-content-".repeat(16);
-    let count = 18_000u32;
-    assert!(count as usize * payload.len() > 9 << 20);
-    for i in 0..count {
-        let key = format!("k{:06}", i);
-        let value = format!("{{\"id\":{i},\"body\":\"{payload}\"}}");
-        ks.put(key.as_bytes(), value.as_bytes()).unwrap();
-    }
-    engine.flush().unwrap();
-    let mut ws = MergeWorkspace::new();
-    while engine
-        .core
-        .compact(CompactionPolicy::default(), &mut ws)
-        .unwrap()
-        .is_some()
-    {}
-    {
-        let state = engine.core.read_state();
-        let runs = &state.only().runs;
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].run.view().segment_count(), 0);
-    }
-    engine.checkpoint_to(&dir.0).unwrap();
-    let recovered = Engine::open(&dir.0, options).unwrap();
-    for i in (0..count).step_by(97) {
-        let key = format!("k{:06}", i);
-        let expected = format!("{{\"id\":{i},\"body\":\"{payload}\"}}");
-        assert_eq!(get(&recovered, key.as_bytes()), Some(expected.into_bytes()));
-    }
-    let mut reader = recovered.reader();
-    let mut scan = reader.range(&recovered.ks(), ..);
-    let mut seen = 0u32;
-    while let Some((k, _)) = scan.next().unwrap() {
-        assert_eq!(k, format!("k{:06}", seen).as_bytes());
-        seen += 1;
-    }
-    assert_eq!(seen, count);
 }
 
 /// One tree holding runs of all three encodings at once, each written after

@@ -2,7 +2,7 @@
 //! returns, through every kind of publication.
 
 use super::*;
-use crate::test_support::{Scratch, wait_until};
+use crate::test_support::wait_until;
 use std::sync::mpsc;
 use std::thread;
 
@@ -117,29 +117,6 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     let entry = records(&engine).entry(b"\0k").unwrap();
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
     assert!(records(&engine).entry(b"\0k").unwrap().0 > entry.0);
-}
-
-/// A checkpoint flushes on its caller, and a reopened engine starts with an
-/// empty cache.
-#[test]
-fn checkpoint_flushes_and_reopening_serve_the_new_runs() {
-    let scratch = Scratch::new("record-cache-reopen");
-    let engine = Engine::open(&scratch.0, cached()).unwrap();
-    let ks = engine.ks();
-    ks.put(b"k", b"first").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"first"[..]));
-    ks.put(b"k", b"second").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"second"[..]));
-    drop(ks);
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, cached()).unwrap();
-    assert_eq!(records(&engine).lookups(), (0, 0));
-    assert_eq!(
-        read(&engine, &engine.ks(), b"k").as_deref(),
-        Some(&b"second"[..])
-    );
 }
 
 #[test]

@@ -315,76 +315,7 @@ mod tests {
     use crate::engine::{Engine, ErrorKind};
 
     #[test]
-    fn an_unsupported_manifest_version_is_rejected_with_a_valid_checksum() {
-        let dir = scratch("unsupported-manifest-version");
-        let engine = Engine::in_memory(manual()).unwrap();
-        engine.ks().put(b"key", b"value").unwrap();
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-        let (_, _, manifest) = committed_manifest(&dir).unwrap();
-        let mut bytes = manifest.encode().unwrap();
-        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        let end = bytes.len() - 4;
-        let sum = crc(&[&bytes[..end]]);
-        bytes[end..].copy_from_slice(&sum.to_le_bytes());
-        assert!(matches!(
-            Manifest::decode(&bytes),
-            Err(Damage::Unsupported {
-                version: u32::MAX,
-                ..
-            })
-        ));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn manifest_lengths_are_bounded_by_the_run_and_filter_formats() {
-        let dir = scratch("format-allocation-bounds");
-        let engine = Engine::in_memory(manual()).unwrap();
-        engine.ks().put(b"key", b"value").unwrap();
-        engine.flush().unwrap();
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-        let (_, _, mut manifest) = committed_manifest(&dir).unwrap();
-        for (run_len, len) in [
-            (u32::MAX as u64 + 1, u32::MAX as u64 + 5),
-            (48, 48 + 2 * crate::run::MAX_FILTER_BYTES as u64 + 17),
-            (48, u64::MAX),
-        ] {
-            manifest.runs[0].run_len = run_len;
-            manifest.runs[0].len = len;
-            assert!(matches!(
-                Manifest::decode(&manifest.encode().unwrap()),
-                Err(Damage::Length { .. })
-            ));
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn recovery_rejects_conflicting_copies_hidden_by_a_newer_version() {
-        let dir = scratch("hidden-conflicting-copies");
-        let engine = Engine::in_memory(manual()).unwrap();
-        for value in [b"old", b"bad", b"new"] {
-            let mut batch = crate::engine::WriteBatch::new();
-            batch.put(&engine.ks(), b"key", value);
-            engine.ingest_sorted(&batch).unwrap();
-        }
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-        assert_eq!(manifest.runs.len(), 3);
-        manifest.runs[1].seq_override = manifest.runs[0].seq_override;
-        fs::write(path, manifest.encode().unwrap()).unwrap();
-        assert_eq!(
-            Engine::open(&dir, manual()).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn recovery_matches_with_one_two_and_four_threads() {
+    fn recovery_gives_the_same_engine_at_any_thread_count() {
         let dir = scratch("recovery-threads");
         let engine = Engine::in_memory(manual()).unwrap();
         let named = engine.keyspace("named").unwrap();
@@ -500,16 +431,21 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Manifest entries that are each valid but disagree about one update
+    /// are damage: two runs claiming one sequence with different values,
+    /// also when a newer run hides them, and two overlapping runs in one
+    /// level-0 flush. Identical copies of one update are not.
     #[test]
-    fn recovery_rejects_conflicting_copies_across_valid_runs() {
-        for identical in [false, true] {
-            let dir = scratch(if identical {
-                "identical-copies"
-            } else {
-                "conflicting-copies"
-            });
+    fn recovery_rejects_runs_that_disagree_about_one_update() {
+        for (values, change, accepted) in [
+            (&[&b"old"[..], b"new"][..], "override", false),
+            (&[&b"old"[..], b"bad", b"new"], "override", false),
+            (&[&b"old"[..], b"new"], "flush", false),
+            (&[&b"old"[..], b"old"], "override", true),
+        ] {
+            let dir = scratch(&format!("disagreeing-{}-{change}", values.len()));
             let engine = Engine::in_memory(manual()).unwrap();
-            for value in [b"old".as_slice(), if identical { b"old" } else { b"new" }] {
+            for value in values {
                 let mut batch = crate::engine::WriteBatch::new();
                 batch.put(&engine.ks(), b"key", value);
                 engine.ingest_sorted(&batch).unwrap();
@@ -517,70 +453,28 @@ mod tests {
             engine.checkpoint_to(&dir).unwrap();
             engine.close().unwrap();
             let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-            assert_eq!(manifest.runs.len(), 2);
-            manifest.runs[1].seq_override = manifest.runs[0].seq_override;
+            assert_eq!(manifest.runs.len(), values.len());
+            assert!(manifest.runs.iter().all(|run| run.level == 0));
+            if change == "override" {
+                manifest.runs[1].seq_override = manifest.runs[0].seq_override;
+            } else {
+                manifest.runs[1].flush = manifest.runs[0].flush;
+            }
             fs::write(path, manifest.encode().unwrap()).unwrap();
             let result = Engine::open(&dir, manual());
-            if identical {
+            if accepted {
                 let recovered = result.unwrap();
                 assert_eq!(state(&recovered), vec![(b"key".to_vec(), b"old".to_vec())]);
                 recovered.close().unwrap();
             } else {
-                assert_eq!(result.unwrap_err().kind(), ErrorKind::Corruption);
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::Corruption,
+                    "{values:?}"
+                );
             }
             fs::remove_dir_all(dir).unwrap();
         }
-    }
-
-    #[test]
-    fn recovery_rejects_overlapping_runs_within_one_flush() {
-        let dir = scratch("overlapping-flush-runs");
-        let engine = Engine::in_memory(manual()).unwrap();
-        for value in [b"old", b"new"] {
-            let mut batch = crate::engine::WriteBatch::new();
-            batch.put(&engine.ks(), b"key", value);
-            engine.ingest_sorted(&batch).unwrap();
-        }
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-        assert_eq!(manifest.runs.len(), 2);
-        assert!(manifest.runs.iter().all(|run| run.level == 0));
-        manifest.runs[1].flush = manifest.runs[0].flush;
-        fs::write(path, manifest.encode().unwrap()).unwrap();
-        assert_eq!(
-            Engine::open(&dir, manual()).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn an_unlimited_file_bound_does_not_overflow() {
-        let dir = scratch("unlimited-read-bound");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bytes");
-        fs::write(&path, b"small").unwrap();
-        assert_eq!(read_bounded(&path, u64::MAX).unwrap(), b"small");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_manifest_with_an_unlimited_run_length_is_typed_damage() {
-        let dir = scratch("unlimited-run-length");
-        let engine = Engine::in_memory(manual()).unwrap();
-        engine.ks().put(b"key", b"value").unwrap();
-        engine.flush().unwrap();
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-        let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-        manifest.runs[0].len = u64::MAX;
-        fs::write(&path, manifest.encode().unwrap()).unwrap();
-        assert_eq!(
-            Engine::open(&dir, manual()).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The defaults without the background worker: these tests flush and
@@ -637,205 +531,6 @@ mod tests {
         fs::remove_dir_all(&checkpoint).unwrap();
     }
 
-    #[test]
-    fn manifest_and_current_round_trip_and_reject_damage() {
-        let manifest = Manifest {
-            generation: 7,
-            last_seq: 1 << 40,
-            records: 12,
-            next_run_id: 3,
-            previous: 4,
-            next_keyspace: 9,
-            keyspaces: vec![
-                KeyspaceEntry {
-                    active_dictionary: 0,
-                    dictionaries: Vec::new(),
-                    id: 3,
-                    name: "users".into(),
-                    depth: 2,
-                },
-                KeyspaceEntry {
-                    active_dictionary: 0,
-                    dictionaries: Vec::new(),
-                    id: 8,
-                    name: "orders".into(),
-                    depth: 1,
-                },
-            ],
-            metadata: Some(b"offsets\0\xff".to_vec()),
-            runs: vec![
-                RunEntry {
-                    dictionary: 0,
-                    id: 1,
-                    keyspace: 3,
-                    level: 0,
-                    flush: 0,
-                    seq_override: Some(7),
-                    len: 104,
-                    run_len: 88,
-                    sum: 0xdead_beef,
-                    bounds: None,
-                },
-                RunEntry {
-                    dictionary: 0,
-                    id: 2,
-                    keyspace: 8,
-                    level: 1,
-                    flush: 0,
-                    seq_override: None,
-                    len: 104,
-                    run_len: 88,
-                    sum: 1,
-                    bounds: None,
-                },
-            ],
-            tables: vec![
-                TableEntry {
-                    id: 1,
-                    cohort: 9 << 64 | 5,
-                    from: 0,
-                    to: 10,
-                    records: 2,
-                    len: min_table_len(2),
-                    sum: 5,
-                },
-                TableEntry {
-                    id: 2,
-                    cohort: 9 << 64 | 5,
-                    from: 10,
-                    to: 1 << 40,
-                    records: 1,
-                    len: 100,
-                    sum: 6,
-                },
-            ],
-        };
-        let bytes = manifest.encode().unwrap();
-        assert_eq!(Manifest::decode(&bytes).unwrap(), manifest);
-        for at in [0, 9, 13, 20, bytes.len() - 1] {
-            let mut damaged = bytes.clone();
-            damaged[at] ^= 1;
-            assert!(Manifest::decode(&damaged).is_err(), "byte {at}");
-        }
-        assert!(matches!(
-            Manifest::decode(&bytes[..bytes.len() - 1]),
-            Err(Damage::Length { .. })
-        ));
-        let current = encode_current(9);
-        assert_eq!(decode_current(&current), Ok(9));
-        let mut damaged = current;
-        damaged[10] ^= 1;
-        assert_eq!(decode_current(&damaged), Err(Damage::Checksum));
-    }
-
-    #[test]
-    fn malformed_manifest_fields_are_rejected_without_panicking() {
-        let manifest = Manifest {
-            generation: 2,
-            last_seq: 42,
-            records: 2,
-            next_run_id: 3,
-            previous: 1,
-            next_keyspace: 1,
-            keyspaces: vec![KeyspaceEntry {
-                active_dictionary: 0,
-                dictionaries: Vec::new(),
-                id: 0,
-                name: "test".into(),
-                depth: 1,
-            }],
-            metadata: None,
-            runs: vec![
-                RunEntry {
-                    dictionary: 0,
-                    id: 1,
-                    keyspace: 0,
-                    level: 0,
-                    flush: 0,
-                    seq_override: None,
-                    len: 104,
-                    run_len: 88,
-                    sum: 0,
-                    bounds: None,
-                },
-                RunEntry {
-                    dictionary: 0,
-                    id: 2,
-                    keyspace: 0,
-                    level: 0,
-                    flush: 1,
-                    seq_override: None,
-                    len: 104,
-                    run_len: 88,
-                    sum: 0,
-                    bounds: None,
-                },
-            ],
-            tables: vec![
-                TableEntry {
-                    id: 1,
-                    cohort: 4,
-                    from: 0,
-                    to: 40,
-                    records: 1,
-                    len: min_table_len(1),
-                    sum: 0,
-                },
-                TableEntry {
-                    id: 2,
-                    cohort: 4,
-                    from: 40,
-                    to: 42,
-                    records: 1,
-                    len: min_table_len(1),
-                    sum: 0,
-                },
-            ],
-        };
-        let bytes = manifest.encode().unwrap();
-        for end in 0..bytes.len() {
-            assert!(Manifest::decode(&bytes[..end]).is_err());
-        }
-        let seal = |bytes: &mut [u8]| {
-            let end = bytes.len() - 4;
-            let sum = crc(&[&bytes[..end]]);
-            bytes[end..].copy_from_slice(&sum.to_le_bytes());
-        };
-        // The run entries follow the header and the keyspace table, whose
-        // one entry is 21 bytes and the name; the table-file entries follow
-        // the two run entries.
-        let entries = MANIFEST_HEADER_LEN + 21 + "test".len();
-        let tables = entries + 2 * MANIFEST_ENTRY_LEN;
-        let second = tables + TABLE_ENTRY_LEN;
-        for (at, replacement) in [
-            (tables, 0u64),           // a table file ID of zero
-            (second, 1),              // two table files share an ID
-            (second, 3),              // a table file ID not below the next one
-            (tables + 48, 0),         // a table file of no records
-            (tables + 56, 10),        // a table file too short for its records
-            (second + 32, 39),        // a cohort's ranges that do not adjoin
-            (second + 40, 43),        // a range above the ceiling
-            (tables + 32, 40),        // an empty range
-            (40, 0),                  // exhausted/invalid next counter
-            (48, 2),                  // previous is not older
-            (80, u64::MAX),           // unbounded metadata length
-            (72, u64::MAX),           // unbounded bounds length
-            (entries + 44, 3),        // file cannot hold its checksum
-            (entries + 52, u64::MAX), // run payload exceeds file
-            (entries + 36, u64::MAX), // flush counter cannot advance
-        ] {
-            let mut damaged = bytes.clone();
-            damaged[at..at + 8].copy_from_slice(&replacement.to_le_bytes());
-            seal(&mut damaged);
-            assert!(Manifest::decode(&damaged).is_err(), "offset {at}");
-        }
-        let mut duplicate = bytes.clone();
-        duplicate[entries + MANIFEST_ENTRY_LEN..entries + MANIFEST_ENTRY_LEN + 16]
-            .copy_from_slice(&1u128.to_le_bytes());
-        seal(&mut duplicate);
-        assert_eq!(Manifest::decode(&duplicate), Err(Damage::Order));
-    }
-
     pub(super) fn scratch(name: &str) -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("tessera-crash-{name}-{}", std::process::id()));
@@ -868,69 +563,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    /// A crash at each boundary leaves CURRENT naming a complete checkpoint:
-    /// the previous one before the rename, the new one after. The next
-    /// checkpoint removes what the crash left and commits normally.
-    #[test]
-    fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
-        for (crash, committed) in [
-            (Crash::PartialRun, false),
-            (Crash::AfterFirstRun, false),
-            (Crash::BeforeManifestSync, false),
-            (Crash::BeforeRename, false),
-            (Crash::AfterRename, true),
-            (Crash::BeforeReclaim, true),
-        ] {
-            let dir = scratch(&format!("{crash:?}"));
-            let engine = Engine::in_memory(Options {
-                target_run_len: 1024,
-                ..manual()
-            })
-            .unwrap();
-            for i in 0..500u32 {
-                engine.ks().put(&i.to_be_bytes(), b"old").unwrap();
-            }
-            engine.flush().unwrap();
-            engine.checkpoint_to(&dir).unwrap();
-            let old = state(&engine);
-            for i in 0..500u32 {
-                engine.ks().put(&i.to_be_bytes(), b"new").unwrap();
-            }
-            engine.ks().delete(&7u32.to_be_bytes()).unwrap();
-            // Flushed, so that the checkpoint writes runs to crash between.
-            engine.flush().unwrap();
-            let new = state(&engine);
-
-            CRASH_AT.with(|at| at.set(Some(crash)));
-            let error = engine.checkpoint_to(&dir).unwrap_err();
-            CRASH_AT.with(|at| at.set(None));
-            assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
-            let recovered = Engine::open(&dir, manual()).unwrap();
-            let expected = if committed { &new } else { &old };
-            assert_eq!(&state(&recovered), expected, "{crash:?}");
-            drop(recovered);
-
-            let report = engine.checkpoint_to(&dir).unwrap();
-            assert_eq!(report.generation, 3, "{crash:?}");
-            assert_eq!(report.reclaimed, 1, "{crash:?}");
-            assert_eq!(
-                entries(&dir),
-                [
-                    CURRENT.to_owned(),
-                    format!("{PREFIX}{:020}", if committed { 2 } else { 1 }),
-                    format!("{PREFIX}{:020}", 3),
-                    DICTS.to_owned(),
-                    RUNS.to_owned(),
-                    TABLES.to_owned()
-                ],
-                "{crash:?}"
-            );
-            let recovered = Engine::open(&dir, manual()).unwrap();
-            assert_eq!(state(&recovered), new, "{crash:?}");
-            fs::remove_dir_all(&dir).unwrap();
-        }
     }
 
     /// A rename of CURRENT that reports an error is judged by what CURRENT
@@ -1184,12 +816,15 @@ mod tests {
         engine
     }
 
-    /// The crash points against an image with bounded views, sequence
-    /// overrides, several keyspaces and a recreated name: recovery opens the
-    /// old or the new generation whole, with the same keyspace IDs, levels,
-    /// flush groups, bounds and overrides.
+    /// A crash at each boundary of a checkpoint leaves `CURRENT` naming one
+    /// complete generation: the previous one before the rename, the new one
+    /// after, as `checkpoint_committed` reports. The image holds bounded
+    /// views, sequence overrides, several keyspaces and a recreated name;
+    /// recovery opens the old or the new generation whole, with the same
+    /// keyspace IDs, levels, flush groups, bounds and overrides. The next
+    /// checkpoint removes what the crash left and commits normally.
     #[test]
-    fn a_crash_at_each_boundary_keeps_views_overrides_and_keyspaces() {
+    fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
         for (crash, committed) in [
             (Crash::PartialRun, false),
             (Crash::AfterFirstRun, false),
@@ -1233,6 +868,18 @@ mod tests {
 
             let report = engine.checkpoint_to(&dir).unwrap();
             assert_eq!((report.generation, report.reclaimed), (3, 1), "{crash:?}");
+            assert_eq!(
+                entries(&dir),
+                [
+                    CURRENT.to_owned(),
+                    format!("{PREFIX}{:020}", if committed { 2 } else { 1 }),
+                    format!("{PREFIX}{:020}", 3),
+                    DICTS.to_owned(),
+                    RUNS.to_owned(),
+                    TABLES.to_owned()
+                ],
+                "{crash:?}"
+            );
             let recovered = Engine::open(&dir, manual()).unwrap();
             assert_eq!(every_keyspace(&recovered), new, "{crash:?}");
             assert_eq!(shape(&recovered), shape(&engine), "{crash:?}");

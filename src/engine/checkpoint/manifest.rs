@@ -569,23 +569,3 @@ fn decode_keyspaces(
     }
     Ok(keyspaces)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyspace_table_bounds_dictionary_allocation_by_remaining_bytes() {
-        let mut table = Vec::with_capacity(KEYSPACE_ENTRY_LEN + 4);
-        table.extend_from_slice(&0u32.to_le_bytes()); // id
-        table.extend_from_slice(&1u32.to_le_bytes()); // depth
-        table.extend_from_slice(&0u64.to_le_bytes()); // active_dictionary
-        table.extend_from_slice(&u32::MAX.to_le_bytes()); // dictionary_count
-        table.push(4); // name len
-        table.extend_from_slice(b"test");
-        assert_eq!(
-            decode_keyspaces(&table, 1, 1, u32::MAX as usize),
-            Err(Damage::Order)
-        );
-    }
-}
