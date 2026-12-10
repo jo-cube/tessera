@@ -17,6 +17,35 @@ impl Rng {
     }
 }
 
+/// `count` distinct keys, sorted, in the shapes that stress key order and
+/// index separators: the empty key, runs of `0xff`, families with long
+/// shared prefixes that differ late or only in length, keys that differ in
+/// their first byte and share a long tail (so separators are far shorter
+/// than keys), short binary keys, and a few lengths up to `max_len`.
+pub(crate) fn edge_keys(rng: &mut Rng, count: usize, max_len: usize) -> Vec<Vec<u8>> {
+    const BYTES: [u8; 6] = [0x00, 0x01, b'a', b'b', 0xfe, 0xff];
+    let families = [vec![b'p'; 48], vec![0xff; 24], b"user/0000/".to_vec()];
+    let mut keys = std::collections::BTreeSet::from([Vec::new()]);
+    while keys.len() < count {
+        let mut key = match rng.below(12) {
+            0 | 1 => vec![0xff; 1 + rng.below(8)],
+            2..5 => families[rng.below(families.len())].clone(),
+            5..8 => {
+                let tail = 8 + rng.below(56);
+                [vec![BYTES[rng.below(BYTES.len())]], vec![0xaa; tail]].concat()
+            }
+            8 => vec![rng.next() as u8; 1 + rng.below(max_len)],
+            _ => (0..rng.below(6)).map(|_| rng.next() as u8).collect(),
+        };
+        for _ in 0..rng.below(4) {
+            key.push(BYTES[rng.below(BYTES.len())]);
+        }
+        key.truncate(max_len);
+        keys.insert(key);
+    }
+    keys.into_iter().collect()
+}
+
 /// The seed a long campaign uses in place of its fixed `seed`: `seed` itself
 /// unless `TESSERA_TEST_SEED` holds a `u64`, and otherwise one derived from
 /// both, so that each of a campaign's streams still differs.
