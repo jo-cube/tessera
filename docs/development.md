@@ -77,8 +77,17 @@ scripts/validate.sh              # `check`: `just all` step by step + release bu
 scripts/validate.sh full         # check, then large-allocation `limits`
 scripts/validate.sh msrv         # `just msrv`
 scripts/validate.sh repeat 20 combiner:: idle_tests:: --load
+scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
+
+`coverage` builds the default tests (not doctests) with
+`-C instrument-coverage` in a target directory of their own, runs them, and
+writes `DIR/coverage.txt` (default `target/coverage`): covered and total
+lines for each library file and directory, from the image's `llvm-profdata`
+and `llvm-cov`. Test code, `#[cfg(test)]` modules and `tests/`, is left out,
+so removing a test lowers a number only if a library line loses its last
+test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
 written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which

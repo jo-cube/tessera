@@ -7,6 +7,8 @@
 #                                          release build (default)
 #   scripts/validate.sh repeat N FILTER... [--load]  repeat library tests
 #   scripts/validate.sh limits             the large-allocation boundary tests
+#   scripts/validate.sh coverage [DIR]     line coverage of the default tests,
+#                                          written to DIR/coverage.txt
 #   scripts/validate.sh full               check, then limits
 #   scripts/validate.sh msrv-image         add the minimum Rust toolchain (online)
 #   scripts/validate.sh msrv               check and Clippy on that toolchain
@@ -174,6 +176,16 @@ msrv_check() {
   bounded msrv 600 env CARGO_TARGET_DIR=/cache/msrv just msrv
 }
 
+# The default tests, built with `-C instrument-coverage` in their own target
+# directory. Profiles stay on the /tmp tmpfs; only the summary leaves the
+# container, through the one writable mount.
+coverage() {
+  local out="${1:-$source_dir/target/coverage}"
+  mkdir -p "$out"
+  extra_mounts=(--volume "$(cd "$out" && pwd):/out")
+  bounded coverage 1500 python3 scripts/coverage.py /out
+}
+
 limits() {
   bounded limits 180 cargo test --locked --lib limits_tests -- --ignored --test-threads=1
 }
@@ -245,8 +257,9 @@ case "$command" in
     bounded repeat "$((300 + count * 30))" just repeat "$@"
     ;;
   limits) limits ;;
+  coverage) coverage "$@" ;;
   full) check; limits ;;
   verify) verify ;;
   exec) seconds="$1"; shift; bounded exec "$seconds" "$@" ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
 esac
