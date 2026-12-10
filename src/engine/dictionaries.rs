@@ -6,7 +6,7 @@ use crate::run::{
     SharedDictionary,
 };
 
-const WINDOW_MIN: u64 = 32 << 20;
+pub(super) const WINDOW_MIN: u64 = 32 << 20;
 const WINDOW_MULTIPLE: u64 = 128;
 /// Encoded bytes between attempts, at least, per byte an attempt sampled.
 /// Training costs more per byte than encoding, so this bounds the training
@@ -84,7 +84,11 @@ impl Core {
             let context = &space.dictionaries;
             let observed = context.observation();
             let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let window = WINDOW_MIN.max(WINDOW_MULTIPLE * target as u64);
+            #[cfg(test)]
+            let window_min = self.dictionary_window_min.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let window_min = WINDOW_MIN;
+            let window = window_min.max(WINDOW_MULTIPLE * target as u64);
             if state.training
                 || state.attempted && observed.raw.saturating_sub(state.last_attempt) < window
             {

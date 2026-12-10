@@ -732,6 +732,10 @@ struct Core {
     /// thread when it chooses.
     #[cfg(test)]
     manual_training: std::sync::atomic::AtomicBool,
+    /// The fewest bytes encoded between a keyspace's dictionary attempts,
+    /// lowered by tests that need several attempts.
+    #[cfg(test)]
+    dictionary_window_min: std::sync::atomic::AtomicU64,
 }
 
 impl Core {
@@ -914,6 +918,8 @@ impl Core {
             shared_waiters: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             manual_training: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            dictionary_window_min: std::sync::atomic::AtomicU64::new(dictionaries::WINDOW_MIN),
         }
     }
 

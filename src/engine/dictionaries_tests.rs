@@ -28,10 +28,11 @@ fn fill(engine: &Engine, space: &Keyspace, seed: u32, noise: bool) {
     engine.ingest_sorted(&batch(space, seed, noise)).unwrap();
 }
 
-/// One flush of records.
+/// One flush of records. Noise is stored at its full size, so fewer of its
+/// records pass the training floor.
 fn batch(space: &Keyspace, seed: u32, noise: bool) -> WriteBatch {
     let mut batch = WriteBatch::new();
-    for i in 0..6000u32 {
+    for i in 0..if noise { 1024 } else { 6000u32 } {
         batch.put(space, &i.to_be_bytes(), &value(i, seed, noise));
     }
     batch
@@ -280,6 +281,11 @@ fn recovery_rejects_dictionary_file_corruption() {
 #[test]
 fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
     let engine = Engine::in_memory(manual()).unwrap();
+    // The waits below, not the least window, decide each attempt.
+    engine
+        .core
+        .dictionary_window_min
+        .store(1 << 20, Ordering::Relaxed);
     let context = context_of(&engine, &engine.ks());
     fill(&engine, &engine.ks(), 2, true);
     let first = context.observation().raw;
