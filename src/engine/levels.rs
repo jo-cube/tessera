@@ -68,6 +68,35 @@ pub(super) enum Tail {
     Promote,
 }
 
+/// The level-0 cascade: the tickets being merged down together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cascade {
+    /// No cascade is open.
+    Idle,
+    /// A full generation of tickets, up to flush tag `end`.
+    Generation { end: u64 },
+    /// A requested tail: the tickets up to flush tag `end`, merged as `kind`.
+    Tail { end: u64, kind: Tail },
+}
+
+impl Cascade {
+    /// The highest level-0 flush tag the open cascade covers.
+    fn end(self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Generation { end } | Self::Tail { end, .. } => Some(end),
+        }
+    }
+
+    /// The kind of tail the open cascade is, if it is one.
+    fn tail(self) -> Option<Tail> {
+        match self {
+            Self::Tail { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+}
+
 /// Scheduling bounds on optional fan-in, from the internal policy.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Fit {
@@ -192,11 +221,9 @@ pub(super) struct Levels {
     flushed_stored: u64,
     /// Unfolded `(tag, logical, stored)` flush sizes, in tag order.
     pending_flushes: VecDeque<(u64, u64, u64)>,
-    /// Highest level-0 flush tag belonging to the active cascade, if any.
-    pub(super) cascade_end: Option<u64>,
-    /// The kind of tail the active cascade is, if it is one: a short
-    /// generation of the tickets up to `tail_end`.
-    pub(super) cascade_tail: Option<Tail>,
+    /// The open level-0 cascade. Only [`Self::prepare_cascade`] opens and
+    /// closes it, and [`Self::abandon_cascade`] ends it for a reclaim step.
+    cascade: Cascade,
     /// The newest ticket a requested tail covers, and its kind, until merged.
     tail_end: Option<(u64, Tail)>,
     /// Cascades opened.
@@ -275,8 +302,7 @@ impl Levels {
             flushed_logical: 0,
             flushed_stored: 0,
             pending_flushes: VecDeque::new(),
-            cascade_end: None,
-            cascade_tail: None,
+            cascade: Cascade::Idle,
             tail_end: None,
             #[cfg(any(test, feature = "diagnostics"))]
             cascades: 0,
@@ -853,6 +879,25 @@ impl Levels {
         }
     }
 
+    /// The highest level-0 flush tag the open cascade covers, if one is open.
+    pub(super) fn cascade_end(&self) -> Option<u64> {
+        self.cascade.end()
+    }
+
+    /// The kind of tail the open cascade is, if it is one.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn cascade_tail(&self) -> Option<Tail> {
+        self.cascade.tail()
+    }
+
+    /// Ends the open cascade, if any, for a reclaim step, which folds every
+    /// flush. An abandoned tail keeps its request in `tail_end`, so the next
+    /// [`Self::prepare_cascade`] reopens it.
+    pub(super) fn abandon_cascade(&mut self) {
+        self.cascade = Cascade::Idle;
+        self.commit_flush_bytes(None);
+    }
+
     /// Makes the tickets level 0 holds now one generation of their own, the
     /// tail, merged after any full generation of older tickets: as a level-0
     /// tail run, or promoted below level 0.
@@ -882,8 +927,9 @@ impl Levels {
     /// ready, or a requested tail once no full generation precedes it. A
     /// level-0 tail completes once its tickets are one tail run.
     pub(super) fn prepare_cascade(&mut self, fit: &Fit) {
-        if let Some(end) = self.cascade_end {
-            let done = if self.cascade_tail == Some(Tail::Level0) {
+        if let Some(end) = self.cascade.end() {
+            let level0_tail = self.cascade.tail() == Some(Tail::Level0);
+            let done = if level0_tail {
                 self.one_flush(end)
             } else if self.generation_l0_len(end) == 0 {
                 self.insert_levels(fit, Some(end));
@@ -895,16 +941,16 @@ impl Levels {
                 false
             };
             if done {
-                if self.cascade_tail == Some(Tail::Level0) {
+                // A completed level-0 tail answers the requests it covers.
+                if level0_tail {
                     self.tail_end = self
                         .tail_end
                         .filter(|&(tail, kind)| tail > end || kind != Tail::Level0);
                 }
-                self.cascade_end = None;
-                self.cascade_tail = None;
+                self.cascade = Cascade::Idle;
             }
         }
-        if self.cascade_end.is_none() {
+        if self.cascade == Cascade::Idle {
             let batch = self.generation_batch(fit);
             let full = self.nth_flush_tag(batch);
             let tail = match self.tail_end {
@@ -917,8 +963,10 @@ impl Levels {
                 _ => None,
             };
             if let Some(end) = tail.map(|(end, _)| end).or(full) {
-                self.cascade_end = Some(end);
-                self.cascade_tail = tail.map(|(_, kind)| kind);
+                self.cascade = match tail {
+                    Some((_, kind)) => Cascade::Tail { end, kind },
+                    None => Cascade::Generation { end },
+                };
                 #[cfg(any(test, feature = "diagnostics"))]
                 {
                     self.cascades += 1;
@@ -936,10 +984,9 @@ impl Levels {
     /// normalisation are still cleaned as ordinary work.
     pub(super) fn plan(&self, fit: &Fit) -> Plan {
         let batch = self.generation_batch(fit);
-        if let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) {
+        if let Some(end) = self.cascade.end().or_else(|| self.nth_flush_tag(batch)) {
             let gen_len = self.generation_l0_len(end);
-            let tail = self.cascade_end.and(self.cascade_tail);
-            if tail == Some(Tail::Level0) {
+            if self.cascade.tail() == Some(Tail::Level0) {
                 if self.one_flush(end) {
                     return Plan::Idle;
                 }
@@ -968,7 +1015,7 @@ impl Levels {
     /// How much [`Self::plan`] has to do, or `None` if it would be idle.
     pub(super) fn score(&self, fit: &Fit) -> Option<Score> {
         let batch = self.generation_batch(fit);
-        if let Some(end) = self.cascade_end.or_else(|| self.nth_flush_tag(batch)) {
+        if let Some(end) = self.cascade.end().or_else(|| self.nth_flush_tag(batch)) {
             if self.level0_flushes() >= fit.level0_stop {
                 return Some(Score::new(3, 1, 1));
             }
@@ -1417,8 +1464,14 @@ mod generation_tests {
                 }
                 levels.prepare_cascade(&fit);
                 assert_eq!(
-                    levels.cascade_end,
-                    (flush == trigger).then_some(trigger as u64 - 1)
+                    levels.cascade,
+                    if flush == trigger {
+                        Cascade::Generation {
+                            end: trigger as u64 - 1,
+                        }
+                    } else {
+                        Cascade::Idle
+                    }
                 );
             }
         }
@@ -1458,8 +1511,39 @@ mod generation_tests {
 
         levels.replace(&sources, &[run()], Dest::Level(0)).unwrap();
         levels.prepare_cascade(&fit);
-        assert_eq!(levels.cascade_tail, Some(Tail::Level0));
-        assert_eq!(levels.cascade_end, Some(3));
+        assert_eq!(
+            levels.cascade,
+            Cascade::Tail {
+                end: 3,
+                kind: Tail::Level0
+            }
+        );
+    }
+
+    #[test]
+    fn a_reclaim_step_ends_an_open_tail_cascade_and_the_tail_reopens() {
+        let fit = CompactionPolicy::default().fit(1 << 20, 20);
+        let mut levels = Levels::recovered(&[(1, 0, run())], 1, 10);
+        levels.push_flush(&[run()], 100);
+        levels.push_flush(&[run()], 100);
+        levels.request_tail(Tail::Level0);
+        levels.prepare_cascade(&fit);
+        let tail = Cascade::Tail {
+            end: 1,
+            kind: Tail::Level0,
+        };
+        assert_eq!(levels.cascade, tail);
+        levels.push_flush(&[run()], 100);
+
+        // A reclaim step folds every flush, the newer one included.
+        levels.abandon_cascade();
+        assert_eq!(levels.cascade, Cascade::Idle);
+        assert_eq!(levels.cascade_tail(), None);
+        assert!(levels.pending_flushes.is_empty());
+
+        // The request survives, so the tail cascade opens again.
+        levels.prepare_cascade(&fit);
+        assert_eq!(levels.cascade, tail);
     }
 
     #[test]

@@ -1908,18 +1908,16 @@ impl Core {
             space.levels.request_tail(levels::Tail::Promote);
             space.levels.prepare_cascade(&fit);
         }
-        let cutoff = (!options.reclaim)
-            .then_some(space.levels.cascade_end)
-            .flatten();
         let plan = if options.reclaim {
-            space.levels.cascade_end = None;
-            space.levels.commit_flush_bytes(None);
+            space.levels.abandon_cascade();
             space.levels.plan_reclaim(&fit)
         } else {
             space.levels.plan(&fit)
         };
+        // A reclaim step has no cascade, so it merges every level-0 flush.
+        let cutoff = space.levels.cascade_end();
         #[cfg(any(test, feature = "diagnostics"))]
-        let tail = cutoff.is_some() && space.levels.cascade_tail.is_some();
+        let tail = space.levels.cascade_tail().is_some();
         let mut source_count = 0;
         let mut copy_forward_dests = false;
         #[cfg(test)]
