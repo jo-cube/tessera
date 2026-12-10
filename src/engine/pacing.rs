@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn paced_grants_wait_for_drain_and_recheck_depth() {
+    fn writer_grants_are_paced_by_level_0_depth() {
         let engine = Engine::in_memory(Options {
             partitions: Some(2),
             ..Options::default()

@@ -1150,6 +1150,55 @@ mod tests {
         assert!(stats.memtable_bytes < worth_flushing);
     }
 
+    /// A writer at the ceiling while level 0 is at its stop is relieved
+    /// first by a compaction that lowers level 0. Here the stop is lowered
+    /// to level 0's depth after the writer passed it, and the step frees the
+    /// memory that held the writer back, so the write lands.
+    #[test]
+    fn relief_compacts_first_while_level_0_is_at_its_stop() {
+        let mut core = Core::new(&Options::default());
+        let limit = 64 << 20;
+        core.memory_limit = Some(limit);
+        core.policy = CompactionPolicy::for_memory(Some(limit));
+        core.configure_ledger();
+        let options = Options {
+            background_compaction: None,
+            ..Options::default()
+        };
+        let engine = Engine::start(core, &options, None, None).unwrap();
+        let ks = engine.ks();
+        for round in 0..2u8 {
+            ks.put(b"key", &[round; 64]).unwrap();
+            engine.flush().unwrap();
+        }
+        assert_eq!(engine.engine_stats().level0_flushes, 2);
+        let ledger = engine.core.chunks.ledger();
+        let (writer_ceiling, _) = ledger.writer_limits();
+        // Stands in for memory a compaction step frees.
+        let full = Arc::new(Mutex::new(Some(
+            ledger.charge(Account::Runs, writer_ceiling - ledger.used()),
+        )));
+        let freed = Arc::clone(&full);
+        *engine.core.on_compaction_step.lock().unwrap() = Some(Arc::new(move |_| {
+            freed.lock().unwrap().take();
+        }));
+        let weak = Arc::downgrade(&engine.core);
+        let once = AtomicBool::new(true);
+        *engine.core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+            if once.swap(false, Ordering::SeqCst) {
+                weak.upgrade()
+                    .unwrap()
+                    .gates
+                    .level0_stop
+                    .store(2, Ordering::Release);
+            }
+        }));
+        ks.put(b"key", b"after relief").unwrap();
+        assert!(full.lock().unwrap().is_none(), "relief compacted level 0");
+        assert!(engine.engine_stats().level0_flushes < 2);
+        assert_eq!(ks.get(b"key").unwrap().unwrap(), b"after relief");
+    }
+
     /// A core with four partitions, each writer in the tests below one of
     /// them, so that no writer joins another's write group.
     fn four_partitions() -> Core {
