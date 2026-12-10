@@ -239,7 +239,7 @@ impl RunBuilder {
             }
             projection = self.block.project_with_common(key, seq, value, common);
             if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
-                self.emit_open_block();
+                self.emit_open_block(true);
                 if self.output_refused {
                     return Ok(());
                 }
@@ -380,10 +380,17 @@ impl RunBuilder {
             || frame.codec != Codec::Zstd
             || records == 0
             || (self.record_count == 0 && first_key.is_none())
+            || (self.raw_target.is_none()
+                && !self.block.is_empty()
+                && frame.decoded_len >= self.target.saturating_mul(4)
+                && self.block.encoded_len() < frame.decoded_len / 2)
         {
             return Ok(false);
         }
-        self.flush_open_block(false);
+        // Drain any partial open block without calibrating or overwriting
+        // `block_target`: a short tail cut early by a copied frame compresses
+        // worse than a full block and must not shrink subsequent block targets.
+        self.emit_open_block(false);
         let stored = self
             .storage
             .frames_len
@@ -582,7 +589,7 @@ impl RunBuilder {
         if self.block.len() == 1 {
             // A singleton (including an oversized record) cannot be split;
             // compress it once and calibrate on the first multi-record block.
-            self.emit_open_block();
+            self.emit_open_block(false);
             return;
         }
         self.compressor.begin_segment(&[], self.raw_cap);
@@ -619,7 +626,7 @@ impl RunBuilder {
                 0,
             );
             self.settled.push(settled);
-            let _ = self.emit_zstd_frame(number, raw_len, single);
+            let _ = self.emit_zstd_frame(number, raw_len, single, true);
             self.block.clear_sealed();
             self.block.trim_empty(2 * self.raw_cap);
             return;
@@ -637,7 +644,7 @@ impl RunBuilder {
         while let Some(record) = cursor.next_record(view).expect("built record") {
             let mut p = self.block.project(record.key, record.seq, record.value);
             if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
-                self.emit_open_block();
+                self.emit_open_block(true);
                 p = p.in_new_block();
             }
             if self.output_refused {
@@ -654,7 +661,7 @@ impl RunBuilder {
             self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
         }
         if !keep_tail {
-            self.emit_open_block();
+            self.emit_open_block(false);
         }
         retain_scratch(&mut raw, 2 * self.raw_cap);
         self.scratch = raw;
@@ -701,10 +708,11 @@ impl RunBuilder {
             self.calibrate_and_emit(keep_tail);
             return;
         }
-        self.emit_open_block();
+        self.emit_open_block(true);
     }
     /// Seals, indexes and emits the open block directly into frame storage.
-    fn emit_open_block(&mut self) {
+    /// When `adapt` is false, the emitted block does not update `block_target`.
+    fn emit_open_block(&mut self, adapt: bool) {
         if self.block.is_empty() || self.output_refused {
             return;
         }
@@ -741,7 +749,7 @@ impl RunBuilder {
         self.pending_key_bytes = 0;
         self.block.seal();
         let len = self.block.sealed().len();
-        let _ = self.compress_block(number, 0..len);
+        let _ = self.compress_block(number, 0..len, adapt);
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
         self.oversized = None;
@@ -749,7 +757,7 @@ impl RunBuilder {
     /// Compresses the pending bytes of block `number` into its frame and
     /// records the frame's offset in the index. Returns the stored frame
     /// length, or `None` if the output budget refused the frame.
-    fn compress_block(&mut self, number: usize, bytes: Range<usize>) -> Option<usize> {
+    fn compress_block(&mut self, number: usize, bytes: Range<usize>, adapt: bool) -> Option<usize> {
         let len = bytes.len();
         let codec = self.compressor.codec();
         if codec == Codec::None {
@@ -766,11 +774,17 @@ impl RunBuilder {
         } else {
             let block = &self.block.sealed()[bytes];
             let single = self.compressor.encode(block, &mut self.frames);
-            self.emit_zstd_frame(number, len, single)
+            self.emit_zstd_frame(number, len, single, adapt)
         }
     }
     /// Observes and writes an already-encoded Zstd payload in `self.frames`.
-    fn emit_zstd_frame(&mut self, number: usize, len: usize, single: bool) -> Option<usize> {
+    fn emit_zstd_frame(
+        &mut self,
+        number: usize,
+        len: usize,
+        single: bool,
+        adapt: bool,
+    ) -> Option<usize> {
         let offset = self.storage.frames_len;
         let header = frame::header(Codec::Zstd, single, len, &self.frames);
         let frame_len = frame::HEADER_LEN + self.frames.len();
@@ -782,7 +796,7 @@ impl RunBuilder {
             .observe(self.block.sealed(), self.frames.len());
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
-        if self.raw_target.is_none() {
+        if adapt && self.raw_target.is_none() {
             self.block_target = self.target_for(len, frame_len);
         }
         self.record_emitted_block(number, offset, len, frame_len, true);

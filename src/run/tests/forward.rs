@@ -483,3 +483,40 @@ fn copied_blocks_keep_the_output_partition_filter() {
     assert!(filters(&on).iter().all(|words| !words.is_empty()));
     assert_eq!(filters(&on), filters(&off));
 }
+
+#[test]
+fn copying_forward_preserves_adaptive_block_target() {
+    // Grouped compressible values: full multi-record blocks compress ~10x,
+    // while 1-record blocks compress poorly. A short partial open block before
+    // a copied frame must not shrink the adaptive block target.
+    let grouped = |i: usize, tag: u8| -> Vec<u8> {
+        let mut out = format!("group/{:04}/shared-", i / 32).into_bytes();
+        out.extend(std::iter::repeat_n(b'a' + (i / 32 % 26) as u8, 600));
+        out.extend_from_slice(format!("-member-{i:04}-v{tag}").as_bytes());
+        out
+    };
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    for i in 0..400 {
+        builder
+            .add(&key(i), 0, Value::Bytes(&grouped(i, 0)))
+            .unwrap();
+    }
+    let base = builder.finish();
+    let mut top_builder = RunBuilder::new(Codec::Zstd);
+    for &i in &[0usize, 120, 240] {
+        top_builder
+            .add(&key(i), 5, Value::Bytes(&grouped(i, 1)))
+            .unwrap();
+    }
+    let top = top_builder.finish();
+    let on = merge(&[&top, &base], true).unwrap();
+    let off = merge(&[&top, &base], false).unwrap();
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert!(
+        on.output_bytes <= off.output_bytes + off.output_bytes / 10,
+        "copy-forward bloated output: {} vs {} bytes",
+        on.output_bytes,
+        off.output_bytes
+    );
+}
