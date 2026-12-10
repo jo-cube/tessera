@@ -924,48 +924,6 @@ mod close_tests {
     use std::time::Duration;
 
     #[test]
-    fn close_holds_every_stripe_before_exposing_stopped() {
-        let engine = Engine::in_memory(Options::default()).unwrap();
-        let in_flight = engine.shared.open[2].0.read().unwrap();
-        let (at_stripe_2_tx, at_stripe_2_rx) = mpsc::channel();
-        let closer_engine = engine.clone();
-        let closer = std::thread::spawn(move || {
-            closer_engine.close_with(|stripe| {
-                if stripe == 2 {
-                    at_stripe_2_tx.send(()).unwrap();
-                }
-            })
-        });
-
-        at_stripe_2_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("close should reach stripe 2");
-        // Stripes 0 and 1 must still be held exclusively (blocking callers
-        // instead of exposing Stopped early), while stripe 3 is still open.
-        assert!(matches!(
-            engine.shared.open[0].0.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ));
-        assert!(matches!(
-            engine.shared.open[1].0.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ));
-        assert!(*engine.shared.open[3].0.try_read().unwrap());
-        assert!(!engine.shared.is_closed());
-
-        drop(in_flight);
-        closer.join().unwrap().unwrap();
-        assert!(engine.shared.is_closed());
-        for stripe in engine.shared.open.iter() {
-            assert!(!*stripe.0.read().unwrap());
-        }
-        assert_eq!(
-            engine.shared.enter().unwrap_err().kind(),
-            ErrorKind::Stopped
-        );
-    }
-
-    #[test]
     fn multi_get_resolves_keys_before_taking_open_stripe() {
         struct ClosingKey<'a> {
             bytes: &'a [u8],
@@ -1067,8 +1025,11 @@ mod close_tests {
         );
     }
 
+    /// Close takes every open stripe in order before exposing `Stopped`,
+    /// so calls meanwhile block rather than fail; a second close meanwhile
+    /// returns only once the workers have stopped and the lock is released.
     #[test]
-    fn concurrent_close_waits_for_workers_and_lock_release() {
+    fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
         let dir = std::env::temp_dir().join(format!(
             "tessera-concurrent-close-{:032x}",
             checkpoint::new_run_id()
@@ -1118,6 +1079,13 @@ mod close_tests {
                 })
             });
             c1_at_stripe1_rx.recv().unwrap();
+            // Stripe 0 is held exclusively and the later ones are still open.
+            assert!(matches!(
+                engine.shared.open[0].0.try_read(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(*engine.shared.open[OPEN_STRIPES - 1].0.try_read().unwrap());
+            assert!(!engine.shared.is_closed());
 
             let second_handle = scope.spawn(move || {
                 second.close_with(|stripe| {
@@ -1152,6 +1120,14 @@ mod close_tests {
             )
         });
 
+        assert!(engine.shared.is_closed());
+        for stripe in engine.shared.open.iter() {
+            assert!(!*stripe.0.read().unwrap());
+        }
+        assert_eq!(
+            engine.shared.enter().unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
