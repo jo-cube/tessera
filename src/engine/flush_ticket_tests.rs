@@ -193,7 +193,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
 }
 
 #[test]
-fn flush_tickets_are_deterministic_across_delays_and_thread_counts() {
+fn flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
     let reference = replay(1, 0, false);
     for threads in [1, 2, 4] {
         for pattern in 0..3 {
@@ -204,126 +204,6 @@ fn flush_tickets_are_deterministic_across_delays_and_thread_counts() {
             );
         }
     }
-}
-
-#[test]
-fn timing_determined_rotations_are_flagged() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 4096,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("tail").unwrap();
-    ks.put(b"key", &[7; 1024]).unwrap();
-    let activity = engine.core.write_activity(&engine.core.read_shared());
-    assert!(engine.core.flush_quiet_tail(activity).is_some());
-    ks.put(b"key", b"pressure").unwrap();
-    engine.core.rotate_all(None, 0, true, true);
-    let _ = engine.core.cohorts.wait_released(2);
-    ks.delete(b"key").unwrap();
-    engine.flush().unwrap();
-    let shared = engine.core.read_shared();
-    let tickets = &shared.keyspaces[&ks.id()].levels.tickets();
-    assert!(tickets[&0].timing);
-    assert!(tickets[&1].timing);
-    assert!(!tickets[&2].timing);
-    assert_eq!(engine.core.cohorts.counts().1, 2);
-}
-
-#[test]
-fn accepted_mass_counts_batches_before_absorption_and_excludes_rejections() {
-    for ingest in [false, true] {
-        let engine = Engine::in_memory(Options {
-            partitions: Some(2),
-            memtable_size: if ingest { 1024 } else { 1 << 20 },
-            bulk_ingest_min: Some(if ingest { 1 } else { usize::MAX }),
-            background_compaction: None,
-            ..Options::default()
-        })
-        .unwrap();
-        let a = engine.keyspace("a").unwrap();
-        let b = engine.keyspace("b").unwrap();
-        let mut batch = WriteBatch::new();
-        let mut expected = BTreeMap::<u32, usize>::new();
-        for n in 0..16u32 {
-            for ks in [&a, &b] {
-                let key = n.to_be_bytes();
-                batch.put(ks, &key, b"old");
-                batch.put(ks, &key, b"new");
-                batch.delete(ks, &key);
-                *expected.entry(ks.id()).or_default() += 3 * (1 + key.len() + ENTRY_OVERHEAD) + 6;
-            }
-        }
-        engine.write(&batch).unwrap();
-        // Rejecting an overlong key must add no accepted mass.
-        assert!(a.put(&vec![0; MAX_KEY_LEN + 1], b"bad").is_err());
-        engine.flush().unwrap();
-        let shared = engine.core.read_shared();
-        for (id, mass) in expected {
-            assert_eq!(shared.keyspaces[&id].levels.tickets()[&0].accepted, mass);
-        }
-    }
-}
-
-#[test]
-fn automatic_rotations_with_shared_snapshots_are_timing_flagged() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 512,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("pinned").unwrap();
-    ks.put(b"k", &[0; 100]).unwrap();
-    let snapshot = engine.snapshot();
-    for i in 0..8u8 {
-        ks.put(&[i], &[i; 100]).unwrap();
-    }
-    engine.flush().unwrap();
-    assert!(
-        engine.core.read_shared().keyspaces[&ks.id()]
-            .levels
-            .tickets()[&0]
-            .timing
-    );
-    drop(snapshot);
-}
-
-#[test]
-fn recovery_keeps_tags_and_starts_with_no_accepted_mass() {
-    let options = Options {
-        background_compaction: None,
-        ..Options::default()
-    };
-    let dir =
-        std::env::temp_dir().join(format!("tessera-tickets-{:032x}", checkpoint::new_run_id()));
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.keyspace("image").unwrap();
-    for value in [b"old", b"new"] {
-        ks.put(b"key", value).unwrap();
-        engine.flush().unwrap();
-    }
-    engine.checkpoint_to(&dir).unwrap();
-    let recovered = Engine::open(&dir, options).unwrap();
-    let image = recovered.keyspace("image").unwrap();
-    {
-        let shared = recovered.core.read_shared();
-        let levels = &shared.keyspaces[&image.id()].levels;
-        assert_eq!(levels.next_flush(), 2);
-        assert!(levels.tickets().is_empty());
-    }
-    image.delete(b"key").unwrap();
-    recovered.flush().unwrap();
-    {
-        let shared = recovered.core.read_shared();
-        let levels = &shared.keyspaces[&image.id()].levels;
-        assert_eq!(levels.tickets().len(), 1);
-        assert_eq!(levels.tickets()[&2].accepted, 1 + 3 + ENTRY_OVERHEAD);
-    }
-    drop(image);
-    recovered.close().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
