@@ -2483,6 +2483,40 @@ impl Engine {
     pub(crate) fn set_split_flushes(&self, split: bool) {
         self.core.write_shared().split_flushes = split;
     }
+
+    /// Replaces the largest run below level 0 of `keyspace` with a copy whose
+    /// stored byte at half its length is inverted, as memory damaged after
+    /// publication would read.
+    pub(crate) fn damage_largest_run(&self, keyspace: &Keyspace) {
+        let mut state = self.core.write_state();
+        let space = state.space_mut(keyspace.id());
+        let (level, clean) = space
+            .levels
+            .runs()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .flat_map(|(level, runs)| runs.iter().map(move |run| (level, run.clone())))
+            .max_by_key(|(_, run)| run.run.stored_len())
+            .expect("a run below level 0");
+        let damaged = clean.run.damaged_at(clean.run.stored_len() / 2);
+        let damaged = published(vec![damaged]).next().unwrap();
+        space
+            .levels
+            .replace(
+                std::slice::from_ref(&clean),
+                std::slice::from_ref(&damaged),
+                levels::Dest::Level(level),
+            )
+            .unwrap();
+        space.runs.remove_named(std::slice::from_ref(&clean));
+        space.runs.extend([damaged]);
+        state.published(
+            [keyspace.id()],
+            &self.core.gates.level0_flushes,
+            &self.core.gates.dir_version,
+        );
+    }
 }
 
 #[cfg(test)]

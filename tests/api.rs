@@ -864,3 +864,108 @@ fn an_engine_reads_runs_built_under_every_compression_setting() {
         engine.close().unwrap();
     }
 }
+
+/// A stored run damaged in memory fails, with `Corruption`, only the reads
+/// that must open its damaged block. Point reads and multi-gets of other
+/// keys, keys a newer value hides, other keyspaces and scans that stop short
+/// of the block still read; a scan that reaches it fails and keeps failing;
+/// a snapshot reads alike.
+#[test]
+fn damage_fails_only_the_reads_that_touch_it() {
+    let engine = Engine::in_memory(Options {
+        block_size: 256,
+        ..manual()
+    })
+    .unwrap();
+    let ks = engine.keyspace("data").unwrap();
+    let other = engine.keyspace("other").unwrap();
+    let key = |i: u32| format!("key{i:05}").into_bytes();
+    let value =
+        |i: u32| format!("value {i:05} padded to spread keys over many blocks").into_bytes();
+    for i in 0..2000 {
+        ks.put(&key(i), &value(i)).unwrap();
+        other.put(&key(i), &value(i)).unwrap();
+    }
+    engine.flush().unwrap();
+    let mut workspace = crate::engine::MergeWorkspace::new();
+    while engine.compact(&mut workspace).unwrap().is_some() {}
+    // Newer values in the active memtable hide every fiftieth key.
+    let hidden = |i: u32| i.is_multiple_of(50);
+    for i in (0..2000).filter(|&i| hidden(i)) {
+        ks.put(&key(i), b"newer").unwrap();
+    }
+    let expected = |i: u32| {
+        if hidden(i) {
+            b"newer".to_vec()
+        } else {
+            value(i)
+        }
+    };
+    engine.damage_largest_run(&ks);
+
+    let mut failed = Vec::new();
+    for i in 0..2000 {
+        match ks.get(&key(i)) {
+            Ok(found) => assert_eq!(found, Some(expected(i)), "{i}"),
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
+                assert_eq!(
+                    std::io::Error::from(error).kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+                failed.push(i);
+            }
+        }
+        assert_eq!(other.get(&key(i)).unwrap(), Some(value(i)));
+    }
+    // One block: every key between the first and last failure that no
+    // newer value hides.
+    let (first, last) = (failed[0], *failed.last().unwrap());
+    assert!(last - first < 100, "{failed:?}");
+    let block: Vec<u32> = (first..=last).filter(|&i| !hidden(i)).collect();
+    assert_eq!(failed, block);
+
+    let snapshot = engine.snapshot();
+    for mut reader in [engine.reader(), snapshot.reader()] {
+        for i in [first, last] {
+            let error = reader.get(&ks, &key(i)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+        }
+        let clean = [key(0), key(first - 2), key(last + 2), key(1999)];
+        let values = reader.multi_get(&ks, &clean).unwrap();
+        let found: Vec<_> = values.iter().map(|v| v.map(<[u8]>::to_vec)).collect();
+        drop(values);
+        assert_eq!(
+            found,
+            [0, first - 2, last + 2, 1999].map(|i| Some(expected(i)))
+        );
+        let error = reader.multi_get(&ks, &[key(0), key(first)]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+        // Scans that stop short of the block, on either side, read cleanly.
+        let wanted = |range: std::ops::Range<u32>| -> Model {
+            range.map(|i| (key(i), expected(i))).collect()
+        };
+        let before = collect(reader.range(&ks, ..key(first - 2)));
+        assert_eq!(before, wanted(0..first - 2));
+        let after = collect(reader.range(&ks, key(last + 2)..));
+        assert_eq!(after, wanted(last + 2..2000));
+        // A scan that reaches it fails there, and again on every later call.
+        let mut scan = reader.range(&ks, ..);
+        let mut next = 0;
+        let error = loop {
+            match scan.next() {
+                Ok(Some((found, found_value))) => {
+                    assert_eq!((found, found_value), (&key(next)[..], &expected(next)[..]));
+                    next += 1;
+                }
+                Ok(None) => panic!("the scan passed the damaged block"),
+                Err(error) => break error,
+            }
+        };
+        assert!(next <= first, "{next} past {first}");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+        assert_eq!(scan.next().unwrap_err().kind(), ErrorKind::Corruption);
+        drop(scan);
+        assert_eq!(collect(reader.range(&other, ..)).len(), 2000);
+    }
+}
