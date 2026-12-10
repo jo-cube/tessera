@@ -203,8 +203,8 @@ pub(super) struct CompactionJob<'e> {
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
     /// Whether settled destination blocks may be copied forward: overlapping
-    /// level-0 merges always do, and disjoint adjacent-bottom merges do once
-    /// an absorbed bottom run reaches the minimum copy-forward size.
+    /// merges into the bottom always do, and disjoint adjacent-bottom merges
+    /// do once an absorbed bottom run reaches the minimum copy-forward size.
     pub(super) copy_forward_dests: bool,
     /// Whether it is a step of a tail cascade.
     #[cfg(any(test, feature = "diagnostics"))]
@@ -293,10 +293,11 @@ impl<'e> CompactionJob<'e> {
         self.others.is_empty()
     }
 
-    /// Whether the merge copies settled bottom blocks forward: it merges
-    /// level 0 into overlapping bottom runs or into absorbed adjacent bottom
-    /// runs large enough to preserve their existing frames. Smaller disjoint
-    /// merges re-pack blocks together instead of carrying tiny runs forward.
+    /// Whether the merge copies settled bottom blocks forward: it merges an
+    /// upper level into overlapping bottom runs or into absorbed adjacent
+    /// bottom runs large enough to preserve their existing frames. Smaller
+    /// disjoint merges re-pack blocks together instead of carrying tiny runs
+    /// forward.
     pub(super) fn copy_forward(&self) -> bool {
         #[cfg(test)]
         if !self
@@ -306,7 +307,7 @@ impl<'e> CompactionJob<'e> {
         {
             return false;
         }
-        self.zero_seq && self.source_count > 0 && self.copy_forward_dests
+        self.zero_seq && self.copy_forward_dests
     }
 
     /// Merges the inputs without the state lock.
@@ -667,7 +668,7 @@ impl<'e> CompactionJob<'e> {
                 .iter()
                 .filter(|r| space.levels.is_bottom(r))
                 .collect();
-            if self.source_count > 0 {
+            if matches!(self.dest, Dest::Level(d) if self.level < d) {
                 let (mut blocks, mut raw, mut segments) = (0, 0, 0);
                 for run in bottom.iter().copied() {
                     let view = run.run.view();

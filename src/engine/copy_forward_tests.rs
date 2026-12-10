@@ -1,8 +1,8 @@
 //! Copying settled blocks forward must not change what any reader sees.
 //! Identical randomized histories run with copying on and off, through
-//! level-0 → bottom merges, forced pieces, concurrent builders, snapshots,
-//! deletes, sorted ingestion and checkpoint recovery, and must read alike
-//! and agree with a model.
+//! level-0 and upper-level merges into the bottom, forced pieces, concurrent
+//! builders, snapshots, deletes, sorted ingestion and checkpoint recovery, and
+//! must read alike and agree with a model.
 
 use super::*;
 use crate::test_support::Scratch;
@@ -43,10 +43,11 @@ fn value(index: u64, version: u64) -> Vec<u8> {
     out
 }
 
-fn options(threads: usize) -> Options {
+fn options(threads: usize, level_ratio: usize, target_run_len: usize) -> Options {
     Options {
         memtable_size: 64 << 10,
-        target_run_len: 32 << 10,
+        target_run_len,
+        level_ratio,
         background_threads: threads,
         background_compaction: None,
         ..Options::default()
@@ -91,21 +92,35 @@ fn observe(snapshot: &Snapshot, ks: &Keyspace, scale: Scale) -> Vec<(Vec<u8>, Op
     out
 }
 
-fn compact_all(engine: &Engine) {
+fn compact_all(engine: &Engine) -> (u64, u64) {
     let mut ws = MergeWorkspace::new();
-    while engine.compact(&mut ws).unwrap().is_some() {}
+    let (mut upper_merges, mut upper_reused) = (0, 0);
+    loop {
+        let depth = engine.core.read_state().only().levels.depth();
+        let before = engine.engine_stats().build.blocks_reused;
+        let Some(report) = engine.compact(&mut ws).unwrap() else {
+            break;
+        };
+        if report.kind == CompactionKind::Merge && report.level > 0 && report.level + 1 == depth {
+            upper_merges += 1;
+            upper_reused += engine.engine_stats().build.blocks_reused - before;
+        }
+    }
+    (upper_merges, upper_reused)
 }
 
 /// Runs one history and returns every observation, each checked against
-/// the model, and the blocks copied.
+/// the model, plus total blocks copied and upper-level → bottom merge stats.
 type Observed = Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>;
 fn history(
     copy: bool,
     threads: usize,
     piece_budget: usize,
+    level_ratio: usize,
+    target_run_len: usize,
     seed: u64,
     scale: Scale,
-) -> (Observed, u64) {
+) -> (Observed, u64, u64, u64) {
     let keys = scale.keys;
     let scratch = Scratch::new("copy-forward");
     let set_up = |engine: &Engine| {
@@ -115,13 +130,14 @@ fn history(
             .piece_budget
             .store(piece_budget, Ordering::Relaxed);
     };
-    let mut engine = Engine::in_memory(options(threads)).unwrap();
+    let mut engine = Engine::in_memory(options(threads, level_ratio, target_run_len)).unwrap();
     set_up(&engine);
     let mut rng = crate::test_support::Rng(seed);
     let mut model = Model::new();
     let mut log = Vec::new();
     let mut snapshots: Vec<(Snapshot, Model)> = Vec::new();
     let mut reused = 0;
+    let (mut upper_merges, mut upper_reused) = (0, 0);
     let check = |snapshot: &Snapshot, ks: &Keyspace, model: &Model| {
         let seen = observe(snapshot, ks, scale);
         for (key, value) in &seen {
@@ -172,7 +188,9 @@ fn history(
             engine.ingest_sorted(&batch).unwrap();
         }
         engine.flush().unwrap();
-        compact_all(&engine);
+        let (merges, copied) = compact_all(&engine);
+        upper_merges += merges;
+        upper_reused += copied;
         if version % 3 == 1 {
             snapshots.push((engine.snapshot(), model.clone()));
         }
@@ -182,7 +200,7 @@ fn history(
             let dir = scratch.0.join(format!("v{version}"));
             engine.checkpoint_to(&dir).unwrap();
             engine.close().unwrap();
-            engine = Engine::open(&dir, options(threads)).unwrap();
+            engine = Engine::open(&dir, options(threads, level_ratio, target_run_len)).unwrap();
             set_up(&engine);
         }
         let ks = engine.ks();
@@ -193,32 +211,80 @@ fn history(
     }
     reused += engine.engine_stats().build.blocks_reused;
     engine.close().unwrap();
-    (log, reused)
+    (log, reused, upper_merges, upper_reused)
 }
 
 /// Runs one history with copying off and on: both read alike, and only the
 /// second copies blocks.
-fn reads_alike(threads: usize, piece_budget: usize, seed: u64, scale: Scale) {
-    let (off, rewritten) = history(false, threads, piece_budget, seed, scale);
-    let (on, copied) = history(true, threads, piece_budget, seed, scale);
+fn reads_alike(
+    threads: usize,
+    piece_budget: usize,
+    level_ratio: usize,
+    target_run_len: usize,
+    seed: u64,
+    scale: Scale,
+) {
+    let (off, rewritten, _, _) = history(
+        false,
+        threads,
+        piece_budget,
+        level_ratio,
+        target_run_len,
+        seed,
+        scale,
+    );
+    let (on, copied, upper_merges, upper_copied) = history(
+        true,
+        threads,
+        piece_budget,
+        level_ratio,
+        target_run_len,
+        seed,
+        scale,
+    );
     assert_eq!(on, off);
     assert_eq!(rewritten, 0);
     assert!(
         copied > 0,
         "{threads} threads, piece budget {piece_budget}: nothing copied"
     );
+    if level_ratio < 10 {
+        assert!(
+            upper_merges > 0,
+            "{threads} threads, ratio {level_ratio}: no upper-level merges into bottom"
+        );
+        assert!(
+            upper_copied > 0,
+            "{threads} threads, ratio {level_ratio}: upper-level merges copied nothing"
+        );
+    }
 }
 
 #[test]
 fn copying_forward_reads_like_rewriting() {
-    reads_alike(4, 6 << 10, 11, DEFAULT);
+    reads_alike(4, 6 << 10, 10, 32 << 10, 11, DEFAULT);
+    reads_alike(4, 6 << 10, 2, 8 << 10, 13, DEFAULT);
 }
 
 #[test]
 #[ignore = "long copy-forward campaign"]
 fn long_copying_forward_reads_like_rewriting() {
-    for (threads, piece_budget, seed) in [(1, 0, 3), (1, 6 << 10, 5), (4, 0, 7), (4, 6 << 10, 11)] {
-        reads_alike(threads, piece_budget, seed, LONG);
+    for (threads, piece_budget, level_ratio, target_run_len, seed) in [
+        (1, 0, 10, 32 << 10, 3),
+        (1, 6 << 10, 10, 32 << 10, 5),
+        (4, 0, 10, 32 << 10, 7),
+        (4, 6 << 10, 10, 32 << 10, 11),
+        (1, 0, 2, 8 << 10, 13),
+        (4, 6 << 10, 2, 8 << 10, 17),
+    ] {
+        reads_alike(
+            threads,
+            piece_budget,
+            level_ratio,
+            target_run_len,
+            seed,
+            LONG,
+        );
     }
 }
 
@@ -228,5 +294,5 @@ fn long_copying_forward_reads_like_rewriting() {
 /// runs one history at the long scale.
 #[test]
 fn tiny_runs_fit_the_default_concurrent_allowance() {
-    history(true, 4, 0, 7, LONG);
+    history(true, 4, 0, 10, 32 << 10, 7, LONG);
 }

@@ -309,7 +309,7 @@ pub fn copy_forward(engine: &Engine) -> CopyForward {
 pub use crate::run::SegmentSample;
 pub use crate::run::copy_audit::SegmentCopy;
 
-/// Starts auditing, for every later level-0 → bottom merge in this
+/// Starts auditing, for every later merge into the bottom level in this
 /// process, which bottom input blocks could be copied verbatim.
 pub fn enable_copy_audit() {
     crate::run::copy_audit::enable();
@@ -317,7 +317,8 @@ pub fn enable_copy_audit() {
 
 /// Drains the bottom input segments audited so far, one entry per segment
 /// and merge (a segment split between parallel builders appears twice), and
-/// the raw bytes of the other (level-0) inputs' blocks those merges decoded.
+/// the raw bytes of the other (upper-level) inputs' blocks those merges
+/// decoded.
 pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
     crate::run::copy_audit::take()
 }

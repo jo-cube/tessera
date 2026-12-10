@@ -593,7 +593,8 @@ or sequence order disagree as `ErrorKind::Corruption`.
   accumulating and deeper steps. Piecewise L0 → bottom merges bound transient
   memory. Per-record bottom-level sequence erasure, debt-scheduled bottom
   normalisation and verbatim copy-forward of settled blocks (on overlapping
-  merges and segment-sized adjacent bottom absorptions) keep settled size tied
+  merges into the bottom from any upper level and segment-sized adjacent
+  bottom absorptions) keep settled size tied
   to live data rather than write history while avoiding recompressing untouched
   key ranges without cross-run chunk sharing. Quiet flushes require `memtable_size / 8` so small write trickles do not
   rewrite bottom runs.

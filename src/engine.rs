@@ -1937,18 +1937,18 @@ impl Core {
                 };
                 if level == 0 {
                     source_count = sources.len();
-                    let overlaps = sources.iter().any(|s| {
-                        let sr = s.run.key_range().expect(NOT_EMPTY);
-                        dests.iter().any(|d| {
-                            let dr = d.run.key_range().expect(NOT_EMPTY);
-                            sr.min <= dr.max && dr.min <= sr.max
-                        })
-                    });
-                    copy_forward_dests = overlaps
-                        || dests
-                            .iter()
-                            .any(|d| d.run.logical_len() >= crate::run::SEGMENT_RAW_LEN);
                 }
+                let overlaps = sources.iter().any(|s| {
+                    let sr = s.run.key_range().expect(NOT_EMPTY);
+                    dests.iter().any(|d| {
+                        let dr = d.run.key_range().expect(NOT_EMPTY);
+                        sr.min <= dr.max && dr.min <= sr.max
+                    })
+                });
+                copy_forward_dests = overlaps
+                    || dests
+                        .iter()
+                        .any(|d| d.run.logical_len() >= crate::run::SEGMENT_RAW_LEN);
                 let inputs = sources.into_iter().chain(dests).collect();
                 let dest = Dest::Level(level + 1);
                 (level, inputs, dest, cuts, cursor)

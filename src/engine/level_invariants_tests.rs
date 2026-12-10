@@ -100,13 +100,17 @@ fn scan(snapshot: &Snapshot) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// Random puts and deletes, flushed and compacted step by step: every read
 /// matches a model, tombstones never let an older value back, snapshots keep
 /// what they saw across compactions, and each kind of step happens.
-#[test]
-fn reads_match_a_model_through_leveled_compaction() {
-    let engine = Engine::in_memory(options()).unwrap();
+fn reads_match_a_model_with(level_ratio: usize) {
+    let engine = Engine::in_memory(Options {
+        level_ratio,
+        ..options()
+    })
+    .unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut rng = Rng(5);
     let mut steps = Steps::default();
     let mut snapshots = Vec::new();
+    let (mut upper_bottom_merges, mut upper_bottom_reused) = (0u64, 0u64);
     for round in 0..60u64 {
         for write in 0..300 {
             let key = key(rng.below(3_000));
@@ -125,7 +129,17 @@ fn reads_match_a_model_through_leveled_compaction() {
         }
         // One step at a time, checking reads between steps.
         let mut workspace = MergeWorkspace::new();
-        while let Some(report) = engine.core.compact(compaction(), &mut workspace).unwrap() {
+        loop {
+            let depth = engine.core.read_state().only().levels.depth();
+            let before = engine.engine_stats().build.blocks_reused;
+            let Some(report) = engine.core.compact(compaction(), &mut workspace).unwrap() else {
+                break;
+            };
+            if report.kind == CompactionKind::Merge && report.level > 0 && report.level + 1 == depth
+            {
+                upper_bottom_merges += 1;
+                upper_bottom_reused += engine.engine_stats().build.blocks_reused - before;
+            }
             *steps.kinds.entry(format!("{:?}", report.kind)).or_default() += 1;
             for _ in 0..20 {
                 let key = key(rng.below(3_000));
@@ -140,11 +154,25 @@ fn reads_match_a_model_through_leveled_compaction() {
     }
     let stats = engine.engine_stats();
     assert!(stats.levels >= 2, "{stats:?}");
+    if level_ratio < 10 {
+        assert!(stats.levels >= 3, "{stats:?}");
+        assert!(upper_bottom_merges > 0, "{steps:?}");
+        assert!(
+            upper_bottom_reused > 0,
+            "upper-level merges into bottom copied nothing"
+        );
+    }
     assert!(steps.kinds.contains_key("Merge"), "{steps:?}");
     assert!(stats.level0_flushes < COMPACTION_TRIGGER, "{stats:?}");
     drop((now, snapshots));
     crate::test_support::wait_until(|| engine.engine_stats().retained_run_bytes == 0);
     assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+}
+
+#[test]
+fn reads_match_a_model_through_leveled_compaction() {
+    reads_match_a_model_with(10);
+    reads_match_a_model_with(2);
 }
 
 /// A merge replaces only its inputs: every other run stays the same shared
