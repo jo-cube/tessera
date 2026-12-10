@@ -30,15 +30,19 @@ pub trait EngineDiagnostics {
     /// reports what the flushes it waited for published.
     ///
     /// # Errors
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`];
     /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
     /// worker panicked.
     fn flush(&self) -> crate::Result<FlushReport>;
-    /// Requests a complete compaction pass and waits for it. It returns once
-    /// no compaction is due, possibly with a dictionary training attempt in
-    /// flight: what that adopts changes only later builds.
+    /// Requests a complete compaction pass and waits for it. It neither
+    /// flushes active memtables nor waits for frozen cohorts or quiet-tail
+    /// flushes, and returns once no compaction is due, possibly with a
+    /// dictionary training attempt in flight: what that adopts changes only
+    /// later builds.
     ///
     /// # Errors
-    /// A worker panic or the failure that ended the pass.
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
+    /// a worker panic or the failure that ended the pass.
     fn wait_for_compaction(&self) -> crate::Result<()>;
     /// What the compaction worker has done.
     fn background_status(&self) -> Option<BackgroundStatus>;
@@ -498,9 +502,11 @@ pub struct Maintenance {
     pub dictionary_trainings: u64,
     /// Of those, attempts that adopted the candidate.
     pub dictionary_adoptions: u64,
-    /// Record cache lookups that hit and missed, and the bytes it is charged.
+    /// Record cache lookups that hit.
     pub record_cache_hits: u64,
+    /// Record cache lookups that missed.
     pub record_cache_misses: u64,
+    /// Bytes charged to the record cache.
     pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.

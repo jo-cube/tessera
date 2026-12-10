@@ -19,16 +19,16 @@ pub struct Options {
     /// (the default) is unlimited. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
     /// Bytes one memtable is charged before it is flushed into runs
-    /// (default 64 MiB). A record is charged its key, its value and 80 bytes,
-    /// so this also bounds the largest record.
+    /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
+    /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     pub memtable_size: usize,
     /// The size ratio between adjacent levels, at least 2 (default 10).
     pub level_ratio: usize,
-    /// Builder threads, started with the engine, building flush slices and
-    /// compaction pieces in parallel, at least 1 (default half the CPUs, at
-    /// least 1); see `docs/options.md`. Checkpoint recovery uses the greater
-    /// of this value and the CPU count capped at 4, or one thread when
-    /// [`Self::memory_limit`] is set.
+    /// Builder threads, started with the engine, building flush slices,
+    /// compaction pieces and dictionary training attempts in parallel, at
+    /// least 1 (default half the CPUs, at least 1); see `docs/options.md`.
+    /// Checkpoint recovery uses the greater of this value and the CPU count
+    /// capped at 4, or one thread when [`Self::memory_limit`] is set.
     pub background_threads: usize,
     /// How new runs store their blocks (default [`Compression::Zstd`]).
     pub compression: Compression,

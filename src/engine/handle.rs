@@ -165,8 +165,9 @@ impl Engine {
     /// `dir/LOCK` until it closes.
     ///
     /// Recovery reads and checks every file of exactly that checkpoint
-    /// before it returns, and never falls back to an older one. Run files
-    /// left by an interrupted first checkpoint are removed by the next one.
+    /// before it returns, and never falls back to an older one. Run, table and
+    /// dictionary files left by an interrupted first checkpoint are removed by
+    /// the next one.
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for invalid options, before `dir` is touched;
@@ -330,7 +331,7 @@ impl Engine {
     /// it. The name can be created again, as a distinct keyspace that
     /// handles of the dropped one do not reach. Dropping is durable from the
     /// next checkpoint that starts after the drop returns (a checkpoint
-    /// already flushing keeps the keyspace at its cut).
+    /// already past its cut keeps the keyspace at its cut).
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
@@ -740,8 +741,9 @@ impl fmt::Debug for Keyspace {
 #[non_exhaustive]
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
-    /// and indexes, retained snapshot sources, real build output, admitted
-    /// workspace, unused checked-out pool capacity, record- and block-cache
+    /// and indexes, shared dictionaries and prepared tables, retained snapshot
+    /// sources, real build output, admitted workspace (including dictionary
+    /// training), unused checked-out pool capacity, record- and block-cache
     /// entries, directory pages and idle reader buffers, including unused
     /// active memtable credit. Free pool chunks are not charged: the limit
     /// sets a share aside for them. An admission budget, not a process
@@ -749,9 +751,12 @@ pub struct Stats {
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,
-    /// Stored bytes of every keyspace's runs, after compression.
+    /// Stored bytes of every keyspace's runs, after compression, plus live
+    /// keyspace dictionary bytes.
     pub stored_bytes: usize,
-    /// The part of `memory_used` that only live snapshots and scans hold.
+    /// Retired runs and memtables held outside the live catalog (by snapshots,
+    /// scans, dropped keyspaces and transient publication cleanup); excludes
+    /// live-memtable pinned history and retired dictionaries.
     pub snapshot_bytes: usize,
     /// Point-read blocks found in the block cache, without decompressing.
     pub block_cache_hits: u64,
@@ -769,8 +774,8 @@ pub struct Stats {
 pub struct KeyspaceStats {
     /// Its name.
     pub name: String,
-    /// Stored bytes of its runs, after compression; the keyspaces' figures
-    /// sum to [`Stats::stored_bytes`].
+    /// Stored bytes of its runs, after compression, plus its live dictionary
+    /// bytes; the keyspaces' figures sum to [`Stats::stored_bytes`].
     pub stored_bytes: usize,
 }
 
