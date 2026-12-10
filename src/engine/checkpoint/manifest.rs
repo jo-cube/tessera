@@ -90,7 +90,7 @@ pub(super) struct Manifest {
 }
 
 /// The fixed part of a keyspace table entry.
-const KEYSPACE_ENTRY_LEN: usize = 21;
+pub(super) const KEYSPACE_ENTRY_LEN: usize = 21;
 
 /// Where the header keeps the lengths the rest of the file needs.
 pub(super) struct Lengths {

@@ -29,7 +29,7 @@ fn contents(engine: &Engine) -> Model {
     for key in records
         .keys()
         .cloned()
-        .chain((0..36u32).map(|key| key.to_be_bytes().to_vec()))
+        .chain((0..40u32).map(|key| key.to_be_bytes().to_vec()))
     {
         let expected = records.get(&key).map(Vec::as_slice);
         assert_eq!(reader.get(&ks, &key).unwrap(), expected);
@@ -96,6 +96,22 @@ fn validate_run(bytes: &[u8]) -> bool {
         );
     }
     true
+}
+
+/// A table file's header IDs and range, its first record's lengths and
+/// sequence, and its record count.
+fn table_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let trailer = bytes.len() - 12;
+    vec![
+        (8, 8),
+        (24, 8),
+        (40, 8),
+        (48, 8),
+        (56, 4),
+        (60, 4),
+        (64, 8),
+        (trailer, 8),
+    ]
 }
 
 fn reseal(bytes: &mut [u8]) {
@@ -166,6 +182,11 @@ fn mutations(iterations: usize, seed: u64) {
                 }
                 engine.flush().unwrap();
             }
+            // Unflushed records, which the checkpoint keeps in a table file.
+            for key in 30..40u32 {
+                engine.ks().put(&key.to_be_bytes(), &[3; 24]).unwrap();
+            }
+            engine.ks().delete(&4u32.to_be_bytes()).unwrap();
             if !filters {
                 let policy = CompactionPolicy {
                     max_overlap: 1,
@@ -194,9 +215,22 @@ fn mutations(iterations: usize, seed: u64) {
                 .unwrap();
                 entry.id = id;
             }
-            manifest.next_run_id = manifest.runs.len() as u64 + 1;
+            // Table files carry their ID, so a renamed one is resealed.
+            for (index, entry) in manifest.tables.iter_mut().enumerate() {
+                let id = (manifest.runs.len() + index) as u128 + 1;
+                let old = scratch.0.join(TABLES).join(run_name(entry.id));
+                let mut bytes = fs::read(&old).unwrap();
+                bytes[8..24].copy_from_slice(&id.to_le_bytes());
+                reseal(&mut bytes);
+                fs::remove_file(old).unwrap();
+                fs::write(scratch.0.join(TABLES).join(run_name(id)), &bytes).unwrap();
+                entry.id = id;
+                // A table's entry holds the CRC-32 its file ends with.
+                entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
+            }
+            manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
             fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
-            assert!(!manifest.runs.is_empty());
+            assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
                 manifest.runs.iter().any(|r| r.len > r.run_len + 16),
                 filters
@@ -218,15 +252,21 @@ fn mutations(iterations: usize, seed: u64) {
                 (68, 4),
                 (72, 8),
                 (80, 8),
+                (88, 4),
+                // The keyspace: ID, depth, active dictionary, dictionaries,
+                // name length.
                 (MANIFEST_HEADER_LEN, 4),
                 (MANIFEST_HEADER_LEN + 4, 4),
-                (MANIFEST_HEADER_LEN + 8, 1),
+                (MANIFEST_HEADER_LEN + 8, 8),
+                (MANIFEST_HEADER_LEN + 16, 4),
+                (MANIFEST_HEADER_LEN + 20, 1),
             ];
-            // One keyspace, "test": a 9-byte entry and its name.
-            let entries = MANIFEST_HEADER_LEN + 9 + "test".len();
+            // One keyspace, "test", with no dictionaries.
+            let entries = MANIFEST_HEADER_LEN + KEYSPACE_ENTRY_LEN + "test".len();
             for index in 0..manifest.runs.len() {
                 let at = entries + index * MANIFEST_ENTRY_LEN;
                 manifest_fields.extend([
+                    (at, 8),
                     (at + 16, 4),
                     (at + 20, 4),
                     (at + 24, 4),
@@ -234,6 +274,23 @@ fn mutations(iterations: usize, seed: u64) {
                     (at + 36, 8),
                     (at + 44, 8),
                     (at + 52, 8),
+                    (at + 60, 4),
+                    (at + 64, 4),
+                    (at + 68, 4),
+                    (at + 72, 8),
+                ]);
+            }
+            let tables = entries + manifest.runs.len() * MANIFEST_ENTRY_LEN;
+            for index in 0..manifest.tables.len() {
+                let at = tables + index * TABLE_ENTRY_LEN;
+                manifest_fields.extend([
+                    (at, 8),
+                    (at + 16, 8),
+                    (at + 32, 8),
+                    (at + 40, 8),
+                    (at + 48, 8),
+                    (at + 56, 8),
+                    (at + 64, 4),
                 ]);
             }
             for iteration in 0..iterations {
@@ -258,10 +315,14 @@ fn mutations(iterations: usize, seed: u64) {
                         unrepaired_runs += 1;
                     }
                 }
-                let (path, original, fields) = match iteration % 3 {
+                let table = &manifest.tables[rng.below(manifest.tables.len())];
+                let table_path = scratch.0.join(TABLES).join(run_name(table.id));
+                let table_file = fs::read(&table_path).unwrap();
+                let (path, original, fields) = match iteration % 4 {
                     0 => (&current_path, &current, vec![(8, 8)]),
                     1 => (&manifest_path, &original_manifest, manifest_fields.clone()),
-                    _ => (&run_path, &run_file, run_fields(&run_file[..run_len])),
+                    2 => (&run_path, &run_file, run_fields(&run_file[..run_len])),
+                    _ => (&table_path, &table_file, table_fields(&table_file)),
                 };
                 let mut mutated = mutate(original, &fields, iteration, &mut rng);
                 if mutated == *original {
@@ -273,6 +334,16 @@ fn mutations(iterations: usize, seed: u64) {
                 let resealed = iteration % 2 == 0 && mutated.len() == original.len();
                 if resealed && path != &run_path {
                     reseal(&mut mutated);
+                }
+                if resealed && path == &table_path {
+                    let mut updated = Manifest::decode(&original_manifest).unwrap();
+                    let entry = updated
+                        .tables
+                        .iter_mut()
+                        .find(|t| t.id == table.id)
+                        .unwrap();
+                    entry.sum = crc(&[&mutated[..mutated.len() - 4]]);
+                    fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
                 }
                 if resealed && path == &run_path {
                     reseal_run(&mut mutated[..run_len], &run_file[..run_len]);
