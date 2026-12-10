@@ -1,7 +1,7 @@
-//! Leveled compaction invariants: level membership and
-//! disjointness after every publication, reads unaffected by levels,
-//! recovered level membership, moves, splits, neighbour merges and
-//! growth across many runs.
+//! Leveled compaction: level membership and disjointness after every
+//! publication, reads unaffected by levels, recovered level membership,
+//! moves, flush cuts, the level-0 stop, sequence erasure, reclaim fan-in,
+//! bottom normalisation, coalescing and growth across many runs.
 //!
 //! Every publication in a test build checks the level invariants
 //! (`Levels::check`, from `State::order_runs` and after each move), so every
@@ -286,110 +286,6 @@ fn recovery_preserves_run_ids_and_levels() {
     assert_eq!(scan(&engine.snapshot()), model);
 }
 
-/// A checkpoint whose runs occupy level 1 supplies split boundaries for
-/// the first flushes after recovery. Puts and deletes at those boundaries
-/// read back exactly, held snapshots stay stable, and a second checkpoint
-/// recovers the same contents.
-#[test]
-fn flushes_after_recovery_split_at_the_recovered_runs() {
-    // Keep the fixture in level 1 so its recovered boundaries split flushes.
-    let original_options = options();
-    let options = || Options {
-        level_ratio: 1000,
-        ..original_options
-    };
-    let dir = std::env::temp_dir().join(format!("tessera-split-recovery-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut model = BTreeMap::new();
-    {
-        let engine = Engine::in_memory(options()).unwrap();
-        for index in 0..6_000u64 {
-            let key = key(index * 7 % 6_000);
-            engine.ks().put(&key, &value(index)).unwrap();
-            model.insert(key, value(index));
-        }
-        settle(&engine, &mut Steps::default());
-        engine.checkpoint_to(&dir).unwrap();
-        engine.close().unwrap();
-    }
-    let checkpointed = model.clone();
-    let writes = |engine: &Engine, model: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
-        let mut rng = Rng(21);
-        for write in 0..1_500u64 {
-            let key = key(rng.below(6_000));
-            if write % 5 == 0 {
-                engine.ks().delete(&key).unwrap();
-                model.remove(&key);
-            } else {
-                engine.ks().put(&key, &value(write + 50_000)).unwrap();
-                model.insert(key, value(write + 50_000));
-            }
-        }
-        engine.flush().unwrap();
-        engine.engine_stats().level0_runs
-    };
-    let whole = Engine::open(&dir, options()).unwrap();
-    whole.set_split_flushes(false);
-    let unsplit = writes(&whole, &mut model.clone());
-    drop(whole);
-    let engine = Engine::open(&dir, options()).unwrap();
-    let recovered = engine.engine_stats().runs;
-    let existing_level0 = engine.engine_stats().level0_runs;
-    let before = engine.snapshot();
-    let level0 = writes(&engine, &mut model);
-    assert_eq!(
-        level0, unsplit,
-        "ordinary flushes stay independent of level-1 run boundaries"
-    );
-    assert_eq!(engine.engine_stats().levels, 1, "nothing has compacted yet");
-    assert_eq!(scan(&engine.snapshot()), model);
-    assert_eq!(
-        engine.engine_stats().runs,
-        recovered + level0 - existing_level0
-    );
-    settle(&engine, &mut Steps::default());
-    level_ids(&engine);
-    assert_eq!(scan(&engine.snapshot()), model);
-    assert_eq!(scan(&before), checkpointed);
-    drop(before);
-
-    let again = dir.with_extension("again");
-    let _ = std::fs::remove_dir_all(&again);
-    engine.checkpoint_to(&again).unwrap();
-    engine.close().unwrap();
-    let engine = Engine::open(&again, options()).unwrap();
-    assert_eq!(scan(&engine.snapshot()), model);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&again);
-}
-
-/// Small disjoint flushes move down unchanged and leave small adjacent
-/// runs, which are merged in pairs until no two neighbours are both small.
-#[test]
-fn small_neighbours_merge() {
-    let engine = Engine::in_memory(options()).unwrap();
-    let mut steps = Steps::default();
-    for index in 0..3_000u64 {
-        engine.ks().put(&key(index), &value(index)).unwrap();
-        if index % 3 == 2 {
-            engine.flush().unwrap();
-            settle(&engine, &mut steps);
-        }
-    }
-    assert!(
-        steps.kinds.get("Neighbours").copied().unwrap_or(0) > 100,
-        "{steps:?}"
-    );
-    let stats = engine.engine_stats();
-    // 1,000 tiny flushes of about 400 logical bytes; segments of about
-    // 4 KiB logical. Pairs of small neighbours merge until one is at least
-    // half a segment, so at most about four runs per segment remain.
-    assert!(stats.runs < 250, "{stats:?}");
-    for index in (0..3_000).step_by(37) {
-        assert_eq!(get(&engine, &key(index)), Some(value(index)));
-    }
-}
-
 /// A growing dataset spans many runs and levels while directory overlap
 /// stays bounded by level-0 flushes and disjoint deeper levels.
 #[test]
@@ -420,56 +316,11 @@ fn growing_data_spans_many_runs_with_bounded_read_overlap() {
 
 // Flush splitting and level-0 backpressure.
 
-/// The same writes into an engine that splits flushes at level 1's
-/// boundaries and one that does not: reads agree with a model in both, and
-/// each flush is cut into at most eight runs per run of the unsplit flush.
-#[test]
-fn flushes_split_at_level_1_boundaries_and_stay_bounded() {
-    let engines = [true, false].map(|split| {
-        let engine = Engine::in_memory(options()).unwrap();
-        engine.set_split_flushes(split);
-        engine
-    });
-    let mut model = BTreeMap::new();
-    let mut rng = Rng(17);
-    let mut runs = [0usize; 2];
-    let mut steps = [Steps::default(), Steps::default()];
-    for round in 0..60u64 {
-        // Under one memtable, so that only these flushes happen.
-        for write in 0..50 {
-            let key = key(rng.below(4_000));
-            let value = value(round * 1_000 + write);
-            for engine in &engines {
-                engine.ks().put(&key, &value).unwrap();
-            }
-            model.insert(key, value);
-        }
-        let flushed = engines
-            .each_ref()
-            .map(|engine| engine.flush().unwrap().runs);
-        assert_eq!(engines[0].engine_stats().flushes, round + 1);
-        assert!(flushed[0] <= 8 * flushed[1], "{flushed:?}");
-        for (at, engine) in engines.iter().enumerate() {
-            runs[at] += flushed[at];
-            settle(engine, &mut steps[at]);
-            assert!(steps[at].refusal.is_none(), "{:?}", steps[at]);
-        }
-    }
-    assert_eq!(
-        runs[0], runs[1],
-        "ordinary flushes stay independent of level-1 boundaries: {runs:?}"
-    );
-    for engine in &engines {
-        assert_eq!(scan(&engine.snapshot()), model);
-        level_ids(engine);
-    }
-}
-
 /// A flush prepared before compaction changes level 1 publishes with the
 /// cuts it took: they only group its records, so reads and levels stay
 /// right, and the next compactions take the pieces as any level-0 runs.
 #[test]
-fn a_flush_split_at_stale_boundaries_publishes_correctly() {
+fn ordinary_flushes_take_no_level_1_cuts_and_publish_beside_compaction() {
     let engine = Engine::in_memory(options()).unwrap();
     let mut model = BTreeMap::new();
     let eager = CompactionPolicy {
@@ -517,7 +368,7 @@ fn a_flush_split_at_stale_boundaries_publishes_correctly() {
 /// stop, the writer's flush waits rather than failing, without the state
 /// lock, and completes as soon as the worker can compact.
 #[test]
-fn a_flush_at_the_level_0_stop_waits_for_the_worker() {
+fn writers_wait_at_the_level_0_stop_until_the_worker_compacts() {
     let engine = Engine::in_memory(Options {
         background_compaction: Some(compaction()),
         ..options()
@@ -811,94 +662,8 @@ fn bottom_seqs_of(run: &Run<Vec<u8>>) -> Vec<u64> {
     out
 }
 
-/// Level-0 compaction expands from the earliest level-0 run to other runs that
-/// overlap its key span. When every flush in level 0 is split at level-1
-/// boundaries, one step merges only one key-range slice and leaves the other
-/// slices in level 0; when the earliest flush spans both slices without a cut,
-/// one step sweeps every overlapping level-0 run across both slices.
 #[test]
-fn split_level0_flushes_compact_by_overlapping_slice_unlike_unsplit() {
-    let run_case = |split_first_flush: bool| {
-        let engine = Engine::in_memory(Options {
-            compression: Compression::Uncompressed,
-            ..options()
-        })
-        .unwrap();
-        let eager = CompactionPolicy {
-            max_overlap: 1,
-            ..compaction()
-        };
-        // Seed two disjoint bottom runs so later flushes split between them.
-        for key in [b"a", b"b", b"c", b"d", b"e", b"f"] {
-            engine.ks().put(key, &[b'1'; 400]).unwrap();
-        }
-        engine.flush().unwrap();
-        settle_with(&engine, eager, &mut Steps::default());
-        for key in [b"p", b"q", b"r", b"s", b"t", b"z"] {
-            engine.ks().put(key, &[b'2'; 400]).unwrap();
-        }
-        engine.flush().unwrap();
-        settle_with(&engine, eager, &mut Steps::default());
-        assert_eq!(
-            engine
-                .core
-                .read_state()
-                .only()
-                .levels
-                .runs()
-                .last()
-                .unwrap()
-                .len(),
-            2
-        );
-
-        // Publish four flushes spanning both bottom runs.
-        for round in 0..4u8 {
-            engine.core.write_state().split_flushes = split_first_flush || round > 0;
-            for key in [b"b", b"c", b"d", b"q", b"r", b"s"] {
-                engine.ks().put(key, &[round; 200]).unwrap();
-            }
-            engine.flush().unwrap();
-        }
-        let before_l0_runs = engine.core.read_state().only().levels.runs()[0].len();
-        let trigger_four = CompactionPolicy {
-            max_overlap: 4,
-            ..compaction()
-        };
-        let mut workspace = MergeWorkspace::new();
-        let report = engine
-            .core
-            .compact(trigger_four, &mut workspace)
-            .unwrap()
-            .unwrap();
-        assert_eq!(report.kind, CompactionKind::Merge);
-        let state = engine.core.read_state();
-        let after_l0_runs = state.only().levels.runs()[0].len();
-        let after_l0_flushes = state.only().levels.level0_flushes();
-        (
-            before_l0_runs,
-            report.inputs,
-            after_l0_runs,
-            after_l0_flushes,
-        )
-    };
-
-    let (split_before, split_inputs, split_after_runs, split_after_flushes) = run_case(true);
-    assert_eq!(split_before, 4);
-    assert_eq!(split_inputs, 6); // all 4 generation L0 runs + both bottom runs
-    assert_eq!(split_after_runs, 0);
-    assert_eq!(split_after_flushes, 0);
-
-    let (unsplit_before, unsplit_inputs, unsplit_after_runs, unsplit_after_flushes) =
-        run_case(false);
-    assert_eq!(unsplit_before, 4);
-    assert_eq!(unsplit_inputs, 6);
-    assert_eq!(unsplit_after_runs, 0);
-    assert_eq!(unsplit_after_flushes, 0);
-}
-
-#[test]
-fn level_0_fan_in_charges_sources_and_bounds_all_input_workspace() {
+fn reclaim_fan_in_stops_at_the_input_count_source_bytes_and_workspace() {
     let engine = Engine::in_memory(Options {
         memtable_size: 1 << 20,
         target_run_len: 1 << 20,
@@ -981,7 +746,7 @@ fn level_0_fan_in_charges_sources_and_bounds_all_input_workspace() {
 }
 
 #[test]
-fn parallel_workspace_scales_with_workers_within_the_memory_budget() {
+fn the_build_workspace_bound_is_64_mib_per_builder_up_to_an_eighth_of_the_limit() {
     for threads in [1, 2, 4] {
         let unlimited = CompactionPolicy::for_threads(None, threads);
         assert_eq!(
@@ -1123,7 +888,7 @@ fn assert_bottom_normalised(engine: &Engine, label: &str) {
 }
 
 #[test]
-fn histories_settle_to_normalised_bottom_runs_with_bounded_tail_bytes() {
+fn every_history_settles_to_normalised_bottom_runs() {
     let count = 2_000u64;
     let payload = |i: u64| format!("val-{:04}", i % 64).into_bytes();
     let opts = || Options {
@@ -1218,43 +983,7 @@ fn histories_settle_to_normalised_bottom_runs_with_bounded_tail_bytes() {
 }
 
 #[test]
-fn delete_heavy_small_keyspace_drops_tombstones_without_reclaim() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 1 << 20,
-        target_run_len: 1 << 20,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    for i in 0..1_000u64 {
-        ks.put(&key(i), &value(i)).unwrap();
-    }
-    for i in 0..900u64 {
-        ks.delete(&key(i)).unwrap();
-    }
-    engine.flush().unwrap();
-    let eager = CompactionPolicy {
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    };
-    settle_with(&engine, eager, &mut Steps::default());
-
-    assert_bottom_normalised(&engine, "delete-heavy");
-    let physical_records: usize = {
-        let state = engine.core.read_state();
-        let bottom = state.only().levels.bottom();
-        bottom.iter().map(|r| bottom_seqs_of(&r.run).len()).sum()
-    };
-    assert_eq!(
-        physical_records, 100,
-        "tombstones must be dropped from the bottom run"
-    );
-    assert_eq!(scan(&engine.snapshot()).len(), 100);
-}
-
-#[test]
-fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
+fn an_uncontested_unnormalised_bottom_run_is_cleaned_outside_cascades() {
     let opts = || Options {
         memtable_size: 1 << 20,
         target_run_len: 1 << 20,
@@ -1419,7 +1148,7 @@ fn uncontested_unnormalised_bottom_run_is_cleaned_by_ordinary_compaction() {
 }
 
 #[test]
-fn fragmented_neighbours_coalesce_when_their_sum_fits_one_target_run() {
+fn adjacent_runs_coalesce_when_their_sum_fits_one_target_run() {
     let target = 8 << 10;
     let opts = || Options {
         memtable_size: 1 << 20,

@@ -449,7 +449,7 @@ fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
 }
 
 #[test]
-fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
+fn a_generation_takes_exactly_its_oldest_flush_tickets() {
     let engine = Engine::in_memory(Options {
         background_compaction: None,
         ..Options::default()
@@ -627,7 +627,7 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
 }
 
 #[test]
-fn full_merged_runs_of_compressible_data_are_not_neighbours() {
+fn full_runs_are_not_coalesced_however_well_they_compress() {
     let target_run_len = 64 << 10;
     let engine = Engine::in_memory(Options {
         background_compaction: None,

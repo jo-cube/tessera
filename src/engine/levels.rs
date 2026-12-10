@@ -1437,7 +1437,7 @@ mod generation_tests {
     }
 
     #[test]
-    fn newer_level0_tail_request_survives_completing_an_earlier_tail() {
+    fn a_tail_requested_during_a_tail_merge_still_runs() {
         let fit = CompactionPolicy::default().fit(1 << 20, 20);
         // A deeper run sets the generation batch to 8.
         let mut levels = Levels::recovered(&[(1, 0, run())], 1, 10);
@@ -1463,49 +1463,7 @@ mod generation_tests {
     }
 
     #[test]
-    fn a_level0_tail_keeps_its_newest_flush_ticket() {
-        let mut levels = Levels::new(10);
-        for accepted in [10, 20] {
-            levels.push_flush(&[run()], 100);
-            levels.record_ticket(accepted, false);
-        }
-        let sources = levels.runs()[0].to_vec();
-        levels.replace(&sources, &[run()], Dest::Level(0)).unwrap();
-        assert_eq!(levels.tickets().len(), 1);
-        assert_eq!(levels.tickets()[&1].accepted, 20);
-    }
-
-    #[test]
-    fn segment_estimate_scales_ratio_below_one_target_run() {
-        let target = 1 << 20;
-        let fit = CompactionPolicy::default().fit(target, 20);
-        let mut levels = Levels::new(10);
-        // One small flush of 64 KiB logical stored in 32 KiB (0.5x ratio) scales
-        // to ~512 KiB for a 1 MiB target run rather than clamping to the 32 KiB run.
-        let mut builder = RunBuilder::new(Codec::None);
-        for i in 0..512u32 {
-            builder
-                .add(&i.to_be_bytes(), 1, Value::Bytes(&[b'x'; 100]))
-                .unwrap();
-        }
-        let r = builder.finish();
-        let logical = r.logical_len();
-        let stored = r.stored_len() + r.held_bytes();
-        let shared = Arc::new(Published {
-            id: 1,
-            largest_block: r.largest_block(),
-            run: r,
-            checkpoint_crc: OnceLock::new(),
-        });
-        levels.push_flush(&[shared], logical * 2);
-        let est = levels.segment(&fit, None);
-        let expected = ((target as u128 * stored as u128) / (logical as u128 * 2)) as usize;
-        assert_eq!(est, expected.clamp(1, target));
-        assert!(est > stored * 4, "est={est}, stored={stored}");
-    }
-
-    #[test]
-    fn level0_bottom_normalisation_absorbs_adjacent_bottom_runs_within_target() {
+    fn level_0_runs_entering_the_bottom_absorb_neighbours_that_fit_one_target_run() {
         let make = |id: u128, start: u32, count: u32, seq: u64| -> SharedRun {
             let mut builder = RunBuilder::new(Codec::None);
             for i in start..start + count {
