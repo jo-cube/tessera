@@ -281,8 +281,8 @@ Charged memory can exceed `L` by:
 - a record longer than the raw cap, whose block a builder charges as it
   reaches it, without waiting, until the block is written;
 - a build started alone: when no other build is running, the oldest waiting
-  one starts even if its workspace does not fit. Its workspace is about 1 MiB
-  plus the largest block per input run, so a wide merge of many small runs
+  one starts even if its workspace does not fit. Its workspace is, for each
+  input run, about 1 MiB plus that run's largest block, so a wide merge of many small runs
   under a small `memory_limit` can exceed `L` by tens of MiB. Dictionary
   training is not counted here, so such a build can run beside an attempt;
   and below about 130 MiB, where `B` cannot hold the smallest attempt (about

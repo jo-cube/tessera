@@ -112,7 +112,8 @@ large write ─▶ private runs ────────────────
   runs overlapped below when above the bottom), until idle. Uncontested
   unnormalised bottom runs and fitting neighbours are also scheduled outside
   cascades as ordinary compaction work, so normalisation does not depend on
-  idle periods.
+  idle periods. Cascade steps and their output depend only on the flushes
+  published, not on builder count or when the worker runs.
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
   `plan_reclaim` runs eagerly (`trigger = 1`), rewrites isolated runs that hold
   tombstones or old versions (or any unnormalised bottom run), and lets
@@ -127,7 +128,7 @@ large write ─▶ private runs ────────────────
   everything charged (below). A single builder still receives the workspace
   its input requires when that exceeds the bound. When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
-  seconds, then flushes the active cohort (aligned to the oldest level-0 group's
+  seconds (a write starts them again; a pending flush defers them), then flushes the active cohort (aligned to the oldest level-0 group's
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
@@ -135,7 +136,10 @@ large write ─▶ private runs ────────────────
   shared output allowance. Each piece charges only the workspace its inputs
   need and starts while the ledger's charged workspace stays within the bound
   with it; a piece that would run alone in its job always starts, so one piece
-  above the bound runs alone and the others build beside each other. A
+  above the bound runs alone and the others build beside each other. Pieces
+  leave room for one flush slice out of the bound, and waiting builds are
+  admitted flushes first, then reclaiming pieces, then ordinary pieces,
+  oldest first within each. A
   piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of
   held metadata per input block, and per output run its footer, fixed fields
