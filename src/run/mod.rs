@@ -151,7 +151,7 @@ pub(crate) use dictionary::{
 #[cfg(test)]
 pub use logical::RunSet;
 #[cfg(test)]
-pub use reader::{KeyRange, RunCursor};
+pub use reader::RunCursor;
 pub(crate) use reader::{PersistedFilters, ReadWorkspace};
 
 /// Default stored target: amortize the mandatory 8-byte frame header and
