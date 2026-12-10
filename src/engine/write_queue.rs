@@ -18,16 +18,16 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-/// Longest time a queued writer polls its ticket reply with `try_lock` before
-/// parking on the condvar. A short in-memory group finishes well within this
-/// bound, avoiding kernel park/wake overhead; longer waits (flushes, large
-/// batches, level-0 stop, memory waits) park once the bound elapses.
+/// Longest time a queued writer polls its ticket reply before parking on the
+/// condvar. A short in-memory group finishes well within this bound, avoiding
+/// kernel park/wake overhead; longer waits (flushes, large batches, level-0
+/// stop, memory waits) park once the bound elapses.
 const FOLLOWER_POLL_TIME: Duration = Duration::from_micros(20);
 
-/// Spin hints between `try_lock` polls while waiting for a short group.
+/// Spin hints between clock reads while polling for a short group.
 const FOLLOWER_POLL_SPINS: u32 = 32;
 
 /// Maximum requests applied in one combined group (applier plus drained
@@ -56,39 +56,80 @@ pub(super) fn group_size_bucket(size: usize) -> usize {
 
 /// Explicit state of one partition's write queue.
 ///
-/// Invariants (checked under the queue mutex at every transition):
+/// Invariants (checked under `waiting` whenever the queue mutex is held):
 /// - `Phase::Idle` implies `waiting.is_empty()`.
+/// - `Phase::Applying` implies `waiting.is_empty()`.
+/// - `Phase::ApplyingWithWaiters` implies `!waiting.is_empty()`.
 /// - `Phase::Closed` implies `waiting.is_empty()`.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
-    Idle,
-    Applying,
-    Closed,
+    Idle = 0,
+    Applying = 1,
+    ApplyingWithWaiters = 2,
+    Closed = 3,
 }
 
-struct Queue {
-    phase: Phase,
-    waiting: VecDeque<Ticket>,
+impl Phase {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Idle,
+            1 => Self::Applying,
+            2 => Self::ApplyingWithWaiters,
+            3 => Self::Closed,
+            _ => unreachable!("invalid Phase discriminant: {raw}"),
+        }
+    }
+}
+
+/// Atomic encoding of [`Phase`]. All operations stay typed as [`Phase`];
+/// `waiting` is still owned and checked under its mutex.
+struct AtomicPhase(AtomicU8);
+
+impl AtomicPhase {
+    fn new(phase: Phase) -> Self {
+        Self(AtomicU8::new(phase as u8))
+    }
+
+    fn load(&self, order: Ordering) -> Phase {
+        Phase::from_u8(self.0.load(order))
+    }
+
+    fn store(&self, phase: Phase, order: Ordering) {
+        self.0.store(phase as u8, order);
+    }
+
+    fn compare_exchange(
+        &self,
+        current: Phase,
+        new: Phase,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<Phase, Phase> {
+        self.0
+            .compare_exchange(current as u8, new as u8, success, failure)
+            .map(Phase::from_u8)
+            .map_err(Phase::from_u8)
+    }
 }
 
 /// Per-partition write queue. Leaf lock in the engine lock order: taken under
 /// a partition lock or alone, never while holding any other leaf lock, and no
 /// engine lock is ever taken while holding it.
+///
+/// Cache-line aligned so queue phase transitions do not share a line with
+/// `Partition`'s gate or writer-count fields.
+#[repr(align(128))]
 pub(super) struct WriteQueue {
-    queue: Mutex<Queue>,
-    /// Read-only hint updated under `queue` so an uncontended applier skips
-    /// locking `queue` when draining. Never used for handoff or close.
-    has_waiters: AtomicBool,
+    phase: AtomicPhase,
+    waiting: Mutex<VecDeque<Ticket>>,
 }
 
 impl Default for WriteQueue {
     fn default() -> Self {
         Self {
-            queue: Mutex::new(Queue {
-                phase: Phase::Idle,
-                waiting: VecDeque::new(),
-            }),
-            has_waiters: AtomicBool::new(false),
+            phase: AtomicPhase::new(Phase::Idle),
+            waiting: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -120,6 +161,7 @@ struct WaiterState {
 }
 
 struct Waiter {
+    ready_flag: AtomicBool,
     state: Mutex<WaiterState>,
     ready: Condvar,
 }
@@ -127,6 +169,7 @@ struct Waiter {
 impl Waiter {
     fn new() -> Self {
         Self {
+            ready_flag: AtomicBool::new(false),
             state: Mutex::new(WaiterState {
                 reply: Reply::Waiting,
                 parked: false,
@@ -136,14 +179,15 @@ impl Waiter {
     }
 
     fn wait(&self) -> Reply {
+        if self.ready_flag.load(Ordering::Acquire) {
+            return self.take_reply();
+        }
         let start = Instant::now();
         loop {
-            if let Ok(mut guard) = self.state.try_lock()
-                && !matches!(guard.reply, Reply::Waiting)
-            {
-                return std::mem::replace(&mut guard.reply, Reply::Waiting);
-            }
             for _ in 0..FOLLOWER_POLL_SPINS {
+                if self.ready_flag.load(Ordering::Acquire) {
+                    return self.take_reply();
+                }
                 std::hint::spin_loop();
             }
             if start.elapsed() >= FOLLOWER_POLL_TIME {
@@ -165,6 +209,14 @@ impl Waiter {
         }
     }
 
+    fn take_reply(&self) -> Reply {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut guard.reply, Reply::Waiting) {
+            Reply::Waiting => unreachable!("ready_flag is set only after writing reply"),
+            reply => reply,
+        }
+    }
+
     fn complete(&self, reply: Reply) {
         let parked = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -173,6 +225,7 @@ impl Waiter {
                 "ticket reply written more than once"
             );
             guard.reply = reply;
+            self.ready_flag.store(true, Ordering::Release);
             guard.parked
         };
         if parked {
@@ -401,42 +454,121 @@ impl Drop for ApplierGuard<'_> {
 }
 
 impl WriteQueue {
-    fn lock_queue(&self) -> MutexGuard<'_, Queue> {
+    fn lock_waiting(&self) -> MutexGuard<'_, VecDeque<Ticket>> {
         shared_writes::note(Scope::Partition, 1);
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lock-free `Idle -> Applying` transition for the uncontended fast path.
+    fn try_enter_idle(&self) -> Result<(), Phase> {
+        match self.phase.compare_exchange(
+            Phase::Idle,
+            Phase::Applying,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                shared_writes::note(Scope::Partition, 1);
+                Ok(())
+            }
+            Err(observed) => Err(observed),
+        }
+    }
+
+    /// Lock-free `Applying -> Idle` transition when no ticket is queued.
+    fn try_leave_idle(&self) -> Result<(), Phase> {
+        match self.phase.compare_exchange(
+            Phase::Applying,
+            Phase::Idle,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                shared_writes::note(Scope::Partition, 1);
+                Ok(())
+            }
+            Err(observed) => Err(observed),
+        }
+    }
+
+    /// Enqueues a pre-built ticket under `waiting`, or claims `Applying` if the
+    /// queue went idle while the ticket was being constructed.
+    fn enqueue_or_enter(&self, ticket: Ticket, waiter: Arc<Waiter>) -> Submit {
+        let mut waiting = self.lock_waiting();
+        loop {
+            match self.phase.load(Ordering::Acquire) {
+                Phase::Closed => {
+                    debug_assert!(waiting.is_empty());
+                    drop(waiting);
+                    return Submit::Closed;
+                }
+                Phase::Idle => {
+                    debug_assert!(waiting.is_empty());
+                    if self
+                        .phase
+                        .compare_exchange(
+                            Phase::Idle,
+                            Phase::Applying,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        drop(waiting);
+                        return Submit::Lead;
+                    }
+                }
+                Phase::Applying => {
+                    debug_assert!(waiting.is_empty());
+                    if self
+                        .phase
+                        .compare_exchange(
+                            Phase::Applying,
+                            Phase::ApplyingWithWaiters,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        waiting.push_back(ticket);
+                        return Submit::Wait(waiter);
+                    }
+                }
+                Phase::ApplyingWithWaiters => {
+                    debug_assert!(!waiting.is_empty());
+                    waiting.push_back(ticket);
+                    return Submit::Wait(waiter);
+                }
+            }
+        }
     }
 
     fn submit(&self, can_group: bool, to_owned: impl FnOnce() -> Request) -> Submit {
-        let mut q = self.lock_queue();
-        match q.phase {
-            Phase::Closed => {
-                debug_assert!(q.waiting.is_empty());
-                Submit::Closed
-            }
-            Phase::Idle => {
-                debug_assert!(q.waiting.is_empty());
-                q.phase = Phase::Applying;
-                Submit::Lead
-            }
-            Phase::Applying => {
-                let waiter = Arc::new(Waiter::new());
-                q.waiting.push_back(Ticket {
-                    request: can_group.then(to_owned),
-                    reply: Arc::clone(&waiter),
-                });
-                self.has_waiters.store(true, Ordering::Relaxed);
-                Submit::Wait(waiter)
-            }
+        match self.try_enter_idle() {
+            Ok(()) => return Submit::Lead,
+            Err(Phase::Closed) => return Submit::Closed,
+            Err(Phase::Applying | Phase::ApplyingWithWaiters) => {}
+            Err(Phase::Idle) => unreachable!("CAS from Idle cannot fail with Idle"),
         }
+        // Build the ticket outside the queue mutex so allocations and payload
+        // copies never hold up the applier or other arriving writers.
+        let waiter = Arc::new(Waiter::new());
+        let ticket = Ticket {
+            request: can_group.then(to_owned),
+            reply: Arc::clone(&waiter),
+        };
+        self.enqueue_or_enter(ticket, waiter)
     }
 
     fn drain(&self, requests: &mut usize, bytes: &mut usize, out: &mut VecDeque<DrainedTicket>) {
-        if !self.has_waiters.load(Ordering::Relaxed) || *requests >= GROUP_MAX_REQUESTS {
+        if self.phase.load(Ordering::Acquire) != Phase::ApplyingWithWaiters
+            || *requests >= GROUP_MAX_REQUESTS
+        {
             return;
         }
-        let mut q = self.lock_queue();
+        let mut waiting = self.lock_waiting();
         while *requests < GROUP_MAX_REQUESTS {
-            let Some(front) = q.waiting.front() else {
+            let Some(front) = waiting.front() else {
                 break;
             };
             let Some(req) = front.request.as_ref() else {
@@ -450,14 +582,14 @@ impl WriteQueue {
             }
             *bytes += next_bytes;
             *requests += 1;
-            let ticket = q.waiting.pop_front().unwrap();
+            let ticket = waiting.pop_front().unwrap();
             out.push_back(DrainedTicket {
                 request: ticket.request.unwrap(),
                 reply: ticket.reply,
             });
         }
-        if q.waiting.is_empty() {
-            self.has_waiters.store(false, Ordering::Relaxed);
+        if waiting.is_empty() && self.phase.load(Ordering::Relaxed) == Phase::ApplyingWithWaiters {
+            self.phase.store(Phase::Applying, Ordering::Release);
         }
     }
 
@@ -470,25 +602,32 @@ impl WriteQueue {
             }
         }
         let _ = core;
+        match self.try_leave_idle() {
+            Ok(()) | Err(Phase::Closed) => return,
+            Err(Phase::ApplyingWithWaiters) => {}
+            Err(Phase::Idle) => unreachable!("finish_group called while Idle"),
+            Err(Phase::Applying) => unreachable!("CAS from Applying cannot fail with Applying"),
+        }
         let next = {
-            let mut q = self.lock_queue();
-            match q.phase {
+            let mut waiting = self.lock_waiting();
+            match self.phase.load(Ordering::Acquire) {
                 Phase::Closed => {
-                    debug_assert!(q.waiting.is_empty());
+                    debug_assert!(waiting.is_empty());
                     None
                 }
-                Phase::Applying => {
-                    if let Some(ticket) = q.waiting.pop_front() {
-                        if q.waiting.is_empty() {
-                            self.has_waiters.store(false, Ordering::Relaxed);
-                        }
-                        Some(ticket.reply)
-                    } else {
-                        q.phase = Phase::Idle;
-                        self.has_waiters.store(false, Ordering::Relaxed);
-                        debug_assert!(q.waiting.is_empty());
-                        None
+                Phase::ApplyingWithWaiters => {
+                    let ticket = waiting
+                        .pop_front()
+                        .expect("ApplyingWithWaiters implies non-empty waiting queue");
+                    if waiting.is_empty() {
+                        self.phase.store(Phase::Applying, Ordering::Release);
                     }
+                    Some(ticket.reply)
+                }
+                Phase::Applying => {
+                    debug_assert!(waiting.is_empty());
+                    self.phase.store(Phase::Idle, Ordering::Release);
+                    None
                 }
                 Phase::Idle => unreachable!("finish_group called while Idle"),
             }
@@ -501,11 +640,10 @@ impl WriteQueue {
     /// Marks the queue closed and wakes every queued ticket with `Stopped`.
     pub(super) fn close(&self) {
         let waiting: Vec<Ticket> = {
-            let mut q = self.lock_queue();
-            q.phase = Phase::Closed;
-            self.has_waiters.store(false, Ordering::Relaxed);
-            let drained = q.waiting.drain(..).collect();
-            debug_assert!(q.waiting.is_empty());
+            let mut waiting = self.lock_waiting();
+            self.phase.store(Phase::Closed, Ordering::Release);
+            let drained = waiting.drain(..).collect();
+            debug_assert!(waiting.is_empty());
             drained
         };
         for ticket in waiting {
@@ -517,18 +655,14 @@ impl WriteQueue {
 
     #[cfg(test)]
     pub(super) fn phase(&self) -> Phase {
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .phase
+        self.phase.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub(super) fn queued_len(&self) -> usize {
-        self.queue
+        self.waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .waiting
             .len()
     }
 }

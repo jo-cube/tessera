@@ -505,16 +505,18 @@ or sequence order disagree as `ErrorKind::Corruption`.
   `checkpointing → flushing → compacting → part[0] → … → part[K-1] → shared`
   (asserted in debug/test builds by `lock_order`).
 - **Per-partition write queue.** Each partition pairs a writer-priority RwLock
-  with a `WriteQueue` holding an explicit `Phase { Idle, Applying, Closed }`
-  and a FIFO queue of tickets under one mutex (`src/engine/write_queue.rs`).
-  When the queue is `Idle`, a writer transitions it to `Applying` and runs
-  `apply_group` directly on its borrowed request without copying or allocating
-  a ticket. Under contention, writers enqueue a FIFO ticket and poll its reply
-  briefly with `try_lock` before parking on its condvar; the active applier
-  drains up to 64 groupable requests (capped at
-  1 MiB of payload), admits the group once, applies each fitting run in one
-  sequence allocation, and hands `Lead` to the next waiting ticket (or returns
-  to `Idle`). Requests larger than 1 MiB (or batches at or above
+  with a cache-line-aligned `WriteQueue` holding an atomically encoded
+  `Phase { Idle, Applying, ApplyingWithWaiters, Closed }` and a FIFO waiting
+  list of tickets under a leaf mutex (`src/engine/write_queue.rs`). When the
+  queue is `Idle`, a writer transitions it to `Applying` atomically without
+  locking the mutex, copying, or allocating, and returns to `Idle` the same
+  way when no tickets arrived. Under contention, writers build their ticket
+  outside the mutex, transition `Applying` to `ApplyingWithWaiters` while
+  enqueuing, and poll an atomic readiness flag briefly before parking on the
+  ticket's condvar; the active applier drains up to 64 groupable requests
+  (capped at 1 MiB of payload), admits the group once, applies each fitting
+  run in one sequence allocation, and hands `Lead` to the next waiting ticket
+  (or returns to `Idle`). Requests larger than 1 MiB (or batches at or above
   `bulk_ingest_min`) queue without a copy and apply only when promoted to
   `Lead`.
 - **Shared-line layout.** Data written by one core leaves every other core's
