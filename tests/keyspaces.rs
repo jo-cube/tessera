@@ -753,6 +753,10 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                     Job::Pieces => {
                         engine.flush().unwrap();
                         engine.wait_for_compaction().unwrap();
+                        // Eager steps reach the bottom even when the policy
+                        // leaves this flush's run in level 0.
+                        let mut workspace = crate::engine::MergeWorkspace::new();
+                        while engine.compact(&mut workspace).unwrap().is_some() {}
                     }
                     Job::Slices => {
                         engine.flush().unwrap();
