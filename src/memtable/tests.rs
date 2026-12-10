@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
+use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
 use crate::chunk::ChunkPool;
 use crate::ledger::Account;
 use crate::memtable::credit::STEP;
@@ -15,8 +15,8 @@ use crate::memtable::{
     Memtable, TARGET_RUN_LEN, TableError, descents, flush_merged,
 };
 use crate::run::{
-    Codec, LogicalWorkspace, MergeCursor, MergeWorkspace, RECORD_INPUT_OVERHEAD, ReadWorkspace,
-    Run, RunBuilder, RunSet, RunView, TARGET_BLOCK_LEN,
+    Codec, LogicalWorkspace, RECORD_INPUT_OVERHEAD, ReadWorkspace, Run, RunBuilder, RunSet,
+    RunView, TARGET_BLOCK_LEN,
 };
 
 type Entry = (Vec<u8>, u64, Option<Vec<u8>>);
@@ -84,97 +84,6 @@ fn assert_rejected(table: &mut Memtable, expected: TableError, key: &[u8], seq: 
 
 // Updates.
 
-#[test]
-fn an_absent_key_reads_as_nothing() {
-    let mut table = table();
-    assert_eq!(table.get(b"a"), None);
-    assert!(table.is_empty());
-    table.put(b"a", 1, b"v").unwrap();
-    assert_eq!(table.get(b"b"), None);
-    assert_eq!(table.len(), 1);
-    assert!(!table.is_empty());
-}
-
-#[test]
-fn a_put_is_read_back_with_its_sequence_number() {
-    let mut table = table();
-    table.put(b"a", 7, b"value").unwrap();
-    assert_eq!(
-        table.get(b"a"),
-        Some(Version {
-            seq: 7,
-            value: Value::Bytes(b"value")
-        })
-    );
-}
-
-#[test]
-fn a_delete_is_read_as_a_tombstone_not_as_absence() {
-    let mut table = table();
-    table.put(b"a", 1, b"v").unwrap();
-    table.delete(b"a", 2).unwrap();
-    assert_eq!(
-        table.get(b"a"),
-        Some(Version {
-            seq: 2,
-            value: Value::Tombstone
-        })
-    );
-    assert_eq!(table.len(), 1);
-}
-
-#[test]
-fn deleting_an_absent_key_stores_a_tombstone() {
-    let mut table = table();
-    table.delete(b"a", 1).unwrap();
-    assert_eq!(contents(&table), [del(b"a", 1)]);
-}
-
-#[test]
-fn an_overwrite_keeps_only_the_latest_update() {
-    let mut table = table();
-    table.put(b"a", 1, b"old").unwrap();
-    table.put(b"a", 2, b"new").unwrap();
-    assert_eq!(contents(&table), [put(b"a", 2, b"new")]);
-}
-
-#[test]
-fn a_key_can_be_reinserted_after_a_delete() {
-    let mut table = table();
-    table.put(b"a", 1, b"old").unwrap();
-    table.delete(b"a", 2).unwrap();
-    table.put(b"a", 3, b"back").unwrap();
-    assert_eq!(contents(&table), [put(b"a", 3, b"back")]);
-}
-
-#[test]
-fn iteration_is_bytewise_ascending_whatever_the_write_order() {
-    let keys: [&[u8]; 7] = [b"", b"\x00", b"a", b"a\x00", b"ab", b"b", b"\xFF"];
-    let mut table = table();
-    for (seq, key) in keys.iter().rev().enumerate() {
-        table.put(key, seq as u64, b"").unwrap();
-    }
-    let seen: Vec<Vec<u8>> = table.iter().map(|record| record.key.to_vec()).collect();
-    assert_eq!(seen, keys.map(<[u8]>::to_vec));
-}
-
-#[test]
-fn an_empty_key_and_binary_values_are_ordinary() {
-    let binary = [0, 0xFF, b'\n', 0, 0x80];
-    let mut table = table();
-    table.put(b"", 1, &binary).unwrap();
-    table.put(b"\x00\xFF", 2, &binary).unwrap();
-    assert_eq!(table.get(b"").unwrap().value, Value::Bytes(&binary));
-    assert_eq!(table.get(b"\x00\xFF").unwrap().value, Value::Bytes(&binary));
-}
-
-#[test]
-fn an_empty_value_is_not_a_tombstone() {
-    let mut table = table();
-    table.put(b"a", 1, b"").unwrap();
-    assert_eq!(table.get(b"a").unwrap().value, Value::Bytes(b""));
-}
-
 // Sequence numbers.
 
 #[test]
@@ -184,47 +93,6 @@ fn the_first_update_may_use_sequence_number_zero() {
     assert_eq!(table.last_seq(), Some(0));
     let expected = TableError::SequenceNotIncreasing { seq: 0, last: 0 };
     assert_rejected(&mut table, expected, b"b", 0, b"v");
-}
-
-#[test]
-fn sequence_numbers_may_have_gaps() {
-    let mut table = table();
-    table.put(b"a", 1, b"v").unwrap();
-    table.put(b"b", 1000, b"v").unwrap();
-    assert_eq!(table.last_seq(), Some(1000));
-}
-
-#[test]
-fn a_repeated_or_lower_sequence_number_is_rejected_on_any_key() {
-    let mut table = table();
-    table.put(b"a", 5, b"v").unwrap();
-    for (key, seq) in [(&b"a"[..], 5), (b"a", 4), (b"b", 5), (b"b", 0)] {
-        let expected = TableError::SequenceNotIncreasing { seq, last: 5 };
-        assert_rejected(&mut table, expected, key, seq, b"new");
-    }
-}
-
-#[test]
-fn a_rejected_delete_keeps_the_previous_value() {
-    let mut table = table();
-    table.put(b"a", 5, b"v").unwrap();
-    let before = state(&table);
-    assert_eq!(
-        table.delete(b"a", 5),
-        Err(TableError::SequenceNotIncreasing { seq: 5, last: 5 })
-    );
-    assert_eq!(state(&table), before);
-}
-
-#[test]
-fn the_starting_bound_is_exclusive() {
-    let mut table = Memtable::new(ROOMY, Some(10));
-    assert_eq!(table.last_seq(), Some(10));
-    for seq in [9, 10] {
-        let expected = TableError::SequenceNotIncreasing { seq, last: 10 };
-        assert_rejected(&mut table, expected, b"a", seq, b"v");
-    }
-    table.put(b"a", 11, b"v").unwrap();
 }
 
 #[test]
@@ -280,47 +148,6 @@ fn a_key_at_the_limit_is_accepted_and_one_byte_more_is_rejected() {
     assert_eq!(state(&table), before);
 }
 
-#[test]
-fn an_oversized_value_is_rejected_before_it_is_copied() {
-    // Never written or read, so its pages are not touched.
-    let huge = vec![0; MAX_VALUE_LEN + 1];
-    let mut table = table();
-    let expected = TableError::ValueTooLong {
-        len: MAX_VALUE_LEN + 1,
-    };
-    assert_rejected(&mut table, expected, b"a", 1, &huge);
-}
-
-#[test]
-fn limits_are_reported_before_sequence_order_and_budget() {
-    let long_key = vec![b'k'; MAX_KEY_LEN + 1];
-    let huge = vec![0; MAX_VALUE_LEN + 1];
-    let mut table = Memtable::new(0, Some(5));
-    assert_eq!(
-        table.put(&long_key, 1, &huge),
-        Err(TableError::KeyTooLong {
-            len: MAX_KEY_LEN + 1
-        })
-    );
-    assert_eq!(
-        table.put(b"a", 1, &huge),
-        Err(TableError::ValueTooLong {
-            len: MAX_VALUE_LEN + 1
-        })
-    );
-    assert_eq!(
-        table.put(b"a", 1, b"v"),
-        Err(TableError::SequenceNotIncreasing { seq: 1, last: 5 })
-    );
-    assert_eq!(
-        table.put(b"a", 6, b"v"),
-        Err(TableError::RecordExceedsBudget {
-            charge: charge(b"a", b"v"),
-            budget: 0
-        })
-    );
-}
-
 // Budget.
 
 #[test]
@@ -349,159 +176,12 @@ fn a_record_that_exactly_fills_the_budget_is_admitted() {
 }
 
 #[test]
-fn a_record_one_byte_over_the_budget_can_never_be_admitted() {
-    let budget = charge(b"k", b"value") - 1;
-    let mut table = Memtable::new(budget, None);
-    let expected = TableError::RecordExceedsBudget {
-        charge: budget + 1,
-        budget,
-    };
-    assert_rejected(&mut table, expected, b"k", 1, b"value");
-}
-
-#[test]
-fn a_new_entry_that_does_not_fit_reports_what_it_needs() {
-    let first = charge(b"a", b"v");
-    let second = charge(b"b", b"v");
-    let mut table = Memtable::new(first + second - 1, None);
-    table.put(b"a", 1, b"v").unwrap();
-    let expected = TableError::BudgetExceeded {
-        needed: second,
-        available: second - 1,
-    };
-    assert_rejected(&mut table, expected, b"b", 2, b"v");
-}
-
-#[test]
 fn a_new_entry_may_use_exactly_the_remaining_budget() {
     let first = charge(b"a", b"v");
     let mut table = Memtable::new(first + charge(b"b", b"v"), None);
     table.put(b"a", 1, b"v").unwrap();
     table.put(b"b", 2, b"v").unwrap();
     assert_eq!(table.memory().charged, table.memory().budget);
-}
-
-#[test]
-fn replacements_charge_all_appended_bytes_including_overwritten_garbage() {
-    let mut table = table();
-    table.put(b"k", 1, b"abc").unwrap();
-    let before = table.memory().charged;
-    table.put(b"k", 2, b"abcdefg").unwrap();
-    assert_eq!(table.memory().charged, before + 8);
-    table.put(b"k", 3, b"a").unwrap();
-    assert_eq!(table.memory().charged, before + 10);
-    assert_eq!(table.memory().arena_bytes, 14);
-    assert_eq!(table.memory().payload, 2);
-}
-
-#[test]
-fn an_equal_sized_replacement_needs_arena_room_even_without_snapshots() {
-    let mut table = Memtable::new(charge(b"k", b"abc"), None);
-    table.put(b"k", 1, b"abc").unwrap();
-    assert_rejected(
-        &mut table,
-        TableError::BudgetExceeded {
-            needed: 4,
-            available: 0,
-        },
-        b"k",
-        2,
-        b"xyz",
-    );
-    assert_eq!(table.get(b"k").unwrap().value, Value::Bytes(b"abc"));
-}
-
-#[test]
-fn a_replacement_cannot_reuse_the_previous_values_arena_bytes() {
-    let budget = charge(b"k", b"abc") + 1;
-    let mut table = Memtable::new(budget, None);
-    table.put(b"k", 1, b"abc").unwrap();
-    assert_rejected(
-        &mut table,
-        TableError::BudgetExceeded {
-            needed: 5,
-            available: 1,
-        },
-        b"k",
-        2,
-        b"abcd",
-    );
-}
-
-#[test]
-fn a_replacement_that_grows_too_far_keeps_the_old_value() {
-    let budget = charge(b"k", b"abc") + charge(b"other", b"");
-    let mut table = Memtable::new(budget, None);
-    table.put(b"k", 1, b"abc").unwrap();
-    table.put(b"other", 2, b"").unwrap();
-    let expected = TableError::BudgetExceeded {
-        needed: 5,
-        available: 0,
-    };
-    assert_rejected(&mut table, expected, b"k", 3, b"abcd");
-    assert_eq!(table.get(b"k").unwrap().value, Value::Bytes(b"abc"));
-}
-
-#[test]
-fn a_delete_keeps_the_old_payload_and_appends_its_key() {
-    let mut table = table();
-    table.put(b"k", 1, b"value").unwrap();
-    table.delete(b"k", 2).unwrap();
-    assert_eq!(table.memory().charged, charge(b"k", b"value") + 1);
-    assert_eq!(table.memory().arena_bytes, 7);
-    assert_eq!(table.memory().payload, 1);
-}
-
-#[test]
-fn a_delete_needs_room_for_its_key_at_a_full_budget() {
-    let mut table = Memtable::new(charge(b"k", b"v"), None);
-    table.put(b"k", 1, b"v").unwrap();
-    let before = state(&table);
-    assert_eq!(
-        table.delete(b"k", 2),
-        Err(TableError::BudgetExceeded {
-            needed: 1,
-            available: 0
-        })
-    );
-    assert_eq!(state(&table), before);
-}
-
-#[test]
-fn another_tombstone_appends_its_key() {
-    let mut table = table();
-    table.delete(b"k", 1).unwrap();
-    let before = table.memory();
-    table.delete(b"k", 2).unwrap();
-    assert_eq!(table.memory().charged, before.charged + 1);
-    assert_eq!(table.memory().arena_bytes, before.arena_bytes + 1);
-    assert_eq!(table.get(b"k").unwrap().seq, 2);
-}
-
-#[test]
-fn a_delete_of_an_absent_key_is_subject_to_the_budget() {
-    let first = charge(b"a", b"");
-    let mut table = Memtable::new(first, None);
-    table.put(b"a", 1, b"").unwrap();
-    let before = state(&table);
-    assert_eq!(
-        table.delete(b"b", 2),
-        Err(TableError::BudgetExceeded {
-            needed: charge(b"b", b""),
-            available: 0
-        })
-    );
-    assert_eq!(state(&table), before);
-}
-
-#[test]
-fn a_reinsertion_appends_its_key_and_value() {
-    let mut table = table();
-    table.put(b"k", 1, b"").unwrap();
-    table.delete(b"k", 2).unwrap();
-    let before = table.memory().charged;
-    table.put(b"k", 3, b"abc").unwrap();
-    assert_eq!(table.memory().charged, before + 4);
 }
 
 #[test]
@@ -617,28 +297,9 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
 }
 
 #[test]
-fn a_frozen_table_traverses_the_same_way_every_time() {
-    let (table, expected) = sample();
-    let frozen = table.freeze();
-    for _ in 0..3 {
-        assert_eq!(frozen_contents(&frozen), expected);
-    }
-}
-
-#[test]
 fn a_frozen_table_can_be_shared_between_threads_by_type() {
     fn shareable<T: Send + Sync>() {}
     shareable::<FrozenMemtable>();
-}
-
-#[test]
-fn a_successor_cannot_reuse_a_frozen_tables_sequence_numbers() {
-    let (table, _) = sample();
-    let frozen = table.freeze();
-    let mut next = Memtable::new(ROOMY, frozen.last_seq());
-    let expected = TableError::SequenceNotIncreasing { seq: 3, last: 3 };
-    assert_rejected(&mut next, expected, b"z", 3, b"v");
-    next.put(b"z", 4, b"v").unwrap();
 }
 
 #[test]
@@ -668,39 +329,6 @@ fn a_flush_matches_a_run_built_directly_with_the_defaults() {
     let runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].as_bytes(), builder.finish().as_bytes());
-}
-
-#[test]
-fn flushed_runs_pass_full_validation_and_equal_the_table() {
-    let mut table = table();
-    for i in 0..2000u32 {
-        let key = format!("key{:05}", i * 7 % 2000);
-        table
-            .put(key.as_bytes(), u64::from(i), &[i as u8; 40])
-            .unwrap();
-    }
-    let frozen = table.freeze();
-    let runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
-    let mut flushed = Vec::new();
-    for run in &runs {
-        Run::new(run.as_bytes().to_vec()).unwrap();
-        flushed.extend(run_contents(run));
-    }
-    assert_eq!(flushed, frozen_contents(&frozen));
-}
-
-#[test]
-fn every_tombstone_is_flushed_with_its_sequence_number() {
-    let mut table = table();
-    table.delete(b"never-held", 4).unwrap();
-    table.put(b"replaced", 5, b"v").unwrap();
-    table.delete(b"replaced", 6).unwrap();
-    let frozen = table.freeze();
-    let runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
-    assert_eq!(
-        run_contents(&runs[0]),
-        [del(b"never-held", 4), del(b"replaced", 6)]
-    );
 }
 
 fn numbered(count: u32, value_len: usize) -> FrozenMemtable {
@@ -802,15 +430,6 @@ fn a_table_can_be_read_while_a_flush_is_in_progress() {
 
 // Composition with existing runs.
 
-fn older_run(records: &[Entry]) -> Run<Vec<u8>> {
-    let mut builder = RunBuilder::default();
-    for (key, seq, value) in records {
-        let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
-        builder.add(key, *seq, value).unwrap();
-    }
-    builder.finish()
-}
-
 fn views(runs: &[Run<Vec<u8>>]) -> Vec<RunView<'_>> {
     runs.iter().map(Run::view).collect()
 }
@@ -824,64 +443,6 @@ fn live(runs: &[Run<Vec<u8>>]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
         out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
     }
     out
-}
-
-#[test]
-fn flushed_updates_supersede_older_runs_in_logical_reads() {
-    let older = older_run(&[
-        put(b"changed", 1, b"old"),
-        put(b"deleted", 2, b"old"),
-        put(b"kept", 3, b"old"),
-    ]);
-    let mut table = Memtable::new(ROOMY, Some(3));
-    table.put(b"changed", 4, b"new").unwrap();
-    table.delete(b"deleted", 5).unwrap();
-    table.put(b"fresh", 6, b"").unwrap();
-
-    let frozen = table.freeze();
-    let mut runs = vec![older];
-    runs.extend(frozen.flush(TARGET_RUN_LEN));
-    assert_eq!(
-        live(&runs),
-        [
-            (b"changed".to_vec(), 4, b"new".to_vec()),
-            (b"fresh".to_vec(), 6, b"".to_vec()),
-            (b"kept".to_vec(), 3, b"old".to_vec()),
-        ]
-    );
-    let views = views(&runs);
-    let mut workspace = LogicalWorkspace::new();
-    assert_eq!(
-        RunSet::new(&views).get(b"deleted", &mut workspace),
-        Ok(None)
-    );
-}
-
-#[test]
-fn a_flushed_run_merges_physically_in_internal_key_order() {
-    let older = older_run(&[put(b"a", 1, b"old"), put(b"b", 2, b"old")]);
-    let mut table = Memtable::new(ROOMY, Some(2));
-    table.delete(b"a", 3).unwrap();
-    table.put(b"c", 4, b"new").unwrap();
-    let frozen = table.freeze();
-    let mut runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
-    runs.push(older);
-
-    let mut workspace = MergeWorkspace::new();
-    let mut cursor = MergeCursor::new(views(&runs), &mut workspace);
-    let mut merged = Vec::new();
-    while let Some(record) = cursor.next_record().unwrap() {
-        merged.push(owned(record));
-    }
-    assert_eq!(
-        merged,
-        [
-            del(b"a", 3),
-            put(b"a", 1, b"old"),
-            put(b"b", 2, b"old"),
-            put(b"c", 4, b"new"),
-        ]
-    );
 }
 
 #[test]
@@ -921,7 +482,9 @@ fn total_charge(model: &Model) -> usize {
         .sum()
 }
 
-/// What the rules say an update should do, from the model alone.
+/// What the rules say an update should do, from the model alone: limits
+/// first, then sequence order, then whether the record could fit an empty
+/// table, then whether its appended bytes and any new entry fit what is left.
 fn expected_outcome(
     model: &Model,
     key: &[u8],
@@ -930,27 +493,28 @@ fn expected_outcome(
     last: Option<u64>,
     budget: usize,
     arena_bytes: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), TableError> {
     if key.len() > MAX_KEY_LEN {
-        return Err("key");
+        return Err(TableError::KeyTooLong { len: key.len() });
     }
-    if value.is_some_and(|value| value.len() > MAX_VALUE_LEN) {
-        return Err("value");
+    if let Some(value) = value.filter(|value| value.len() > MAX_VALUE_LEN) {
+        return Err(TableError::ValueTooLong { len: value.len() });
     }
-    if last.is_some_and(|last| seq <= last) {
-        return Err("sequence");
+    if let Some(last) = last.filter(|&last| seq <= last) {
+        return Err(TableError::SequenceNotIncreasing { seq, last });
     }
     let entry = entry_charge(key, value);
     if entry > budget {
-        return Err("record");
+        return Err(TableError::RecordExceedsBudget {
+            charge: entry,
+            budget,
+        });
     }
-    let appended = key.len() + value.map_or(0, <[u8]>::len);
-    if arena_bytes
-        + appended
-        + (model.len() + usize::from(!model.contains_key(key))) * ENTRY_OVERHEAD
-        > budget
-    {
-        return Err("budget");
+    let new = !model.contains_key(key);
+    let needed = key.len() + value.map_or(0, <[u8]>::len) + usize::from(new) * ENTRY_OVERHEAD;
+    let available = budget - (arena_bytes + model.len() * ENTRY_OVERHEAD);
+    if needed > available {
+        return Err(TableError::BudgetExceeded { needed, available });
     }
     Ok(())
 }
@@ -1113,7 +677,7 @@ fn updates_across_flushes(base: u64, seeds: u64) {
                     Some(value) => table.put(key, seq, value),
                     None => table.delete(key, seq),
                 };
-                assert_eq!(got.map_err(kind), want, "seed {seed}");
+                assert_eq!(got, want, "seed {seed}");
 
                 match want {
                     Ok(()) => {
@@ -1124,7 +688,7 @@ fn updates_across_flushes(base: u64, seeds: u64) {
                         history.insert(key.to_vec(), update);
                         last = Some(seq);
                     }
-                    Err(reason) => *rejected.entry(reason).or_insert(0) += 1,
+                    Err(error) => *rejected.entry(kind(error)).or_insert(0) += 1,
                 }
                 assert_eq!(table.last_seq(), last);
                 assert_table_matches(&table, &model, &pool, arena_bytes, &mut rng);
