@@ -97,6 +97,40 @@ pub(super) struct Signal {
     changed: Condvar,
 }
 
+/// Lifecycle phase of the background compaction worker.
+enum Phase {
+    Parked,
+    Quiet {
+        deadline: Instant,
+        activity: WriteActivity,
+    },
+    Pass {
+        crossed: Option<WriteActivity>,
+    },
+    Stopped {
+        panic: Option<String>,
+    },
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self::Stopped { panic: None }
+    }
+}
+
+impl Phase {
+    fn is_running(&self) -> bool {
+        !matches!(self, Self::Stopped { .. })
+    }
+
+    fn panic(&self) -> Option<&str> {
+        match self {
+            Self::Stopped { panic } => panic.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Progress {
     /// Requests made. A pass starts while this is ahead of `started`.
@@ -106,9 +140,13 @@ struct Progress {
     /// The value of `requested` when the latest finished pass started.
     finished: u64,
     stop: bool,
-    status: BackgroundStatus,
-    quiet: Option<(Instant, WriteActivity)>,
-    quiet_pending: Option<WriteActivity>,
+    phase: Phase,
+    passes: u64,
+    compactions: u64,
+    input_bytes: u64,
+    output_bytes: u64,
+    failures: u64,
+    last_failure: Option<CompactionError>,
     /// Relief rounds asked for by writers at the memory ceiling.
     pressed: u64,
     /// The value of `pressed` when the latest finished relief started, and
@@ -134,13 +172,52 @@ impl Progress {
         Instant::now()
     }
 
-    fn arm_quiet(&mut self, activity: Option<WriteActivity>) {
-        self.quiet = activity.map(|activity| (self.now() + QUIET_PERIOD, activity));
+    fn arm_quiet(&mut self, activity: WriteActivity) -> bool {
+        if self.stop || !matches!(self.phase, Phase::Parked) {
+            return false;
+        }
+        self.phase = Phase::Quiet {
+            deadline: self.now() + QUIET_PERIOD,
+            activity,
+        };
+        true
+    }
+
+    fn finish_pass(&mut self, activity: Option<WriteActivity>, failure: Option<CompactionError>) {
+        let mut next = activity;
+        if let Phase::Pass { crossed } = self.phase {
+            next = next.or(crossed);
+        }
+        self.phase = Phase::Parked;
+        if let Some(activity) = next {
+            self.arm_quiet(activity);
+        }
+        self.finished = self.started;
+        self.passes += 1;
+        self.failures += u64::from(failure.is_some());
+        self.last_failure = failure;
     }
 
     /// Whether a relief round waits for an answer.
     fn pressing(&self) -> bool {
         self.pressed != self.answered.0
+    }
+
+    /// Whether a pass is due for a request or a pending relief round.
+    fn work_due(&self) -> bool {
+        self.requested != self.started || self.pressing()
+    }
+
+    fn is_idle(&self) -> bool {
+        matches!(self.phase, Phase::Parked) && !self.work_due()
+    }
+
+    #[cfg(test)]
+    fn quiet_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Quiet { deadline, .. } => Some(deadline),
+            _ => None,
+        }
     }
 }
 
@@ -192,9 +269,9 @@ impl Signal {
     /// level 0 to check again.
     pub(super) fn stepped(&self, report: &CompactionReport) {
         let mut progress = self.lock();
-        progress.status.compactions += 1;
-        progress.status.input_bytes += report.input_bytes as u64;
-        progress.status.output_bytes += report.output_bytes as u64;
+        progress.compactions += 1;
+        progress.input_bytes += report.input_bytes as u64;
+        progress.output_bytes += report.output_bytes as u64;
         self.changed.notify_all();
     }
 
@@ -219,14 +296,14 @@ impl Signal {
     /// or records the crossing for the end of an in-flight pass.
     pub(super) fn arm_quiet_if_idle(&self, activity: WriteActivity) {
         let mut progress = self.lock();
-        if progress.stop || progress.quiet.is_some() {
-            return;
-        }
-        if !progress.status.busy && progress.requested == progress.started {
-            progress.arm_quiet(Some(activity));
-            self.changed.notify_all();
-        } else {
-            progress.quiet_pending = Some(activity);
+        if progress.is_idle() {
+            if progress.arm_quiet(activity) {
+                self.changed.notify_all();
+            }
+        } else if !progress.stop
+            && let Phase::Pass { crossed } = &mut progress.phase
+        {
+            *crossed = Some(activity);
         }
     }
 
@@ -238,24 +315,35 @@ impl Signal {
     }
 
     pub(super) fn status(&self) -> BackgroundStatus {
-        self.lock().status.clone()
+        let p = self.lock();
+        BackgroundStatus {
+            running: p.phase.is_running(),
+            busy: matches!(p.phase, Phase::Pass { .. }),
+            passes: p.passes,
+            compactions: p.compactions,
+            input_bytes: p.input_bytes,
+            output_bytes: p.output_bytes,
+            failures: p.failures,
+            last_failure: p.last_failure.clone(),
+            panic: p.phase.panic().map(str::to_owned),
+        }
     }
 
     pub(super) fn is_running(&self) -> bool {
-        self.lock().status.running
+        self.lock().phase.is_running()
     }
 
     /// Whether the pass started after `target` has finished, or the worker has stopped.
     pub(super) fn pass_ended_or_stopped(&self, target: u64) -> bool {
         let progress = self.lock();
-        !progress.status.running || progress.finished >= target
+        !progress.phase.is_running() || progress.finished >= target
     }
 
     /// Whether the worker stopped or the pass for `target` ended with a failure.
     pub(super) fn failed_or_stopped(&self, target: u64) -> bool {
         let progress = self.lock();
-        !progress.status.running
-            || (progress.finished >= target && progress.status.last_failure.is_some())
+        !progress.phase.is_running()
+            || (progress.finished >= target && progress.last_failure.is_some())
     }
 
     pub(super) fn stop_requested(&self) -> bool {
@@ -265,10 +353,7 @@ impl Signal {
     #[cfg(test)]
     pub(super) fn is_idle_parked(&self) -> bool {
         let progress = self.lock();
-        progress.parked
-            && !progress.status.busy
-            && progress.requested == progress.started
-            && progress.quiet.is_none()
+        progress.parked && progress.is_idle()
     }
 
     /// Requests a pass and waits until one started after the request has
@@ -277,14 +362,14 @@ impl Signal {
     pub(super) fn wait(&self) -> Result<(), BackgroundError> {
         let target = self.request();
         let mut progress = self.lock();
-        while progress.status.running && progress.finished < target {
+        while progress.phase.is_running() && progress.finished < target {
             progress = self.wait_on(progress);
         }
         if progress.finished < target {
-            let message = progress.status.panic.clone().unwrap_or_default();
+            let message = progress.phase.panic().unwrap_or_default().to_owned();
             return Err(BackgroundError::Panicked(message));
         }
-        match &progress.status.last_failure {
+        match &progress.last_failure {
             Some(error) => Err(BackgroundError::Failed(error.clone())),
             None => Ok(()),
         }
@@ -296,10 +381,10 @@ impl Signal {
             if progress.stop {
                 return None;
             }
-            if progress.requested != progress.started || progress.pressing() {
+            if progress.work_due() {
                 break None;
             }
-            let Some((deadline, activity)) = progress.quiet else {
+            let Phase::Quiet { deadline, activity } = progress.phase else {
                 #[cfg(test)]
                 {
                     progress.parked = true;
@@ -329,8 +414,7 @@ impl Signal {
             }
         };
         progress.started = progress.requested;
-        progress.quiet = None;
-        progress.status.busy = true;
+        progress.phase = Phase::Pass { crossed: None };
         Some(quiet)
     }
 
@@ -367,7 +451,7 @@ impl Signal {
 /// or dropping the engine can stop and join it. Fails, leaving the worker
 /// marked as not running, if the operating system cannot create the thread.
 pub(super) fn start(core: Arc<Core>) -> io::Result<JoinHandle<()>> {
-    signal(&core).lock().status.running = true;
+    signal(&core).lock().phase = Phase::Parked;
     let thread = Arc::clone(&core);
     #[cfg(test)]
     let spawned = if tests::FAIL_SPAWN.with(|fail| fail.replace(false)) {
@@ -378,7 +462,7 @@ pub(super) fn start(core: Arc<Core>) -> io::Result<JoinHandle<()>> {
     #[cfg(not(test))]
     let spawned = spawn(thread);
     if spawned.is_err() {
-        signal(&core).lock().status.running = false;
+        signal(&core).lock().phase = Phase::Stopped { panic: None };
     }
     spawned
 }
@@ -392,9 +476,9 @@ fn spawn(core: Arc<Core>) -> io::Result<JoinHandle<()>> {
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| run(&core)));
             let signal = signal(&core);
             let mut progress = signal.lock();
-            progress.status.running = false;
-            progress.status.busy = false;
-            progress.status.panic = outcome.err().map(|payload| message(&*payload));
+            progress.phase = Phase::Stopped {
+                panic: outcome.err().map(|payload| message(&*payload)),
+            };
             signal.changed.notify_all();
             drop(progress);
             core.resources.changed();
@@ -422,36 +506,27 @@ fn signal(core: &Core) -> &Arc<Signal> {
 fn run(core: &Arc<Core>) {
     let signal = signal(core);
     // Recovered engines can start with published level-0 runs.
-    let activity = core.idle_activity();
-    {
-        let mut progress = signal.lock();
-        if progress.quiet.is_none() {
-            progress.arm_quiet(activity);
-        }
+    if let Some(activity) = core.idle_activity() {
+        signal.lock().arm_quiet(activity);
     }
     let mut training = Attempt::None;
     while let Some(quiet) = signal.start_pass() {
         let failure = pass(core, signal, quiet, &mut training).err();
-        signal.lock().quiet_pending = None;
         let activity = if failure.is_none() {
+            // Clear crossings already reflected by the snapshot below; any
+            // crossing arriving while `idle_activity` runs is kept in
+            // `Phase::Pass::crossed` and picked up on re-lock.
+            if let Phase::Pass { crossed } = &mut signal.lock().phase {
+                *crossed = None;
+            }
             core.idle_activity()
         } else {
             None
         };
         let mut progress = signal.lock();
-        let activity = activity.or(if failure.is_none() {
-            progress.quiet_pending.take()
-        } else {
-            None
-        });
-        progress.arm_quiet(activity);
         // A training attempt may still be in flight: what it adopts changes
         // only later builds, so waiters do not wait for it.
-        progress.finished = progress.started;
-        progress.status.busy = false;
-        progress.status.passes += 1;
-        progress.status.failures += u64::from(failure.is_some());
-        progress.status.last_failure = failure;
+        progress.finish_pass(activity, failure);
         signal.changed.notify_all();
         drop(progress);
         core.resources.changed();
@@ -474,7 +549,7 @@ fn pass<'a>(
     tests::fault_point(core);
     if let Some(activity) = quiet {
         let progress = signal.lock();
-        if progress.stop || progress.requested != progress.started || progress.pressing() {
+        if progress.stop || progress.work_due() {
             return Ok(());
         }
         drop(progress);
@@ -486,9 +561,7 @@ fn pass<'a>(
     let options = core.policy;
     loop {
         let progress = signal.lock();
-        if progress.stop
-            || quiet.is_some() && (progress.requested != progress.started || progress.pressing())
-        {
+        if progress.stop || quiet.is_some() && progress.work_due() {
             break;
         }
         let pressing = progress.pressing();
@@ -511,7 +584,7 @@ fn pass<'a>(
         // Keep no uncharged decode buffers or native contexts while idle.
         let mut workspace = MergeWorkspace::new();
         let result = core.compact_before(options, &mut workspace, quiet, || {
-            training.finish(core, signal, options).map(drop)
+            training.finish(core, signal, options)
         });
         drop(workspace);
         // Writers stop at the level-0 stop until a step publishes, so a
@@ -567,19 +640,18 @@ impl<'a> Attempt<'a> {
         core: &Core,
         signal: &Signal,
         options: CompactionPolicy,
-    ) -> Result<bool, CompactionError> {
+    ) -> Result<(), CompactionError> {
         let Self::Running(batch) = self else {
-            return Ok(true);
+            return Ok(());
         };
         let trigger = options.max_overlap.min(core.level0_stop());
         let urgent = |progress: &Progress| {
             core.gates.level0_flushes.load(Ordering::Acquire) >= trigger || progress.pressing()
         };
-        if !signal.await_training(batch, urgent) {
-            return Ok(false);
+        if signal.await_training(batch, urgent) {
+            self.join()?;
         }
-        self.join()?;
-        Ok(true)
+        Ok(())
     }
 
     /// Claims the next eligible keyspace's dictionary training and hands it to

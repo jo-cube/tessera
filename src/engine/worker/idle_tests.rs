@@ -42,7 +42,7 @@ fn settle(engine: &Engine) {
     let signal = signal_for(engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
     assert_eq!(engine.engine_stats().level0_runs, 0);
 }
 
@@ -101,18 +101,18 @@ fn level_0_settles_once_after_each_quiet_period() {
         advance_clock(signal, QUIET_PERIOD - Duration::from_millis(1));
         {
             let progress = signal.lock();
-            assert!(progress.quiet.unwrap().0 > progress.now());
-            assert_eq!(progress.status.passes, passes);
+            assert!(progress.quiet_deadline().unwrap() > progress.now());
+            assert_eq!(progress.passes, passes);
         }
         assert_eq!(engine.engine_stats().level0_runs, 1);
         advance_clock(signal, Duration::from_millis(1));
-        wait_for(signal, |progress| progress.status.passes > passes);
+        wait_for(signal, |progress| progress.passes > passes);
         assert_eq!(engine.engine_stats().level0_runs, 0);
         assert_eq!(engine.engine_stats().filter_bytes, 0);
         assert_eq!(ks.get(b"key").unwrap().as_deref(), Some(value.as_slice()));
         let done = signal.status();
         advance_clock(signal, QUIET_PERIOD * 3);
-        assert!(signal.lock().quiet.is_none());
+        assert!(signal.lock().quiet_deadline().is_none());
         assert_eq!(signal.status(), done);
     }
 }
@@ -138,7 +138,7 @@ fn a_write_restarts_the_quiet_period() {
         }
         let passes = signal.status().passes;
         advance_clock(signal, Duration::from_millis(1));
-        wait_for(signal, |progress| progress.status.passes > passes);
+        wait_for(signal, |progress| progress.passes > passes);
         assert_eq!(signal.status().compactions, compactions);
         assert_eq!(engine.engine_stats().level0_runs, 1);
     }
@@ -166,7 +166,7 @@ fn a_write_during_settling_restarts_the_quiet_period() {
     built.recv_timeout(TEST_TIMEOUT).unwrap();
     left.put(b"key", b"overwritten").unwrap();
     release.send(()).unwrap();
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
     assert_eq!(signal.status().compactions, 1);
     assert_eq!(engine.engine_stats().level0_runs, 1);
     assert_eq!(left.get(b"key").unwrap().unwrap(), b"overwritten");
@@ -186,8 +186,8 @@ fn frozen_tables_defer_settling_until_they_publish() {
     let flush = engine.core.begin_flush().unwrap();
     let before = signal.status();
     advance_clock(signal, QUIET_PERIOD);
-    wait_for(signal, |progress| progress.status.passes > before.passes);
-    assert!(signal.lock().quiet.is_none());
+    wait_for(signal, |progress| progress.passes > before.passes);
+    assert!(signal.lock().quiet_deadline().is_none());
     assert_eq!(signal.status().compactions, before.compactions);
 
     flush.build().publish();
@@ -204,7 +204,7 @@ fn close_wakes_a_worker_waiting_for_quiet() {
     let core = Arc::clone(&engine.core);
     let signal = signal(&core);
     let before = signal.status();
-    assert!(signal.lock().quiet.is_some());
+    assert!(signal.lock().quiet_deadline().is_some());
     engine.close().unwrap();
     let after = signal.status();
     assert!(!after.running);
@@ -324,7 +324,7 @@ fn a_tail_of_an_eighth_of_the_memtable_flushes_and_settles_in_one_period() {
     engine.write(&batch).unwrap();
     assert_eq!(engine.engine_stats().flushes, 0);
     assert!(engine.engine_stats().active.charged >= 1 << 10);
-    assert!(signal.lock().quiet.is_some());
+    assert!(signal.lock().quiet_deadline().is_some());
 
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD - Duration::from_millis(1));
@@ -332,13 +332,13 @@ fn a_tail_of_an_eighth_of_the_memtable_flushes_and_settles_in_one_period() {
     assert_eq!(engine.engine_stats().flushes, 0);
 
     advance_clock(signal, Duration::from_millis(1));
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
     let stats = engine.engine_stats();
     assert_eq!(stats.flushes, 1);
     assert_eq!(stats.active.charged, 0);
     assert_eq!(stats.level0_runs, 0);
     assert!(stats.runs >= 1);
-    assert!(signal.lock().quiet.is_none());
+    assert!(signal.lock().quiet_deadline().is_none());
     assert_eq!(ks.get(b"k1").unwrap().as_deref(), Some(value_a.as_slice()));
     assert_eq!(ks.get(b"k2").unwrap().as_deref(), Some(value_b.as_slice()));
 
@@ -355,7 +355,7 @@ fn a_tail_of_an_eighth_of_the_memtable_flushes_and_settles_in_one_period() {
     wait_pass(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
     let stats = engine.engine_stats();
     assert_eq!(stats.flushes, 3);
     assert_eq!(stats.active.charged, 0);
@@ -377,7 +377,7 @@ fn a_tail_below_an_eighth_of_the_memtable_stays_active() {
 
     ks.put(b"small", b"trickle").unwrap();
     assert!(engine.engine_stats().active.charged < (1 << 10));
-    assert!(signal.lock().quiet.is_none());
+    assert!(signal.lock().quiet_deadline().is_none());
     let before = signal.status();
     advance_clock(signal, QUIET_PERIOD * 3);
     assert_eq!(signal.status(), before);
@@ -393,9 +393,56 @@ fn a_tail_below_an_eighth_of_the_memtable_stays_active() {
     settle(&engine);
     assert_eq!(engine.engine_stats().flushes, 1);
     assert!(engine.engine_stats().active.charged > 0);
-    assert!(signal.lock().quiet.is_none());
+    assert!(signal.lock().quiet_deadline().is_none());
     assert_eq!(ks.get(b"small").unwrap().unwrap(), b"trickle");
     assert_eq!(ks.get(b"tiny").unwrap().unwrap(), b"stays");
+}
+
+#[test]
+fn a_tail_crossing_during_a_failed_pass_still_arms_the_quiet_settle() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 8 << 10,
+        ..Options::default()
+    })
+    .unwrap();
+    let left = engine.keyspace("left").unwrap();
+    let right = engine.keyspace("right").unwrap();
+    left.put(b"k", b"v").unwrap();
+    right.put(b"k", b"v").unwrap();
+    drain(&engine);
+
+    let signal = signal_for(&engine);
+    let (built, release) = pause_build(&engine);
+    let passes = signal.status().passes;
+    advance_clock(signal, QUIET_PERIOD);
+    built.recv_timeout(TEST_TIMEOUT).unwrap();
+
+    // Fail the next step in this pass, and cross the quiet-tail threshold
+    // while the pass is still in flight.
+    engine.core.fail_compaction.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.put(&left, b"t1", &[b'x'; 500]);
+    batch.put(&left, b"t2", &[b'y'; 500]);
+    engine.write(&batch).unwrap();
+    release.send(()).unwrap();
+
+    wait_for(signal, |progress| progress.passes > passes);
+    assert_eq!(signal.status().failures, 1);
+    assert!(
+        signal.lock().quiet_deadline().is_some(),
+        "a quiet-tail crossing during a failed pass must still arm quiet"
+    );
+
+    engine.core.fail_compaction.store(false, Ordering::SeqCst);
+    let after_fail = signal.status().passes;
+    advance_clock(signal, QUIET_PERIOD);
+    wait_for(signal, |progress| progress.passes > after_fail);
+    assert_eq!(engine.engine_stats().active.charged, 0);
+    assert_eq!(engine.engine_stats().level0_runs, 0);
+    assert_eq!(
+        left.get(b"t1").unwrap().as_deref(),
+        Some([b'x'; 500].as_slice())
+    );
 }
 
 #[test]
@@ -483,7 +530,7 @@ fn a_quiet_tail_flush_cuts_at_the_oldest_level_0_flush_groups_boundaries() {
     assert_eq!(engine.engine_stats().active.charged, 0);
     assert!(engine.engine_stats().level0_runs >= l0_before * 2);
     release.send(()).unwrap();
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
 
     assert_eq!(engine.engine_stats().level0_runs, 0);
     for prefix in *b"amz" {
@@ -506,7 +553,7 @@ fn a_rotation_during_a_quiet_tail_flush_is_flushed_too() {
 
     let quiet_val = vec![b'q'; 600];
     ks.put(b"q1", &quiet_val).unwrap();
-    assert!(signal.lock().quiet.is_some());
+    assert!(signal.lock().quiet_deadline().is_some());
 
     let (paused, release) = pause_flush(&engine);
     let passes = signal.status().passes;
@@ -521,7 +568,7 @@ fn a_rotation_during_a_quiet_tail_flush_is_flushed_too() {
     assert_eq!(engine.engine_stats().frozen_tables, 2);
 
     release.send(()).unwrap();
-    wait_for(signal, |progress| progress.status.passes > passes);
+    wait_for(signal, |progress| progress.passes > passes);
     crate::test_support::wait_until(|| engine.engine_stats().frozen_tables == 0);
 
     assert_eq!(engine.engine_stats().flushes, 2);
@@ -551,12 +598,12 @@ fn writers_rotate_past_a_panicked_quiet_tail_flush() {
 
     let quiet_val = vec![b'q'; 600];
     ks.put(b"q1", &quiet_val).unwrap();
-    assert!(signal.lock().quiet.is_some());
+    assert!(signal.lock().quiet_deadline().is_some());
 
     *engine.core.before_flush_build.lock().unwrap() =
         Some(Arc::new(|| panic!("injected quiet flush panic")));
     advance_clock(signal, QUIET_PERIOD);
-    wait_for(signal, |progress| progress.status.panic.is_some());
+    wait_for(signal, |progress| progress.phase.panic().is_some());
 
     // Fill active until rotation must free the frozen slot left behind by the
     // panicked quiet tail flush.
@@ -700,7 +747,7 @@ fn flushes_and_compactions_go_on_while_training_runs() {
                 .recv_timeout(TEST_TIMEOUT)
                 .expect("flushes go on while training runs");
         });
-        wait_for(signal, |progress| progress.status.compactions > before);
+        wait_for(signal, |progress| progress.compactions > before);
     }
     assert!(signal.status().compactions >= compactions + 2);
     let context = engine.core.read_shared().keyspaces[&data.id()]
