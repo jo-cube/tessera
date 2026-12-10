@@ -25,11 +25,34 @@ fn value(i: u32, seed: u32, noise: bool) -> Vec<u8> {
 }
 
 fn fill(engine: &Engine, space: &Keyspace, seed: u32, noise: bool) {
+    engine.ingest_sorted(&batch(space, seed, noise)).unwrap();
+}
+
+/// One flush of records.
+fn batch(space: &Keyspace, seed: u32, noise: bool) -> WriteBatch {
     let mut batch = WriteBatch::new();
     for i in 0..6000u32 {
         batch.put(space, &i.to_be_bytes(), &value(i, seed, noise));
     }
-    engine.ingest_sorted(&batch).unwrap();
+    batch
+}
+
+/// Encodes at least `bytes` more into `space` as cheaply as possible: runs
+/// of zero values under keys above every fill's.
+fn grow(engine: &Engine, space: &Keyspace, bytes: u64) {
+    let context = context_of(engine, space);
+    let goal = context.observation().raw + bytes;
+    let mut batch = WriteBatch::new();
+    for key in 0..4096u32 {
+        batch.put(
+            space,
+            &[&[0xff][..], &key.to_be_bytes()].concat(),
+            &[0; 1 << 10],
+        );
+    }
+    while context.observation().raw < goal {
+        engine.ingest_sorted(&batch).unwrap();
+    }
 }
 
 fn context_of(engine: &Engine, space: &Keyspace) -> Arc<DictionaryContext> {
@@ -100,8 +123,9 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
         let state = context.state.lock().unwrap();
         state.last_attempt + state.interval
     };
+    let schema = batch(&space, 200, false);
     while context.observation().raw < due {
-        fill(&engine, &space, 200, false);
+        engine.ingest_sorted(&schema).unwrap();
     }
     engine.core.train_dictionary().unwrap();
     let second = context.active().expect("replacement dictionary");
@@ -194,11 +218,7 @@ fn encodes_during_training_count_toward_the_next_window() {
         // encodes.
         let window = super::WINDOW_MIN.max(super::WINDOW_MULTIPLE * MAX_DICTIONARY as u64);
         let wait = window.max(super::SAMPLE_INTERVAL * claimed.raw);
-        let mut seed = 2;
-        while context.observation().raw - claimed.raw < wait {
-            fill(&engine, &space, seed, true);
-            seed += 1;
-        }
+        grow(&engine, &space, wait);
         release.send(()).unwrap();
         assert!(task.join().unwrap());
     });

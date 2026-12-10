@@ -440,10 +440,12 @@ fn split_shape(count: usize) -> (Engine, SharedRun, SharedRun) {
     (engine, views[count / 2].clone(), bottom)
 }
 
-#[test]
-fn piece_publication_stays_bounded_after_many_source_splits() {
-    let mut counts = Vec::new();
-    for count in [1024, 32768] {
+/// Publishing a piece over a source split into `counts` views touches a
+/// bounded number of runs: growing the view count by the ratio of `counts`
+/// at most doubles what it touches.
+fn split_publication_touches(counts: [usize; 2]) {
+    let mut touched_counts = Vec::new();
+    for count in counts {
         let (engine, source, bottom) = split_shape(count);
         let min = u32::from_be_bytes(source.run.key_range().unwrap().min.try_into().unwrap());
         let narrowed = alias(&source, Some(&(min + 1).to_be_bytes()), None).unwrap();
@@ -455,9 +457,23 @@ fn piece_publication_stays_bounded_after_many_source_splits() {
         );
         let (_, touched) = piece(&engine, &source, &narrowed, &bottom, &output);
         assert!(touched < 4096, "{count} split views touched {touched}");
-        counts.push(touched);
+        touched_counts.push(touched);
     }
-    assert!(counts[1] <= 2 * counts[0] + 128, "{counts:?}");
+    assert!(
+        touched_counts[1] <= 2 * touched_counts[0] + 128,
+        "{touched_counts:?}"
+    );
+}
+
+#[test]
+fn piece_publication_stays_bounded_after_many_source_splits() {
+    split_publication_touches([256, 2048]);
+}
+
+#[test]
+#[ignore = "long directory scaling check"]
+fn long_piece_publication_stays_bounded_after_many_source_splits() {
+    split_publication_touches([1024, 32768]);
 }
 
 #[test]

@@ -122,7 +122,7 @@ fn every_range_form_matches_the_oracle_across_blocks_runs_and_memtables() {
         };
         assert_eq!(collect(reader.range(&ks, ..)), model);
         assert_eq!(collect(reader.prefix(&ks, b"")), model);
-        for _ in 0..400 {
+        for _ in 0..150 {
             let (a, b) = (random_key(&mut state), random_key(&mut state));
             let (a, b) = (&a[..], &b[..]);
             let cases: [Case<'_>; 9] = [

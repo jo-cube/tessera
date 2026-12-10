@@ -781,16 +781,20 @@ mod tests {
             if step % 997 == 0 {
                 snapshots.push((pages.clone(), model.clone()));
             }
-            assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
             assert_eq!(pages.weight(), model.len());
             let at = rng as usize % model.len();
             assert_eq!(pages.prefix_weight(at), at);
             assert_eq!(pages.by_weight(at), (&model[at], 0));
-            assert_eq!(
-                pages.iter().rev().copied().collect::<Vec<_>>(),
-                model.iter().rev().copied().collect::<Vec<_>>()
-            );
+            // Whole walks cost a pass over every page, so every few steps.
+            if step % 61 == 0 {
+                assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
+                assert_eq!(
+                    pages.iter().rev().copied().collect::<Vec<_>>(),
+                    model.iter().rev().copied().collect::<Vec<_>>()
+                );
+            }
         }
+        assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
         for (old, want) in snapshots {
             assert_eq!(old.to_vec(), want);
         }

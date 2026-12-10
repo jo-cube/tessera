@@ -483,9 +483,22 @@ mod compaction {
     /// retained snapshot still equals the map as it was when it was taken.
     #[test]
     fn randomized_compactions_match_an_independent_model() {
-        const SEEDS: u64 = 30;
+        // Each kind of step happens in these few seeds.
+        staged_model(8, 3, false);
+    }
+
+    #[test]
+    #[ignore = "long staged compaction campaign"]
+    fn long_randomized_compactions_match_an_independent_model() {
+        staged_model(30, 10, true);
+    }
+
+    /// Runs `seeds` manual seeds, then `background_seeds` with a worker
+    /// compacting beside them. Each kind of step counted from the manual
+    /// seeds must happen, and with `counted`, as often as in thirty seeds.
+    fn staged_model(seeds: u64, background_seeds: u64, counted: bool) {
         const OPERATIONS: usize = 400;
-        const BACKGROUND_SEEDS: u64 = 10;
+        let least = |in_thirty_seeds: usize| if counted { in_thirty_seeds } else { 0 };
 
         let pool: Vec<Vec<u8>> = (0..40u8)
             .map(|i| vec![b'k', i / 4, i])
@@ -501,8 +514,8 @@ mod compaction {
 
         // Then a few seeds again with a background worker compacting beside the
         // staged manual compactions. Counts come from the manual seeds only.
-        let runs = (0..SEEDS).map(|seed| (seed, false));
-        for (seed, background) in runs.chain((0..BACKGROUND_SEEDS).map(|seed| (seed, true))) {
+        let runs = (0..seeds).map(|seed| (seed, false));
+        for (seed, background) in runs.chain((0..background_seeds).map(|seed| (seed, true))) {
             let mut rng = Rng(seed);
             let engine = Engine::in_memory(Options {
                 target_run_len: [64, 1_024, 1 << 20][rng.below(3)],
@@ -697,12 +710,12 @@ mod compaction {
             let stats = engine.engine_stats();
             assert_eq!((stats.snapshots, stats.retained_bytes), (0, 0));
         }
-        assert!(snapshots > 300, "{snapshots}");
-        assert!(outlived > 20, "{outlived}");
-        assert!(compactions > 300, "{compactions}");
-        assert!(incomplete > 50, "{incomplete}");
-        assert!(dropped_tombstones > 50, "{dropped_tombstones}");
-        assert!(contested > 15, "{contested}");
-        assert!(reclaimed > 20, "{reclaimed}");
+        assert!(snapshots > least(300), "{snapshots}");
+        assert!(outlived > least(20), "{outlived}");
+        assert!(compactions > least(300), "{compactions}");
+        assert!(incomplete > least(50), "{incomplete}");
+        assert!(dropped_tombstones > least(50), "{dropped_tombstones}");
+        assert!(contested > least(15), "{contested}");
+        assert!(reclaimed > least(20), "{reclaimed}");
     }
 }

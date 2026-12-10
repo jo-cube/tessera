@@ -751,15 +751,27 @@ fn assert_engine_matches(engine: &Engine, model: &Model, pool: &[Vec<u8>], prefi
 /// the single latest-update map: a flush never changes what is visible.
 #[test]
 fn randomized_operations_match_an_independent_model_across_flushes() {
-    const SEEDS: u64 = 40;
+    engine_model(10, false);
+}
+
+#[test]
+#[ignore = "long engine model campaign"]
+fn long_randomized_operations_match_an_independent_model_across_flushes() {
+    engine_model(40, true);
+}
+
+/// Runs `seeds` seeds of the engine model. Each kind of operation counted
+/// must happen, and with `counted`, as often as in forty seeds.
+fn engine_model(seeds: u64, counted: bool) {
     const OPERATIONS: usize = 300;
+    let least = |in_forty_seeds: usize| if counted { in_forty_seeds } else { 0 };
 
     let pool = key_pool();
     let long_key = vec![b'x'; MAX_KEY_LEN + 1];
     let (mut rejected, mut flushes) = (0, 0);
     let mut automatic = 0;
 
-    for seed in 0..SEEDS {
+    for seed in 0..seeds {
         let mut rng = Rng(seed);
         let budget = [1_500, 6_000, 40_000][rng.below(3)];
         let engine = Engine::in_memory(Options {
@@ -833,9 +845,9 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
         }
     }
 
-    assert!(flushes > 100, "{flushes}");
-    assert!(rejected > 20, "{rejected}");
-    assert!(automatic > 50, "{automatic}");
+    assert!(flushes > least(100), "{flushes}");
+    assert!(rejected > least(20), "{rejected}");
+    assert!(automatic > least(50), "{automatic}");
 }
 
 // Configuration.

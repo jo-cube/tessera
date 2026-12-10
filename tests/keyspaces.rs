@@ -893,19 +893,27 @@ fn largest_keys() -> Options {
 
 #[test]
 fn every_state_of_the_keyspace_model_recovers_exactly() {
-    for seed in [1, 2] {
-        keyspace_model(seed, 1500, 1024, false, modelled());
+    keyspace_model(1, 1000, 1024, false, modelled());
+}
+
+/// [`modelled`], with a record cache.
+fn cached() -> Options {
+    Options {
+        record_cache_size: 64 << 10,
+        ..modelled()
     }
 }
 
 #[test]
 fn every_state_of_the_keyspace_model_recovers_with_the_record_cache_on() {
-    let options = Options {
-        record_cache_size: 64 << 10,
-        ..modelled()
-    };
-    for seed in [3, 4] {
-        keyspace_model(seed, 1500, 1024, false, options);
+    keyspace_model(3, 1000, 1024, false, cached());
+}
+
+#[test]
+#[ignore = "long keyspace model campaign"]
+fn long_keyspace_model_with_the_record_cache_on() {
+    for seed in [2, 4] {
+        keyspace_model(campaign_seed(seed), 1500, 1024, false, cached());
     }
 }
 

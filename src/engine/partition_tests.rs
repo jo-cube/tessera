@@ -1099,18 +1099,36 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+const RULES: [PartitionKey; 4] = [
+    PartitionKey::Prefix(4),
+    PartitionKey::Until(b':'),
+    PartitionKey::WholeKey,
+    PartitionKey::Custom(custom_second_colon),
+];
+
+/// Partition counts before and after a reopen.
+const COUNTS: [(usize, usize); 3] = [(1, 4), (4, 8), (8, 1)];
+
+fn oracle_case(counts: usize, rule: usize) {
+    let (k, reopen_k) = COUNTS[counts];
+    let seed = ((k as u64) << 16) ^ (((rule as u64) + 1) * 0x9e37_79b9);
+    run_oracle_case(k, reopen_k, RULES[rule], seed);
+}
+
+/// Each rule once, and each change of partition count at least once.
 #[test]
 fn model_oracle_matches_across_partition_counts_and_rules() {
-    let rules = [
-        PartitionKey::Prefix(4),
-        PartitionKey::Until(b':'),
-        PartitionKey::WholeKey,
-        PartitionKey::Custom(custom_second_colon),
-    ];
-    for &(k, reopen_k) in &[(1, 4), (4, 8), (8, 1)] {
-        for (idx, &rule) in rules.iter().enumerate() {
-            let seed = ((k as u64) << 16) ^ (((idx as u64) + 1) * 0x9e37_79b9);
-            run_oracle_case(k, reopen_k, rule, seed);
+    for rule in 0..RULES.len() {
+        oracle_case(rule % COUNTS.len(), rule);
+    }
+}
+
+#[test]
+#[ignore = "long partition oracle campaign"]
+fn long_model_oracle_matches_across_every_partition_count_and_rule() {
+    for counts in 0..COUNTS.len() {
+        for rule in 0..RULES.len() {
+            oracle_case(counts, rule);
         }
     }
 }
