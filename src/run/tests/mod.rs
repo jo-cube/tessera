@@ -7,11 +7,150 @@ mod format;
 mod forward;
 mod logical;
 mod merge;
+mod model;
 mod ranges;
 mod seek;
 mod sequences;
 
-use crate::run::{Codec, Run};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use crate::block::{MAX_KEY_LEN, Record, Value};
+use crate::run::{Codec, Encoding, Run, RunBuilder, SharedDictionary};
+use crate::test_support::{Rng, edge_keys};
+
+/// A record as the models hold it: key, sequence and value, or `None` for a
+/// tombstone.
+type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
+
+fn owned_record(record: Record<'_>) -> Owned {
+    let value = match record.value {
+        Value::Bytes(bytes) => Some(bytes.to_vec()),
+        Value::Tombstone => None,
+    };
+    (record.key.to_vec(), record.seq, value)
+}
+
+/// Keys for one model case, from [`edge_keys`]: usually short, sometimes
+/// long enough that shared prefixes and suffixes pass a byte's range, and
+/// sometimes up to the key limit, with one key at it.
+fn case_keys(rng: &mut Rng, count: usize) -> Vec<Vec<u8>> {
+    let max_len = [12, 96, 96, 600, MAX_KEY_LEN][rng.below(5)];
+    let mut keys = edge_keys(rng, count, max_len);
+    if max_len == MAX_KEY_LEN {
+        let at = rng.below(keys.len());
+        keys[at] = vec![keys[at].first().copied().unwrap_or(0); MAX_KEY_LEN];
+        keys.sort();
+        keys.dedup();
+    }
+    keys
+}
+
+/// The value of version `seq` of `key`, decided by both alone so that copies
+/// of a version in different runs are identical: a tombstone, an empty
+/// value, a short value, or one longer than most blocks.
+fn edge_value(key: &[u8], seq: u64) -> Option<Vec<u8>> {
+    let hash = key.iter().fold(seq ^ 0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let len = (hash >> 16) as usize;
+    match hash % 16 {
+        0 | 1 => None,
+        2 => Some(Vec::new()),
+        3 => Some(vec![hash as u8; 1500 + len % 6000]),
+        _ => Some(vec![hash as u8; len % 24]),
+    }
+}
+
+/// Records of one run in internal order, over the keys `pick` admits: most
+/// keys hold one version, some a short chain and a few a chain long enough
+/// to span several blocks. Sequence numbers are drawn below `seqs`, so runs
+/// share versions, or with `seqs` at `u64::MAX` from the whole range and its
+/// ends.
+fn edge_records(
+    rng: &mut Rng,
+    keys: &[Vec<u8>],
+    seqs: u64,
+    mut pick: impl FnMut(&mut Rng) -> bool,
+) -> Vec<Owned> {
+    let mut records = Vec::new();
+    for key in keys {
+        if !pick(rng) {
+            continue;
+        }
+        let versions = match rng.below(24) {
+            0 => 40 + rng.below(90),
+            1..6 => 2 + rng.below(4),
+            _ => 1,
+        };
+        let mut chain = BTreeSet::new();
+        for _ in 0..versions {
+            chain.insert(match seqs {
+                u64::MAX => match rng.below(8) {
+                    0 => [0, 1, 1 << 63, u64::MAX][rng.below(4)],
+                    _ => rng.next() >> rng.below(64),
+                },
+                _ => rng.next() % seqs,
+            });
+        }
+        records.extend(
+            chain
+                .into_iter()
+                .rev()
+                .map(|seq| (key.clone(), seq, edge_value(key, seq))),
+        );
+    }
+    records
+}
+
+/// A builder in one of the ways runs encode blocks: uncompressed,
+/// Zstandard with compressed or raw literals, or with a shared trained
+/// dictionary, each at a fixed raw block target (1 cuts before every
+/// record), and Zstandard with adaptive blocks aimed at a compressed size.
+/// Returns the builder and a description for failure messages.
+fn edge_builder(rng: &mut Rng, dictionary: &Arc<SharedDictionary>) -> (RunBuilder, String) {
+    let target = [1, 48, 256, 1024, 4096, 16 << 10][rng.below(6)];
+    let raw_literals = Encoding {
+        codec: Codec::Zstd,
+        raw_literals: true,
+    };
+    let (mut builder, name) = match rng.below(5) {
+        0 => (
+            RunBuilder::with_raw_block_target(Codec::None, target),
+            "none",
+        ),
+        1 => (
+            RunBuilder::with_raw_block_target(Codec::Zstd, target),
+            "zstd",
+        ),
+        2 => (
+            RunBuilder::with_raw_block_target(raw_literals, target),
+            "raw literals",
+        ),
+        3 => (
+            RunBuilder::with_target_block_compressed(Codec::Zstd, target.min(4096)),
+            "adaptive",
+        ),
+        _ => (
+            RunBuilder::with_raw_block_target(Codec::Zstd, target),
+            "dictionary",
+        ),
+    };
+    if name == "dictionary" {
+        builder.set_dictionary(Some(Arc::clone(dictionary)));
+    }
+    (builder, format!("{name} {target}"))
+}
+
+/// Builds `records`, which must be in internal order.
+fn build_with(mut builder: RunBuilder, records: &[Owned]) -> Run<Vec<u8>> {
+    for (key, seq, value) in records {
+        let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
+        builder.add(key, *seq, value).unwrap();
+    }
+    assert_eq!(builder.len(), records.len());
+    builder.finish()
+}
 
 /// The magicless Zstandard frame a stored payload abbreviates, rebuilt
 /// independently of the codec: a zero descriptor, a window of the decoded
