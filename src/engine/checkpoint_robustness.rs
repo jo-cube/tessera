@@ -405,10 +405,12 @@ fn long_checkpoint_mutations() {
 }
 
 /// A checkpoint of keyspaces "a", "b" and "c", where "b" was dropped and
-/// created again so that its ID is 3 and the next ID is 4.
+/// created again so that its ID is 3 and the next ID is 4, with one flushed
+/// run each and a table file of "a"'s unflushed records.
 fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     let options = Options {
         background_compaction: None,
+        partitions: Some(1),
         ..Options::default()
     };
     let engine = Engine::in_memory(options).unwrap();
@@ -423,6 +425,13 @@ fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     engine.keyspace("b").unwrap().put(b"k", b"b2").unwrap();
     // Flushed, so that runs name the keyspaces.
     engine.flush().unwrap();
+    for key in 0..4u32 {
+        engine
+            .keyspace("a")
+            .unwrap()
+            .put(&key.to_be_bytes(), b"table")
+            .unwrap();
+    }
     engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
     let (_, _, manifest) = committed_manifest(&scratch.0).unwrap();
@@ -433,24 +442,43 @@ fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
         .collect();
     assert_eq!(ids, [(0, "a"), (2, "c"), (3, "b")]);
     assert_eq!(manifest.next_keyspace, 4);
+    assert_eq!(manifest.runs.len(), 3);
+    assert_eq!(manifest.tables.len(), 1);
+    assert_eq!(manifest.tables[0].records, 4);
     manifest
 }
 
-/// Writes `manifest` over the committed one, as encoded, and opens the
-/// directory, expecting corruption with a message containing `message`.
-fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
-    let (_, path, _) = committed_manifest(&scratch.0).unwrap();
-    let original = fs::read(&path).unwrap();
-    fs::write(&path, bytes).unwrap();
+/// Writes each file's bytes over it and opens the directory, expecting
+/// corruption with a message containing `message`, then puts the files back.
+fn rejected_files(scratch: &Scratch, files: &[(PathBuf, Vec<u8>)], message: &str) {
+    let originals: Vec<_> = (files.iter())
+        .map(|(path, _)| fs::read(path).unwrap())
+        .collect();
+    for (path, bytes) in files {
+        fs::write(path, bytes).unwrap();
+    }
     let error = Engine::open(&scratch.0, Options::default()).unwrap_err();
-    fs::write(&path, original).unwrap();
+    for ((path, _), original) in files.iter().zip(originals) {
+        fs::write(path, original).unwrap();
+    }
     assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
     assert!(error.to_string().contains(message), "{error}");
 }
 
+/// Writes `bytes` over the committed manifest, as [`rejected_files`] does.
+fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
+    let (_, path, _) = committed_manifest(&scratch.0).unwrap();
+    rejected_files(scratch, &[(path, bytes.to_vec())], message);
+}
+
+/// The message of [`Damage::Order`].
+const ORDER: &str = "run IDs, levels, flush groups, level order or copies of one update disagree";
+
+/// Checkpoint files whose checksums match but whose fields disagree, one
+/// chosen field per case, each fail recovery as corruption naming why.
 #[test]
-fn recovery_rejects_each_damaged_keyspace_table() {
-    let scratch = Scratch::new("keyspace-table");
+fn recovery_names_each_resealed_inconsistency() {
+    let scratch = Scratch::new("resealed-inconsistency");
     let manifest = keyspace_checkpoint(&scratch);
     let damaged = |change: &dyn Fn(&mut Manifest)| {
         let mut copy = Manifest {
@@ -519,17 +547,134 @@ fn recovery_rejects_each_damaged_keyspace_table() {
     reseal(&mut bytes);
     rejected(&scratch, &bytes, "malformed keyspace table");
     // Runs of one keyspace out of table order.
+    rejected(&scratch, &damaged(&|m| m.runs.reverse()), ORDER);
+    // A keyspace table longer than its entries, resealed.
+    let mut bytes = manifest.encode().unwrap();
+    let table = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
+    bytes[64..68].copy_from_slice(&(table + 1).to_le_bytes());
+    bytes.insert(MANIFEST_HEADER_LEN + table as usize, 0);
+    reseal(&mut bytes);
+    rejected(&scratch, &bytes, "malformed keyspace table");
+    // The last keyspace counting a dictionary entry past the table, resealed.
+    let mut bytes = manifest.encode().unwrap();
+    let last = MANIFEST_HEADER_LEN + 2 * (KEYSPACE_ENTRY_LEN + 1);
+    bytes[last + 16..last + 20].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut bytes);
+    rejected(&scratch, &bytes, ORDER);
+    // A dictionary entry of ID 0, and an active dictionary not listed.
     rejected(
         &scratch,
-        &damaged(&|m| m.runs.reverse()),
-        "run IDs, levels, flush groups, level order or copies of one update disagree",
+        &damaged(&|m| {
+            m.keyspaces[0].dictionaries = vec![DictionaryEntry {
+                id: 0,
+                len: 24,
+                sum: 0,
+            }]
+        }),
+        ORDER,
     );
+    rejected(
+        &scratch,
+        &damaged(&|m| m.keyspaces[0].active_dictionary = 7),
+        ORDER,
+    );
+    // A run naming a dictionary its keyspace does not list.
+    rejected(&scratch, &damaged(&|m| m.runs[0].dictionary = 7), ORDER);
+    // Bound lengths past the bounds the file holds, resealed.
+    let mut bytes = manifest.encode().unwrap();
+    let run = MANIFEST_HEADER_LEN + table as usize;
+    bytes[run + 64..run + 68].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut bytes);
+    rejected(&scratch, &bytes, ORDER);
+    // A run length past the run format's, and a file length past what the
+    // run and its filters can fill.
+    rejected(
+        &scratch,
+        &damaged(&|m| m.runs[0].run_len = u64::from(u32::MAX) + 1),
+        "length 4294967296 bytes where 4294967295 are expected",
+    );
+    rejected(
+        &scratch,
+        &damaged(&|m| m.runs[0].len = u64::MAX),
+        "length 18446744073709551615 bytes",
+    );
+    // One run listed twice alike.
+    rejected(
+        &scratch,
+        &damaged(&|m| m.runs.insert(1, m.runs[0].clone())),
+        ORDER,
+    );
+    // A next run ID of zero; a table entry with an empty range.
+    rejected(&scratch, &damaged(&|m| m.next_run_id = 0), ORDER);
+    rejected(
+        &scratch,
+        &damaged(&|m| m.tables[0].to = m.tables[0].from),
+        ORDER,
+    );
+    // A generation other than CURRENT's; a record count the runs do not hold.
+    rejected(
+        &scratch,
+        &damaged(&|m| m.generation += 1),
+        &format!(
+            "the manifest is of generation {}, CURRENT names {}",
+            manifest.generation + 1,
+            manifest.generation
+        ),
+    );
+    rejected(
+        &scratch,
+        &damaged(&|m| m.records += 1),
+        &format!(
+            "the runs hold {} records where the manifest says {}",
+            manifest.records,
+            manifest.records + 1
+        ),
+    );
+    // CURRENT with a changed generation and its old checksum.
+    let current = scratch.0.join(CURRENT);
+    let mut bytes = fs::read(&current).unwrap();
+    bytes[8] ^= 1;
+    rejected_files(&scratch, &[(current, bytes)], "checksum mismatch");
+    // A table file resealed, with its entry's checksum to match: a header
+    // naming another cohort, a first record at the range's exclusive lower
+    // bound, and a second record repeating the first's sequence number.
+    let entry = &manifest.tables[0];
+    let path = scratch.0.join(TABLES).join(run_name(entry.id));
+    let table_file = fs::read(&path).unwrap();
+    let key_len = u32::from_le_bytes(table_file[56..60].try_into().unwrap()) as usize;
+    let value_len = u32::from_le_bytes(table_file[60..64].try_into().unwrap()) as usize;
+    let second = 56 + 16 + key_len + value_len;
+    let changes = [
+        (24, vec![table_file[24] ^ 1]),
+        (64, entry.from.to_le_bytes().to_vec()),
+        (second + 8, table_file[64..72].to_vec()),
+    ];
+    for (at, value) in changes {
+        let mut bytes = table_file.clone();
+        bytes[at..at + value.len()].copy_from_slice(&value);
+        reseal(&mut bytes);
+        let sum = crc(&[&bytes[..bytes.len() - 4]]);
+        let (_, manifest_path, _) = committed_manifest(&scratch.0).unwrap();
+        let resealed = damaged(&|m| m.tables[0].sum = sum);
+        rejected_files(
+            &scratch,
+            &[(path.clone(), bytes), (manifest_path, resealed)],
+            "invalid table file",
+        );
+    }
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);
     assert_eq!(
         engine.keyspace("b").unwrap().get(b"k").unwrap().unwrap(),
         b"b2"
+    );
+    assert_eq!(
+        (engine.keyspace("a").unwrap())
+            .get(&3u32.to_be_bytes())
+            .unwrap()
+            .unwrap(),
+        b"table"
     );
     engine.close().unwrap();
 }
