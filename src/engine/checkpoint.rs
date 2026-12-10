@@ -100,6 +100,7 @@ use manifest::*;
 pub(super) use recover::recover;
 use recover::*;
 use tables::*;
+pub(super) use write::Metadata;
 #[cfg(test)]
 use write::*;
 
@@ -1213,39 +1214,60 @@ mod tests {
     }
 
     /// Through `Engine::checkpoint_with`, which `checkpoint_to` bypasses: the
-    /// engine reports the metadata of whichever generation a crash at each
-    /// point leaves committed, and a plain checkpoint carries that blob.
+    /// engine reports the metadata of whichever generation a crash or a
+    /// rename error at each point leaves committed. A plain checkpoint carries
+    /// the committed blob, even after a commit whose outcome was unknown left
+    /// the engine reporting the older one.
     #[test]
-    fn metadata_follows_the_commit_point_at_each_crash() {
-        for (crash, committed) in [
-            (Crash::PartialRun, false),
-            (Crash::AfterFirstRun, false),
-            (Crash::BeforeManifestSync, false),
-            (Crash::BeforeRename, false),
-            (Crash::AfterRename, true),
-            (Crash::BeforeReclaim, true),
+    fn metadata_follows_the_commit_point_at_each_fault() {
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            Crash(Crash),
+            Rename(RenameFault),
+        }
+        // The fault, whether the error reports a commit, and whether CURRENT
+        // names the new generation.
+        for (fault, reported, committed) in [
+            (Fault::Crash(Crash::PartialRun), false, false),
+            (Fault::Crash(Crash::AfterFirstRun), false, false),
+            (Fault::Crash(Crash::BeforeManifestSync), false, false),
+            (Fault::Crash(Crash::BeforeRename), false, false),
+            (Fault::Crash(Crash::AfterRename), true, true),
+            (Fault::Crash(Crash::BeforeReclaim), true, true),
+            (Fault::Rename(RenameFault::Fails), false, false),
+            (Fault::Rename(RenameFault::FailsAfterEffect), true, true),
+            (
+                Fault::Rename(RenameFault::FailsAfterEffectUnread),
+                false,
+                true,
+            ),
         ] {
-            let dir = scratch(&format!("metadata-{crash:?}"));
+            let dir = scratch(&format!("metadata-{fault:?}"));
             let engine = Engine::open(&dir, manual()).unwrap();
             engine.ks().put(b"a", b"one").unwrap();
             engine.checkpoint_with(b"one").unwrap();
             engine.ks().put(b"b", b"two").unwrap();
             // Flushed, so that the checkpoint writes a run to crash in.
             engine.flush().unwrap();
-            CRASH_AT.with(|at| at.set(Some(crash)));
+            match fault {
+                Fault::Crash(crash) => CRASH_AT.with(|at| at.set(Some(crash))),
+                Fault::Rename(rename) => RENAME_FAULT.with(|at| at.set(Some(rename))),
+            }
             let error = engine.checkpoint_with(b"two").unwrap_err();
             CRASH_AT.with(|at| at.set(None));
-            assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
+            RENAME_FAULT.with(|at| at.set(None));
+            assert_eq!(error.checkpoint_committed(), reported, "{fault:?}");
+            let shown: &[u8] = if reported { b"two" } else { b"one" };
+            assert_eq!(engine.metadata().as_deref(), Some(shown), "{fault:?}");
             let expected: &[u8] = if committed { b"two" } else { b"one" };
-            assert_eq!(engine.metadata().as_deref(), Some(expected), "{crash:?}");
             engine.ks().put(b"c", b"three").unwrap();
             engine.checkpoint().unwrap();
-            assert_eq!(engine.metadata().as_deref(), Some(expected), "{crash:?}");
+            assert_eq!(engine.metadata().as_deref(), Some(expected), "{fault:?}");
             let contents = state(&engine);
             engine.close().unwrap();
             let recovered = Engine::open(&dir, manual()).unwrap();
-            assert_eq!(recovered.metadata().as_deref(), Some(expected), "{crash:?}");
-            assert_eq!(state(&recovered), contents, "{crash:?}");
+            assert_eq!(recovered.metadata().as_deref(), Some(expected), "{fault:?}");
+            assert_eq!(state(&recovered), contents, "{fault:?}");
             recovered.close().unwrap();
             fs::remove_dir_all(&dir).unwrap();
         }

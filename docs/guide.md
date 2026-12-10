@@ -441,7 +441,9 @@ the last committed checkpoint.
   `Error::checkpoint_committed()` to see whether `CURRENT` was already replaced.
 - **Metadata:** `checkpoint_with(blob)` stores up to 16 MiB atomically with the
   checkpoint; `Engine::metadata()` returns the latest committed blob across
-  reopens. Plain `checkpoint()` carries the previous metadata forward.
+  reopens. Plain `checkpoint()` carries forward the metadata of the checkpoint
+  `CURRENT` names, so after an error whose commit could not be confirmed it
+  keeps the newer blob, and `Engine::metadata()` catches up at that commit.
 - **Recovery:** `Engine::open(dir, options)` creates `dir` if needed, acquires
   exclusive advisory `dir/LOCK`, and recovers the generation named by `CURRENT`
   (or starts empty if no `CURRENT` exists). It never falls back to an older

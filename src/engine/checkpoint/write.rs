@@ -48,6 +48,9 @@ pub(super) enum RenameFault {
     FailsAfterEffect,
     /// The rename fails and nothing changes, and CURRENT cannot be read back.
     FailsUnread,
+    /// The rename takes effect, then reports an error, and CURRENT cannot be
+    /// read back.
+    FailsAfterEffectUnread,
 }
 
 #[cfg(test)]
@@ -59,7 +62,10 @@ thread_local! {
 fn rename_current(tmp: &Path, dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     if let Some(fault) = RENAME_FAULT.with(std::cell::Cell::get) {
-        if fault == RenameFault::FailsAfterEffect {
+        if matches!(
+            fault,
+            RenameFault::FailsAfterEffect | RenameFault::FailsAfterEffectUnread
+        ) {
             fs::rename(tmp, dir.join(CURRENT))?;
         }
         return Err(io::Error::other("rename error injected by a test"));
@@ -70,7 +76,10 @@ fn rename_current(tmp: &Path, dir: &Path) -> io::Result<()> {
 /// The generation CURRENT in `dir` names, or `None` if it cannot be read.
 fn current_generation(dir: &Path) -> Option<u64> {
     #[cfg(test)]
-    if RENAME_FAULT.with(std::cell::Cell::get) == Some(RenameFault::FailsUnread) {
+    if matches!(
+        RENAME_FAULT.with(std::cell::Cell::get),
+        Some(RenameFault::FailsUnread | RenameFault::FailsAfterEffectUnread)
+    ) {
         return None;
     }
     let bytes = read_bounded(&dir.join(CURRENT), CURRENT_LEN as u64).ok()?;
@@ -665,17 +674,26 @@ fn write_runs(
     Ok(written)
 }
 
+/// The application metadata a checkpoint commits.
+pub(in crate::engine) enum Metadata<'a> {
+    /// These bytes.
+    New(&'a [u8]),
+    /// The committed checkpoint's, if any, which the commit also stores here
+    /// once it has read them: they are on disk whatever the outcome.
+    Carried(&'a mut Option<Vec<u8>>),
+}
+
 impl Core {
     /// Commits the state at one sequence ceiling into `dir`, with
-    /// `metadata` if any, flushing nothing. Existing run and table files are
+    /// `metadata`, flushing nothing. Existing run and table files are
     /// reused; file I/O holds no state lock. Keeps one previous generation. The caller holds
     /// `dir`'s lock and the checkpoint serializer.
     pub(in crate::engine) fn checkpoint_into(
         &self,
         dir: &Path,
-        metadata: Option<&[u8]>,
+        metadata: Metadata<'_>,
     ) -> Result<CheckpointReport, CheckpointError> {
-        if metadata.is_some_and(|metadata| metadata.len() > MAX_METADATA_LEN) {
+        if matches!(metadata, Metadata::New(bytes) if bytes.len() > MAX_METADATA_LEN) {
             return Err(CheckpointError::MetadataLimit);
         }
         let previous = match committed_manifest(dir) {
@@ -685,6 +703,14 @@ impl Core {
                 damage: Damage::Missing,
             }) if path == dir.join(CURRENT) => None,
             Err(error) => return Err(CheckpointError::Previous(error)),
+        };
+        let metadata = match metadata {
+            Metadata::New(bytes) => Some(bytes),
+            Metadata::Carried(carried) => {
+                *carried = previous.as_ref().and_then(|m| m.metadata.clone());
+                let carried: &Option<Vec<u8>> = carried;
+                carried.as_deref()
+            }
         };
         let found = generations(dir)?;
         let generation = found

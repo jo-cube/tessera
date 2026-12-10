@@ -384,7 +384,7 @@ impl Engine {
     }
 
     /// Commits a checkpoint of every keyspace into [`Engine::path`], keeping
-    /// the metadata of the last checkpoint, if it had any. See
+    /// the metadata of the committed checkpoint on disk, if it had any. See
     /// [Checkpoints](crate#checkpoints).
     ///
     /// # Errors
@@ -429,15 +429,14 @@ impl Engine {
             ));
         };
         let _serial = self.core.lock_checkpointing();
-        let kept;
-        let metadata = match metadata {
-            Some(metadata) => Some(metadata),
-            None => {
-                kept = self.metadata();
-                kept.as_deref()
-            }
+        // A plain checkpoint carries the metadata on disk, not this engine's
+        // copy, which a commit of unknown outcome may have left behind.
+        let mut carried = None;
+        let request = match metadata {
+            Some(metadata) => checkpoint::Metadata::New(metadata),
+            None => checkpoint::Metadata::Carried(&mut carried),
         };
-        let result = self.core.checkpoint_into(dir, metadata);
+        let result = self.core.checkpoint_into(dir, request);
         let committed_report = match &result {
             Ok(report) => Some(*report),
             Err(CheckpointError::Io { committed, .. }) => committed.as_deref().copied(),
@@ -448,7 +447,10 @@ impl Engine {
                 .shared
                 .metadata
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = metadata.map(<[u8]>::to_vec);
+                .unwrap_or_else(PoisonError::into_inner) = match metadata {
+                Some(metadata) => Some(metadata.to_vec()),
+                None => carried,
+            };
             #[cfg(feature = "diagnostics")]
             {
                 *self
@@ -818,7 +820,7 @@ impl Engine {
     }
 
     /// Commits a checkpoint of this engine into `dir`, which nothing else
-    /// holds, with no application metadata. Tests use it to move an
+    /// holds, carrying the committed checkpoint's metadata, if any. Tests use it to move an
     /// in-memory engine onto disk; [`Engine::open`] then recovers it.
     pub(crate) fn checkpoint_to(&self, dir: &Path) -> Result<checkpoint::CheckpointReport> {
         self.checkpoint_to_with(dir, None)
@@ -834,7 +836,12 @@ impl Engine {
         checkpoint::create_dir(dir)
             .map_err(|error| Error::io(dir, error, "creating the directory"))?;
         let _serial = self.core.lock_checkpointing();
-        Ok(self.core.checkpoint_into(dir, metadata)?)
+        let mut carried = None;
+        let request = match metadata {
+            Some(metadata) => checkpoint::Metadata::New(metadata),
+            None => checkpoint::Metadata::Carried(&mut carried),
+        };
+        Ok(self.core.checkpoint_into(dir, request)?)
     }
 
     /// [`Engine::write`], returning the batch's last sequence number.
