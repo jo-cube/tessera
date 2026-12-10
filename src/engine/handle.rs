@@ -348,8 +348,9 @@ impl Engine {
     /// or none, and a failed write applies none. Later operations on one key
     /// win. An empty batch changes nothing.
     ///
-    /// A large batch of strictly ascending keys is built into runs outside
-    /// the state lock, so other writes and reads proceed meanwhile.
+    /// A large batch of strictly ascending keys, or any batch charged over
+    /// [`Options::memtable_size`], is built into runs outside partition locks,
+    /// so other writes and reads proceed meanwhile.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a key over [`MAX_KEY_LEN`], a value
@@ -357,8 +358,10 @@ impl Engine {
     /// [`Options::memtable_size`]; [`ErrorKind::MemoryLimit`] when admission
     /// cannot reclaim memory; [`ErrorKind::KeyspaceDropped`] or
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
-    /// [`ErrorKind::Background`] if the write-queue applier running this
-    /// write's group panicked; [`ErrorKind::Stopped`] after [`Engine::close`].
+    /// [`ErrorKind::Corruption`] if a synchronous compaction during admission
+    /// encounters damaged or conflicting runs; [`ErrorKind::Background`] if
+    /// the write-queue applier running this write's group panicked;
+    /// [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
     /// Panics if the state lock is poisoned or a synchronous build panics.
