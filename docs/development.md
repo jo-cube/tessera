@@ -97,6 +97,27 @@ host idle sleep cannot pause the VM under the step timeout. Check
 so two containers do not contend for the VM's RAM, and stop Colima when done
 if nothing else is using it.
 
+## Tests
+
+The suite documents the engine's contract; each test reads as one behaviour.
+
+1. A test is named for the behaviour it proves, in the present tense, never
+   for a bug, a fix or a mechanism.
+2. Files follow contract areas. Public behaviour is tested through the
+   public API in `tests/`.
+3. Each layer has one model whose generator reaches the edge shapes: the
+   empty key, runs of `0xff`, long shared prefixes, oversized records.
+4. Point cases stay only as a few worked examples of a behaviour. Extend a
+   test before adding a near-duplicate.
+5. An internal test needs a documented invariant, a documented work bound,
+   or a state the API cannot reach.
+6. A bug is caught first by making the model or the behaviour's test fail
+   on it; a test of its own is added only if neither can.
+7. Mechanism tests (locks, queues, tickets, heuristics) leave with their
+   mechanism; work is asserted as bounds.
+8. A default test takes about a second. Heavier work is a seeded model with
+   a `long_` variant, which `just long` runs.
+
 ## Checking for regressions
 
 Use two complementary tools before merging performance-sensitive changes:
