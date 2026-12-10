@@ -894,20 +894,19 @@ fn flushing_twice_yields_copies_that_logical_reads_count_once() {
 
 // Reference model.
 
-use crate::test_support::Rng;
+use crate::test_support::{Rng, edge_keys, near};
 
 type Model = HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>;
 
-fn key_pool() -> Vec<Vec<u8>> {
-    let mut keys: Vec<Vec<u8>> = vec![
-        Vec::new(),
-        vec![0],
-        vec![0xFF],
-        vec![0xFF, 0xFF],
-        b"a".to_vec(),
-        b"a\x00".to_vec(),
-    ];
-    keys.extend((0..40u8).map(|i| vec![b'k', i, 0xFF - i]));
+/// Keys from the shared edge generator: the empty key, runs of `0xff`, long
+/// shared prefixes and binary keys, enough for leaves to split; in one seed
+/// in eight, also a key at the limit.
+fn key_pool(rng: &mut Rng) -> Vec<Vec<u8>> {
+    let max_len = [12, 96, 96, 600][rng.below(4)];
+    let mut keys = edge_keys(rng, 60, max_len);
+    if rng.below(8) == 0 {
+        keys.push(vec![0xff; MAX_KEY_LEN]);
+    }
     keys
 }
 
@@ -975,8 +974,28 @@ fn sorted_entries(model: &Model) -> Vec<Entry> {
     entries
 }
 
-fn assert_table_matches(table: &Memtable, model: &Model, pool: &[Vec<u8>], arena_bytes: usize) {
-    assert_eq!(contents(table), sorted_entries(model));
+/// The table holds exactly the model: by iteration, lookup of every pool
+/// key, and seeks near them; and charges exactly its arena bytes and entries.
+fn assert_table_matches(
+    table: &Memtable,
+    model: &Model,
+    pool: &[Vec<u8>],
+    arena_bytes: usize,
+    rng: &mut Rng,
+) {
+    let sorted = sorted_entries(model);
+    assert_eq!(contents(table), sorted);
+    for _ in 0..2 {
+        let probe = near(rng, pool);
+        let found: Vec<Entry> = table
+            .iter_from_in(Key::plain(&probe))
+            .take(4)
+            .map(owned)
+            .collect();
+        let at = sorted.partition_point(|entry| entry.0 < probe);
+        let want = &sorted[at..(at + 4).min(sorted.len())];
+        assert_eq!(found, want, "seek {probe:02x?}");
+    }
     for key in pool {
         let found = table.get(key).map(|version| {
             let value = match version.value {
@@ -997,7 +1016,9 @@ fn assert_table_matches(table: &Memtable, model: &Model, pool: &[Vec<u8>], arena
     assert!(memory.charged <= memory.budget);
 }
 
-fn assert_runs_match(runs: &[Run<Vec<u8>>], history: &Model, pool: &[Vec<u8>]) {
+/// Flushed runs read the latest state of every update: by scan, lookup of
+/// every pool key, and seeks near them.
+fn assert_runs_match(runs: &[Run<Vec<u8>>], history: &Model, pool: &[Vec<u8>], rng: &mut Rng) {
     let mut expected: Vec<(Vec<u8>, u64, Vec<u8>)> = history
         .iter()
         .filter_map(|(key, (seq, value))| Some((key.clone(), *seq, value.clone()?)))
@@ -1018,31 +1039,42 @@ fn assert_runs_match(runs: &[Run<Vec<u8>>], history: &Model, pool: &[Vec<u8>]) {
             .and_then(|(seq, value)| Some((*seq, value.clone()?)));
         assert_eq!(found, wanted);
     }
+    let mut cursor = set.cursor(&mut workspace);
+    for _ in 0..8 {
+        let probe = near(rng, pool);
+        cursor.seek(&probe).unwrap();
+        let at = expected.partition_point(|entry| entry.0 < probe);
+        for want in &expected[at..(at + 6).min(expected.len())] {
+            let record = cursor.next_record().unwrap().unwrap();
+            let found = (record.key.to_vec(), record.seq, record.value.to_vec());
+            assert_eq!(&found, want, "seek {probe:02x?}");
+        }
+    }
 }
 
-/// Several generations of updates, each frozen and flushed, checked after
-/// every operation against maps maintained only by this test.
-#[test]
-fn randomized_updates_match_an_independent_model_across_flushes() {
-    const SEEDS: u64 = 48;
+/// Several generations of updates over edge keys, each frozen and flushed,
+/// checked after every operation against maps maintained only by this test:
+/// lookups, scans and seeks of the table, the frozen table and the runs, and
+/// the charge, with every refusal reached.
+fn updates_across_flushes(base: u64, seeds: u64) {
     const GENERATIONS: usize = 4;
     const OPERATIONS: usize = 250;
 
-    let pool = key_pool();
     let long_key = vec![b'x'; MAX_KEY_LEN + 1];
     let huge = vec![0u8; MAX_VALUE_LEN + 1];
     let mut rejected = HashMap::new();
     let mut accepted = 0;
 
-    for seed in 0..SEEDS {
+    for seed in (0..seeds).map(|i| base.wrapping_add(i)) {
         let mut rng = Rng(seed);
+        let pool = key_pool(&mut rng);
         let mut history = Model::new();
         let mut runs: Vec<Run<Vec<u8>>> = Vec::new();
         let mut last = None;
         let mut next_seq = 0u64;
 
         for generation in 0..GENERATIONS {
-            let budget = [600, 2_000, 8_000, 40_000][rng.below(4)];
+            let budget = [600, 2_000, 8_000, 40_000, 200_000][rng.below(5)];
             let mut table = Memtable::new(budget, last);
             let mut model = Model::new();
             let mut arena_bytes = 0;
@@ -1095,11 +1127,17 @@ fn randomized_updates_match_an_independent_model_across_flushes() {
                     Err(reason) => *rejected.entry(reason).or_insert(0) += 1,
                 }
                 assert_eq!(table.last_seq(), last);
-                assert_table_matches(&table, &model, &pool, arena_bytes);
+                assert_table_matches(&table, &model, &pool, arena_bytes, &mut rng);
             }
 
             let frozen = table.freeze();
-            assert_eq!(frozen_contents(&frozen), sorted_entries(&model));
+            let sorted = sorted_entries(&model);
+            assert_eq!(frozen_contents(&frozen), sorted);
+            for _ in 0..8 {
+                let probe = near(&mut rng, &pool);
+                let at = sorted.partition_point(|entry| entry.0 < probe);
+                assert_eq!(entries_from(&frozen, &probe), sorted[at..], "seed {seed}");
+            }
             let target = [1, 256, 4096, TARGET_RUN_LEN][generation];
             let flushed: Vec<_> = frozen.flush(target).collect();
             let mut in_runs = Vec::new();
@@ -1109,15 +1147,26 @@ fn randomized_updates_match_an_independent_model_across_flushes() {
             }
             assert_eq!(in_runs, sorted_entries(&model));
             runs.extend(flushed);
-            assert_runs_match(&runs, &history, &pool);
+            assert_runs_match(&runs, &history, &pool, &mut rng);
         }
     }
 
     // The sequence must have exercised every outcome to mean anything.
-    assert!(accepted > 10_000, "{accepted}");
+    assert!(accepted > 200 * seeds, "{accepted}");
     for reason in ["key", "value", "sequence", "record", "budget"] {
         assert!(rejected.get(reason).copied().unwrap_or(0) > 0, "{reason}");
     }
+}
+
+#[test]
+fn a_table_keeps_the_newest_update_per_key_in_order_across_flushes() {
+    updates_across_flushes(0, 24);
+}
+
+#[test]
+#[ignore = "long memtable model campaign"]
+fn long_a_table_keeps_the_newest_update_per_key_in_order_across_flushes() {
+    updates_across_flushes(crate::test_support::campaign_seed(0), 400);
 }
 
 fn entries_from(table: &FrozenMemtable, start: &[u8]) -> Vec<Entry> {
@@ -1133,17 +1182,10 @@ fn snapshots_keep_their_state_through_random_writes() {
     const SEEDS: u64 = 12;
     const OPERATIONS: usize = 6_000;
 
-    let pool: Vec<Vec<u8>> = (0..3_000u32)
-        .map(|i| {
-            (i.wrapping_mul(2_654_435_761) % 100_000)
-                .to_be_bytes()
-                .to_vec()
-        })
-        .chain([Vec::new(), vec![0xFF; 5]])
-        .collect();
     let (mut taken, mut refused) = (0, 0);
     for seed in 0..SEEDS {
         let mut rng = Rng(seed);
+        let pool = edge_keys(&mut rng, 3_000, 96);
         let budget = [1 << 24, 400_000][seed as usize % 2];
         let mut table = Memtable::new(budget, None);
         let mut model = Model::new();
