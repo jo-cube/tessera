@@ -578,6 +578,10 @@ type Training<'a> = Batch<'a, Result<(), CompactionError>>;
 /// own tasks when no thread is free, so no job waits for it; the worker waits
 /// for it only while that holds up no writer (see [`finish_training`]).
 fn start_training<'a>(core: &'a Arc<Core>, signal: &Arc<Signal>) -> Option<Training<'a>> {
+    #[cfg(test)]
+    if core.manual_training.load(Ordering::Relaxed) {
+        return None;
+    }
     let job = core.claim_training()?;
     signal.lock().training = true;
     let attempt = Attempt(Arc::clone(signal));

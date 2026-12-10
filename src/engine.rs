@@ -728,6 +728,10 @@ struct Core {
     on_compaction_step: Mutex<Option<StepHook>>,
     #[cfg(test)]
     shared_waiters: std::sync::atomic::AtomicUsize,
+    /// Leaves dictionary training to the test, which trains on its own
+    /// thread when it chooses.
+    #[cfg(test)]
+    manual_training: std::sync::atomic::AtomicBool,
 }
 
 impl Core {
@@ -908,6 +912,8 @@ impl Core {
             on_compaction_step: Mutex::new(None),
             #[cfg(test)]
             shared_waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            manual_training: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

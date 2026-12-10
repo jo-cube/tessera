@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use crate::engine::{CompactionPolicy, Engine, ErrorKind, Keyspace, Options, WriteBatch};
 use crate::test_support::{Rng, campaign_seed};
@@ -441,22 +443,158 @@ enum Step {
     Snapshot,
     Check,
     Checkpoint,
+    Inside(Job),
+    Structured,
+}
+
+/// Work under way while a checkpoint is taken: a bottom compaction whose
+/// pieces published bounded views of their sources, a flush building its
+/// slices, or a batch built into runs and not yet published.
+#[derive(Clone, Copy, Debug)]
+enum Job {
+    Pieces,
+    Slices,
+    Ingestion,
+}
+
+/// Holds the job that reaches its hook first, once armed, until the test
+/// has taken its checkpoint.
+struct Pause {
+    /// Per job, the hook calls left until the pause; zero is disarmed.
+    countdown: [AtomicUsize; 3],
+    paused: Mutex<mpsc::Sender<bool>>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Pause {
+    fn reached(&self, job: Job) {
+        let left = &self.countdown[job as usize];
+        if left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+            self.paused.lock().unwrap().send(true).unwrap();
+            let resume = self.resume.lock().unwrap();
+            resume.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+    }
+
+    /// Arms the hooks of `engine` that pause the jobs.
+    fn install(self: &Arc<Self>, engine: &Engine) {
+        let core = &engine.core;
+        // Every bottom compaction of more than one run goes in pieces.
+        core.piece_budget.store(1, Ordering::Relaxed);
+        // Dictionaries are trained by the model's own step.
+        core.manual_training.store(true, Ordering::Relaxed);
+        let pause = Arc::clone(self);
+        *core.before_piece.lock().unwrap() = Some(Arc::new(move |_| pause.reached(Job::Pieces)));
+        let pause = Arc::clone(self);
+        *core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |_| {
+            pause.reached(Job::Slices);
+            Box::new(())
+        }));
+        let pause = Arc::clone(self);
+        *core.after_ingest_build.lock().unwrap() =
+            Some(Arc::new(move || pause.reached(Job::Ingestion)));
+    }
+}
+
+/// Runs `work` on another thread with `job`'s hook armed to pause at its
+/// `calls`-th call, and checkpoints `engine` into `dir` while it is paused.
+/// Returns whether the job paused; it may not have, if `work` did not reach
+/// it.
+fn checkpoint_inside(
+    engine: &Engine,
+    dir: &std::path::Path,
+    (pause, paused, resume): (&Pause, &mpsc::Receiver<bool>, &mpsc::Sender<()>),
+    (job, calls): (Job, usize),
+    work: impl FnOnce() + Send,
+) -> bool {
+    let left = &pause.countdown[job as usize];
+    left.store(calls, Ordering::Release);
+    let done = pause.paused.lock().unwrap().clone();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            work();
+            done.send(false).unwrap();
+        });
+        let next = || paused.recv_timeout(Duration::from_secs(60)).unwrap();
+        // Work that finished first may still have paused another thread's job.
+        let inside = next() || (left.swap(0, Ordering::AcqRel) == 0 && next());
+        if inside {
+            engine.checkpoint_to(dir).unwrap();
+            resume.send(()).unwrap();
+            assert!(!next());
+        }
+        inside
+    })
+}
+
+/// Whether a recovered engine holds a bounded view, and a run that a
+/// dictionary encodes.
+fn recovered_shapes(engine: &Engine) -> (bool, bool) {
+    let state = engine.core.read_state();
+    let spaces = || state.keyspaces.values();
+    let bounded = spaces().any(|space| {
+        let runs = space.levels.checkpoint_runs();
+        runs.iter().any(|(_, _, run)| run.run.slice().is_some())
+    });
+    let dictionaries =
+        spaces().any(|space| space.runs.iter().any(|r| r.run.dictionary().is_some()));
+    (bounded, dictionaries)
+}
+
+/// Values of about a kilobyte that share a vocabulary, so that a trained
+/// dictionary compresses them.
+fn structured(i: usize, step: usize) -> Vec<u8> {
+    let mut random = Rng(((step as u64) << 32) + i as u64);
+    let mut out = format!("{{\"id\":{i},\"step\":{step},");
+    for field in 0..24 {
+        let word = random.next() % 2048;
+        out.push_str(&format!(
+            "\"field-{field}\":\"vocabulary-{word:04}-shared\","
+        ));
+    }
+    out.push('}');
+    out.into_bytes()
 }
 
 /// Random puts, deletes, cross-keyspace batches, drops, recreations,
-/// snapshots and checkpoint/recover cycles over several keyspaces, checked
-/// against a model, including snapshots read long after they were taken.
-fn keyspace_model(seed: u64, steps: usize, options: Options) {
+/// snapshots and checkpoints over several keyspaces, with keys of every
+/// shape and some oversized values, checked against a model, including
+/// snapshots read long after they were taken. Checkpoints are also taken
+/// inside jobs: between the pieces of a compaction, while a flush builds
+/// its slices, and while a batch is ingested, before and after a keyspace
+/// adopts a dictionary. Each checkpoint recovers exactly the state at its
+/// cut, and half the time the engine crashes there and goes on from what
+/// was recovered.
+fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, options: Options) {
     let scratch = Scratch::new(&format!("model-{seed}"));
-    let mut engine = Engine::open(&scratch.0, options).unwrap();
+    let mut dir = scratch.0.join("0");
+    let mut engine = Engine::open(&dir, options).unwrap();
     let mut rng = Rng(seed);
+    let keys = crate::test_support::edge_keys(&mut rng, 200, max_key);
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let pause = Arc::new(Pause {
+        countdown: Default::default(),
+        paused: Mutex::new(paused_tx),
+        resume: Mutex::new(resume_rx),
+    });
+    pause.install(&engine);
     let names = ["a", "b", "c", "d", "e"];
     let mut model: BTreeMap<&str, Model> = BTreeMap::new();
     let mut handles: BTreeMap<&str, Keyspace> = BTreeMap::new();
     let mut snapshots: Vec<(crate::Snapshot, Seen)> = Vec::new();
-    let key = |rng: &mut Rng| format!("key{:03}", rng.below(200)).into_bytes();
+    let key = |rng: &mut Rng| keys[rng.below(keys.len())].clone();
+    let value = |rng: &mut Rng, step: usize| match rng.below(64) {
+        0 => vec![step as u8; options.memtable_size / 4],
+        _ => step.to_be_bytes().to_vec(),
+    };
     let cache_hits = |engine: &Engine| engine.core.records.as_ref().map_or(0, |r| r.lookups().0);
     let mut hits = 0;
+    // Checkpoints taken inside each job, and those with a bounded view.
+    let mut inside = [0; 3];
+    let mut views = 0;
+    let (mut adopted, mut dictionary_cuts) = (0, 0);
+    let mut copies = 0;
     for step in 0..steps {
         let name = names[rng.below(names.len())];
         let ks = handles
@@ -465,17 +603,24 @@ fn keyspace_model(seed: u64, steps: usize, options: Options) {
             .clone();
         model.entry(name).or_default();
         let choice = match rng.below(100) {
-            0..40 => Step::Put,
-            40..55 => Step::Delete,
-            55..80 => Step::Batch,
-            80..83 => Step::Drop,
-            83..88 => Step::Snapshot,
-            88..98 => Step::Check,
-            _ => Step::Checkpoint,
+            _ if dictionary && step == steps / 3 => Step::Structured,
+            0..36 => Step::Put,
+            36..50 => Step::Delete,
+            50..74 => Step::Batch,
+            74..77 => Step::Drop,
+            77..82 => Step::Snapshot,
+            82..90 => Step::Check,
+            90..94 => Step::Checkpoint,
+            94..96 => Step::Inside(Job::Pieces),
+            96..98 => Step::Inside(Job::Slices),
+            _ => Step::Inside(Job::Ingestion),
         };
+        let mut recovered = None;
+        let mut crashed = None;
+        let mut reopen = false;
         match choice {
             Step::Put => {
-                let (key, value) = (key(&mut rng), step.to_be_bytes().to_vec());
+                let (key, value) = (key(&mut rng), value(&mut rng, step));
                 ks.put(&key, &value).unwrap();
                 model.get_mut(name).unwrap().insert(key, value);
             }
@@ -546,14 +691,10 @@ fn keyspace_model(seed: u64, steps: usize, options: Options) {
                         .or_insert_with(|| engine.keyspace(name).unwrap());
                     assert_eq!(&contents(&mut reader, ks), records, "step {step}");
                     // Twice, so that the record cache serves the second pass.
-                    let passes = if options.record_cache_size > 0 {
-                        400
-                    } else {
-                        0
-                    };
-                    for key in (0..passes).map(|i| format!("key{:03}", i % 200).into_bytes()) {
-                        let found = reader.get(ks, &key).unwrap();
-                        assert_eq!(found, records.get(&key).map(Vec::as_slice), "step {step}");
+                    let passes = if options.record_cache_size > 0 { 2 } else { 0 };
+                    for key in (0..passes).flat_map(|_| &keys) {
+                        let found = reader.get(ks, key).unwrap();
+                        assert_eq!(found, records.get(key).map(Vec::as_slice), "step {step}");
                     }
                 }
                 drop(reader);
@@ -579,32 +720,177 @@ fn keyspace_model(seed: u64, steps: usize, options: Options) {
             }
             Step::Checkpoint => {
                 engine.checkpoint().unwrap();
-                let checkpointed = model.clone();
                 if rng.below(2) == 0 {
                     // Writes after the checkpoint are lost on close.
                     ks.put(b"lost", b"lost").unwrap();
-                    snapshots.clear();
-                    handles.clear();
-                    hits += cache_hits(&engine);
-                    engine.close().unwrap();
-                    engine = Engine::open(&scratch.0, options).unwrap();
-                    model = checkpointed;
-                    let mut names: Vec<&str> = model.keys().copied().collect();
-                    names.sort_unstable();
-                    assert_eq!(engine.keyspaces(), names);
+                    reopen = true;
                 }
+            }
+            Step::Inside(job) => {
+                // Writes come first, so that only `work` runs while armed.
+                let mut batch = WriteBatch::new();
+                let mut ingested = Vec::new();
+                if let Job::Ingestion = job {
+                    let mut sorted: Vec<_> = (0..400).map(|_| key(&mut rng)).collect();
+                    sorted.sort();
+                    sorted.dedup();
+                    for key in sorted {
+                        batch.put(&ks, &key, &step.to_be_bytes());
+                        ingested.push(key);
+                    }
+                } else {
+                    for _ in 0..40 {
+                        let key = key(&mut rng);
+                        ks.put(&key, &step.to_be_bytes()).unwrap();
+                        model
+                            .get_mut(name)
+                            .unwrap()
+                            .insert(key, step.to_be_bytes().to_vec());
+                    }
+                }
+                let cut = model.clone();
+                let work = || match job {
+                    Job::Pieces => {
+                        engine.flush().unwrap();
+                        engine.wait_for_compaction().unwrap();
+                    }
+                    Job::Slices => {
+                        engine.flush().unwrap();
+                    }
+                    Job::Ingestion => engine.write(&batch).unwrap(),
+                };
+                copies += 1;
+                let copy = scratch.0.join(copies.to_string());
+                let calls = 1 + rng.below(3);
+                let pauses = (&*pause, &paused, &resume);
+                let taken = checkpoint_inside(&engine, &copy, pauses, (job, calls), work);
+                for key in ingested {
+                    model
+                        .get_mut(name)
+                        .unwrap()
+                        .insert(key, step.to_be_bytes().to_vec());
+                }
+                if taken {
+                    inside[job as usize] += 1;
+                    let copied = Engine::open(&copy, options).unwrap();
+                    let (bounded, dictionaries) = recovered_shapes(&copied);
+                    views += usize::from(bounded);
+                    dictionary_cuts += usize::from(dictionaries);
+                    if rng.below(2) == 0 {
+                        crashed = Some((copied, copy, cut));
+                    } else {
+                        let mut reader = copied.reader();
+                        for (name, records) in &cut {
+                            let ks = copied.keyspace(name).unwrap();
+                            assert_eq!(&contents(&mut reader, &ks), records, "step {step}");
+                        }
+                        drop(reader);
+                        copied.close().unwrap();
+                        std::fs::remove_dir_all(&copy).unwrap();
+                    }
+                }
+            }
+            Step::Structured => {
+                // A keyspace of its own, so that the dictionary trains on
+                // these values alone; the next flush uses it.
+                let docs = handles
+                    .entry("docs")
+                    .or_insert_with(|| engine.keyspace("docs").unwrap())
+                    .clone();
+                for round in [0, 1] {
+                    let mut batch = WriteBatch::new();
+                    for i in (round..1200).step_by(1 + 3 * round) {
+                        let key = format!("doc/{i:05}").into_bytes();
+                        let value = structured(i, step + round);
+                        batch.put(&docs, &key, &value);
+                        model.entry("docs").or_default().insert(key, value);
+                    }
+                    engine.write(&batch).unwrap();
+                    engine.flush().unwrap();
+                    // Other keyspaces may be eligible first.
+                    let active = || {
+                        let shared = engine.core.read_shared();
+                        shared.keyspaces[&docs.id()].dictionaries.active().is_some()
+                    };
+                    while round == 0 && !active() && engine.core.train_dictionary().unwrap() {}
+                    adopted += usize::from(round == 0 && active());
+                }
+                engine.checkpoint().unwrap();
+                reopen = true;
+            }
+        }
+        drop(ks);
+        if reopen {
+            snapshots.clear();
+            handles.clear();
+            hits += cache_hits(&engine);
+            engine.close().unwrap();
+            engine = Engine::open(&dir, options).unwrap();
+            pause.install(&engine);
+            recovered = Some(step);
+        }
+        if let Some((copied, copy, cut)) = crashed {
+            // A crash: what was written after the checkpoint is lost.
+            snapshots.clear();
+            handles.clear();
+            hits += cache_hits(&engine);
+            drop(std::mem::replace(&mut engine, copied));
+            std::fs::remove_dir_all(&dir).unwrap();
+            dir = copy;
+            model = cut;
+            pause.install(&engine);
+            recovered = Some(step);
+        }
+        if let Some(at) = recovered {
+            let mut names: Vec<&str> = model.keys().copied().collect();
+            names.sort_unstable();
+            assert_eq!(engine.keyspaces(), names, "step {at}");
+            dictionary_cuts += usize::from(recovered_shapes(&engine).1);
+            let mut reader = engine.reader();
+            for (name, records) in &model {
+                let ks = engine.keyspace(name).unwrap();
+                assert_eq!(&contents(&mut reader, &ks), records, "step {at}");
             }
         }
     }
     hits += cache_hits(&engine);
     assert_eq!(hits > 0, options.record_cache_size > 0, "{hits} cache hits");
+    // The model reaches every state it checkpoints inside.
+    assert!(
+        inside.iter().all(|&n| n > 0),
+        "{inside:?} checkpoints inside jobs"
+    );
+    assert!(views > 0, "no checkpoint held a bounded view");
+    if dictionary {
+        assert!(adopted > 0, "no keyspace adopted a dictionary");
+        assert!(dictionary_cuts > 0, "no checkpoint held a dictionary run");
+    }
     engine.close().unwrap();
+}
+
+/// [`small`], with blocks small enough that runs hold many and index
+/// separators matter, and two builder threads, so that pieces of one
+/// compaction build side by side.
+fn modelled() -> Options {
+    Options {
+        block_size: 128,
+        background_threads: 2,
+        ..small()
+    }
+}
+
+/// [`modelled`], with memtables that hold records of the largest keys.
+fn largest_keys() -> Options {
+    Options {
+        memtable_size: 512 << 10,
+        ..modelled()
+    }
 }
 
 #[test]
 fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
     for seed in [1, 2] {
-        keyspace_model(seed, 1500, small());
+        keyspace_model(seed, 1500, 1024, false, modelled());
     }
 }
 
@@ -612,10 +898,10 @@ fn a_keyspace_model_agrees_through_drops_snapshots_and_recovery() {
 fn a_keyspace_model_agrees_with_the_record_cache_on() {
     let options = Options {
         record_cache_size: 64 << 10,
-        ..small()
+        ..modelled()
     };
     for seed in [3, 4] {
-        keyspace_model(seed, 1500, options);
+        keyspace_model(seed, 1500, 1024, false, options);
     }
 }
 
@@ -623,7 +909,7 @@ fn a_keyspace_model_agrees_with_the_record_cache_on() {
 #[ignore = "long keyspace model campaign"]
 fn long_keyspace_model_seeds_3_through_7() {
     for seed in 3..8 {
-        keyspace_model(campaign_seed(seed), 5000, small());
+        keyspace_model(campaign_seed(seed), 5000, 1024, true, modelled());
     }
 }
 
@@ -631,6 +917,7 @@ fn long_keyspace_model_seeds_3_through_7() {
 #[ignore = "long keyspace model campaign"]
 fn long_keyspace_model_seeds_8_through_11() {
     for seed in 8..12 {
-        keyspace_model(campaign_seed(seed), 5000, small());
+        let max_key = crate::block::MAX_KEY_LEN;
+        keyspace_model(campaign_seed(seed), 1500, max_key, true, largest_keys());
     }
 }
