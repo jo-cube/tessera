@@ -33,8 +33,8 @@ The `justfile` is the single list of checks invoked by CI and
 `just package` inspects the committed tree, so commit before running it.
 
 The default suite includes bounded mutation tests, a concurrent sequence model
-(20-second process deadline) and a five-keyspace model with drops, snapshots
-and reopens. `just long` runs longer variants (splitting keyspace seeds 3–7 and
+(20-second process deadline) and a five-keyspace model with drops, snapshots,
+reopens and checkpoints taken inside flushes, compactions and ingestion. `just long` runs longer variants (splitting keyspace seeds 3–7 and
 8–11 across two threads). Set `TESSERA_TEST_SEED=<u64>` to vary campaign seeds
 reproducibly, for example:
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
