@@ -256,12 +256,12 @@ impl CohortQueue {
         Some(FlushClaim(self, Some(Arc::clone(cohort))))
     }
 
-    /// Waits for room or `seen` epoch advance; returns `false` if the worker
-    /// failed with a frozen cohort still queued.
-    pub(super) fn wait_room(&self, seen: Option<u64>) -> bool {
+    /// Waits for room, `seen` epoch advance or cancellation; returns `false`
+    /// if the worker failed with a frozen cohort still queued.
+    pub(super) fn wait_room(&self, seen: Option<u64>, cancelled: impl Fn() -> bool) -> bool {
         self.wait_while(&self.room_cv, true, |s| {
             let room = s.entries.len() < self.max_frozen;
-            if seen.is_some_and(|e| s.frozen_epoch != e) || room {
+            if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {
                 (s.failure.is_some() && !s.entries.is_empty()).then_some(false)
@@ -272,8 +272,13 @@ impl CohortQueue {
     /// Waits until every cohort `<= target` is published and its tables drop;
     /// returns `false` only if an unpublished cohort remains after worker panic.
     pub(super) fn wait_released(&self, target: u64) -> bool {
+        self.wait_released_until(target, || false)
+    }
+
+    /// As `wait_released`, also returning `true` when the caller cancels.
+    pub(super) fn wait_released_until(&self, target: u64, cancelled: impl Fn() -> bool) -> bool {
         self.wait_while(&self.released_cv, true, |s| {
-            if s.released_epoch >= target {
+            if cancelled() || s.released_epoch >= target {
                 Some(true)
             } else {
                 (s.published_epoch < target && s.failure.is_some()).then_some(false)
@@ -300,6 +305,12 @@ impl CohortQueue {
     pub(super) fn stop(&self) {
         self.lock().stop = true;
         self.work_cv.notify_all();
+    }
+    /// Pairs with the predicates checked under the queue mutex before parking.
+    pub(super) fn wake_writers(&self) {
+        drop(self.lock());
+        self.room_cv.notify_all();
+        self.released_cv.notify_all();
     }
     pub(super) fn mark_failed(&self, error: BackgroundError) {
         self.lock().failure = Some(error);

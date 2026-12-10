@@ -7,7 +7,7 @@ pub(super) struct Credits {
     available: AtomicUsize,
     capacity: usize,
     #[cfg(test)]
-    before_wait: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) before_wait: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Credits {
@@ -94,7 +94,8 @@ impl Core {
 
     /// Direct ingestion pays its input before building, without holding a
     /// partition lock or a builder permit while waiting for compaction.
-    pub(super) fn pace_input(&self, mut bytes: usize) -> Result<(), CompactionError> {
+    pub(super) fn pace_input(&self, mut bytes: usize) -> Result<(), UpdateError> {
+        self.check_writing()?;
         if self.background.is_none() {
             return Ok(());
         }
@@ -135,7 +136,9 @@ impl Core {
     /// or a defect ([`CompactionError::Stale`]).
     ///
     /// Every step, published piece and pass end notifies the ledger's wait.
-    pub(super) fn wait_for_progress(&self, hold: Hold) -> Result<(), CompactionError> {
+    /// Shutdown wakes the same wait and returns `Stopped` before more work.
+    pub(super) fn wait_for_progress(&self, hold: Hold) -> Result<(), UpdateError> {
+        self.check_writing()?;
         if !self.holds(hold) {
             return Ok(());
         }
@@ -150,15 +153,17 @@ impl Core {
         let signal = self.background.as_ref().expect(WORKER);
         let mut target = signal.request();
         while self.holds(hold) {
+            self.check_writing()?;
             if signal.pass_ended_or_stopped(target) {
                 if signal.failed_or_stopped(target) {
-                    self.compact(self.policy, &mut MergeWorkspace::new())?;
+                    self.compact(self.policy, &mut MergeWorkspace::new())
+                        .map_err(UpdateError::Compaction)?;
                 }
                 target = signal.request();
                 continue;
             }
             self.chunks.ledger().wait(
-                |_| !self.holds(hold) || signal.pass_ended_or_stopped(target),
+                |_| self.is_closing() || !self.holds(hold) || signal.pass_ended_or_stopped(target),
                 None,
                 || {
                     #[cfg(test)]
@@ -168,7 +173,7 @@ impl Core {
                 },
             );
         }
-        Ok(())
+        self.check_writing()
     }
 }
 

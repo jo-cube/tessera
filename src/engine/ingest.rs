@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::Condvar;
 
 /// Condition variable waking writers held at an ingest key gate when the gate
-/// opens or a keyspace is dropped.
+/// opens, a keyspace is dropped or the engine closes.
 #[repr(align(128))]
 pub(super) struct GateSignal(Mutex<u64>, Condvar);
 
@@ -27,13 +27,15 @@ impl GateSignal {
     pub(super) fn generation(&self) -> u64 {
         *self.lock()
     }
-    pub(super) fn wait(&self, guard: MutexGuard<'_, u64>) {
-        drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
+    pub(super) fn wait(&self, guard: MutexGuard<'_, u64>, closing: &AtomicBool) {
+        if !closing.load(Ordering::Acquire) {
+            drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
+        }
     }
-    pub(super) fn wait_since(&self, seen: u64, on_wait: impl FnOnce()) {
+    pub(super) fn wait_since(&self, seen: u64, closing: &AtomicBool, on_wait: impl FnOnce()) {
         let mut generation = self.lock();
         let mut on_wait = Some(on_wait);
-        while *generation == seen {
+        while *generation == seen && !closing.load(Ordering::Acquire) {
             if let Some(f) = on_wait.take() {
                 f();
             }
@@ -237,7 +239,7 @@ impl Core {
         let input = batch.records().fold(0usize, |sum, (_, key, value)| {
             sum.saturating_add(crate::run::input_len(key, value))
         });
-        self.pace_input(input).map_err(UpdateError::Compaction)?;
+        self.pace_input(input)?;
         self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         batch.check_live()?;
         let accepted_epoch = self.cohorts.current_epoch();
@@ -324,7 +326,7 @@ impl Core {
                 )
             })
             .collect();
-        self.wait_for_cohort(accepted_epoch);
+        self.wait_for_cohort(accepted_epoch)?;
         let keys = || batch_keys.keys();
         let lo = keys().next().expect("a nonempty batch");
         let hi = keys().last().expect("a nonempty batch");
@@ -356,7 +358,7 @@ impl Core {
             .map(|(epoch, _)| epoch);
             drop(all);
             if let Some(epoch) = frozen_epoch {
-                self.wait_for_cohort(epoch);
+                self.wait_for_cohort(epoch)?;
                 drained = true;
                 #[cfg(test)]
                 self.after_ingest_drain();
@@ -368,10 +370,10 @@ impl Core {
         // rewritten meanwhile, so the gate holds back writes of the batch
         // keys and the next drain is the last.
         loop {
+            self.check_writing()?;
             if self.level0_full() {
                 drop(guards);
-                self.wait_for_progress(Hold::Stop)
-                    .map_err(UpdateError::Compaction)?;
+                self.wait_for_progress(Hold::Stop)?;
             } else {
                 let visible = self.cohorts.visible();
                 let frozen_epoch = visible
@@ -404,7 +406,7 @@ impl Core {
                 } else {
                     frozen_epoch.unwrap_or(seen)
                 };
-                self.wait_for_cohort(target);
+                self.wait_for_cohort(target)?;
                 drained = true;
             }
             #[cfg(test)]
@@ -454,6 +456,164 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// All writer waits coexist while neither worker can publish progress.
+    #[test]
+    fn close_stops_waiting_writers_without_background_progress() {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(8),
+            memtable_size: 4096,
+            max_frozen_memtables: 1,
+            bulk_ingest_min: Some(usize::MAX),
+            memory_limit: Some(64 << 20),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = &engine.ks();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let signal = core.background.as_ref().unwrap();
+        let _flush_pause = core.cohorts.pause_worker();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let once = AtomicBool::new(false);
+        *core.before_compaction_begin.lock().unwrap() = Some(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                worker_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv().unwrap();
+            }
+        }));
+        signal.request();
+        worker_rx.recv().unwrap();
+
+        let keys: Vec<Vec<Vec<u8>>> = (0..8)
+            .map(|p| {
+                (0u32..)
+                    .map(|i| i.to_be_bytes().to_vec())
+                    .filter(|key| core.partition_of(key) == p)
+                    .take(3)
+                    .collect()
+            })
+            .collect();
+        ks.put(&keys[0][0], b"frozen").unwrap();
+        core.freeze_cohort(&mut core.write_all_partitions(), false, false);
+        ks.put(&keys[0][0], &[1; 3072]).unwrap();
+
+        // Install an ingest's key gate without asking its builder to progress.
+        let mut stored = KeyPrefix::new(ks.id()).as_bytes().to_vec();
+        stored.extend_from_slice(&keys[1][0]);
+        let batch_keys = Arc::new(BatchKeys {
+            indexed: vec![IndexedKey {
+                operation: 0,
+                span: 0..stored.len(),
+            }],
+            stored,
+        });
+        let touched = [1];
+        let mut gate = IngestGate {
+            core,
+            touched: &touched,
+            keys: &batch_keys,
+            held: false,
+        };
+        gate.close(&mut core.write_partitions(&touched));
+        let before_seq = core.current_seq();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (pace_tx, pace_rx) = mpsc::channel();
+        *core.pacing.before_wait.lock().unwrap() = Some(Arc::new(move || {
+            let _ = pace_tx.send(());
+        }));
+
+        std::thread::scope(|scope| {
+            let start = |name: &'static str, entries: &[(&[u8], &[u8])]| {
+                let mut batch = WriteBatch::new();
+                for (key, value) in entries {
+                    batch.put(ks, key, value);
+                }
+                let tx = done_tx.clone();
+                let engine = &engine;
+                scope.spawn(move || {
+                    tx.send((name, engine.write(&batch).map_err(|e| e.kind())))
+                        .unwrap();
+                });
+            };
+            start("cohort room", &[(&keys[0][1], &[2; 2048])]);
+            crate::test_support::wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) == 1);
+            start("queue", &[(&keys[0][1], b"a"), (&keys[0][2], b"b")]);
+            crate::test_support::wait_until(|| core.partition_at(0).write_queue.queued_len() == 1);
+            start("gate", &[(&keys[1][0], b"after")]);
+            start(
+                "multi gate",
+                &[(&keys[1][0], b"after"), (&keys[2][0], b"after")],
+            );
+            crate::test_support::wait_until(|| core.ingest_gate_waits.load(Ordering::SeqCst) >= 2);
+
+            let tx = done_tx.clone();
+            let engine = &engine;
+            let mut ingest = WriteBatch::new();
+            ingest.put(ks, &keys[2][1], b"ingest");
+            scope.spawn(move || {
+                let _open = engine.shared.enter().unwrap();
+                tx.send((
+                    "ingest drain",
+                    engine
+                        .ingest_sorted(&ingest)
+                        .map(|_| ())
+                        .map_err(|e| Error::from(e).kind()),
+                ))
+                .unwrap();
+            });
+            crate::test_support::wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) == 2);
+
+            core.gates.level0_flushes.store(13, Ordering::Release);
+            core.pacing.reset();
+            core.write_partition_at(3).pace_pending = crate::memtable::credit::STEP;
+            start("pacing", &[(&keys[3][0], b"paced")]);
+            pace_rx.recv().unwrap();
+
+            let (ceiling, _) = ledger.writer_limits();
+            let _full = ledger.charge(crate::ledger::Account::Runs, ceiling - ledger.used());
+            let waits = ledger.wait_count();
+            start("memory", &[(&keys[4][0], b"a"), (&keys[5][0], b"b")]);
+            crate::test_support::wait_until(|| {
+                signal.relief_counts().0 > 0 && ledger.wait_count() > waits
+            });
+
+            core.gates
+                .level0_flushes
+                .store(LEVEL0_STOP, Ordering::Release);
+            start("level 0", &[(&keys[6][0], b"stopped")]);
+            start("multi level 0", &[(&keys[6][1], b"a"), (&keys[7][0], b"b")]);
+            crate::test_support::wait_until(|| core.level0_waits.load(Ordering::SeqCst) >= 2);
+            assert!(done_rx.try_recv().is_err());
+
+            let closer = engine.clone();
+            let close = scope.spawn(move || closer.close());
+            for _ in 0..9 {
+                let (name, result) = done_rx.recv().unwrap();
+                assert_eq!(result, Err(ErrorKind::Stopped), "{name}");
+            }
+            assert_eq!(core.current_seq(), before_seq);
+            assert_eq!(signal.status().compactions, 0);
+            assert_eq!(core.read_shared().flushes, 0);
+            // Shutdown still joins a selected worker, after rejecting writers.
+            crate::test_support::wait_until(|| signal.stop_requested());
+            resume_tx.send(()).unwrap();
+            close.join().unwrap().unwrap();
+        });
+        let snapshot = engine.snapshot();
+        let mut reader = snapshot.reader();
+        assert_eq!(reader.get(ks, &keys[0][0]).unwrap(), Some(&[1; 3072][..]));
+        for partition in &keys {
+            for key in partition {
+                if key != &keys[0][0] {
+                    assert_eq!(reader.get(ks, key).unwrap(), None);
+                }
+            }
+        }
+    }
 
     fn settle(engine: &Engine) {
         let options = CompactionPolicy {

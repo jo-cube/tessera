@@ -607,6 +607,8 @@ struct Gates {
 /// by rare events (a reader's creation, a background job's start, pressure);
 /// these may share lines.
 struct Core {
+    /// Cancels writer admission and waits before close drains open stripes.
+    closing: AtomicBool,
     #[cfg(test)]
     before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
@@ -810,6 +812,7 @@ impl Core {
             ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
         Self {
             chunks,
+            closing: AtomicBool::new(false),
             #[cfg(test)]
             before_dictionary: Mutex::new(None),
             partitions,
@@ -1039,10 +1042,26 @@ impl Core {
         total
     }
 
-    fn close_queues(&self) {
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn check_writing(&self) -> Result<(), UpdateError> {
+        if self.is_closing() {
+            Err(UpdateError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn stop_writers(&self) {
+        self.closing.store(true, Ordering::Release);
         for partition in &self.partitions {
             partition.write_queue.close();
         }
+        self.resources.changed();
+        self.ingest_gate.notify();
+        self.cohorts.wake_writers();
     }
 
     fn level0_stop(&self) -> usize {
@@ -1231,7 +1250,7 @@ impl Core {
             if seen.is_some_and(|epoch| self.cohorts.current_epoch() != epoch) {
                 return;
             }
-            // The caller's next admission reports a failed level-0 wait.
+            // The caller's next admission reports shutdown or a failed wait.
             if self.wait_for_progress(Hold::Stop).is_err() {
                 return;
             }
@@ -1252,7 +1271,7 @@ impl Core {
                 let _waiting = self.resources.waiting();
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
-                if !self.cohorts.wait_room(seen) {
+                if !self.cohorts.wait_room(seen, || self.is_closing()) {
                     self.flush_synchronously_up_to(u64::MAX);
                 }
                 continue;
@@ -1282,25 +1301,28 @@ impl Core {
 
     /// Releases `guards`, among them a partition whose ingest gate holds one
     /// of the caller's keys, and waits until an ingest opens its gate or a
-    /// keyspace is dropped. The caller checks the gate again before it takes a
-    /// sequence number.
-    fn wait_for_ingest_gate<G>(&self, guards: G) {
+    /// keyspace is dropped, returning `Stopped` on shutdown. The caller checks
+    /// the gate again before it takes a sequence number.
+    fn wait_for_ingest_gate<G>(&self, guards: G) -> Result<(), UpdateError> {
         // Taken before the partition locks are released so that the ingest's
         // release cannot slip in before the wait.
         let gate = self.ingest_gate.lock();
         drop(guards);
         #[cfg(test)]
         self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        self.ingest_gate.wait(gate);
+        self.ingest_gate.wait(gate, &self.closing);
+        self.check_writing()
     }
 
     /// Waits until an ingest opens its gate or a keyspace is dropped after
-    /// `seen`, the gate generation observed while holding the partition lock.
-    fn wait_for_ingest_gate_since(&self, seen: u64) {
-        self.ingest_gate.wait_since(seen, || {
+    /// `seen`, the gate generation observed while holding the partition lock,
+    /// or returns `Stopped` on shutdown.
+    fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
+        self.ingest_gate.wait_since(seen, &self.closing, || {
             #[cfg(test)]
             self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
         });
+        self.check_writing()
     }
 
     fn flush_synchronously_up_to(&self, max_epoch: u64) -> bool {
@@ -1316,11 +1338,17 @@ impl Core {
     }
 
     /// Waits until every cohort `<= target` is published and its tables dropped,
-    /// running synchronous flushes if the background flusher panicked.
-    pub(super) fn wait_for_cohort(&self, target: u64) {
-        while !self.cohorts.wait_released(target) {
-            while self.flush_synchronously_up_to(target) {}
+    /// running synchronous flushes if the background flusher panicked. Shutdown
+    /// cancels this writer's wait before publication.
+    pub(super) fn wait_for_cohort(&self, target: u64) -> Result<(), UpdateError> {
+        while !self
+            .cohorts
+            .wait_released_until(target, || self.is_closing())
+        {
+            self.check_writing()?;
+            while !self.is_closing() && self.flush_synchronously_up_to(target) {}
         }
+        self.check_writing()
     }
 
     /// Waits for any flush in progress and holds off others until the guard
@@ -1565,7 +1593,7 @@ impl Core {
             let has_active = parts.iter().any(|p| !p.active.is_empty());
             if has_active && !self.cohorts.has_room() {
                 drop(parts);
-                if !self.cohorts.wait_room(None) {
+                if !self.cohorts.wait_room(None, || false) {
                     return Err(self.cohorts.failure().expect("worker failed"));
                 }
                 continue;

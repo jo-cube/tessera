@@ -543,8 +543,16 @@ or sequence order disagree as `ErrorKind::Corruption`.
 - **Batches and shutdown.** Single-partition batches use the partition's write
   queue; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
-  operations check openness without bouncing one line while `Engine::close`
-  acquires all stripes exclusively to drain in-flight calls. The directory
+  operations check openness without bouncing one line. Before draining those
+  stripes exclusively, `Engine::close` sets the core's closing latch, closes
+  every write queue and notifies the ledger, ingest gate and cohort waits.
+  Admission and writer waits check that one latch, including ingestion's wait
+  for earlier cohorts to release. Each notification pairs with the wait's
+  mutex or registered ledger predicate so a writer cannot miss shutdown while
+  parking. An applying group finishes its current writes; any remaining
+  requests that need admission after a wait are refused before taking sequences.
+  The fully closed state is committed only after the stripes drain, so an
+  admitted checkpoint finishes before shutdown joins the workers. The directory
   lock is explicitly unlocked when its owning engine releases it, even if a
   forked child still holds the same open file description before executing.
 

@@ -715,7 +715,7 @@ impl Core {
                 Submit::Closed => return Err(UpdateError::Stopped),
                 Submit::Lead => match self.apply_group(p, op, can_group, false) {
                     Outcome::Done(result) => return result,
-                    Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate),
+                    Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                 },
                 Submit::Wait(waiter) => {
                     #[cfg(test)]
@@ -727,10 +727,10 @@ impl Core {
                     }
                     match waiter.wait() {
                         Reply::Done(result) => return result,
-                        Reply::Held { gate } => self.wait_for_ingest_gate_since(gate),
+                        Reply::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                         Reply::Lead => match self.apply_group(p, op, can_group, true) {
                             Outcome::Done(result) => return result,
-                            Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate),
+                            Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                         },
                         Reply::Waiting => unreachable!("waiter returned Waiting"),
                     }
@@ -1563,64 +1563,40 @@ mod tests {
 
     #[test]
     fn close_wakes_waiting_followers_with_stopped() {
-        // Queue-level close wakes queued writers with Stopped.
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
+        ks.put(b"acknowledged", b"before").unwrap();
         let (entered_rx, release_tx) = pause_before_drain(&engine.core);
-
-        let (leader_res, follower_res) = std::thread::scope(|scope| {
-            let (core, ks) = (&engine.core, &ks);
-            let leader = scope.spawn(move || {
-                core.update(0, ks.id(), &ks.shared_live(), b"l", Value::Bytes(b"v"))
-            });
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-            let mut followers = Vec::new();
-            for i in 0..4usize {
-                let key = format!("f{i}");
-                followers.push(scope.spawn(move || {
-                    core.update(
-                        0,
-                        ks.id(),
-                        &ks.shared_live(),
-                        key.as_bytes(),
-                        Value::Bytes(b"v"),
-                    )
-                }));
-                wait_for_queued(core, i + 1);
+        let (applied_tx, applied_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let finish_rx = Mutex::new(finish_rx);
+        let once = AtomicBool::new(false);
+        *engine.core.before_queue_handoff.lock().unwrap() = Some(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                applied_tx.send(()).unwrap();
+                finish_rx.lock().unwrap().recv().unwrap();
             }
-
-            core.partition().write_queue.close();
-            let follower_res: Vec<_> = followers.into_iter().map(|h| h.join().unwrap()).collect();
-
-            release_tx.send(()).unwrap();
-            (leader.join().unwrap(), follower_res)
-        });
-
-        for result in follower_res {
-            assert_eq!(result, Err(UpdateError::Stopped));
-        }
-        assert!(leader_res.is_ok() || leader_res == Err(UpdateError::Stopped));
-        engine.close().unwrap();
-
-        // Concurrent Engine::close during an active group waits for the
-        // in-flight group to finish, closes cleanly and rejects new writes.
-        let engine = Engine::in_memory(manual()).unwrap();
-        let ks = engine.ks();
-        let (entered_rx, release_tx) = pause_before_drain(&engine.core);
+        }));
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"l0", b"applying");
+        batch.put(&ks, b"l1", b"applying");
         let (closing_tx, closing_rx) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let leader = scope.spawn(|| ks.put(b"l", b"payload"));
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closed_before_drain = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| engine.write(&batch));
+            entered_rx.recv().unwrap();
+            let grouped = scope.spawn(|| ks.put(b"grouped", b"acknowledged"));
+            wait_for_queued(&engine.core, 1);
+            release_tx.send(()).unwrap();
+            applied_rx.recv().unwrap();
+            grouped.join().unwrap().unwrap();
 
             let mut followers = Vec::new();
             for i in 0..4usize {
                 let key = format!("f{i}");
                 let ks = &ks;
-                followers.push(scope.spawn(move || ks.put(key.as_bytes(), b"payload")));
+                followers.push(scope.spawn(move || ks.put(key.as_bytes(), b"waiting")));
                 wait_for_queued(&engine.core, i + 1);
             }
-
             let closer = engine.clone();
             let closer_handle = scope.spawn(move || {
                 closer.close_with(|stripe| {
@@ -1629,23 +1605,34 @@ mod tests {
                     }
                 })
             });
-            closing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-            release_tx.send(()).unwrap();
+            closing_rx.recv().unwrap();
+            let closed = engine.core.partition().write_queue.phase() == Phase::Closed;
+            finish_tx.send(()).unwrap();
             leader.join().unwrap().unwrap();
             for follower in followers {
-                follower.join().unwrap().unwrap();
+                assert_eq!(
+                    follower.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::Stopped
+                );
             }
             closer_handle.join().unwrap().unwrap();
+            closed
         });
-        assert_eq!(
-            engine.core.resources.write_groups.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            engine.core.resources.grouped_writes.load(Ordering::Relaxed),
-            5
-        );
+        assert!(closed_before_drain);
+        assert_eq!(engine.core.current_seq(), 4);
+        let snapshot = engine.snapshot();
+        let mut reader = snapshot.reader();
+        for (key, value) in [
+            (&b"acknowledged"[..], &b"before"[..]),
+            (b"l0", b"applying"),
+            (b"l1", b"applying"),
+            (b"grouped", b"acknowledged"),
+        ] {
+            assert_eq!(reader.get(&ks, key).unwrap(), Some(value));
+        }
+        for i in 0..4 {
+            assert_eq!(reader.get(&ks, format!("f{i}").as_bytes()).unwrap(), None);
+        }
         assert_eq!(
             ks.put(b"after", b"payload").unwrap_err().kind(),
             ErrorKind::Stopped

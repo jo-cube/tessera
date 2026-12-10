@@ -320,6 +320,7 @@ impl Core {
     /// memory wait; the worker's is not.
     fn wait_for_memory(&self, writer: bool, ready: impl Fn(&Ledger) -> bool) {
         let ledger = self.chunks.ledger();
+        let ready = |ledger: &Ledger| self.is_closing() || ready(ledger);
         while !ready(ledger) {
             #[cfg(feature = "diagnostics")]
             let waiting =
@@ -328,7 +329,7 @@ impl Core {
             let waiting = || {
                 let _ = writer;
             };
-            ledger.wait(&ready, None, waiting);
+            ledger.wait(ready, None, waiting);
         }
     }
 
@@ -383,6 +384,7 @@ impl Core {
     ) -> Result<PartWriteGuard<'s>, UpdateError> {
         let mut ceiling = None;
         loop {
+            self.check_writing()?;
             let hold = if self.level0_full() {
                 Some(Hold::Stop)
             } else {
@@ -390,8 +392,7 @@ impl Core {
             };
             if let Some(hold) = hold {
                 drop(part);
-                self.wait_for_progress(hold)
-                    .map_err(UpdateError::Compaction)?;
+                self.wait_for_progress(hold)?;
             } else if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling) {
                 drop(part);
                 ceiling = Some(self.admit_unlocked(kind)?);
@@ -463,12 +464,14 @@ impl Core {
     /// relief; without a running worker the writer runs it itself. It is
     /// refused only when relief finds nothing more to free.
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
+        self.check_writing()?;
         let Some(limit) = self.memory_limit else {
             return Ok(usize::MAX);
         };
         let ledger = self.chunks.ledger();
         let (writer_ceiling, delete_reserve) = ledger.writer_limits();
         loop {
+            self.check_writing()?;
             let (used, reserve_eligible) = {
                 let parts = self.read_all_partitions();
                 let eligible = kind.is_delete() && self.delete_keyspaces_have_data(kind, &parts);
@@ -502,6 +505,7 @@ impl Core {
                 }
                 _ => self.relieve(reserve_eligible, None),
             };
+            self.check_writing()?;
             let used = ledger.totals().used();
             match relief {
                 _ if used < ceiling => return Ok(ceiling),
@@ -528,7 +532,7 @@ impl Core {
         let ledger = self.chunks.ledger();
         let (writer_ceiling, _) = ledger.writer_limits();
         let room = |ledger: &Ledger| ledger.totals().used() < writer_ceiling;
-        let stopping = || worker.is_some_and(Signal::stop_requested);
+        let stopping = || self.is_closing() || worker.is_some_and(Signal::stop_requested);
         // A frozen or unreleased cohort, and flushes, compactions, dictionary
         // training and ingestions with their output, free writer memory when
         // they end; a cohort left by a failed flusher does not.

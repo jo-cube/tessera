@@ -128,7 +128,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.core.close_queues();
+        self.core.stop_writers();
         let _ = self.stop_workers();
         self.pool.clear();
         let caches = self
@@ -516,8 +516,8 @@ impl Engine {
         self.shared.dir.as_deref()
     }
 
-    /// Closes the engine: waits for operations in progress, stops both
-    /// workers and releases the directory lock. Writes, latest-state reads,
+    /// Closes the engine: cancels waiting writers, drains operations in progress,
+    /// stops both workers and releases the directory lock. Writes, latest-state reads,
     /// keyspace changes and checkpoints through other handles then fail with
     /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
     /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
@@ -533,6 +533,7 @@ impl Engine {
     }
 
     pub(super) fn close_with(self, mut on_stripe: impl FnMut(usize)) -> Result<()> {
+        self.core.stop_writers();
         let first = {
             let mut guards = std::array::from_fn::<_, OPEN_STRIPES, _>(|i| {
                 on_stripe(i);
@@ -553,7 +554,6 @@ impl Engine {
                 false
             }
         };
-        self.core.close_queues();
         let stopped = self.shared.stop_workers();
         drop(
             self.shared

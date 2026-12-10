@@ -425,8 +425,11 @@ and snapshot gets. Multi-gets and scans do not use it.
   flush slices and compaction pieces on a pool of `background_threads` builder
   threads. `Engine::close` or dropping the last `Engine` and `Keyspace` handle
   joins both workers, then the pool, and releases `LOCK` without writing to
-  disk. After `close`, writes, latest-state reads (including every
-  step of a scan), keyspace changes and checkpoints fail with `Stopped`.
+  disk. Closing wakes waiting writers with `Stopped` without waiting for
+  background progress; a refused write takes no sequence number and leaves no
+  partial batch. Writes already applying finish. After `close`, writes,
+  latest-state reads (including every step of a scan), keyspace changes and
+  checkpoints fail with `Stopped`.
   `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
   `keyspaces` and `metadata` keep answering with the state at close.
 

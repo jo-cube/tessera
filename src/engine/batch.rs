@@ -390,6 +390,7 @@ impl Core {
         // touches.
         let mut ceiling = None;
         loop {
+            self.check_writing()?;
             let mut guards = self.write_partitions(&parts);
             let hold = if self.level0_full() {
                 Some(Hold::Stop)
@@ -401,8 +402,7 @@ impl Core {
             };
             if let Some(hold) = hold {
                 drop(guards);
-                self.wait_for_progress(hold)
-                    .map_err(UpdateError::Compaction)?;
+                self.wait_for_progress(hold)?;
                 continue;
             }
             if !self.memory_admits(&guards, kind, ceiling) {
@@ -417,7 +417,7 @@ impl Core {
                     guards[idx].gated(keyspace, key)
                 })
             {
-                self.wait_for_ingest_gate(guards);
+                self.wait_for_ingest_gate(guards)?;
                 continue;
             }
             batch.check_live()?;
