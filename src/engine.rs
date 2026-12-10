@@ -23,7 +23,6 @@ mod batch;
 mod builders;
 mod checkpoint;
 mod cohorts;
-mod combiner;
 mod compaction;
 #[cfg(feature = "diagnostics")]
 #[doc(hidden)]
@@ -43,6 +42,7 @@ mod live;
 mod multi;
 mod options;
 mod pacing;
+mod write_queue;
 use pacing::Hold;
 mod pages;
 mod pieces;
@@ -127,7 +127,7 @@ use std::sync::{
 use crate::block::{Record, Value, Version};
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{
-    FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, TableError, flush_merged,
+    FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, flush_merged,
 };
 use crate::run::{
     BlockCache, Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE,
@@ -348,7 +348,7 @@ struct Partition {
     /// and a reader passes through it only while a writer is waiting.
     gate: Mutex<()>,
     waiting_writers: AtomicUsize,
-    combiner: combiner::WriteCombiner,
+    write_queue: write_queue::WriteQueue,
 }
 
 impl Partition {
@@ -364,7 +364,7 @@ impl Partition {
             }),
             gate: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
-            combiner: combiner::WriteCombiner::default(),
+            write_queue: write_queue::WriteQueue::default(),
         }
     }
 
@@ -610,7 +610,7 @@ struct Core {
     #[cfg(test)]
     before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
-    /// Per-partition memtable state, lock, writer-priority gate and combiner.
+    /// Per-partition memtable state, lock, writer-priority gate and write queue.
     partitions: Box<[Partition]>,
     /// Written by every write.
     writes: WriteCounters,
@@ -712,7 +712,13 @@ struct Core {
     #[cfg(test)]
     after_ingest_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
-    before_combine: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    before_queue_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    before_queue_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_queue_enqueue: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    before_queue_handoff: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Runs when a writer over its ceiling has sampled usage.
     #[cfg(test)]
     after_admit_sample: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -903,7 +909,13 @@ impl Core {
             #[cfg(test)]
             after_ingest_drain: Mutex::new(None),
             #[cfg(test)]
-            before_combine: Mutex::new(None),
+            before_queue_drain: Mutex::new(None),
+            #[cfg(test)]
+            before_queue_apply: Mutex::new(None),
+            #[cfg(test)]
+            after_queue_enqueue: Mutex::new(None),
+            #[cfg(test)]
+            before_queue_handoff: Mutex::new(None),
             #[cfg(test)]
             after_admit_sample: Mutex::new(None),
             #[cfg(test)]
@@ -1027,9 +1039,9 @@ impl Core {
         total
     }
 
-    fn close_combiners(&self) {
+    fn close_queues(&self) {
         for partition in &self.partitions {
-            partition.combiner.close();
+            partition.write_queue.close();
         }
     }
 
@@ -1191,7 +1203,7 @@ impl Core {
         value: Value<'_>,
     ) -> Result<u64, UpdateError> {
         self.validate_record(KeyPrefix::new(keyspace), key, value)?;
-        self.combine_single(p, keyspace, live, key, value)
+        self.write_single(p, keyspace, live, key, value)
     }
 
     fn delete_reserve_for(memtable_size: usize, limit: usize) -> usize {
@@ -1210,61 +1222,6 @@ impl Core {
             delete_reserve,
             free_reserve(self.memory_limit),
         );
-    }
-
-    fn update_direct(
-        &self,
-        p: usize,
-        keyspace: u32,
-        live: &AtomicBool,
-        key: &[u8],
-        value: Value<'_>,
-    ) -> Result<u64, UpdateError> {
-        let part = self.admit_at(
-            self.write_partition_at(p),
-            p,
-            resources::WriteKind::for_single(keyspace, value),
-        )?;
-        self.apply_single(p, part, keyspace, live, key, value).0
-    }
-
-    /// Writes one update under `part`, a lock `admit_at` returned, admitting
-    /// again after any rotation.
-    fn apply_single<'s>(
-        &'s self,
-        p: usize,
-        mut part: PartWriteGuard<'s>,
-        keyspace: u32,
-        live: &AtomicBool,
-        key: &[u8],
-        value: Value<'_>,
-    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        let prefix = KeyPrefix::new(keyspace);
-        loop {
-            if !live.load(Ordering::Acquire) {
-                return (Err(UpdateError::KeyspaceDropped), Some(part));
-            }
-            if part.gated(keyspace, key) {
-                self.wait_for_ingest_gate(part);
-            } else {
-                match self.write(p, &mut part, keyspace, prefix.key(key), value) {
-                    Ok(seq) => return (Ok(seq), Some(part)),
-                    Err((need, force, timing)) => {
-                        let seen = self.cohorts.current_epoch();
-                        drop(part);
-                        self.rotate_all(Some(seen), need, force, timing);
-                    }
-                }
-            }
-            match self.admit_at(
-                self.write_partition_at(p),
-                p,
-                resources::WriteKind::for_single(keyspace, value),
-            ) {
-                Ok(next) => part = next,
-                Err(error) => return (Err(error), None),
-            }
-        }
     }
 
     /// Freezes every non-empty active table together as one cohort, respecting
@@ -1337,6 +1294,15 @@ impl Core {
         self.ingest_gate.wait(gate);
     }
 
+    /// Waits until an ingest opens its gate or a keyspace is dropped after
+    /// `seen`, the gate generation observed while holding the partition lock.
+    fn wait_for_ingest_gate_since(&self, seen: u64) {
+        self.ingest_gate.wait_since(seen, || {
+            #[cfg(test)]
+            self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
     fn flush_synchronously_up_to(&self, max_epoch: u64) -> bool {
         let serial = self.serialize_flush();
         let Some(claim) = self.cohorts.claim(max_epoch, false) else {
@@ -1380,42 +1346,6 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         })
-    }
-
-    /// Applies a validated RAM-only write to partition `p`'s active table,
-    /// returning whether the active cohort must rotate first.
-    fn write(
-        &self,
-        p: usize,
-        part: &mut PartState,
-        keyspace: u32,
-        key: Key<'_>,
-        value: Value<'_>,
-    ) -> Result<u64, (usize, bool, bool)> {
-        let val_len = match value {
-            Value::Bytes(bytes) => bytes.len(),
-            Value::Tombstone => 0,
-        };
-        let need = key.prefix.len() + key.key.len() + val_len + ENTRY_OVERHEAD;
-        let local_charged = part.active.memory().charged;
-        let est = self.est_active_charged(part);
-        if est > local_charged && est.saturating_add(need) > self.memtable_budget {
-            return Err((need, false, part.active.has_shared_storage()));
-        }
-        let seq = match part.active.write_with(key, value, || self.alloc_seqs(1)) {
-            Ok(seq) => seq,
-            Err(TableError::BudgetExceeded { .. }) => {
-                return Err((0, true, part.active.has_shared_storage()));
-            }
-            Err(error) => unreachable!("validated record rejected by memtable: {error:?}"),
-        };
-        part.accept(keyspace, key.key, value);
-        part.last_seq = seq;
-        let after = self.note_active_charged(part);
-        self.chunks.ingested_in(p, key.key.len() + val_len);
-        shared_writes::note(Scope::Partition, 1);
-        self.crossed_quiet_tail(est, after);
-        Ok(seq)
     }
 
     /// Freezes every non-empty partition together into one cohort and enqueues

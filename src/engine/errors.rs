@@ -75,8 +75,8 @@ pub(crate) enum UpdateError {
     Keyspaces,
     /// The engine closed while the write waited to execute.
     Stopped,
-    /// The write-group leader panicked before completing this request.
-    LeaderPanicked,
+    /// The write-queue applier panicked before completing this request.
+    ApplierPanicked,
     /// The writer's own compaction of a full level 0 or under memory
     /// pressure, after the background worker failed or stopped, failed too.
     Compaction(CompactionError),
@@ -99,7 +99,7 @@ impl fmt::Display for UpdateError {
                 keyspaces::MAX_KEYSPACES
             ),
             Self::Stopped => f.write_str("the engine was closed"),
-            Self::LeaderPanicked => f.write_str("a write group leader panicked"),
+            Self::ApplierPanicked => f.write_str("a write-queue applier panicked"),
             Self::Compaction(error) => write!(f, "level-0 compaction failed: {error}"),
         }
     }

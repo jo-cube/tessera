@@ -486,12 +486,12 @@ pub struct Maintenance {
     /// Nanoseconds shared acquisitions spent from entry until they held the
     /// state lock, the writer-priority gate included.
     pub read_lock_wait_ns: u64,
-    /// Write groups executed through the combiner.
+    /// Write groups executed through a partition's write queue.
     pub write_groups: u64,
-    /// Write requests applied through the combiner (leaders and followers).
+    /// Write requests applied through a partition's write queue.
     pub grouped_writes: u64,
     /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
-    pub write_group_sizes: [u64; super::combiner::GROUP_SIZE_BUCKETS],
+    pub write_group_sizes: [u64; super::write_queue::GROUP_SIZE_BUCKETS],
     /// Output bytes published by timing- or pressure-driven compactions.
     pub forced_compaction_bytes: u64,
     /// Output bytes published by the tail cascades of complete passes.

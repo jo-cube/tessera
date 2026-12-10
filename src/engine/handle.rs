@@ -128,7 +128,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.core.close_combiners();
+        self.core.close_queues();
         let _ = self.stop_workers();
         self.pool.clear();
         let caches = self
@@ -549,7 +549,7 @@ impl Engine {
                 false
             }
         };
-        self.core.close_combiners();
+        self.core.close_queues();
         let stopped = self.shared.stop_workers();
         drop(
             self.shared

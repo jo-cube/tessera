@@ -14,21 +14,39 @@ use std::sync::Condvar;
 /// Condition variable waking writers held at an ingest key gate when the gate
 /// opens or a keyspace is dropped.
 #[repr(align(128))]
-pub(super) struct GateSignal(Mutex<()>, Condvar);
+pub(super) struct GateSignal(Mutex<u64>, Condvar);
 
 impl GateSignal {
     pub(super) fn new() -> Self {
-        Self(Mutex::new(()), Condvar::new())
+        Self(Mutex::new(0), Condvar::new())
     }
-    pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, u64> {
         super::shared_writes::note(super::Scope::Global, 1);
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub(super) fn wait(&self, guard: MutexGuard<'_, ()>) {
+    pub(super) fn generation(&self) -> u64 {
+        *self.lock()
+    }
+    pub(super) fn wait(&self, guard: MutexGuard<'_, u64>) {
         drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
     }
+    pub(super) fn wait_since(&self, seen: u64, on_wait: impl FnOnce()) {
+        let mut generation = self.lock();
+        let mut on_wait = Some(on_wait);
+        while *generation == seen {
+            if let Some(f) = on_wait.take() {
+                f();
+            }
+            generation = self
+                .1
+                .wait(generation)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
     pub(super) fn notify(&self) {
-        drop(self.lock());
+        let mut generation = self.lock();
+        *generation = generation.wrapping_add(1);
+        drop(generation);
         self.1.notify_all();
     }
 }

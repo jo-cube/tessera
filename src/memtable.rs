@@ -850,17 +850,6 @@ impl Memtable {
         self.0.write(key, seq, value)
     }
 
-    /// As [`write`](Self::write), allocating the sequence only after room is
-    /// confirmed so a budget refusal consumes no sequence number.
-    pub(crate) fn write_with(
-        &mut self,
-        key: Key<'_>,
-        value: Value<'_>,
-        alloc_seq: impl FnOnce() -> u64,
-    ) -> Result<u64, TableError> {
-        self.0.write_with(key, value, None, alloc_seq)
-    }
-
     /// Returns the latest update of `key`, which may be a tombstone, or `None`
     /// if the table holds nothing for it.
     #[cfg(test)]

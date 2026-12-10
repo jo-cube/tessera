@@ -298,23 +298,9 @@ impl Core {
         let p = usize::from(batch.first_partition.unwrap());
         if batch.len() == 1 {
             let (keyspace, key, value) = batch.records().next().unwrap();
-            return self.combine_single(p, keyspace, &batch.live[0].1, key, value);
+            return self.write_single(p, keyspace, &batch.live[0].1, key, value);
         }
-        self.combine_batch(p, batch, charge)
-    }
-
-    pub(super) fn write_batch_direct(
-        &self,
-        p: usize,
-        batch: &WriteBatch,
-        charge: usize,
-    ) -> Result<u64, UpdateError> {
-        let part = self.admit_at(
-            self.write_partition_at(p),
-            p,
-            resources::WriteKind::for_batch(batch),
-        )?;
-        self.apply_batch(p, part, batch, charge).0
+        self.write_batch_single_partition(p, batch, charge)
     }
 
     /// The memtable charge of the operations of `batch` (those of partition
@@ -322,7 +308,7 @@ impl Core {
     /// While a view shares the table, an upper bound that descends no tree;
     /// only when it exceeds `room`, the sum of each operation's exact charge
     /// in the current tree, which bounds the batch's charge as well.
-    fn batch_needed_for(
+    pub(super) fn batch_needed_for(
         part: &mut PartState,
         batch: &WriteBatch,
         filter: Option<usize>,
@@ -352,57 +338,6 @@ impl Core {
                     (ops.saturating_add(op_c), copy.max(chunk))
                 });
         ops.saturating_add(copy)
-    }
-
-    /// Writes `batch` under `part`, a lock `admit_at` returned, admitting
-    /// again after any rotation.
-    pub(super) fn apply_batch<'s>(
-        &'s self,
-        p: usize,
-        mut part: PartWriteGuard<'s>,
-        batch: &WriteBatch,
-        charge: usize,
-    ) -> (Result<u64, UpdateError>, Option<PartWriteGuard<'s>>) {
-        loop {
-            if let Err(error) = batch.check_live() {
-                return (Err(error), Some(part));
-            }
-            if part.gated_batch(batch) {
-                self.wait_for_ingest_gate(part);
-            } else {
-                let memory = part.active.memory();
-                let est = self.est_active_charged(&part);
-                let local_room = memory.budget.saturating_sub(memory.charged);
-                let global_room = if est <= memory.charged {
-                    usize::MAX
-                } else {
-                    self.memtable_budget.saturating_sub(est)
-                };
-                let room = local_room.min(global_room);
-                let needed = Self::batch_needed_for(&mut part, batch, None, charge, room);
-                let local_fits = needed <= local_room;
-                let global_fits = needed <= global_room;
-                if local_fits && global_fits {
-                    let start = self.alloc_seqs(batch.len() as u64);
-                    let end = self.write_batch_into(p, &mut part, batch, start);
-                    let after = self.note_active_charged(&mut part);
-                    self.crossed_quiet_tail(est, after);
-                    return (Ok(end), Some(part));
-                }
-                let seen = self.cohorts.current_epoch();
-                let timing = part.active.has_shared_storage();
-                drop(part);
-                self.rotate_all(Some(seen), needed, !local_fits, timing);
-            }
-            match self.admit_at(
-                self.write_partition_at(p),
-                p,
-                resources::WriteKind::for_batch(batch),
-            ) {
-                Ok(next) => part = next,
-                Err(error) => return (Err(error), None),
-            }
-        }
     }
 
     /// Writes `batch` into `part` with pre-allocated sequences `[start, start + batch.len())`.

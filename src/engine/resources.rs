@@ -23,6 +23,8 @@ pub(super) enum WriteKind<'a> {
     DeleteOne(u32),
     /// Delete-only batch: may use `D` if every referenced keyspace holds data.
     DeleteBatch(&'a WriteBatch),
+    /// Multiple delete-only requests grouped together.
+    DeleteKeyspaces(&'a [u32]),
 }
 
 impl<'a> WriteKind<'a> {
@@ -87,7 +89,7 @@ pub(super) struct Progress {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) grouped_writes: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) write_group_sizes: [std::sync::atomic::AtomicU64; combiner::GROUP_SIZE_BUCKETS],
+    pub(super) write_group_sizes: [std::sync::atomic::AtomicU64; write_queue::GROUP_SIZE_BUCKETS],
     #[cfg(feature = "diagnostics")]
     pub(super) output_limit: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -145,7 +147,8 @@ impl Progress {
         self.write_groups.fetch_add(1, Ordering::Relaxed);
         self.grouped_writes
             .fetch_add(size as u64, Ordering::Relaxed);
-        self.write_group_sizes[combiner::group_size_bucket(size)].fetch_add(1, Ordering::Relaxed);
+        self.write_group_sizes[write_queue::group_size_bucket(size)]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one state-lock acquisition and the time from `start` until it
@@ -362,6 +365,7 @@ impl Core {
             WriteKind::Put => false,
             WriteKind::DeleteOne(ks) => check_all(Box::new(std::iter::once(ks))),
             WriteKind::DeleteBatch(batch) => check_all(Box::new(batch.keyspace_ids())),
+            WriteKind::DeleteKeyspaces(ids) => check_all(Box::new(ids.iter().copied())),
         }
     }
 

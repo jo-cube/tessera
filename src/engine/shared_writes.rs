@@ -10,7 +10,7 @@
 pub(crate) enum Scope {
     /// An engine-wide atomic, lock word or reference count.
     Global,
-    /// One partition's lock, gate, combiner or charge mirror.
+    /// One partition's lock, gate, write queue or charge mirror.
     Partition,
     /// One of several stripes or shards, chosen by thread or key.
     Striped,
@@ -41,7 +41,7 @@ pub(crate) fn note(scope: Scope, count: u64) {
 pub struct SharedWrites {
     /// To engine-wide atomics, lock words and reference counts.
     pub global: u64,
-    /// To one partition's lock, gate, combiner or charge mirror.
+    /// To one partition's lock, gate, write queue or charge mirror.
     pub partition: u64,
     /// To one of several stripes or shards.
     pub striped: u64,
