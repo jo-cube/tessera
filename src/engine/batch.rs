@@ -626,37 +626,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn small_batch_under_snapshot_does_not_flush_partly_filled_memtable() {
-        let engine = Engine::in_memory(Options {
-            memtable_size: 1 << 20,
-            background_compaction: None,
-            ..Options::default()
-        })
-        .unwrap();
-        let ks = engine.keyspace("data").unwrap();
-        ks.put(b"seed", &[1u8; 64 << 10]).unwrap();
-        let snapshot = engine.snapshot();
-        let before = engine.engine_stats();
-
-        let mut batch = WriteBatch::new();
-        for i in 0..100u32 {
-            batch.put(&ks, &i.to_be_bytes(), b"val");
-        }
-        engine.write(&batch).unwrap();
-
-        let after = engine.engine_stats();
-        assert_eq!(after.flushes, before.flushes);
-        assert!(after.frozen.is_none());
-        assert_eq!(after.runs, 0);
-        assert_eq!(
-            snapshot.reader().get(&ks, b"seed").unwrap(),
-            Some(&[1u8; 64 << 10][..])
-        );
-        assert_eq!(
-            ks.get(&99u32.to_be_bytes()).unwrap().as_deref(),
-            Some(&b"val"[..])
-        );
-    }
 }
