@@ -24,7 +24,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just build` | release build of the library |
 | `just package` | `cargo package --locked` + `scripts/release.py check-package` |
 | `just msrv` | `cargo check` and Clippy on all targets with Rust 1.89 |
-| `just scripts-test` | unit tests for `scripts/release.py` |
+| `just scripts-test` | unit tests for `scripts/release.py` and `tools/bench/ab.py` |
 | `just all` | `fmt`, `clippy`, `test`, `doc`, `examples`, `long`, `package`, `scripts-test` |
 | `just validate [STEP]` | `scripts/validate.sh STEP` |
 | `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |

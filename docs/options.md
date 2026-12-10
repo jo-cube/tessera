@@ -25,18 +25,13 @@ The most memory Tessera charges, in bytes, across all keyspaces; not a cap on
 process RSS. Minimum is 2 MiB so the active memtable can fill at least one
 1 MiB pool chunk.
 
-- Covers memtables, live and retained runs, directory pages, dictionaries,
-  record- and block-cache entries, free and unused pool chunks, build output
-  and workspace, and [idle reader buffers](../ARCHITECTURE.md#reads-and-caches).
-  See [Memory and admission](guide.md#memory-and-admission) for accounting details.
-- Is split into shares for background build workspace, a delete reserve, free
-  pool chunks (`min(32 MiB, memory_limit / 32)`, so writers stop up to that
-  much earlier) and writers. Below the writer ceiling, writers proceed without
-  waiting on memory; at or above it, they shed cache, flush and request
-  reclaim, failing with `ErrorKind::MemoryLimit` only when nothing can be
+- Governs writer admission across memtables, runs, dictionaries, caches,
+  builds, directory pages and reader buffers. Below the writer ceiling, writers
+  proceed without waiting; at or above it, admission sheds caches, flushes and
+  reclaims, failing with `ErrorKind::MemoryLimit` only when nothing can be
   reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
-  shares, states, dictionary training and how far charged memory can exceed
-  `memory_limit`.
+  charged accounts, shares, states, dictionary training and how far charged
+  memory can exceed `memory_limit`.
 - Also caps `record_cache_size` and `block_cache_size` each at
   `memory_limit / 16`, caps the [partition count](#partition-count) at one
   per 8 MiB, caps the build workspace
@@ -47,7 +42,7 @@ process RSS. Minimum is 2 MiB so the active memtable can fill at least one
 
 Combined memtable charge across all partitions before the active cohort rotates
 for flushing (up to three cohorts in memory: one active, two frozen). It also
-caps a single record's charge (`key + value + 80 B + 1..=5 B` keyspace prefix),
+caps a [single record's charge](guide.md#limits),
 sets the sorted bulk-ingest threshold (`memtable_size / 2`), scales each
 level-0 flush size and caps the [partition count](#partition-count) at one per
 2 MiB.
@@ -132,15 +127,12 @@ enable it, how entries invalidate and how charges are estimated.
 
 ### `block_cache_size`
 
-Capacity in bytes of a cache of decompressed blocks shared by every reader
-thread (default `0`, off). A point get that misses its thread's last two
-decoded blocks looks here before decompressing; a block enters on its second
-request. Entries are raw blocks, up to 64 × `block_size` each. Capped at
-`memory_limit / 16` when `memory_limit` is set, separately from
+Capacity in bytes of the shared decompressed-block cache (default `0`, off).
+Capped at `memory_limit / 16` when `memory_limit` is set, separately from
 `record_cache_size`, charged to `Stats::memory_used`, and admits blocks only
-below the [writer ceiling](guide.md#memory-and-admission). Pays when many
-threads read keys stored near each other; for scattered hot keys the record
-cache is denser. See [Caches](guide.md#caches).
+below the [writer ceiling](guide.md#memory-and-admission). See
+[Caches](guide.md#caches) for admission rules, memory overhead and when to
+enable it.
 
 ### `partition_key`
 

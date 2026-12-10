@@ -121,9 +121,10 @@ large write ─▶ private runs ────────────────
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
   source bytes against the byte bound. The
-  build workspace bound is 64 MiB per configured builder, capped at one eighth
-  of `memory_limit` when set, and held by the engine's one build ledger, which
-  every flush, compaction, ingest and training build charges. A flush sizes
+  build workspace bound (`B`) is 64 MiB per configured builder, capped at one
+  eighth of `memory_limit` when set. Every flush, compaction, ingest and
+  training build charges `Account::BuildWorkspace` in the engine's one build
+  ledger, while only flushes and compaction pieces count toward `B`. A flush sizes
   its builders by the bound alone; compaction pieces are admitted against
   everything charged (below). A single builder still receives the workspace
   its input requires when that exceeds the bound. When ordinary work is idle and either level 0 is non-empty or active
@@ -158,12 +159,10 @@ allowance and reader buffer registrations are shared.
   `LEB128(id) ++ key`, compared as composite `(prefix, key)` without allocation.
   Because LEB128 is prefix-free, keyspaces occupy disjoint ordered ranges and a
   cross-keyspace `WriteBatch` commits atomically in one sequence range.
-  One engine-wide `Options::partition_key` routes every keyspace's keys: it
-  hashes only the extracted slice (or the whole key when the rule finds none),
-  so matching entities co-locate across keyspaces. It is an open-time option:
-  runs hold no partitions, so a reopen may choose another rule. Only run
-  partition filters (below) depend on it, and each records the rule that
-  built it.
+  One engine-wide [`Options::partition_key`](docs/options.md#partition_key)
+  routes every keyspace's keys by hashing only the extracted slice, so matching
+  entities co-locate across keyspaces. Runs hold no partitions; only run
+  partition filters (below) depend on the rule.
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
@@ -246,7 +245,7 @@ from sorted records with bounded raw buffering.
   Safe owned Zstd constructors retain internal content copies. Raw-literal
   encoding uses a private prepared compression context; normal encoding and
   all decoding share the immutable prepared tables. Training reserves
-  `10 * sample_limit + largest_block + 2 MiB` workspace and is skipped when
+  `2 * sample + largest_block + 13 MiB` workspace and is skipped when
   this does not fit the admission budget; a refused admission leaves the
   current observation window open rather than consuming it.
 - **Frames, index and filters.** A frame carries an 8-byte header: two
@@ -542,13 +541,12 @@ or sequence order disagree as `ErrorKind::Corruption`.
 
 ## Design decisions
 
-- **Partitioned memtables with cohort rotation.** One global write lock capped
-  multi-writer scaling; replacing the copy-on-write B+ tree with a lock-free
-  tree was invasive. Partitioning by `partition_key` with per-partition
-  combiners scales partition-local writers while cohort rotation keeps one
-  shared `memtable_size` budget and atomic multi-partition/cross-keyspace
-  batches.
-- **One engine-wide partition rule.** A rule per keyspace had to be fixed per
+- **Partitioned memtables with cohort rotation.** One global write lock caps
+  multi-writer scaling, and a lock-free B+ tree is invasive to maintain.
+  Partitioning by `partition_key` with per-partition combiners scales
+  partition-local writers while cohort rotation keeps one shared `memtable_size`
+  budget and atomic multi-partition/cross-keyspace batches.
+- **One engine-wide partition rule.** A rule per keyspace must be fixed per
   session and reopened in order, since nothing stores it. Partitions are
   shared by all keyspaces and runs hold none, so one open-time option routes
   every keyspace, a key it does not fit hashes whole rather than crowding one
@@ -563,8 +561,8 @@ or sequence order disagree as `ErrorKind::Corruption`.
   compaction use the same level. Raw literals remain an opt-in trade between
   stored size and decode work.
 - **Frame CRCs on decode; dictionaries trusted after build/validation.**
-  Per-decode dictionary CRCs added noticeable write/read CPU on bytes already
-  validated like run structure.
+  Per-decode dictionary CRCs add write and read CPU on bytes already validated
+  like run structure.
 - **Bounded buffering and non-bottom Bloom filters.** Raw prefixes are re-cut
   using real encoder observations; bottom-level key filters would cost the most
   RAM where lookups usually hit. Partition filters cost bits per partition key,

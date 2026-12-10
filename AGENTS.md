@@ -18,7 +18,7 @@ maps the repository and states the rules that apply to every change.
 - `src/block/`: prefix-compressed block encoder and reader.
 - `src/chunk.rs`: pooled 1 MiB chunk allocator and counters.
 - `tests/`: integration suites (`api`, `batch`, `checkpoint`, `compaction`,
-  `engine`, `keyspaces`, `process`, `snapshot`, plus `diagnostics`-gated
+  `engine`, `keyspaces`, `memory`, `process`, `snapshot`, plus `diagnostics`-gated
   `lookup_allocations`, `retention`, `ledger` and `workspace`). Most engine
   unit suites live in `src/engine/*_tests.rs`.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,

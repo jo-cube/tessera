@@ -30,9 +30,9 @@ part of the public API.
 
 ### Checkpoint format
 
-Tessera 0.4 writes **run format version 4**, **version 2** `MANIFEST`,
-**version 1** dictionary files and **version 1** `CURRENT` files (layout in
-[Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
+Accepted format versions are listed in
+[Checkpoints](../ARCHITECTURE.md#checkpoints), and the directory layout in
+[Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery).
 No cross-version checkpoint compatibility is promised before 1.0.
 
 - Patch releases read and write the exact format of their minor release.
@@ -72,8 +72,7 @@ Other Unix platforms are untested.
   disk tiering are out of scope.
 - Open snapshots and latest-state scans retain the runs and memtables they see
   until dropped, counting toward writer admission.
-- An engine holds at most 4096 live keyspaces and `2³² - 1` created over its
-  lifetime.
+- Keyspace counts are bounded; see [Limits](guide.md#limits).
 - A panicking background worker stops permanently and is reported by
   `Engine::close`.
 

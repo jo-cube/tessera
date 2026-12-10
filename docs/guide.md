@@ -117,14 +117,10 @@ engine.drop_keyspace("win-0")?;
 - **Partition-local batches:** set `partition_key` to the key group each
   batch writes, so concurrent writers lock different partitions instead of
   serializing across the partitions every batch touches.
-- **Option levers** (see [docs/options.md](options.md) and
-  [docs/performance.md](performance.md#tuning-trade-offs)):
-  - Raise `block_size` (for example, 2–4 KiB) for faster bulk loads and
-    smaller stored size, trading slower point reads and read-modify-write.
-  - Raise `memtable_size` to write fewer bytes per logical byte, trading higher
-    peak memory, slower loads and more stored space while undrained.
-  - Lower `level_ratio` or raise `background_threads` to absorb heavier update
-    rates; use `Compression::Uncompressed` if data does not compress.
+- **Option levers:** see [docs/options.md](options.md) and
+  [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
+  `memtable_size`, `level_ratio`, `background_threads` and `compression`
+  trade-offs.
 - **Level-0 peak:** heavy updates consume compaction credits before the
   [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
   pending frozen cohorts finishing their flush.
@@ -163,11 +159,10 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   there.** A scan reads one partition only when its prefix, or the shared
   prefix of its range bounds, contains a complete partition key; under the
   default every scan reads all partitions and, with a writer running, waits
-  behind the writer's batches on each of them. Measured with one writer and
-  small item scans, a scan on a whole-key-hashed keyspace waits behind the
-  writer longer than the scan itself takes, many times the cost of the same
-  scan routed with `Until(b'/')`, and takes nearly half of the writer's
-  throughput where the routed scan takes about a tenth. Such a scan also skips
+  behind the writer's batches on each of them. Routing by the entity prefix
+  (for example with `Until(b'/')`) avoids that cross-partition waiting, keeping
+  scan latency much lower and taking far less of a concurrent writer's
+  throughput. Such a scan also skips
   every run whose partition filter rules its partition key out, so scanning an
   absent or small entity decodes no block of runs that do not hold it.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
@@ -198,11 +193,15 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
   80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
   history), plus unused active credit bounded as described in
   [Memory accounting](../ARCHITECTURE.md#memory-accounting);
-- published runs with their filters, indexes and metadata (`Stats::stored_bytes`
-  plus held metadata);
+- published runs with their filters, indexes and metadata, plus live keyspace
+  dictionaries (`Stats::stored_bytes` covers compressed runs and live keyspace
+  dictionary bytes; prepared dictionary tables and retired dictionaries are
+  charged separately below);
 - immutable directory pages, counted once across shared versions until final drop;
-- retired runs and memtables kept alive by snapshots and scans
-  (`Stats::snapshot_bytes`);
+- retired runs and memtables (`Stats::snapshot_bytes`), including those held by
+  snapshots, scans, dropped keyspaces and transient publication cleanup
+  (excluding live-memtable pinned history and retired dictionaries, which are
+  charged in their own accounts);
 - the chunk pool's unused checked-out capacity;
 - real output bytes of in-flight flush, ingest and compaction builds, plus
   their admitted workspace upper bounds and, while a builder holds a block of
@@ -211,8 +210,8 @@ keyspaces, apart from the steps listed below; it is not a cap on process RSS.
 - record- and block-cache entries, if enabled;
 - retained Rust buffer capacity in idle reader slots, including point, scan and
   multi-get buffers;
-- shared dictionary bytes and prepared tables, including retired dictionaries
-  retained by snapshots, and in-flight training workspace.
+- prepared tables for live dictionaries, retired dictionaries held by
+  snapshots, and in-flight training workspace.
 
 **Admission shares and states:**
 
@@ -286,7 +285,13 @@ Charged memory can exceed `L` by:
   under a small `memory_limit` can exceed `L` by tens of MiB. Dictionary
   training is not counted here, so such a build can run beside an attempt;
   and below about 130 MiB, where `B` cannot hold the smallest attempt (about
-  16 MiB), an attempt starts only alone and can exceed `L` by the difference.
+  16 MiB), an attempt starts only alone and can exceed `L` by the difference;
+- bulk ingestion, whose build workspace and output are charged after initial
+  admission without waiting on `B`;
+- checkpoint recovery on `Engine::open`, which loads persisted runs,
+  dictionaries and unflushed memtables regardless of `L`;
+- newly adopted trained dictionaries (their content and prepared tables),
+  immutable directory pages and idle reader buffers.
 
 ### Waits
 
@@ -386,10 +391,10 @@ and snapshot gets. Multi-gets and scans do not use it.
   during frequent flushes and compactions. It holds whole raw blocks (up to
   64 × `block_size`, plus one oversized record), so for hot keys scattered
   with no locality it spends far more memory per hit than the record cache,
-  and can cost more than it saves. In cold uniform trials over working sets
-  tens of times larger than the cache, median latency ranged from about 3%
-  faster to 4% slower with it enabled, with no clear benefit or penalty.
-  Leave it off for that pattern unless your own measurements show a gain.
+  and can cost more than it saves. On cold uniform workloads over working sets
+  much larger than the cache, it shows no consistent benefit and can regress
+  latency; leave it off for that pattern unless your own measurements show a
+  gain.
   It does nothing for `Compression::Uncompressed`, whose values are read in
   place.
 - **Accounting:** each block charges its length plus `Arc` header rounded up
@@ -480,7 +485,7 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | Kind | Cause | Typical response |
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
-| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded; conflicting session `PartitionKey` | reject or fix the input |
+| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded | reject or fix the input |
 | `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
