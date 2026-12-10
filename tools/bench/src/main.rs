@@ -114,6 +114,14 @@ impl MemoryReference {
         live_keys: usize,
     ) {
         self.report(store, out, case, live);
+        let state = if matches!(store, Store::T(_, _))
+            && std::env::var_os("TESSERA_BENCH_QUIET_MS").is_some()
+        {
+            "drained_frozen"
+        } else {
+            "drained"
+        };
+        out.emit(case, "stored_bytes_state", state);
         store.emit_levels(case, || live_keys, out);
         let Store::T(engine, _) = store else {
             return;
@@ -145,6 +153,7 @@ impl MemoryReference {
             after.output_bytes - before.output_bytes,
         );
         out.emit(&phase, "stored_bytes", store.counters()[2]);
+        out.emit(&phase, "stored_bytes_state", "quiet_settled");
         out.emit(&phase, "peak_heap_bytes", peak_heap);
         out.emit(
             &phase,
