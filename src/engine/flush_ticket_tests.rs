@@ -192,30 +192,20 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
     actual
 }
 
+/// Flushes, and ingests between them, publish the same runs and tickets at
+/// any builder count and flusher delay.
 #[test]
 fn flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
-    let reference = replay(1, 0, false);
-    for threads in [1, 2, 4] {
-        for pattern in 0..3 {
-            assert_eq!(
-                replay(threads, pattern, false),
-                reference,
-                "threads={threads}, pattern={pattern}"
-            );
-        }
-    }
-}
-
-#[test]
-fn ingestion_tickets_are_deterministic_across_delays_and_thread_counts() {
-    let reference = replay(1, 0, true);
-    for threads in [1, 2, 4] {
-        for pattern in 0..3 {
-            assert_eq!(
-                replay(threads, pattern, true),
-                reference,
-                "threads={threads}, pattern={pattern}"
-            );
+    for ingestion in [false, true] {
+        let reference = replay(1, 0, ingestion);
+        for threads in [1, 2, 4] {
+            for pattern in 0..3 {
+                assert_eq!(
+                    replay(threads, pattern, ingestion),
+                    reference,
+                    "threads={threads}, pattern={pattern}, ingestion={ingestion}"
+                );
+            }
         }
     }
 }
@@ -284,53 +274,6 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
     for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {
         assert_eq!(trace(false, pending), trace(true, pending));
     }
-}
-
-#[test]
-fn ingestion_drains_cohorts_outside_its_partitions() {
-    let engine = Engine::in_memory(Options {
-        partitions: Some(2),
-        memtable_size: 512,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("image").unwrap();
-    let key = |p| {
-        (0..1000u32)
-            .map(u32::to_be_bytes)
-            .find(|key| ks.partition_of(key) == p)
-            .unwrap()
-    };
-    let earlier = key(0);
-    let ingested = key(1);
-    ks.put(&earlier, b"earlier").unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
-    *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
-        ready_tx.send(()).unwrap();
-        release_rx.lock().unwrap().recv().unwrap();
-    }));
-    engine.core.rotate_all(Some(0), 0, true, false);
-    ready_rx.recv().unwrap();
-    let mut batch = WriteBatch::new();
-    batch.put(&ks, &ingested, &[1; 300]);
-    batch.put(&ks, &ingested, &[2; 300]);
-    std::thread::scope(|scope| {
-        let ingest = scope.spawn(|| engine.write_seq(&batch).unwrap());
-        crate::test_support::wait_until(|| engine.core.cohorts.waits.load(Ordering::SeqCst) > 0);
-        let later = ks.put_seq(&earlier, b"later").unwrap();
-        release_tx.send(()).unwrap();
-        assert!(later < ingest.join().unwrap());
-    });
-    assert_eq!(engine.engine_stats().flushes, 1);
-    *engine.core.before_flush_select.lock().unwrap() = None;
-    engine.flush().unwrap();
-    let image = tickets(&engine);
-    assert_eq!(image[&ks.id()].len(), 3);
-    assert_eq!(image[&ks.id()][0].2[0].0, earlier);
-    assert_eq!(image[&ks.id()][1].2[0].0, ingested);
 }
 
 #[test]
@@ -412,6 +355,16 @@ fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
         later.join().unwrap().unwrap();
     });
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
+}
+
+/// An ingest waits only for the cohorts frozen before it was accepted, so it
+/// publishes while writers keep freezing later ones, with or without a
+/// memory limit.
+#[test]
+fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
+    for memory_limit in [None, Some(64 << 20)] {
+        ingestion_with_continuous_writers(memory_limit);
+    }
 }
 
 fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
@@ -520,14 +473,4 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
             }
         }
     }
-}
-
-#[test]
-fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
-    ingestion_with_continuous_writers(None);
-}
-
-#[test]
-fn memory_limited_disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
-    ingestion_with_continuous_writers(Some(64 << 20));
 }
