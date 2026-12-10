@@ -329,9 +329,11 @@ fn mutations(iterations: usize, seed: u64) {
                     continue;
                 }
                 changed += 1;
-                // Repair half of same-sized mutations, reaching semantic
-                // checks as well as the outer file integrity checks.
-                let resealed = iteration % 2 == 0 && mutated.len() == original.len();
+                // Repair half of each file's same-sized mutations, reaching
+                // semantic checks as well as the outer file integrity checks.
+                // The file follows `iteration % 4`, so the repair follows
+                // the next bit.
+                let resealed = iteration / 4 % 2 == 0 && mutated.len() == original.len();
                 if resealed && path != &run_path {
                     reseal(&mut mutated);
                 }
