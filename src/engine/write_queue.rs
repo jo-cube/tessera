@@ -602,9 +602,6 @@ impl Core {
             }
         }
         let part = self.write_partition_at(p);
-        if groupable {
-            queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
-        }
 
         let mut first_outcome: Option<Outcome> = None;
         let mut part_opt = self.admit_remaining(p, part, first, &mut first_outcome, &mut guard);
@@ -1562,5 +1559,499 @@ mod tests {
         ks.put(b"after", b"ok").unwrap();
         assert_eq!(ks.get(b"after").unwrap().as_deref(), Some(&b"ok"[..]));
         engine.close().unwrap();
+    }
+
+    struct ModelRng(u64);
+
+    impl ModelRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    #[derive(Clone)]
+    enum ModelOp {
+        Put {
+            key: Vec<u8>,
+            value: Vec<u8>,
+        },
+        Delete {
+            key: Vec<u8>,
+        },
+        Batch {
+            batch_id: usize,
+            value: Vec<u8>,
+            len: usize,
+        },
+        DroppedPut {
+            key: Vec<u8>,
+        },
+    }
+
+    impl ModelOp {
+        fn op_count(&self) -> u64 {
+            match self {
+                Self::Put { .. } | Self::Delete { .. } | Self::DroppedPut { .. } => 1,
+                Self::Batch { len, .. } => *len as u64,
+            }
+        }
+    }
+
+    fn run_write_queue_model(seed: u64, waves: usize) {
+        use std::sync::atomic::AtomicU64;
+
+        let mut rng = ModelRng(seed ^ 0x9e37_79b9_7f4a_7c15);
+        let engine = Engine::in_memory(Options {
+            partitions: Some(1),
+            memtable_size: 16 << 10,
+            max_frozen_memtables: 2,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let doomed = engine.keyspace("doomed").unwrap();
+        assert!(engine.drop_keyspace("doomed").unwrap());
+
+        let max_acked_seq = Arc::new(AtomicU64::new(0));
+        let mut expected_ops = 0u64;
+        let mut allocated_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut batch_meta: Vec<(usize, usize)> = Vec::new(); // (batch_id, len)
+        let mut next_batch_id = 0usize;
+
+        let check_snapshot_batches = |snap: &Snapshot, batches: &[(usize, usize)]| {
+            let mut reader = snap.reader();
+            for &(bid, len) in batches {
+                let mut first: Option<Option<Vec<u8>>> = None;
+                for slot in 0..len {
+                    let key = format!("b{bid:04}/s{slot}");
+                    let val = reader.get(&ks, key.as_bytes()).unwrap().map(<[u8]>::to_vec);
+                    if let Some(expected) = &first {
+                        assert_eq!(
+                            &val, expected,
+                            "seed {seed}: partial batch {bid} observed at slot {slot}"
+                        );
+                    } else {
+                        first = Some(val);
+                    }
+                }
+            }
+        };
+
+        let panic_wave = waves / 2;
+        let gate_wave = (waves / 3).max(1);
+
+        for wave in 0..waves {
+            let writer_count = 3 + rng.gen_range(4); // 3..=6 writers
+            let mut ops = Vec::with_capacity(writer_count);
+            for w in 0..writer_count {
+                let op = if wave != panic_wave && w == writer_count - 1 && rng.gen_range(4) == 0 {
+                    ModelOp::DroppedPut {
+                        key: format!("drop/{wave}/{w}").into_bytes(),
+                    }
+                } else {
+                    match rng.gen_range(4) {
+                        0 => {
+                            let len = 2 + rng.gen_range(3); // 2..=4 records
+                            let bid = next_batch_id;
+                            next_batch_id += 1;
+                            batch_meta.push((bid, len));
+                            let val_len = 64 + rng.gen_range(192);
+                            ModelOp::Batch {
+                                batch_id: bid,
+                                value: vec![(wave as u8).wrapping_add(w as u8 + 1); val_len],
+                                len,
+                            }
+                        }
+                        1 => ModelOp::Delete {
+                            key: format!("k/{}", rng.gen_range(8)).into_bytes(),
+                        },
+                        _ => {
+                            let val_len = 256 + rng.gen_range(1536);
+                            ModelOp::Put {
+                                key: format!("k/{}", rng.gen_range(8)).into_bytes(),
+                                value: vec![(wave as u8).wrapping_add(w as u8 + 1); val_len],
+                            }
+                        }
+                    }
+                };
+                ops.push(op);
+            }
+
+            if wave == panic_wave {
+                // Inject one applier panic after draining, with one extra writer
+                // queued behind the drained group to prove handoff does not strand.
+                let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
+                let (apply_tx, apply_rx) = mpsc::channel();
+                let (panic_tx, panic_rx) = mpsc::channel();
+                let panic_rx = Mutex::new(panic_rx);
+                let fired = AtomicBool::new(false);
+                *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+                    if fired.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    apply_tx.send(()).unwrap();
+                    panic_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("panic release");
+                    panic!("model injected applier panic");
+                }));
+
+                let (handoff_tx, handoff_rx) = mpsc::channel();
+                let handoff_fired = AtomicBool::new(false);
+                *engine.core.before_queue_handoff.lock().unwrap() = Some(Arc::new(move || {
+                    if !handoff_fired.swap(true, Ordering::SeqCst) {
+                        let _ = handoff_tx.send(());
+                    }
+                }));
+
+                let (done_tx, done_rx) = mpsc::channel();
+                let floor = max_acked_seq.load(Ordering::SeqCst);
+                let (leader_res, drained_res, successor_res) = std::thread::scope(|scope| {
+                    let ks = &ks;
+                    let t0 = scope.spawn(|| ks.put_seq(b"panic/0", b"v0"));
+                    drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                    let t1 = scope.spawn(|| ks.put_seq(b"panic/1", b"v1"));
+                    wait_for_queued(&engine.core, 1);
+
+                    // Let t0 drain t1, then pause before applying.
+                    drain_tx.send(()).unwrap();
+                    apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                    // Queue t2 behind the drained group.
+                    let done_tx_c = done_tx.clone();
+                    let t2 = scope.spawn(move || {
+                        let res = ks.put_seq(b"panic/2", b"v2");
+                        done_tx_c.send(()).unwrap();
+                        res
+                    });
+                    wait_for_queued(&engine.core, 1);
+
+                    panic_tx.send(()).unwrap();
+                    handoff_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("handoff after panic");
+                    done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("writer stranded without reply after panic");
+                    (t0.join(), t1.join().unwrap(), t2.join().unwrap())
+                });
+
+                *engine.core.before_queue_drain.lock().unwrap() = None;
+                *engine.core.before_queue_apply.lock().unwrap() = None;
+                *engine.core.before_queue_handoff.lock().unwrap() = None;
+
+                assert!(leader_res.is_err(), "seed {seed}: applier must panic");
+                assert_eq!(
+                    drained_res,
+                    Err(UpdateError::ApplierPanicked),
+                    "seed {seed}: drained follower must see ApplierPanicked"
+                );
+                let seq = successor_res.unwrap();
+                assert!(seq > floor, "seed {seed}: successor seq {seq} <= {floor}");
+                max_acked_seq.fetch_max(seq, Ordering::SeqCst);
+                expected_ops += 1;
+                allocated_ranges.push((seq, seq));
+                assert_eq!(engine.core.partition().write_queue.phase(), Phase::Idle);
+                assert_eq!(engine.core.partition().write_queue.queued_len(), 0);
+                continue;
+            }
+
+            if wave == gate_wave {
+                // Seed a key, start an ingest that closes its gate, and run a
+                // group with both a gated write and an ungated write.
+                let gate_key = b"model/gated";
+                let seed_seq = ks.put_seq(gate_key, b"seed").unwrap();
+                assert!(seed_seq > max_acked_seq.load(Ordering::SeqCst));
+                max_acked_seq.fetch_max(seed_seq, Ordering::SeqCst);
+                expected_ops += 1;
+                allocated_ranges.push((seed_seq, seed_seq));
+
+                let (gate_closed_tx, gate_closed_rx) = mpsc::channel();
+                let (release_ingest_tx, release_ingest_rx) = mpsc::channel();
+                let release_ingest_rx = Mutex::new(release_ingest_rx);
+                let drains = AtomicUsize::new(0);
+                let hook_engine = engine.clone();
+                let rewrite_seq = Arc::new(AtomicU64::new(0));
+                let hook_rewrite_seq = Arc::clone(&rewrite_seq);
+                *engine.core.after_ingest_drain.lock().unwrap() =
+                    Some(Arc::new(move || {
+                        match drains.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                let s = hook_engine.ks().put_seq(gate_key, b"rewritten").unwrap();
+                                hook_rewrite_seq.store(s, Ordering::SeqCst);
+                            }
+                            1 => {
+                                gate_closed_tx.send(()).unwrap();
+                                release_ingest_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(5))
+                                    .expect("ingest release");
+                            }
+                            _ => {}
+                        }
+                    }));
+
+                let (ingest_seq, ungated_seq, gated_seq) = std::thread::scope(|scope| {
+                    let (engine, ks) = (&engine, &ks);
+                    let ingest_handle = scope.spawn(|| {
+                        let mut batch = WriteBatch::new();
+                        batch.put(ks, gate_key, b"ingested");
+                        engine.ingest_sorted(&batch).unwrap()
+                    });
+                    gate_closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                    // Group a gated write and an ungated write together.
+                    let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
+                    let (ungated_tx, ungated_rx) = mpsc::channel();
+                    let gated_handle = scope.spawn(|| ks.put_seq(gate_key, b"after_gate").unwrap());
+                    drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let ungated_handle = scope.spawn(move || {
+                        let s = ks.put_seq(b"model/ungated", b"fast").unwrap();
+                        ungated_tx.send(s).unwrap();
+                        s
+                    });
+                    wait_for_queued(&engine.core, 1);
+                    let waits_before = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+                    drain_tx.send(()).unwrap();
+
+                    // Ungated write must complete BEFORE ingest publishes!
+                    let ungated_seq = ungated_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("ungated write must complete while ingest gate is closed");
+                    crate::test_support::wait_until(|| {
+                        engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits_before
+                    });
+                    assert!(
+                        !gated_handle.is_finished(),
+                        "seed {seed}: gated write must wait for ingest"
+                    );
+
+                    release_ingest_tx.send(()).unwrap();
+                    let ingest_seq = ingest_handle.join().unwrap();
+                    let gated_seq = gated_handle.join().unwrap();
+                    let _ = ungated_handle.join().unwrap();
+                    (ingest_seq, ungated_seq, gated_seq)
+                });
+                *engine.core.after_ingest_drain.lock().unwrap() = None;
+                *engine.core.before_queue_drain.lock().unwrap() = None;
+
+                let rw_seq = rewrite_seq.load(Ordering::SeqCst);
+                assert!(
+                    ungated_seq < ingest_seq,
+                    "seed {seed}: ungated must precede ingest"
+                );
+                assert!(
+                    ingest_seq < gated_seq,
+                    "seed {seed}: gated must follow ingest"
+                );
+                assert_eq!(
+                    ks.get(gate_key).unwrap().as_deref(),
+                    Some(&b"after_gate"[..])
+                );
+                for s in [rw_seq, ungated_seq, ingest_seq, gated_seq] {
+                    max_acked_seq.fetch_max(s, Ordering::SeqCst);
+                    expected_ops += 1;
+                    allocated_ranges.push((s, s));
+                }
+            }
+
+            // General concurrent wave with hooks, snapshots, handoff, and
+            // sequence-order / exactly-once reply checking.
+            let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
+            let (apply_tx, apply_rx) = mpsc::channel();
+            let (apply_go_tx, apply_go_rx) = mpsc::channel();
+            let apply_go_rx = Mutex::new(apply_go_rx);
+            let apply_fired = AtomicBool::new(false);
+            *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+                if apply_fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                apply_tx.send(()).unwrap();
+                apply_go_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("apply release");
+            }));
+
+            let (enq_tx, enq_rx) = mpsc::channel();
+            *engine.core.after_queue_enqueue.lock().unwrap() = Some(Arc::new(move || {
+                let _ = enq_tx.send(());
+            }));
+
+            let (done_tx, done_rx) = mpsc::channel();
+            type ModelReply = (u64, Result<u64, UpdateError>, u64);
+            let replies: Vec<Mutex<Option<ModelReply>>> =
+                (0..writer_count).map(|_| Mutex::new(None)).collect();
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(writer_count);
+                // Split writers: first batch enters group 1 (before drain),
+                // last writer enqueues after drain (forcing a handoff!).
+                let first_group = writer_count - 1;
+                for (w, op) in ops.iter().enumerate() {
+                    if w == first_group {
+                        drain_tx.send(()).unwrap();
+                        apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    let (engine, ks, doomed) = (&engine, &ks, &doomed);
+                    let max_acked = Arc::clone(&max_acked_seq);
+                    let done_tx = done_tx.clone();
+                    let slot = &replies[w];
+                    let op = op.clone();
+                    handles.push(scope.spawn(move || {
+                        let floor = max_acked.load(Ordering::SeqCst);
+                        let res = match &op {
+                            ModelOp::Put { key, value } => ks.put_seq(key, value),
+                            ModelOp::Delete { key } => ks.delete_seq(key),
+                            ModelOp::Batch {
+                                batch_id,
+                                value,
+                                len,
+                            } => {
+                                let mut batch = WriteBatch::new();
+                                for s in 0..*len {
+                                    let key = format!("b{batch_id:04}/s{s}");
+                                    batch.put(ks, key.as_bytes(), value);
+                                }
+                                engine.write_seq(&batch)
+                            }
+                            ModelOp::DroppedPut { key } => doomed.put_seq(key, b"nope"),
+                        };
+                        if let Ok(seq) = res {
+                            max_acked.fetch_max(seq, Ordering::SeqCst);
+                        }
+                        let mut guard = slot.lock().unwrap();
+                        assert!(
+                            guard.is_none(),
+                            "seed {seed}: writer {w} replied more than once"
+                        );
+                        *guard = Some((floor, res, op.op_count()));
+                        done_tx.send(w).unwrap();
+                    }));
+                    if w == 0 {
+                        drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    } else {
+                        enq_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("follower enqueue hook");
+                    }
+                }
+
+                // Take a snapshot while group 1 is paused before apply.
+                let mid_snap = engine.snapshot();
+                check_snapshot_batches(&mid_snap, &batch_meta);
+                drop(mid_snap);
+
+                apply_go_tx.send(()).unwrap();
+
+                // Every writer must reply; timeout catches stranding bugs.
+                for _ in 0..writer_count {
+                    done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("writer stranded without reply");
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+
+            *engine.core.before_queue_drain.lock().unwrap() = None;
+            *engine.core.before_queue_apply.lock().unwrap() = None;
+            *engine.core.after_queue_enqueue.lock().unwrap() = None;
+
+            for (w, slot) in replies.iter().enumerate() {
+                let (floor, res, count) = slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("every writer must return exactly once");
+                match (&ops[w], res) {
+                    (ModelOp::DroppedPut { .. }, Err(err)) => {
+                        assert_eq!(err, UpdateError::KeyspaceDropped);
+                    }
+                    (ModelOp::DroppedPut { .. }, Ok(seq)) => {
+                        panic!("seed {seed}: dropped keyspace write succeeded at {seq}");
+                    }
+                    (_, Ok(end_seq)) => {
+                        let start_seq = end_seq - count + 1;
+                        assert!(
+                            start_seq > floor,
+                            "seed {seed}: seq {start_seq} violated ack order (floor {floor})"
+                        );
+                        expected_ops += count;
+                        allocated_ranges.push((start_seq, end_seq));
+                    }
+                    (_, Err(err)) => panic!("seed {seed}: unexpected write error: {err}"),
+                }
+            }
+
+            let snap = engine.snapshot();
+            check_snapshot_batches(&snap, &batch_meta);
+            drop(snap);
+
+            assert_eq!(engine.core.partition().write_queue.phase(), Phase::Idle);
+            assert_eq!(engine.core.partition().write_queue.queued_len(), 0);
+        }
+
+        // Verify exact sequence accounting: every sequence in 1..=last_seq is
+        // covered once, with no gaps and no sequences consumed by failures.
+        let last_seq = engine.engine_stats().last_seq;
+        assert_eq!(
+            last_seq, expected_ops,
+            "seed {seed}: last_seq {last_seq} != expected ops {expected_ops}"
+        );
+        allocated_ranges.sort_unstable();
+        let mut cursor = 1u64;
+        for (start, end) in allocated_ranges {
+            assert_eq!(
+                start, cursor,
+                "seed {seed}: sequence gap or overlap at {cursor} (got {start}..={end})"
+            );
+            cursor = end + 1;
+        }
+        assert_eq!(cursor - 1, last_seq);
+
+        let stats = engine.engine_stats();
+        assert!(
+            stats.frozen_tables > 0 || stats.flushes > 0,
+            "seed {seed}: model must exercise memtable rotations"
+        );
+        engine.close().unwrap();
+    }
+
+    #[test]
+    fn concurrent_write_queue_model() {
+        let seed = std::env::var("TESSERA_TEST_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x65_0001);
+        run_write_queue_model(seed, 12);
+    }
+
+    #[test]
+    #[ignore = "long correctness campaign"]
+    fn long_concurrent_write_queue_model() {
+        let base = std::env::var("TESSERA_TEST_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0x65_1000);
+        for offset in 0..8u64 {
+            run_write_queue_model(base.wrapping_add(offset), 24);
+        }
     }
 }
