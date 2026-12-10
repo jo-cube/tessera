@@ -307,7 +307,7 @@ fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
 }
 
 #[test]
-fn recovery_preserves_growth_retraining_when_data_outgrows_active_dictionary() {
+fn each_reopened_keyspace_may_attempt_once() {
     let scratch = Scratch::new("dictionary-recovery-growth");
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("data").unwrap();
