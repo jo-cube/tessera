@@ -36,7 +36,7 @@ pub enum ErrorKind {
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A background worker panicked.
+    /// A background worker or write-queue applier panicked.
     Background,
 }
 

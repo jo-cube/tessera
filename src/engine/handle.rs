@@ -357,7 +357,8 @@ impl Engine {
     /// [`Options::memtable_size`]; [`ErrorKind::MemoryLimit`] when admission
     /// cannot reclaim memory; [`ErrorKind::KeyspaceDropped`] or
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
-    /// [`ErrorKind::Stopped`] after [`Engine::close`].
+    /// [`ErrorKind::Background`] if the write-queue applier running this
+    /// write's group panicked; [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
     /// Panics if the state lock is poisoned or a synchronous build panics.

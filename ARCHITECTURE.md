@@ -82,9 +82,10 @@ large write ─▶ private runs ────────────────
   keys are rewritten after a drain, the batch closes a gate on its own keys
   until it publishes or fails, so one more drain is the last. Every write path
   checks the gate under its partition lock before taking sequence numbers: a
-  write, batch or combiner request touching a batch key waits and lands after
-  the batch; writes of other keys proceed. A combiner group stops at the first
-  held request, so its later requests also land after the batch.
+  write or batch touching a batch key waits and lands after the batch, while
+  writes of other keys proceed. In a write-queue group, a gated request steps
+  out with the observed gate generation, waits outside the queue until the gate
+  opens and resubmits, so other keys in the same group are not held back.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
   targets scaled by `level_ratio` (default 10). Level 0 has one owner
@@ -414,7 +415,7 @@ credit refills make no shared ledger write.
 A writer is admitted in one loop (`admit_at`): under its partition lock it
 checks the level-0 stop, the partition's pacing debt and memory, in that
 order. Any wait releases the lock, and all three are checked again once it
-is retaken; puts, batches, multi-partition batches and combiner waves share
+is retaken; single-partition write groups and multi-partition batches share
 it. The stop is a hold with no grant, and it and the credit hold share one
 wait: request a compaction pass, and another whenever one ends with the hold
 in place; after a failed pass or a stopped worker the writer compacts
@@ -503,13 +504,18 @@ or sequence order disagree as `ErrorKind::Corruption`.
   each partition `part[0..K]` and `SharedState`, strictly ordered as:
   `checkpointing → flushing → compacting → part[0] → … → part[K-1] → shared`
   (asserted in debug/test builds by `lock_order`).
-- **Per-partition combining.** Each partition pairs a writer-priority RwLock
-  with a `WriteCombiner`. Uncontended small writes take the direct path via one
-  atomic CAS without copying. Under contention, writers push into 16
-  cache-line-aligned shards tracked by an atomic bitmask; one leader drains up
-  to 64 requests or 1 MiB payload per lock acquisition and hands off leadership
-  to waiting writers. Followers spin for at most 20 µs elapsed before parking
-  on a per-request condvar.
+- **Per-partition write queue.** Each partition pairs a writer-priority RwLock
+  with a `WriteQueue` holding an explicit `Phase { Idle, Applying, Closed }`
+  and a FIFO queue of tickets under one mutex (`src/engine/write_queue.rs`).
+  When the queue is `Idle`, a writer transitions it to `Applying` and runs
+  `apply_group` directly on its borrowed request without copying or allocating
+  a ticket. Under contention, writers enqueue a FIFO ticket and park on its
+  condvar; the active applier drains up to 64 groupable requests (capped at
+  1 MiB of payload), admits the group once, applies each fitting run in one
+  sequence allocation, and hands `Lead` to the next waiting ticket (or returns
+  to `Idle`). Requests larger than 1 MiB (or batches at or above
+  `bulk_ingest_min`) queue without a copy and apply only when promoted to
+  `Lead`.
 - **Shared-line layout.** Data written by one core leaves every other core's
   cache, so the engine's shared state is grouped by writer and rate, each
   group on 128-byte-aligned lines: per-partition state; the sequence counter
@@ -531,8 +537,8 @@ or sequence order disagree as `ErrorKind::Corruption`.
   tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
-- **Batches and shutdown.** Single-partition batches use the partition's
-  combiner; multi-partition batches lock every touched partition in ascending
+- **Batches and shutdown.** Single-partition batches use the partition's write
+  queue; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line while `Engine::close`
   acquires all stripes exclusively to drain in-flight calls. The directory
@@ -543,7 +549,7 @@ or sequence order disagree as `ErrorKind::Corruption`.
 
 - **Partitioned memtables with cohort rotation.** One global write lock caps
   multi-writer scaling, and a lock-free B+ tree is invasive to maintain.
-  Partitioning by `partition_key` with per-partition combiners scales
+  Partitioning by `partition_key` with per-partition write queues scales
   partition-local writers while cohort rotation keeps one shared `memtable_size`
   budget and atomic multi-partition/cross-keyspace batches.
 - **One engine-wide partition rule.** A rule per keyspace must be fixed per
@@ -591,6 +597,7 @@ or sequence order disagree as `ErrorKind::Corruption`.
   keyspace boundaries keeps runs zero-prefix and makes `drop_keyspace` instant.
   Shared memtables require a shared level-0 stop; priority scheduling keeps
   stalls brief.
-- **Sharded write-group combining with 20 µs follower spin.** Avoids global
-  queue mutex contention and kernel park/wake latency on short memtable groups
-  while still parking on long stalls (flushes, large batches, level-0 stop).
+- **Per-partition FIFO write queue.** One mutex-guarded phase enum and FIFO
+  ticket queue per partition amortises exclusive partition-lock acquisitions
+  under contention while keeping uncontended writes zero-copy and bounding
+  waiting writers' tail latency without sharded bitmasks or busy-spinning.

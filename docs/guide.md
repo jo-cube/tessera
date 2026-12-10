@@ -166,7 +166,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   every run whose partition filter rules its partition key out, so scanning an
   absent or small entity decodes no block of runs that do not hold it.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
-  partition and joins its combiner; one spanning partitions locks each in
+  partition through its write queue; one spanning partitions locks each in
   ascending order.
 - `Engine::existing_keyspace(name)` opens a keyspace only if it exists
   (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
@@ -304,7 +304,7 @@ and twice their input from 16, using a shared bucket capped at one memtable
 budget and a hard stop at 20 flushes.
 
 Input is paid in grants of up to 64 KiB per partition; an operation, batch
-or combiner wave can finish before its successor pays its input. Direct
+or write group can finish before its successor pays its input. Direct
 ingestion pays before building. The
 grant is also bounded to half the bucket so its double cost fits.
 Each published compaction piece returns the logical level-0 input it
@@ -323,7 +323,9 @@ compaction and report its error if that fails.
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
 `Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
-Checked-out reader buffers, queued write-combiner copies (up to 1 MiB per waiting writer),
+A write group admitted together can land up to one group (at most 1 MiB of
+payload) past the writer ceiling `W`. Checked-out reader buffers, queued
+write-queue copies (up to 1 MiB per waiting writer),
 allocator overhead and native Zstandard contexts sit outside the budget.
 See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
 capacity and ownership. Readers only charge retained capacity; they never wait
@@ -493,7 +495,7 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
 | `Corruption` | stored data failed integrity checks or conflicting copies exist | restore from backup |
 | `Stopped` | engine was closed | stop using the handle |
-| `Background` | a background worker panicked (reported by `close`) | report a bug |
+| `Background` | a background worker panicked (reported by `close`), or a write-queue applier panicked (reported to the other writers in its group) | report a bug |
 
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panicking background worker stops cleanly; the engine falls back to

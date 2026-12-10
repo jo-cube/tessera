@@ -44,7 +44,7 @@ Large-allocation boundary tests run only in the container via
 ## Repeat gate and CI tiers
 
 For concurrency changes, repeat affected tests 20 times alone and under CPU
-load: `scripts/validate.sh repeat 20 combiner:: idle_tests:: --load` (omit
+load: `scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load` (omit
 `--load` for the solo run). Filters are OR-combined substrings of library test
 names; each iteration spawns a fresh process with 2 test threads and stops on
 the first failure. `--load` schedules CPU ballast
@@ -54,7 +54,7 @@ container timeout is `300 + 30 × N` seconds.
 PR and push CI run `checks`, `long` and `msrv` in parallel, with the four
 platform jobs depending on `checks`. The weekly Monday `stress` workflow runs
 on Ubuntu: `long` seeded by run number, 20 runs of `just test`, and 20
-`--load` repeats of `combiner::`, `idle_tests::`, `bounded_concurrent_model`
+`--load` repeats of `write_queue::`, `idle_tests::`, `bounded_concurrent_model`
 and `partition_tests::`.
 
 ## Container validation
@@ -76,7 +76,7 @@ scripts/validate.sh deps         # after Cargo.toml changes (online)
 scripts/validate.sh              # `check`: `just all` step by step + release build
 scripts/validate.sh full         # check, then large-allocation `limits`
 scripts/validate.sh msrv         # `just msrv`
-scripts/validate.sh repeat 20 combiner:: idle_tests:: --load
+scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load
 scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```

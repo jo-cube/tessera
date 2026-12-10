@@ -7,7 +7,7 @@ maps the repository and states the rules that apply to every change.
 
 - `src/lib.rs`: crate root and public re-exports.
 - `src/engine.rs`, `src/engine/`: engine core, public handles (`handle.rs`),
-  batches (`batch.rs`), partitioned write combiner (`combiner.rs`), run
+  batches (`batch.rs`), per-partition write queue (`write_queue.rs`), run
   directory (`directory.rs`), levels (`levels.rs`), compaction
   (`compaction.rs`, `pieces.rs`), flusher (`flusher.rs`, `flush_job.rs`),
   bulk ingestion (`ingest.rs`), record cache (`records.rs`), reads (`read.rs`,

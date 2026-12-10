@@ -37,12 +37,12 @@ For what `Stats::memory_used` counts and what sits outside it, see
 
 ## Where CPU goes
 
-- **Partitioned writes and combining:** uncontended writes acquire their
+- **Partitioned writes and grouping:** uncontended writes acquire their
   partition's exclusive lock directly without copying. Under contention, each
-  partition's sharded write combiner (16 shards) lets one leader apply up to
-  64 requests (or 1 MiB of payload) per lock acquisition. Keeping each
-  `WriteBatch` inside one partition lets writers scale across partitions;
-  multi-partition batches lock every partition they touch.
+  partition's FIFO write queue lets one applier apply up to 64 requests (or
+  1 MiB of payload) per lock acquisition. Keeping each `WriteBatch` inside one
+  partition lets writers scale across partitions; multi-partition batches lock
+  every partition they touch.
 - **Compaction and write amplification:** flushes build level-0 runs outside
   locks; compaction merges generations down the leveled tree
   (`level_ratio`, default 10). Write CPU grows with level depth and with how
