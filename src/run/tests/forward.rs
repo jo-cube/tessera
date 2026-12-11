@@ -525,3 +525,93 @@ fn copying_forward_preserves_adaptive_block_target() {
         off.output_bytes
     );
 }
+
+fn rebuilt_from(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    builder.partition_by(rule);
+    builder.limit_filter_build_bytes(0);
+    let mut ws = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut ws);
+    while let Some(record) = cursor.next_record().unwrap() {
+        builder.add(record.key, record.seq, record.value).unwrap();
+    }
+    builder.finish()
+}
+
+fn recover_with_partition(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
+    let partition_bytes: Vec<u8> = run.partition_filter_words().flatten().collect();
+    let tag = run.partition().map_or(0, |p| p.tag());
+    let filters = crate::run::PersistedFilters {
+        keys: &[],
+        partition: &partition_bytes,
+        tag,
+        rule,
+    };
+    let (recovered, _) = Run::recover_persisted(
+        run.as_bytes().to_vec(),
+        filters,
+        &crate::chunk::ChunkPool::new(0),
+        None,
+    )
+    .expect("copied run must pass checkpoint recovery");
+    recovered
+}
+
+#[test]
+fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
+    let rule = crate::PartitionKey::Prefix(3);
+    let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
+        let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 200);
+        for &(part, start, end) in entries {
+            for i in start..end {
+                let k = format!("{part}/k{i:04}");
+                builder
+                    .add(k.as_bytes(), 0, Value::Bytes(b"value-payload-0123456789"))
+                    .unwrap();
+            }
+        }
+        builder.finish()
+    };
+    let run_a = make_run(&[("p0", 0, 20), ("p1", 0, 20)]);
+    let run_b = make_run(&[("p1", 20, 40), ("p2", 0, 40)]);
+    let views = [run_a.view(), run_b.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: rule,
+        ..OutputCuts::default()
+    };
+    let on = compact_erasing(
+        &views,
+        |_| true,
+        CompactLimits {
+            target_run_len: run_a.logical_len(),
+            ..limits(Codec::Zstd.into(), true)
+        },
+        &cuts,
+        &[],
+        &mut MergeWorkspace::new(),
+    )
+    .unwrap();
+    assert!(on.copied.blocks > 0);
+    assert!(on.runs.len() >= 2);
+    // Confirm the second output run starts inside partition "p1".
+    let second_min = on.runs[1].key_range().unwrap().min;
+    assert!(
+        second_min.starts_with(b"p1/"),
+        "expected boundary run to start in p1/, got {:?}",
+        String::from_utf8_lossy(second_min)
+    );
+    let p1_hash = rule.hash_of(b"p1/k0020").unwrap();
+    assert!(
+        !on.runs[1].excludes_partition(p1_hash),
+        "partition filter on boundary run must admit p1"
+    );
+    for run in &on.runs {
+        let rebuilt = rebuilt_from(run, rule);
+        let on_words: Vec<_> = run.partition_filter_words().collect();
+        let rebuilt_words: Vec<_> = rebuilt.partition_filter_words().collect();
+        assert!(!on_words.is_empty());
+        assert_eq!(on_words, rebuilt_words);
+        let _ = recover_with_partition(run, rule);
+    }
+}

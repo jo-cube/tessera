@@ -957,10 +957,10 @@ impl Forward<'_> {
         // read from it too, so a copy keeps the output's partition filter.
         let partitions = &mut self.partitions;
         partitions.clear();
-        let mut note = self
-            .changes
-            .as_mut()
-            .map(|changes| move |key: &[u8]| partitions.extend(changes.hash_if_new(key)));
+        let mut note = self.changes.as_mut().map(|changes| {
+            changes.reset();
+            move |key: &[u8]| partitions.extend(changes.hash_if_new(key))
+        });
         let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
         if !output.copy(

@@ -326,6 +326,11 @@ impl PartitionChanges {
         })
     }
 
+    /// Forgets the previous partition key so the next key is always hashed.
+    pub(crate) fn reset(&mut self) {
+        self.seen = false;
+    }
+
     /// The hash of `key`'s partition key, unless the rule finds none or it is
     /// the previous key's.
     pub(crate) fn hash_if_new(&mut self, key: &[u8]) -> Option<u64> {
