@@ -486,9 +486,12 @@ fn decode_tables(
     Ok(tables)
 }
 
+/// Maximum level depth a keyspace can hold with `level_ratio >= 2`.
+const MAX_DEPTH: usize = 64;
+
 /// Decodes and checks the keyspace table: `count` entries filling `table`
 /// exactly, with ascending IDs below `next`, valid and distinct names, and
-/// depths a manifest of `runs` runs can hold.
+/// depths in `1..=MAX_DEPTH`.
 fn decode_keyspaces(
     table: &[u8],
     count: usize,
@@ -541,8 +544,7 @@ fn decode_keyspaces(
         if active_dictionary != 0 && !dictionaries.iter().any(|d| d.id == active_dictionary) {
             return Err(Damage::Order);
         }
-        if !super::super::handle::valid_name(name) || depth == 0 || depth > runs.saturating_add(64)
-        {
+        if !super::super::handle::valid_name(name) || depth == 0 || depth > MAX_DEPTH {
             return Err(Damage::Keyspaces);
         }
         if id >= next {

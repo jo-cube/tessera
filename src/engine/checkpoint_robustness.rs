@@ -791,6 +791,12 @@ fn recovery_names_each_resealed_inconsistency() {
             "filter",
         );
     }
+    // A keyspace level depth above 64 is corruption regardless of run count.
+    rejected_files(
+        &scratch,
+        &[(manifest_path, damaged(&|m| m.keyspaces[0].depth = 65))],
+        "malformed keyspace table",
+    );
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);
