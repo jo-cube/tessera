@@ -223,12 +223,20 @@ void tb_stats(void* p, uint64_t* a) {
 // ---- oplog replay: one column family per keyspace, Tessera-comparable ----
 // Zstandard level 3 with a trained dictionary at every level, Bloom filters
 // (10 bits/key) except on the bottom level, index and filters held in table
-// readers rather than a block cache, and no block cache, as in Tessera's
-// defaults. `block_bytes` is RocksDB's raw (uncompressed) block target.
-struct Replay { std::unique_ptr<Env> env; Options opts; std::unique_ptr<DB> db; std::vector<ColumnFamilyHandle*> cfs; WriteOptions w; PinnableSlice value; };
+// readers rather than a block cache, and an optional HyperClock block cache.
+// `block_bytes` is RocksDB's raw (uncompressed) block target.
+struct Replay {
+  std::unique_ptr<Env> env;
+  std::shared_ptr<Cache> cache;
+  Options opts;
+  std::unique_ptr<DB> db;
+  std::vector<ColumnFamilyHandle*> cfs;
+  WriteOptions w;
+  PinnableSlice value;
+};
 
 extern "C" {
-void* tb_replay_open(const char* path, const char* const* names, size_t n, uint64_t block_bytes, uint64_t dict_bytes) {
+void* tb_replay_open(const char* path, const char* const* names, size_t n, uint64_t block_bytes, uint64_t dict_bytes, uint64_t block_cache_bytes) {
   auto* s = new Replay;
   s->env = NewCompositeEnv(std::make_shared<NoSyncFS>());
   DBOptions d;
@@ -254,7 +262,14 @@ void* tb_replay_open(const char* path, const char* const* names, size_t n, uint6
   t.block_size = block_bytes;
   t.filter_policy.reset(NewBloomFilterPolicy(10));
   t.cache_index_and_filter_blocks = false;
-  t.no_block_cache = true;
+  if (block_cache_bytes > 0) {
+    HyperClockCacheOptions hc(block_cache_bytes, 0);
+    s->cache = hc.MakeSharedCache();
+    t.block_cache = s->cache;
+    t.no_block_cache = false;
+  } else {
+    t.no_block_cache = true;
+  }
   c.table_factory.reset(NewBlockBasedTableFactory(t));
   std::vector<ColumnFamilyDescriptor> descs{{kDefaultColumnFamilyName, c}};
   for (size_t i = 0; i < n; ++i) descs.emplace_back(names[i], c);
@@ -282,6 +297,56 @@ int tb_replay_get(void* p, size_t cf, const char* k, size_t kl) {
   if (st.IsNotFound()) return 0;
   check(st);
   return 1;
+}
+int tb_replay_get_mt(void* p, void* rp, size_t cf, const char* k, size_t kl, size_t* vlen_out) {
+  auto* s = static_cast<Replay*>(p);
+  auto* r = static_cast<Reader*>(rp);
+  r->value.Reset();
+  auto st = s->db->Get(ReadOptions(), s->cfs[cf + 1], Slice(k, kl), &r->value);
+  if (st.IsNotFound()) {
+    *vlen_out = 0;
+    return 0;
+  }
+  check(st);
+  *vlen_out = r->value.size();
+  return 1;
+}
+void tb_replay_scan_mt(void* p, size_t cf, const char* pre, size_t n, uint64_t* count_out, uint64_t* bytes_out) {
+  auto* s = static_cast<Replay*>(p);
+  std::string upper(pre, n);
+  while (!upper.empty() && (unsigned char)upper.back() == 255) upper.pop_back();
+  ReadOptions o;
+  Slice end;
+  if (!upper.empty()) {
+    upper.back()++;
+    end = Slice(upper);
+    o.iterate_upper_bound = &end;
+  }
+  Slice prefix(pre, n);
+  std::unique_ptr<Iterator> it(s->db->NewIterator(o, s->cfs[cf + 1]));
+  uint64_t count = 0;
+  uint64_t bytes = 0;
+  for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix); it->Next()) {
+    count++;
+    bytes += it->key().size() + it->value().size();
+  }
+  check(it->status());
+  *count_out = count;
+  *bytes_out = bytes;
+}
+void tb_replay_scan_all(void* p, size_t cf, void* ctx, ScanVisit visit) {
+  auto* s = static_cast<Replay*>(p);
+  ReadOptions o;
+  o.fill_cache = false;
+  std::unique_ptr<Iterator> it(s->db->NewIterator(o, s->cfs[cf + 1]));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    visit(ctx, it->key().data(), it->key().size(), it->value().data(), it->value().size());
+  }
+  check(it->status());
+}
+uint64_t tb_replay_cache_usage(void* p) {
+  auto* s = static_cast<Replay*>(p);
+  return s->cache ? s->cache->GetUsage() : 0;
 }
 // Flushes memtables and waits until no flush or compaction is pending; with
 // `full`, first compacts every column family into its bottom level.

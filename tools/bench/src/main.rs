@@ -71,7 +71,7 @@ fn memory_now() -> (u64, u64, u64) {
 }
 
 #[derive(Clone, Copy)]
-struct MemoryReference {
+pub(crate) struct MemoryReference {
     rss: u64,
     heap: u64,
     footprint: u64,
@@ -79,7 +79,7 @@ struct MemoryReference {
 }
 impl MemoryReference {
     /// Capture with input/oracle allocated, before opening the engine.
-    fn capture() -> Self {
+    pub(crate) fn capture() -> Self {
         Self {
             rss: rss(),
             heap: live_heap(),
@@ -164,7 +164,7 @@ impl MemoryReference {
         store.emit_levels(&phase, || live_keys, out);
     }
 
-    fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
+    pub(crate) fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
         let disk = if matches!(store, Store::R(_)) {
             disk_used().saturating_sub(self.disk)
         } else {

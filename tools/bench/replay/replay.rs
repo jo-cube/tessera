@@ -3,11 +3,89 @@
 use hdrhistogram::Histogram;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 use tessera::diagnostics::{self, EngineDiagnostics};
 use tessera::{Compression, Engine, Options, PartitionKey};
+
+const GET_SAMPLE_CAP: usize = 100_000;
+const SCAN_SAMPLE_CAP: usize = 20_000;
+const GET_CHECK_CAP: usize = 10_000;
+const SCAN_CHECK_CAP: usize = 2_000;
+const READ_WINDOW: Duration = Duration::from_secs(2);
+const SAMPLE_SEED: u64 = 0x8267_6f6e_6f67_6f01;
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn bound(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.bound((i + 1) as u64) as usize;
+            slice.swap(i, j);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScanRule {
+    Until(u8),
+    Prefix(usize),
+}
+
+#[derive(Clone, Copy)]
+struct ScanSpec {
+    ks: usize,
+    rule: ScanRule,
+}
+
+impl ScanSpec {
+    fn from_env() -> Option<Self> {
+        let raw = std::env::var("TESSERA_BENCH_REPLAY_SCAN_SPEC").ok()?;
+        let mut parts = raw.split(':');
+        let ks: usize = parts.next()?.parse().expect("scan spec ks");
+        let kind = parts.next().expect("scan spec kind");
+        let arg: usize = parts
+            .next()
+            .expect("scan spec arg")
+            .parse()
+            .expect("scan spec int");
+        let rule = match kind {
+            "until" => ScanRule::Until(u8::try_from(arg).expect("until byte")),
+            "prefix" => ScanRule::Prefix(arg),
+            other => panic!("unknown scan spec kind: {other}"),
+        };
+        Some(Self { ks, rule })
+    }
+
+    fn extract<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
+        match self.rule {
+            ScanRule::Until(b) => key.iter().position(|&x| x == b).map(|i| &key[..=i]),
+            ScanRule::Prefix(n) => (key.len() >= n).then(|| &key[..n]),
+        }
+    }
+}
+
+fn hash_sample(items: &[(u8, Vec<u8>)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (ks, key) in items {
+        h = (h ^ u64::from(*ks)).wrapping_mul(0x1000_0000_01b3);
+        h = (h ^ (key.len() as u64)).wrapping_mul(0x1000_0000_01b3);
+        for &b in key {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    h
+}
 
 #[derive(Clone, Copy)]
 struct Op {
@@ -112,6 +190,52 @@ fn rss() -> u64 {
         * 1024
 }
 
+/// Process CPU time (user + sys) in seconds from `ps -o time=`.
+fn cpu_seconds() -> f64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps time");
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((d, r)) => (d.parse::<f64>().unwrap_or(0.0), r),
+        None => (0.0, trimmed),
+    };
+    let parts: Vec<f64> = rest
+        .split(':')
+        .map(|p| p.parse::<f64>().unwrap_or(0.0))
+        .collect();
+    let secs = match parts.as_slice() {
+        [m, s] => m * 60.0 + s,
+        [h, m, s] => h * 3600.0 + m * 60.0 + s,
+        [s] => *s,
+        _ => 0.0,
+    };
+    days * 86400.0 + secs
+}
+
+/// Exact macOS physical footprint in bytes via `footprint -f bytes`, if available.
+fn phys_footprint_bytes() -> Option<u64> {
+    let out = std::process::Command::new("footprint")
+        .args(["-f", "bytes", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.split_once("Footprint: ").map(|(_, r)| r)
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(bytes) = num.parse::<u64>()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 /// With `TESSERA_BENCH_REPLAY_VMMAP` set on macOS, prints the process's
 /// `vmmap --summary` (malloc zones) and `footprint -f bytes` (physical
 /// footprint by category, exact), each line prefixed with `vmmap,<point>,`
@@ -177,6 +301,8 @@ pub fn run() {
     let mut results = vec![(0u64, 0u64, 0u64); threads];
     let base_heap = super::memory::live();
     let base_rss = rss();
+    let base_footprint = phys_footprint_bytes();
+    let base_cpu = cpu_seconds();
     vmmap("base");
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
@@ -333,6 +459,7 @@ pub fn run() {
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
+        metric("load_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         // The engine promotes level-0 residue after 5 idle seconds, so the
         // state counts as settled only once it has held still for longer.
         let mut last = None;
@@ -409,7 +536,7 @@ pub fn run() {
     metric("rust_heap", settled_heap);
     metric("sampled_peak_rust_heap", peak);
     metric("errors", errors.len());
-    footprint(&engine, &spaces, base_rss);
+    footprint(&engine, &spaces, base_rss, base_footprint);
     for error in &errors {
         println!("error,{error}");
     }
@@ -440,10 +567,134 @@ pub fn run() {
     }
 }
 
+fn run_get_phase(
+    engine: &Engine,
+    spaces: &[tessera::Keyspace],
+    sample: &[(u8, Vec<u8>)],
+    threads: usize,
+    label: &str,
+) {
+    let barrier = Barrier::new(threads + 1);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let barrier = &barrier;
+            let stop = &stop;
+            handles.push(scope.spawn(move || {
+                let mut reader = engine.reader();
+                let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+                let mut idx = (tid * sample.len()) / threads;
+                let mut ops = 0u64;
+                barrier.wait();
+                while !stop.load(Relaxed) {
+                    let (ks, ref key) = sample[idx];
+                    let t0 = Instant::now();
+                    let val = reader.get(&spaces[usize::from(ks)], key).unwrap();
+                    let ns = t0.elapsed().as_nanos().clamp(1, 60_000_000_000) as u64;
+                    let v = val.expect("sampled live key missing in Tessera");
+                    std::hint::black_box(v.len());
+                    hist.record(ns).unwrap();
+                    ops += 1;
+                    idx += 1;
+                    if idx == sample.len() {
+                        idx = 0;
+                    }
+                }
+                (ops, hist)
+            }));
+        }
+        barrier.wait();
+        let started = Instant::now();
+        std::thread::sleep(READ_WINDOW);
+        stop.store(true, Relaxed);
+        let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let elapsed = started.elapsed().as_secs_f64();
+        let total_ops: u64 = out.iter().map(|r| r.0).sum();
+        let mut merged = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+        for (_, h) in &out {
+            merged.add(h).unwrap();
+        }
+        metric(&format!("{label}_ops"), total_ops);
+        metric(&format!("{label}_ops_s"), total_ops as f64 / elapsed);
+        metric(&format!("{label}_p50_ns"), merged.value_at_quantile(0.5));
+        metric(&format!("{label}_p99_ns"), merged.value_at_quantile(0.99));
+    });
+}
+
+fn run_scan_phase(
+    engine: &Engine,
+    spaces: &[tessera::Keyspace],
+    sample: &[(u8, Vec<u8>)],
+    threads: usize,
+    label: &str,
+) {
+    let barrier = Barrier::new(threads + 1);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let barrier = &barrier;
+            let stop = &stop;
+            handles.push(scope.spawn(move || {
+                let mut reader = engine.reader();
+                let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+                let mut idx = (tid * sample.len()) / threads;
+                let mut ops = 0u64;
+                barrier.wait();
+                while !stop.load(Relaxed) {
+                    let (ks, ref pre) = sample[idx];
+                    let (mut cnt, mut bytes) = (0u64, 0u64);
+                    let t0 = Instant::now();
+                    let mut scan = reader.prefix(&spaces[usize::from(ks)], pre);
+                    while let Some((k, v)) = scan.next().unwrap() {
+                        cnt += 1;
+                        bytes += (k.len() + v.len()) as u64;
+                    }
+                    let ns = t0.elapsed().as_nanos().clamp(1, 60_000_000_000) as u64;
+                    assert!(cnt > 0, "sampled prefix returned 0 records in Tessera");
+                    std::hint::black_box((cnt, bytes));
+                    hist.record(ns).unwrap();
+                    ops += 1;
+                    idx += 1;
+                    if idx == sample.len() {
+                        idx = 0;
+                    }
+                }
+                (ops, hist)
+            }));
+        }
+        barrier.wait();
+        let started = Instant::now();
+        std::thread::sleep(READ_WINDOW);
+        stop.store(true, Relaxed);
+        let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let elapsed = started.elapsed().as_secs_f64();
+        let total_ops: u64 = out.iter().map(|r| r.0).sum();
+        let mut merged = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+        for (_, h) in &out {
+            merged.add(h).unwrap();
+        }
+        metric(&format!("{label}_ops"), total_ops);
+        metric(&format!("{label}_ops_s"), total_ops as f64 / elapsed);
+        metric(&format!("{label}_p50_ns"), merged.value_at_quantile(0.5));
+        metric(&format!("{label}_p99_ns"), merged.value_at_quantile(0.99));
+    });
+}
+
 /// The settled footprint, split: engine accounting, each level's runs and
-/// the live logical data they hold.
-fn footprint(engine: &Engine, spaces: &[tessera::Keyspace], base_rss: u64) {
+/// the live logical data they hold; optionally runs the settled read phase.
+fn footprint(
+    engine: &Engine,
+    spaces: &[tessera::Keyspace],
+    base_rss: u64,
+    base_footprint: Option<u64>,
+) {
     metric("rss", rss().saturating_sub(base_rss));
+    if let (Some(base_fp), Some(now_fp)) = (base_footprint, phys_footprint_bytes()) {
+        metric("footprint", now_fp.saturating_sub(base_fp));
+        metric("total_ram_bytes", now_fp.saturating_sub(base_fp));
+    }
     vmmap("settled");
     let s = engine.engine_stats();
     for (name, value) in [
@@ -485,19 +736,122 @@ fn footprint(engine: &Engine, spaces: &[tessera::Keyspace], base_rss: u64) {
             l.blocks
         );
     }
-    let mut reader = engine.reader();
+    let do_reads = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
+    let scan_spec = if do_reads { ScanSpec::from_env() } else { None };
+    let mut get_rng = SplitMix64(SAMPLE_SEED);
+    let mut get_seen = 0u64;
+    let mut get_sample: Vec<(u8, Vec<u8>)> = if do_reads {
+        Vec::with_capacity(GET_SAMPLE_CAP)
+    } else {
+        Vec::new()
+    };
+    let mut scan_rng = SplitMix64(SAMPLE_SEED ^ 0x5555_aaaa_5555_aaaa);
+    let mut scan_seen = 0u64;
+    let mut scan_sample: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut last_prefix: Vec<u8> = Vec::new();
+
     let (mut keys, mut key_bytes, mut value_bytes) = (0usize, 0usize, 0usize);
-    for ks in spaces {
-        let mut scan = reader.prefix(ks, b"");
-        while let Some((k, v)) = scan.next().unwrap() {
-            keys += 1;
-            key_bytes += k.len();
-            value_bytes += v.len();
+    {
+        let mut reader = engine.reader();
+        for (ks_idx, ks) in spaces.iter().enumerate() {
+            last_prefix.clear();
+            let mut scan = reader.prefix(ks, b"");
+            while let Some((k, v)) = scan.next().unwrap() {
+                keys += 1;
+                key_bytes += k.len();
+                value_bytes += v.len();
+                if do_reads {
+                    get_seen += 1;
+                    if get_sample.len() < GET_SAMPLE_CAP {
+                        get_sample.push((ks_idx as u8, k.to_vec()));
+                    } else {
+                        let j = get_rng.bound(get_seen) as usize;
+                        if j < GET_SAMPLE_CAP {
+                            get_sample[j] = (ks_idx as u8, k.to_vec());
+                        }
+                    }
+                    if let Some(spec) = scan_spec
+                        && ks_idx == spec.ks
+                        && let Some(pre) = spec.extract(k)
+                        && pre != last_prefix.as_slice()
+                    {
+                        last_prefix.clear();
+                        last_prefix.extend_from_slice(pre);
+                        scan_seen += 1;
+                        if scan_sample.len() < SCAN_SAMPLE_CAP {
+                            scan_sample.push((ks_idx as u8, pre.to_vec()));
+                        } else {
+                            let j = scan_rng.bound(scan_seen) as usize;
+                            if j < SCAN_SAMPLE_CAP {
+                                scan_sample[j] = (ks_idx as u8, pre.to_vec());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     metric("live_keys", keys);
     metric("live_key_bytes", key_bytes);
     metric("live_value_bytes", value_bytes);
+
+    if do_reads {
+        let mut shuffle_rng = SplitMix64(SAMPLE_SEED ^ 0x1234_5678_9abc_def0);
+        shuffle_rng.shuffle(&mut get_sample);
+        shuffle_rng.shuffle(&mut scan_sample);
+
+        metric("get_sample_n", get_sample.len());
+        metric("get_sample_hash", hash_sample(&get_sample));
+        metric("scan_sample_n", scan_sample.len());
+        metric("scan_sample_hash", hash_sample(&scan_sample));
+
+        {
+            let mut reader = engine.reader();
+            let mut found_sum = 0u64;
+            let mut vbytes_sum = 0u64;
+            for (ks, key) in get_sample.iter().take(GET_CHECK_CAP) {
+                if let Some(v) = reader.get(&spaces[usize::from(*ks)], key).unwrap() {
+                    found_sum += 1;
+                    vbytes_sum += v.len() as u64;
+                }
+            }
+            metric("get_check_found", found_sum);
+            metric("get_check_value_bytes", vbytes_sum);
+        }
+
+        if !get_sample.is_empty() {
+            run_get_phase(engine, spaces, &get_sample, 1, "get_1t");
+            run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
+        }
+
+        if !scan_sample.is_empty() {
+            {
+                let mut reader = engine.reader();
+                let mut rec_sum = 0u64;
+                let mut bytes_sum = 0u64;
+                for (ks, pre) in scan_sample.iter().take(SCAN_CHECK_CAP) {
+                    let mut scan = reader.prefix(&spaces[usize::from(*ks)], pre);
+                    while let Some((k, v)) = scan.next().unwrap() {
+                        rec_sum += 1;
+                        bytes_sum += (k.len() + v.len()) as u64;
+                    }
+                }
+                metric("scan_check_records", rec_sum);
+                metric("scan_check_bytes", bytes_sum);
+            }
+            run_scan_phase(engine, spaces, &scan_sample, 1, "scan_1t");
+            run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t");
+        }
+
+        drop(get_sample);
+        drop(scan_sample);
+        drop(last_prefix);
+        metric("post_read_rss", rss().saturating_sub(base_rss));
+        if let (Some(base_fp), Some(now_fp)) = (base_footprint, phys_footprint_bytes()) {
+            metric("post_read_footprint", now_fp.saturating_sub(base_fp));
+            metric("post_read_total_ram_bytes", now_fp.saturating_sub(base_fp));
+        }
+    }
 }
 
 fn delete_probe() {

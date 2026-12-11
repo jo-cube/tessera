@@ -14,14 +14,27 @@ import tempfile
 import time
 
 
+SCAN_SPECS = {
+    "cc-cdx": "0:until:41",
+    "ghcn-windows": "1:prefix:11",
+    "openalex-index": "0:until:0",
+    "openfda-faers": "0:until:0",
+    "wm-history-stream": "3:until:0",
+}
+
+
 def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
     command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), rule,
                *header["keyspaces"]]
-    env = None
+    env = dict(os.environ)
+    if os.environ.get("TESSERA_BENCH_REPLAY_READS") and "TESSERA_BENCH_REPLAY_SCAN_SPEC" not in os.environ:
+        spec = SCAN_SPECS.get(header["workload"])
+        if spec:
+            env["TESSERA_BENCH_REPLAY_SCAN_SPEC"] = spec
     if engine == "rocksdb":
         command[1:1] = ["replay"]
         db = Path("/Volumes/tessbench") / f"{out.name}-{label}"
-        env = dict(os.environ, TESSERA_BENCH_REPLAY_DB=str(db))
+        env["TESSERA_BENCH_REPLAY_DB"] = str(db)
     began = time.time()
     status = "ok"
     with (out / f"{label}.csv").open("w") as log:
