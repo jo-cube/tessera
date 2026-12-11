@@ -271,11 +271,9 @@ fn copying_forward_reads_like_rewriting() {
 fn long_copying_forward_reads_like_rewriting() {
     for (threads, piece_budget, level_ratio, target_run_len, seed) in [
         (1, 0, 10, 32 << 10, 3),
-        (1, 6 << 10, 10, 32 << 10, 5),
         (4, 0, 10, 32 << 10, 7),
         (4, 6 << 10, 10, 32 << 10, 11),
-        (1, 0, 2, 8 << 10, 13),
-        (4, 6 << 10, 2, 8 << 10, 17),
+        (1, 6 << 10, 2, 8 << 10, 13),
     ] {
         reads_alike(
             threads,

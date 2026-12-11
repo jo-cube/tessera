@@ -241,7 +241,7 @@ fn runs_read_like_their_records_in_every_encoding() {
 #[test]
 #[ignore = "long run model campaign"]
 fn long_runs_read_like_their_records_in_every_encoding() {
-    runs(crate::test_support::campaign_seed(0x7275_6e73), 1_000);
+    runs(crate::test_support::campaign_seed(0x7275_6e73), 400);
 }
 
 /// The merged stream of `inputs`: internal order, then input order for

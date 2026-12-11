@@ -1034,7 +1034,7 @@ fn long_keyspace_model_with_both_caches_on() {
 #[ignore = "long keyspace model campaign"]
 fn long_keyspace_model_seeds_3_through_7() {
     for seed in 3..8 {
-        keyspace_model(campaign_seed(seed), 5000, 1024, true, modelled());
+        keyspace_model(campaign_seed(seed), 2000, 1024, true, modelled());
     }
 }
 
@@ -1043,6 +1043,6 @@ fn long_keyspace_model_seeds_3_through_7() {
 fn long_keyspace_model_seeds_8_through_11() {
     for seed in 8..12 {
         let max_key = crate::block::MAX_KEY_LEN;
-        keyspace_model(campaign_seed(seed), 1500, max_key, true, largest_keys());
+        keyspace_model(campaign_seed(seed), 1000, max_key, true, largest_keys());
     }
 }

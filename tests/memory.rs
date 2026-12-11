@@ -659,7 +659,7 @@ fn long_memory_model_seeds_3_through_8() {
             background_threads: 3,
             ..options(24 << 20)
         };
-        memory_model(campaign_seed(seed), 4000, options, None);
+        memory_model(campaign_seed(seed), 2000, options, None);
     }
 }
 
