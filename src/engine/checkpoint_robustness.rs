@@ -776,6 +776,21 @@ fn recovery_names_each_resealed_inconsistency() {
             );
         }
     }
+    // A non-zero partition filter tag without a partition filter is corruption.
+    {
+        let mut bytes = fs::read(&run_path).unwrap();
+        let tag = bytes.len() - 16;
+        bytes[tag..tag + 8].copy_from_slice(&1u64.to_le_bytes());
+        let end = bytes.len() - 4;
+        let sum = crc(&[&bytes[run.run_len as usize..end]]);
+        bytes[end..].copy_from_slice(&sum.to_le_bytes());
+        let resealed = damaged(&|m| m.runs[0].sum = crc(&[&bytes]));
+        rejected_files(
+            &scratch,
+            &[(run_path.clone(), bytes), (manifest_path.clone(), resealed)],
+            "filter",
+        );
+    }
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);

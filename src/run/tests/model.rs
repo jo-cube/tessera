@@ -107,7 +107,7 @@ fn runs(seed: u64, cases: usize) {
         let partition_words: Vec<u8> = run.partition_filter_words().flatten().collect();
         let tag = run.partition().map_or(0, |partition| partition.tag());
         let dict = (run.view().dictionary_id != 0).then(|| Arc::clone(&dictionary));
-        let reload = |keys: &[u8], partition: &[u8], rule| {
+        let reload = |keys: &[u8], partition: &[u8], tag, rule| {
             let filters = PersistedFilters {
                 keys,
                 partition,
@@ -121,9 +121,9 @@ fn runs(seed: u64, cases: usize) {
         };
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [
-            reload(&key_words, &partition_words, rule),
-            reload(&key_words, &partition_words, other),
-            reload(&[], &[], rule),
+            reload(&key_words, &partition_words, tag, rule),
+            reload(&key_words, &partition_words, tag, other),
+            reload(&[], &[], 0, rule),
         ];
         assert_eq!(reloaded[0].filter_bytes(), run.filter_bytes(), "{context}");
         assert_eq!(reloaded[2].filter_bytes(), 0, "{context}");

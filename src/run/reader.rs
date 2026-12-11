@@ -987,6 +987,9 @@ impl Run<Vec<u8>> {
                 .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
         };
         let filter = decode(filters.keys)?;
+        if filters.partition.is_empty() && filters.tag != 0 {
+            return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+        }
         let usable = filters.tag != 0 && filters.tag == filters.rule.tag();
         let partition = decode(filters.partition)?
             .map(|filter| PartitionFilter::new(filter, filters.tag, usable));
