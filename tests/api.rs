@@ -541,8 +541,85 @@ fn stats_cover_each_live_keyspace() {
     assert_eq!(stats.keyspaces.len(), 1);
     assert_eq!(stats.keyspaces[0].name, "data");
     assert_eq!(stats.keyspaces[0].stored_bytes, stats.stored_bytes);
+    assert_eq!(stats.keyspaces[0].logical_bytes, stats.logical_bytes);
     assert_eq!(ks.stats().unwrap(), stats.keyspaces[0]);
     assert!(stats.stored_bytes > 0);
+    assert!(stats.logical_bytes > 0);
+
+    // Exact logical_bytes through memtables, updates, tombstones, compaction,
+    // bulk ingestion, checkpoint/recovery and a dropped keyspace.
+    let scratch = Scratch::new("logical_bytes");
+    let options = Options {
+        memtable_size: 4 << 10,
+        background_compaction: None,
+        ..Options::default()
+    };
+    let engine = Engine::open(&scratch.0, options).unwrap();
+    let a = engine.keyspace("a").unwrap();
+    let b = engine.keyspace("b").unwrap();
+
+    // Memtable writes are excluded from stored_bytes and logical_bytes.
+    a.put(b"k1", b"alpha").unwrap();
+    a.put(b"k2", b"bravo").unwrap();
+    assert_eq!(engine.stats().logical_bytes, 0);
+    assert_eq!(a.stats().unwrap().logical_bytes, 0);
+
+    // Flushing moves records into runs: exact key + value bytes.
+    engine.flush().unwrap();
+    let run1 = (2 + 5) + (2 + 5);
+    assert_eq!(a.stats().unwrap().logical_bytes, run1);
+    assert_eq!(engine.stats().logical_bytes, run1);
+
+    // A second flush keeps both versions and the tombstone's key.
+    a.put(b"k1", b"updated").unwrap();
+    a.delete(b"k2").unwrap();
+    engine.flush().unwrap();
+    let run2 = (2 + 7) + 2;
+    assert_eq!(a.stats().unwrap().logical_bytes, run1 + run2);
+    assert_eq!(engine.stats().logical_bytes, run1 + run2);
+
+    // Compaction drops the overwritten version and the tombstone.
+    while engine
+        .compact(&mut crate::engine::MergeWorkspace::new())
+        .unwrap()
+        .is_some()
+    {}
+    let live_a = 2 + 7;
+    assert_eq!(a.stats().unwrap().logical_bytes, live_a);
+    assert_eq!(engine.stats().logical_bytes, live_a);
+
+    // Bulk ingestion publishes directly as a run.
+    let mut batch = WriteBatch::new();
+    let mut ingested_b = 0usize;
+    for i in 0..100u32 {
+        let key = format!("ing/{i:03}");
+        let val = format!("value-{i:03}-padding-for-bulk-ingest-threshold");
+        ingested_b += key.len() + val.len();
+        batch.put(&b, key.as_bytes(), val.as_bytes());
+    }
+    engine.write(&batch).unwrap();
+    assert_eq!(b.stats().unwrap().logical_bytes, ingested_b);
+    assert_eq!(engine.stats().logical_bytes, live_a + ingested_b);
+
+    // Checkpoint and recovery preserve exact logical_bytes.
+    engine.checkpoint().unwrap();
+    drop(a);
+    drop(b);
+    engine.close().unwrap();
+    let recovered = Engine::open(&scratch.0, options).unwrap();
+    let a = recovered.keyspace("a").unwrap();
+    let b = recovered.keyspace("b").unwrap();
+    assert_eq!(a.stats().unwrap().logical_bytes, live_a);
+    assert_eq!(b.stats().unwrap().logical_bytes, ingested_b);
+    assert_eq!(recovered.stats().logical_bytes, live_a + ingested_b);
+
+    // Dropping a keyspace removes its logical_bytes from Stats.
+    drop(b);
+    assert!(recovered.drop_keyspace("b").unwrap());
+    assert_eq!(recovered.stats().logical_bytes, live_a);
+    assert_eq!(a.stats().unwrap().logical_bytes, live_a);
+    drop(a);
+    recovered.close().unwrap();
 }
 
 #[test]

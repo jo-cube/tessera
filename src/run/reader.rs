@@ -210,6 +210,9 @@ struct RunBacking<B> {
     /// Logical record bytes (keys, values and per-record input overhead),
     /// matching the metric run builders cut against `target_run_len`.
     logical_len: usize,
+    /// Uncompressed key and value bytes of the physical run's records
+    /// (tombstones count their key).
+    payload_bytes: usize,
     /// Which blocks are settled, recorded when the run was built or
     /// validated; `None` if none is.
     settled: Option<SettledCounts>,
@@ -278,6 +281,7 @@ impl RunLayout {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BlockSizes {
     pub logical_len: usize,
+    pub payload_bytes: usize,
     pub largest_block: usize,
     pub sample_weight: u64,
     pub raw_block_bytes: u64,
@@ -358,6 +362,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 sample_weight: sizes.sample_weight,
                 raw_block_bytes: sizes.raw_block_bytes,
                 logical_len: sizes.logical_len,
+                payload_bytes: sizes.payload_bytes,
                 settled: sizes.settled,
             }),
             slice: None,
@@ -396,6 +401,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 sample_weight: sizes.sample_weight,
                 raw_block_bytes: sizes.raw_block_bytes,
                 logical_len: sizes.logical_len,
+                payload_bytes: sizes.payload_bytes,
                 settled: sizes.settled,
             }),
             slice: None,
@@ -434,6 +440,31 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// input overhead), matching the length runs are cut against.
     pub(crate) fn logical_len(&self) -> usize {
         self.backing.logical_len
+    }
+
+    /// Uncompressed key and value bytes of the physical run's records
+    /// (tombstones count their key).
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.backing.payload_bytes
+    }
+
+    /// Independent count of uncompressed key and value bytes decoded from
+    /// every block of the physical run, ignoring any slice bounds.
+    #[cfg(test)]
+    pub(crate) fn decoded_payload_bytes(&self) -> usize {
+        let view = self.view();
+        let mut workspace = ReadWorkspace::new();
+        let mut total = 0usize;
+        for block in 0..view.block_count() {
+            let frame = view.frame(block).expect(VALIDATED);
+            let bytes = workspace.load(&frame).expect(VALIDATED);
+            let block_view = BlockView::open(bytes).expect(VALIDATED);
+            let mut pos = BlockPosition::new();
+            while let Some(record) = pos.next_record(block_view).expect(VALIDATED) {
+                total += super::payload_len(record.key, record.value);
+            }
+        }
+        total
     }
 
     pub(crate) fn reclaimable(&self) -> bool {
@@ -546,6 +577,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 sample_weight: self.backing.sample_weight,
                 raw_block_bytes: self.backing.raw_block_bytes,
                 logical_len: self.backing.logical_len,
+                payload_bytes: self.backing.payload_bytes,
                 settled: self.backing.settled.clone(),
             }),
             slice: self.slice.clone(),
@@ -1986,10 +2018,11 @@ impl<'a> RunView<'a> {
         0
     }
 
-    /// The records of `block` if every one has sequence 0 and a value, or 0.
-    /// Views of borrowed bytes report 0 for every block.
-    pub(super) fn settled_records(self, block: usize) -> usize {
-        self.settled.map_or(0, |counts| counts.records(block))
+    /// The `(records, payload_bytes)` of `block` if every record has
+    /// sequence 0 and a value, or `None`. Views of borrowed bytes report
+    /// `None` for every block.
+    pub(super) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
+        self.settled.and_then(|counts| counts.block(block))
     }
 
     /// Whether whole blocks of this view may be copied into a merge's
@@ -2498,6 +2531,7 @@ fn validate(
         let decoded = workspace.load(&frame)?;
 
         let records_before = walk.record_count;
+        let payload_before = walk.payload_bytes;
         let mut first_in_run = block == 0;
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
@@ -2546,9 +2580,12 @@ fn validate(
             return Err(corrupt(bytes.len(), RunCorruption::InvalidFilter));
         }
         settled.push(if walk.block_settled {
-            u32::try_from(walk.record_count - records_before).unwrap_or(u32::MAX)
+            (
+                u32::try_from(walk.record_count - records_before).unwrap_or(u32::MAX),
+                walk.payload_bytes - payload_before,
+            )
         } else {
-            0
+            (0, 0)
         });
         view.append_index_key(block, &mut index_key)?;
         let order = index_key.cmp(&walk.key);
@@ -2573,6 +2610,7 @@ fn validate(
         walk.record_count
             .saturating_mul(super::RECORD_INPUT_OVERHEAD),
     );
+    sizes.payload_bytes = walk.payload_bytes;
     sizes.settled = SettledCounts::from_blocks(&settled);
     Ok((seqs, walk.reclaimable, sizes))
 }

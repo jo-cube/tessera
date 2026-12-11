@@ -494,15 +494,18 @@ impl Engine {
                 KeyspaceStats {
                     name: name.to_string(),
                     stored_bytes: space.run_bytes + space.dictionary_storage(),
+                    logical_bytes: space.runs.backings.logical,
                 }
             })
             .collect();
         let stored_bytes = keyspaces.iter().map(|ks| ks.stored_bytes).sum();
+        let logical_bytes = keyspaces.iter().map(|ks| ks.logical_bytes).sum();
         let blocks = self.core.blocks.as_ref().map(|cache| cache.stats());
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
             stored_bytes,
+            logical_bytes,
             snapshot_bytes: usage.snapshots,
             block_cache_hits: blocks.map_or(0, |b| b.hits),
             block_cache_misses: blocks.map_or(0, |b| b.misses),
@@ -727,6 +730,7 @@ impl Keyspace {
         Ok(KeyspaceStats {
             name: self.name.to_string(),
             stored_bytes: space.run_bytes + space.dictionary_storage(),
+            logical_bytes: space.runs.backings.logical,
         })
     }
 }
@@ -758,6 +762,11 @@ pub struct Stats {
     /// Stored bytes of every keyspace's runs, after compression, plus live
     /// keyspace dictionary bytes.
     pub stored_bytes: usize,
+    /// Uncompressed key and value bytes of the records held in every
+    /// keyspace's runs, including every retained version and tombstone
+    /// (tombstones count their key) and excluding memtables; the sum of
+    /// [`KeyspaceStats::logical_bytes`].
+    pub logical_bytes: usize,
     /// Retired runs and memtables held outside the live catalog (by snapshots,
     /// scans, dropped keyspaces and transient publication cleanup); excludes
     /// live-memtable pinned history and retired dictionaries.
@@ -781,6 +790,11 @@ pub struct KeyspaceStats {
     /// Stored bytes of its runs, after compression, plus its live dictionary
     /// bytes; the keyspaces' figures sum to [`Stats::stored_bytes`].
     pub stored_bytes: usize,
+    /// Uncompressed key and value bytes of the records held in its runs,
+    /// including every retained version and tombstone (tombstones count their
+    /// key) and excluding memtables; the keyspaces' figures sum to
+    /// [`Stats::logical_bytes`].
+    pub logical_bytes: usize,
 }
 
 const _: () = {

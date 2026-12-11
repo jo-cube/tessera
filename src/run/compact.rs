@@ -939,8 +939,10 @@ impl Forward<'_> {
             self.copied_scope = false;
             self.stats.segments += 1;
         }
-        let records = view.settled_records(block);
-        if !clear || records == 0 {
+        let Some((records, payload_bytes)) = view.settled_block(block) else {
+            return Ok(0);
+        };
+        if !clear {
             return Ok(0);
         }
         let last = view.last_key(block)?;
@@ -961,7 +963,14 @@ impl Forward<'_> {
             .map(|changes| move |key: &[u8]| partitions.extend(changes.hash_if_new(key)));
         let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
-        if !output.copy(&frame, &self.last_key, records, first, &self.partitions)? {
+        if !output.copy(
+            &frame,
+            &self.last_key,
+            records,
+            payload_bytes,
+            first,
+            &self.partitions,
+        )? {
             return Ok(0);
         }
         self.stats.inherited += u64::from(!self.copied_scope);
@@ -1120,6 +1129,7 @@ impl<'c> Output<'c> {
         frame: &Frame<'_>,
         last: &[u8],
         records: usize,
+        payload_bytes: usize,
         first: Option<&[u8]>,
         partitions: &[u64],
     ) -> Result<bool, Halt> {
@@ -1133,7 +1143,7 @@ impl<'c> Output<'c> {
             self.finish_run().map_err(|()| Halt::Refused)?;
         }
         let builder = self.builder();
-        let copied = builder.copy_frame(frame, last, records, first, partitions)?;
+        let copied = builder.copy_frame(frame, last, records, payload_bytes, first, partitions)?;
         if builder.output_refused() {
             return Err(Halt::Refused);
         }

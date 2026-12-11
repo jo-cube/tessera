@@ -90,6 +90,7 @@ pub struct RunBuilder {
     record_count: usize,
     reclaimable: bool,
     logical_len: usize,
+    payload_bytes: usize,
     largest_block: usize,
     sample_weight: u64,
     raw_block_bytes: u64,
@@ -100,11 +101,13 @@ pub struct RunBuilder {
     partition_hashes: Option<PartitionHashes>,
     output_budget: Option<Arc<OutputBudget>>,
     output_refused: bool,
-    /// Per indexed block, its records if all have sequence 0 and a value,
-    /// otherwise 0.
-    settled: Vec<u32>,
+    /// Per indexed block, its `(records, payload_bytes)` if all have
+    /// sequence 0 and a value, otherwise `(0, 0)`.
+    settled: Vec<(u32, usize)>,
     /// Whether every record of the open block has sequence 0 and a value.
     open_settled: bool,
+    /// Key and value bytes of the records in the open block.
+    open_payload_bytes: usize,
     /// The ledger the pool charges, which also holds [`Self::oversized`].
     ledger: Arc<Ledger>,
     /// Build workspace charged while the open block holds one record longer
@@ -152,6 +155,7 @@ impl RunBuilder {
             record_count: 0,
             reclaimable: false,
             logical_len: 0,
+            payload_bytes: 0,
             largest_block: 0,
             sample_weight: 0,
             raw_block_bytes: 0,
@@ -163,6 +167,7 @@ impl RunBuilder {
             output_refused: false,
             settled: Vec::new(),
             open_settled: true,
+            open_payload_bytes: 0,
             ledger: Arc::clone(pool.ledger()),
             oversized: None,
         }
@@ -259,9 +264,12 @@ impl RunBuilder {
             self.min_key_len = key.len();
             self.charge_output();
         }
+        let payload = super::payload_len(key, value);
+        self.payload_bytes = self.payload_bytes.saturating_add(payload);
+        self.open_payload_bytes = self.open_payload_bytes.saturating_add(payload);
         self.logical_len = self
             .logical_len
-            .saturating_add(super::input_len(key, value));
+            .saturating_add(payload.saturating_add(super::RECORD_INPUT_OVERHEAD));
         self.reclaimable |= value == Value::Tombstone || duplicate;
         self.open_settled &= seq == 0 && value != Value::Tombstone;
         self.last_seq = seq;
@@ -372,6 +380,7 @@ impl RunBuilder {
         frame: &Frame<'_>,
         last_key: &[u8],
         records: usize,
+        payload_bytes: usize,
         first_key: Option<&[u8]>,
         partitions: &[u64],
     ) -> Result<bool, CorruptRun> {
@@ -441,8 +450,10 @@ impl RunBuilder {
             last_key,
             offset,
         );
-        self.settled
-            .push(u32::try_from(records).expect("bounded block"));
+        self.settled.push((
+            u32::try_from(records).expect("bounded block"),
+            payload_bytes,
+        ));
         if let Some(hashes) = &mut self.partition_hashes {
             partitions.iter().for_each(|&hash| hashes.add_hash(hash));
         }
@@ -453,6 +464,7 @@ impl RunBuilder {
         self.largest_block = self.largest_block.max(frame.decoded_len);
         self.sample_weight += frame.decoded_len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += frame.decoded_len as u64;
+        self.payload_bytes = self.payload_bytes.saturating_add(payload_bytes);
         self.logical_len = self.logical_len.saturating_add(
             frame
                 .decoded_len
@@ -574,6 +586,7 @@ impl RunBuilder {
             self.reclaimable,
             BlockSizes {
                 logical_len: self.logical_len,
+                payload_bytes: self.payload_bytes,
                 largest_block: self.largest_block,
                 sample_weight: self.sample_weight,
                 raw_block_bytes: self.raw_block_bytes,
@@ -595,11 +608,15 @@ impl RunBuilder {
         self.compressor.begin_segment(&[], self.raw_cap);
         self.hint_len = self.raw_cap;
         let settled = if self.open_settled {
-            u32::try_from(self.block.len()).expect("bounded block")
+            (
+                u32::try_from(self.block.len()).expect("bounded block"),
+                self.open_payload_bytes,
+            )
         } else {
-            0
+            (0, 0)
         };
         self.open_settled = true;
+        self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
         self.block.seal();
         let raw_len = self.block.sealed().len();
@@ -658,6 +675,9 @@ impl RunBuilder {
                 .append_projected(record.key, record.seq, record.value, p)
                 .expect("one record fits");
             self.pending_key_bytes += record.key.len();
+            self.open_payload_bytes = self
+                .open_payload_bytes
+                .saturating_add(super::payload_len(record.key, record.value));
             self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
         }
         if !keep_tail {
@@ -732,9 +752,12 @@ impl RunBuilder {
             return;
         }
         let settled = if self.open_settled {
-            u32::try_from(self.block.len()).expect("bounded block")
+            (
+                u32::try_from(self.block.len()).expect("bounded block"),
+                self.open_payload_bytes,
+            )
         } else {
-            0
+            (0, 0)
         };
         let number = self.table.len() / TABLE_ENTRY_LEN;
         push_index(
@@ -746,6 +769,7 @@ impl RunBuilder {
         );
         self.settled.push(settled);
         self.open_settled = true;
+        self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
         self.block.seal();
         let len = self.block.sealed().len();

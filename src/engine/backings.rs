@@ -9,6 +9,7 @@ pub(super) struct Backings {
     aliases: BTreeMap<usize, usize>,
     pub(super) stored: usize,
     pub(super) held: usize,
+    pub(super) logical: usize,
 }
 
 impl Backings {
@@ -18,6 +19,7 @@ impl Backings {
         if *count == 0 {
             self.stored += run.run.stored_len();
             self.held += run.run.held_bytes();
+            self.logical += run.run.payload_bytes();
         }
         *count += 1;
     }
@@ -31,6 +33,7 @@ impl Backings {
             self.aliases.remove(&id);
             self.stored -= run.run.stored_len();
             self.held -= run.run.held_bytes();
+            self.logical -= run.run.payload_bytes();
         }
     }
 

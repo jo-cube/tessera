@@ -118,7 +118,7 @@ fn records(runs: &[Run<Vec<u8>>]) -> Vec<Physical> {
 fn settled(run: &Run<Vec<u8>>) -> Vec<usize> {
     let view = run.view();
     (0..view.block_count())
-        .map(|block| view.settled_records(block))
+        .map(|block| view.settled_block(block).map_or(0, |(n, _)| n))
         .collect()
 }
 
@@ -200,7 +200,12 @@ fn copying_shared_dictionary_frames_respects_output_run_targets() {
             })
             .sum();
         assert_eq!(run.sample_weight(), weight);
+        assert_eq!(run.payload_bytes(), run.decoded_payload_bytes());
     }
+    assert_eq!(
+        output.runs.iter().map(Run::payload_bytes).sum::<usize>(),
+        run.payload_bytes()
+    );
     assert!(output.copied.blocks + output.runs.len() as u64 >= run.block_count() as u64);
     assert!(
         output

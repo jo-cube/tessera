@@ -146,6 +146,9 @@ fn keyspaces_hold_the_same_keys_apart() {
     assert_eq!(stats.keyspaces.len(), 130);
     let stored: usize = stats.keyspaces.iter().map(|ks| ks.stored_bytes).sum();
     assert_eq!(stored, stats.stored_bytes);
+    let logical: usize = stats.keyspaces.iter().map(|ks| ks.logical_bytes).sum();
+    assert_eq!(logical, stats.logical_bytes);
+    assert_logical_bytes(&engine, true);
     let before: Vec<_> = stats
         .keyspaces
         .iter()
@@ -159,6 +162,11 @@ fn keyspaces_hold_the_same_keys_apart() {
         after.stored_bytes,
         before.iter().map(|ks| ks.stored_bytes).sum::<usize>()
     );
+    assert_eq!(
+        after.logical_bytes,
+        before.iter().map(|ks| ks.logical_bytes).sum::<usize>()
+    );
+    assert_logical_bytes(&engine, true);
     let mut reader = engine.reader();
     for (i, ks) in picked.iter().enumerate().filter(|(i, _)| *i != 3) {
         assert_eq!(reader.get(ks, b"a").unwrap(), Some(&[i as u8, 1][..]));
@@ -725,6 +733,15 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                         .collect::<Vec<_>>(),
                     model.keys().copied().collect::<Vec<_>>()
                 );
+                assert_eq!(
+                    stats.logical_bytes,
+                    stats
+                        .keyspaces
+                        .iter()
+                        .map(|ks| ks.logical_bytes)
+                        .sum::<usize>()
+                );
+                assert_logical_bytes(&engine, false);
             }
             Step::Checkpoint => {
                 engine.checkpoint().unwrap();
@@ -858,6 +875,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
             names.sort_unstable();
             assert_eq!(engine.keyspaces(), names, "step {at}");
             dictionary_cuts += usize::from(recovered_shapes(&engine).1);
+            assert_logical_bytes(&engine, false);
             let mut reader = engine.reader();
             for (name, records) in &model {
                 let ks = engine.keyspace(name).unwrap();
@@ -871,7 +889,10 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         assert_eq!(hits > 0, size > 0, "{hits} hits in a cache of {size} bytes");
     }
     snapshots.clear();
+    engine.wait_for_compaction().unwrap();
+    assert_logical_bytes(&engine, true);
     drop_every_keyspace(&engine, &model);
+    assert_eq!(engine.stats().logical_bytes, 0);
     // The model reaches every state it checkpoints inside.
     assert!(
         inside.iter().all(|&n| n > 0),
@@ -888,6 +909,45 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
 /// Drops every keyspace while a snapshot holds them all. Their cached
 /// records are forgotten at once; their cached blocks stay while the
 /// snapshot still reads them and leave once nothing holds their runs.
+/// Compares each live keyspace's `logical_bytes` against an independent decode
+/// of every unique physical run backing it holds.
+fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
+    let expected: BTreeMap<String, usize> = {
+        let state = engine.core.read_shared();
+        state
+            .names
+            .iter()
+            .map(|(name, id)| {
+                let space = &state.keyspaces[id];
+                let mut seen = std::collections::HashSet::new();
+                let decoded: usize = space
+                    .runs
+                    .iter()
+                    .filter(|r| seen.insert(r.run.storage_id()))
+                    .map(|r| r.run.decoded_payload_bytes())
+                    .sum();
+                assert_eq!(
+                    space.runs.backings.logical, decoded,
+                    "logical_bytes mismatch for keyspace {name}"
+                );
+                (name.to_string(), decoded)
+            })
+            .collect()
+    };
+    if quiescent {
+        let stats = engine.stats();
+        let total: usize = expected.values().sum();
+        assert_eq!(stats.logical_bytes, total);
+        for ks in &stats.keyspaces {
+            assert_eq!(
+                ks.logical_bytes, expected[&ks.name],
+                "public logical_bytes mismatch for keyspace {}",
+                ks.name
+            );
+        }
+    }
+}
+
 fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
     let spaces: Vec<_> = engine
         .keyspaces()
