@@ -715,6 +715,30 @@ fn recovery_names_each_resealed_inconsistency() {
             "invalid table file",
         );
     }
+    // A table record whose user key exceeds MAX_KEY_LEN is corruption, even in a dropped keyspace.
+    for keyspace in [0, 1] {
+        let mut key = vec![keyspace];
+        key.extend(vec![b'k'; crate::block::MAX_KEY_LEN + 1]);
+        let mut bytes = Vec::new();
+        let entry = encode_table(
+            &mut bytes,
+            entry.id,
+            entry.cohort,
+            (0, manifest.last_seq),
+            std::iter::once(crate::block::Record {
+                key: &key,
+                seq: manifest.last_seq,
+                value: Value::Bytes(b"large"),
+            }),
+        )
+        .unwrap();
+        let resealed = damaged(&|m| m.tables[0] = entry.clone());
+        rejected_files(
+            &scratch,
+            &[(path.clone(), bytes), (manifest_path.clone(), resealed)],
+            "invalid table file",
+        );
+    }
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);

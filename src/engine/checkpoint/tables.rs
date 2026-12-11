@@ -220,6 +220,9 @@ pub(super) fn recover_tables(
                 let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
                     return Err(damaged(Damage::Table));
                 };
+                if key.len() > MAX_KEY_LEN {
+                    return Err(damaged(Damage::Table));
+                }
                 if keyspace >= manifest.next_keyspace {
                     return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
                 }
