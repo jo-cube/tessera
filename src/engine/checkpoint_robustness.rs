@@ -151,6 +151,90 @@ fn reseal_run(bytes: &mut [u8], original: &[u8]) {
 /// `TESSERA_TEST_SEED` when that is set.
 const MUTATION_SEED: u64 = 0x6861_7264_656e_696e;
 
+/// Truncates and reseals checkpoint files at lengths around their header,
+/// record and trailer boundaries, asserting that recovery never panics and
+/// rejects every damaged shape as corruption.
+fn boundary_lengths(
+    scratch: &Scratch,
+    options: Options,
+    manifest_path: &Path,
+    original_manifest: &[u8],
+    manifest: &Manifest,
+) {
+    let run = &manifest.runs[0];
+    let run_path = scratch.0.join(RUNS).join(run_name(run.id));
+    let run_original = fs::read(&run_path).unwrap();
+    let table = &manifest.tables[0];
+    let table_path = scratch.0.join(TABLES).join(run_name(table.id));
+    let table_original = fs::read(&table_path).unwrap();
+
+    let check = |path: &Path, original: &[u8], bytes: &[u8], manifest_bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::write(manifest_path, manifest_bytes).unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
+        fs::write(path, original).unwrap();
+        fs::write(manifest_path, original_manifest).unwrap();
+        let error = match result.expect("boundary-length recovery panicked") {
+            Ok(engine) => {
+                let _ = engine.close();
+                panic!("boundary-length recovery accepted {} bytes", bytes.len());
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::Corruption, "{error:?}");
+    };
+
+    // Manifest lengths across the header and checksum boundary.
+    for len in 0..=MANIFEST_HEADER_LEN + 8 {
+        if len == original_manifest.len() {
+            continue;
+        }
+        let mut bytes = original_manifest[..len.min(original_manifest.len())].to_vec();
+        if bytes.len() >= 4 {
+            reseal(&mut bytes);
+        }
+        check(manifest_path, original_manifest, &bytes, &bytes);
+    }
+
+    // Run file lengths across the 16-byte filter trailer boundary.
+    for len in 0..=20 {
+        let mut bytes = vec![0; len];
+        if bytes.len() >= 4 {
+            reseal(&mut bytes);
+        }
+        let mut updated = Manifest::decode(original_manifest).unwrap();
+        updated.runs[0].len = len as u64;
+        updated.runs[0].run_len = 0;
+        updated.runs[0].sum = crc(&[&bytes]);
+        let manifest_bytes = updated.encode().unwrap();
+        check(&run_path, &run_original, &bytes, &manifest_bytes);
+    }
+
+    // Table file lengths across header (56), trailer (12) and record-header (16) boundaries.
+    for len in 0..=96 {
+        if len == table_original.len() {
+            continue;
+        }
+        let mut bytes = table_original[..len.min(table_original.len())].to_vec();
+        bytes.resize(len, 0);
+        if bytes.len() >= 12 {
+            let count_at = bytes.len() - 12;
+            bytes[count_at..count_at + 8].copy_from_slice(&0u64.to_le_bytes());
+            reseal(&mut bytes);
+        }
+        let mut updated = Manifest::decode(original_manifest).unwrap();
+        updated.tables[0].len = len as u64;
+        updated.tables[0].records = 0;
+        updated.tables[0].sum = if bytes.len() >= 4 {
+            crc(&[&bytes[..bytes.len() - 4]])
+        } else {
+            crc(&[&bytes])
+        };
+        let manifest_bytes = updated.encode().unwrap();
+        check(&table_path, &table_original, &bytes, &manifest_bytes);
+    }
+}
+
 fn mutations(iterations: usize, seed: u64) {
     let started = Instant::now();
     let mut rng = Rng(seed);
@@ -385,6 +469,15 @@ fn mutations(iterations: usize, seed: u64) {
             let recovered = Engine::open(&scratch.0, options).unwrap();
             assert_eq!(contents(&recovered), expected);
             recovered.close().unwrap();
+            if compression == Compression::Uncompressed && filters {
+                boundary_lengths(
+                    &scratch,
+                    options,
+                    &manifest_path,
+                    &original_manifest,
+                    &manifest,
+                );
+            }
         }
     }
     eprintln!(
