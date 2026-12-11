@@ -322,7 +322,10 @@ still publish. If the worker fails or stops, waiting writers try synchronous
 compaction and report its error if that fails.
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
-`Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
+`Stats::stored_bytes`) and `logical_bytes` (summing to
+`Stats::logical_bytes`: uncompressed key and value bytes of the records held
+in its runs, including retained versions and tombstones, excluding
+memtables); memtable bytes are shared and not split per keyspace.
 A write group admitted together can land up to one group (at most 1 MiB of
 payload) past the writer ceiling `W`. Checked-out reader buffers, queued
 write-queue copies (up to 1 MiB per waiting writer),

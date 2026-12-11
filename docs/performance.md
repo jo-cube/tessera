@@ -109,9 +109,9 @@ larger than RAM and per-write durability, which Tessera does not.
 
 ## Measuring a workload
 
-- **`Engine::stats()`:** compare `stored_bytes` (total and per keyspace) with
-  raw bytes written to observe your dataset's compression ratio, and watch
-  `memory_used` and `snapshot_bytes`.
+- **`Engine::stats()`:** divide `logical_bytes` by `stored_bytes` (total or
+  per keyspace) to observe your dataset's compression ratio on the records
+  currently held in runs, and watch `memory_used` and `snapshot_bytes`.
 - **Diagnostics counters:** run `cargo run --release --features diagnostics
   --example counters` (via `scripts/validate.sh exec` for large scenarios) to
   inspect per-level raw/stored bytes, write amplification, sequence erasure and
