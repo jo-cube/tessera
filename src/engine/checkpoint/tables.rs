@@ -138,7 +138,7 @@ pub(super) fn decode_table<'a>(
     let mut records = Vec::with_capacity(entry.records as usize);
     let mut at = HEADER_LEN;
     while at < end {
-        let fixed = bytes.get(at..at + RECORD_LEN).ok_or(Damage::Table)?;
+        let fixed = bytes[..end].get(at..at + RECORD_LEN).ok_or(Damage::Table)?;
         let key_word = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let key_len = (key_word & !TOMBSTONE) as usize;
         let value_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;

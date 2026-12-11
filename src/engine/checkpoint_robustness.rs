@@ -694,6 +694,27 @@ fn recovery_names_each_resealed_inconsistency() {
             ORDER,
         );
     }
+    // A table record header overlapping the trailer is corruption.
+    for remaining in 1..16 {
+        let mut bytes = table_file[..second].to_vec();
+        bytes[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend(vec![0; remaining]);
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        reseal(&mut bytes);
+        let resealed = damaged(&|m| {
+            m.last_seq = u64::MAX;
+            m.tables[0].to = u64::MAX;
+            m.tables[0].records = 1;
+            m.tables[0].len = bytes.len() as u64;
+            m.tables[0].sum = crc(&[&bytes[..bytes.len() - 4]]);
+        });
+        rejected_files(
+            &scratch,
+            &[(path.clone(), bytes), (manifest_path.clone(), resealed)],
+            "invalid table file",
+        );
+    }
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);
