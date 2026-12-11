@@ -489,7 +489,7 @@ mod tests {
 
     /// Every file under `dir` with its length and contents, to show that a
     /// failed open changed nothing.
-    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    pub(super) fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut out = Vec::new();
         let mut pending = vec![dir.to_owned()];
         while let Some(at) = pending.pop() {

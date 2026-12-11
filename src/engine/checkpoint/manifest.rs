@@ -386,8 +386,8 @@ impl Manifest {
                 || (level > 0 && flush != 0)
                 || (position, level, flush) < previous
                 || flush == u64::MAX
-                || run_len > len.saturating_sub(super::write::FILTER_TRAILER_LEN as u64)
-                || len < 4
+                || len < super::write::FILTER_TRAILER_LEN as u64
+                || run_len > len - super::write::FILTER_TRAILER_LEN as u64
             {
                 return Err(Damage::Order);
             }

@@ -457,10 +457,24 @@ fn rejected_files(scratch: &Scratch, files: &[(PathBuf, Vec<u8>)], message: &str
     for (path, bytes) in files {
         fs::write(path, bytes).unwrap();
     }
-    let error = Engine::open(&scratch.0, Options::default()).unwrap_err();
+    // Include unlisted files, and restore the fixture even if recovery panics.
+    fs::write(scratch.0.join(LOCK), []).unwrap();
+    let before = super::tests::files(&scratch.0);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Engine::open(&scratch.0, Options::default())
+    }));
+    let after = super::tests::files(&scratch.0);
     for ((path, _), original) in files.iter().zip(originals) {
         fs::write(path, original).unwrap();
     }
+    assert_eq!(before, after, "recovery changed checkpoint files");
+    let error = match result.expect("recovery panicked") {
+        Ok(engine) => {
+            let _ = engine.close();
+            panic!("recovery accepted {message}");
+        }
+        Err(error) => error,
+    };
     assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
     assert!(error.to_string().contains(message), "{error}");
 }
@@ -660,6 +674,24 @@ fn recovery_names_each_resealed_inconsistency() {
             &scratch,
             &[(path.clone(), bytes), (manifest_path, resealed)],
             "invalid table file",
+        );
+    }
+    // A run file shorter than its filter trailer is corruption, even when run_len is zero.
+    let (_, manifest_path, _) = committed_manifest(&scratch.0).unwrap();
+    let run = &manifest.runs[0];
+    let run_path = scratch.0.join(RUNS).join(run_name(run.id));
+    for len in 4..16 {
+        let mut bytes = vec![0; len];
+        reseal(&mut bytes);
+        let resealed = damaged(&|m| {
+            m.runs[0].len = len as u64;
+            m.runs[0].run_len = 0;
+            m.runs[0].sum = crc(&[&bytes]);
+        });
+        rejected_files(
+            &scratch,
+            &[(run_path.clone(), bytes), (manifest_path.clone(), resealed)],
+            ORDER,
         );
     }
     // The undamaged checkpoint still opens, with every keyspace.
