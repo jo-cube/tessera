@@ -493,26 +493,33 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             },
         ));
     }
+    let mut directories = Vec::with_capacity(manifest.keyspaces.len());
+    let mut workspace = MergeWorkspace::new();
+    for runs in &runs_by_keyspace {
+        let published: Vec<_> = runs.iter().map(|(_, _, run)| Arc::clone(run)).collect();
+        let directory = RunDirectory::build(&published);
+        validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
+        directories.push(directory);
+    }
     let tables = recover_tables(
         dir,
         &manifest,
+        &directories,
         (options.partition_count(), options.partition_key),
         &pool,
     )?;
-    let mut keyspaces = Vec::with_capacity(manifest.keyspaces.len());
-    let mut workspace = MergeWorkspace::new();
-    for (keyspace, runs) in manifest.keyspaces.into_iter().zip(runs_by_keyspace) {
-        let published: Vec<_> = runs.iter().map(|(_, _, run)| Arc::clone(run)).collect();
-        let directory = Arc::new(RunDirectory::build(&published));
-        validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
-        keyspaces.push(LoadedKeyspace {
+    let keyspaces = manifest
+        .keyspaces
+        .into_iter()
+        .zip(runs_by_keyspace)
+        .map(|(keyspace, runs)| LoadedKeyspace {
             active_dictionary: dictionaries.get(&keyspace.active_dictionary).cloned(),
             id: keyspace.id,
             name: keyspace.name,
             depth: keyspace.depth,
             runs,
-        });
-    }
+        })
+        .collect();
     Ok(Loaded {
         ceiling: manifest.last_seq,
         metadata: manifest.metadata,

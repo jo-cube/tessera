@@ -190,6 +190,12 @@ impl RunDirectory {
     pub(super) fn group_count(&self) -> usize {
         self.level0.groups.len() + self.groups.len()
     }
+    pub(super) fn max_seq(&self) -> u64 {
+        self.level0
+            .intervals
+            .max_seq()
+            .max(self.groups.first().map_or(0, |group| group.max_seq))
+    }
 
     /// Requested reachable page/array payloads, excluding runs, Arc control
     /// words, allocator rounding and the outer directory. Each version counts

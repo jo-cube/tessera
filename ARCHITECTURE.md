@@ -454,7 +454,8 @@ directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
 sync parent; then GC files outside the union of the new and previous
 manifests. Recovery reads only `CURRENT` and validates every frame,
 dictionary, record, filter and cross-run copy. Then, for each cohort in the
-table files, it routes the records to the opening engine's partitions,
+table files, it checks that every live record is newer than any run version of
+the same key, routes the records to the opening engine's partitions,
 skipping dropped keyspaces' records, sorts each partition's by key, keeps
 each key's newest record and builds a frozen table from them leaf by leaf.
 The cohort returns frozen under its ID, so checkpoints list its files again,

@@ -192,11 +192,13 @@ pub(super) struct RecoveredCohort {
 pub(super) fn recover_tables(
     dir: &Path,
     manifest: &Manifest,
+    directories: &[super::super::directory::RunDirectory],
     (partitions, partition_key): (usize, crate::PartitionKey),
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>, OpenError> {
     let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
     let mut cohorts = Vec::new();
+    let mut lookup = crate::run::LogicalWorkspace::default();
     // The highest sequence number loaded so far.
     let mut last = 0;
     // A manifest lists each cohort's files together.
@@ -226,11 +228,21 @@ pub(super) fn recover_tables(
                 if keyspace >= manifest.next_keyspace {
                     return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
                 }
-                if (manifest.keyspaces)
-                    .binary_search_by_key(&keyspace, |space| space.id)
-                    .is_err()
-                {
+                let Ok(space) =
+                    (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id)
+                else {
                     continue;
+                };
+                if directories[space].max_seq() >= record.seq
+                    && crate::run::has_version_at(
+                        directories[space].lookup(),
+                        key,
+                        record.seq,
+                        &mut lookup,
+                    )
+                    .map_err(|error| damaged(Damage::Run(error)))?
+                {
+                    return Err(damaged(Damage::Order));
                 }
                 parts[partition_key.partition_of(key, partitions)].push(record);
                 let value_len = match record.value {

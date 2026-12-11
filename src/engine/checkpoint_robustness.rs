@@ -739,6 +739,43 @@ fn recovery_names_each_resealed_inconsistency() {
             "invalid table file",
         );
     }
+    // A table record at or below a run version of the same key is corruption,
+    // whether values match or a tombstone conflicts, even when hidden by a newer record.
+    for value in [
+        Value::Bytes(&b"different"[..]),
+        Value::Bytes(&b"a"[..]),
+        Value::Tombstone,
+    ] {
+        for hidden in [false, true] {
+            let records = [
+                crate::block::Record {
+                    key: b"\0k",
+                    seq: 1,
+                    value,
+                },
+                crate::block::Record {
+                    key: b"\0k",
+                    seq: manifest.last_seq,
+                    value: Value::Bytes(b"new"),
+                },
+            ];
+            let mut bytes = Vec::new();
+            let entry = encode_table(
+                &mut bytes,
+                entry.id,
+                entry.cohort,
+                (0, manifest.last_seq),
+                records[..if hidden { 2 } else { 1 }].iter().copied(),
+            )
+            .unwrap();
+            let resealed = damaged(&|m| m.tables[0] = entry.clone());
+            rejected_files(
+                &scratch,
+                &[(path.clone(), bytes), (manifest_path.clone(), resealed)],
+                ORDER,
+            );
+        }
+    }
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);

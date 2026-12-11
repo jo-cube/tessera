@@ -325,6 +325,33 @@ where
     )
 }
 
+/// Reports whether any run `source` offers holds a version of `key` with
+/// sequence number at least `floor` (including tombstones).
+pub(crate) fn has_version_at<'a, S>(
+    mut source: S,
+    key: &[u8],
+    floor: u64,
+    workspace: &mut LogicalWorkspace,
+) -> Result<bool, CorruptRun>
+where
+    S: LookupSource<'a>,
+{
+    let lookup = &mut workspace.lookup;
+    lookup.candidates.clear();
+    let mut hash = None;
+    while let Some((_, run)) = source.next_run(key, Some(floor), &mut lookup.candidates) {
+        if run.max_seq() < floor || run.excludes(key, &mut hash) {
+            continue;
+        }
+        if let Some((seq, _)) = lookup.get(run.view(), key, 0, None)?
+            && seq >= floor
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Reusable pending bounds and rank ranges. A zero-length range names a run;
 /// a nonempty range names an index page. No entry owns or borrows a source.
 pub(crate) type LookupQueue = BinaryHeap<(u64, usize, usize)>;
