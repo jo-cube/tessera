@@ -1136,9 +1136,7 @@ impl<'c> Output<'c> {
         if !self.builder().copy_compatible(frame) {
             return Ok(false);
         }
-        let input = frame
-            .decoded_len
-            .saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
+        let input = payload_bytes.saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
         if self.input != 0 && self.input.saturating_add(input) > self.limits.target_run_len {
             self.finish_run().map_err(|()| Halt::Refused)?;
         }

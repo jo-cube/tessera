@@ -615,3 +615,72 @@ fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
         let _ = recover_with_partition(run, rule);
     }
 }
+
+#[test]
+fn copied_runs_summarise_like_rebuilt_runs() {
+    let rule = crate::PartitionKey::Prefix(3);
+    let shared = "x".repeat(120);
+    let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
+        let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 2048);
+        for &(part, start, end) in entries {
+            for i in start..end {
+                let k = format!("{part}/{shared}-k{i:04}");
+                builder
+                    .add(k.as_bytes(), 0, Value::Bytes(b"v0123456789abcdef"))
+                    .unwrap();
+            }
+        }
+        builder.finish()
+    };
+    let run_a = make_run(&[("p0", 0, 40), ("p1", 0, 40)]);
+    let run_b = make_run(&[("p1", 40, 80), ("p2", 0, 40)]);
+    let views = [run_a.view(), run_b.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: rule,
+        ..OutputCuts::default()
+    };
+    let [on, off] = [true, false].map(|copy| {
+        compact_erasing(
+            &views,
+            |_| true,
+            CompactLimits {
+                target_run_len: run_a.logical_len(),
+                ..limits(Codec::Zstd.into(), copy)
+            },
+            &cuts,
+            &[],
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap()
+    });
+    assert!(on.copied.blocks > 0);
+    assert!(on.runs.len() >= 2);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert_eq!(on.logical_bytes, off.logical_bytes);
+    assert_eq!(
+        on.runs.iter().map(Run::logical_len).sum::<usize>(),
+        on.logical_bytes
+    );
+    for run in &on.runs {
+        let rebuilt = rebuilt_from(run, rule);
+        assert_eq!(run.len(), rebuilt.len());
+        assert_eq!(run.payload_bytes(), rebuilt.payload_bytes());
+        assert_eq!(run.logical_len(), rebuilt.logical_len());
+        assert_eq!(run.key_range(), rebuilt.key_range());
+        assert_eq!(run.min_seq(), rebuilt.min_seq());
+        assert_eq!(run.max_seq(), rebuilt.max_seq());
+        assert_eq!(run.reclaimable(), rebuilt.reclaimable());
+        assert!(run.filter().is_none() && rebuilt.filter().is_none());
+        assert_eq!(
+            run.partition_filter_words().collect::<Vec<_>>(),
+            rebuilt.partition_filter_words().collect::<Vec<_>>()
+        );
+        let recovered = recover_with_partition(run, rule);
+        assert_eq!(recovered.logical_len(), run.logical_len());
+        assert_eq!(recovered.payload_bytes(), run.payload_bytes());
+        assert_eq!(recovered.len(), run.len());
+        assert_eq!(recovered.key_range(), run.key_range());
+        assert_eq!(settled(&recovered), settled(run));
+    }
+}

@@ -466,9 +466,7 @@ impl RunBuilder {
         self.raw_block_bytes += frame.decoded_len as u64;
         self.payload_bytes = self.payload_bytes.saturating_add(payload_bytes);
         self.logical_len = self.logical_len.saturating_add(
-            frame
-                .decoded_len
-                .saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
+            payload_bytes.saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
         );
         self.charge_output();
         Ok(true)
