@@ -1475,10 +1475,28 @@ mod tests {
         core.begin_flush().unwrap().build().publish();
         core.chunks.trim();
         assert_eq!(core.stats().runs, 1);
+        let tombstone = core.read_shared().only().runs[0].id;
         let limit = core.stats().used;
         let engine = start(core, limit);
         assert_eq!(engine.ks().put_seq(b"live", b"value"), Ok(2));
-        assert_eq!(engine.engine_stats().runs, 0);
+        // Relief may still be running when `put_seq` wakes and allocates a
+        // memtable chunk over the small limit, flushing `"live"` into a new
+        // run; the isolated tombstone run itself must have been reclaimed.
+        assert!(
+            engine
+                .core
+                .read_shared()
+                .only()
+                .runs
+                .iter()
+                .all(|run| run.id != tombstone && !run.run.reclaimable())
+        );
+        engine.wait_for_compaction().unwrap();
+        assert!(engine.background_status().unwrap().compactions >= 1);
+        assert_eq!(
+            engine.ks().get(b"live").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
     }
 
     /// When the worker has panicked, a writer's own reclaiming compaction
