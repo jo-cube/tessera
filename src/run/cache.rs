@@ -56,6 +56,9 @@ const ALLOCATION_QUANTUM: usize = 512;
 const BYTES_PER_DOORKEEPER_WORD: usize = 4096;
 /// The fewest doorkeeper words a shard allocates.
 const MIN_DOORKEEPER_WORDS: usize = 64;
+/// Bound the first miss even when the configured capacity dwarfs resident data.
+/// Preserve capacity-based sizing through 256 MiB per shard.
+const MAX_DOORKEEPER_WORDS: usize = 1 << 16;
 /// Shard count bounds before small caches merge shards.
 const MIN_SHARDS: usize = 16;
 const MAX_SHARDS: usize = 256;
@@ -249,7 +252,7 @@ impl BlockCache {
         let step = (capacity / CHARGE_STEPS).clamp(1, MAX_CHARGE_STEP);
         let doorkeeper_words = (capacity / BYTES_PER_DOORKEEPER_WORD)
             .next_power_of_two()
-            .max(MIN_DOORKEEPER_WORDS);
+            .clamp(MIN_DOORKEEPER_WORDS, MAX_DOORKEEPER_WORDS);
         let shards = (0..shards)
             .map(|_| {
                 Padded(Mutex::new(Shard {
@@ -573,6 +576,15 @@ mod tests {
         let ledger = Ledger::new();
         let cache = BlockCache::with_shards(bytes, shards, &ledger);
         (ledger, cache)
+    }
+
+    #[test]
+    fn largest_cache_has_a_bounded_doorkeeper() {
+        let (_ledger, mut cache) = cache(usize::MAX / 2, MIN_SHARDS);
+        let words = cache.shards[0].0.get_mut().unwrap().doorkeeper_words;
+        assert!(words <= 1 << 16, "requested {words} words per shard");
+        assert!(matches!(cache.get(1, 0), Probe::Miss));
+        assert!(matches!(cache.get(1, 0), Probe::Admit));
     }
 
     #[test]
