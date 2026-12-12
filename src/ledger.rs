@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -484,6 +484,9 @@ impl Ledger {
     ) {
         let room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
         self.waiting.fetch_add(1, SeqCst);
+        // Pair with notify even when ready reads relaxed counters. The
+        // registration and the predicate update cannot both go unseen.
+        fence(SeqCst);
         if !ready(self) {
             #[cfg(test)]
             {
@@ -512,8 +515,10 @@ impl Ledger {
     /// Wakes every waiter, for a change that frees memory without returning
     /// a charge, such as a publication.
     pub(crate) fn notify(&self) {
-        // Ordered after the caller's change: a waiter either sees it in its
-        // `ready` check or is counted here and holds `room` until it waits.
+        // If this fence precedes the waiter's fence, ready sees the
+        // caller's change. Otherwise we count the waiter and take room
+        // only after it has parked or decided against waiting.
+        fence(SeqCst);
         if self.waiting.load(SeqCst) > 0 {
             drop(self.room.lock().unwrap_or_else(PoisonError::into_inner));
             self.freed.notify_all();
