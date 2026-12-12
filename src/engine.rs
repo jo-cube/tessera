@@ -729,6 +729,8 @@ struct Core {
     #[cfg(test)]
     before_relief: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    before_relief_freeze: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_compaction_begin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -923,6 +925,8 @@ impl Core {
             after_admit_sample: Mutex::new(None),
             #[cfg(test)]
             before_relief: Mutex::new(None),
+            #[cfg(test)]
+            before_relief_freeze: Mutex::new(None),
             #[cfg(test)]
             after_multi_batch_partition: Mutex::new(None),
             #[cfg(test)]

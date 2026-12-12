@@ -598,13 +598,24 @@ impl Core {
                 active >= self.quiet_tail_min()
                     || reclaim_idle && (any_table || active >= worth_flushing)
             };
+            #[cfg(test)]
+            {
+                let hook = self.before_relief_freeze.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             match self.freeze_if(worth) {
                 Some(true) => continue,
                 Some(false) => {
-                    // A checkpoint holds the last cohort slot until its
-                    // flush publishes.
+                    // Another rotation took the last slot. If the flusher
+                    // failed, loop back to publish its cohorts ourselves.
                     self.wait_for_memory(worker.is_none(), |ledger| {
-                        room(ledger) || self.cohorts.has_room() || level0() || stopping()
+                        room(ledger)
+                            || self.cohorts.has_room()
+                            || self.cohorts.pending().is_some_and(failed)
+                            || level0()
+                            || stopping()
                     });
                     continue;
                 }
@@ -640,6 +651,52 @@ mod tests {
             progress.ledger.held(Account::BuildOutput),
             progress.ledger.held(Account::BuildWorkspace),
         )
+    }
+
+    #[test]
+    fn admission_at_capacity_takes_over_a_full_queue_after_flusher_failure() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let core = &engine.core;
+        let ks = engine.ks();
+        let ledger = core.chunks.ledger();
+        let ceiling = ledger.writer_limits().0;
+        let fill = || ledger.charge(Account::Runs, ceiling - ledger.used());
+        let initial = fill();
+        let (ready, paused) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        *core.before_relief_freeze.lock().unwrap() = Some(Arc::new(move || {
+            ready.send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }));
+        *core.before_flush_build.lock().unwrap() =
+            Some(Arc::new(|| panic!("injected flusher panic")));
+        std::thread::scope(|scope| {
+            let relief = scope.spawn(|| core.relieve(true, None));
+            paused.recv().unwrap();
+            drop(initial);
+            // Other writers fill the queue after relief checks for builds.
+            while core.cohorts.has_room() {
+                ks.put(b"frozen", &[0; 4096]).unwrap();
+                assert_eq!(core.freeze_if(|_| true), Some(true));
+            }
+            ks.put(b"active", b"v").unwrap();
+            crate::test_support::wait_until(|| core.cohorts.failure().is_some());
+            let pin = fill();
+            let waits = ledger.wait_count();
+            resume.send(()).unwrap();
+            crate::test_support::wait_until(|| relief.is_finished() || ledger.wait_count() > waits);
+            let parked = ledger.wait_count() > waits;
+            drop(pin);
+            assert!(matches!(relief.join().unwrap(), Relief::Retry));
+            assert!(!parked, "relief waited for a failed flusher");
+            assert!(core.cohorts.has_room());
+        });
     }
 
     /// Workspace allowances as large as an unlimited bound saturate instead of

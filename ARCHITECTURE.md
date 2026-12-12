@@ -423,15 +423,18 @@ itself. Memory has one wait too: a writer over its ceiling asks for relief
 and waits; the compaction worker relieves before its next step, freeing
 memory or deciding that nothing more can be freed, and one relief answers
 every writer waiting when it starts (see
-[Memory and admission](docs/guide.md#memory-and-admission)). Relief never
-waits for the worker itself: it rotates without waiting for cohort room,
-compacts first while level 0 is at its stop, and finishes the worker's own
-training attempt before it waits for builds in flight. Relief sees a build in
+[Memory and admission](docs/guide.md#memory-and-admission)). Relief
+compacts first while level 0 is at its stop and finishes the worker's own
+training attempt before waiting for builds in flight. If another rotation
+fills the last cohort slot, relief waits on the ledger for room and takes
+over unpublished cohorts if the flusher fails. Relief sees a build in
 flight only through the ledger, so every build holds a non-zero build output
 or workspace charge until it publishes; an ingestion's key scratch keeps its
-charge above zero. All writer waits are
-on the ledger; returned or shrunk charges, publications, compaction steps,
-relief answers and pass ends wake it.
+charge above zero. Admission waits for level 0, pacing and memory use the
+ledger. Returned or shrunk charges, publications, compaction steps, relief
+answers and pass ends wake its waiters. Writers also wait directly on the
+cohort queue for room or release, on ingest gates and on replies from the
+partition write queue.
 
 ## Checkpoints
 
