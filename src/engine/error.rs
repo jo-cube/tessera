@@ -112,10 +112,10 @@ impl Error {
         self.inner.path.as_deref()
     }
 
-    /// For a failed checkpoint, whether it was committed all the same:
-    /// `CURRENT` was replaced before a later directory sync failed, so the
-    /// new checkpoint is the one a later [`Engine::open`](crate::Engine::open)
-    /// recovers if the rename reached the disk, and both generations are kept.
+    /// Whether the engine confirmed that a failed checkpoint replaced
+    /// `CURRENT`. A later directory sync can still fail, leaving durability
+    /// uncertain. If the rename reports an error and `CURRENT` cannot be read
+    /// back, this returns `false` even though the rename may have succeeded.
     pub fn checkpoint_committed(&self) -> bool {
         self.inner.committed
     }

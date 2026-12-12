@@ -1,8 +1,8 @@
-//! Tessera is a safe-Rust, RAM-first compressed LSM key–value engine with
-//! named keyspaces, atomic batches, lock-free snapshots and explicit
-//! checkpoints.
+//! Tessera is an in-memory state store for materialized views and stream
+//! processing, written in safe Rust. It supports atomic batches across named
+//! keyspaces, consistent snapshots and explicit checkpoints.
 //!
-//! Data stays in memory as Zstandard-compressed sorted runs and is written to
+//! By default, sorted runs use Zstandard compression. Data is persisted to
 //! disk only on [`Engine::checkpoint`] or [`Engine::checkpoint_with`]. There is
 //! no write-ahead log: writes since the latest checkpoint are lost when the
 //! engine closes or the process exits.
@@ -26,7 +26,7 @@
 //! batch.delete(&users, b"user/1");
 //! engine.write(&batch)?;
 //!
-//! let snapshot = engine.snapshot(); // consistent, lock-free
+//! let snapshot = engine.snapshot(); // consistent across keyspaces
 //! let mut reader = snapshot.reader(); // pooled buffers; one per thread
 //! let mut scan = reader.prefix(&users, b"user/");
 //! while let Some((key, value)) = scan.next()? {
@@ -54,8 +54,7 @@
 //! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
 //! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
 //! and releases `LOCK` without writing. Writes spread across memtable
-//! partitions by [`Options::partition_key`]; if the application scans or
-//! batches by an entity prefix, set it to split there.
+//! partitions by [`Options::partition_key`].
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!
@@ -73,21 +72,19 @@
 //!
 //! # Snapshots
 //!
-//! [`Engine::snapshot`] captures every keyspace at one moment without holding a
-//! lock and stays readable after [`Engine::close`]. It keeps alive the
+//! [`Engine::snapshot`] briefly takes shared partition locks to capture
+//! every keyspace at one moment. The snapshot holds no locks and remains
+//! readable after [`Engine::close`]. It keeps alive the
 //! memtables and runs it sees ([`Stats::snapshot_bytes`]), so drop it once
 //! read.
 //!
 //! # Memory
 //!
-//! [`Options::memory_limit`] is the most memory the engine charges (at least
-//! 2 MiB; `None` is unlimited), apart from small stated steps; it is not a cap
-//! on process RSS. Part of it is kept for background build workspace and a
-//! delete reserve. Writers stop below the rest: they evict cache
-//! entries, flush and ask compaction to reclaim, failing with
-//! [`ErrorKind::MemoryLimit`] only when nothing can be reclaimed. Reads,
-//! snapshots, checkpoints and maintenance never wait on the limit. See
-//! `docs/guide.md` and `docs/options.md`.
+//! [`Options::memory_limit`] sets a writer admission budget across keyspaces
+//! (at least 2 MiB, unlimited by default). Charged memory can exceed it,
+//! and it does not cap process RSS. Writers can evict cache entries and
+//! wait for reclamation. If relief cannot make room, the write fails with
+//! [`ErrorKind::MemoryLimit`]. See `docs/guide.md` for accounting and limits.
 //!
 //! # Checkpoints
 //!

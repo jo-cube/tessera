@@ -88,7 +88,10 @@ large write ─▶ private runs ────────────────
   opens and resubmits, so other keys in the same group are not held back.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
-  targets scaled by `level_ratio` (default 10). Level 0 has one owner
+  targets scaled by `level_ratio` (default 10). The minimum level-1 target
+  is four full runs sized at the bottom level’s compression ratio. Until a
+  full run’s worth of merge history is available, the estimate uses flush
+  or existing run sizes. Level 0 has one owner
   (`src/engine/level0.rs`): the run directory's per-flush catalog is its only
   list of runs, so publication, checkpoint and catalog order are one sequence,
   and its physical bytes and flush tickets change only through its named
@@ -125,27 +128,28 @@ large write ─▶ private runs ────────────────
   build workspace bound (`B`) is 64 MiB per configured builder, capped at one
   eighth of `memory_limit` when set. Every flush, compaction, ingest and
   training build charges `Account::BuildWorkspace` in the engine's one build
-  ledger, while only flushes and compaction pieces count toward `B`. A flush sizes
-  its builders by the bound alone; compaction pieces are admitted against
-  everything charged (below). A single builder still receives the workspace
-  its input requires when that exceeds the bound. When ordinary work is idle and either level 0 is non-empty or active
+  ledger. Only flush slices and compaction pieces count toward `B`.
+  When neither has workspace charged, the highest-priority eligible flush,
+  piece or training attempt can start even if its workspace exceeds `B` or
+  `memory_limit`. Otherwise, the new
+  workspace plus total charged memory must fit the limit, if set. Flush
+  slices and pieces then share `B`, with pieces leaving room for one flush
+  slice. A flush waits for admission when it has no running
+  slice and tries without waiting for each additional slice.
+  When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
   seconds (a write starts them again; a pending flush defers them), then flushes the active cohort (aligned to the oldest level-0 group's
   level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
   built concurrently on the builder pool by up to `background_threads` within a
-  shared output allowance. Each piece charges only the workspace its inputs
-  need and starts while the ledger's charged workspace stays within the bound
-  with it; a piece that would run alone in its job always starts, so one piece
-  above the bound runs alone and the others build beside each other. Pieces
-  leave room for one flush slice out of the bound, and waiting builds are
-  admitted flushes first, then reclaiming pieces, then ordinary pieces,
-  oldest first within each. A
-  piece's output request is what its builder reserves, estimated from its
+  shared output allowance. Admission gives priority to flushes, then
+  reclaiming pieces, ordinary pieces and training, oldest first within
+  each class. A piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of
   held metadata per input block, and per output run its footer, fixed fields
-  and two keys, bounded by the largest input block. Builders reserve each
+  and two keys sized by the longest input key-range endpoint, capped at
+  `MAX_KEY_LEN`. Builders reserve each
   index entry as appended, so only compressed frame sizes are estimated; a
   piece that outgrows its request retries alone with a doubled request.
 
@@ -189,8 +193,8 @@ from sorted records with bounded raw buffering.
   one-byte key lengths when possible. The raw block length targets
   `block_size` using actual encoder observations with the captured keyspace dictionary;
   see [block sizing](docs/options.md#block_size) for the cap and oversized records.
-- **Dictionaries.** Each keyspace owns one active immutable trained dictionary
-  and an idle/training flag. Flush, ingestion and compaction builders capture
+- **Dictionaries.** Each keyspace can have one active immutable trained
+  dictionary. Flush, ingestion and compaction builders capture
   its `Arc` before encoding a run; each run retains that dictionary by ID.
   Runs and snapshots keep older dictionaries alive until their last reference
   disappears. Dropping a keyspace prevents an in-flight trainer publishing.
@@ -200,7 +204,8 @@ from sorted records with bounded raw buffering.
   eligible keyspace in ascending ID order, subject to build admission. Writers stop at the level-0 stop until a step publishes, bounding
   further flushes before another selection opportunity once any attempt in
   flight ends. This is not a per-keyspace service bound: earlier eligible
-  keyspaces can win again. One attempt runs at a time, as a builder-pool task
+  keyspaces can win again. The worker tracks one training attempt per engine
+  (`worker::Attempt`), a builder-pool task
   queued with compaction tasks: flush tasks go
   first, compaction tasks submitted later wait behind it, and a coordinator
   builds its own tasks when no thread is free. Its own length is bounded work
@@ -246,9 +251,9 @@ from sorted records with bounded raw buffering.
   Safe owned Zstd constructors retain internal content copies. Raw-literal
   encoding uses a private prepared compression context; normal encoding and
   all decoding share the immutable prepared tables. Training reserves
-  `2 * sample + largest_block + 13 MiB` workspace and is skipped when
-  this does not fit the admission budget; a refused admission leaves the
-  current observation window open rather than consuming it.
+  `2 * sample + largest_block + 13 MiB` workspace under the
+  [build admission rules](#data-flow). If admission fails, the worker skips
+  the attempt and keeps the observation window open.
 - **Frames, index and filters.** A frame carries an 8-byte header: two
   layout bits and 30 decoded-length bits, then CRC-32. Zstd payloads store
   no header byte the frame header or index determines: the frame header is
@@ -353,8 +358,9 @@ from sorted records with bounded raw buffering.
   block misses its thread's memo probes one shard mutex (shards are a power of
   two, about four per CPU, merged until each holds 16 of the largest
   multi-record blocks). A hit clones the block's `Arc` into the memo slot
-  under the lock; a miss records the block's hash in the shard's doorkeeper,
-  and a second miss decodes outside the lock, copies the block into an `Arc`
+  under the lock. On a miss the shard records the hash in its
+  [first-request filter](docs/guide.md#block-cache) if space permits.
+  A second miss decodes outside the lock, copies the block into an `Arc`
   and inserts it, evicting by CLOCK, if the ledger has room below the writer
   ceiling. Each shard charges the `Cache` ledger
   account in steps of a sixteenth of the shard, so steady traffic writes no
@@ -504,8 +510,8 @@ bounds, metadata   bounded views' keys, then the application metadata blob
 ```
 
 Recovery checks version before length and rejects unknown/duplicate keyspaces,
-IDs `>= next_keyspace`, malformed tables (`> 4096` keyspaces, bad names, zero
-depth, unsorted IDs), out-of-order runs, and table files whose framing, ranges
+IDs `>= next_keyspace`, malformed tables (`> 4096` keyspaces, bad names,
+depth outside `1..=64`, unsorted IDs), out-of-order runs, and table files whose framing, ranges
 or sequence order disagree as `ErrorKind::Corruption`.
 
 ## Concurrency

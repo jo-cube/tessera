@@ -82,7 +82,9 @@ Other Unix platforms are untested.
    versions or existing tags/sections, updates `Cargo.toml`, `Cargo.lock` and
    `tools/bench/Cargo.lock`, prepends a `CHANGELOG.md` section from
    conventional commits since the previous tag (folding `## Unreleased`), and
-   commits `chore: release X.Y.Z`. Review and amend wording if needed.
+   commits `chore: release X.Y.Z`. Review the generated list and update the
+   [installation tag](../README.md#install) in the release commit. The script
+   leaves the README unchanged.
    (`--dry-run FILE` previews the changelog without modifying files.)
 2. Run the container gates: `scripts/validate.sh verify`,
    `scripts/validate.sh full` and `scripts/validate.sh msrv`

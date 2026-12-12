@@ -21,9 +21,9 @@ before any worker starts or file is touched; out-of-range values fail with
 
 ### `memory_limit`
 
-The most memory Tessera charges, in bytes, across all keyspaces; not a cap on
-process RSS. Minimum is 2 MiB so the active memtable can fill at least one
-1 MiB pool chunk.
+Writer admission budget in bytes across all keyspaces. Charged memory can
+exceed it, and process RSS includes other allocations. The 2 MiB minimum lets
+the active memtable fill at least one 1 MiB pool chunk.
 
 - Governs writer admission across memtables, runs, dictionaries, caches,
   builds, directory pages and reader buffers. Below the writer ceiling, writers
@@ -71,14 +71,10 @@ for how slices are sized. During `Engine::open`, checkpoint validation uses the
 greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
 uses one thread.
 
-- **Raising it** flushes, drains compaction and recovers checkpoints sooner,
-  using more CPU and transient build memory at once. Each builder raises the
-  engine-wide build workspace bound by 64 MiB (capped under `memory_limit`)
-  and can hold the unpublished output of one piece, about one target bottom
-  run. Compaction pieces build at once only while all charged build workspace
-  stays within the bound; flushes size their builders by it. See
-  [pressure and pieces](../ARCHITECTURE.md#data-flow) for the bound and
-  minimum single-builder requirement. All count against `memory_limit`.
+- **Raising it** allows more concurrent builds at the cost of CPU and
+  transient memory. Each builder can hold the unpublished output of one
+  piece, about one target bottom run. See [build admission](../ARCHITECTURE.md#data-flow)
+  for workspace bounds and how `memory_limit` affects parallelism.
 - **Lowering it** leaves more CPU for application threads.
 
 ### `compression`
@@ -157,7 +153,7 @@ still see every key.
 With a rule other than `WholeKey`, a `Reader::prefix` whose prefix contains a
 complete partition key reads one partition, and so does a `Reader::range`
 whose two bounds share one; a `WriteBatch` whose keys share one locks one
-partition. Set it when the application scans or batches by a key group; see
+partition. For workload guidance see
 [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
 
 Reopening a directory with another rule changes where new memtable writes

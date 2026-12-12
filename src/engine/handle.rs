@@ -400,11 +400,10 @@ impl Engine {
     /// [Checkpoints](crate#checkpoints).
     ///
     /// # Errors
-    /// [`ErrorKind::Config`] for an in-memory engine; [`ErrorKind::Io`] if
-    /// a file cannot be written, with [`Error::checkpoint_committed`] telling
-    /// whether the commit happened before the failure;
-    /// [`ErrorKind::Stopped`] after [`Engine::close`]. A failed checkpoint
-    /// leaves the previous one intact.
+    /// [`ErrorKind::Config`] for an in-memory engine, [`ErrorKind::Stopped`]
+    /// after [`Engine::close`], or [`ErrorKind::Corruption`] for a damaged
+    /// `CURRENT` or committed manifest. On [`ErrorKind::Io`], see
+    /// [`Error::checkpoint_committed`] for the commit outcome.
     ///
     /// # Panics
     /// Panics if the state lock is poisoned.
@@ -476,8 +475,9 @@ impl Engine {
         Ok(())
     }
 
-    /// The metadata of the latest committed checkpoint, or `None` if it has
-    /// none or there is no checkpoint.
+    /// Metadata of the last checkpoint recovered or confirmed by this engine,
+    /// or `None` if absent. After an unconfirmed commit this can lag the
+    /// metadata on disk. See [`Error::checkpoint_committed`].
     pub fn metadata(&self) -> Option<Vec<u8>> {
         self.shared
             .metadata

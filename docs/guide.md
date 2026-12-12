@@ -21,11 +21,10 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
    [`Options::partition_key`](#keyspaces-and-partitioning) to
    `PartitionKey::Until(b'/')`, so all of one entity's keys share a memtable
    partition across keyspaces. A `WriteBatch` for one entity then locks only
-   that partition and scales with writers, and a scan of one entity reads only
    that partition.
 2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
-   feed records in sorted batches charged at least `memtable_size / 2` to build
-   runs directly outside partition locks, then call `engine.checkpoint()`.
+   use [sorted bulk ingestion](#bulk-loading-and-write-heavy-tuning),
+   then call `engine.checkpoint()`.
 3. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
    decompression buffers are reused. Use `engine.snapshot()` whenever a query
    must see consistent data across keyspaces (for example, scanning an index
@@ -114,9 +113,13 @@ engine.drop_keyspace("win-0")?;
   cohort and room in level 0; if writers rewrite its keys meanwhile, later
   writes of those keys wait until it publishes, while other writes proceed (see
   [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
-- **Partition-local batches:** set `partition_key` to the key group each
-  batch writes, so concurrent writers lock different partitions instead of
-  serializing across the partitions every batch touches.
+- **After ingestion** you can read or checkpoint as soon as the write
+  returns. If runs arrive before the keyspace has a trained dictionary,
+  background compaction rewrites them using the dictionary once available.
+  This rewrite accounts for most of the space saving. Until it finishes,
+  allow extra memory and expect reads to do more work. Loaders need no
+  `wait_for_compaction` call. That diagnostics method waits for a compaction
+  pass, which can finish while training is still in progress.
 - **Option levers:** see [docs/options.md](options.md) and
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
@@ -155,16 +158,13 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   into partitions shared by all keyspaces, and
   [`Options::partition_key`](options.md#partition_key) routes every key to
   one; by default the whole key is hashed, so writes spread evenly.
-- **If the application scans by an entity prefix, set `partition_key` to split
-  there.** A scan reads one partition only when its prefix, or the shared
-  prefix of its range bounds, contains a complete partition key; under the
-  default every scan reads all partitions and, with a writer running, waits
-  behind the writer's batches on each of them. Routing by the entity prefix
-  (for example with `Until(b'/')`) avoids that cross-partition waiting, keeping
-  scan latency much lower and taking far less of a concurrent writer's
-  throughput. Such a scan also skips
-  every run whose partition filter rules its partition key out, so scanning an
-  absent or small entity decodes no block of runs that do not hold it.
+- **Group scans** can benefit from routing by group ID. Start with
+  `WholeKey`. For short prefix scans, try `Prefix(n)` for a fixed-width ID
+  or `Until(byte)` for a delimited ID. Include the delimiter in the scan
+  prefix, for example `b"ada/"` with `Until(b'/')`. This can lower latency
+  slightly for short scans. Larger group scans showed no consistent gain,
+  and point reads and writes for a busy group share one partition.
+  See [routing rules](options.md#partition_key) for scan bounds and filters.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.
@@ -185,8 +185,8 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Memory and admission
 
-`Options::memory_limit` is the most memory Tessera charges across all
-keyspaces, apart from the steps listed below; it is not a cap on process RSS.
+`Options::memory_limit` sets the writer admission budget across all
+keyspaces. Charged memory can exceed it as described below.
 `Stats::memory_used` sums:
 
 - active and frozen memtables (arena bytes including overwritten payloads, plus
@@ -258,14 +258,10 @@ with the entry added; otherwise the read returns
 its result without caching it. Cached entries therefore never take memory
 writers need and are not among the overshoots below.
 
-Background builds start only while their workspace fits below `L`. A
-dictionary training attempt sizes its sample so that its workspace (twice the
-sample plus about 13 MiB) fits the pieces' share of `B`, above `W`, so it trains
-while writers sit at `W`. It never counts toward the parallel build bound: no
-flush or compaction waits for its share. Waiting for compaction (the
-`diagnostics` feature's `wait_for_compaction`) returns once no compaction is
-due, possibly with an attempt still training; what it adopts changes only
-later builds, not the runs already stored.
+Flushes and compactions share `B`. Dictionary training sizes its sample
+to fit the compaction share where possible, but keeps a minimum sample.
+Its workspace counts toward `L` without consuming `B`. See
+[build admission](../ARCHITECTURE.md#data-flow) for priority and concurrency.
 
 Charged memory can exceed `L` by:
 
@@ -279,13 +275,11 @@ Charged memory can exceed `L` by:
   (at most `L / 8`) and what they overlap;
 - a record longer than the raw cap, whose block a builder charges as it
   reaches it, without waiting, until the block is written;
-- a build started alone: when no other build is running, the oldest waiting
-  one starts even if its workspace does not fit. Its workspace is, for each
-  input run, about 1 MiB plus that run's largest block, so a wide merge of many small runs
-  under a small `memory_limit` can exceed `L` by tens of MiB. Dictionary
-  training is not counted here, so such a build can run beside an attempt;
-  and below about 130 MiB, where `B` cannot hold the smallest attempt (about
-  16 MiB), an attempt starts only alone and can exceed `L` by the difference;
+- workspace for a flush, compaction or training attempt admitted when
+  no flush or compaction workspace is charged. This can happen even with
+  ingestion or training in flight. A wide merge needs about 1 MiB plus the
+  largest block per input run, and even the minimum training sample can
+  require more workspace than the limit allows;
 - bulk ingestion, whose build workspace and output are charged after initial
   admission without waiting on `B`;
 - checkpoint recovery on `Engine::open`, which loads persisted runs,
@@ -338,7 +332,8 @@ freed buffers may remain resident; see
 
 ### Caches
 
-Two opt-in caches serve point reads that miss the memtables. Both are off by
+Two opt-in caches serve point reads that miss the memtables. **Scans use
+neither cache, even when repeated.** Both are off by
 default, each is capped at `memory_limit / 16` on its own, both are counted in
 `Stats::memory_used`, and writers waiting for memory evict from both, in
 proportion to what each holds, before anything else.
@@ -346,14 +341,14 @@ proportion to what each holds, before anything else.
 | Read pattern | Cache |
 | --- | --- |
 | The same exact keys, read again and again | Record cache |
-| Many threads reading keys stored near each other: neighbours, a prefix family, rows written together | Block cache |
+| Multiple threads looking up individual keys in the same blocks | Block cache |
 | Hot keys scattered over the key space | Record cache, not the block cache |
-| Reads through snapshots | Block cache (the record cache skips snapshots) |
+| Point lookups through snapshots | Block cache (the record cache skips snapshots) |
 
 With both on, the record cache answers first; a read that misses it then
-looks in the block cache, so a miss pays both lookups. A reader thread already
-keeps its own last two decoded blocks, so one thread reading neighbours gains
-nothing from the block cache: it pays when other threads read the same blocks.
+looks in the block cache, so a miss pays both lookups. Each reader thread
+keeps its last two decoded blocks.
+The shared block cache helps when other threads request those blocks too.
 
 #### Record cache
 
@@ -379,7 +374,7 @@ miss.
 
 `Options::block_cache_size` (default `0`, off) shares decompressed blocks
 between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
-and snapshot gets. Multi-gets and scans do not use it.
+and snapshot gets. Multi-gets bypass it.
 
 - **Lookup:** a get whose block is not one of its thread's last two decoded
   blocks looks it up here before decompressing. A hit borrows the cached block
@@ -403,8 +398,11 @@ and snapshot gets. Multi-gets and scans do not use it.
   It does nothing for `Compression::Uncompressed`, whose values are read in
   place.
 - **Accounting:** each block charges its length plus `Arc` header rounded up
-  to 512 bytes, plus 128 bytes for its slot, membership flag and map entry; each shard also keeps
-  8 bytes per 4 KiB of capacity to remember first requests. A shard's charge
+  to 512 bytes, plus 128 bytes for its slot, membership flag and map entry.
+  On a miss, a shard allocates a filter
+  to remember first requests only if the writer ceiling allows the charge.
+  It uses one 8-byte word per full 4 KiB of shard capacity, rounding the word
+  count up to a power of two and clamping it to 64–65,536. A shard’s charge
   moves in steps of a sixteenth of the shard (at most 1 MiB), so the charge
   exceeds the bytes held by less than `block_cache_size / 16`. A block a
   reader still holds after eviction is not charged: each reader holds at most
@@ -438,9 +436,9 @@ and snapshot gets. Multi-gets and scans do not use it.
 
 ### Durability, checkpoints and recovery
 
-Nothing is written to disk except by `Engine::checkpoint` and
-`Engine::checkpoint_with`. Closing, dropping or crashing loses all writes since
-the last committed checkpoint.
+Only `Engine::checkpoint` and `Engine::checkpoint_with` persist data.
+Closing, dropping or crashing loses all writes since the last committed
+checkpoint.
 
 - **Commit protocol:** a checkpoint takes the runs and the unflushed
   memtables at one sequence ceiling, flushing nothing, and writes files
@@ -451,10 +449,12 @@ the last committed checkpoint.
   synced before atomically renaming `CURRENT.tmp` over `CURRENT`; the previous
   generation's files remain until the next commit. A failure before commit
   leaves the previous checkpoint intact; on `ErrorKind::Io`, check
-  `Error::checkpoint_committed()` to see whether `CURRENT` was already replaced.
+  `Error::checkpoint_committed()` to see whether the engine confirmed the
+  replacement of `CURRENT`. A false result can also mean the rename reported
+  an error and the engine could not read back `CURRENT` to check the outcome.
 - **Metadata:** `checkpoint_with(blob)` stores up to 16 MiB atomically with the
-  checkpoint; `Engine::metadata()` returns the latest committed blob across
-  reopens. Plain `checkpoint()` carries forward the metadata of the checkpoint
+  checkpoint; `Engine::metadata()` returns the last blob recovered or
+  confirmed by this engine. Plain `checkpoint()` carries forward the metadata of the checkpoint
   `CURRENT` names, so after an error whose commit could not be confirmed it
   keeps the newer blob, and `Engine::metadata()` catches up at that commit.
 - **Recovery:** `Engine::open(dir, options)` creates `dir` if needed, acquires
@@ -462,9 +462,9 @@ the last committed checkpoint.
   (or starts empty if no `CURRENT` exists). It never falls back to an older
   generation. Recovery verifies lengths, checksums, frames, dictionaries,
   records, Bloom filter membership, sequence bounds and cross-run consistency
-  before returning; any failure returns `ErrorKind::Corruption` without
-  starting workers. Table files' records return to memtables, which the
-  engine flushes in the background after opening.
+  before starting workers. Invalid data gives `ErrorKind::Corruption`.
+  File access and thread startup failures give `ErrorKind::Io`.
+  Table records return to memtables that flush in the background after opening.
 
 ```text
 dir/

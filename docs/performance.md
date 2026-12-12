@@ -15,8 +15,9 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
   generations once their runs and snapshots drop; see
   [Runs](../ARCHITECTURE.md#runs).
 - **Indexes and filters:** a sparse prefix-compressed index holds each block's
-  last key. Blocked Bloom filters (10 bits per key, 512-bit blocks) exist only
-  above the bottom level, which holds most keys.
+  last key. Key Bloom filters (10 bits per key, 512-bit blocks) exist
+  only above the bottom level. Optional partition filters can cover every
+  level under [group routing](options.md#partition_key).
 - **Memtable cohorts:** active and frozen memtables hold up to three cohorts
   (1 active + 2 frozen) of `memtable_size` each across partitions; quiet tails
   flush and settle automatically (see [Data flow](../ARCHITECTURE.md#data-flow)).
@@ -48,10 +49,10 @@ For what `Stats::memory_used` counts and what sits outside it, see
   (`level_ratio`, default 10). Write CPU grows with level depth and with how
   broadly updates scatter across keys.
 - **Bottom-level erasure and copy-forward:** once no older run can hold a key,
-  its sequence is erased. Settled blocks (all sequences 0, no tombstones)
-  untouched by newer keys whose dictionary matches the output run are copied
-  verbatim after a CRC check without decompression or recompression. Clustered
-  updates leave untouched bottom ranges alone; uniform random updates
+  its sequence is erased. During bottom merges, compaction can reuse the
+  compressed frames of untouched, settled blocks with a matching dictionary. It decodes them to
+  recover index and partition keys but skips recompression.
+  Clustered updates leave untouched bottom ranges alone; uniform random updates
   recompress most blocks.
 - **Large sorted writes:** large batches build runs directly outside partition
   locks, skipping the memtable and first flush; see
@@ -60,10 +61,9 @@ For what `Stats::memory_used` counts and what sits outside it, see
   then at most one run per disjoint directory group (pruned by key range,
   Bloom filter and sequence bound before decoding one block per admitted
   candidate into reused thread-local buffers). `multi_get` sorts keys and
-  decodes each block once per call. Scans
-  merge memtables with one cursor per disjoint group. Frequent writes with range
-  scans keep up to 8 flushes in level 0, so scans merge more runs until
-  compaction catches up.
+  decodes each block once per call. Scans merge memtables with one cursor per
+  disjoint group. As flushes accumulate, scans can merge multiple
+  generations before the [writer stop](guide.md#waits).
 
 ## Tuning trade-offs
 
@@ -81,9 +81,6 @@ defaults. Full option ranges live in [docs/options.md](options.md).
 - **Write-heavy workloads:** lower [`level_ratio`](options.md#level_ratio) or
   raise [`background_threads`](options.md#background_threads) to absorb updates
   and drain compaction faster.
-- **Entity scans and batches:** set [`partition_key`](options.md#partition_key)
-  to the key group that batches and scans share; see
-  [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
 - **Checkpoint cadence:** checkpoints flush nothing and add no compaction;
   incremental table files scale with writes since the previous checkpoint (see
   [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
@@ -98,14 +95,6 @@ RSS well above `Stats::memory_used`. Setting
 freed allocations return to the OS and removes most of that gap (it applies
 process-wide and may affect throughput, so measure it). Allocators that return
 freed pages by default, such as mimalloc or jemalloc, avoid this retention too.
-
-## Compared with RocksDB
-
-On synthetic benchmarks against RocksDB on a RAM disk with WAL disabled,
-Tessera uses much less memory on redundant grouped JSON (and roughly similar
-memory on weakly redundant data), serves faster point reads, and spends more
-CPU per write due to bottom-level recompression. RocksDB handles datasets
-larger than RAM and per-write durability, which Tessera does not.
 
 ## Measuring a workload
 

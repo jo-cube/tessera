@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Route by customer prefix (`{customer}/...`) so per-customer batches and
-    // prefix scans touch one memtable partition and skip unrelated runs.
+    // prefix scans touch one memtable partition and can skip unrelated runs.
     let mut options = Options::default();
     options.partition_key = PartitionKey::Until(b'/');
 

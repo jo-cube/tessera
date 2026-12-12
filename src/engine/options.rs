@@ -15,10 +15,10 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// The most memory the engine charges, in bytes, at least 2 MiB; `None`
+    /// Writer admission budget in bytes, at least 2 MiB. `None`
     /// (the default) is unlimited. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
-    /// Bytes one memtable is charged before it is flushed into runs
+    /// Combined charge across partitions that triggers memtable rotation
     /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
     /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     pub memtable_size: usize,
@@ -34,9 +34,9 @@ pub struct Options {
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
     /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
-    /// read and compress worse. Raw blocks stop at 64 times this length, so
-    /// on data compressing better than 64x a block holds at most 64 KiB raw
-    /// at the default. [`Compression::Uncompressed`] ignores it and stores
+    /// read and compress worse. The raw cap is 64 times the target.
+    /// A record exceeding the cap occupies a block of its own.
+    /// [`Compression::Uncompressed`] ignores the target and uses
     /// 16 KiB raw blocks.
     pub block_size: usize,
     /// Bytes of decoded latest values kept for point reads that miss the
@@ -51,17 +51,15 @@ pub struct Options {
     /// Bytes of decoded blocks shared by every reader thread (default 0: no
     /// cache). A point read that misses its thread's last decoded blocks
     /// looks here before decompressing; a block enters on its second request.
-    /// Entries hold raw blocks, up to 64 times [`Self::block_size`], and are
+    /// Entries hold raw blocks (see [`Self::block_size`]) and are
     /// charged toward [`Self::memory_limit`], which caps this cache at a
     /// sixteenth of the limit, separately from the record cache; writers
     /// waiting for memory evict entries first. Worth it when threads read
     /// keys stored near each other; see the [guide](crate#caches).
     pub block_cache_size: usize,
     /// Which bytes of a key pick its memtable partition, in every keyspace
-    /// (default [`PartitionKey::WholeKey`]). Set it to split where the
-    /// application groups keys, for example [`PartitionKey::Until`]`(b'/')`
-    /// for `entity/...` keys, when it scans or batches by that group; see
-    /// `docs/options.md`.
+    /// (default [`PartitionKey::WholeKey`]). See [`PartitionKey`] for
+    /// routing rules and `docs/guide.md` for workload guidance.
     pub partition_key: PartitionKey,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
