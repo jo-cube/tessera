@@ -100,6 +100,41 @@ fn ones(_: u16) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn admission_at_capacity_waits_for_the_last_piece_to_release_inputs() {
+    use crate::ledger::Account;
+    let engine = fixture_with_options(Options {
+        memory_limit: Some(64 << 20),
+        // Each piece fills more than half a run, leaving no neighbour merge.
+        target_run_len: 6 << 10,
+        ..options()
+    });
+    let (published, ready) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let go = Mutex::new(go);
+    *engine.core.after_piece_publish.lock().unwrap() = Some(Arc::new(move || {
+        published.send(()).unwrap();
+        go.lock().unwrap().recv().unwrap();
+    }));
+    let engine = &engine;
+    std::thread::scope(move |scope| {
+        let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
+        crate::test_support::wait_until(|| ready.try_recv().is_ok() || job.is_finished());
+        assert!(!job.is_finished());
+        let ledger = engine.core.chunks.ledger();
+        let ceiling = ledger.writer_limits().0;
+        // Returning the publication charge alone cannot make room.
+        let _pin = ledger.charge(Account::Runs, ceiling + 1 - ledger.used());
+        let waits = ledger.wait_count();
+        let writer = scope.spawn(|| engine.ks().put(b"after", b"v"));
+        crate::test_support::wait_until(|| writer.is_finished() || ledger.wait_count() > waits);
+        resume.send(()).unwrap();
+        job.join().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(ledger.wait_count() > waits);
+    });
+}
+
+#[test]
 fn readers_snapshots_and_checkpoints_cross_piece_publications() {
     let engine = fixture();
     let before = engine.snapshot();

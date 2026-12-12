@@ -429,8 +429,10 @@ training attempt before waiting for builds in flight. If another rotation
 fills the last cohort slot, relief waits on the ledger for room and takes
 over unpublished cohorts if the flusher fails. Relief sees a build in
 flight only through the ledger, so every build holds a non-zero build output
-or workspace charge until it publishes; an ingestion's key scratch keeps its
-charge above zero. Admission waits for level 0, pacing and memory use the
+or workspace charge through publication. An ingestion keeps its key scratch
+charged. A compaction returns its parallel build slot after encoding and
+keeps one byte of workspace charged until it drops its retired inputs.
+Admission waits for level 0, pacing and memory use the
 ledger. Returned or shrunk charges, publications, compaction steps, relief
 answers and pass ends wake its waiters. Writers also wait directly on the
 cohort queue for room or release, on ingest gates and on replies from the

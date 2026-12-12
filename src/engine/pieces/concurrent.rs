@@ -429,7 +429,6 @@ impl CompactionJob<'_> {
                     let result = self.publish_inputs(&piece.inputs, output, false);
                     drop(piece);
                     drop(charge);
-                    self.engine.resources.changed();
                     match result {
                         Ok(part) => {
                             queue.completed += 1;

@@ -658,8 +658,7 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-/// An admitted background build's workspace charge, returned on drop or
-/// [`Admitted::release_workspace`].
+/// An admitted background build's charge, returned on drop.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     charge: Charge,
@@ -669,9 +668,10 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
-    /// Releases the admitted workspace before the guard drops (for example,
-    /// between encoding and publication) and wakes waiting builds or writers.
-    pub(crate) fn release_workspace(&mut self) {
+    /// Return the parallel build slot, retaining one byte of workspace
+    /// until the publisher drops its retired inputs. Relief must see work
+    /// in flight even after all output has moved to the live runs account.
+    pub(crate) fn begin_publication(&mut self) {
         if self.released {
             return;
         }
@@ -685,8 +685,7 @@ impl Admitted {
                 .unwrap_or_else(PoisonError::into_inner);
             admission.release(self.class, self.workspace);
         }
-        self.charge.resize(0);
-        self.charge.ledger.notify();
+        self.charge.resize(1);
     }
 }
 

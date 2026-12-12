@@ -177,28 +177,43 @@ impl<'e> CompactionJob<'e> {
             self.trace_cuts.lock().unwrap().extend(end.clone());
             #[cfg(feature = "diagnostics")]
             let build_started = std::time::Instant::now();
-            let built = self.build_with_threads(workspace, None)?;
+            let BuiltCompaction {
+                job,
+                output,
+                charge,
+            } = self.build_with_threads(workspace, None)?;
+            self = job;
             #[cfg(feature = "diagnostics")]
             {
                 piece_build_ns = piece_build_ns.saturating_add(
                     build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
                 );
             }
-            let (part, mut job) = built.publish_piece(&replacements, &selected)?;
+            let part = self.publish_piece(output, &replacements, &selected)?;
             #[cfg(feature = "diagnostics")]
             {
                 thread_busy_ns = thread_busy_ns.saturating_add(
                     build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
                 );
             }
-            // Drop every reference to this piece's bottom inputs immediately.
-            job.inputs.clear();
-            self = job;
+            #[cfg(test)]
+            if bottom.is_empty() {
+                let hook = self.engine.after_piece_publish.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // The selected bottom runs and old sources also pin inputs.
+            self.inputs.clear();
+            drop(selected);
             sources.extend(
                 replacements
                     .into_iter()
                     .filter_map(|(_, remainder)| remainder),
             );
+            drop(charge);
+            #[cfg(feature = "diagnostics")]
+            diagnostics::observe("piece_after_publish", self.engine.stats());
             piece_count += 1;
             #[cfg(feature = "diagnostics")]
             {
@@ -272,33 +287,27 @@ fn add_report(sum: &mut CompactionReport, part: CompactionReport) {
     }
 }
 
-impl<'e> BuiltCompaction<'e> {
+impl CompactionJob<'_> {
     fn publish_piece(
-        self,
+        &self,
+        output: crate::run::Compacted,
         sources: &[(SharedRun, Option<SharedRun>)],
         bottom: &[SharedRun],
-    ) -> Result<(CompactionReport, CompactionJob<'e>), CompactionError> {
-        let Self {
-            job,
-            output,
-            charge,
-        } = self;
-        let report = job.report(&job.inputs, &output);
+    ) -> Result<CompactionReport, CompactionError> {
+        let report = self.report(&self.inputs, &output);
         #[cfg(feature = "diagnostics")]
-        diagnostics::observe("piece_before_publish", job.engine.stats());
+        diagnostics::observe("piece_before_publish", self.engine.stats());
         let outputs: Vec<_> = published(output.runs).collect();
-        let mut state = job.engine.write_shared();
-        let Some(space) = state.keyspaces.get_mut(&job.keyspace) else {
-            drop((state, outputs, charge));
-            job.engine.resources.changed();
-            return Ok((CompactionReport::default(), job));
+        let mut state = self.engine.write_shared();
+        let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+            return Ok(CompactionReport::default());
         };
         space
             .levels
-            .replace_piece(sources, bottom, &outputs, job.dest)
+            .replace_piece(sources, bottom, &outputs, self.dest)
             .map_err(|_| CompactionError::Stale)?;
         #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
-        if let Dest::Level(level) = job.dest {
+        if let Dest::Level(level) = self.dest {
             let stored = output.output_bytes + output.held_bytes;
             space
                 .levels
@@ -315,17 +324,17 @@ impl<'e> BuiltCompaction<'e> {
             .extend(sources.iter().filter_map(|(_, r)| r.clone()));
         space.runs.extend(outputs.iter().cloned());
         #[cfg(test)]
-        job.trace_outputs
+        self.trace_outputs
             .lock()
             .unwrap()
             .extend(outputs.iter().cloned());
         state.published(
-            [job.keyspace],
-            &job.engine.gates.level0_flushes,
-            &job.engine.gates.dir_version,
+            [self.keyspace],
+            &self.engine.gates.level0_flushes,
+            &self.engine.gates.dir_version,
         );
-        job.engine.pacing.release(output.stats.source_input_bytes);
-        state.retire_runs(job.keyspace, &removed);
+        self.engine.pacing.release(output.stats.source_input_bytes);
+        state.retire_runs(self.keyspace, &removed);
         #[cfg(feature = "diagnostics")]
         {
             let (mut blocks, mut raw, mut segments) = (0, 0, 0);
@@ -335,13 +344,13 @@ impl<'e> BuiltCompaction<'e> {
                 raw += run.run.merged_raw_len() as u64;
                 segments += view.segment_count() as u64;
             }
-            job.engine.chunks.bottom_inputs(blocks, raw, segments);
+            self.engine.chunks.bottom_inputs(blocks, raw, segments);
             let copied_raw = output.copied.raw as usize;
             #[allow(irrefutable_let_patterns, reason = "test-only destinations")]
-            if let Dest::Level(level) = job.dest {
-                job.engine.chunks.work(
+            if let Dest::Level(level) = self.dest {
+                self.engine.chunks.work(
                     crate::chunk::work_slot(Some(level), true),
-                    job.inputs
+                    self.inputs
                         .iter()
                         .map(|r| r.run.merged_raw_len())
                         .sum::<usize>()
@@ -352,13 +361,8 @@ impl<'e> BuiltCompaction<'e> {
             }
         }
         drop(state);
-        job.engine.evict_reader_caches();
-        drop(removed);
-        drop(charge);
-        job.engine.resources.changed();
-        #[cfg(feature = "diagnostics")]
-        diagnostics::observe("piece_after_publish", job.engine.stats());
-        Ok((report, job))
+        self.engine.evict_reader_caches();
+        Ok(report)
     }
 }
 

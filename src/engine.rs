@@ -679,6 +679,8 @@ struct Core {
     /// Runs between building a compaction and returning it.
     #[cfg(test)]
     after_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_piece_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Runs before a get records what it read in the record cache.
     #[cfg(test)]
     before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -887,6 +889,8 @@ impl Core {
             ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             after_build: Mutex::new(None),
+            #[cfg(test)]
+            after_piece_publish: Mutex::new(None),
             #[cfg(test)]
             before_record: Mutex::new(None),
             #[cfg(test)]

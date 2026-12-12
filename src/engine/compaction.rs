@@ -461,7 +461,8 @@ impl<'e> CompactionJob<'e> {
         }
     }
 
-    /// Releases workspace after encoding and runs the publication hook.
+    /// Each publisher drops its input references before dropping this
+    /// charge. The charge's final drop wakes memory waiters.
     pub(super) fn built(&self, charge: &mut resources::BuildCharge) {
         #[cfg(test)]
         {
@@ -470,7 +471,7 @@ impl<'e> CompactionJob<'e> {
                 hook();
             }
         }
-        charge.release_workspace();
+        charge.begin_publication();
     }
 
     /// Builds `spec` in pieces on the builder pool, up to `threads` at once,
@@ -594,9 +595,10 @@ impl fmt::Debug for CompactionJob<'_> {
 
 /// A compaction with its output built but not visible to anyone.
 pub(super) struct BuiltCompaction<'e> {
-    pub(super) charge: resources::BuildCharge,
     pub(super) job: CompactionJob<'e>,
     pub(super) output: crate::run::Compacted,
+    // Last even when the job is abandoned without publishing.
+    pub(super) charge: resources::BuildCharge,
 }
 
 impl BuiltCompaction<'_> {
@@ -607,17 +609,11 @@ impl BuiltCompaction<'_> {
             job,
             output,
         } = self;
-        let engine = job.engine;
         let report = job.publish_inputs(&job.inputs, output, true)?;
         #[cfg(test)]
         job.emit_trace(report.output_bytes);
-        // Drop the job's references to retired input runs before releasing the
-        // build charge and notifying waiting writers, so writers never see
-        // `build_workspace == 0` and `plan_reclaim == Idle` while retired
-        // inputs are still charged to `Account::Retained`.
         drop(job);
         drop(charge);
-        engine.resources.changed();
         Ok(report)
     }
 }
