@@ -907,9 +907,9 @@ impl Core {
         first_outcome.expect("applier request always produces an outcome")
     }
 
-    /// Admits the remaining items of a group under `part`. If `MemoryLimit`
-    /// refuses a put-containing group, non-delete items fail with `MemoryLimit`
-    /// and any delete-only items re-admit once.
+    /// A group can share a grant. On refusal, retry deletes without puts,
+    /// then individually so only a request touching an empty keyspace loses
+    /// access to the reserve.
     fn admit_remaining<'s>(
         &'s self,
         p: usize,
@@ -924,54 +924,47 @@ impl Core {
             &guard.pending,
             &mut ks_buf,
         );
-        match self.admit_at(part, p, kind) {
-            Ok(admitted) => Some(admitted),
-            Err(error) => {
-                if matches!(error, UpdateError::MemoryLimit { .. }) && !kind.is_delete() {
-                    if first_outcome.is_none() && !first.write_kind().is_delete() {
-                        *first_outcome = Some(Outcome::Done(Err(error.clone())));
-                    }
-                    let mut remaining_deletes = VecDeque::new();
-                    for ticket in guard.pending.drain(..) {
-                        if ticket.request.as_op().write_kind().is_delete() {
-                            remaining_deletes.push_back(ticket);
-                        } else {
-                            guard
-                                .completed
-                                .push((ticket.reply, Reply::Done(Err(error.clone()))));
-                        }
-                    }
-                    guard.pending = remaining_deletes;
-                    if first_outcome.is_some() && guard.pending.is_empty() {
-                        return None;
-                    }
-                    ks_buf.clear();
-                    let del_kind = Self::group_write_kind(
-                        first_outcome.is_none().then_some(first),
-                        &guard.pending,
-                        &mut ks_buf,
-                    );
-                    match self.admit_at(self.write_partition_at(p), p, del_kind) {
-                        Ok(admitted) => return Some(admitted),
-                        Err(del_err) => {
-                            let del_count =
-                                usize::from(first_outcome.is_none()) + guard.pending.len();
-                            if matches!(del_err, UpdateError::MemoryLimit { .. }) && del_count > 1 {
-                                // A delete for an empty keyspace must not fail
-                                // a delete for a populated keyspace in the same
-                                // group: re-admit each delete on its own.
-                                self.admit_deletes_individually(p, first, first_outcome, guard);
-                                return None;
-                            }
-                            Self::fail_remaining(first_outcome, guard, del_err);
-                            return None;
-                        }
-                    }
-                }
-                Self::fail_remaining(first_outcome, guard, error);
-                None
+        let mut error = match self.admit_at(part, p, kind) {
+            Ok(admitted) => return Some(admitted),
+            Err(error) => error,
+        };
+        if matches!(error, UpdateError::MemoryLimit { .. }) && !kind.is_delete() {
+            if first_outcome.is_none() && !first.write_kind().is_delete() {
+                *first_outcome = Some(Outcome::Done(Err(error.clone())));
             }
+            let mut remaining_deletes = VecDeque::new();
+            for ticket in guard.pending.drain(..) {
+                if ticket.request.as_op().write_kind().is_delete() {
+                    remaining_deletes.push_back(ticket);
+                } else {
+                    guard
+                        .completed
+                        .push((ticket.reply, Reply::Done(Err(error.clone()))));
+                }
+            }
+            guard.pending = remaining_deletes;
+            if first_outcome.is_some() && guard.pending.is_empty() {
+                return None;
+            }
+            ks_buf.clear();
+            let deletes = Self::group_write_kind(
+                first_outcome.is_none().then_some(first),
+                &guard.pending,
+                &mut ks_buf,
+            );
+            error = match self.admit_at(self.write_partition_at(p), p, deletes) {
+                Ok(admitted) => return Some(admitted),
+                Err(error) => error,
+            };
         }
+        if matches!(error, UpdateError::MemoryLimit { .. })
+            && usize::from(first_outcome.is_none()) + guard.pending.len() > 1
+        {
+            self.admit_deletes_individually(p, first, first_outcome, guard);
+        } else {
+            Self::fail_remaining(first_outcome, guard, error);
+        }
+        None
     }
 
     /// Fallback when a multi-keyspace delete group is refused under
@@ -1366,6 +1359,40 @@ mod tests {
             }
         }
         engine.close().unwrap();
+    }
+
+    #[test]
+    fn admission_at_capacity_reserves_deletes_per_request() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            ..manual()
+        })
+        .unwrap();
+        let live = engine.keyspace("live").unwrap();
+        let empty = engine.keyspace("empty").unwrap();
+        live.put(b"k", b"v").unwrap();
+        let ledger = engine.core.chunks.ledger();
+        let (ceiling, reserve) = ledger.writer_limits();
+        assert!(reserve > 0);
+        // Stay above W even if replacing the value reduces charged slack.
+        let _pin = ledger.charge(
+            crate::ledger::Account::Runs,
+            ceiling + reserve / 2 - ledger.used(),
+        );
+        let (entered, resume) = pause_before_drain(&engine.core);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| live.delete(b"k"));
+            entered.recv().unwrap();
+            let second = scope.spawn(|| empty.delete(b"k"));
+            wait_for_queued(&engine.core, 1);
+            resume.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            assert_eq!(
+                second.join().unwrap().unwrap_err().kind(),
+                ErrorKind::MemoryLimit
+            );
+        });
+        assert!(live.get(b"k").unwrap().is_none());
     }
 
     #[test]
