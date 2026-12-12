@@ -219,3 +219,174 @@ void tb_stats(void* p, uint64_t* a) {
   a[4] = s->cache->GetUsage();
 }
 }
+
+// ---- oplog replay: one column family per keyspace, Tessera-comparable ----
+// Zstandard level 3 with a trained dictionary at every level, Bloom filters
+// (10 bits/key) except on the bottom level, index and filters held in table
+// readers rather than a block cache, and an optional HyperClock block cache.
+// `block_bytes` is RocksDB's raw (uncompressed) block target.
+struct Replay {
+  std::unique_ptr<Env> env;
+  std::shared_ptr<Cache> cache;
+  Options opts;
+  std::unique_ptr<DB> db;
+  std::vector<ColumnFamilyHandle*> cfs;
+  WriteOptions w;
+  PinnableSlice value;
+};
+
+extern "C" {
+void* tb_replay_open(const char* path, const char* const* names, size_t n, uint64_t block_bytes, uint64_t dict_bytes, uint64_t block_cache_bytes) {
+  auto* s = new Replay;
+  s->env = NewCompositeEnv(std::make_shared<NoSyncFS>());
+  DBOptions d;
+  d.create_if_missing = true;
+  d.create_missing_column_families = true;
+  d.env = s->env.get();
+  d.statistics = CreateDBStatistics();
+  d.max_background_jobs = 4;
+  ColumnFamilyOptions c;
+  c.compaction_style = kCompactionStyleLevel;
+  c.level_compaction_dynamic_level_bytes = true;
+  c.write_buffer_size = 64ULL << 20;
+  c.max_write_buffer_number = 2;
+  c.compression = kZSTD;
+  c.compression_opts.level = 3;
+  c.compression_opts.max_dict_bytes = static_cast<uint32_t>(dict_bytes);
+  c.compression_opts.zstd_max_train_bytes = static_cast<uint32_t>(dict_bytes * 100);
+  c.compression_opts.enabled = true;
+  c.bottommost_compression = kZSTD;
+  c.bottommost_compression_opts = c.compression_opts;
+  c.optimize_filters_for_hits = true;
+  BlockBasedTableOptions t;
+  t.block_size = block_bytes;
+  t.filter_policy.reset(NewBloomFilterPolicy(10));
+  t.cache_index_and_filter_blocks = false;
+  if (block_cache_bytes > 0) {
+    HyperClockCacheOptions hc(block_cache_bytes, 0);
+    s->cache = hc.MakeSharedCache();
+    t.block_cache = s->cache;
+    t.no_block_cache = false;
+  } else {
+    t.no_block_cache = true;
+  }
+  c.table_factory.reset(NewBlockBasedTableFactory(t));
+  std::vector<ColumnFamilyDescriptor> descs{{kDefaultColumnFamilyName, c}};
+  for (size_t i = 0; i < n; ++i) descs.emplace_back(names[i], c);
+  check(DB::Open(d, path, descs, &s->cfs, &s->db));
+  s->opts = Options(d, c);
+  s->w.disableWAL = true;
+  s->w.sync = false;
+  return s;
+}
+void tb_replay_close(void* p) {
+  auto* s = static_cast<Replay*>(p);
+  for (auto* cf : s->cfs) check(s->db->DestroyColumnFamilyHandle(cf));
+  check(s->db->Close());
+  delete s;
+}
+void tb_replay_write(void* p, size_t cf, const char* k, size_t kl, const char* v, size_t vl, int del) {
+  auto* s = static_cast<Replay*>(p);
+  auto* h = s->cfs[cf + 1];
+  check(del ? s->db->Delete(s->w, h, Slice(k, kl)) : s->db->Put(s->w, h, Slice(k, kl), Slice(v, vl)));
+}
+int tb_replay_get(void* p, size_t cf, const char* k, size_t kl) {
+  auto* s = static_cast<Replay*>(p);
+  s->value.Reset();
+  auto st = s->db->Get(ReadOptions(), s->cfs[cf + 1], Slice(k, kl), &s->value);
+  if (st.IsNotFound()) return 0;
+  check(st);
+  return 1;
+}
+int tb_replay_get_mt(void* p, void* rp, size_t cf, const char* k, size_t kl, size_t* vlen_out) {
+  auto* s = static_cast<Replay*>(p);
+  auto* r = static_cast<Reader*>(rp);
+  r->value.Reset();
+  auto st = s->db->Get(ReadOptions(), s->cfs[cf + 1], Slice(k, kl), &r->value);
+  if (st.IsNotFound()) {
+    *vlen_out = 0;
+    return 0;
+  }
+  check(st);
+  *vlen_out = r->value.size();
+  return 1;
+}
+void tb_replay_scan_mt(void* p, size_t cf, const char* pre, size_t n, uint64_t* count_out, uint64_t* bytes_out) {
+  auto* s = static_cast<Replay*>(p);
+  std::string upper(pre, n);
+  while (!upper.empty() && (unsigned char)upper.back() == 255) upper.pop_back();
+  ReadOptions o;
+  Slice end;
+  if (!upper.empty()) {
+    upper.back()++;
+    end = Slice(upper);
+    o.iterate_upper_bound = &end;
+  }
+  Slice prefix(pre, n);
+  std::unique_ptr<Iterator> it(s->db->NewIterator(o, s->cfs[cf + 1]));
+  uint64_t count = 0;
+  uint64_t bytes = 0;
+  for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix); it->Next()) {
+    count++;
+    bytes += it->key().size() + it->value().size();
+  }
+  check(it->status());
+  *count_out = count;
+  *bytes_out = bytes;
+}
+void tb_replay_scan_all(void* p, size_t cf, void* ctx, ScanVisit visit) {
+  auto* s = static_cast<Replay*>(p);
+  ReadOptions o;
+  o.fill_cache = false;
+  std::unique_ptr<Iterator> it(s->db->NewIterator(o, s->cfs[cf + 1]));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    visit(ctx, it->key().data(), it->key().size(), it->value().data(), it->value().size());
+  }
+  check(it->status());
+}
+uint64_t tb_replay_cache_usage(void* p) {
+  auto* s = static_cast<Replay*>(p);
+  return s->cache ? s->cache->GetUsage() : 0;
+}
+// Flushes memtables and waits until no flush or compaction is pending; with
+// `full`, first compacts every column family into its bottom level.
+void tb_replay_drain(void* p, int full) {
+  auto* s = static_cast<Replay*>(p);
+  if (full) {
+    CompactRangeOptions o;
+    o.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    for (size_t i = 1; i < s->cfs.size(); ++i) check(s->db->CompactRange(o, s->cfs[i], nullptr, nullptr));
+  }
+  WaitForCompactOptions o;
+  o.flush = true;
+  check(s->db->WaitForCompact(o));
+  uint64_t errors = 0;
+  if (!s->db->GetIntProperty("rocksdb.background-errors", &errors) || errors) abort();
+}
+// live SST bytes, memtable bytes, table-reader memory (index and filters),
+// SST files, data, index, filter, raw key, raw value bytes, entries,
+// deletions, uncompressed data bytes, flush bytes, compaction bytes, level-0 files
+void tb_replay_stats(void* p, uint64_t* a) {
+  auto* s = static_cast<Replay*>(p);
+  for (int i = 0; i < 16; ++i) a[i] = 0;
+  for (size_t i = 1; i < s->cfs.size(); ++i) {
+    auto* h = s->cfs[i];
+    uint64_t v = 0;
+    s->db->GetIntProperty(h, "rocksdb.live-sst-files-size", &v); a[0] += v;
+    s->db->GetIntProperty(h, "rocksdb.cur-size-all-mem-tables", &v); a[1] += v;
+    s->db->GetIntProperty(h, "rocksdb.estimate-table-readers-mem", &v); a[2] += v;
+    std::string files;
+    if (s->db->GetProperty(h, "rocksdb.num-files-at-level0", &files)) a[14] += std::stoull(files);
+    TablePropertiesCollection tables;
+    check(s->db->GetPropertiesOfAllTables(h, &tables));
+    a[3] += tables.size();
+    for (auto& [name, t] : tables) {
+      a[4] += t->data_size; a[5] += t->index_size; a[6] += t->filter_size;
+      a[7] += t->raw_key_size; a[8] += t->raw_value_size; a[9] += t->num_entries;
+      a[10] += t->num_deletions; a[11] += t->uncompressed_data_size;
+    }
+  }
+  a[12] = s->opts.statistics->getTickerCount(FLUSH_WRITE_BYTES);
+  a[13] = s->opts.statistics->getTickerCount(COMPACT_WRITE_BYTES);
+}
+}

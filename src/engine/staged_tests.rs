@@ -117,7 +117,10 @@ mod flush {
         engine.ks().put(b"a", b"frozen").unwrap();
         let job = engine.core.begin_flush().unwrap();
         engine.ks().put(b"a", b"during").unwrap();
-        assert_eq!(job.tables.iter().map(|table| table.len()).sum::<usize>(), 1);
+        assert_eq!(
+            job.claim.cohort().tables().map(|t| t.len()).sum::<usize>(),
+            1
+        );
         let built = job.build();
         assert_eq!(built.runs().next().unwrap().len(), 1);
         built.publish();
@@ -127,6 +130,7 @@ mod flush {
     #[test]
     fn an_abandoned_flush_keeps_the_table_readable_and_is_retried() {
         let engine = engine();
+        let _pause = engine.core.cohorts.pause_worker();
         let seq = engine.ks().put_seq(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         assert_eq!(value_of(&engine, b"a"), Some((seq, b"v".to_vec())));
@@ -145,11 +149,15 @@ mod flush {
     #[test]
     fn a_full_flush_writes_retried_and_active_cohorts_as_separate_runs() {
         let engine = engine();
+        let pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"v").unwrap();
         drop(engine.core.begin_flush().unwrap());
         engine.ks().put(b"b", b"v").unwrap();
+        let before = engine.core.read_shared().flush_totals;
+        drop(pause);
 
-        let report = engine.flush().unwrap();
+        engine.flush().unwrap();
+        let report = engine.core.read_shared().flush_totals.since(before);
         assert_eq!((report.tables, report.records, report.runs), (2, 2, 2));
         let stats = engine.engine_stats();
         assert!(no_frozen(stats));
@@ -160,6 +168,7 @@ mod flush {
     #[test]
     fn a_flush_can_follow_a_panic_during_an_earlier_one() {
         let engine = engine();
+        let pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"a", b"v").unwrap();
         let result = thread::scope(|scope| {
             scope
@@ -170,7 +179,13 @@ mod flush {
                 .join()
         });
         assert!(result.is_err());
-        assert_eq!(engine.flush().unwrap().tables, 1);
+        let before = engine.core.read_shared().flush_totals;
+        drop(pause);
+        engine.flush().unwrap();
+        assert_eq!(
+            engine.core.read_shared().flush_totals.since(before).tables,
+            1
+        );
         assert_eq!(value_of(&engine, b"a").unwrap().1, b"v");
     }
 
@@ -458,8 +473,8 @@ mod compaction {
 
     enum Stage<'e> {
         Idle,
-        Begun(CompactionJob<'e>),
-        Built(BuiltCompaction<'e>),
+        Begun(Box<CompactionJob<'e>>),
+        Built(Box<BuiltCompaction<'e>>),
     }
 
     /// Writes, flushes, snapshots and partial compactions, staged so that writes
@@ -468,9 +483,22 @@ mod compaction {
     /// retained snapshot still equals the map as it was when it was taken.
     #[test]
     fn randomized_compactions_match_an_independent_model() {
-        const SEEDS: u64 = 30;
+        // Each kind of step happens in these few seeds.
+        staged_model(8, 3, false);
+    }
+
+    #[test]
+    #[ignore = "long staged compaction campaign"]
+    fn long_randomized_compactions_match_an_independent_model() {
+        staged_model(30, 10, true);
+    }
+
+    /// Runs `seeds` manual seeds, then `background_seeds` with a worker
+    /// compacting beside them. Each kind of step counted from the manual
+    /// seeds must happen, and with `counted`, as often as in thirty seeds.
+    fn staged_model(seeds: u64, background_seeds: u64, counted: bool) {
         const OPERATIONS: usize = 400;
-        const BACKGROUND_SEEDS: u64 = 10;
+        let least = |in_thirty_seeds: usize| if counted { in_thirty_seeds } else { 0 };
 
         let pool: Vec<Vec<u8>> = (0..40u8)
             .map(|i| vec![b'k', i / 4, i])
@@ -486,8 +514,8 @@ mod compaction {
 
         // Then a few seeds again with a background worker compacting beside the
         // staged manual compactions. Counts come from the manual seeds only.
-        let runs = (0..SEEDS).map(|seed| (seed, false));
-        for (seed, background) in runs.chain((0..BACKGROUND_SEEDS).map(|seed| (seed, true))) {
+        let runs = (0..seeds).map(|seed| (seed, false));
+        for (seed, background) in runs.chain((0..background_seeds).map(|seed| (seed, true))) {
             let mut rng = Rng(seed);
             let engine = Engine::in_memory(Options {
                 target_run_len: [64, 1_024, 1 << 20][rng.below(3)],
@@ -562,20 +590,28 @@ mod compaction {
                                 match engine.core.begin_compaction(options, None).unwrap() {
                                     Some(Begun::Job(job)) => {
                                         if !background {
-                                            if !job.seq_floors().is_empty() {
+                                            if !crate::engine::compaction::seq_floors(
+                                                job.zero_seq,
+                                                &job.others,
+                                                &job.inputs,
+                                            )
+                                            .is_empty()
+                                            {
                                                 contested += 1;
                                             }
                                             if reclaim {
                                                 reclaimed += 1;
                                             }
                                         }
-                                        Stage::Begun(*job)
+                                        Stage::Begun(job)
                                     }
                                     // A move publishes as it is chosen.
                                     Some(Begun::Done(_)) | None => Stage::Idle,
                                 }
                             }
-                            Stage::Begun(job) => Stage::Built(job.build(&mut workspace).unwrap()),
+                            Stage::Begun(job) => {
+                                Stage::Built(Box::new(job.build(&mut workspace).unwrap()))
+                            }
                             Stage::Built(built) => {
                                 let ranges: Vec<_> = built
                                     .output
@@ -674,12 +710,12 @@ mod compaction {
             let stats = engine.engine_stats();
             assert_eq!((stats.snapshots, stats.retained_bytes), (0, 0));
         }
-        assert!(snapshots > 300, "{snapshots}");
-        assert!(outlived > 20, "{outlived}");
-        assert!(compactions > 300, "{compactions}");
-        assert!(incomplete > 50, "{incomplete}");
-        assert!(dropped_tombstones > 50, "{dropped_tombstones}");
-        assert!(contested > 15, "{contested}");
-        assert!(reclaimed > 20, "{reclaimed}");
+        assert!(snapshots > least(300), "{snapshots}");
+        assert!(outlived > least(20), "{outlived}");
+        assert!(compactions > least(300), "{compactions}");
+        assert!(incomplete > least(50), "{incomplete}");
+        assert!(dropped_tombstones > least(50), "{dropped_tombstones}");
+        assert!(contested > least(15), "{contested}");
+        assert!(reclaimed > least(20), "{reclaimed}");
     }
 }

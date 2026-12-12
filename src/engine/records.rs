@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::ledger::{Account, Charge, Ledger};
 
 const SHARDS: usize = 16;
 /// Bytes charged per entry beside its key and value: map and queue slots.
@@ -20,12 +21,11 @@ const MAX_MISSED_WORDS: usize = 1 << 20;
 pub(super) struct RecordCache {
     hasher: RandomState,
     shards: Box<[Shard]>,
+    ledger: Arc<Ledger>,
 }
 
 struct Shard {
     entries: Mutex<Entries>,
-    /// `Entries::charged`, read without the lock.
-    charged: AtomicUsize,
 }
 
 struct Entries {
@@ -40,6 +40,8 @@ struct Entries {
     capacity: usize,
     /// Every entry's charge plus `missed`.
     charged: usize,
+    /// `charged` in the ledger, brought up to date before the lock is released.
+    charge: Charge,
     hits: u64,
     misses: u64,
 }
@@ -71,8 +73,8 @@ fn charge(key: &[u8], value: Option<&[u8]>) -> usize {
 }
 
 impl RecordCache {
-    /// A cache charged at most about `bytes`.
-    pub(super) fn new(bytes: usize) -> Self {
+    /// A cache charged at most about `bytes`, to `ledger`.
+    pub(super) fn new(bytes: usize, ledger: &Arc<Ledger>) -> Self {
         let capacity = bytes / SHARDS;
         let missed_cap = (capacity / BYTES_PER_MISS).clamp(1, MAX_MISSED_WORDS);
         let shards = (0..SHARDS)
@@ -85,16 +87,22 @@ impl RecordCache {
                     missed_inserts: 0,
                     capacity,
                     charged: 0,
+                    charge: ledger.charge(Account::Cache, 0),
                     hits: 0,
                     misses: 0,
                 }),
-                charged: AtomicUsize::new(0),
             })
             .collect();
         Self {
             hasher: RandomState::new(),
             shards,
+            ledger: Arc::clone(ledger),
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn hash(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
     }
 
     fn shard(&self, key: &[u8]) -> (u64, &Shard) {
@@ -126,10 +134,15 @@ impl RecordCache {
 
     /// Records `value` as what stored key `key` reads in the directory with
     /// `generation`. An entry from a newer directory is kept, and a key not
-    /// cached enters on its second miss.
+    /// cached enters on its second miss. Nothing changes unless the ledger
+    /// has room for the entry below the writer ceiling; a stale entry left
+    /// then only misses.
     pub(super) fn insert(&self, key: &[u8], generation: u64, value: Option<&[u8]>) {
-        let (hash, shard) = self.shard(key);
         let charge = charge(key, value);
+        if !self.ledger.has_cache_room(charge) {
+            return;
+        }
+        let (hash, shard) = self.shard(key);
         let mut entries = shard.lock();
         let entries = &mut *entries;
         if charge > entries.capacity / 2 {
@@ -150,7 +163,7 @@ impl RecordCache {
                 entries.missed_inserts += 1;
                 if grew {
                     entries.evict_to(entries.capacity);
-                    shard.charged.store(entries.charged, Ordering::Relaxed);
+                    entries.charged_in_ledger();
                 }
                 return;
             }
@@ -169,14 +182,14 @@ impl RecordCache {
             entries.charged += charge;
         }
         entries.evict_to(entries.capacity);
-        shard.charged.store(entries.charged, Ordering::Relaxed);
+        entries.charged_in_ledger();
     }
 
-    /// The bytes charged, read without locking.
+    /// The bytes charged, read under each shard's lock.
     pub(super) fn charged(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.charged.load(Ordering::Relaxed))
+            .map(|shard| shard.lock().charge.bytes())
             .sum()
     }
 
@@ -197,10 +210,40 @@ impl RecordCache {
                     entries.missed = Box::default();
                     entries.missed_inserts = 0;
                 }
-                shard.charged.store(entries.charged, Ordering::Relaxed);
+                entries.charged_in_ledger();
                 before - entries.charged
             })
             .sum()
+    }
+
+    /// Forgets every entry whose stored key starts with `prefix`: the
+    /// records of a dropped keyspace, which no reader can ask for again.
+    pub(super) fn forget_prefix(&self, prefix: &[u8]) {
+        for shard in &self.shards {
+            let mut entries = shard.lock();
+            let entries = &mut *entries;
+            let mut freed = 0;
+            entries.map.retain(|key, entry| {
+                let keep = !key.starts_with(prefix);
+                if !keep {
+                    freed += charge(key, entry.value.as_deref());
+                }
+                keep
+            });
+            if freed == 0 {
+                continue;
+            }
+            entries.queue.retain(|key| !key.starts_with(prefix));
+            entries.charged -= freed;
+            entries.evict_to(entries.capacity);
+            entries.charged_in_ledger();
+        }
+    }
+
+    /// Records held, read under each shard's lock.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().map.len()).sum()
     }
 
     /// Lookups that hit and missed so far.
@@ -215,11 +258,20 @@ impl RecordCache {
 
 impl Shard {
     fn lock(&self) -> MutexGuard<'_, Entries> {
+        super::shared_writes::note(super::Scope::Striped, 1);
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Entries {
+    /// Brings the ledger's charge up to `charged`.
+    fn charged_in_ledger(&mut self) {
+        if self.charge.bytes() != self.charged {
+            super::shared_writes::note(super::Scope::Global, 1);
+            self.charge.resize(self.charged);
+        }
+    }
+
     /// Allocates or grows `missed` on demand, returning whether its byte charge
     /// increased.
     fn ensure_missed(&mut self) -> bool {

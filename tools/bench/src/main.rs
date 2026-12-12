@@ -2,6 +2,8 @@
 //! each dataset and engine in a child process with a deadline and memory guard.
 //! Results and oracle checks share deterministic inputs; see README.md.
 mod data;
+mod items;
+mod replay;
 mod scaling;
 mod store;
 mod stream;
@@ -37,6 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("all") => all(&args[2], &Filter::parse(&args[3..])),
+        Some("replay") => replay::run(&args[2..]),
         Some("case") => case(
             args[2].chars().next().unwrap(),
             &args[3],
@@ -62,8 +65,13 @@ fn live_heap() -> u64 {
     unsafe { store::tb_live_heap() }
 }
 
+/// RSS, live native heap and physical footprint, in bytes.
+fn memory_now() -> (u64, u64, u64) {
+    (rss(), live_heap(), footprint())
+}
+
 #[derive(Clone, Copy)]
-struct MemoryReference {
+pub(crate) struct MemoryReference {
     rss: u64,
     heap: u64,
     footprint: u64,
@@ -71,7 +79,7 @@ struct MemoryReference {
 }
 impl MemoryReference {
     /// Capture with input/oracle allocated, before opening the engine.
-    fn capture() -> Self {
+    pub(crate) fn capture() -> Self {
         Self {
             rss: rss(),
             heap: live_heap(),
@@ -106,6 +114,14 @@ impl MemoryReference {
         live_keys: usize,
     ) {
         self.report(store, out, case, live);
+        let state = if matches!(store, Store::T(_, _))
+            && std::env::var_os("TESSERA_BENCH_QUIET_MS").is_some()
+        {
+            "drained_frozen"
+        } else {
+            "drained"
+        };
+        out.emit(case, "stored_bytes_state", state);
         store.emit_levels(case, || live_keys, out);
         let Store::T(engine, _) = store else {
             return;
@@ -137,6 +153,7 @@ impl MemoryReference {
             after.output_bytes - before.output_bytes,
         );
         out.emit(&phase, "stored_bytes", store.counters()[2]);
+        out.emit(&phase, "stored_bytes_state", "quiet_settled");
         out.emit(&phase, "peak_heap_bytes", peak_heap);
         out.emit(
             &phase,
@@ -147,7 +164,7 @@ impl MemoryReference {
         store.emit_levels(&phase, || live_keys, out);
     }
 
-    fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
+    pub(crate) fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
         let disk = if matches!(store, Store::R(_)) {
             disk_used().saturating_sub(self.disk)
         } else {
@@ -490,7 +507,7 @@ impl Span {
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
 const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
-    stream_state,view";
+    scan_write,stream_state,view,items";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -532,6 +549,14 @@ impl Filter {
         assert!(
             !wants(&f.cases, "stream_state") || (f.datasets == "C" && f.engines == "tessera"),
             "stream_state runs with --dataset C --engine tessera"
+        );
+        assert!(
+            !wants(&f.cases, "scan_write") || f.engines == "tessera",
+            "scan_write runs with --engine tessera"
+        );
+        assert!(
+            !wants(&f.cases, "items") || (f.cases == "items" && !f.datasets.contains(',')),
+            "items runs alone with one --dataset, which only labels its rows"
         );
         assert!(
             !wants(&f.cases, "view")
@@ -711,6 +736,10 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
     let out = Out {
         prefix: format!("{ds},{engine}"),
     };
+    if cases == "items" {
+        items::run(engine, &out);
+        return;
+    }
     let t = Instant::now();
     let mut data = generate(ds);
     let n = data.recs.len();
@@ -944,6 +973,9 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         view::run(&data, outdir, &out);
     }
 
+    if engine == "tessera" && wants(cases, "scan_write") {
+        scaling::scan_write(&data, &out);
+    }
     if wants(cases, "writer_scale") {
         scaling::writer_scale(engine, &data, &dir, &out);
         let _ = fs::remove_dir_all(&dir);
@@ -1374,6 +1406,7 @@ fn update_heavy(
         let mut batch = store.batch();
         let mut bytes = 0;
         let mut write_call_ns = 0u64;
+        let mut writer = hist();
         for pass in 0..3 {
             rng.shuffle(perm);
             for chunk in perm.chunks(256) {
@@ -1389,10 +1422,12 @@ fn update_heavy(
                 }
                 let started = Instant::now();
                 store.write(&mut batch);
-                write_call_ns = write_call_ns
-                    .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                write_call_ns = write_call_ns.saturating_add(elapsed);
+                writer.saturating_record(elapsed);
             }
         }
+        out.lat("update_heavy_writer", &writer);
         let ops = 3 * perm.len();
         let finish = |phase: &str| {
             let (u, s) = cpu();

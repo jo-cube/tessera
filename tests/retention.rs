@@ -95,6 +95,8 @@ const OWN: usize = 1 << 10;
 fn memtable_only() -> (Engine, Keyspace) {
     let mut options = options();
     options.memtable_size = 64 << 20;
+    // An empty partition key: every key in one partition, one table to measure.
+    options.partition_key = tessera::PartitionKey::Prefix(0);
     let engine = Engine::in_memory(options).unwrap();
     let ks = engine.keyspace("data").unwrap();
     (engine, ks)
@@ -233,11 +235,23 @@ fn engine_checkpoints(seed: u64) -> usize {
             let sources: usize = stats.runs + stats.frozen_tables + 1;
             let allowance = held.len() * (OWN + 8 * sources);
             let freed = freed_by(|| held.clear());
+            let dropped = engine.engine_stats();
             drop(hold);
+            // Retained tables return their whole chunks to the pool, which
+            // frees those its full reserve cannot keep. Retained bytes count
+            // what a chunk holds, not its capacity, so the chunks the pool
+            // freed are allowed in full.
+            let returned = stats
+                .pool_in_use_bytes
+                .saturating_sub(dropped.pool_in_use_bytes);
+            let kept = dropped
+                .pool_reserve_bytes
+                .saturating_sub(stats.pool_reserve_bytes);
+            let pool_freed = returned.saturating_sub(kept);
             assert!(
-                freed <= stats.retained_bytes + allowance,
+                freed <= stats.retained_bytes + allowance + pool_freed,
                 "seed {seed} step {step}: dropping snapshots freed {freed} bytes, \
-                 {} were reported retained",
+                 {} were reported retained and the pool freed {pool_freed}",
                 stats.retained_bytes
             );
             test_support::wait_until(|| {

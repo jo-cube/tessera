@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Use an application-owned directory for persistent checkpoints.
     let dir = std::env::temp_dir().join(format!("tessera-basic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let mut options = Options::default();
     options.memory_limit = Some(256 << 20);
     let engine = Engine::open(&dir, options)?;

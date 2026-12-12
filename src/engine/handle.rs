@@ -45,7 +45,7 @@ pub(super) struct Shared {
     pub(super) id: u64,
     dir: Option<PathBuf>,
     /// Holds `dir/LOCK` until the engine closes.
-    lock: Mutex<Option<File>>,
+    lock: Mutex<Option<DirectoryLock>>,
     workers: Mutex<Workers>,
     /// Whether the engine is open. Operations hold their thread's stripe
     /// shared for their duration; closing locks every stripe exclusively to
@@ -61,6 +61,15 @@ pub(super) struct Shared {
     pub(super) last_checkpoint: Mutex<Option<CheckpointReport>>,
 }
 
+/// Unlock explicitly: a forked child can still share the file description.
+pub(super) struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Default)]
 struct Workers {
     compaction: Option<JoinHandle<()>>,
@@ -73,8 +82,16 @@ impl Shared {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Route before admission: a custom rule can wait for close, which
+    /// needs every stripe. Enter afterwards to observe a racing close.
+    pub(super) fn enter_key(&self, key: &[u8]) -> Result<(usize, RwLockReadGuard<'_, bool>)> {
+        let partition = self.core.partition_of(key);
+        Ok((partition, self.enter()?))
+    }
+
     /// Admits an operation while the engine is open, until the guard drops.
     pub(super) fn enter(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        super::shared_writes::note(super::Scope::Striped, 1);
         let open = self.open[open_stripe()]
             .0
             .read()
@@ -86,20 +103,24 @@ impl Shared {
         }
     }
 
-    /// Joins both workers, reporting a panic of either.
+    /// Joins both workers, then the builder pool, reporting a worker's panic.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.core.flush_signal.stop();
+        self.core.cohorts.stop();
+        if let Some(signal) = &self.core.background {
+            signal.stop();
+            // Relief may be waiting on the ledger for a flush.
+            self.core.resources.changed();
+        }
         if let Some(handle) = workers.flush.take() {
             let _ = handle.join();
         }
-        let flush_error = self.core.flush_signal.failure();
+        let flush_error = self.core.cohorts.failure();
         if let Some(handle) = workers.compaction.take() {
-            let signal = self.core.background.as_ref().expect(WORKER);
-            signal.stop();
             // The thread catches its own panics, so joining cannot fail.
             let _ = handle.join();
         }
+        self.core.builders.stop();
         if let Some(message) = self
             .core
             .background
@@ -114,8 +135,17 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.core.close_combiners();
+        self.core.stop_writers();
         let _ = self.stop_workers();
+        self.pool.clear();
+        let caches = self
+            .core
+            .reader_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for cache in caches.iter().filter_map(Weak::upgrade) {
+            *cache.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 }
 
@@ -142,8 +172,9 @@ impl Engine {
     /// `dir/LOCK` until it closes.
     ///
     /// Recovery reads and checks every file of exactly that checkpoint
-    /// before it returns, and never falls back to an older one. Run files
-    /// left by an interrupted first checkpoint are removed by the next one.
+    /// before it returns, and never falls back to an older one. Run, table and
+    /// dictionary files left by an interrupted first checkpoint are removed by
+    /// the next one.
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for invalid options, before `dir` is touched;
@@ -158,7 +189,7 @@ impl Engine {
         checkpoint::create_dir(dir)
             .map_err(|error| Error::io(dir, error, format!("cannot create {}", dir.display())))?;
         let lock = match checkpoint::lock(dir) {
-            Ok(Ok(file)) => file,
+            Ok(Ok(file)) => DirectoryLock(file),
             Ok(Err(())) => return Err(OpenError::Locked(dir.to_owned()).into()),
             Err(error) => {
                 return Err(Error::io(
@@ -190,7 +221,7 @@ impl Engine {
     pub(super) fn start(
         core: Core,
         options: &Options,
-        dir: Option<(PathBuf, File)>,
+        dir: Option<(PathBuf, DirectoryLock)>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
         #[cfg(test)]
@@ -201,30 +232,30 @@ impl Engine {
             true
         };
         let core = Arc::new(core);
-        let compaction = enabled
-            .then(|| worker::start(Arc::clone(&core)))
-            .transpose()
-            .map_err(OpenError::Worker)?;
         let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
             core: Arc::clone(&core),
             id: ENGINE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dir,
             lock: Mutex::new(lock),
-            workers: Mutex::new(Workers {
-                compaction,
-                flush: None,
-            }),
+            workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
-            pool: Arc::new(read::Pool::new()),
+            pool: Arc::new(read::Pool::new(core.chunks.ledger())),
             metadata: Mutex::new(metadata),
             #[cfg(feature = "diagnostics")]
             last_checkpoint: Mutex::new(None),
         });
-        // On failure, dropping `shared` stops the compaction worker.
-        let flush = flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?;
-        shared.workers.lock().unwrap().flush = Some(flush);
+        // On failure, dropping `shared` stops what has started.
+        let mut workers = shared.workers.lock().unwrap();
+        core.builders
+            .start(core.background_threads)
+            .map_err(OpenError::Worker)?;
+        if enabled {
+            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+        }
+        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+        drop(workers);
         Ok(Engine { core, shared })
     }
 
@@ -239,90 +270,28 @@ impl Engine {
     /// creating the keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace(&self, name: &str) -> Result<Keyspace> {
-        Ok(self.open_keyspace(name, None, true)?.unwrap())
+        Ok(self.open_keyspace(name, true)?.unwrap())
     }
 
-    /// Returns the keyspace `name`, creating it if it does not exist, and
-    /// routes its memtable writes and reads with `key`. Names follow the rules
-    /// of [`Engine::keyspace`].
-    ///
-    /// A keyspace's partition rule is fixed for the current open session on
-    /// its first handle ([`Engine::keyspace`], `keyspace_with`, or
-    /// [`Engine::existing_keyspace`]) and is not stored in checkpoints. A later
-    /// `keyspace_with` call with a different rule fails with
-    /// [`ErrorKind::InvalidInput`]; calling [`Engine::keyspace`] or
-    /// [`Engine::existing_keyspace`] reuses the fixed rule. Reopening from a
-    /// checkpoint starts a new session where a different rule may be chosen.
-    ///
-    /// ```
-    /// use tessera::{Engine, ErrorKind, Options, PartitionKey};
-    ///
-    /// let engine = Engine::in_memory(Options::default())?;
-    /// let orders = engine.keyspace_with("orders", PartitionKey::Until(b':'))?;
-    /// orders.put(b"user42:orders:17", b"open")?;
-    ///
-    /// // Plain handles reuse the session's rule; a conflicting rule fails.
-    /// let same = engine.keyspace("orders")?;
-    /// assert_eq!(same.get(b"user42:orders:17")?.as_deref(), Some(&b"open"[..]));
-    /// assert_eq!(
-    ///     engine.keyspace_with("orders", PartitionKey::WholeKey).unwrap_err().kind(),
-    ///     ErrorKind::InvalidInput,
-    /// );
-    /// # Ok::<(), tessera::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    /// [`ErrorKind::InvalidInput`] for an invalid name, when creating the
-    /// keyspace would exceed the limit, or when `name` already has a different
-    /// partition rule in this session; [`ErrorKind::Stopped`] after
-    /// [`Engine::close`].
-    pub fn keyspace_with(&self, name: &str, key: PartitionKey) -> Result<Keyspace> {
-        Ok(self.open_keyspace(name, Some(key), true)?.unwrap())
-    }
-
-    fn open_keyspace(
-        &self,
-        name: &str,
-        requested: Option<PartitionKey>,
-        create: bool,
-    ) -> Result<Option<Keyspace>> {
+    fn open_keyspace(&self, name: &str, create: bool) -> Result<Option<Keyspace>> {
         let _open = self.shared.enter()?;
         if !valid_name(name) {
             return Err(invalid_name(name));
         }
-        let fast = {
+        {
             let state = self.core.read_shared();
             match state.names.get(name) {
-                None if !create => Some(Ok(None)),
-                None => None,
-                Some(&id) => {
-                    let space = &state.keyspaces[&id];
-                    space.rule.match_existing(requested).map(|ok| {
-                        ok.map(|()| Some(self.handle(id, space)))
-                            .map_err(|()| conflicting_partition_key(name))
-                    })
-                }
+                None if !create => return Ok(None),
+                None => {}
+                Some(&id) => return Ok(Some(self.handle(id, &state.keyspaces[&id]))),
             }
-        };
-        if let Some(res) = fast {
-            return res;
         }
         let mut state = self.core.write_shared();
-        let rule = requested.map_or(SessionRule::Plain, SessionRule::Key);
         if let Some(&id) = state.names.get(name) {
-            let space = state.space_mut(id);
-            match space.rule.match_existing(requested) {
-                None => space.rule = rule,
-                Some(Ok(())) => {}
-                Some(Err(())) => return Err(conflicting_partition_key(name)),
-            }
-            return Ok(Some(self.handle(id, space)));
-        }
-        if !create {
-            return Ok(None);
+            return Ok(Some(self.handle(id, &state.keyspaces[&id])));
         }
         let id =
-            state.create_keyspace(name, self.core.level_ratio, rule, &self.core.dir_version)?;
+            state.create_keyspace(name, self.core.level_ratio, &self.core.gates.dir_version)?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
@@ -344,7 +313,7 @@ impl Engine {
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     pub fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>> {
-        self.open_keyspace(name, None, false)
+        self.open_keyspace(name, false)
     }
 
     fn handle(&self, id: u32, space: &KeyspaceState) -> Keyspace {
@@ -353,7 +322,6 @@ impl Engine {
             id,
             name: Arc::clone(&space.name),
             live: Arc::clone(&space.live),
-            partition: space.rule.partition_key(),
         }
     }
 
@@ -370,7 +338,7 @@ impl Engine {
     /// it. The name can be created again, as a distinct keyspace that
     /// handles of the dropped one do not reach. Dropping is durable from the
     /// next checkpoint that starts after the drop returns (a checkpoint
-    /// already flushing keeps the keyspace at its cut).
+    /// already past its cut keeps the keyspace at its cut).
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
@@ -387,8 +355,9 @@ impl Engine {
     /// or none, and a failed write applies none. Later operations on one key
     /// win. An empty batch changes nothing.
     ///
-    /// A large batch of strictly ascending keys is built into runs outside
-    /// the state lock, so other writes and reads proceed meanwhile.
+    /// A large batch of strictly ascending keys, or any batch charged over
+    /// [`Options::memtable_size`], is built into runs outside partition locks,
+    /// so other writes and reads proceed meanwhile.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a key over [`MAX_KEY_LEN`], a value
@@ -396,6 +365,9 @@ impl Engine {
     /// [`Options::memtable_size`]; [`ErrorKind::MemoryLimit`] when admission
     /// cannot reclaim memory; [`ErrorKind::KeyspaceDropped`] or
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
+    /// [`ErrorKind::Corruption`] if a synchronous compaction during admission
+    /// encounters damaged or conflicting runs; [`ErrorKind::Background`] if
+    /// the write-queue applier running this write's group panicked;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
@@ -424,19 +396,17 @@ impl Engine {
     }
 
     /// Commits a checkpoint of every keyspace into [`Engine::path`], keeping
-    /// the metadata of the last checkpoint, if it had any. See
+    /// the metadata of the committed checkpoint on disk, if it had any. See
     /// [Checkpoints](crate#checkpoints).
     ///
     /// # Errors
-    /// [`ErrorKind::Config`] for an in-memory engine; [`ErrorKind::Io`] if
-    /// a file cannot be written, with [`Error::checkpoint_committed`] telling
-    /// whether the commit happened before the failure;
-    /// [`ErrorKind::Stopped`] after [`Engine::close`]. A failed checkpoint
-    /// leaves the previous one intact.
+    /// [`ErrorKind::Config`] for an in-memory engine, [`ErrorKind::Stopped`]
+    /// after [`Engine::close`], or [`ErrorKind::Corruption`] for a damaged
+    /// `CURRENT` or committed manifest. On [`ErrorKind::Io`], see
+    /// [`Error::checkpoint_committed`] for the commit outcome.
     ///
     /// # Panics
-    /// Panics if the state lock is poisoned or a synchronous flush build
-    /// panics.
+    /// Panics if the state lock is poisoned.
     pub fn checkpoint(&self) -> Result<()> {
         self.commit(None)
     }
@@ -470,15 +440,14 @@ impl Engine {
             ));
         };
         let _serial = self.core.lock_checkpointing();
-        let kept;
-        let metadata = match metadata {
-            Some(metadata) => Some(metadata),
-            None => {
-                kept = self.metadata();
-                kept.as_deref()
-            }
+        // A plain checkpoint carries the metadata on disk, not this engine's
+        // copy, which a commit of unknown outcome may have left behind.
+        let mut carried = None;
+        let request = match metadata {
+            Some(metadata) => checkpoint::Metadata::New(metadata),
+            None => checkpoint::Metadata::Carried(&mut carried),
         };
-        let result = self.core.checkpoint_into(dir, metadata);
+        let result = self.core.checkpoint_into(dir, request);
         let committed_report = match &result {
             Ok(report) => Some(*report),
             Err(CheckpointError::Io { committed, .. }) => committed.as_deref().copied(),
@@ -489,7 +458,10 @@ impl Engine {
                 .shared
                 .metadata
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = metadata.map(<[u8]>::to_vec);
+                .unwrap_or_else(PoisonError::into_inner) = match metadata {
+                Some(metadata) => Some(metadata.to_vec()),
+                None => carried,
+            };
             #[cfg(feature = "diagnostics")]
             {
                 *self
@@ -503,8 +475,9 @@ impl Engine {
         Ok(())
     }
 
-    /// The metadata of the latest committed checkpoint, or `None` if it has
-    /// none or there is no checkpoint.
+    /// Metadata of the last checkpoint recovered or confirmed by this engine,
+    /// or `None` if absent. After an unconfirmed commit this can lag the
+    /// metadata on disk. See [`Error::checkpoint_committed`].
     pub fn metadata(&self) -> Option<Vec<u8>> {
         self.shared
             .metadata
@@ -518,22 +491,33 @@ impl Engine {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn stats(&self) -> Stats {
-        let parts = self.core.read_all_partitions();
         let state = self.core.read_shared();
-        let usage = self.core.usage_parts(&parts, &state);
+        let usage = self.core.usage_stats(&state);
+        let keyspaces: Vec<_> = state
+            .names
+            .iter()
+            .map(|(name, id)| {
+                let space = &state.keyspaces[id];
+                KeyspaceStats {
+                    name: name.to_string(),
+                    stored_bytes: space.run_bytes + space.dictionary_storage(),
+                    logical_bytes: space.runs.backings.logical,
+                }
+            })
+            .collect();
+        let stored_bytes = keyspaces.iter().map(|ks| ks.stored_bytes).sum();
+        let logical_bytes = keyspaces.iter().map(|ks| ks.logical_bytes).sum();
+        let blocks = self.core.blocks.as_ref().map(|cache| cache.stats());
         Stats {
             memory_used: usage.used,
             memory_limit: self.core.memory_limit,
-            stored_bytes: state.run_bytes,
+            stored_bytes,
+            logical_bytes,
             snapshot_bytes: usage.snapshots,
-            keyspaces: state
-                .names
-                .iter()
-                .map(|(name, id)| KeyspaceStats {
-                    name: name.to_string(),
-                    stored_bytes: state.keyspaces[id].run_bytes,
-                })
-                .collect(),
+            block_cache_hits: blocks.map_or(0, |b| b.hits),
+            block_cache_misses: blocks.map_or(0, |b| b.misses),
+            block_cache_bytes: blocks.map_or(0, |b| b.bytes),
+            keyspaces,
         }
     }
 
@@ -542,9 +526,12 @@ impl Engine {
         self.shared.dir.as_deref()
     }
 
-    /// Closes the engine: waits for operations in progress, stops both
-    /// workers and releases the directory lock. Other handles then fail with
-    /// [`ErrorKind::Stopped`]; snapshots, and readers of them, keep working.
+    /// Closes the engine: cancels waiting writers, drains operations in progress,
+    /// stops both workers and releases the directory lock. Writes, latest-state reads,
+    /// keyspace changes and checkpoints through other handles then fail with
+    /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
+    /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
+    /// [`Engine::metadata`] keep answering with the state at close.
     /// It writes nothing, so writes since the last checkpoint are lost.
     /// Closing a closed engine does nothing.
     ///
@@ -556,6 +543,7 @@ impl Engine {
     }
 
     pub(super) fn close_with(self, mut on_stripe: impl FnMut(usize)) -> Result<()> {
+        self.core.stop_writers();
         let first = {
             let mut guards = std::array::from_fn::<_, OPEN_STRIPES, _>(|i| {
                 on_stripe(i);
@@ -576,7 +564,6 @@ impl Engine {
                 false
             }
         };
-        self.core.close_combiners();
         let stopped = self.shared.stop_workers();
         drop(
             self.shared
@@ -631,13 +618,6 @@ fn invalid_name(name: &str) -> Error {
     )
 }
 
-fn conflicting_partition_key(name: &str) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        format!("keyspace {name:?} already has a different partition key in this session"),
-    )
-}
-
 /// A named keyspace of an [`Engine`]: a cheap, cloneable handle. Keys are
 /// independent across keyspaces. A handle keeps its engine running, as an
 /// [`Engine`] handle does. `Send + Sync`.
@@ -647,7 +627,6 @@ pub struct Keyspace {
     id: u32,
     name: Arc<str>,
     live: Arc<std::sync::atomic::AtomicBool>,
-    partition: Option<PartitionKey>,
 }
 
 impl Keyspace {
@@ -660,26 +639,17 @@ impl Keyspace {
         self.id
     }
 
-    pub(super) fn partition(&self) -> Option<PartitionKey> {
-        self.partition
+    /// The engine's partition rule.
+    pub(super) fn partition_key(&self) -> PartitionKey {
+        self.shared.core.partition_key
     }
 
     pub(super) fn partition_of(&self, key: &[u8]) -> usize {
-        self.partition.map_or(0, |rule| {
-            rule.partition_of(key, self.shared.core.partitions.len())
-        })
+        self.shared.core.partition_of(key)
     }
 
     pub(super) fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
-        let count = self.shared.core.partitions.len();
-        if count <= 1 {
-            return Some(0);
-        }
-        match (self.partition, prefix) {
-            (None, _) => Some(0),
-            (Some(rule), Some(prefix)) => rule.prefix_partition(prefix, count),
-            (Some(_), None) => None,
-        }
+        self.shared.core.scan_partition(prefix)
     }
 
     pub(super) fn engine_id(&self) -> u64 {
@@ -730,16 +700,17 @@ impl Keyspace {
     }
 
     fn update(&self, key: &[u8], value: Value<'_>) -> Result<()> {
-        let _open = self.shared.enter()?;
+        let (partition, _open) = self.shared.enter_key(key)?;
         self.shared
             .core
-            .update(self.partition_of(key), self.id, &self.live, key, value)
+            .update(partition, self.id, &self.live, key, value)
             .map_err(|error| self.named(error.into()))?;
         Ok(())
     }
 
     /// The latest value of `key`, copied, or `None` if it is absent or
-    /// deleted. Uses a pooled [`Reader`]; take one to borrow without allocating.
+    /// deleted. Reuses this thread's [`Reader`] buffers; take a reader to borrow
+    /// without allocating a result.
     ///
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the lookup touches;
@@ -749,8 +720,7 @@ impl Keyspace {
     /// # Panics
     /// Panics if the state lock is poisoned.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut reader = Reader::latest(&self.shared);
-        Ok(reader.get(self, key)?.map(<[u8]>::to_vec))
+        read::get_latest(&self.shared, self, key)
     }
 
     /// This keyspace's figures.
@@ -766,7 +736,8 @@ impl Keyspace {
             .map_err(|error| self.named(error.into()))?;
         Ok(KeyspaceStats {
             name: self.name.to_string(),
-            stored_bytes: space.run_bytes,
+            stored_bytes: space.run_bytes + space.dictionary_storage(),
+            logical_bytes: space.runs.backings.logical,
         })
     }
 }
@@ -785,16 +756,34 @@ impl fmt::Debug for Keyspace {
 #[non_exhaustive]
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
-    /// and indexes, retained snapshot sources, build estimates, pool reserve
-    /// and record-cache entries. An admission budget, not a process memory
-    /// figure.
+    /// and indexes, shared dictionaries and prepared tables, retained snapshot
+    /// sources, real build output, admitted workspace (including dictionary
+    /// training), unused checked-out pool capacity, record- and block-cache
+    /// entries, directory pages and idle reader buffers, including unused
+    /// active memtable credit. Free pool chunks are not charged: the limit
+    /// sets a share aside for them. An admission budget, not a process
+    /// memory figure.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,
-    /// Stored bytes of every keyspace's runs, after compression.
+    /// Stored bytes of every keyspace's runs, after compression, plus live
+    /// keyspace dictionary bytes.
     pub stored_bytes: usize,
-    /// The part of `memory_used` that only live snapshots and scans hold.
+    /// Uncompressed key and value bytes of the records held in every
+    /// keyspace's runs, including every retained version and tombstone
+    /// (tombstones count their key) and excluding memtables; the sum of
+    /// [`KeyspaceStats::logical_bytes`].
+    pub logical_bytes: usize,
+    /// Retired runs and memtables held outside the live catalog (by snapshots,
+    /// scans, dropped keyspaces and transient publication cleanup); excludes
+    /// live-memtable pinned history and retired dictionaries.
     pub snapshot_bytes: usize,
+    /// Point-read blocks found in the block cache, without decompressing.
+    pub block_cache_hits: u64,
+    /// Point-read blocks looked up in the block cache and decompressed.
+    pub block_cache_misses: u64,
+    /// The part of `memory_used` the block cache is charged.
+    pub block_cache_bytes: usize,
     /// One entry per live keyspace, by name.
     pub keyspaces: Vec<KeyspaceStats>,
 }
@@ -805,9 +794,14 @@ pub struct Stats {
 pub struct KeyspaceStats {
     /// Its name.
     pub name: String,
-    /// Stored bytes of its runs, after compression; the keyspaces' figures
-    /// sum to [`Stats::stored_bytes`].
+    /// Stored bytes of its runs, after compression, plus its live dictionary
+    /// bytes; the keyspaces' figures sum to [`Stats::stored_bytes`].
     pub stored_bytes: usize,
+    /// Uncompressed key and value bytes of the records held in its runs,
+    /// including every retained version and tombstone (tombstones count their
+    /// key) and excluding memtables; the keyspaces' figures sum to
+    /// [`Stats::logical_bytes`].
+    pub logical_bytes: usize,
 }
 
 const _: () = {
@@ -835,7 +829,7 @@ impl Engine {
     }
 
     pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core.background.as_ref().map(worker::Signal::status)
+        self.core.background.as_ref().map(|signal| signal.status())
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its
@@ -856,7 +850,7 @@ impl Engine {
     }
 
     /// Commits a checkpoint of this engine into `dir`, which nothing else
-    /// holds, with no application metadata. Tests use it to move an
+    /// holds, carrying the committed checkpoint's metadata, if any. Tests use it to move an
     /// in-memory engine onto disk; [`Engine::open`] then recovers it.
     pub(crate) fn checkpoint_to(&self, dir: &Path) -> Result<checkpoint::CheckpointReport> {
         self.checkpoint_to_with(dir, None)
@@ -872,7 +866,12 @@ impl Engine {
         checkpoint::create_dir(dir)
             .map_err(|error| Error::io(dir, error, "creating the directory"))?;
         let _serial = self.core.lock_checkpointing();
-        Ok(self.core.checkpoint_into(dir, metadata)?)
+        let mut carried = None;
+        let request = match metadata {
+            Some(metadata) => checkpoint::Metadata::New(metadata),
+            None => checkpoint::Metadata::Carried(&mut carried),
+        };
+        Ok(self.core.checkpoint_into(dir, request)?)
     }
 
     /// [`Engine::write`], returning the batch's last sequence number.
@@ -924,50 +923,82 @@ impl Keyspace {
 #[cfg(test)]
 mod close_tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
-    fn close_holds_every_stripe_before_exposing_stopped() {
-        let engine = Engine::in_memory(Options::default()).unwrap();
-        let in_flight = engine.shared.open[2].0.read().unwrap();
-        let (at_stripe_2_tx, at_stripe_2_rx) = mpsc::channel();
-        let closer_engine = engine.clone();
-        let closer = std::thread::spawn(move || {
-            closer_engine.close_with(|stripe| {
-                if stripe == 2 {
-                    at_stripe_2_tx.send(()).unwrap();
-                }
-            })
-        });
+    fn custom_routing_leaves_close_stripes_free() {
+        use std::cell::RefCell;
 
-        at_stripe_2_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("close should reach stripe 2");
-        // Stripes 0 and 1 must still be held exclusively (blocking callers
-        // instead of exposing Stopped early), while stripe 3 is still open.
-        assert!(matches!(
-            engine.shared.open[0].0.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ));
-        assert!(matches!(
-            engine.shared.open[1].0.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ));
-        assert!(*engine.shared.open[3].0.try_read().unwrap());
-        assert!(!engine.shared.is_closed());
-
-        drop(in_flight);
-        closer.join().unwrap().unwrap();
-        assert!(engine.shared.is_closed());
-        for stripe in engine.shared.open.iter() {
-            assert!(!*stripe.0.read().unwrap());
+        thread_local! {
+            static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Vec<(char, bool)>> = const { RefCell::new(Vec::new()) };
         }
-        assert_eq!(
-            engine.shared.enter().unwrap_err().kind(),
-            ErrorKind::Stopped
-        );
+        fn route(key: &[u8]) -> Option<usize> {
+            ENGINE.with_borrow(|engine| {
+                let engine = engine.as_ref().unwrap();
+                let free = engine.shared.open[open_stripe()].0.try_write().is_ok();
+                CALLS.with_borrow_mut(|calls| calls.push((char::from(key[0]), free)));
+            });
+            Some(1)
+        }
+
+        let engine = Engine::in_memory(Options {
+            partitions: Some(2),
+            partition_key: PartitionKey::Custom(route),
+            bulk_ingest_min: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        ENGINE.set(Some(engine.clone()));
+        let ks = engine.ks();
+        let mut reader = engine.reader();
+        ks.get(b"a").unwrap();
+        reader.get(&ks, b"b").unwrap();
+        reader.multi_get(&ks, &[b"d", b"c"]).unwrap();
+        ks.put(b"e", b"value").unwrap();
+        ks.delete(b"f").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"g", b"value");
+        engine.write(&batch).unwrap();
+        ENGINE.take();
+        let expected: Vec<_> = "abdcefg".chars().map(|key| (key, true)).collect();
+        assert_eq!(CALLS.take(), expected);
     }
+
+    #[test]
+    fn closing_or_dropping_unlocks_a_shared_file_description() {
+        for close in [false, true] {
+            let scratch = crate::test_support::Scratch::new("shared-lock-description");
+            let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+            // Duplication shares the open file description, just as fork does
+            // until the child closes it or executes another program.
+            let inherited = engine
+                .shared
+                .lock
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .0
+                .try_clone()
+                .unwrap();
+            assert_eq!(
+                Engine::open(&scratch.0, Options::default())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Locked
+            );
+            if close {
+                engine.close().unwrap();
+            } else {
+                drop(engine);
+            }
+            let reopened = Engine::open(&scratch.0, Options::default());
+            drop(inherited);
+            reopened.unwrap().close().unwrap();
+        }
+    }
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn multi_get_resolves_keys_before_taking_open_stripe() {
@@ -1071,8 +1102,11 @@ mod close_tests {
         );
     }
 
+    /// Close takes every open stripe in order before exposing `Stopped`,
+    /// so calls meanwhile block rather than fail; a second close meanwhile
+    /// returns only once the workers have stopped and the lock is released.
     #[test]
-    fn concurrent_close_waits_for_workers_and_lock_release() {
+    fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
         let dir = std::env::temp_dir().join(format!(
             "tessera-concurrent-close-{:032x}",
             checkpoint::new_run_id()
@@ -1097,10 +1131,9 @@ mod close_tests {
             let _ = release_flush_rx.lock().unwrap().recv();
         }));
         {
-            let mut part = engine.core.write_partition();
-            engine.core.freeze_active(&mut part);
+            let mut parts = engine.core.write_all_partitions();
+            engine.core.freeze_cohort(&mut parts, false, false);
         }
-        engine.core.flush_signal.request();
         flush_started_rx.recv().unwrap();
 
         let (c1_at_stripe1_tx, c1_at_stripe1_rx) = mpsc::channel();
@@ -1123,6 +1156,13 @@ mod close_tests {
                 })
             });
             c1_at_stripe1_rx.recv().unwrap();
+            // Stripe 0 is held exclusively and the later ones are still open.
+            assert!(matches!(
+                engine.shared.open[0].0.try_read(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(*engine.shared.open[OPEN_STRIPES - 1].0.try_read().unwrap());
+            assert!(!engine.shared.is_closed());
 
             let second_handle = scope.spawn(move || {
                 second.close_with(|stripe| {
@@ -1157,6 +1197,14 @@ mod close_tests {
             )
         });
 
+        assert!(engine.shared.is_closed());
+        for stripe in engine.shared.open.iter() {
+            assert!(!*stripe.0.read().unwrap());
+        }
+        assert_eq!(
+            engine.shared.enter().unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(

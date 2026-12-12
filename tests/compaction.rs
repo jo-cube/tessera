@@ -410,3 +410,57 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
 }
 
 // Reference model.
+
+/// Waiting for compaction returns once none is due: each keyspace's level
+/// 0 holds at most its tail run, the policy finds nothing to do, and reads
+/// are unchanged. Without a background worker it returns at once.
+#[test]
+fn waiting_for_compaction_returns_once_none_is_due() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 32 << 10,
+        background_compaction: Some(CompactionPolicy::default()),
+        ..Options::default()
+    })
+    .unwrap();
+    let spaces = [engine.keyspace("a").unwrap(), engine.keyspace("b").unwrap()];
+    for round in 0..7u32 {
+        for (n, ks) in spaces.iter().enumerate() {
+            for i in 0..200u32 {
+                let key = (i * 13 % 400 + 1000 * n as u32).to_be_bytes();
+                ks.put(&key, &round.to_be_bytes()).unwrap();
+            }
+        }
+        engine.flush().unwrap();
+    }
+    engine.wait_for_compaction().unwrap();
+    for detail in engine.core.keyspace_stats() {
+        assert!(detail.level0_runs <= 1, "{}: {detail:?}", detail.name);
+    }
+    let mut workspace = MergeWorkspace::new();
+    let policy = CompactionPolicy::default();
+    assert!(
+        engine
+            .core
+            .compact(policy, &mut workspace)
+            .unwrap()
+            .is_none()
+    );
+    for (n, ks) in spaces.iter().enumerate() {
+        let mut reader = engine.reader();
+        let mut scan = reader.range(ks, ..);
+        let mut count = 0;
+        while let Some((key, value)) = scan.next().unwrap() {
+            let i = u32::from_be_bytes(key.try_into().unwrap()) - 1000 * n as u32;
+            assert!(i < 400);
+            assert_eq!(value, 6u32.to_be_bytes());
+            count += 1;
+        }
+        assert_eq!(count, 200);
+    }
+
+    let manual = Engine::in_memory(manual()).unwrap();
+    manual.ks().put(b"k", b"v").unwrap();
+    manual.flush().unwrap();
+    manual.wait_for_compaction().unwrap();
+    assert_eq!(manual.engine_stats().runs, 1);
+}

@@ -30,15 +30,15 @@ part of the public API.
 
 ### Checkpoint format
 
-Tessera 0.4 writes **format version 1** across run files, `MANIFEST` and
-`CURRENT` (layout in
-[Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
+Accepted format versions are listed in
+[Checkpoints](../ARCHITECTURE.md#checkpoints), and the directory layout in
+[Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery).
 No cross-version checkpoint compatibility is promised before 1.0.
 
 - Patch releases read and write the exact format of their minor release.
 - A minor release that changes any file bumps its version and notes it in
-  `CHANGELOG.md`. Recovery rejects unsupported versions with
-  `ErrorKind::Corruption` (`"unsupported manifest version N"`) without altering
+  `CHANGELOG.md`. Recovery rejects unsupported file versions with
+  `ErrorKind::Corruption` without altering
   the directory.
 - There is no in-place converter: to cross a format change, open the directory
   with the older release, read every keyspace into an engine on the target
@@ -72,8 +72,7 @@ Other Unix platforms are untested.
   disk tiering are out of scope.
 - Open snapshots and latest-state scans retain the runs and memtables they see
   until dropped, counting toward writer admission.
-- An engine holds at most 4096 live keyspaces and `2³² - 1` created over its
-  lifetime.
+- Keyspace counts are bounded; see [Limits](guide.md#limits).
 - A panicking background worker stops permanently and is reported by
   `Engine::close`.
 
@@ -83,7 +82,9 @@ Other Unix platforms are untested.
    versions or existing tags/sections, updates `Cargo.toml`, `Cargo.lock` and
    `tools/bench/Cargo.lock`, prepends a `CHANGELOG.md` section from
    conventional commits since the previous tag (folding `## Unreleased`), and
-   commits `chore: release X.Y.Z`. Review and amend wording if needed.
+   commits `chore: release X.Y.Z`. Review the generated list and update the
+   [installation tag](../README.md#install) in the release commit. The script
+   leaves the README unchanged.
    (`--dry-run FILE` previews the changelog without modifying files.)
 2. Run the container gates: `scripts/validate.sh verify`,
    `scripts/validate.sh full` and `scripts/validate.sh msrv`

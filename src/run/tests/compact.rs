@@ -5,7 +5,7 @@
 use crate::block::Value;
 use crate::run::{
     CONTEXT_ALLOWANCE, Codec, CompactLimits, Compacted, ConflictingCopies, Encoding,
-    MergeWorkspace, OutputCuts, RAW_BLOCK_CAP, RECORD_INPUT_OVERHEAD, ReadError, ReadWorkspace,
+    MAX_RAW_BLOCK_CAP, MergeWorkspace, OutputCuts, RECORD_INPUT_OVERHEAD, ReadError, ReadWorkspace,
     Run, RunBuilder, TARGET_BLOCK_LEN, compact, compact_with,
 };
 
@@ -193,7 +193,7 @@ fn workspace_allowance_controls_filters_without_refusing_the_merge() {
 /// length the engine builds. A compression context grows with the block.
 #[test]
 fn measured_codec_contexts_fit_their_allowance() {
-    for target in [256, TARGET_BLOCK_LEN, RAW_BLOCK_CAP] {
+    for target in [256, TARGET_BLOCK_LEN, MAX_RAW_BLOCK_CAP] {
         // Fill a segment so compression happens before the context is measured.
         let input: Vec<(String, String)> = (0..(4 << 20) / 72 + 64)
             .map(|i| (format!("key{i:07}"), format!("{:064}", i * 7)))
@@ -420,6 +420,7 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
     let mut views: Vec<_> = runs.iter().map(Run::view).collect();
     views.push(runs[0].view());
     let cuts = OutputCuts {
+        progress_inputs: Vec::new(),
         at: vec![b"k03000".to_vec(), b"k09000".to_vec()],
         overlapped: (0..12)
             .map(|i| format!("k{:05}", i * 1000).into_bytes())
@@ -427,6 +428,8 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
         max_overlapped: 1,
         single: false,
         omit_filter: false,
+        partition_key: crate::PartitionKey::WholeKey,
+        dictionaries: None,
     };
     for zero_seq in [false, true] {
         let limits = CompactLimits {
@@ -438,7 +441,7 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
         let keep = |key: &[u8]| key < b"k06000".as_slice();
         let serial = compact_with(&views, keep, limits, &cuts, &mut MergeWorkspace::new()).unwrap();
         for threads in [1, 4] {
-            let parallel = super::super::compact_parallel(
+            let parallel = compact_parallel(
                 &views,
                 keep,
                 limits,
@@ -482,12 +485,13 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
 fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
     let runs = parallel_inputs();
     let views: Vec<_> = runs.iter().map(Run::view).collect();
-    let needed = super::super::compact::workspace_bytes(&views).unwrap();
+    let needed =
+        super::super::compact::workspace_bytes(&views, UNLIMITED.target_block_compressed).unwrap();
     let limits = CompactLimits {
         max_workspace_bytes: needed,
         ..UNLIMITED
     };
-    let out = super::super::compact_parallel(
+    let out = compact_parallel(
         &views,
         |_| true,
         limits,
@@ -503,7 +507,7 @@ fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
         ..OutputCuts::default()
     };
     assert_eq!(
-        super::super::compact_parallel(
+        compact_parallel(
             &views,
             |_| true,
             UNLIMITED,
@@ -560,7 +564,7 @@ fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
             &mut MergeWorkspace::new(),
         )
         .unwrap();
-        let parallel = super::super::compact_parallel(
+        let parallel = compact_parallel(
             &views,
             |_| true,
             limits,
@@ -580,13 +584,14 @@ fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
 fn parallel_workspace_allows_all_requested_builders() {
     let runs = parallel_inputs();
     let views: Vec<_> = runs.iter().map(Run::view).collect();
-    let needed = super::super::compact::workspace_bytes(&views).unwrap();
+    let needed =
+        super::super::compact::workspace_bytes(&views, UNLIMITED.target_block_compressed).unwrap();
     for threads in [1, 2, 4] {
         let limits = CompactLimits {
             max_workspace_bytes: (64 << 20) * threads,
             ..UNLIMITED
         };
-        let out = super::super::compact_parallel(
+        let out = compact_parallel(
             &views,
             |_| true,
             limits,
@@ -601,4 +606,54 @@ fn parallel_workspace_allows_all_requested_builders() {
         assert!(out.workspace_bytes < needed * (threads + 1));
         assert!(out.workspace_bytes <= limits.max_workspace_bytes);
     }
+}
+
+#[test]
+fn workspace_estimate_follows_configured_block_size() {
+    use super::super::{MAX_BLOCK_SIZE, TARGET_BLOCK_COMPRESSED, workspace_estimate_for};
+
+    let small = workspace_estimate_for([], TARGET_BLOCK_COMPRESSED);
+    let large = workspace_estimate_for([], MAX_BLOCK_SIZE);
+    assert!(
+        small < large,
+        "default block_size must reserve less workspace than MAX_BLOCK_SIZE ({small} vs {large})"
+    );
+    let eight_default_inputs = workspace_estimate_for([64 << 10; 8], TARGET_BLOCK_COMPRESSED);
+    assert!(
+        eight_default_inputs < 32 << 20,
+        "default block_size compaction must leave ample workspace for Bloom filters ({eight_default_inputs})"
+    );
+}
+
+/// Builds disjoint key ranges of one selected job with a shared workspace
+/// allowance, one piece after another: the output is the same for any
+/// number of builders. Single-output neighbour merges and small jobs build
+/// in one piece.
+fn compact_parallel<'a>(
+    inputs: &[crate::run::RunView<'a>],
+    mut keep_tombstone: impl FnMut(&[u8]) -> bool,
+    limits: CompactLimits,
+    cuts: &OutputCuts,
+    threads: usize,
+    estimated_run_bytes: usize,
+    workspace: &'a mut MergeWorkspace,
+) -> Result<Compacted, ReadError> {
+    let pool = crate::chunk::ChunkPool::new(0);
+    let Some(plan) = super::super::plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)?
+    else {
+        return super::super::compact_with_in(
+            inputs,
+            keep_tombstone,
+            limits,
+            cuts,
+            workspace,
+            (&pool, &[]),
+        );
+    };
+    let parts = (0..plan.pieces())
+        .map(|at| {
+            super::super::compact_piece(inputs, &mut keep_tombstone, &plan, at, cuts, (&pool, &[]))
+        })
+        .collect();
+    super::super::assemble_pieces(&plan, parts)
 }

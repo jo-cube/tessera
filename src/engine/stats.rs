@@ -14,12 +14,13 @@ pub struct FlushReport {
     pub runs: usize,
     /// Stored bytes published.
     pub run_bytes: usize,
-    /// Key filters and physical segment metadata held beside stored bytes.
-    /// Segment dictionaries are included in `run_bytes`.
+    /// Key and partition filters and physical segment metadata held beside
+    /// stored bytes. Shared dictionary storage is counted at engine scope.
     pub held_bytes: usize,
-    /// High-water bytes one flush run's filter construction held for key hashes,
-    /// freed when that run finished. Aggregated flush reports retain the
-    /// engine's high-water mark; an empty report returns zero.
+    /// High-water bytes one flush run's filter construction held for key and
+    /// partition-key hashes, freed when that run finished. Aggregated flush
+    /// reports retain the engine's high-water mark; an empty report returns
+    /// zero.
     pub filter_build_bytes: usize,
 }
 
@@ -34,29 +35,35 @@ pub struct EngineStats {
     pub chunk_bytes_held: usize,
     /// Frame bytes referenced by published runs.
     pub block_bytes_live: usize,
-    /// Bloom filter payload bytes of published runs.
+    /// Bloom filter payload bytes of published runs: key and partition filters.
     pub filter_bytes: usize,
     /// Block index bytes (entries, keys and rebuilt restart heads) of published runs.
     pub index_bytes: usize,
     /// The last sequence number used.
     pub last_seq: u64,
     /// Total memory charged to writer admission: the sum of `memtable_bytes`,
-    /// `run_bytes`, `held_bytes`, `snapshot_bytes`, `pool_reserve_bytes`,
-    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`
-    /// and the record cache (if enabled).
+    /// `run_bytes`, `held_bytes`, `snapshot_bytes`,
+    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`,
+    /// `directory_bytes`, `reader_bytes` and the record and block caches (if
+    /// enabled).
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
-    /// Charged active and frozen memtables, including their pinned history.
+    /// Charged active and frozen memtables, including pinned history and
+    /// unused active credit.
     pub memtable_bytes: usize,
     /// Retired sources held by snapshots/readers, excluding history already in memtables.
     pub snapshot_bytes: usize,
-    /// Checked-out chunk capacity not already counted in sources or output estimates.
+    /// Checked-out chunk capacity not already counted in sources or builder output.
     pub pool_unaccounted_bytes: usize,
-    /// Estimated in-flight output; exact bytes after a build finishes.
+    /// Real output bytes held by builders and finished unpublished runs.
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,
+    /// Shared directory page allocations, including their vector capacity.
+    pub directory_bytes: usize,
+    /// Rust buffer capacity retained in idle reader slots.
+    pub reader_bytes: usize,
     /// The active memtable's accounting.
     pub active: MemoryUsage,
     /// The frozen memtables' accounting, summed, if any await flush.
@@ -65,23 +72,26 @@ pub struct EngineStats {
     pub frozen_tables: usize,
     /// Published runs.
     pub runs: usize,
-    /// Stored bytes of the published runs.
+    /// Published run bytes and distinct live keyspace dictionary bytes.
     pub run_bytes: usize,
-    /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`. Dictionaries are stored inside the runs.
+    /// Key and partition filters, restart heads and physical segment
+    /// metadata beside `run_bytes`, plus prepared tables and dictionaries
+    /// pinned only by snapshots.
     pub held_bytes: usize,
-    /// Unused 1 MiB chunks available for reuse by this engine.
+    /// Unused 1 MiB chunks available for reuse by this engine. Not charged:
+    /// `memory_limit` sets aside `pool_reserve_limit` for them.
     pub pool_reserve_bytes: usize,
     /// Capacity of checked-out pool chunks, including padding and chunks held
     /// by builders, memtables or snapshots. Exact run tails and oversized
     /// allocations are excluded.
     pub pool_in_use_bytes: usize,
-    /// Maximum free reserve: 32 MiB, independent of job size. The pool does
-    /// not preallocate this amount. Reserve bytes are resident engine memory.
+    /// Maximum free reserve: `min(32 MiB, memory_limit / 32)` in whole
+    /// chunks, or 32 MiB without a limit. The pool does not preallocate this
+    /// amount. Reserve bytes are resident engine memory.
     pub pool_reserve_limit: usize,
     /// The most published runs whose key ranges share one key: the most
-    /// blocks a point read of a key absent from the memtables decodes, and
-    /// the number of groups in the run directory, each one input of a scan.
+    /// blocks a point read of a key absent from the memtables may decode.
+    /// Scans may have one additional lazy input per deeper level.
     pub max_overlap: usize,
     /// Live snapshots.
     pub snapshots: usize,
@@ -99,14 +109,16 @@ pub struct EngineStats {
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
     /// Flushes whose runs level 0 holds, a tail run counting as the flushes
-    /// merged into it. Writers wait at 20; pending flushes can still publish
-    /// while they wait.
+    /// merged into it. Writers pace above 12 and stop at 20; pending flushes
+    /// can still publish while they wait.
     pub level0_flushes: usize,
     /// Runs in level 0.
     pub level0_runs: usize,
     /// Levels below level 0, including empty ones, which compaction adds
     /// as the data grows.
     pub levels: usize,
+    /// Memtable partitions, fixed at open.
+    pub partitions: usize,
     /// Flushes published since the engine started, whether a write or the
     /// caller started them.
     pub flushes: u64,
@@ -127,12 +139,13 @@ pub struct KeyspaceDetail {
     pub name: String,
     /// Published runs.
     pub runs: usize,
-    /// Stored bytes of its runs.
+    /// Stored run bytes and distinct live dictionary bytes of this keyspace.
     pub run_bytes: usize,
-    /// Key filters, restart heads and physical segment metadata beside
-    /// `run_bytes`.
+    /// Key and partition filters, restart heads and physical segment
+    /// metadata beside `run_bytes`. Prepared dictionary tables are charged
+    /// at engine scope.
     pub held_bytes: usize,
-    /// Bloom filter payload bytes of its runs.
+    /// Bloom filter payload bytes of its runs: key and partition filters.
     pub filter_bytes: usize,
     /// Block index bytes of its runs.
     pub index_bytes: usize,

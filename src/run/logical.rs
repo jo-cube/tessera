@@ -2,12 +2,14 @@
 //! prune only inputs that cannot decide a key; equal deciding sequences are
 //! checked for conflicting copies so input order cannot choose a value.
 
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::ops::Range;
 
 use crate::block::Value;
 
 use super::CorruptRun;
+use super::cache::BlockCache;
 use super::group::RunList;
 use super::merge::{MergeCursor, MergeWorkspace};
 use super::reader::{Found, LookupWorkspace, Run, RunView};
@@ -113,17 +115,21 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Both callers find the lower input first: a lookup walks inputs in order,
-/// and the merge orders identical internal keys by input.
+/// Lookup order can differ from directory rank; reports always name the
+/// lower position first.
 pub(super) fn conflict(key: &[u8], seq: u64, lower: usize, higher: usize) -> ReadError {
     ReadError::ConflictingCopies(ConflictingCopies {
         key: key.to_vec(),
         seq,
-        inputs: (lower, higher),
+        inputs: (lower.min(higher), lower.max(higher)),
     })
 }
 
 impl LogicalWorkspace {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.merge.retained_bytes() + self.lookup.retained_bytes() + self.key.capacity()
+    }
+
     /// Creates an empty workspace, which allocates nothing until first used.
     #[cfg(test)]
     pub fn new() -> Self {
@@ -246,29 +252,33 @@ where
     I: IntoIterator<Item: LookupInput<'a>>,
     'a: 'r,
 {
-    latest_from(InOrder(runs.into_iter().enumerate()), key, workspace)
+    latest_from(InOrder(runs.into_iter().enumerate()), key, workspace, None)
 }
 
 /// Finds the latest version over the runs `source` offers, each with its
 /// position, which a conflict reports. The source is told the sequence number of the newest
 /// version found so far, and may stop offering runs once none it has left can
 /// hold a version at or above it; one that does can still be checked for a
-/// conflicting copy.
+/// conflicting copy. Blocks are shared through `cache`, if given.
 pub(crate) fn latest_from<'a, 'r, S>(
     mut source: S,
     key: &[u8],
     workspace: &'r mut LogicalWorkspace,
+    cache: Option<&BlockCache>,
 ) -> Result<Option<LiveValue<'r>>, ReadError>
 where
     S: LookupSource<'a>,
     'a: 'r,
 {
     let lookup = &mut workspace.lookup;
+    lookup.candidates.clear();
     let mut newest = None;
     let mut hash = None;
     // Held until every run is read: a later run may supersede both copies.
     let mut disagreement = None;
-    while let Some((input, run)) = source.next_run(key, newest.map(|(_, seq, _)| seq)) {
+    while let Some((input, run)) =
+        source.next_run(key, newest.map(|(_, seq, _)| seq), &mut lookup.candidates)
+    {
         if newest.is_some_and(|(_, seq, _)| run.max_seq() < seq) {
             continue;
         }
@@ -283,7 +293,7 @@ where
         }
         // Decodes into the buffer the newest version is not in.
         let buffer = newest.map_or(0, |(_, _, found): (_, _, Found<'_>)| 1 - found.buffer);
-        let Some((seq, found)) = lookup.get(run.view(), key, buffer)? else {
+        let Some((seq, found)) = lookup.get(run.view(), key, buffer, cache)? else {
             #[cfg(feature = "diagnostics")]
             if probed {
                 workspace.filter_false_positives += 1;
@@ -315,6 +325,37 @@ where
     )
 }
 
+/// Reports whether any run `source` offers holds a version of `key` with
+/// sequence number at least `floor` (including tombstones).
+pub(crate) fn has_version_at<'a, S>(
+    mut source: S,
+    key: &[u8],
+    floor: u64,
+    workspace: &mut LogicalWorkspace,
+) -> Result<bool, CorruptRun>
+where
+    S: LookupSource<'a>,
+{
+    let lookup = &mut workspace.lookup;
+    lookup.candidates.clear();
+    let mut hash = None;
+    while let Some((_, run)) = source.next_run(key, Some(floor), &mut lookup.candidates) {
+        if run.max_seq() < floor || run.excludes(key, &mut hash) {
+            continue;
+        }
+        if let Some((seq, _)) = lookup.get(run.view(), key, 0, None)?
+            && seq >= floor
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reusable pending bounds and rank ranges. A zero-length range names a run;
+/// a nonempty range names an index page. No entry owns or borrows a source.
+pub(crate) type LookupQueue = BinaryHeap<(u64, usize, usize)>;
+
 /// The runs a lookup reads, offered one at a time.
 pub(crate) trait LookupSource<'a> {
     type Run: LookupInput<'a>;
@@ -324,7 +365,12 @@ pub(crate) trait LookupSource<'a> {
     /// number of the newest version found, a source may end early once every
     /// run it has left holds only older versions; it must still offer a run
     /// that may hold a version with exactly that sequence number.
-    fn next_run(&mut self, key: &[u8], floor: Option<u64>) -> Option<(usize, Self::Run)>;
+    fn next_run(
+        &mut self,
+        key: &[u8],
+        floor: Option<u64>,
+        queue: &mut LookupQueue,
+    ) -> Option<(usize, Self::Run)>;
 }
 
 /// Every run, in the order given; positions count from 0.
@@ -339,7 +385,7 @@ where
 {
     type Run = R;
 
-    fn next_run(&mut self, _: &[u8], _: Option<u64>) -> Option<(usize, R)> {
+    fn next_run(&mut self, _: &[u8], _: Option<u64>, _: &mut LookupQueue) -> Option<(usize, R)> {
         self.0.next()
     }
 }
@@ -461,19 +507,23 @@ impl<'r> LogicalCursor<'r> {
     }
 
     /// Moves before the first live key at or above `target` and iterates
-    /// only while keys are within `end`.
+    /// only while keys are within `end`. `partition` is as for
+    /// [`seek_prefix`](Self::seek_prefix), for every key in bounds.
     pub fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
+        partition: Option<u64>,
     ) -> Result<(), ReadError> {
-        self.reposition(|merge| merge.seek_range(target, end))
+        self.reposition(|merge| merge.seek_range(target, end, partition))
     }
 
     /// Moves before the first live key starting with `prefix` and iterates
-    /// only while keys do.
-    pub fn seek_prefix(&mut self, prefix: &[u8]) -> Result<(), ReadError> {
-        self.reposition(|merge| merge.seek_prefix(prefix))
+    /// only while keys do. `partition`, if known, is the hash of the
+    /// partition key every key with the prefix has, as
+    /// [`MergeCursor::seek_prefix`] takes it.
+    pub fn seek_prefix(&mut self, prefix: &[u8], partition: Option<u64>) -> Result<(), ReadError> {
+        self.reposition(|merge| merge.seek_prefix(prefix, partition))
     }
 
     fn reposition(

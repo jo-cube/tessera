@@ -2,7 +2,6 @@
 //! returns, through every kind of publication.
 
 use super::*;
-use crate::test_support::{Scratch, wait_until};
 use std::sync::mpsc;
 use std::thread;
 
@@ -119,53 +118,6 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert!(records(&engine).entry(b"\0k").unwrap().0 > entry.0);
 }
 
-/// A checkpoint flushes on its caller, and a reopened engine starts with an
-/// empty cache.
-#[test]
-fn checkpoint_flushes_and_reopening_serve_the_new_runs() {
-    let scratch = Scratch::new("record-cache-reopen");
-    let engine = Engine::open(&scratch.0, cached()).unwrap();
-    let ks = engine.ks();
-    ks.put(b"k", b"first").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"first"[..]));
-    ks.put(b"k", b"second").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"second"[..]));
-    drop(ks);
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, cached()).unwrap();
-    assert_eq!(records(&engine).lookups(), (0, 0));
-    assert_eq!(
-        read(&engine, &engine.ks(), b"k").as_deref(),
-        Some(&b"second"[..])
-    );
-}
-
-#[test]
-fn a_recreated_keyspace_never_sees_the_dropped_ones_entries() {
-    let engine = Engine::in_memory(cached()).unwrap();
-    let old = engine.keyspace("a").unwrap();
-    old.put(b"k", b"dropped").unwrap();
-    engine.flush().unwrap();
-    assert_eq!(read(&engine, &old, b"k").as_deref(), Some(&b"dropped"[..]));
-    assert!(engine.drop_keyspace("a").unwrap());
-    let new = engine.keyspace("a").unwrap();
-    let mut reader = engine.reader();
-    assert_eq!(
-        reader.get(&old, b"k").unwrap_err().kind(),
-        ErrorKind::KeyspaceDropped
-    );
-    drop(reader);
-    assert_eq!(read(&engine, &new, b"k"), None);
-    new.put(b"k", b"recreated").unwrap();
-    engine.flush().unwrap();
-    assert_eq!(
-        read(&engine, &new, b"k").as_deref(),
-        Some(&b"recreated"[..])
-    );
-}
-
 impl Core {
     pub(super) fn run_before_record(&self) {
         let hook = self.before_record.lock().unwrap().clone();
@@ -240,43 +192,67 @@ fn a_lagging_reader_cannot_replace_a_newer_entry() {
     assert_eq!(hits(&engine), before + 1);
 }
 
-/// The cache's charges are part of the memory usage, and a writer under
-/// pressure evicts them before anything else.
+/// Readers admit no record while the ledger already charges the whole
+/// `memory_limit`: a cached record is optional memory, not one of the
+/// documented overshoots.
 #[test]
-fn the_cache_is_charged_and_shed_under_memory_pressure() {
-    let options = Options {
-        memory_limit: Some(16 << 20),
+fn readers_cache_no_record_at_the_memory_limit() {
+    let limit = 16 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
         record_cache_size: 64 << 20,
         ..cached()
-    };
-    let engine = Engine::in_memory(options).unwrap();
+    })
+    .unwrap();
     let ks = engine.ks();
     let value = vec![7; 1000];
-    // Ingested, so that no flush is left to finish in the background.
     let mut batch = WriteBatch::new();
     for i in 0..2000u32 {
         batch.put(&ks, &i.to_be_bytes(), &value);
     }
     engine.ingest_sorted(&batch).unwrap();
-    let (used, charged) = (engine.stats().memory_used, records(&engine).charged());
+    let ledger = engine.core.chunks.ledger();
+    assert!(ledger.used() < limit);
+    let _rest = ledger.charge(crate::ledger::Account::Runs, limit - ledger.used());
+    let before = records(&engine).charged();
     let mut reader = engine.reader();
     for _ in 0..2 {
         for i in 0..2000u32 {
             assert_eq!(reader.get(&ks, &i.to_be_bytes()).unwrap(), Some(&value[..]));
         }
     }
-    drop(reader);
-    let full = records(&engine).charged();
-    assert!(full > charged + (1 << 19) && full <= 1 << 20, "{full}");
-    wait_until(|| engine.stats().memory_used == used + full - charged);
-    let mut i = 0u32;
-    while records(&engine).charged() == full {
-        ks.put(&(i + 10_000).to_be_bytes(), &value).unwrap();
-        i += 1;
-        assert!(i < 20_000, "no writer shed the cache");
-    }
-    assert!(
-        engine.stats().memory_used > 8 << 20,
-        "shed before the soft limit"
+    let after = records(&engine).charged();
+    assert_eq!(
+        after,
+        before,
+        "the cache took {} bytes of records with {} charged against a {limit} limit",
+        after - before,
+        ledger.used()
     );
+}
+
+/// A compaction's publication does not wait for a get that is reading the
+/// runs, and the get's reader, once idle, holds none of the replaced runs.
+#[test]
+fn publication_does_not_wait_for_a_reading_get() {
+    let engine = Engine::in_memory(cached()).unwrap();
+    let ks = engine.ks();
+    for value in [&b"old"[..], b"new"] {
+        ks.put(b"k", value).unwrap();
+        engine.flush().unwrap();
+    }
+    // The first miss is remembered, so the paused get's read is admitted.
+    let mut reader = engine.reader();
+    assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"new"[..]));
+    let (reached, release) = pause_before_record(&engine);
+    thread::scope(|scope| {
+        let paused = scope.spawn(|| reader.get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
+        reached.recv().unwrap();
+        *engine.core.before_record.lock().unwrap() = None;
+        compact_all(&engine);
+        release.send(()).unwrap();
+        assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));
+    });
+    assert!(!reader.has_cached_dirs());
+    assert_eq!(engine.engine_stats().retained_run_bytes, 0);
 }

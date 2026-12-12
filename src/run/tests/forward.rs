@@ -2,8 +2,8 @@
 //! copies, the inherited-segment policy, integrity, and settled counts.
 use crate::block::Value;
 use crate::run::{
-    Codec, CompactLimits, Compacted, CorruptRun, Encoding, MergeWorkspace, OutputCuts,
-    RAW_BLOCK_CAP, ReadError, ReadWorkspace, Run, RunBuilder, RunCorruption, compact_erasing,
+    Codec, CompactLimits, Compacted, CorruptRun, Encoding, MergeWorkspace, OutputCuts, ReadError,
+    ReadWorkspace, Run, RunBuilder, RunCorruption, compact_erasing,
 };
 
 type Physical = (Vec<u8>, u64, Option<Vec<u8>>);
@@ -42,7 +42,6 @@ fn bottom_in(
     tombstone: impl Fn(usize) -> bool,
 ) -> Run<Vec<u8>> {
     let mut builder = RunBuilder::with_raw_block_target(encoding, 1);
-    builder.limit_segment_len(RAW_BLOCK_CAP);
     for i in 0..count {
         let value = value(i);
         let value = if tombstone(i) {
@@ -119,7 +118,7 @@ fn records(runs: &[Run<Vec<u8>>]) -> Vec<Physical> {
 fn settled(run: &Run<Vec<u8>>) -> Vec<usize> {
     let view = run.view();
     (0..view.block_count())
-        .map(|block| view.settled_records(block))
+        .map(|block| view.settled_block(block).map_or(0, |(n, _)| n))
         .collect()
 }
 
@@ -153,11 +152,93 @@ fn blocks_touched_by_another_input_are_decoded() {
     assert_eq!(copied(&[&run, &touching]), 400 - 4);
 }
 
+#[test]
+fn copying_shared_dictionary_frames_respects_output_run_targets() {
+    let dictionary = super::dictionary::trained(3, std::sync::Arc::default());
+    let context = std::sync::Arc::new(crate::run::DictionaryContext::default());
+    context.state.lock().unwrap().active = Some(dictionary.clone());
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 1);
+    builder.set_context(&context);
+    for i in 0..400 {
+        builder.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
+    }
+    let run = builder.finish();
+    let views = [run.view()];
+    let target = 8 << 10;
+    let cuts = OutputCuts {
+        omit_filter: true,
+        dictionaries: Some(context),
+        ..OutputCuts::default()
+    };
+    let output = compact_erasing(
+        &views,
+        |_| true,
+        CompactLimits {
+            target_run_len: target,
+            ..limits(Codec::Zstd.into(), true)
+        },
+        &cuts,
+        &[],
+        &mut MergeWorkspace::new(),
+    )
+    .unwrap();
+    assert!(output.runs.len() > 1);
+    assert!(
+        output
+            .runs
+            .iter()
+            .all(|r| r.logical_len() <= target + run.largest_block() + 16)
+    );
+    for run in &output.runs {
+        let weight: u64 = (0..run.block_count())
+            .map(|block| {
+                run.view()
+                    .frame(block)
+                    .unwrap()
+                    .decoded_len
+                    .min(crate::run::SAMPLE_CHUNK) as u64
+            })
+            .sum();
+        assert_eq!(run.sample_weight(), weight);
+        assert_eq!(run.payload_bytes(), run.decoded_payload_bytes());
+    }
+    assert_eq!(
+        output.runs.iter().map(Run::payload_bytes).sum::<usize>(),
+        run.payload_bytes()
+    );
+    assert!(output.copied.blocks + output.runs.len() as u64 >= run.block_count() as u64);
+    assert!(
+        output
+            .runs
+            .iter()
+            .all(|r| r.dictionary().unwrap().id == dictionary.id)
+    );
+    assert_eq!(records(&output.runs), records(std::slice::from_ref(&run)));
+    // A different output dictionary identity requires decoding and re-encoding.
+    let rewritten = compact_erasing(
+        &views,
+        |_| true,
+        limits(Codec::Zstd.into(), true),
+        &OutputCuts {
+            omit_filter: true,
+            ..OutputCuts::default()
+        },
+        &[],
+        &mut MergeWorkspace::new(),
+    )
+    .unwrap();
+    assert_eq!(rewritten.copied.blocks, 0);
+    assert_eq!(records(&rewritten.runs), records(&[run]));
+}
+
 fn payloads(runs: &[Run<Vec<u8>>]) -> Vec<Vec<u8>> {
     let views = runs.iter().map(Run::view);
     views
         .flat_map(|view| {
-            (0..view.block_count()).map(move |b| view.frame(b).unwrap().stored.to_vec())
+            (0..view.block_count()).map(move |b| {
+                let frame = view.frame(b).unwrap();
+                super::zstd_frame(frame.single, frame.decoded_len, frame.stored)
+            })
         })
         .collect()
 }
@@ -247,187 +328,7 @@ fn blocks_with_sequences_or_tombstones_are_never_copied() {
 }
 
 #[test]
-fn an_input_segment_is_inherited_from_half_its_blocks_copyable() {
-    let layout = bottom(400, |_| 0, |_| false);
-    let view = layout.view();
-    let segments: Vec<usize> = {
-        let mut sizes = vec![0usize];
-        let mut reference = view.frame(0).unwrap().dictionary_ref;
-        for block in 0..view.block_count() {
-            let next = view.frame(block).unwrap().dictionary_ref;
-            if next != reference {
-                sizes.push(0);
-                reference = next;
-            }
-            *sizes.last_mut().unwrap() += 1;
-        }
-        sizes
-    };
-    assert!(segments.len() >= 3 && segments[0] >= 8, "{segments:?}");
-    let first = segments[0];
-    let after = newer(&[b"z".to_vec()]);
-    // Exactly half of the first segment is settled, at its start; the rest
-    // of the run is not.
-    let half = bottom(400, |i| u64::from(i >= first.div_ceil(2)), |_| false);
-    assert_eq!(copied(&[&after, &half]), first.div_ceil(2) as u64);
-    // One block fewer than half: the segment is rewritten.
-    let below = bottom(400, |i| u64::from(i + 1 >= first.div_ceil(2)), |_| false);
-    assert_eq!(copied(&[&after, &below]), 0);
-}
-
-#[test]
-fn an_inherited_segment_ends_at_its_raw_cap() {
-    // One input segment of about 700 KiB raw, exceeding the limited builder's
-    // inherited cap of (SCOPE_MAX_RAW_MULTIPLE + 1) * RAW_BLOCK_CAP (576 KiB).
-    let mut source = RunBuilder::with_raw_block_target(Codec::Zstd, 1);
-    for i in 0..750 {
-        source.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
-    }
-    let source = source.finish();
-    let view = source.view();
-    let frame = view.frame(0).unwrap();
-    assert!((1..750).all(|b| view.frame(b).unwrap().dictionary_ref == frame.dictionary_ref));
-    let dictionary = view.inherited_dictionary(frame.dictionary_ref).unwrap();
-    let (raw, stored): (usize, usize) = (0..750)
-        .map(|b| view.frame(b).unwrap())
-        .fold((0, 0), |(r, s), f| (r + f.decoded_len, s + f.stored.len()));
-    let expected_cap = dictionary
-        .len()
-        .saturating_mul(16)
-        .saturating_mul(raw)
-        .checked_div(stored)
-        .unwrap_or(RAW_BLOCK_CAP)
-        .saturating_add(RAW_BLOCK_CAP)
-        .clamp(2 * RAW_BLOCK_CAP, 9 * RAW_BLOCK_CAP);
-
-    let mut builder = RunBuilder::new(Codec::Zstd);
-    builder.limit_segment_len(RAW_BLOCK_CAP);
-    builder.limit_filter_build_bytes(0);
-    builder.begin_inherited(dictionary, raw, stored);
-    assert!(builder.inheriting());
-    let mut block = 0;
-    let mut copied_raw = 0;
-    loop {
-        let frame = view.frame(block).unwrap();
-        let last = view.last_key(block).unwrap().to_vec();
-        let first = (block == 0).then(|| view.min_key());
-        if !builder.copy_frame(&frame, &last, 1, first).unwrap() {
-            break;
-        }
-        copied_raw += frame.decoded_len;
-        block += 1;
-    }
-    assert!(!builder.inheriting());
-    assert!(copied_raw <= expected_cap);
-    assert!(copied_raw + view.frame(block).unwrap().decoded_len > expected_cap);
-    // The rest of the input segment goes into sampled segments.
-    for i in block..750 {
-        builder.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
-    }
-    let run = builder.finish();
-    assert!(run.view().segment_count() >= 2);
-    assert_eq!(records(std::slice::from_ref(&run)), records(&[source]));
-    let (recovered, _) = Run::recover(run.as_bytes().to_vec()).unwrap();
-    let counts = settled(&run);
-    assert!(counts[..block].iter().all(|&n| n == 1) && counts.iter().all(|&n| n > 0));
-    assert_eq!(settled(&recovered), counts);
-}
-
-#[test]
-fn copy_forward_into_and_out_of_a_widened_segment() {
-    // Build a settled bottom run with two segments:
-    // - Segment 1: incompressible 4.2 MiB (stays at one sampled segment)
-    // - Segment 2: compressible 10 MiB (widens past 2 * 4 MiB = 8 MiB)
-    let mut b = RunBuilder::new(Codec::Zstd);
-    let mut state = 0x1234_5678_9abc_def0u64;
-    for i in 0..4_200usize {
-        let mut v = vec![0u8; 1024];
-        for byte in &mut v {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = (state >> 24) as u8;
-        }
-        b.add(&key(i), 0, Value::Bytes(&v)).unwrap();
-    }
-    let compressible = vec![b'a'; 1024];
-    for i in 4_200..18_000usize {
-        b.add(&key(i), 0, Value::Bytes(&compressible)).unwrap();
-    }
-    let run = b.finish();
-    let view = run.view();
-    assert!(view.segment_count() >= 2);
-    let widened_ref = view.frame(view.block_count() - 1).unwrap().dictionary_ref;
-    let (widened_blocks, widened_raw): (usize, usize) = (0..view.block_count())
-        .map(|blk| view.frame(blk).unwrap())
-        .filter(|f| f.dictionary_ref == widened_ref)
-        .fold((0, 0), |(n, r), f| (n + 1, r + f.decoded_len));
-    assert!(widened_raw > 9 << 20, "widened segment raw: {widened_raw}");
-
-    // Case 1 (copy out of a widened segment): touch every block before the
-    // widened segment so earlier segments rewrite while the widened segment
-    // (> 9 MiB) is inherited and copied verbatim past twice the sampled
-    // segment length (8 MiB).
-    let first_widened_block = (0..view.block_count())
-        .find(|&blk| view.frame(blk).unwrap().dictionary_ref == widened_ref)
-        .unwrap();
-    let before_widened = view.last_key(first_widened_block - 1).unwrap().to_vec();
-    let touch_first: Vec<Vec<u8>> = (0..18_000)
-        .step_by(2)
-        .map(key)
-        .filter(|k| k <= &before_widened)
-        .collect();
-    let updates = newer(&touch_first);
-    let tail_update = newer(&[key(17_999)]);
-    let out = merge(&[&updates, &tail_update, &run], true).unwrap();
-    let off = merge(&[&updates, &tail_update, &run], false).unwrap();
-    assert_eq!(records(&out.runs), records(&off.runs));
-    assert_eq!(out.copied.inherited, 1);
-    assert_eq!(out.copied.blocks as usize, widened_blocks - 1);
-    assert!(out.copied.raw > 9 << 20);
-    for r in &out.runs {
-        let (recovered, _) = Run::recover(r.as_bytes().to_vec()).unwrap();
-        assert_eq!(settled(&recovered), settled(r));
-    }
-
-    // Case 2 (copy into a run that first writes a widened sampled segment):
-    // rewrite a 10 MiB compressible prefix (which opens a continued sampled
-    // segment) followed by an untouched widened segment (begin_inherited closes
-    // the continued segment cleanly and inherits the second widened segment).
-    let mut b2 = RunBuilder::new(Codec::Zstd);
-    for i in 0..10_000usize {
-        b2.add(&key(i), 0, Value::Bytes(&compressible)).unwrap();
-    }
-    // High-entropy bridge forces a segment close before the second widened segment.
-    for i in 10_000..14_500usize {
-        let mut v = vec![0u8; 1024];
-        for byte in &mut v {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = (state >> 24) as u8;
-        }
-        b2.add(&key(i), 0, Value::Bytes(&v)).unwrap();
-    }
-    for i in 14_500..24_500usize {
-        b2.add(&key(i), 0, Value::Bytes(&compressible)).unwrap();
-    }
-    let run2 = b2.finish();
-    let touch_prefix: Vec<Vec<u8>> = (0..10_000).step_by(20).map(key).collect();
-    let updates2 = newer(&touch_prefix);
-    let out2 = merge(&[&updates2, &run2], true).unwrap();
-    let off2 = merge(&[&updates2, &run2], false).unwrap();
-    assert_eq!(records(&out2.runs), records(&off2.runs));
-    assert!(out2.copied.inherited >= 1);
-    assert!(out2.copied.raw > 9 << 20);
-    for r in &out2.runs {
-        let (recovered, _) = Run::recover(r.as_bytes().to_vec()).unwrap();
-        assert_eq!(settled(&recovered), settled(r));
-    }
-}
-
-#[test]
-fn a_damaged_frame_or_dictionary_refuses_the_merge() {
+fn a_damaged_frame_refuses_the_merge() {
     let run = bottom(200, |_| 0, |_| false);
     let view = run.view();
     let after = newer(&[b"z".to_vec()]);
@@ -442,19 +343,6 @@ fn a_damaged_frame_or_dictionary_refuses_the_merge() {
                 offset,
                 kind: RunCorruption::ChecksumMismatch,
             }) if offset == frame_at
-        ),
-        "{error:?}"
-    );
-    // A byte of the first segment's dictionary, which would be inherited.
-    let damaged = run.damaged_at(view.frame_bytes() + 5);
-    let error = merge(&[&after, &damaged], true).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ReadError::Corrupt(CorruptRun {
-                kind: RunCorruption::ChecksumMismatch,
-                ..
-            })
         ),
         "{error:?}"
     );
@@ -484,4 +372,325 @@ fn recovery_recomputes_settled_counts() {
     // A run without a settled block holds no counts.
     let flushed = newer(&[key(1), key(2)]);
     assert_eq!(settled(&flushed), vec![0]);
+}
+
+#[test]
+fn declining_a_copy_after_reading_its_bound_reloads_the_next_block() {
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 128);
+    for i in 0..30u32 {
+        builder
+            .add(
+                &i.to_be_bytes(),
+                0,
+                Value::Bytes(&vec![i as u8; 40 + i as usize * 7]),
+            )
+            .unwrap();
+    }
+    let run = builder.finish();
+    let mut workspace = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut workspace);
+    cursor.fill_head().unwrap();
+    while !cursor.head_ends_block() {
+        cursor.advance_head().unwrap();
+    }
+    let previous = u32::from_be_bytes(cursor.head_key().unwrap().0.try_into().unwrap());
+    cursor.consume_head();
+    let mut last = Vec::new();
+    cursor.block_max(&mut last, None).unwrap();
+    // The output declines to copy this frame; resume ordinary decoding.
+    for expected in previous + 1..30 {
+        let record = cursor.next_record().unwrap().unwrap();
+        assert_eq!(record.key, expected.to_be_bytes());
+        assert_eq!(
+            record.value,
+            Value::Bytes(&vec![expected as u8; 40 + expected as usize * 7])
+        );
+    }
+    assert!(cursor.next_record().unwrap().is_none());
+}
+
+#[test]
+fn incompatible_settled_blocks_are_not_decoded_twice() {
+    use crate::run::{DictionaryContext, SharedDictionary};
+    use std::sync::Arc;
+
+    let base = bottom(30, |_| 0, |_| false);
+    let top = newer(&[key(0)]);
+    let mut samples = Vec::new();
+    let mut sizes = Vec::new();
+    for i in 0..400 {
+        let v = value(i);
+        samples.extend_from_slice(&v);
+        sizes.push(v.len());
+    }
+    let dict = SharedDictionary::train(&samples, &sizes, 16 << 10, crate::ledger::Ledger::new())
+        .expect("trained dictionary");
+    let context = Arc::new(DictionaryContext::default());
+    context.state.lock().unwrap().active = Some(dict);
+
+    let cuts = OutputCuts {
+        dictionaries: Some(context),
+        omit_filter: true,
+        ..OutputCuts::default()
+    };
+    let mut workspace = MergeWorkspace::new();
+    let compacted = compact_erasing(
+        &[top.view(), base.view()],
+        |_| false,
+        limits(Codec::Zstd.into(), true),
+        &cuts,
+        &[],
+        &mut workspace,
+    )
+    .unwrap();
+    assert_eq!(compacted.copied.blocks, 0);
+    assert_eq!(
+        workspace.blocks_loaded(),
+        (top.block_count() + base.block_count()) as u64,
+        "each input block must be decoded once when copy-forward is incompatible"
+    );
+}
+
+#[test]
+fn copied_blocks_keep_the_output_partition_filter() {
+    // `Prefix(4)` finds one partition key per hundred keys.
+    let base = bottom(400, |_| 0, |_| false);
+    let touch = newer(&[key(150)]);
+    let views = [base.view(), touch.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: crate::PartitionKey::Prefix(4),
+        ..OutputCuts::default()
+    };
+    // A workspace with no room beside the merge still holds the hashes.
+    let tight = |copy| CompactLimits {
+        max_workspace_bytes: 0,
+        ..limits(Codec::Zstd.into(), copy)
+    };
+    let [on, off] = [true, false].map(|copy| {
+        compact_erasing(
+            &views,
+            |_| true,
+            tight(copy),
+            &cuts,
+            &[],
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap()
+    });
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    let filters = |out: &Compacted| -> Vec<Vec<[u8; 8]>> {
+        (out.runs.iter())
+            .map(|run| run.partition_filter_words().collect())
+            .collect()
+    };
+    assert!(filters(&on).iter().all(|words| !words.is_empty()));
+    assert_eq!(filters(&on), filters(&off));
+}
+
+#[test]
+fn copy_boundary_calibrates_the_first_rewritten_block() {
+    let base = bottom(32, |i| u64::from(i < 16), |_| false);
+    let on = merge(&[&base], true).unwrap();
+    let off = merge(&[&base], false).unwrap();
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert!(on.runs[0].largest_block() <= 2 * off.runs[0].largest_block());
+}
+
+#[test]
+fn copying_forward_preserves_adaptive_block_target() {
+    // Grouped compressible values: full multi-record blocks compress ~10x,
+    // while 1-record blocks compress poorly. A short partial open block before
+    // a copied frame must not shrink the adaptive block target.
+    let grouped = |i: usize, tag: u8| -> Vec<u8> {
+        let mut out = format!("group/{:04}/shared-", i / 32).into_bytes();
+        out.extend(std::iter::repeat_n(b'a' + (i / 32 % 26) as u8, 600));
+        out.extend_from_slice(format!("-member-{i:04}-v{tag}").as_bytes());
+        out
+    };
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    for i in 0..400 {
+        builder
+            .add(&key(i), 0, Value::Bytes(&grouped(i, 0)))
+            .unwrap();
+    }
+    let base = builder.finish();
+    let mut top_builder = RunBuilder::new(Codec::Zstd);
+    for &i in &[0usize, 120, 240] {
+        top_builder
+            .add(&key(i), 5, Value::Bytes(&grouped(i, 1)))
+            .unwrap();
+    }
+    let top = top_builder.finish();
+    let on = merge(&[&top, &base], true).unwrap();
+    let off = merge(&[&top, &base], false).unwrap();
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert!(
+        on.output_bytes <= off.output_bytes + off.output_bytes / 10,
+        "copy-forward bloated output: {} vs {} bytes",
+        on.output_bytes,
+        off.output_bytes
+    );
+}
+
+fn rebuilt_from(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    builder.partition_by(rule);
+    builder.limit_filter_build_bytes(0);
+    let mut ws = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut ws);
+    while let Some(record) = cursor.next_record().unwrap() {
+        builder.add(record.key, record.seq, record.value).unwrap();
+    }
+    builder.finish()
+}
+
+fn recover_with_partition(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
+    let partition_bytes: Vec<u8> = run.partition_filter_words().flatten().collect();
+    let tag = run.partition().map_or(0, |p| p.tag());
+    let filters = crate::run::PersistedFilters {
+        keys: &[],
+        partition: &partition_bytes,
+        tag,
+        rule,
+    };
+    let (recovered, _) = Run::recover_persisted(
+        run.as_bytes().to_vec(),
+        filters,
+        &crate::chunk::ChunkPool::new(0),
+        None,
+    )
+    .expect("copied run must pass checkpoint recovery");
+    recovered
+}
+
+#[test]
+fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
+    let rule = crate::PartitionKey::Prefix(3);
+    let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
+        let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 200);
+        for &(part, start, end) in entries {
+            for i in start..end {
+                let k = format!("{part}/k{i:04}");
+                builder
+                    .add(k.as_bytes(), 0, Value::Bytes(b"value-payload-0123456789"))
+                    .unwrap();
+            }
+        }
+        builder.finish()
+    };
+    let run_a = make_run(&[("p0", 0, 20), ("p1", 0, 20)]);
+    let run_b = make_run(&[("p1", 20, 40), ("p2", 0, 40)]);
+    let views = [run_a.view(), run_b.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: rule,
+        ..OutputCuts::default()
+    };
+    let on = compact_erasing(
+        &views,
+        |_| true,
+        CompactLimits {
+            target_run_len: run_a.logical_len(),
+            ..limits(Codec::Zstd.into(), true)
+        },
+        &cuts,
+        &[],
+        &mut MergeWorkspace::new(),
+    )
+    .unwrap();
+    assert!(on.copied.blocks > 0);
+    assert!(on.runs.len() >= 2);
+    // Confirm the second output run starts inside partition "p1".
+    let second_min = on.runs[1].key_range().unwrap().min;
+    assert!(
+        second_min.starts_with(b"p1/"),
+        "expected boundary run to start in p1/, got {:?}",
+        String::from_utf8_lossy(second_min)
+    );
+    let p1_hash = rule.hash_of(b"p1/k0020").unwrap();
+    assert!(
+        !on.runs[1].excludes_partition(p1_hash),
+        "partition filter on boundary run must admit p1"
+    );
+    for run in &on.runs {
+        let rebuilt = rebuilt_from(run, rule);
+        let on_words: Vec<_> = run.partition_filter_words().collect();
+        let rebuilt_words: Vec<_> = rebuilt.partition_filter_words().collect();
+        assert!(!on_words.is_empty());
+        assert_eq!(on_words, rebuilt_words);
+        let _ = recover_with_partition(run, rule);
+    }
+}
+
+#[test]
+fn copied_runs_summarise_like_rebuilt_runs() {
+    let rule = crate::PartitionKey::Prefix(3);
+    let shared = "x".repeat(120);
+    let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
+        let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 2048);
+        for &(part, start, end) in entries {
+            for i in start..end {
+                let k = format!("{part}/{shared}-k{i:04}");
+                builder
+                    .add(k.as_bytes(), 0, Value::Bytes(b"v0123456789abcdef"))
+                    .unwrap();
+            }
+        }
+        builder.finish()
+    };
+    let run_a = make_run(&[("p0", 0, 40), ("p1", 0, 40)]);
+    let run_b = make_run(&[("p1", 40, 80), ("p2", 0, 40)]);
+    let views = [run_a.view(), run_b.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        partition_key: rule,
+        ..OutputCuts::default()
+    };
+    let [on, off] = [true, false].map(|copy| {
+        compact_erasing(
+            &views,
+            |_| true,
+            CompactLimits {
+                target_run_len: run_a.logical_len(),
+                ..limits(Codec::Zstd.into(), copy)
+            },
+            &cuts,
+            &[],
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap()
+    });
+    assert!(on.copied.blocks > 0);
+    assert!(on.runs.len() >= 2);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert_eq!(on.logical_bytes, off.logical_bytes);
+    assert_eq!(
+        on.runs.iter().map(Run::logical_len).sum::<usize>(),
+        on.logical_bytes
+    );
+    for run in &on.runs {
+        let rebuilt = rebuilt_from(run, rule);
+        assert_eq!(run.len(), rebuilt.len());
+        assert_eq!(run.payload_bytes(), rebuilt.payload_bytes());
+        assert_eq!(run.logical_len(), rebuilt.logical_len());
+        assert_eq!(run.key_range(), rebuilt.key_range());
+        assert_eq!(run.min_seq(), rebuilt.min_seq());
+        assert_eq!(run.max_seq(), rebuilt.max_seq());
+        assert_eq!(run.reclaimable(), rebuilt.reclaimable());
+        assert!(run.filter().is_none() && rebuilt.filter().is_none());
+        assert_eq!(
+            run.partition_filter_words().collect::<Vec<_>>(),
+            rebuilt.partition_filter_words().collect::<Vec<_>>()
+        );
+        let recovered = recover_with_partition(run, rule);
+        assert_eq!(recovered.logical_len(), run.logical_len());
+        assert_eq!(recovered.payload_bytes(), run.payload_bytes());
+        assert_eq!(recovered.len(), run.len());
+        assert_eq!(recovered.key_range(), run.key_range());
+        assert_eq!(settled(&recovered), settled(run));
+    }
 }

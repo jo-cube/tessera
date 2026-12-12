@@ -32,7 +32,7 @@ fn level0_tails(engine: &Engine, spaces: &[Keyspace]) -> Vec<Option<(u64, usize)
         .iter()
         .map(|ks| {
             let levels = &state.keyspaces[&ks.id()].levels;
-            let identities = levels.run_identities(&levels.runs()[0]);
+            let identities = levels.run_identities(&levels.runs()[0].to_vec());
             let mut tags: Vec<u64> = identities.iter().map(|id| id.1.unwrap()).collect();
             tags.dedup();
             assert!(tags.len() <= 1, "tickets outside the tail run: {tags:?}");
@@ -125,7 +125,7 @@ fn drain_flushes(
         ready.recv().unwrap();
         release.send(()).unwrap();
     }
-    core.flush_signal.wait_completed(to);
+    let _ = core.cohorts.wait_released(to);
 }
 
 /// One background pass without a tail: a hold, not a complete pass.
@@ -148,7 +148,7 @@ fn pseudo_value(seed: u64, len: usize) -> Vec<u8> {
 fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     let engine = Engine::in_memory(Options {
         memtable_size: 2048,
-        target_run_len: 2048,
+        target_run_len: 1024,
         level_ratio: 2,
         partitions: Some(2),
         background_threads: threads,
@@ -157,12 +157,8 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
     })
     .unwrap();
     let spaces = [
-        engine
-            .keyspace_with("left", PartitionKey::WholeKey)
-            .unwrap(),
-        engine
-            .keyspace_with("right", PartitionKey::WholeKey)
-            .unwrap(),
+        engine.keyspace("left").unwrap(),
+        engine.keyspace("right").unwrap(),
     ];
     let mut keys = [Vec::new(), Vec::new()];
     for n in 0..2000u32 {
@@ -249,7 +245,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
                 }
             }
         };
-        let epoch = engine.core.rotation_epoch();
+        let epoch = engine.core.cohorts.current_epoch();
         if epoch >= flushed + width as u64 {
             drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
             flushed = epoch;
@@ -263,14 +259,14 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
                     }
                 }
                 1 => {
-                    if l0 >= LEVEL0_STOP - 2 {
+                    if l0 >= COMPACTION_TRIGGER + 2 {
                         gate.resume();
                         wait_pass(&engine);
                         gate.pause();
                     }
                 }
                 _ => {
-                    if mid_cascade_pending || l0 >= LEVEL0_STOP - 2 {
+                    if mid_cascade_pending || l0 >= COMPACTION_TRIGGER + 2 {
                         gate.resume();
                         wait_pass(&engine);
                         gate.pause();
@@ -290,9 +286,9 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         }
 
         if i == snap_at {
-            let epoch = engine.core.rotation_epoch();
+            let epoch = engine.core.cohorts.current_epoch();
             drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
-            if engine.engine_stats().level0_flushes >= LEVEL0_STOP - 1 {
+            if engine.engine_stats().level0_flushes >= COMPACTION_TRIGGER + 2 {
                 gate.resume();
                 wait_pass(&engine);
                 if pattern != 0 {
@@ -306,12 +302,12 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
                 release_tx.send(()).unwrap();
                 f.join().unwrap();
             });
-            flushed = engine.core.rotation_epoch();
+            flushed = engine.core.cohorts.current_epoch();
             held_snapshot = Some((engine.snapshot(), model.clone()));
         }
         if i == complete_at {
             // A complete pass over the tickets published so far.
-            let epoch = engine.core.rotation_epoch();
+            let epoch = engine.core.cohorts.current_epoch();
             drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
             flushed = epoch;
             gate.resume();
@@ -335,7 +331,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         }
     }
 
-    let epoch = engine.core.rotation_epoch();
+    let epoch = engine.core.cohorts.current_epoch();
     drain_flushes(&engine.core, &ready_rx, &release_tx, flushed, epoch);
     *engine.core.before_flush_select.lock().unwrap() = None;
     gate.resume();
@@ -362,7 +358,7 @@ fn replay_cascades(threads: usize, pattern: usize) -> RunTrace {
         "no quiet or pressure compaction may fire during steady writes"
     );
     assert_eq!(
-        engine.core.timing_rotations.load(Ordering::Relaxed),
+        engine.core.cohorts.counts().1,
         0,
         "no timing rotation may fire during steady writes"
     );
@@ -453,7 +449,7 @@ fn generation_cascades_are_deterministic_across_threads_and_hold_patterns() {
 }
 
 #[test]
-fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
+fn a_generation_takes_exactly_its_oldest_flush_tickets() {
     let engine = Engine::in_memory(Options {
         background_compaction: None,
         ..Options::default()
@@ -502,9 +498,9 @@ fn level_0_generation_takes_exact_batch_and_excludes_newer_tickets() {
     assert_eq!(ks.get(b"z").unwrap(), Some(vec![6; 32]));
     // Output records in bottom have sequence erased to 0.
     let state = engine.core.read_state();
-    let bottom = state.only().levels.runs().last().unwrap();
+    let bottom = state.only().levels.bottom();
     assert_eq!(bottom.len(), 1);
-    let recs = run_records(bottom);
+    let recs = run_records(&bottom.to_vec());
     assert!(recs.iter().all(|(k, seq, _)| k != b"gone" && *seq == 0));
 }
 
@@ -631,7 +627,7 @@ fn recovered_level_0_runs_form_generations_in_tag_order() {
 }
 
 #[test]
-fn full_merged_runs_of_compressible_data_are_not_neighbours() {
+fn full_runs_are_not_coalesced_however_well_they_compress() {
     let target_run_len = 64 << 10;
     let engine = Engine::in_memory(Options {
         background_compaction: None,

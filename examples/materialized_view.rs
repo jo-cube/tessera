@@ -67,12 +67,9 @@ fn check_customer(
 }
 
 fn open_view(engine: &Engine) -> tessera::Result<(Keyspace, Keyspace, Keyspace)> {
-    // Sharing `PartitionKey::Until(b'/')` co-locates all of one customer's keys
-    // across keyspaces so single-customer batches lock only one partition.
-    let rule = PartitionKey::Until(b'/');
-    let rows = engine.keyspace_with("rows", rule)?;
-    let by_status = engine.keyspace_with("by_status", rule)?;
-    let agg = engine.keyspace_with("agg", rule)?;
+    let rows = engine.keyspace("rows")?;
+    let by_status = engine.keyspace("by_status")?;
+    let agg = engine.keyspace("agg")?;
     Ok((rows, by_status, agg))
 }
 
@@ -82,6 +79,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut options = Options::default();
     options.record_cache_size = 4 << 20;
+    // Every key starts with its customer (`ada/...`): routing by it keeps each
+    // single-customer batch and per-customer scan on one memtable partition.
+    options.partition_key = PartitionKey::Until(b'/');
     let engine = Engine::open(&dir, options)?;
     let (rows, by_status, agg) = open_view(&engine)?;
 
@@ -207,8 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.checkpoint_with(&next_offset.to_be_bytes())?;
     engine.close()?;
 
-    // 3. Reopen: verify expected keyspaces, re-apply PartitionKey first in the
-    // new session, and verify the recovered view and log offset.
+    // 3. Reopen: verify expected keyspaces, the recovered view and log offset.
     let engine = Engine::open(&dir, options)?;
     let names = engine.keyspaces();
     assert_eq!(names, ["agg", "by_status", "rows"]);

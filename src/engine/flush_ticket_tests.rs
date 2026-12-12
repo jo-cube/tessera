@@ -30,7 +30,7 @@ fn tickets(engine: &Engine) -> Tickets {
                 .into_iter()
                 .map(|(tag, mut records)| {
                     records.sort();
-                    let ticket = space.levels.tickets[&tag];
+                    let ticket = space.levels.tickets()[&tag];
                     assert!(!ticket.timing);
                     (tag, ticket.accepted, records)
                 })
@@ -51,7 +51,7 @@ fn drain_group(
         ready.recv().unwrap();
         release.send(()).unwrap();
     }
-    core.flush_signal.wait_completed(to);
+    let _ = core.cohorts.wait_released(to);
 }
 
 fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
@@ -65,7 +65,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
     .unwrap();
     let spaces: Vec<_> = ["left", "right"]
         .into_iter()
-        .map(|name| engine.keyspace_with(name, PartitionKey::WholeKey).unwrap())
+        .map(|name| engine.keyspace(name).unwrap())
         .collect();
     let mut keys = [Vec::new(), Vec::new()];
     for n in 0..1000u32 {
@@ -106,7 +106,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             ks.put(key, &value).unwrap();
             Value::Bytes(&value)
         };
-        let epoch = engine.core.rotation_epoch();
+        let epoch = engine.core.cohorts.current_epoch();
         *expected
             .entry(epoch)
             .or_default()
@@ -118,7 +118,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             group += 1;
         }
     }
-    let rotations = engine.core.rotation_epoch();
+    let rotations = engine.core.cohorts.current_epoch();
     assert!(rotations >= 40);
     let mut extra_mass = BTreeMap::<u32, usize>::new();
     if ingestion {
@@ -152,7 +152,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
             );
             writer.join().unwrap();
         });
-        assert_eq!(engine.core.rotation_epoch(), rotations + 1);
+        assert_eq!(engine.core.cohorts.current_epoch(), rotations + 1);
         eprintln!(
             "threads={threads}, pattern={pattern}: disjoint waited {}, overlapping waited 1 flush",
             rotations - completed
@@ -192,145 +192,20 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
     actual
 }
 
+/// Flushes, and ingests between them, publish the same runs and tickets at
+/// any builder count and flusher delay.
 #[test]
-fn flush_tickets_are_deterministic_across_delays_and_thread_counts() {
-    let reference = replay(1, 0, false);
-    for threads in [1, 2, 4] {
-        for pattern in 0..3 {
-            assert_eq!(
-                replay(threads, pattern, false),
-                reference,
-                "threads={threads}, pattern={pattern}"
-            );
-        }
-    }
-}
-
-#[test]
-fn timing_determined_rotations_are_flagged() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 4096,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("tail").unwrap();
-    ks.put(b"key", &[7; 1024]).unwrap();
-    let activity = engine.core.write_activity(&engine.core.read_shared());
-    assert!(engine.core.flush_quiet_tail(activity).is_some());
-    ks.put(b"key", b"pressure").unwrap();
-    engine.core.rotate_all(None, 0, true, true);
-    engine.core.flush_signal.wait_completed(2);
-    ks.delete(b"key").unwrap();
-    engine.flush().unwrap();
-    let shared = engine.core.read_shared();
-    let tickets = &shared.keyspaces[&ks.id()].levels.tickets;
-    assert!(tickets[&0].timing);
-    assert!(tickets[&1].timing);
-    assert!(!tickets[&2].timing);
-    assert_eq!(engine.core.timing_rotations.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn accepted_mass_counts_batches_before_absorption_and_excludes_rejections() {
-    for ingest in [false, true] {
-        let engine = Engine::in_memory(Options {
-            partitions: Some(2),
-            memtable_size: if ingest { 1024 } else { 1 << 20 },
-            bulk_ingest_min: Some(if ingest { 1 } else { usize::MAX }),
-            background_compaction: None,
-            ..Options::default()
-        })
-        .unwrap();
-        let a = engine.keyspace_with("a", PartitionKey::WholeKey).unwrap();
-        let b = engine.keyspace_with("b", PartitionKey::WholeKey).unwrap();
-        let mut batch = WriteBatch::new();
-        let mut expected = BTreeMap::<u32, usize>::new();
-        for n in 0..16u32 {
-            for ks in [&a, &b] {
-                let key = n.to_be_bytes();
-                batch.put(ks, &key, b"old");
-                batch.put(ks, &key, b"new");
-                batch.delete(ks, &key);
-                *expected.entry(ks.id()).or_default() += 3 * (1 + key.len() + ENTRY_OVERHEAD) + 6;
+fn flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
+    for ingestion in [false, true] {
+        let reference = replay(1, 0, ingestion);
+        for threads in [1, 2, 4] {
+            for pattern in 0..3 {
+                assert_eq!(
+                    replay(threads, pattern, ingestion),
+                    reference,
+                    "threads={threads}, pattern={pattern}, ingestion={ingestion}"
+                );
             }
-        }
-        engine.write(&batch).unwrap();
-        // Rejecting an overlong key must add no accepted mass.
-        assert!(a.put(&vec![0; MAX_KEY_LEN + 1], b"bad").is_err());
-        engine.flush().unwrap();
-        let shared = engine.core.read_shared();
-        for (id, mass) in expected {
-            assert_eq!(shared.keyspaces[&id].levels.tickets[&0].accepted, mass);
-        }
-    }
-}
-
-#[test]
-fn automatic_rotations_with_shared_snapshots_are_timing_flagged() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 512,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("pinned").unwrap();
-    ks.put(b"k", &[0; 100]).unwrap();
-    let snapshot = engine.snapshot();
-    for i in 0..8u8 {
-        ks.put(&[i], &[i; 100]).unwrap();
-    }
-    engine.flush().unwrap();
-    assert!(engine.core.read_shared().keyspaces[&ks.id()].levels.tickets[&0].timing);
-    drop(snapshot);
-}
-
-#[test]
-fn recovery_keeps_tags_and_starts_with_no_accepted_mass() {
-    let options = Options {
-        background_compaction: None,
-        ..Options::default()
-    };
-    let dir =
-        std::env::temp_dir().join(format!("tessera-tickets-{:032x}", checkpoint::new_run_id()));
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.keyspace("image").unwrap();
-    for value in [b"old", b"new"] {
-        ks.put(b"key", value).unwrap();
-        engine.flush().unwrap();
-    }
-    engine.checkpoint_to(&dir).unwrap();
-    let recovered = Engine::open(&dir, options).unwrap();
-    let image = recovered.keyspace("image").unwrap();
-    {
-        let shared = recovered.core.read_shared();
-        let levels = &shared.keyspaces[&image.id()].levels;
-        assert_eq!(levels.next_flush(), 2);
-        assert!(levels.tickets.is_empty());
-    }
-    image.delete(b"key").unwrap();
-    recovered.flush().unwrap();
-    {
-        let shared = recovered.core.read_shared();
-        let levels = &shared.keyspaces[&image.id()].levels;
-        assert_eq!(levels.tickets.len(), 1);
-        assert_eq!(levels.tickets[&2].accepted, 1 + 3 + ENTRY_OVERHEAD);
-    }
-    drop(image);
-    recovered.close().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn ingestion_tickets_are_deterministic_across_delays_and_thread_counts() {
-    let reference = replay(1, 0, true);
-    for threads in [1, 2, 4] {
-        for pattern in 0..3 {
-            assert_eq!(
-                replay(threads, pattern, true),
-                reference,
-                "threads={threads}, pattern={pattern}"
-            );
         }
     }
 }
@@ -366,7 +241,7 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
             let writer = scope.spawn(|| engine.write(&batch).unwrap());
             if delayed {
                 crate::test_support::wait_until(|| {
-                    engine.core.flush_waits.load(Ordering::SeqCst) > 0
+                    engine.core.cohorts.waits.load(Ordering::SeqCst) > 0
                 });
                 assert_eq!(engine.core.current_seq(), pending + 1);
                 drain_group(&engine.core, &ready_rx, &release_tx, 0, pending);
@@ -399,55 +274,6 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
     for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {
         assert_eq!(trace(false, pending), trace(true, pending));
     }
-}
-
-#[test]
-fn ingestion_drains_cohorts_outside_its_partitions() {
-    let engine = Engine::in_memory(Options {
-        partitions: Some(2),
-        memtable_size: 512,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine
-        .keyspace_with("image", PartitionKey::WholeKey)
-        .unwrap();
-    let key = |p| {
-        (0..1000u32)
-            .map(u32::to_be_bytes)
-            .find(|key| ks.partition_of(key) == p)
-            .unwrap()
-    };
-    let earlier = key(0);
-    let ingested = key(1);
-    ks.put(&earlier, b"earlier").unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
-    *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
-        ready_tx.send(()).unwrap();
-        release_rx.lock().unwrap().recv().unwrap();
-    }));
-    engine.core.rotate_all(Some(0), 0, true, false);
-    ready_rx.recv().unwrap();
-    let mut batch = WriteBatch::new();
-    batch.put(&ks, &ingested, &[1; 300]);
-    batch.put(&ks, &ingested, &[2; 300]);
-    std::thread::scope(|scope| {
-        let ingest = scope.spawn(|| engine.write_seq(&batch).unwrap());
-        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) > 0);
-        let later = ks.put_seq(&earlier, b"later").unwrap();
-        release_tx.send(()).unwrap();
-        assert!(later < ingest.join().unwrap());
-    });
-    assert_eq!(engine.engine_stats().flushes, 1);
-    *engine.core.before_flush_select.lock().unwrap() = None;
-    engine.flush().unwrap();
-    let image = tickets(&engine);
-    assert_eq!(image[&ks.id()].len(), 3);
-    assert_eq!(image[&ks.id()][0].2[0].0, earlier);
-    assert_eq!(image[&ks.id()][1].2[0].0, ingested);
 }
 
 #[test]
@@ -485,6 +311,62 @@ fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
 }
 
+/// Finished runs are charged as runs, so between its build and publication an
+/// ingestion holds only its workspace and key scratch. A writer at the
+/// ceiling meanwhile waits for that charge to shrink or return rather than
+/// failing.
+#[test]
+fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 512,
+        memory_limit: Some(2 << 20),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("image").unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let core = Arc::clone(&engine.core);
+    *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        let ledger = core.chunks.ledger();
+        assert_eq!(ledger.held(crate::ledger::Account::BuildOutput), 0);
+        assert_eq!(ledger.parallel_workspace(), 0);
+        assert!(core.usage_all().used > core.memory_limit.unwrap());
+        ready_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let mut batch = WriteBatch::new();
+    for key in 0..8192u32 {
+        batch.put(&ks, &key.to_be_bytes(), &[7; 300]);
+    }
+    let ledger = Arc::clone(engine.core.chunks.ledger());
+    std::thread::scope(|scope| {
+        let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
+        ready_rx.recv().unwrap();
+        let waits = ledger.wait_count();
+        let later = scope.spawn(|| ks.put_seq(b"later", b"admitted"));
+        // The writer either parks on the ledger or returns while the
+        // ingestion is held after its build.
+        crate::test_support::wait_until(|| ledger.wait_count() > waits || later.is_finished());
+        release_tx.send(()).unwrap();
+        ingestion.join().unwrap();
+        later.join().unwrap().unwrap();
+    });
+    assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
+}
+
+/// An ingest waits only for the cohorts frozen before it was accepted, so it
+/// publishes while writers keep freezing later ones, with or without a
+/// memory limit.
+#[test]
+fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
+    for memory_limit in [None, Some(64 << 20)] {
+        ingestion_with_continuous_writers(memory_limit);
+    }
+}
+
 fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
     for threads in [1, 2, 4] {
         for pending in 1..=MAX_FROZEN_MEMTABLES as u64 {
@@ -497,9 +379,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                 ..Options::default()
             })
             .unwrap();
-            let ks = engine
-                .keyspace_with("image", PartitionKey::WholeKey)
-                .unwrap();
+            let ks = engine.keyspace("image").unwrap();
             let (ready_tx, ready_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let release_rx = Mutex::new(release_rx);
@@ -512,7 +392,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                 engine.core.rotate_all(Some(cohort), 0, true, false);
             }
             ready_rx.recv().unwrap();
-            let accepted = engine.core.rotation_epoch();
+            let accepted = engine.core.cohorts.current_epoch();
             let mut batch = WriteBatch::new();
             for key in 0..32u8 {
                 batch.put(&ks, &[b'a', key], &[7; 300]);
@@ -542,10 +422,10 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                         writes
                     }));
                 }
-                let waits = engine.core.flush_waits.load(Ordering::SeqCst);
+                let waits = engine.core.cohorts.waits.load(Ordering::SeqCst);
                 let ingestion = scope.spawn(|| engine.write_seq(&batch).unwrap());
                 crate::test_support::wait_until(|| {
-                    engine.core.flush_waits.load(Ordering::SeqCst) > waits
+                    engine.core.cohorts.waits.load(Ordering::SeqCst) > waits
                 });
                 start.wait();
                 // This write completes while an accepted cohort is still held.
@@ -554,19 +434,22 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                     release_tx.send(()).unwrap();
                     ready_rx.recv().unwrap();
                 }
-                crate::test_support::wait_until(|| engine.core.rotation_epoch() > accepted);
+                crate::test_support::wait_until(|| engine.core.cohorts.current_epoch() > accepted);
                 release_tx.send(()).unwrap();
                 // Hold the first later cohort: ingestion must finish without it.
                 ready_rx.recv().unwrap();
                 ingestion.join().unwrap();
-                let later = engine.core.rotation_epoch() - accepted;
+                let later = engine.core.cohorts.current_epoch() - accepted;
                 assert!(later > 0);
                 assert_eq!(engine.engine_stats().flushes, accepted);
-                assert!(engine.core.read_all_partitions().iter().any(|part| {
-                    part.frozen_tickets
+                assert!(
+                    engine
+                        .core
+                        .cohorts
+                        .visible()
                         .iter()
-                        .any(|ticket| ticket.cohort >= accepted)
-                }));
+                        .any(|cohort| cohort.epoch > accepted)
+                );
                 stop.store(true, Ordering::Release);
                 *engine.core.before_flush_select.lock().unwrap() = None;
                 release_tx.send(()).unwrap();
@@ -590,14 +473,4 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
             }
         }
     }
-}
-
-#[test]
-fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
-    ingestion_with_continuous_writers(None);
-}
-
-#[test]
-fn memory_limited_disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
-    ingestion_with_continuous_writers(Some(64 << 20));
 }

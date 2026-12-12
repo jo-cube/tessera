@@ -7,7 +7,16 @@
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT] [--copy-audit]
 //! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [SCENARIO...]`
+//! [--shared-writes] [SCENARIO...]`
+//!
+//! `--cache-trace OPLOG` exports settled live-key block probes and publication
+//! events; `--cache-mixed` also replays writes with ten read-back gets each.
+//! `--cache-requests CSV --cache-bytes BYTES --cache-readers COUNT` checks a
+//! serialized request stream against independent reader workspaces.
+//!
+//! `--shared-writes` prints only the writes one operation makes, on an idle
+//! engine, to memory other threads share: engine-wide, per partition and
+//! striped (`shared_writes` rows, means over repeated operations).
 //!
 //! With `--keyspaces N`, record `i` goes to keyspace `i % N`, so the same
 //! records spread over N keyspaces; every read is checked in its keyspace.
@@ -17,9 +26,10 @@ use std::time::Instant;
 use tessera::diagnostics::{
     self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics, SegmentSample,
 };
-use tessera::{Compression, Engine, Keyspace, Options};
+use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
 pub(crate) mod c2;
+mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
 mod zipf;
@@ -175,7 +185,13 @@ struct Scenario {
     value_len: usize,
     /// Time-ordered load, then updates to the newest 10% of entities in order.
     clustered: bool,
+    /// `Options::memory_limit` per record, if the scenario runs under one.
+    limit_per_record: Option<usize>,
 }
+
+/// A limit per record below what `B` holds unconstrained, so that its
+/// writers meet memory pressure while live data still fits.
+const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 
 type SampleProbe = fn(&str, &[SegmentSample]);
 
@@ -788,6 +804,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             }
             options.background_threads = threads;
             options.compression = flags.compression;
+            options.memory_limit = s.limit_per_record.map(|bytes| records * bytes);
             options
         })
         .unwrap(),
@@ -1018,6 +1035,13 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         m.gate_waits,
         m.write_locks,
     );
+    if let Some(limit) = engine.stats().memory_limit {
+        println!(
+            "limit,{name},{variant},{limit},{},{:.3}",
+            engine.stats().memory_used,
+            m.memory_wait_ns as f64 / 1e9,
+        );
+    }
     // The probes, read shapes, zipf and worst point read one keyspace's key layout.
     if single {
         probe_reads(&engine, ks, s, variant, "end", &expect);
@@ -1220,6 +1244,73 @@ fn main() {
     entry(None);
 }
 
+/// The mean shared-memory writes of each kind of operation, on this thread,
+/// with the record cache on and no background work pending.
+fn shared_writes() {
+    const OPS: u32 = 256;
+    let mut options = Options::default();
+    options.record_cache_size = 1 << 20;
+    let engine = Engine::in_memory(options).unwrap();
+    let ks = engine.keyspace("rows").unwrap();
+    for i in 0..OPS {
+        ks.put(&i.to_be_bytes(), b"stored").unwrap();
+    }
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let partitions = engine.engine_stats().partitions;
+    println!("shared_writes,operation,partitions,global,partition,striped");
+    let row = |name: &str, op: &mut dyn FnMut(u32)| {
+        let before = diagnostics::shared_writes();
+        for i in 0..OPS {
+            op(i);
+        }
+        let used = diagnostics::shared_writes() - before;
+        let mean = |count: u64| count as f64 / f64::from(OPS);
+        println!(
+            "shared_writes,{name},{partitions},{:.2},{:.2},{:.2}",
+            mean(used.global),
+            mean(used.partition),
+            mean(used.striped)
+        );
+    };
+    row("put", &mut |i| {
+        ks.put(&(OPS + i).to_be_bytes(), b"new").unwrap()
+    });
+    row("batch_8_keys", &mut |i| {
+        let mut batch = WriteBatch::new();
+        for k in 0..8 {
+            batch.put(&ks, &(OPS * (2 + k) + i).to_be_bytes(), b"batched");
+        }
+        engine.write(&batch).unwrap();
+    });
+    let mut reader = engine.reader();
+    // Warm registration separately from steady-state operation counts.
+    reader.get(&ks, &0u32.to_be_bytes()).unwrap();
+    ks.get(&0u32.to_be_bytes()).unwrap();
+    row("keyspace_get_memtable", &mut |i| {
+        assert!(ks.get(&(OPS + i).to_be_bytes()).unwrap().is_some());
+    });
+    row("keyspace_get_run", &mut |i| {
+        assert!(ks.get(&i.to_be_bytes()).unwrap().is_some());
+    });
+    row("get_memtable", &mut |i| {
+        assert!(reader.get(&ks, &(OPS + i).to_be_bytes()).unwrap().is_some());
+    });
+    row("get_run", &mut |i| {
+        assert!(reader.get(&ks, &i.to_be_bytes()).unwrap().is_some());
+    });
+    reader.multi_get(&ks, &[0u32.to_be_bytes()]).unwrap();
+    row("multi_get_run", &mut |i| {
+        assert!(reader.multi_get(&ks, &[i.to_be_bytes()]).unwrap()[0].is_some());
+    });
+    row("scan_10", &mut |i| {
+        let mut scan = reader.range(&ks, i.to_be_bytes().as_slice()..);
+        for _ in 0..10 {
+            scan.next().unwrap();
+        }
+    });
+}
+
 pub fn entry(sample_probe: Option<SampleProbe>) {
     diagnostics::set_bottom_job_observer(|job| {
         BOTTOM_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1229,6 +1320,13 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         )
     });
 
+    let mut cache_mixed = false;
+    let mut cache_trace = None;
+    let mut cache_requests = None;
+    let mut cache_bytes = 0;
+    let mut block_cache_bytes = 0;
+    let mut cache_kids = None;
+    let mut cache_readers = 1;
     let mut variant = String::from("default");
     let mut settle = false;
     let mut threads = 1;
@@ -1243,6 +1341,15 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--cache-mixed" => cache_mixed = true,
+            "--cache-trace" => cache_trace = Some(args.next().expect("OPLOG")),
+            "--cache-requests" => cache_requests = Some(args.next().expect("CSV")),
+            "--cache-bytes" => cache_bytes = args.next().expect("BYTES").parse().unwrap(),
+            "--block-cache-bytes" => {
+                block_cache_bytes = args.next().expect("BYTES").parse().unwrap()
+            }
+            "--cache-kids" => cache_kids = Some(args.next().expect("CSV")),
+            "--cache-readers" => cache_readers = args.next().expect("COUNT").parse().unwrap(),
             "--variant" => variant = args.next().expect("LABEL"),
             "--settle" => settle = true,
             "--threads" => {
@@ -1262,6 +1369,10 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "--zipf" => flags.zipf = true,
             "--read-shapes" => flags.read_shapes = true,
             "--reuse" => flags.reuse = true,
+            "--shared-writes" => {
+                shared_writes();
+                return;
+            }
             "--keyspaces" => {
                 flags.keyspaces = args.next().expect("N").parse().expect("positive N");
                 assert!(flags.keyspaces > 0, "--keyspaces needs at least 1");
@@ -1279,6 +1390,31 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             _ => names.push(arg),
         }
     }
+    if let Some(path) = cache_trace {
+        cache_trace::run(
+            &path,
+            cache_trace::Replay {
+                requests: cache_requests.as_deref(),
+                kids: cache_kids.as_deref(),
+                bytes: cache_bytes,
+                block_bytes: block_cache_bytes,
+                readers: cache_readers,
+                mixed: cache_mixed,
+            },
+            threads,
+            flags.compression,
+        );
+        return;
+    }
+    assert!(
+        cache_requests.is_none()
+            && cache_kids.is_none()
+            && !cache_mixed
+            && cache_bytes == 0
+            && block_cache_bytes == 0
+            && cache_readers == 1,
+        "cache replay options require --cache-trace"
+    );
     let scenarios = [
         Scenario {
             name: "A",
@@ -1286,6 +1422,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "grouped-random",
@@ -1293,6 +1430,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 1_048_576 >> scale,
             value_len: 0,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "B",
@@ -1300,6 +1438,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "A-large",
@@ -1307,6 +1446,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 4_194_304 >> scale,
             value_len: 48,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "small",
@@ -1314,6 +1454,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 16_777_216 >> scale,
             value_len: 54,
             clustered: false,
+            limit_per_record: None,
         },
         Scenario {
             name: "clustered",
@@ -1321,6 +1462,15 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             records: 2_097_152 >> scale,
             value_len: 600,
             clustered: true,
+            limit_per_record: None,
+        },
+        Scenario {
+            name: "B-limit",
+            kind: Kind::Weak,
+            records: 2_097_152 >> scale,
+            value_len: 600,
+            clustered: false,
+            limit_per_record: Some(TIGHT_LIMIT_PER_RECORD),
         },
     ];
     if let Some(len) = memtable {
@@ -1404,12 +1554,16 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "settled,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,blocks_per_100_record_scan"
         );
     }
+    println!("limit,scenario,variant,memory_limit,memory_used,memory_wait_s");
     for s in &scenarios {
-        let default = !s.clustered && s.kind != Kind::GroupedRandom;
+        let default = !s.clustered && s.kind != Kind::GroupedRandom && s.limit_per_record.is_none();
         if (names.is_empty() && default) || names.iter().any(|n| n == s.name) {
             eprintln!(
-                "config,{},{variant},records={},background_threads={threads},compression={:?}",
-                s.name, s.records, flags.compression
+                "config,{},{variant},records={},background_threads={threads},compression={:?},memory_limit={:?}",
+                s.name,
+                s.records,
+                flags.compression,
+                s.limit_per_record.map(|bytes| s.records * bytes)
             );
             run(s, &variant, settle, threads, &flags);
         }

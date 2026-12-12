@@ -16,31 +16,33 @@ checkpoints periodically so restarts replay only recent log events. Full
 program: [`examples/materialized_view.rs`](../examples/materialized_view.rs).
 For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-with-exact-resume).
 
-1. **Co-locate related keyspaces by entity partition.** Open keyspaces with
-   [`Engine::keyspace_with`](#keyspaces-and-partitioning) using the same
-   `PartitionKey` so every key for one entity hashes to the same memtable
-   partition across keyspaces. Keep each `WriteBatch` inside one partition:
-   single-partition batches lock only that partition and scale with writers,
-   while multi-partition batches lock every partition they touch.
+1. **Split partitions at the entity.** Start every key with its entity
+   (`ada/...`) and set
+   [`Options::partition_key`](#keyspaces-and-partitioning) to
+   `PartitionKey::Until(b'/')`, so all of one entity's keys share a memtable
+   partition across keyspaces. A `WriteBatch` for one entity then locks only
+   that partition.
 2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
-   feed records in sorted batches charged at least `memtable_size / 2` to build
-   runs directly outside partition locks, then call `engine.checkpoint()`.
+   use [sorted bulk ingestion](#bulk-loading-and-write-heavy-tuning),
+   then call `engine.checkpoint()`.
 3. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
    decompression buffers are reused. Use `engine.snapshot()` whenever a query
    must see consistent data across keyspaces (for example, scanning an index
    and looking up each row).
 4. **Tune for read-heavy views.** Enable `record_cache_size` (start at
-   4–16 MiB) when readers hit hot keys that writers rarely update; consider
+   4–16 MiB) when readers hit hot keys that writers rarely update, or
+   `block_cache_size` when many threads read neighbouring rows (see
+   [Caches](#caches)); consider
    `Compression::ZstdFastDecode` if point-read CPU matters more than stored
    bytes. See [docs/options.md](options.md).
 
 ```rust,ignore
 let mut opts = Options::default();
 opts.record_cache_size = 8 << 20;
+opts.partition_key = PartitionKey::Until(b'/');
 let engine = Engine::open(&dir, opts)?;
-// On reopen, call keyspace_with before keyspace/existing_keyspace to set the session rule.
-let rows = engine.keyspace_with("rows", PartitionKey::Until(b'/'))?;
-let by_customer = engine.keyspace_with("by_customer", PartitionKey::Until(b'/'))?;
+let rows = engine.keyspace("rows")?;
+let by_customer = engine.keyspace("by_customer")?;
 
 // Single-partition, cross-keyspace atomic upsert for customer "ada":
 let mut batch = WriteBatch::new();
@@ -75,27 +77,29 @@ re-applying already-checkpointed offsets. Full program:
 2. **Use one keyspace per tumbling window and drop closed ones.** Once a window
    closes and its final scan finishes, call `engine.drop_keyspace(name)` to
    reclaim its runs immediately (unless held by a live snapshot).
-3. **Checkpoint at most once per `memtable_size` of writes.** Each checkpoint
-   flushes the active memtable into level 0 regardless of how full it is.
-   Count each write as `key + value + 80` bytes and checkpoint after at least
-   about one `memtable_size` of writes; checkpointing much more often
-   multiplies compaction and disk I/O.
-4. **Reopen and resume.** On restart, verify expected keyspaces exist (using
-   `existing_keyspace` for unpartitioned keyspaces, or checking
-   `engine.keyspaces()` before calling `keyspace_with` for partitioned ones),
-   read each partition's recovered offset, and replay from there.
+3. **Checkpoint at each commit barrier.** A checkpoint flushes nothing: it
+   writes the records changed since the previous checkpoint beside the files
+   it already holds. Its cost follows the writes since the previous one, and
+   checkpointing often adds no flushes or compaction.
+4. **Reopen and resume.** On restart, verify expected keyspaces exist (with
+   `existing_keyspace` or `engine.keyspaces()`), read each partition's
+   recovered offset, and replay from there.
 
 ```rust,ignore
-let state = engine.keyspace_with("state", PartitionKey::Until(b'/'))?;
-let offsets = engine.keyspace_with("offsets", PartitionKey::Until(b'/'))?;
-let win = engine.keyspace_with("win-0", PartitionKey::Until(b'/'))?;
+// Keys start with their stream partition: each batch below locks one memtable partition.
+let mut opts = Options::default();
+opts.partition_key = PartitionKey::Until(b'/');
+let engine = Engine::open(&dir, opts)?;
+let state = engine.keyspace("state")?;
+let offsets = engine.keyspace("offsets")?;
+let win = engine.keyspace("win-0")?;
 
 let mut batch = WriteBatch::new();
 batch.put(&state, b"p0/user-7", b"count=3");
 batch.put(&win, b"p0/user-7", b"1");
 batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
 engine.write(&batch)?;
-// Checkpoint after ~memtable_size of writes; drop old windows after scanning:
+// Checkpoint at each commit barrier; drop old windows after scanning:
 engine.drop_keyspace("win-0")?;
 ```
 
@@ -109,20 +113,20 @@ engine.drop_keyspace("win-0")?;
   cohort and room in level 0; if writers rewrite its keys meanwhile, later
   writes of those keys wait until it publishes, while other writes proceed (see
   [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
-- **Partition-local batches:** open write-heavy keyspaces with `keyspace_with`
-  and keep each batch's keys in one partition so concurrent writers lock
-  different partitions instead of serializing across them.
-- **Option levers** (see [docs/options.md](options.md) and
-  [docs/performance.md](performance.md#tuning-trade-offs)):
-  - Raise `block_size` (for example, 4–16 KiB) for faster bulk loads and
-    smaller stored size, trading slower point reads and read-modify-write.
-  - Raise `memtable_size` to write fewer bytes per logical byte, trading higher
-    peak memory, slower loads and more stored space while undrained.
-  - Lower `level_ratio` or raise `background_threads` to absorb heavier update
-    rates; use `Compression::Uncompressed` if data does not compress.
-- **Level-0 stop peak:** under heavy updates, level 0 can accumulate up to 20
-  flushes before writers stall (plus at most 2 pending frozen cohorts finishing
-  their flush), so budget peak RAM for that flush-size multiple.
+- **After ingestion** you can read or checkpoint as soon as the write
+  returns. If runs arrive before the keyspace has a trained dictionary,
+  background compaction rewrites them using the dictionary once available.
+  This rewrite accounts for most of the space saving. Until it finishes,
+  allow extra memory and expect reads to do more work. Loaders need no
+  `wait_for_compaction` call. That diagnostics method waits for a compaction
+  pass, which can finish while training is still in progress.
+- **Option levers:** see [docs/options.md](options.md) and
+  [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
+  `memtable_size`, `level_ratio`, `background_threads` and `compression`
+  trade-offs.
+- **Level-0 peak:** heavy updates consume compaction credits before the
+  [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
+  pending frozen cohorts finishing their flush.
 
 ## Behaviour reference
 
@@ -140,7 +144,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   returns a `Reader` whose `get` and `multi_get` each see the state of their
   moment (`multi_get` is consistent across its keys; separate calls may see
   different states). A scan pins the state at start until the reader's next
-  call or drop.
+  call or drop; a scan that fails to start pins nothing.
 - **Snapshots:** `Engine::snapshot` captures every keyspace atomically without
   holding a lock. All calls through `Snapshot::reader` see that moment and
   borrow values in place.
@@ -150,21 +154,20 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Keyspaces and partitioning
 
-- `Engine::keyspace(name)` opens or creates an unpartitioned keyspace (all keys
-  and scans route to partition 0).
-- `Engine::keyspace_with(name, key)` opens or creates a keyspace routed by a
-  [`PartitionKey`](options.md#keyspace-partitioning-partitionkey). Only the
-  extracted slice is hashed (never the keyspace name or ID), so matching keys
-  co-locate across keyspaces. Keys too short for the rule route to partition 0.
-- **Session scope:** a keyspace's partition rule is fixed on its first handle
-  in an open session and is not persisted in checkpoints. Calling `keyspace` or
-  `existing_keyspace` afterwards reuses the fixed rule; calling `keyspace_with`
-  with a different rule (or after `keyspace`/`existing_keyspace` fixed it as
-  plain) fails with `ErrorKind::InvalidInput`. Reopening starts a fresh session.
-- **Scan routing:** `Reader::prefix` stays on one partition whenever the prefix
-  contains a complete partition key (`Prefix`, `Until`, or prefix-stable
-  `Custom`); shorter prefixes, `WholeKey` and `Reader::range` merge all
-  partitions.
+- `Engine::keyspace(name)` opens or creates a keyspace. Memtables are split
+  into partitions shared by all keyspaces, and
+  [`Options::partition_key`](options.md#partition_key) routes every key to
+  one; by default the whole key is hashed, so writes spread evenly.
+- **Group scans** can benefit from routing by group ID. Start with
+  `WholeKey`. For short prefix scans, try `Prefix(n)` for a fixed-width ID
+  or `Until(byte)` for a delimited ID. Include the delimiter in the scan
+  prefix, for example `b"ada/"` with `Until(b'/')`. This can lower latency
+  slightly for short scans. Larger group scans showed no consistent gain,
+  and point reads and writes for a busy group share one partition.
+  See [routing rules](options.md#partition_key) for scan bounds and filters.
+- **Batches:** a `WriteBatch` whose keys share a partition key locks one
+  partition through its write queue; one spanning partitions locks each in
+  ascending order.
 - `Engine::existing_keyspace(name)` opens a keyspace only if it exists
   (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
   order.
@@ -173,52 +176,181 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   (snapshots taken before keep reading it); its handles and batches fail with
   `KeyspaceDropped`. Recreating the name starts an empty keyspace with a new
   internal ID. Creations and drops become durable at the next checkpoint that
-  starts after they return (a checkpoint already past its rotation keeps the
-  catalog at its cut).
+  starts after they return (a checkpoint already past its cut keeps the
+  catalog at that cut).
 - **Overhead:** each keyspace owns its own levels and runs, so a flush touching
-  *k* keyspaces publishes at least *k* runs (each with index, filter and
-  dictionaries). Prefer key prefixes over thousands of tiny keyspaces.
+  *k* keyspaces publishes at least *k* runs (each with index and filter).
+  Useful trained dictionaries are shared across each keyspace's runs; see
+  [dictionary lifetime](../ARCHITECTURE.md#runs). Prefer key prefixes over thousands of tiny keyspaces.
 
 ### Memory and admission
 
-`Options::memory_limit` is a shared writer-admission budget across all
-keyspaces (not a cap on process RSS). `Stats::memory_used` sums:
+`Options::memory_limit` sets the writer admission budget across all
+keyspaces. Charged memory can exceed it as described below.
+`Stats::memory_used` sums:
 
 - active and frozen memtables (arena bytes including overwritten payloads, plus
   80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
-  history);
-- published runs with their filters, indexes and metadata (`Stats::stored_bytes`
-  plus held metadata);
-- retired runs and memtables kept alive by snapshots and scans
-  (`Stats::snapshot_bytes`);
-- the chunk pool's free reserve (up to 32 MiB) and unused checked-out capacity;
-- estimates of in-flight flush, ingest and compaction builds;
-- record-cache entries, if enabled.
+  history), plus unused active credit bounded as described in
+  [Memory accounting](../ARCHITECTURE.md#memory-accounting);
+- published runs with their filters, indexes and metadata, plus live keyspace
+  dictionaries (`Stats::stored_bytes` covers compressed runs and live keyspace
+  dictionary bytes; prepared dictionary tables and retired dictionaries are
+  charged separately below);
+- immutable directory pages, counted once across shared versions until final drop;
+- retired runs and memtables (`Stats::snapshot_bytes`), including those held by
+  snapshots, scans, dropped keyspaces and transient publication cleanup
+  (excluding live-memtable pinned history and retired dictionaries, which are
+  charged in their own accounts);
+- the chunk pool's unused checked-out capacity;
+- real output bytes of in-flight flush, ingest and compaction builds, plus
+  their admitted workspace upper bounds and, while a builder holds a block of
+  one record longer than the [raw cap](options.md#block_size), three times
+  that block;
+- record- and block-cache entries, if enabled;
+- retained Rust buffer capacity in idle reader slots, including point, scan and
+  multi-get buffers;
+- prepared tables for live dictionaries, retired dictionaries held by
+  snapshots, and in-flight training workspace.
 
-**Admission thresholds:**
+**Admission shares and states:**
 
-- Below 90% of `memory_limit`: writers proceed.
-- 90%–100%: writers evict record-cache entries worth the excess, request
-  compaction and wait briefly (2 ms) for publication.
-- At 100%: writers trim the pool reserve, flush active/frozen memtables, wait
-  for published flushes to release their tables and for in-flight builds, then
-  ask compaction to reclaim. A write fails with
-  `ErrorKind::MemoryLimit` only when live data and held snapshots leave nothing
-  reclaimable.
-- Reads, snapshots, checkpoints and background maintenance never wait on the
-  budget.
-- Regardless of `memory_limit`, writers wait while 2 frozen cohorts await flush
-  or while any keyspace's level 0 holds 20 flushes (`LEVEL0_STOP`).
+When `memory_limit` (`L`) is set, it is split into four shares:
+
+- **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
+  the workspace of parallel builds.
+- **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
+  and used only above the writer ceiling.
+- **Free chunk reserve (`R`):** `min(32 MiB, L / 32)` in whole 1 MiB chunks:
+  free pool chunks kept for reuse. They are not charged, so they never hold
+  writers back; writers stop up to `R` below `L − B − D` instead (8 MiB at a
+  256 MiB limit, 32 MiB from 1 GiB). Without a limit the pool keeps up to
+  32 MiB.
+- **Writer ceiling (`W`):** `L − B − D − R`.
+
+Admission evaluates three states from ledger totals at grant time:
+
+- **Open (`used < W`):** writers proceed without waiting on memory.
+- **Full (`used >= W`):** a put or mixed batch evicts cache entries above its
+  ceiling, then waits once, on the ledger, until usage falls below the ceiling
+  or relief answers. Relief runs on the compaction worker before its next
+  step (or in the writer when no worker runs), and one relief answers every
+  writer waiting when it starts. It frees memory one step at a time until
+  `used < W`: a compaction that lowers level 0 at its stop, waiting for a
+  pending flush or for in-flight flush, compaction, dictionary training or
+  ingestion builds, rotating active memtables, or a reclaiming compaction. A
+  delete (or a batch whose entries are all deletes) targeting keyspaces that
+  hold data may spend the delete reserve while `used < W + D`; a delete in an
+  empty keyspace at the ceiling is not eligible for the reserve.
+- **Refused:** relief finds no frozen cohort, no in-flight build, no active
+  memtable worth rotating and nothing reclaimable in any keyspace; each
+  writer it answers that is still over its ceiling fails with
+  `ErrorKind::MemoryLimit` without consuming a sequence number. Active
+  memtables whose entries hold less than `min(W / 32, memtable_size / 8)`
+  are not worth rotating: a rotation also returns their credit and unused
+  chunk capacity, but the next writes take that straight back, so it nets no
+  more than the entries. Puts therefore stop once runs and other charges
+  come within that margin of `W`. For a waiting delete eligible for the
+  delete reserve, relief rotates any non-empty active memtable.
+
+Caches admit a new entry only while the total charge stays at or below `W`
+with the entry added; otherwise the read returns
+its result without caching it. Cached entries therefore never take memory
+writers need and are not among the overshoots below.
+
+Flushes and compactions share `B`. Dictionary training sizes its sample
+to fit the compaction share where possible, but keeps a minimum sample.
+Its workspace counts toward `L` without consuming `B`. See
+[build admission](../ARCHITECTURE.md#data-flow) for priority and concurrency.
+
+Charged memory can exceed `L` by:
+
+- one 64 KiB credit step per active partition (or one larger record, up to
+  `memtable_size`), plus one 1 MiB chunk per partition and per running build
+  when the free chunk reserve is empty;
+- build output, which is charged as it is written and stays beside the build's
+  inputs until publication retires them. `B` covers workspace, not output, so
+  a build can add up to its inputs' stored size: a flush up to its cohort, a
+  bottom-level piece about one run, another compaction its source runs
+  (at most `L / 8`) and what they overlap;
+- a record longer than the raw cap, whose block a builder charges as it
+  reaches it, without waiting, until the block is written;
+- workspace for a flush, compaction or training attempt admitted when
+  no flush or compaction workspace is charged. This can happen even with
+  ingestion or training in flight. A wide merge needs about 1 MiB plus the
+  largest block per input run, and even the minimum training sample can
+  require more workspace than the limit allows;
+- bulk ingestion, whose build workspace and output are charged after initial
+  admission without waiting on `B`;
+- checkpoint recovery on `Engine::open`, which loads persisted runs,
+  dictionaries and unflushed memtables regardless of `L`;
+- newly adopted trained dictionaries (their content and prepared tables),
+  immutable directory pages and idle reader buffers.
+
+### Waits
+
+Reads, snapshots, checkpoints and background maintenance never wait on the
+writer budget. Regardless of `memory_limit`, writers wait while 2 frozen
+cohorts await flush.
+
+Writer grants cost a quarter of their logical input at 13–15 level-0 flushes
+and twice their input from 16, using a shared bucket capped at one memtable
+budget and a hard stop at 20 flushes.
+
+Input is paid in grants of up to 64 KiB per partition; an operation, batch
+or write group can finish before its successor pays its input. Direct
+ingestion pays before building. The
+grant is also bounded to half the bucket so its double cost fits.
+Each published compaction piece returns the logical level-0 input it
+consumed, including versions it discarded. Logical input counts key and
+value bytes plus 16 bytes per record. A notification alone grants no work;
+falling back to 12 flushes clears pending pacing input. Pacing uses no clock.
+
+A write that waits at the level-0 stop, for credit or for memory is admitted
+again for all three before it lands, so no wait lets it past the writer
+ceiling.
+
+If compaction stalls, the finite credits run out and writers wait for drain.
+At the hard backstop (`LEVEL0_STOP`), at most 2 already frozen cohorts may
+still publish. If the worker fails or stops, waiting writers try synchronous
+compaction and report its error if that fails.
 
 `Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
-`Stats::stored_bytes`); memtable bytes are shared and not split per keyspace.
-Reader buffers (up to 1 MiB retained per buffer in an engine pool of 2 per
-CPU), queued write-combiner copies (up to 1 MiB per waiting writer), allocator overhead
-and native Zstandard contexts sit outside the budget. On Linux with glibc,
+`Stats::stored_bytes`) and `logical_bytes` (summing to
+`Stats::logical_bytes`: uncompressed key and value bytes of the records held
+in its runs, including retained versions and tombstones, excluding
+memtables); memtable bytes are shared and not split per keyspace.
+A write group admitted together can land up to one group (at most 1 MiB of
+payload) past the writer ceiling `W`. Checked-out reader buffers, queued
+write-queue copies (up to 1 MiB per waiting writer),
+allocator overhead and native Zstandard contexts sit outside the budget.
+See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
+capacity and ownership. Readers only charge retained capacity; they never wait
+on the budget. On Linux with glibc,
 freed buffers may remain resident; see
 [Linux resident memory](performance.md#linux-resident-memory).
 
-### Record cache
+### Caches
+
+Two opt-in caches serve point reads that miss the memtables. **Scans use
+neither cache, even when repeated.** Both are off by
+default, each is capped at `memory_limit / 16` on its own, both are counted in
+`Stats::memory_used`, and writers waiting for memory evict from both, in
+proportion to what each holds, before anything else.
+
+| Read pattern | Cache |
+| --- | --- |
+| The same exact keys, read again and again | Record cache |
+| Multiple threads looking up individual keys in the same blocks | Block cache |
+| Hot keys scattered over the key space | Record cache, not the block cache |
+| Point lookups through snapshots | Block cache (the record cache skips snapshots) |
+
+With both on, the record cache answers first; a read that misses it then
+looks in the block cache, so a miss pays both lookups. Each reader thread
+keeps its last two decoded blocks.
+The shared block cache helps when other threads request those blocks too.
+
+#### Record cache
 
 `Options::record_cache_size` (default `0`, off) caches point-read results
 (`Reader::get`, `Reader::multi_get`, `Keyspace::get`) that missed the memtables
@@ -236,8 +368,49 @@ miss.
   lock contention. At a fixed read demand, hits reduce reader CPU.
 - **Accounting:** each entry charges power-of-two allocator-rounded sizes for
   the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
-  128 bytes for map/queue slots. Counted in `Stats::memory_used`, capped at
-  `memory_limit / 16`, and evicted first under memory pressure.
+  128 bytes for map/queue slots.
+
+#### Block cache
+
+`Options::block_cache_size` (default `0`, off) shares decompressed blocks
+between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
+and snapshot gets. Multi-gets bypass it.
+
+- **Lookup:** a get whose block is not one of its thread's last two decoded
+  blocks looks it up here before decompressing. A hit borrows the cached block
+  without copying it; decompression never runs under a cache lock. A block
+  enters on its second request, so one-off reads and cold sweeps do not
+  displace hot blocks, and CLOCK eviction keeps blocks that were hit since the
+  hand last passed.
+- **Freshness:** a block never changes, so nothing is invalidated: flushes and
+  compactions leave cached blocks of unchanged runs in place. Blocks of runs
+  whose backing is finally dropped are removed on the next cache admission
+  or shedding pass; snapshots and bounded aliases keep the backing live.
+- **When to use it:** many threads reading keys near each other, such as the
+  children of one parent in a keyspace partitioned by a key prefix, or reads
+  during frequent flushes and compactions. It holds whole raw blocks (up to
+  64 × `block_size`, plus one oversized record), so for hot keys scattered
+  with no locality it spends far more memory per hit than the record cache,
+  and can cost more than it saves. On cold uniform workloads over working sets
+  much larger than the cache, it shows no consistent benefit and can regress
+  latency; leave it off for that pattern unless your own measurements show a
+  gain.
+  It does nothing for `Compression::Uncompressed`, whose values are read in
+  place.
+- **Accounting:** each block charges its length plus `Arc` header rounded up
+  to 512 bytes, plus 128 bytes for its slot, membership flag and map entry.
+  On a miss, a shard allocates a filter
+  to remember first requests only if the writer ceiling allows the charge.
+  It uses one 8-byte word per full 4 KiB of shard capacity, rounding the word
+  count up to a power of two and clamping it to 64–65,536. A shard’s charge
+  moves in steps of a sixteenth of the shard (at most 1 MiB), so the charge
+  exceeds the bytes held by less than `block_cache_size / 16`. A block a
+  reader still holds after eviction is not charged: each reader holds at most
+  two. Idle readers retain shared blocks only while the cache owns them; an
+  eviction after a reader went idle can pin up to two blocks per thread and
+  engine until its next read or thread exit.
+- **Stats:** `Stats::block_cache_hits`, `block_cache_misses` and
+  `block_cache_bytes`.
 
 ### Threads and handles
 
@@ -249,45 +422,62 @@ miss.
   lifetime (use a second reader on the same snapshot to look up keys while
   scanning).
 - No public call holds an internal lock after returning.
-- Each engine runs one flush worker and one compaction worker (which fans out
-  across `background_threads` for pieces). `Engine::close` or dropping the last
-  `Engine` and `Keyspace` handle joins both workers and releases `LOCK` without
-  writing to disk. After `close`, remaining handles fail with `Stopped`;
-  existing `Snapshot` handles keep working.
+- Each engine runs one flush worker and one compaction worker, which build
+  flush slices and compaction pieces on a pool of `background_threads` builder
+  threads. `Engine::close` or dropping the last `Engine` and `Keyspace` handle
+  joins both workers, then the pool, and releases `LOCK` without writing to
+  disk. Closing wakes waiting writers with `Stopped` without waiting for
+  background progress; a refused write takes no sequence number and leaves no
+  partial batch. Writes already applying finish. After `close`, writes,
+  latest-state reads (including every step of a scan), keyspace changes and
+  checkpoints fail with `Stopped`.
+  `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
+  `keyspaces` and `metadata` keep answering with the state at close.
 
 ### Durability, checkpoints and recovery
 
-Nothing is written to disk except by `Engine::checkpoint` and
-`Engine::checkpoint_with`. Closing, dropping or crashing loses all writes since
-the last committed checkpoint.
+Only `Engine::checkpoint` and `Engine::checkpoint_with` persist data.
+Closing, dropping or crashing loses all writes since the last committed
+checkpoint.
 
-- **Commit protocol:** a checkpoint pins state at a cohort rotation, flushes
-  those tables and writes files outside partition locks while writes continue.
-  Unchanged run files are reused by stable ID. Every new file and directory is
+- **Commit protocol:** a checkpoint takes the runs and the unflushed
+  memtables at one sequence ceiling, flushing nothing, and writes files
+  outside partition locks while writes continue. Unchanged run files are
+  reused by stable ID; memtable records go to table files, each holding one
+  memtable cohort's records written since that cohort's previous table file.
+  Every new file and directory is
   synced before atomically renaming `CURRENT.tmp` over `CURRENT`; the previous
   generation's files remain until the next commit. A failure before commit
   leaves the previous checkpoint intact; on `ErrorKind::Io`, check
-  `Error::checkpoint_committed()` to see whether `CURRENT` was already replaced.
+  `Error::checkpoint_committed()` to see whether the engine confirmed the
+  replacement of `CURRENT`. A false result can also mean the rename reported
+  an error and the engine could not read back `CURRENT` to check the outcome.
 - **Metadata:** `checkpoint_with(blob)` stores up to 16 MiB atomically with the
-  checkpoint; `Engine::metadata()` returns the latest committed blob across
-  reopens. Plain `checkpoint()` carries the previous metadata forward.
+  checkpoint; `Engine::metadata()` returns the last blob recovered or
+  confirmed by this engine. Plain `checkpoint()` carries forward the metadata of the checkpoint
+  `CURRENT` names, so after an error whose commit could not be confirmed it
+  keeps the newer blob, and `Engine::metadata()` catches up at that commit.
 - **Recovery:** `Engine::open(dir, options)` creates `dir` if needed, acquires
   exclusive advisory `dir/LOCK`, and recovers the generation named by `CURRENT`
   (or starts empty if no `CURRENT` exists). It never falls back to an older
   generation. Recovery verifies lengths, checksums, frames, dictionaries,
   records, Bloom filter membership, sequence bounds and cross-run consistency
-  before returning; any failure returns `ErrorKind::Corruption` without
-  starting workers.
+  before starting workers. Invalid data gives `ErrorKind::Corruption`.
+  File access and thread startup failures give `ErrorKind::Io`.
+  Table records return to memtables that flush in the background after opening.
 
 ```text
 dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
-  runs/<32 hex digits>         immutable run image + Bloom words + CRC-32
-  ckpt-<20 digits>/MANIFEST    keyspaces, runs by keyspace/level, metadata
+  runs/<32 hex digits>         immutable run image + filters + CRC-32
+  tables/<32 hex digits>       unflushed memtable records + CRC-32
+  dicts/<16 hex digits>        immutable trained dictionary + CRC-32
+  ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, runs by level, metadata
 ```
 
-All three files use **format version 1**; an incompatible manifest fails with
+The accepted [format versions](../ARCHITECTURE.md#checkpoints) are explicit;
+an incompatible manifest fails with
 `"unsupported manifest version N"`. See
 [Versioning and compatibility](releases.md#versioning-and-compatibility).
 Durability requires a local POSIX filesystem with working file/directory
@@ -303,7 +493,7 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | Kind | Cause | Typical response |
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
-| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded; conflicting session `PartitionKey` | reject or fix the input |
+| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded | reject or fix the input |
 | `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
@@ -311,13 +501,13 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
 | `Corruption` | stored data failed integrity checks or conflicting copies exist | restore from backup |
 | `Stopped` | engine was closed | stop using the handle |
-| `Background` | a background worker panicked (reported by `close`) | report a bug |
+| `Background` | a background worker panicked (reported by `close`), or a write-queue applier panicked (reported to the other writers in its group) | report a bug |
 
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panicking background worker stops cleanly; the engine falls back to
 synchronous work where needed and `Engine::close` returns `ErrorKind::Background`.
-If a writer waiting at the level-0 stop then compacts level 0 itself and that
-fails, the write returns the compaction's error: `Corruption` for damaged or
+If a writer waiting at the level-0 stop or at `memory_limit` then compacts
+itself and that fails, the write returns the compaction's error: `Corruption` for damaged or
 conflicting inputs, `MemoryLimit` for a range over the compaction's output
 allowance. The write used no sequence number.
 

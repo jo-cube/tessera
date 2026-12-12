@@ -23,6 +23,8 @@ pub(crate) enum CheckpointError {
         /// sync failed) and both were kept.
         committed: Option<Box<CheckpointReport>>,
     },
+    /// The committed checkpoint the new one would follow could not be read.
+    Previous(OpenError),
 }
 
 impl fmt::Display for CheckpointError {
@@ -46,6 +48,7 @@ impl fmt::Display for CheckpointError {
                     ""
                 }
             ),
+            Self::Previous(error) => write!(f, "checkpoint failed: {error}"),
         }
     }
 }
@@ -80,6 +83,8 @@ pub(crate) enum Damage {
     Checksum,
     /// A persisted Bloom filter failed its independent checksum.
     FilterChecksum,
+    /// An immutable trained dictionary has invalid framing, identity or tables.
+    Dictionary,
     /// The manifest is for another generation than `CURRENT` names.
     #[non_exhaustive]
     Generation {
@@ -119,6 +124,9 @@ pub(crate) enum Damage {
         /// The ceiling.
         ceiling: u64,
     },
+    /// A table file's header, record framing or sequence numbers disagree
+    /// with its format or its manifest entry.
+    Table,
     /// The runs hold a different number of records than the manifest says.
     #[non_exhaustive]
     Records {
@@ -145,6 +153,7 @@ impl fmt::Display for Damage {
             }
             Self::Checksum => f.write_str("checksum mismatch"),
             Self::FilterChecksum => f.write_str("key filter checksum mismatch"),
+            Self::Dictionary => f.write_str("invalid trained dictionary file"),
             Self::Generation { expected, found } => write!(
                 f,
                 "the manifest is of generation {found}, CURRENT names {expected}"
@@ -166,6 +175,7 @@ impl fmt::Display for Damage {
                 f,
                 "sequence number {seq} is above the checkpoint's ceiling {ceiling}"
             ),
+            Self::Table => f.write_str("invalid table file"),
             Self::Records { expected, found } => write!(
                 f,
                 "the runs hold {found} records where the manifest says {expected}"

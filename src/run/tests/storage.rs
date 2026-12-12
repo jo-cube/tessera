@@ -5,6 +5,7 @@ use super::*;
 use crate::block::BlockBuilder;
 use crate::run::RunBuilder;
 use crate::run::dictionary::SEGMENT_RAW_LEN;
+use crate::test_support::{Rng, edge_keys};
 
 #[test]
 fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
@@ -35,12 +36,15 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
             built.view().index_len() + built.backing.restart_heads.len() * 8
         );
         let raw = RunView::open(&bytes).unwrap();
+        let separators: Vec<_> = (0..raw.block_count())
+            .map(|i| raw.last_key(i).unwrap().to_vec())
+            .collect();
         for target in keys.iter().cloned().chain(keys.iter().map(|key| {
             let mut absent = key.clone();
             absent.push(0);
             absent
         })) {
-            let at = keys.partition_point(|key| key < &target);
+            let at = separators.partition_point(|key| key < &target);
             let expected = (at < keys.len()).then_some(at);
             assert_eq!(raw.locate(&target).unwrap(), expected);
             for run in [&built, &recovered] {
@@ -101,10 +105,6 @@ fn parts(run: &Run<Vec<u8>>) -> &Segmented {
 fn multiple_allocations_preserve_serialization_and_all_read_paths() {
     for codec in [Codec::None, Codec::Zstd] {
         let run = build(codec);
-        assert_eq!(
-            run.view().segments.len(),
-            if codec == Codec::Zstd { 1 } else { 0 }
-        );
         if codec == Codec::Zstd {
             assert_eq!(parts(&run).allocations.len(), 1);
         } else {
@@ -138,7 +138,7 @@ fn multiple_allocations_preserve_serialization_and_all_read_paths() {
 }
 #[test]
 fn a_segment_exactly_at_the_raw_boundary_ends_before_the_next_record() {
-    let value = vec![7; SEGMENT_RAW_LEN - 16];
+    let value = vec![7; SEGMENT_RAW_LEN - 29];
     let mut block = BlockBuilder::new();
     block.add(b"a", 1, Value::Bytes(&value)).unwrap();
     assert_eq!(block.encoded_len(), SEGMENT_RAW_LEN);
@@ -203,7 +203,7 @@ fn damage_in_one_segment_leaves_other_segments_readable() {
 }
 
 #[test]
-fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames() {
+fn every_frame_stays_in_one_allocation_including_oversized_frames() {
     use crate::chunk::{CHUNK_BYTES, ChunkPool};
     for codec in [Codec::None, Codec::Zstd] {
         let pool = ChunkPool::new(4 * CHUNK_BYTES);
@@ -237,9 +237,6 @@ fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames
                 .map_or(view.frames.len(), |&e| frame_offset(e));
             assert!(contains(view.frames.get(start..end).unwrap()));
         }
-        for segment in 0..view.segments.len() {
-            assert!(contains(view.dictionary((segment + 1) as u32).unwrap()));
-        }
         if codec == Codec::None {
             assert!(
                 storage
@@ -257,120 +254,150 @@ fn every_frame_and_dictionary_stays_in_one_allocation_including_oversized_frames
             Value::Bytes(&big)
         );
         let bytes = run.as_bytes().into_owned();
-        assert_eq!(
-            storage.frames_len + storage.dictionaries_len + storage.tail.len(),
-            bytes.len()
-        );
+        assert_eq!(storage.frames_len + storage.tail.len(), bytes.len());
         let (restored, _) = Run::recover_in(bytes.clone(), &pool).unwrap();
         assert_eq!(restored.as_bytes(), bytes);
     }
 }
 
-#[test]
-fn bounded_views_cover_empty_single_binary_and_maximum_key_edges() {
-    let max = vec![255; crate::block::MAX_KEY_LEN];
-    let keys = [
-        vec![],
-        vec![0],
-        vec![0, 0],
-        vec![0, 255],
-        vec![1],
-        vec![255],
-        max.clone(),
-    ];
-    for codec in [Codec::None, Codec::Zstd] {
-        let mut builder = RunBuilder::with_raw_block_target(codec, 32);
+/// One record of [`bounded_views`]'s model: key, sequence and value, or
+/// `None` for a tombstone.
+type Version = (Vec<u8>, u64, Option<Vec<u8>>);
+
+fn versions_of(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Version> {
+    let mut cursor = run.cursor(ws);
+    let mut out = Vec::new();
+    while let Some(record) = cursor.next_record().unwrap() {
+        let value = match record.value {
+            Value::Bytes(bytes) => Some(bytes.to_vec()),
+            Value::Tombstone => None,
+        };
+        out.push((record.key.to_vec(), record.seq, value));
+    }
+    out
+}
+
+/// A bound near `keys`, or none.
+fn near(rng: &mut Rng, keys: &[Vec<u8>]) -> Option<Vec<u8>> {
+    (rng.below(8) != 0).then(|| crate::test_support::near(rng, keys))
+}
+
+/// Builds runs over keys of every shape and takes bounded views of them,
+/// and of views, at random bounds. Each view holds exactly the records of
+/// its source within its bounds, starts and ends at real keys, and shares
+/// the run's bytes; restoring its range on the whole run, as recovery does,
+/// gives a run that reads exactly like the view.
+fn bounded_views(seed: u64, cases: usize) {
+    let mut rng = Rng(seed);
+    let mut ws = ReadWorkspace::new();
+    for case in 0..cases {
+        let max_len = if case % 8 == 0 {
+            crate::block::MAX_KEY_LEN
+        } else {
+            96
+        };
+        let count = 2 + rng.below(160);
+        let keys = edge_keys(&mut rng, count, max_len);
+        let target = [32, 96, 512, 4096][rng.below(4)];
+        let codec = [Codec::None, Codec::Zstd][rng.below(2)];
+        let mut builder = RunBuilder::with_raw_block_target(codec, target);
+        let mut all = Vec::new();
         for key in &keys {
-            for seq in (1..=3).rev() {
-                builder.add(key, seq, Value::Bytes(b"v")).unwrap();
+            for seq in (1..=1 + rng.below(3) as u64).rev() {
+                let value = match rng.below(16) {
+                    0 => None,
+                    1 => Some(vec![seq as u8; 2 * target + rng.below(4 * target)]),
+                    _ => Some(vec![seq as u8; rng.below(12)]),
+                };
+                let stored = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
+                builder.add(key, seq, stored).unwrap();
+                all.push((key.clone(), seq, value));
             }
         }
         let run = builder.finish();
-        let mut ws = ReadWorkspace::new();
-        assert!(
-            run.bounded(Some(b"x"), Some(b"x"), &mut ws)
+        assert_eq!(versions_of(&run, &mut ws), all);
+        let mut views = vec![(run.clone(), all)];
+        for _ in 0..16 {
+            let (source, records) = views[rng.below(views.len())].clone();
+            let (lo, hi) = (near(&mut rng, &keys), near(&mut rng, &keys));
+            let within = |key: &[u8]| {
+                lo.as_deref().is_none_or(|lo| key >= lo) && hi.as_deref().is_none_or(|hi| key < hi)
+            };
+            let expected: Vec<Version> = records.into_iter().filter(|r| within(&r.0)).collect();
+            let context = format!("case {case} {codec:?} {target} {lo:?}..{hi:?}");
+            let Some(view) = source
+                .bounded(lo.as_deref(), hi.as_deref(), &mut ws)
                 .unwrap()
-                .is_none()
-        );
-        assert!(
-            run.bounded(Some(&max), Some(&max), &mut ws)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            run.bounded(Some(&[255, 255]), Some(&[255, 255, 0]), &mut ws)
-                .unwrap()
-                .is_none()
-        );
-        for (lo, hi) in [
-            (None, None),
-            (Some(&[][..]), Some(&[0][..])),
-            (Some(&[0][..]), Some(&[0, 0][..])),
-            (Some(&[0, 1][..]), Some(&[1][..])),
-            (Some(max.as_slice()), None),
-        ] {
-            let bounded = run.bounded(lo, hi, &mut ws).unwrap().unwrap();
-            assert!(Arc::ptr_eq(&run.backing, &bounded.backing));
-            assert_eq!(run.as_bytes(), bounded.as_bytes());
-            let expected: Vec<_> = keys
-                .iter()
-                .filter(|k| {
-                    lo.is_none_or(|lo| k.as_slice() >= lo) && hi.is_none_or(|hi| k.as_slice() < hi)
-                })
-                .collect();
-            assert_eq!(bounded.key_range().unwrap().min, expected[0]);
-            assert_eq!(bounded.key_range().unwrap().max, *expected.last().unwrap());
-            {
-                let mut cursor = bounded.cursor(&mut ws);
-                for key in &expected {
-                    for seq in (1..=3).rev() {
-                        let got = cursor.next_record().unwrap().unwrap();
-                        assert_eq!(got.key, key.as_slice());
-                        assert_eq!(got.seq, seq);
-                    }
-                }
-                assert!(cursor.next_record().unwrap().is_none());
-                cursor.seek(&[]).unwrap();
-                assert_eq!(
-                    cursor.next_record().unwrap().unwrap().key,
-                    expected[0].as_slice()
-                );
-                cursor.seek_prefix(&[0]).unwrap();
-                let mut prefixed = expected
-                    .iter()
-                    .filter(|k| k.starts_with(&[0]))
-                    .flat_map(|k| std::iter::repeat_n(k.as_slice(), 3));
-                while let Some(record) = cursor.next_record().unwrap() {
-                    assert_eq!(record.key, prefixed.next().unwrap());
-                }
-                assert!(prefixed.next().is_none());
-            }
+            else {
+                assert!(expected.is_empty(), "{context}");
+                continue;
+            };
+            assert!(Arc::ptr_eq(&run.backing, &view.backing));
+            assert_eq!(versions_of(&view, &mut ws), expected, "{context}");
+            let range = view.key_range().unwrap();
+            let (min, max) = (range.min.to_vec(), range.max.to_vec());
+            assert_eq!(min, expected[0].0, "{context}");
+            assert_eq!(max, expected.last().unwrap().0, "{context}");
+            let mut restored = run.clone();
+            restored.restore_slice(min.clone(), max.clone()).unwrap();
+            assert_eq!(versions_of(&restored, &mut ws), expected, "{context}");
             for key in &keys {
-                let want = expected.contains(&key);
-                assert_eq!(bounded.get(key, &mut ws).unwrap().is_some(), want);
-                assert_eq!(bounded.view().get(key, &mut ws).unwrap().is_some(), want);
-                assert_eq!(bounded.excludes(key, &mut None), !want);
+                let newest = expected.iter().find(|r| r.0 == *key).map(|r| r.1);
+                for read in [&view, &restored] {
+                    let found = read.get(key, &mut ws).unwrap().map(|v| v.seq);
+                    assert_eq!(found, newest, "{context} {key:?}");
+                    assert_eq!(
+                        read.view().get(key, &mut ws).unwrap().map(|v| v.seq),
+                        newest
+                    );
+                    assert_eq!(read.excludes(key, &mut None), newest.is_none());
+                }
             }
-            let mut seen = 0;
-            bounded
+            let mut answered = 0;
+            let order: Vec<_> = (0..keys.len()).collect();
+            restored
                 .view()
-                .get_many(
-                    &keys,
-                    &(0..keys.len()).collect::<Vec<_>>(),
-                    &mut ws,
-                    |index, version| {
-                        assert_eq!(
-                            version.is_some(),
-                            expected.iter().any(|k| **k == keys[index])
-                        );
-                        seen += 1;
-                    },
-                )
+                .get_many(&keys, &order, &mut ws, |index, version| {
+                    let newest = expected.iter().find(|r| r.0 == keys[index]).map(|r| r.1);
+                    assert_eq!(version.map(|v| v.seq), newest, "{context}");
+                    answered += 1;
+                })
                 .unwrap();
-            assert_eq!(seen, keys.len());
+            assert_eq!(answered, keys.len());
+            {
+                let probe = near(&mut rng, &keys).unwrap_or_default();
+                let mut cursor = view.cursor(&mut ws);
+                cursor.seek(&probe).unwrap();
+                let next = cursor.next_record().unwrap().map(|r| r.key.to_vec());
+                let after = expected.iter().find(|r| r.0 >= probe).map(|r| r.0.clone());
+                assert_eq!(next, after, "{context} seek {probe:?}");
+                cursor.seek_prefix(&probe).unwrap();
+                let mut prefixed = expected.iter().filter(|r| r.0.starts_with(&probe));
+                while let Some(record) = cursor.next_record().unwrap() {
+                    assert_eq!(record.key, prefixed.next().unwrap().0, "{context}");
+                }
+                assert!(prefixed.next().is_none(), "{context}");
+            }
+            views.push((view, expected));
         }
         let mut invalid = run.clone();
-        assert!(invalid.restore_slice(vec![0, 1], vec![1]).is_err());
-        assert!(invalid.restore_slice(vec![1], vec![0]).is_err());
+        let (first, last) = (keys[0].clone(), keys.last().unwrap().clone());
+        assert!(invalid.restore_slice(last.clone(), first.clone()).is_err() || first == last);
+        let mut absent = first.clone();
+        absent.push(0);
+        if keys.binary_search(&absent).is_err() {
+            assert!(invalid.restore_slice(absent, last).is_err());
+        }
     }
+}
+
+#[test]
+fn bounded_views_restore_to_runs_that_read_like_the_view() {
+    bounded_views(0x7669_6577, 24);
+}
+
+#[test]
+#[ignore = "long bounded view campaign"]
+fn long_bounded_views_restore_to_runs_that_read_like_the_view() {
+    bounded_views(crate::test_support::campaign_seed(0x7669_6577), 600);
 }

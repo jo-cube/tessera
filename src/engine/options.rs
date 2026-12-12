@@ -15,26 +15,29 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// The writer admission budget in bytes, at least 2 MiB; `None` (the
-    /// default) is unlimited. See [Memory](crate#memory).
+    /// Writer admission budget in bytes, at least 2 MiB. `None`
+    /// (the default) is unlimited. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
-    /// Bytes one memtable is charged before it is flushed into runs
-    /// (default 64 MiB). A record is charged its key, its value and 80 bytes,
-    /// so this also bounds the largest record.
+    /// Combined charge across partitions that triggers memtable rotation
+    /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
+    /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     pub memtable_size: usize,
     /// The size ratio between adjacent levels, at least 2 (default 10).
     pub level_ratio: usize,
-    /// Threads building one compaction in parallel, at least 1 (default half
-    /// the CPUs, from 1 to 4). Checkpoint recovery uses the greater of this
-    /// value and the CPU count capped at 4, or one thread when
-    /// [`Self::memory_limit`] is set.
+    /// Builder threads, started with the engine, building flush slices,
+    /// compaction pieces and dictionary training attempts in parallel, at
+    /// least 1 (default half the CPUs, at least 1); see `docs/options.md`.
+    /// Checkpoint recovery uses the greater of this value and the CPU count
+    /// capped at 4, or one thread when [`Self::memory_limit`] is set.
     pub background_threads: usize,
     /// How new runs store their blocks (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
-    /// byte to 64 KiB (default 1 KiB). Smaller blocks decode less per point
-    /// read and compress worse. [`Compression::Uncompressed`] ignores it and
-    /// stores 16 KiB raw blocks.
+    /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
+    /// read and compress worse. The raw cap is 64 times the target.
+    /// A record exceeding the cap occupies a block of its own.
+    /// [`Compression::Uncompressed`] ignores the target and uses
+    /// 16 KiB raw blocks.
     pub block_size: usize,
     /// Bytes of decoded latest values kept for point reads that miss the
     /// memtables (default 0: no cache). A cached value is used only until its
@@ -43,8 +46,21 @@ pub struct Options {
     /// bytes toward [`Self::memory_limit`], which caps the cache at a
     /// sixteenth of the limit; writers waiting for memory evict
     /// entries first. Worth it when readers' hot keys are not the ones being
-    /// written; see the [guide](crate#record-cache).
+    /// written; see the [guide](crate#caches).
     pub record_cache_size: usize,
+    /// Bytes of decoded blocks shared by every reader thread (default 0: no
+    /// cache). A point read that misses its thread's last decoded blocks
+    /// looks here before decompressing; a block enters on its second request.
+    /// Entries hold raw blocks (see [`Self::block_size`]) and are
+    /// charged toward [`Self::memory_limit`], which caps this cache at a
+    /// sixteenth of the limit, separately from the record cache; writers
+    /// waiting for memory evict entries first. Worth it when threads read
+    /// keys stored near each other; see the [guide](crate#caches).
+    pub block_cache_size: usize,
+    /// Which bytes of a key pick its memtable partition, in every keyspace
+    /// (default [`PartitionKey::WholeKey`]). See [`PartitionKey`] for
+    /// routing rules and `docs/guide.md` for workload guidance.
+    pub partition_key: PartitionKey,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -67,10 +83,12 @@ impl Default for Options {
             memtable_size: 64 << 20,
             level_ratio: 10,
             background_threads: std::thread::available_parallelism()
-                .map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
+                .map_or(1, |cpus| (cpus.get() / 2).max(1)),
             compression: Compression::default(),
             block_size: TARGET_BLOCK_COMPRESSED,
             record_cache_size: 0,
+            block_cache_size: 0,
+            partition_key: PartitionKey::WholeKey,
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]
@@ -89,11 +107,25 @@ impl Default for Options {
 
 /// Upper bound on automatic memtable partitions.
 const MAX_PARTITIONS: usize = 32;
-/// Minimum memory budget per automatic partition.
-const BYTES_PER_PARTITION: usize = 4 << 20;
+/// `memtable_size` per partition: each active partition may hold a partly
+/// filled 1 MiB chunk, so chunk slack stays within half the memtable.
+const MEMTABLE_BYTES_PER_PARTITION: usize = 2 * crate::chunk::CHUNK_BYTES;
+/// `memory_limit` per partition: chunk slack stays within an eighth of it.
+const LIMIT_BYTES_PER_PARTITION: usize = 8 * crate::chunk::CHUNK_BYTES;
 
-/// The largest share of `memory_limit` the record cache takes.
-const RECORD_CACHE_SHARE: usize = 16;
+/// One partition per CPU, up to [`MAX_PARTITIONS`], and no more than the
+/// memtable and the memory limit each leave room for; at least one.
+fn partitions_for(cpus: usize, memtable_size: usize, memory_limit: Option<usize>) -> usize {
+    let limit = memory_limit.map_or(MAX_PARTITIONS, |l| l / LIMIT_BYTES_PER_PARTITION);
+    cpus.clamp(1, MAX_PARTITIONS)
+        .min(memtable_size / MEMTABLE_BYTES_PER_PARTITION)
+        .min(limit)
+        .max(1)
+}
+
+/// The largest share of `memory_limit` the record cache, and separately the
+/// block cache, takes.
+const CACHE_SHARE: usize = 16;
 
 /// The least `memory_limit`. The active memtable takes memory in 1 MiB pool
 /// chunks, each counted in full when taken, so a smaller limit leaves no
@@ -113,19 +145,22 @@ impl Options {
         {
             return count.max(1);
         }
-        let mut count = std::thread::available_parallelism()
-            .map_or(1, |cpus| cpus.get().clamp(1, MAX_PARTITIONS));
-        if let Some(limit) = self.memory_limit {
-            count = count.min((limit / BYTES_PER_PARTITION).max(1));
-        }
-        count
+        let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+        partitions_for(cpus, self.memtable_size, self.memory_limit)
     }
     /// The record cache's capacity, or `None` for no cache.
     pub(super) fn record_cache_bytes(&self) -> Option<usize> {
-        let cap = self
-            .memory_limit
-            .map_or(usize::MAX, |l| l / RECORD_CACHE_SHARE);
-        Some(self.record_cache_size.min(cap)).filter(|&bytes| bytes > 0)
+        self.cache_bytes(self.record_cache_size)
+    }
+
+    /// The block cache's capacity, or `None` for no cache.
+    pub(super) fn block_cache_bytes(&self) -> Option<usize> {
+        self.cache_bytes(self.block_cache_size)
+    }
+
+    fn cache_bytes(&self, size: usize) -> Option<usize> {
+        let cap = self.memory_limit.map_or(usize::MAX, |l| l / CACHE_SHARE);
+        Some(size.min(cap)).filter(|&bytes| bytes > 0)
     }
 
     /// The one check of these options, made before an engine starts a
@@ -165,12 +200,19 @@ impl Options {
             "Options::block_size",
             self.block_size as u64,
             1,
-            RAW_BLOCK_CAP as u64,
-            "compressed targets are from 1 byte to the 64 KiB raw cap",
+            MAX_BLOCK_SIZE as u64,
+            "stored targets are from 1 byte to 4 KiB, bounding the raw cap at 256 KiB",
         )?;
         ConfigError::check(
             "Options::record_cache_size",
             self.record_cache_size as u64,
+            0,
+            (usize::MAX / 2) as u64,
+            "the cache's charges must not overflow the memory usage",
+        )?;
+        ConfigError::check(
+            "Options::block_cache_size",
+            self.block_cache_size as u64,
             0,
             (usize::MAX / 2) as u64,
             "the cache's charges must not overflow the memory usage",
@@ -242,10 +284,11 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// How new runs store their blocks. Zstandard uses a 16 KiB raw-content
-/// dictionary per roughly 4 MiB segment, with independently decoded blocks
-/// sized to [`Options::block_size`]. Every decode loads the dictionary by
-/// reference into the reader's context.
+/// How new runs store their blocks. Zstandard trains a shared dictionary per
+/// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
+/// enough data accumulates, with independently decoded blocks sized to
+/// [`Options::block_size`]. Every decode borrows the run's shared prepared
+/// decompression tables without copying them into the reader's context.
 ///
 /// Every block records how it is stored, so an engine reads runs built with
 /// any setting. A change applies to newly encoded blocks: blocks that
@@ -253,12 +296,13 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
-    /// Zstandard level 1, with segment dictionaries and adaptive blocks.
+    /// Zstandard level 3, with per-keyspace trained dictionaries and adaptive
+    /// blocks.
     #[default]
     Zstd,
     /// Raw 16 KiB blocks, read in place.
     Uncompressed,
-    /// Zstandard level 1 with literals stored uncompressed: faster gets,
+    /// Zstandard level 3 with literals stored uncompressed: faster gets,
     /// larger runs. Weakly compressible data comes out larger than with
     /// [`Uncompressed`](Self::Uncompressed), the better choice there.
     ZstdFastDecode,
@@ -272,6 +316,43 @@ impl Compression {
                 codec: Codec::Zstd,
                 raw_literals: true,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn partitions_follow_cpus_memtable_and_limit() {
+        // CPUs alone, capped.
+        assert_eq!(partitions_for(0, 64 * MIB, None), 1);
+        assert_eq!(partitions_for(1, 64 * MIB, None), 1);
+        assert_eq!(partitions_for(6, 64 * MIB, None), 6);
+        assert_eq!(partitions_for(96, 64 * MIB, None), 32);
+        // One per 2 MiB of memtable, at least one.
+        assert_eq!(partitions_for(32, 16 * MIB, None), 8);
+        assert_eq!(partitions_for(32, 4 * MIB, None), 2);
+        assert_eq!(partitions_for(32, 2 * MIB, None), 1);
+        assert_eq!(partitions_for(32, 4 << 10, None), 1);
+        // One per 8 MiB of limit, stepping by one, at least one.
+        assert_eq!(partitions_for(32, 64 * MIB, Some(2 * MIB)), 1);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(16 * MIB)), 2);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(24 * MIB)), 3);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(128 * MIB)), 16);
+        assert_eq!(partitions_for(32, 64 * MIB, Some(1 << 40)), 32);
+        // Background threads play no part.
+        let options = Options {
+            background_threads: 1,
+            memtable_size: 64 * MIB,
+            ..Options::default()
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if std::env::var_os("TESSERA_TEST_PARTITIONS").is_none() {
+            assert_eq!(options.partition_count(), cpus.clamp(1, 32));
         }
     }
 }

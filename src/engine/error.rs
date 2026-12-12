@@ -36,7 +36,7 @@ pub enum ErrorKind {
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A background worker panicked.
+    /// A background worker or write-queue applier panicked.
     Background,
 }
 
@@ -112,10 +112,10 @@ impl Error {
         self.inner.path.as_deref()
     }
 
-    /// For a failed checkpoint, whether it was committed all the same:
-    /// `CURRENT` was replaced before a later directory sync failed, so the
-    /// new checkpoint is the one a later [`Engine::open`](crate::Engine::open)
-    /// recovers if the rename reached the disk, and both generations are kept.
+    /// Whether the engine confirmed that a failed checkpoint replaced
+    /// `CURRENT`. A later directory sync can still fail, leaving durability
+    /// uncertain. If the rename reports an error and `CURRENT` cannot be read
+    /// back, this returns `false` even though the rename may have succeeded.
     pub fn checkpoint_committed(&self) -> bool {
         self.inner.committed
     }
@@ -187,7 +187,7 @@ impl From<UpdateError> for Error {
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
             UpdateError::Keyspaces => ErrorKind::InvalidInput,
             UpdateError::Stopped => ErrorKind::Stopped,
-            UpdateError::LeaderPanicked => ErrorKind::Background,
+            UpdateError::ApplierPanicked => ErrorKind::Background,
         };
         Self::new(kind, error.to_string())
     }
@@ -246,6 +246,7 @@ impl From<CheckpointError> for Error {
                 error.inner.committed = committed.is_some();
                 error
             }
+            CheckpointError::Previous(error) => Self::from(error),
         }
     }
 }

@@ -282,7 +282,12 @@ fn a_flush_splits_output_at_the_configured_run_length() {
 
 #[test]
 fn a_report_describes_what_was_published() {
-    let engine = engine();
+    // One partition: both keys in one table.
+    let engine = Engine::in_memory(Options {
+        partitions: Some(1),
+        ..manual()
+    })
+    .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
     engine.ks().delete(b"b").unwrap();
     let report = engine.flush().unwrap();
@@ -746,15 +751,27 @@ fn assert_engine_matches(engine: &Engine, model: &Model, pool: &[Vec<u8>], prefi
 /// the single latest-update map: a flush never changes what is visible.
 #[test]
 fn randomized_operations_match_an_independent_model_across_flushes() {
-    const SEEDS: u64 = 40;
+    engine_model(10, false);
+}
+
+#[test]
+#[ignore = "long engine model campaign"]
+fn long_randomized_operations_match_an_independent_model_across_flushes() {
+    engine_model(40, true);
+}
+
+/// Runs `seeds` seeds of the engine model. Each kind of operation counted
+/// must happen, and with `counted`, as often as in forty seeds.
+fn engine_model(seeds: u64, counted: bool) {
     const OPERATIONS: usize = 300;
+    let least = |in_forty_seeds: usize| if counted { in_forty_seeds } else { 0 };
 
     let pool = key_pool();
     let long_key = vec![b'x'; MAX_KEY_LEN + 1];
     let (mut rejected, mut flushes) = (0, 0);
     let mut automatic = 0;
 
-    for seed in 0..SEEDS {
+    for seed in 0..seeds {
         let mut rng = Rng(seed);
         let budget = [1_500, 6_000, 40_000][rng.below(3)];
         let engine = Engine::in_memory(Options {
@@ -769,10 +786,12 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
             background_compaction: None,
 
             compression: [Compression::Zstd, Compression::Uncompressed][rng.below(2)],
-            block_size: [64, 2 << 10, 16 << 10][rng.below(3)],
+            block_size: [64, 1 << 10, 4 << 10][rng.below(3)],
             record_cache_size: [0, 4 << 10, 1 << 20][rng.below(3)],
             memory_limit: None,
             partitions: None,
+            partition_key: crate::PartitionKey::WholeKey,
+            block_cache_size: [0, 64 << 10, 1 << 20][rng.below(3)],
         })
         .unwrap();
         let mut model = Model::new();
@@ -826,9 +845,9 @@ fn randomized_operations_match_an_independent_model_across_flushes() {
         }
     }
 
-    assert!(flushes > 100, "{flushes}");
-    assert!(rejected > 20, "{rejected}");
-    assert!(automatic > 50, "{automatic}");
+    assert!(flushes > least(100), "{flushes}");
+    assert!(rejected > least(20), "{rejected}");
+    assert!(automatic > least(50), "{automatic}");
 }
 
 // Configuration.
@@ -898,7 +917,7 @@ fn the_smallest_budget_admits_the_smallest_record() {
 /// whatever the length.
 #[test]
 fn adaptive_compression_accepts_every_compressed_target() {
-    for block_size in [1, 4 << 10, 16 << 10, 64 << 10] {
+    for block_size in [1, 512, 1 << 10, 4 << 10] {
         let engine = Engine::in_memory(Options {
             compression: Compression::Zstd,
             block_size,

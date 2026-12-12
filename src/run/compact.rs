@@ -2,7 +2,7 @@
 //! before publication, and tombstones survive while unselected runs may hold
 //! older values. Disjoint output ranges share a bounded workspace allowance.
 //! A merge into the bottom level copies settled input blocks that no other
-//! input touches into the output without decoding them.
+//! input touches into the output, decoding only to recover exact block bounds.
 
 use super::OutputBudget;
 use crate::block::{Record, Value};
@@ -10,14 +10,18 @@ use crate::chunk::ChunkPool;
 use std::sync::Arc;
 
 use super::codec::CDICT_ALLOWANCE;
-use super::dictionary::SEGMENT_RAW_LEN;
-use super::filter::{self as key_filter, KeyFilter};
+use super::filter::{self as key_filter, KeyFilter, PartitionChanges};
 use super::frame::Frame;
 use super::merge::Step;
 use super::{
     Codec, CorruptRun, Encoding, MAX_TARGET_RUN_LEN, MergeCursor, MergeWorkspace,
     RECORD_INPUT_OVERHEAD, ReadError, Run, RunBuilder, RunView,
 };
+
+/// Bytes an output builder may hold for partition-key hashes even where the
+/// workspace leaves no room for filter scratch: 8,192 partition keys per run,
+/// beyond the admitted workspace by at most this much per builder.
+const PARTITION_HASH_FLOOR: usize = 64 << 10;
 
 const BUILDABLE: &str = "merged records are ordered, within the limits, and fit in one run";
 
@@ -42,9 +46,8 @@ pub struct CompactLimits {
     /// Copy settled blocks forward: with `zero_seq`, an output without a
     /// key filter and no cuts beside the target length, a block whose
     /// records all have sequence 0 and a value, and whose key range holds no
-    /// other input's record, is copied into the output undecoded. An input
-    /// segment where at least half the blocks are expected to be copied
-    /// gives the output a segment that inherits its dictionary.
+    /// other input's record, is copied into the output with its compressed bytes unchanged. An input
+    /// frame must use the output run's captured immutable dictionary ID.
     pub copy_forward: bool,
 }
 
@@ -175,47 +178,49 @@ impl<'f> Eraser<'f> {
 pub const CONTEXT_ALLOWANCE: usize = 2 << 20;
 
 /// Upper estimate beside the output: a block and context per input, plus
-/// segment and block buffers, a compression context and one prepared segment
-/// dictionary for the builder.
+/// raw buffers, a compression context and independent probe scratch.
 /// Reads the largest block lengths recorded for built and validated runs, and
 /// otherwise checks frame headers without decoding. Existing retained
 /// workspace capacity is excluded.
-pub fn workspace_bytes(inputs: &[RunView<'_>]) -> Result<usize, CorruptRun> {
+#[cfg(test)]
+pub fn workspace_bytes(inputs: &[RunView<'_>], block_size: usize) -> Result<usize, CorruptRun> {
+    workspace_bytes_for(inputs, block_size)
+}
+
+fn workspace_bytes_for(inputs: &[RunView<'_>], block_size: usize) -> Result<usize, CorruptRun> {
     let blocks = inputs
         .iter()
         .map(|input| input.largest_block_len())
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(workspace_estimate(blocks))
+    Ok(workspace_estimate_for(blocks, block_size))
 }
 
-/// [`workspace_bytes`] from each input's largest decoded block length, which
-/// the engine keeps for every published run so that it can size a job
-/// before reading any of it.
+/// [`workspace_bytes`] from each input's largest decoded block length, using
+/// the default stored block target.
+#[cfg(test)]
 pub fn workspace_estimate(largest_blocks: impl IntoIterator<Item = usize>) -> usize {
-    workspace_for_segment(largest_blocks, SEGMENT_RAW_LEN)
+    workspace_estimate_for(largest_blocks, super::TARGET_BLOCK_COMPRESSED)
 }
 
-fn workspace_for_segment(
+/// [`workspace_bytes`] from each input's largest decoded block length and the
+/// configured stored block target `block_size`.
+pub fn workspace_estimate_for(
     largest_blocks: impl IntoIterator<Item = usize>,
-    segment_len: usize,
+    block_size: usize,
 ) -> usize {
-    let mut total = CONTEXT_ALLOWANCE + CDICT_ALLOWANCE;
-    let mut largest = 0;
-    for block in largest_blocks {
-        largest = largest.max(block);
-        total = total.saturating_add(block.saturating_add(1 << 20));
-    }
-    // One segment of raw blocks plus its builder storage; output blocks can
-    // grow to the raw cap even when all input blocks are small. Oversized
-    // records need corresponding buffers as well. Include bounded dictionary
-    // scratch.
+    let raw_cap = super::raw_block_cap(block_size);
+    let total = largest_blocks
+        .into_iter()
+        .fold(CONTEXT_ALLOWANCE + CDICT_ALLOWANCE, |total, block| {
+            total.saturating_add(block.saturating_add(1 << 20))
+        });
+    // Streaming single-block builder: open block, sealed/re-cut scratch and
+    // frame buffer sized from the configured raw cap, plus open-block
+    // metadata entries. A block holding one record longer than the raw cap
+    // is charged by its builder while it holds it.
     total
-        // Buffered raw blocks (up to 2x growth) and their block list (at most
-        // 8 bytes per block of at least 12 bytes, with 2x growth), with
-        // room to spare, plus the open block builder, probe and frame scratch.
-        .saturating_add(largest.max(segment_len).saturating_mul(6))
-        .saturating_add(largest.max(super::RAW_BLOCK_CAP).saturating_mul(4))
-        .saturating_add(super::dictionary::DICTIONARY_LEN + super::dictionary::SAMPLE_LEN)
+        .saturating_add(raw_cap.saturating_mul(6))
+        .saturating_add(crate::block::BlockBuilder::metadata_allowance(raw_cap))
 }
 
 /// Where a compaction's output runs end, beside the target length.
@@ -225,6 +230,7 @@ fn workspace_for_segment(
 /// is never written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputCuts {
+    pub(crate) dictionaries: Option<Arc<super::dictionary::DictionaryContext>>,
     /// Keys, ascending, at which a new output run starts: the first record
     /// whose key is at least a cut starts a new run unless the run being
     /// built is empty.
@@ -240,8 +246,15 @@ pub struct OutputCuts {
     /// Write one run whatever its length: for merging two small runs into
     /// one, which must lower the run count to be worth doing.
     pub single: bool,
-    /// The destination is the bottom level at selection time.
+    /// The destination is the bottom level at selection time: output runs
+    /// get no key filter.
     pub omit_filter: bool,
+    /// The rule output runs build their partition filters by, at every
+    /// level.
+    pub(crate) partition_key: crate::PartitionKey,
+    /// Inputs whose consumed logical bytes are returned as publication work.
+    /// Empty when the caller needs no input progress count.
+    pub(crate) progress_inputs: Vec<bool>,
 }
 
 /// What a compaction read and wrote.
@@ -249,6 +262,9 @@ pub struct OutputCuts {
 pub struct CompactStats {
     /// Physical records read, counting every copy.
     pub records_read: usize,
+    /// Logical input bytes consumed from the inputs selected for progress,
+    /// including older versions and identical copies dropped by the merge.
+    pub(crate) source_input_bytes: usize,
     /// Records written to the output.
     pub records_written: usize,
     /// Older versions of a key dropped because a newer one was read.
@@ -288,7 +304,7 @@ pub(crate) struct CopyStats {
     pub(crate) blocks: u64,
     pub(crate) raw: u64,
     pub(crate) stored: u64,
-    /// Input segments judged, and those given an inherited output segment.
+    /// Input run scopes judged, and those compatible with output copying.
     pub(crate) segments: u64,
     pub(crate) inherited: u64,
 }
@@ -380,7 +396,7 @@ pub(crate) fn compact_erasing<'a>(
     )
 }
 
-fn compact_with_in<'a>(
+pub(crate) fn compact_with_in<'a>(
     inputs: &[RunView<'a>],
     mut keep_tombstone: impl FnMut(&[u8]) -> bool,
     limits: CompactLimits,
@@ -399,32 +415,8 @@ fn compact_with_in<'a>(
             floors,
             start: None,
             end: None,
-            segment_len: SEGMENT_RAW_LEN,
-            needed: workspace_bytes(inputs)?,
+            needed: workspace_bytes_for(inputs, limits.target_block_compressed)?,
         },
-    )
-}
-
-/// Builds disjoint key ranges of one selected job with a shared workspace allowance.
-/// Single-output neighbour merges and small jobs retain the serial path.
-#[cfg(test)]
-pub fn compact_parallel<'a>(
-    inputs: &[RunView<'a>],
-    keep_tombstone: impl Fn(&[u8]) -> bool + Sync,
-    limits: CompactLimits,
-    cuts: &OutputCuts,
-    threads: usize,
-    estimated_run_bytes: usize,
-    workspace: &'a mut MergeWorkspace,
-) -> Result<Compacted, ReadError> {
-    compact_parallel_in(
-        inputs,
-        keep_tombstone,
-        limits,
-        cuts,
-        threads,
-        estimated_run_bytes,
-        (workspace, &ChunkPool::new(0), &[]),
     )
 }
 
@@ -432,22 +424,37 @@ pub fn compact_parallel<'a>(
 /// piece ends its last output run early, so a piece covers several.
 const PIECE_RUNS: usize = 2;
 
-/// Builds a job in pieces chosen from its inputs alone, one per
-/// [`PIECE_RUNS`] estimated full runs of input, cut at fixed index keys.
-/// `threads` decides only how many pieces build at once, so the output is
-/// the same for any thread count. Single-output neighbour merges and jobs of
-/// one piece build serially.
-pub(crate) fn compact_parallel_in<'a>(
-    inputs: &[RunView<'a>],
-    keep_tombstone: impl Fn(&[u8]) -> bool + Sync,
+/// Where the pieces of a job built in parallel start, and how many build at
+/// once. The pieces come from the inputs alone, one per [`PIECE_RUNS`]
+/// estimated full runs of input, cut at fixed index keys, so the output is
+/// the same for any number of builders.
+#[derive(Debug)]
+pub(crate) struct PiecePlan {
+    starts: Vec<Vec<u8>>,
+    /// Pieces that may build at once within the workspace allowance.
+    pub(crate) workers: usize,
+    room: usize,
+    needed: usize,
+    metadata: usize,
+    limits: CompactLimits,
+}
+
+impl PiecePlan {
+    pub(crate) fn pieces(&self) -> usize {
+        self.starts.len() + 1
+    }
+}
+
+/// Plans a job's pieces for up to `threads` builders, or `None` for a
+/// single-output neighbour merge or a job of one piece, which builds serially.
+pub(crate) fn plan_pieces(
+    inputs: &[RunView<'_>],
     limits: CompactLimits,
     cuts: &OutputCuts,
     threads: usize,
     estimated_run_bytes: usize,
-    build: (&'a mut MergeWorkspace, &ChunkPool, &[SeqFloor<'_>]),
-) -> Result<Compacted, ReadError> {
-    let (workspace, pool, floors) = build;
-    let needed = workspace_bytes(inputs)?;
+) -> Result<Option<PiecePlan>, ReadError> {
+    let needed = workspace_bytes_for(inputs, limits.target_block_compressed)?;
     let limits = CompactLimits {
         max_workspace_bytes: limits.max_workspace_bytes.max(needed),
         ..limits
@@ -456,39 +463,6 @@ pub(crate) fn compact_parallel_in<'a>(
     // The planner's stored size of a full run in the destination level.
     let estimated_run_bytes = estimated_run_bytes.max(1);
     let pieces = stored / estimated_run_bytes.saturating_mul(PIECE_RUNS);
-    if let Some(compacted) = try_compact_parallel_in(
-        inputs,
-        &keep_tombstone,
-        limits,
-        needed,
-        cuts,
-        (pieces, threads),
-        estimated_run_bytes,
-        (pool, floors),
-    )? {
-        return Ok(compacted);
-    }
-    compact_with_in(
-        inputs,
-        keep_tombstone,
-        limits,
-        cuts,
-        workspace,
-        (pool, floors),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_compact_parallel_in<'a>(
-    inputs: &[RunView<'a>],
-    keep_tombstone: &(impl Fn(&[u8]) -> bool + Sync),
-    limits: CompactLimits,
-    needed: usize,
-    cuts: &OutputCuts,
-    (pieces, threads): (usize, usize),
-    estimated_run_bytes: usize,
-    (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
-) -> Result<Option<Compacted>, ReadError> {
     if pieces <= 1 || cuts.single {
         return Ok(None);
     }
@@ -550,6 +524,8 @@ fn try_compact_parallel_in<'a>(
     if starts.is_empty() {
         return Ok(None);
     }
+    // Charged as the index keys and start slices it was planned from, which
+    // hold more than the owned starts kept.
     let metadata = boundary_bytes
         .capacity()
         .saturating_add(starts.capacity() * size_of::<&[u8]>());
@@ -558,76 +534,68 @@ fn try_compact_parallel_in<'a>(
     }
     // Every builder holds a full segment, as a serial build does; as many
     // run at once as the threads and the workspace allow.
-    let pieces = starts.len() + 1;
     let room = limits.max_workspace_bytes.saturating_sub(metadata);
-    let workers = threads.min(pieces).min(room / needed.max(1)).max(1);
-    let build = |at: usize| {
-        compact_range(
-            inputs,
-            keep_tombstone,
-            CompactLimits {
-                max_workspace_bytes: room / workers,
-                ..limits
-            },
-            cuts,
-            &mut MergeWorkspace::new(),
-            BuildRange {
-                pool,
-                floors,
-                start: at.checked_sub(1).map(|i| starts[i]),
-                end: starts.get(at).copied(),
-                segment_len: SEGMENT_RAW_LEN,
-                needed,
-            },
-        )
-    };
-    let parts = if workers == 1 {
-        (0..pieces).map(build).collect::<Vec<_>>()
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let built = std::sync::Mutex::new((0..pieces).map(|_| None).collect::<Vec<_>>());
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    #[cfg(feature = "diagnostics")]
-                    let bottom = super::copy_audit::bottom_inputs();
-                    scope.spawn(|| {
-                        #[cfg(feature = "diagnostics")]
-                        super::copy_audit::set_bottom_inputs(bottom);
-                        loop {
-                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if at >= pieces {
-                                break;
-                            }
-                            let part = build(at);
-                            built.lock().unwrap()[at] = Some(part);
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            }
-        });
-        let built = built.into_inner().unwrap();
-        built.into_iter().map(|part| part.expect("built")).collect()
-    };
+    let workers = threads
+        .min(starts.len() + 1)
+        .min(room / needed.max(1))
+        .max(1);
+    Ok(Some(PiecePlan {
+        starts: starts.into_iter().map(<[u8]>::to_vec).collect(),
+        workers,
+        room,
+        needed,
+        metadata,
+        limits,
+    }))
+}
+
+/// Builds piece `at` of `plan` with a workspace of its own.
+pub(crate) fn compact_piece(
+    inputs: &[RunView<'_>],
+    keep_tombstone: impl FnMut(&[u8]) -> bool,
+    plan: &PiecePlan,
+    at: usize,
+    cuts: &OutputCuts,
+    (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
+) -> Result<Compacted, ReadError> {
+    compact_range(
+        inputs,
+        keep_tombstone,
+        CompactLimits {
+            max_workspace_bytes: plan.room / plan.workers,
+            ..plan.limits
+        },
+        cuts,
+        &mut MergeWorkspace::new(),
+        BuildRange {
+            pool,
+            floors,
+            start: at.checked_sub(1).map(|i| plan.starts[i].as_slice()),
+            end: plan.starts.get(at).map(Vec::as_slice),
+            needed: plan.needed,
+        },
+    )
+}
+
+/// Joins the pieces of `plan`, built in any order, as one output in key order.
+pub(crate) fn assemble_pieces<E>(
+    plan: &PiecePlan,
+    parts: Vec<Result<Compacted, E>>,
+) -> Result<Compacted, E> {
     let mut out = Compacted {
         runs: Vec::new(),
         output_bytes: 0,
         held_bytes: 0,
         logical_bytes: 0,
-        workspace_bytes: metadata,
+        workspace_bytes: plan.metadata,
         stats: CompactStats::default(),
         copied: CopyStats::default(),
         #[cfg(test)]
-        pieces: starts.iter().map(|key| key.to_vec()).collect(),
+        pieces: plan.starts.clone(),
     };
     for (at, part) in parts.into_iter().enumerate() {
         let part = part?;
-        if at < workers {
+        if at < plan.workers {
             // The most workspace `workers` builders hold at once.
             out.workspace_bytes += part.workspace_bytes;
         }
@@ -636,13 +604,14 @@ fn try_compact_parallel_in<'a>(
         out.held_bytes += part.held_bytes;
         out.logical_bytes += part.logical_bytes;
         out.stats.records_read += part.stats.records_read;
+        out.stats.source_input_bytes += part.stats.source_input_bytes;
         out.stats.records_written += part.stats.records_written;
         out.stats.versions_dropped += part.stats.versions_dropped;
         out.stats.copies_collapsed += part.stats.copies_collapsed;
         out.stats.tombstones_dropped += part.stats.tombstones_dropped;
         out.copied.add(part.copied);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// Approximate serial run boundaries with the same size estimate as planning.
@@ -728,8 +697,7 @@ pub(crate) fn compact_limited_in<'a>(
             floors,
             start: None,
             end: None,
-            segment_len: SEGMENT_RAW_LEN,
-            needed: workspace_bytes(inputs)?,
+            needed: workspace_bytes_for(inputs, limits.target_block_compressed)?,
         },
         Some(budget),
     )
@@ -741,7 +709,6 @@ struct BuildRange<'a> {
     floors: &'a [SeqFloor<'a>],
     start: Option<&'a [u8]>,
     end: Option<&'a [u8]>,
-    segment_len: usize,
     needed: usize,
 }
 
@@ -801,13 +768,20 @@ fn compact_range_checked<'a>(
         && cuts.overlapped.is_empty();
     let copies: Vec<bool> = inputs
         .iter()
-        .map(|input| copy && input.copies_forward())
+        .enumerate()
+        .map(|(at, input)| {
+            copy && !cuts.progress_inputs.get(at).copied().unwrap_or(false)
+                && input.copies_forward()
+        })
         .collect();
     let mut forward = Forward {
         end: range.end,
         judged: None,
+        copied_scope: false,
         stats: CopyStats::default(),
         last_key: Vec::new(),
+        partitions: Vec::new(),
+        changes: PartitionChanges::new(cuts.partition_key),
     };
     if copies.contains(&true) {
         merge.copy_blocks(copies);
@@ -823,7 +797,7 @@ fn compact_range_checked<'a>(
                 clear,
             }) => {
                 let records = forward
-                    .offer(inputs, input, block, clear, &mut output)
+                    .offer(inputs, input, block, clear, &mut output, &mut merge)
                     .map_err(|halt| match halt {
                         Halt::Refused => refused(),
                         Halt::Corrupt(error) => error.into(),
@@ -843,13 +817,23 @@ fn compact_range_checked<'a>(
             break;
         }
         stats.records_read += 1;
+        if merge
+            .current_input()
+            .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false))
+        {
+            stats.source_input_bytes += super::input_len(record.key, record.value);
+        }
         let newest = !has_key || record.key != key.as_slice();
         if newest {
             key.clear();
             key.extend_from_slice(record.key);
             has_key = true;
         }
-        let copies = merge.collapse_copies()?;
+        let copies = merge.collapse_copies_with(|input, record| {
+            if cuts.progress_inputs.get(input).copied().unwrap_or(false) {
+                stats.source_input_bytes += super::input_len(record.key, record.value);
+            }
+        })?;
         stats.records_read += copies;
         stats.copies_collapsed += copies;
         #[cfg(feature = "diagnostics")]
@@ -915,14 +899,18 @@ impl From<CorruptRun> for Halt {
     }
 }
 
-/// Decides which input blocks a merge copies forward, segment by segment.
+/// Copies settled, untouched blocks with the output dictionary's identity.
 struct Forward<'e> {
     end: Option<&'e [u8]>,
-    /// The input segment judged last: its input, dictionary reference and
-    /// the block after its last.
-    judged: Option<(usize, u32, usize)>,
+    /// The input scope visited last, for diagnostic counts.
+    judged: Option<usize>,
+    copied_scope: bool,
     stats: CopyStats,
     last_key: Vec<u8>,
+    /// The hashes of the partition keys in the block offered last.
+    partitions: Vec<u64>,
+    /// Finds them, under the output's partition rule.
+    changes: Option<PartitionChanges>,
 }
 
 impl Forward<'_> {
@@ -930,12 +918,8 @@ impl Forward<'_> {
     /// decoding it, to the output. Returns its record count if it was
     /// copied, or 0 if it must be decoded.
     ///
-    /// Reaching a new input segment ends any inherited output segment and
-    /// judges the new one: if at least half of its remaining blocks are
-    /// expected to be copied, the output starts a segment with its
-    /// dictionary. The output copies the block if its input segment is the
-    /// inherited one, the block is settled and `clear`, and it lies below
-    /// the builder's range.
+    /// Compatibility is checked for every output builder, so a new run may
+    /// capture a newly active dictionary while older input runs remain valid.
     fn offer(
         &mut self,
         inputs: &[RunView<'_>],
@@ -943,32 +927,22 @@ impl Forward<'_> {
         block: usize,
         clear: bool,
         output: &mut Output<'_>,
+        merge: &mut MergeCursor<'_>,
     ) -> Result<usize, Halt> {
         let view = inputs[input];
         let frame = view.frame(block)?;
         if frame.codec != Codec::Zstd {
             return Ok(0);
         }
-        let reference = frame.dictionary_ref;
-        let judged = self
-            .judged
-            .is_some_and(|(i, r, end)| i == input && r == reference && block < end);
-        if !judged {
-            output.end_inherited().map_err(|()| Halt::Refused)?;
-            let segment = InputSegment::from(view, block, reference)?;
-            self.judged = Some((input, reference, segment.end));
+        if self.judged != Some(input) {
+            self.judged = Some(input);
+            self.copied_scope = false;
             self.stats.segments += 1;
-            if segment.worth_inheriting(inputs, input, block)? {
-                let dictionary = view.inherited_dictionary(reference)?;
-                let last = view.last_key(segment.end - 1)?.to_vec();
-                output
-                    .begin_inherited(dictionary, segment.raw, segment.stored, last)
-                    .map_err(|()| Halt::Refused)?;
-                self.stats.inherited += u64::from(output.inheriting());
-            }
         }
-        let records = view.settled_records(block);
-        if !clear || records == 0 || !output.inheriting() {
+        let Some((records, payload_bytes)) = view.settled_block(block) else {
+            return Ok(0);
+        };
+        if !clear {
             return Ok(0);
         }
         let last = view.last_key(block)?;
@@ -976,10 +950,31 @@ impl Forward<'_> {
             return Ok(0);
         }
         let first = (block == 0).then(|| view.min_key());
-        last.copy_into(&mut self.last_key);
-        if !output.copy(&frame, &self.last_key, records, first)? {
+        if !output.copy_compatible(&frame) {
             return Ok(0);
         }
+        // The block is decoded for its last key; its partition keys are
+        // read from it too, so a copy keeps the output's partition filter.
+        let partitions = &mut self.partitions;
+        partitions.clear();
+        let mut note = self.changes.as_mut().map(|changes| {
+            changes.reset();
+            move |key: &[u8]| partitions.extend(changes.hash_if_new(key))
+        });
+        let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
+        merge.block_max(&mut self.last_key, keys)?;
+        if !output.copy(
+            &frame,
+            &self.last_key,
+            records,
+            payload_bytes,
+            first,
+            &self.partitions,
+        )? {
+            return Ok(0);
+        }
+        self.stats.inherited += u64::from(!self.copied_scope);
+        self.copied_scope = true;
         self.stats.blocks += 1;
         self.stats.raw += frame.decoded_len as u64;
         self.stats.stored += view.block_bytes(block) as u64;
@@ -987,80 +982,8 @@ impl Forward<'_> {
     }
 }
 
-/// The blocks of one input segment from the block a merge reached.
-struct InputSegment {
-    /// The block after the segment's last.
-    end: usize,
-    /// Their decoded and stored payload bytes, and the settled ones.
-    raw: usize,
-    stored: usize,
-    settled: usize,
-}
-
-impl InputSegment {
-    /// Reads the frame headers from `block` while they reference `reference`.
-    fn from(view: RunView<'_>, block: usize, reference: u32) -> Result<Self, CorruptRun> {
-        let mut segment = Self {
-            end: block,
-            raw: 0,
-            stored: 0,
-            settled: 0,
-        };
-        while segment.end < view.block_count() {
-            let frame = view.frame(segment.end)?;
-            if frame.codec != Codec::Zstd || frame.dictionary_ref != reference {
-                break;
-            }
-            segment.raw += frame.decoded_len;
-            segment.stored += frame.stored.len();
-            segment.settled += usize::from(view.settled_records(segment.end) > 0);
-            segment.end += 1;
-        }
-        Ok(segment)
-    }
-
-    /// Whether at least half of the blocks from `block` are expected to be
-    /// copied: the settled ones, less one per record the other inputs are
-    /// estimated to hold within the segment's key range, from their indexes.
-    fn worth_inheriting(
-        &self,
-        inputs: &[RunView<'_>],
-        input: usize,
-        block: usize,
-    ) -> Result<bool, CorruptRun> {
-        let blocks = self.end - block;
-        if 2 * self.settled < blocks {
-            return Ok(false);
-        }
-        let view = inputs[input];
-        let low = block.checked_sub(1).map(|b| view.last_key(b)).transpose()?;
-        let low = low.map(|key| key.to_vec());
-        let high = view.last_key(self.end - 1)?.to_vec();
-        let mut touched = 0usize;
-        for (at, other) in inputs.iter().enumerate() {
-            if at == input || other.block_count() == 0 {
-                continue;
-            }
-            let Some(range) = other.key_range()? else {
-                continue;
-            };
-            if range.min > high.as_slice() || low.as_deref().is_some_and(|low| range.max <= low) {
-                continue;
-            }
-            let first = other
-                .locate(low.as_deref().unwrap_or(range.min))?
-                .unwrap_or(other.block_count() - 1);
-            let last = other.locate(&high)?.unwrap_or(other.block_count() - 1);
-            let per_block = other.len().div_ceil(other.block_count());
-            touched = touched.saturating_add((last.saturating_sub(first) + 1) * per_block);
-        }
-        Ok(2 * self.settled.saturating_sub(touched) >= blocks)
-    }
-}
-
 struct Output<'c> {
     pool: ChunkPool,
-    segment_len: usize,
     limits: CompactLimits,
     cuts: &'c OutputCuts,
     /// The next of `cuts.at` not yet passed.
@@ -1080,10 +1003,6 @@ struct Output<'c> {
     bytes: usize,
     held_bytes: usize,
     budget: Option<Arc<OutputBudget>>,
-    /// While the open builder's segment inherits an input segment's
-    /// dictionary, that segment's last key. Runs then end only once a
-    /// record passes it.
-    inherited_last: Option<Vec<u8>>,
 }
 
 impl<'c> Output<'c> {
@@ -1105,7 +1024,6 @@ impl<'c> Output<'c> {
                 ..limits
             },
             cuts,
-            segment_len: range.segment_len,
             next_cut: 0,
             next_overlapped: 0,
             overlapped: 0,
@@ -1117,7 +1035,6 @@ impl<'c> Output<'c> {
             bytes: 0,
             held_bytes: 0,
             budget,
-            inherited_last: None,
         }
     }
 
@@ -1127,14 +1044,6 @@ impl<'c> Output<'c> {
     /// that a record longer than the target is a run of its own and every
     /// run has a record.
     fn add(&mut self, record: Record<'_>) -> Result<(), ()> {
-        if self
-            .inherited_last
-            .as_ref()
-            .is_some_and(|last| record.key > last.as_slice())
-        {
-            self.end_inherited()?;
-        }
-        let inherited = self.inherited_last.is_some();
         let len = super::input_len(record.key, record.value);
         let mut cut = false;
         while let Some(at) = self.cuts.at.get(self.next_cut)
@@ -1150,7 +1059,6 @@ impl<'c> Output<'c> {
             self.overlapped += 1;
         }
         let over = !self.cuts.single
-            && !inherited
             && ((!self.cuts.overlapped.is_empty() && self.overlapped > self.cuts.max_overlapped)
                 || self.input + len > self.limits.target_run_len);
         if self.builder.is_some() && !self.cuts.single && (cut || over) {
@@ -1168,12 +1076,8 @@ impl<'c> Output<'c> {
         if builder.output_refused() {
             return Err(());
         }
-        // The builder ends an inherited segment that reaches its limit.
-        if inherited && !builder.inheriting() {
-            self.inherited_last = None;
-        }
         self.input += len;
-        if self.inherited_last.is_none() && self.input >= self.limits.target_run_len {
+        if self.input >= self.limits.target_run_len {
             self.finish_run()?;
         }
         Ok(())
@@ -1187,92 +1091,71 @@ impl<'c> Output<'c> {
                 self.limits.target_block_compressed,
                 &self.pool,
             );
-            builder.limit_segment_len(self.segment_len);
+            if let Some(context) = &self.cuts.dictionaries {
+                builder.set_context(context);
+            }
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
             }
+            builder.partition_by(self.cuts.partition_key);
+            // Partition keys are far fewer than keys wherever a run keeps
+            // their filter; their hashes get a sixteenth of the room, and at
+            // least the floor, which bottom-level jobs often leave no room
+            // for.
+            let partition_bytes = if self.cuts.partition_key == crate::PartitionKey::WholeKey {
+                0
+            } else {
+                (self.hash_bytes / 16).max(PARTITION_HASH_FLOOR)
+            };
+            builder.limit_partition_build_bytes(partition_bytes);
             builder.limit_filter_build_bytes(if self.cuts.omit_filter {
                 0
             } else {
-                self.hash_bytes
+                self.hash_bytes.saturating_sub(partition_bytes)
             });
             builder
         })
     }
 
-    fn inheriting(&self) -> bool {
-        self.inherited_last.is_some()
+    fn copy_compatible(&mut self, frame: &Frame<'_>) -> bool {
+        self.builder().copy_compatible(frame)
     }
 
-    /// Ends the open segment and starts one inheriting `dictionary`, for an
-    /// input segment of `raw` decoded and `stored` payload bytes whose last
-    /// key is `last`.
-    fn begin_inherited(
-        &mut self,
-        dictionary: &[u8],
-        raw: usize,
-        stored: usize,
-        last: Vec<u8>,
-    ) -> Result<(), ()> {
-        let builder = self.builder();
-        builder.begin_inherited(dictionary, raw, stored);
-        if builder.output_refused() {
-            return Err(());
-        }
-        if builder.inheriting() {
-            self.inherited_last = Some(last);
-        }
-        Ok(())
-    }
-
-    /// Ends an inherited segment, then the run if it has reached its target.
-    fn end_inherited(&mut self) -> Result<(), ()> {
-        if self.inherited_last.take().is_none() {
-            return Ok(());
-        }
-        if let Some(builder) = &mut self.builder {
-            builder.end_inherited();
-            if builder.output_refused() {
-                return Err(());
-            }
-        }
-        if !self.cuts.single && self.input >= self.limits.target_run_len {
-            self.finish_run()?;
-        }
-        Ok(())
-    }
-
-    /// Copies a settled input frame into the inherited segment. Returns
-    /// whether it was copied.
+    /// Copies a compatible frame without extending a run beyond its target
+    /// by more than a single frame. Returns whether the frame was copied.
+    /// `partitions` are the hashes of its records' partition keys.
     fn copy(
         &mut self,
         frame: &Frame<'_>,
         last: &[u8],
         records: usize,
+        payload_bytes: usize,
         first: Option<&[u8]>,
+        partitions: &[u64],
     ) -> Result<bool, Halt> {
-        let Some(builder) = self.builder.as_mut() else {
+        if !self.builder().copy_compatible(frame) {
             return Ok(false);
-        };
-        let copied = builder.copy_frame(frame, last, records, first)?;
+        }
+        let input = payload_bytes.saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
+        if self.input != 0 && self.input.saturating_add(input) > self.limits.target_run_len {
+            self.finish_run().map_err(|()| Halt::Refused)?;
+        }
+        let builder = self.builder();
+        let copied = builder.copy_frame(frame, last, records, payload_bytes, first, partitions)?;
         if builder.output_refused() {
             return Err(Halt::Refused);
         }
-        if !builder.inheriting() {
-            self.inherited_last = None;
-        }
         if copied {
-            self.input = self
-                .input
-                .saturating_add(frame.decoded_len + records * RECORD_INPUT_OVERHEAD);
+            self.input = self.input.saturating_add(input);
+            if self.input >= self.limits.target_run_len {
+                self.finish_run().map_err(|()| Halt::Refused)?;
+            }
         }
         Ok(copied)
     }
 
     fn finish_run(&mut self) -> Result<(), ()> {
-        self.inherited_last = None;
-        // A builder opened for an inherited segment may have received no
-        // record, if the merge dropped every one it read.
+        // A declined copy may have opened a builder without adding a record.
         let Some(builder) = self.builder.take().filter(RunBuilder::has_records) else {
             return Ok(());
         };

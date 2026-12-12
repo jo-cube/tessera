@@ -16,7 +16,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just` | list recipes |
 | `just fmt` | `cargo fmt --check` (`cargo fmt` fixes formatting) |
 | `just clippy` | Clippy on all targets and features, warnings denied |
-| `just test` | default unit/integration/doc tests, then `diagnostics` integration tests |
+| `just test` | default unit/integration/doc tests, then `diagnostics` library tests (path contains `diagnostics`) and integration tests |
 | `just doc` | rustdoc with warnings and `missing_docs` denied |
 | `just examples` | runs every example in `examples/`; each asserts its own output |
 | `just long` | ignored long correctness campaigns on 2 test threads |
@@ -24,7 +24,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just build` | release build of the library |
 | `just package` | `cargo package --locked` + `scripts/release.py check-package` |
 | `just msrv` | `cargo check` and Clippy on all targets with Rust 1.89 |
-| `just scripts-test` | unit tests for `scripts/release.py` |
+| `just scripts-test` | unit tests for `scripts/release.py` and `tools/bench/ab.py` |
 | `just all` | `fmt`, `clippy`, `test`, `doc`, `examples`, `long`, `package`, `scripts-test` |
 | `just validate [STEP]` | `scripts/validate.sh STEP` |
 | `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |
@@ -33,8 +33,8 @@ The `justfile` is the single list of checks invoked by CI and
 `just package` inspects the committed tree, so commit before running it.
 
 The default suite includes bounded mutation tests, a concurrent sequence model
-(20-second process deadline) and a five-keyspace model with drops, snapshots
-and reopens. `just long` runs longer variants (splitting keyspace seeds 3–7 and
+(20-second process deadline) and a five-keyspace model with drops, snapshots,
+reopens and checkpoints taken inside flushes, compactions and ingestion. `just long` runs longer variants (splitting keyspace seeds 3–7 and
 8–11 across two threads). Set `TESSERA_TEST_SEED=<u64>` to vary campaign seeds
 reproducibly, for example:
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
@@ -44,7 +44,7 @@ Large-allocation boundary tests run only in the container via
 ## Repeat gate and CI tiers
 
 For concurrency changes, repeat affected tests 20 times alone and under CPU
-load: `scripts/validate.sh repeat 20 combiner:: idle_tests:: --load` (omit
+load: `scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load` (omit
 `--load` for the solo run). Filters are OR-combined substrings of library test
 names; each iteration spawns a fresh process with 2 test threads and stops on
 the first failure. `--load` schedules CPU ballast
@@ -54,7 +54,7 @@ container timeout is `300 + 30 × N` seconds.
 PR and push CI run `checks`, `long` and `msrv` in parallel, with the four
 platform jobs depending on `checks`. The weekly Monday `stress` workflow runs
 on Ubuntu: `long` seeded by run number, 20 runs of `just test`, and 20
-`--load` repeats of `combiner::`, `idle_tests::`, `bounded_concurrent_model`
+`--load` repeats of `write_queue::`, `idle_tests::`, `bounded_concurrent_model`
 and `partition_tests::`.
 
 ## Container validation
@@ -76,9 +76,19 @@ scripts/validate.sh deps         # after Cargo.toml changes (online)
 scripts/validate.sh              # `check`: `just all` step by step + release build
 scripts/validate.sh full         # check, then large-allocation `limits`
 scripts/validate.sh msrv         # `just msrv`
-scripts/validate.sh repeat 20 combiner:: idle_tests:: --load
+scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load
+scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
+
+`coverage` builds the default tests (not doctests) with
+`-C instrument-coverage` in a target directory of their own, runs them, and
+writes `DIR/coverage.txt` (default `target/coverage`): covered and total
+lines for each library file and directory, from the image's `llvm-profdata`
+and `llvm-cov`, and `DIR/uncovered.txt`: each library line no test reached,
+as `path:line`, to compare two runs line by line. Test code, `#[cfg(test)]`
+modules and `tests/`, is left out, so removing a test lowers a number only if
+a library line loses its last test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
 written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which
@@ -87,6 +97,27 @@ host idle sleep cannot pause the VM under the step timeout. Check
 `docker --context colima ps -q --filter label=tessera.validate` before starting
 so two containers do not contend for the VM's RAM, and stop Colima when done
 if nothing else is using it.
+
+## Tests
+
+The suite documents the engine's contract; each test reads as one behaviour.
+
+1. A test is named for the behaviour it proves, in the present tense, never
+   for a bug, a fix or a mechanism.
+2. Files follow contract areas. Public behaviour is tested through the
+   public API in `tests/`.
+3. Each layer has one model whose generator reaches the edge shapes: the
+   empty key, runs of `0xff`, long shared prefixes, oversized records.
+4. Point cases stay only as a few worked examples of a behaviour. Extend a
+   test before adding a near-duplicate.
+5. An internal test needs a documented invariant, a documented work bound,
+   or a state the API cannot reach.
+6. A bug is caught first by making the model or the behaviour's test fail
+   on it; a test of its own is added only if neither can.
+7. Mechanism tests (locks, queues, tickets, heuristics) leave with their
+   mechanism; work is asserted as bounds.
+8. A default test takes about a second. Heavier work is a seeded model with
+   a `long_` variant, which `just long` runs.
 
 ## Checking for regressions
 

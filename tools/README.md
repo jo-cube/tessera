@@ -21,7 +21,10 @@ name scenarios to run only those. `clustered` (time-ordered load of grouped
 JSON, then updates to the newest 10% of entities) and `grouped-random`
 (1,048,576 keys with the comparison harness's dataset A values, ~1 KiB JSON
 whose 360-, 260- and 60-byte random strings are shared by each group of 64
-members) run only when named.
+members) run only when named, as does `B-limit`: `B` under a tight
+`memory_limit` of 1 KiB per record, which makes writers wait for memory while
+live data still fits; its `limit` row reports the limit, `memory_used` at the
+end and the writers' memory wait.
 
 Workload-shape flags: `--zipf` runs scrambled Zipfian gets at θ = 0.99 and
 θ = 0.80, reporting decoded bytes, CRC bytes, filter probes and a block-reuse
@@ -41,6 +44,13 @@ whole-block cache charged decoded bytes, a record cache charged key + value +
 64 B (also under 95/5 and 50/50 read/update mixes, where an update removes the
 record) and a negative cache charged key + 64 B. Reuse streams are ten times
 the 64 MiB record count long; the first half warms the caches.
+
+`--shared-writes` runs alone: on one thread of an idle engine it prints, per
+put, 8-key batch, memtable get, run get and 10-record scan, the mean writes to
+memory other threads share (engine-wide atomics, lock words and reference
+counts; per-partition ones; striped ones), as `diagnostics::shared_writes`
+counts them. Each lock acquisition counts once. Fewer engine-wide writes per
+operation is what lets an operation scale across cores.
 
 Audit flags: `--copy-audit` prints, per bottom input segment of every level-0
 → bottom merge, how many blocks could be copied verbatim (no other input's key
@@ -111,3 +121,62 @@ content.
 - `proof` gives segment counts sampled, spliced and accepted by zstd, followed
   by verified frames and the counts that reused dictionary Huffman or FSE
   tables.
+
+## Cache policy traces
+
+The counters example can export lookup inputs for an offline cache model. Run
+`counters --cache-trace PATH.oplog.zst` through the validation runner. The input
+uses the `TSOPLOG1` format from the replay harness. It replays mutations in file
+order, explicitly flushes, settles the store, then walks every live key. Original
+keyspace numbers are retained; names are local to the exporter.
+
+The CSV stream contains:
+
+- `phase,load|settled|mixed`: separates initial loading, the settled map, and
+  the optional second mutation replay.
+- `write,keyspace,key_hex,value_hash`: original mutation order, including deletes
+  (value hash `0`).
+- `publication,keyspace,generation,removed`: a changed directory and semicolon
+  separated backing identities absent from its new run set. A level-only move
+  preserves the generation and emits no event. Removal from the directory does
+  not mean the backing's last reader or snapshot has released it.
+- `map,keyspace,key_hex,generation,value_len,probes`: one row per settled live
+  key. Each semicolon separated probe is
+  `cache_id:block:decoded_len:compressed:buffer:memo_hit`. Compression and memo
+  hits are `0` or `1`. Backing identities never repeat within the process and
+  are shared by bounded aliases. They are not persistent IDs across exports.
+- `realget,keyspace,key_hex,value_len,probes,loads,raw`:
+  a get or the read half of an update in the original oplog, before its write
+  (emitted with `--cache-mixed`). `probes` lists the blocks actually visited;
+  a missing value has length `-1`. The last two fields are actual reader
+  counter deltas.
+- `raw,bytes`: settled live key and value bytes, without record overhead.
+
+`--cache-mixed` additionally replays the mutations over the settled store,
+reading ten keys after each mutation (`TESSERA_CACHE_MIXED_MAX` bounds the get
+count; `0` emits only `load` source reads). Reads cycle through the original
+mutation order restricted to settled live keys. These rows use `get` with the
+`realget` schema. Original source reads appear only in the initial `load`
+phase. This mode preserves real flush and compaction publications, rather than
+simulating an invalidation frequency. Scans are not exported.
+
+For a real-engine policy check, add `--cache-requests PATH.csv`, optionally
+`--cache-bytes BYTES` (default off) and `--cache-readers COUNT` (1–128). Each
+request is `keyspace,key_hex,reader_index`. Requests run serially in file order
+against distinct, persistent reader workspaces. This isolates policy counts
+from scheduling; the reader count is not a throughput or contention experiment.
+The output includes a reference `map` row for each distinct requested key,
+read through a separate snapshot reader on the same settled store, and the
+actual randomized record-cache `hash,keyspace,key_hex,hash`
+and `check,requests,blocks_loaded,decoded_bytes,record_hits,record_misses`.
+The initial load skips source reads in this mode, leaving the record cache cold.
+
+For block-cache counts, add `--cache-kids PATH.csv` and optionally
+`--block-cache-bytes BYTES` (default off). The file holds `case,LABEL,READERS`
+lines, each followed by `kid,reader_index` rows, where a kid is a live key's
+position in keyspace and key order after settling. Each case starts from an
+empty block cache and fresh readers, runs serially like `--cache-requests`, and
+prints `kids,LABEL,READERS,gets,blocks_loaded,decoded_bytes,block_hits,block_misses`
+after a `kids_keys,COUNT` row.
+`--threads` sets builders and `--compression` sets compression in both modes.
+Standalone block-map export requires the record cache to be off so it cannot hide probes.

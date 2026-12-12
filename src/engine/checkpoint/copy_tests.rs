@@ -55,6 +55,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         })
         .unwrap();
         entries.push(RunEntry {
+            dictionary: 0,
             id,
             keyspace: 0,
             level: 0,
@@ -75,11 +76,14 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         previous: 0,
         next_keyspace: 1,
         keyspaces: vec![KeyspaceEntry {
+            active_dictionary: 0,
+            dictionaries: Vec::new(),
             id: 0,
             name: "data".into(),
             depth: 1,
         }],
         metadata: None,
+        tables: Vec::new(),
         runs: entries,
     };
     let path = checkpoint_dir(dir, 1).join(MANIFEST);
@@ -91,7 +95,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
 fn first_conflict(directory: &RunDirectory, lo: &[u8], hi: Bound<&[u8]>) -> Option<Vec<u8>> {
     let mut workspace = MergeWorkspace::new();
     let mut cursor = MergeCursor::grouped(directory, directory.groups(), &mut workspace);
-    cursor.seek_range(lo, hi).unwrap();
+    cursor.seek_range(lo, hi, None).unwrap();
     while cursor.next_record().unwrap().is_some() {
         match cursor.collapse_copies() {
             Ok(_) => {}
@@ -254,6 +258,26 @@ fn recovery_parallelism_has_a_cpu_floor_without_a_memory_limit() {
     );
 }
 
+/// Files are read in parallel but reported in order: every result up to the
+/// lowest failing file's is present, whichever worker finished first.
+#[test]
+fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
+    let path = Path::new("manifest");
+    let items: Vec<usize> = (0..40).collect();
+    for threads in [1, 4] {
+        let read = |&at: &usize| match at {
+            13 | 29 => Err(corrupt(path, Damage::Order)),
+            _ => Ok(at * 2),
+        };
+        let results = read_in_order(&items, threads, path, read).unwrap();
+        assert_eq!(results.len(), items.len());
+        for (at, result) in results.iter().enumerate().take(13) {
+            assert_eq!(result.as_ref().unwrap().as_ref().unwrap(), &(at * 2));
+        }
+        assert!(results[13].as_ref().unwrap().is_err(), "threads={threads}");
+    }
+}
+
 #[test]
 fn spawn_failure_during_recovery_returns_io_without_panicking() {
     let scratch = Scratch::new("recovery-spawn-failure");
@@ -264,7 +288,7 @@ fn spawn_failure_during_recovery_returns_io_without_panicking() {
         background_compaction: None,
         ..Options::default()
     };
-    // Spawns 0..4 read the first 4-run batch (the 5th run runs inline);
+    // Spawns 0..4 start the workers that read the 5 run files;
     // spawns 4..8 validate copy ranges across the 4 cut segments.
     for fail_at in [0, 1, 4, 5] {
         FAIL_SPAWN.with(|fail| fail.set(Some(fail_at)));

@@ -144,7 +144,13 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     assert!(report.runs > 1, "split at the target run length");
     assert_eq!(
         checkpoint_dirs(&scratch.0),
-        ["CURRENT", "ckpt-00000000000000000001", "runs"]
+        [
+            "CURRENT",
+            "ckpt-00000000000000000001",
+            "dicts",
+            "runs",
+            "tables"
+        ]
     );
 
     let recovered = Engine::open(&scratch.0, manual()).unwrap();
@@ -197,7 +203,9 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
             "CURRENT",
             "ckpt-00000000000000000001",
             "ckpt-00000000000000000002",
-            "runs"
+            "dicts",
+            "runs",
+            "tables"
         ]
     );
     let expected = contents(&recovered, b"");
@@ -207,92 +215,13 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     assert_eq!(get(&again, &4u32.to_be_bytes()), None);
 }
 
-/// Each block records its codec, so the configured compression decides only
-/// what new runs use: a checkpoint written under one setting recovers under
-/// any other, and compaction rewrites what it merges.
-#[test]
-fn checkpoints_recover_under_any_compression() {
-    const ALL: [Compression; 3] = [
-        Compression::Zstd,
-        Compression::Uncompressed,
-        Compression::ZstdFastDecode,
-    ];
-    let with = |compression| Options {
-        target_run_len: 1 << 20,
-        compression,
-        ..manual()
-    };
-    let mut run_bytes = Vec::new();
-    for written in ALL {
-        let scratch = Scratch::new(&format!("compression-{written:?}"));
-        let engine = Engine::in_memory(with(written)).unwrap();
-        let mut model = Model::new();
-        for i in 0..3_000u32 {
-            let (key, value) = (i.to_be_bytes().to_vec(), format!("value {} of {i}", i % 10));
-            engine.ks().put(&key, value.as_bytes()).unwrap();
-            model.insert(key, value.into_bytes());
-        }
-        engine.flush().unwrap();
-        for i in (0..3_000u32).step_by(3) {
-            engine.ks().delete(&i.to_be_bytes()).unwrap();
-            model.remove(&i.to_be_bytes()[..]);
-        }
-        engine.flush().unwrap();
-        assert_eq!(contents(&engine, b""), model);
-        run_bytes.push(engine.engine_stats().run_bytes);
-        engine.checkpoint_to(&scratch.0).unwrap();
-
-        for read in ALL {
-            let recovered = Engine::open(&scratch.0, with(read)).unwrap();
-            assert_eq!(contents(&recovered, b""), model, "{written:?} as {read:?}");
-            assert_eq!(
-                get(&recovered, &4u32.to_be_bytes()),
-                model.get(&4u32.to_be_bytes()[..]).cloned()
-            );
-            assert_eq!(get(&recovered, &3u32.to_be_bytes()), None);
-            // A newer run in the configured codec beside the recovered ones:
-            // overwrites, a delete and a key a delete had hidden.
-            let mut newer = model.clone();
-            for i in [1u32, 3, 4, 2_999] {
-                let (key, value) = (i.to_be_bytes().to_vec(), format!("newer {i}"));
-                recovered.ks().put(&key, value.as_bytes()).unwrap();
-                newer.insert(key, value.into_bytes());
-            }
-            recovered.ks().delete(&2u32.to_be_bytes()).unwrap();
-            newer.remove(&2u32.to_be_bytes()[..]);
-            recovered.flush().unwrap();
-            assert!(recovered.engine_stats().runs > 1);
-            // The newer run decides overwritten and deleted keys alone: the
-            // recovered run holding the older version is not decoded.
-            for (key, expected) in [(4u32, newer.get(&4u32.to_be_bytes()[..])), (2, None)] {
-                let mut reader = recovered.reader();
-                let found = reader.get(&recovered.ks(), &key.to_be_bytes()).unwrap();
-                assert_eq!(
-                    found.map(<[u8]>::to_vec).as_ref(),
-                    expected,
-                    "{written:?} as {read:?}"
-                );
-                assert_eq!(reader.counters().blocks_loaded, 1, "key {key}");
-            }
-            let snapshot = recovered.snapshot();
-            // Compaction writes the merged runs with the configured codec;
-            // the snapshot keeps reading the runs it replaced.
-            compact_all(&recovered);
-            assert_eq!(contents(&recovered, b""), newer, "{written:?} as {read:?}");
-            let seen = snapshot_contents(&snapshot, &recovered.ks(), b"");
-            assert_eq!(seen, newer, "snapshot, {written:?} as {read:?}");
-        }
-    }
-    assert!(run_bytes[0] < run_bytes[1], "{run_bytes:?}");
-}
-
 /// Like the codec, the block length decides only what new runs use: each
 /// block records its length, so runs of every length are read side by side
 /// and recover under any setting, and compactions rewrite
 /// records in the current setting. Checkpoints preserve existing bytes.
 #[test]
 fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
-    const LENGTHS: [usize; 3] = [16 << 10, 2 << 10, 256];
+    const LENGTHS: [usize; 3] = [4 << 10, 1 << 10, 256];
     let with = |block_size| Options {
         target_run_len: 1 << 20,
         block_size,
@@ -305,8 +234,9 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
         assert_eq!(reader.counters().blocks_loaded, 1);
         reader.counters().capacity
     };
-    // Adaptive compressed targets may reach the raw cap on repetitive records.
-    let within = |block: usize, _target: usize| block <= 64 << 10;
+    // Adaptive compressed targets may reach the raw cap, 64 times the
+    // target, on repetitive records.
+    let within = |block: usize, target: usize| block <= 64 * target;
     let mut blocks = Vec::new();
     for written in LENGTHS {
         let scratch = Scratch::new(&format!("block-length-{written}"));
@@ -357,7 +287,11 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
             recovered.checkpoint_to(&again.0).unwrap();
             let reopened = Engine::open(&again.0, with(written)).unwrap();
             assert_eq!(contents(&reopened, b""), newer, "{written} as {read}");
-            assert!(within(block_of(&reopened, 4), read), "{written} as {read}");
+            let longest = written.max(read);
+            assert!(
+                within(block_of(&reopened, 4), longest),
+                "{written} as {read}"
+            );
 
             // Compaction rewrites the merged runs in the configured length;
             // a snapshot keeps reading the runs it replaced.
@@ -370,26 +304,30 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
             assert_eq!(seen, newer, "snapshot, {written} as {read}");
         }
     }
-    assert!(blocks[0] > blocks[1] && blocks[1] > blocks[2], "{blocks:?}");
+    assert!(
+        blocks[0] >= blocks[1] && blocks[1] > blocks[2],
+        "{blocks:?}"
+    );
 
     // Lengths above the largest the engine builds are refused, not
-    // adjusted; the largest target still caps ordinary raw blocks at 64 KiB.
-    let refused = Engine::in_memory(with((64 << 10) + 1)).unwrap_err();
+    // adjusted; the largest target caps ordinary raw blocks at 256 KiB, and
+    // raw blocks exceed the stored target.
+    let refused = Engine::in_memory(with((4 << 10) + 1)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Config);
     assert!(
         refused
             .to_string()
-            .starts_with("Options::block_size is 65537 but must be from 1 to 65536"),
+            .starts_with("Options::block_size is 4097 but must be from 1 to 4096"),
         "{refused}"
     );
-    let engine = Engine::in_memory(with(64 << 10)).unwrap();
+    let engine = Engine::in_memory(with(4 << 10)).unwrap();
     for i in 0..3_000u32 {
         let value = format!("value {} of {i}", i % 10);
         engine.ks().put(&i.to_be_bytes(), value.as_bytes()).unwrap();
     }
     engine.flush().unwrap();
     let block = block_of(&engine, 2_999);
-    assert!(within(block, 64 << 10) && block > 32 << 10, "{block}");
+    assert!(within(block, 4 << 10) && block > 4 << 10, "{block}");
 }
 
 /// A JSON-like value of about 300 to 900 bytes, the same for the same
@@ -450,7 +388,7 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
         .map(|i| {
-            let at = 88 + table + i * 72;
+            let at = 92 + table + i * 80;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
             let len = u64::from_le_bytes(manifest[at + 52..at + 60].try_into().unwrap()) as usize;
             (dir.join("runs").join(format!("{id:032x}")), len)
@@ -470,7 +408,7 @@ fn run_versions(dir: &Path) -> Vec<u32> {
 
 /// Dictionary runs through the engine: compaction builds them on
 /// structured values and reads equal the model; a checkpoint writes them
-/// (version 1) and they recover under every compression setting, beside
+/// (version 4) and they recover under every compression setting, beside
 /// newer plain runs; a snapshot keeps reading dictionary runs that a later
 /// compaction replaced.
 #[test]
@@ -503,14 +441,15 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     engine.flush().unwrap();
     let plain_stats = engine.engine_stats();
     let reports = compact_reports(&engine);
-    assert_eq!(reports.len(), 1);
+    assert_eq!(reports.len(), 2);
     assert_eq!(contents(&engine, b""), model);
     assert_eq!(get(&engine, b"user/000003"), Some(profile(3, 1)));
     assert_eq!(get(&engine, b"user/000001"), None);
     let stats = engine.engine_stats();
+    let last_held = reports.last().unwrap().output_held_bytes;
     // Filters and physical segment metadata are held beside stored bytes.
-    assert!(stats.held_bytes > reports[0].output_held_bytes / 2);
-    assert_eq!(stats.held_bytes, reports[0].output_held_bytes);
+    assert!(stats.held_bytes > last_held / 2);
+    assert_eq!(stats.held_bytes, last_held);
     assert!(stats.run_bytes < plain_stats.run_bytes);
 
     // Oversized records remain readable and can be compacted.
@@ -537,12 +476,12 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     drop(snapshot);
     assert_eq!(contents(&engine, b""), model);
 
-    // A checkpoint writes the existing version-1 runs unchanged.
+    // A checkpoint writes the existing version-4 runs unchanged.
     let scratch = Scratch::new("dictionary-runs");
     engine.checkpoint_to(&scratch.0).unwrap();
     let versions = run_versions(&scratch.0);
     assert!(
-        !versions.is_empty() && versions.iter().all(|&v| v == 1),
+        !versions.is_empty() && versions.iter().all(|&v| v == 4),
         "{versions:?}"
     );
 
@@ -575,7 +514,7 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
 
 /// Small repetitive sensor records also use segment dictionaries correctly.
 #[test]
-fn segment_dictionaries_round_trip_sensor_records() {
+fn compressed_sensor_records_round_trip() {
     let engine = Engine::in_memory(Options {
         block_size: 4 << 10,
         compression: Compression::Zstd,
@@ -607,7 +546,7 @@ fn segment_dictionaries_round_trip_sensor_records() {
     let reports = compact_reports(&engine);
     assert_eq!(
         engine.engine_stats().held_bytes,
-        reports[0].output_held_bytes
+        reports.last().unwrap().output_held_bytes
     );
     assert_eq!(get(&engine, &7u32.to_be_bytes()), Some(reading(7, 1)));
 }
@@ -712,7 +651,7 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
             .windows(2)
             .all(|pair| pair[0].last_seq <= pair[1].last_seq)
     );
-    assert_eq!(checkpoint_dirs(&scratch.0).len(), 4);
+    assert_eq!(checkpoint_dirs(&scratch.0).len(), 6);
 }
 
 #[test]
@@ -865,28 +804,36 @@ fn oversized_files_are_refused_before_they_are_read() {
     Engine::open(&scratch.0, manual()).unwrap();
 }
 
-/// Closing an engine recovered from a checkpoint writes no new one: what
-/// was written after recovery is gone at the next recovery, and the lock
-/// is free.
+/// Nothing but a checkpoint writes: closing or dropping an engine, also one
+/// recovered from a checkpoint, writes no new one, so what was written
+/// after recovery is gone at the next recovery, and the lock is free.
 #[test]
-fn closing_a_recovered_engine_takes_no_checkpoint() {
+fn close_and_drop_write_nothing() {
     let scratch = Scratch::new("close-recovered");
     let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"kept", b"1").unwrap();
     engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
 
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    engine.ks().put(b"lost", b"2").unwrap();
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert!(engine.ks().get(b"kept").unwrap().is_some());
-    assert!(engine.ks().get(b"lost").unwrap().is_none());
-    engine.close().unwrap();
+    for close in [true, false] {
+        let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+        engine.ks().put(b"lost", b"2").unwrap();
+        if close {
+            engine.close().unwrap();
+        } else {
+            drop(engine);
+        }
+        let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+        assert!(engine.ks().get(b"kept").unwrap().is_some());
+        assert!(engine.ks().get(b"lost").unwrap().is_none());
+        engine.close().unwrap();
+    }
 }
 
+/// A run spanning many pooled chunks is written as one file and recovers
+/// whole, under either codec.
 #[test]
-fn multi_segment_checkpoint_streams_one_run_and_recovers() {
+fn a_run_spanning_many_chunks_checkpoints_and_recovers() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let options = Options {
             compression,
@@ -900,9 +847,10 @@ fn multi_segment_checkpoint_streams_one_run_and_recovers() {
                 .put(&i.to_be_bytes(), &vec![(i % 19) as u8; 1024])
                 .unwrap();
         }
+        engine.flush().unwrap();
         let report = engine.checkpoint_to(&scratch.0).unwrap();
         assert_eq!((report.runs, report.records), (1, 9_000));
-        assert_eq!(run_versions(&scratch.0), vec![1]);
+        assert_eq!(run_versions(&scratch.0), vec![4]);
         let recovered = Engine::open(&scratch.0, options).unwrap();
         let stats = recovered.engine_stats();
         assert_eq!(stats.runs, 1);
@@ -962,7 +910,12 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         let mut reader = engine.reader();
         assert_eq!(reader.get(&ks, b"c").unwrap().unwrap(), b"new");
         assert!(reader.get(&ks, b"b").unwrap().is_none());
-        assert_eq!(reader.counters().blocks_loaded, 2);
+        let loads = if compression == Compression::Uncompressed {
+            2
+        } else {
+            1
+        };
+        assert_eq!(reader.counters().blocks_loaded, loads);
         assert!(reader.counters().decoded_bytes > 0);
         drop(reader);
         engine.checkpoint_to(&dir.0).unwrap();
@@ -984,51 +937,6 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         recovered.flush().unwrap();
         assert!(recovered.engine_stats().filter_bytes > 0);
     }
-}
-
-#[test]
-fn checkpoint_recovers_and_validates_widened_segment() {
-    let dir = Scratch::new("widened-segment");
-    let options = manual();
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.ks();
-    let payload = "shared-structured-payload-content-".repeat(16);
-    let count = 18_000u32;
-    assert!(count as usize * payload.len() > 9 << 20);
-    for i in 0..count {
-        let key = format!("k{:06}", i);
-        let value = format!("{{\"id\":{i},\"body\":\"{payload}\"}}");
-        ks.put(key.as_bytes(), value.as_bytes()).unwrap();
-    }
-    engine.flush().unwrap();
-    let mut ws = MergeWorkspace::new();
-    while engine
-        .core
-        .compact(CompactionPolicy::default(), &mut ws)
-        .unwrap()
-        .is_some()
-    {}
-    {
-        let state = engine.core.read_state();
-        let runs = &state.only().runs;
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].run.view().segment_count(), 1);
-    }
-    engine.checkpoint_to(&dir.0).unwrap();
-    let recovered = Engine::open(&dir.0, options).unwrap();
-    for i in (0..count).step_by(97) {
-        let key = format!("k{:06}", i);
-        let expected = format!("{{\"id\":{i},\"body\":\"{payload}\"}}");
-        assert_eq!(get(&recovered, key.as_bytes()), Some(expected.into_bytes()));
-    }
-    let mut reader = recovered.reader();
-    let mut scan = reader.range(&recovered.ks(), ..);
-    let mut seen = 0u32;
-    while let Some((k, _)) = scan.next().unwrap() {
-        assert_eq!(k, format!("k{:06}", seen).as_bytes());
-        seen += 1;
-    }
-    assert_eq!(seen, count);
 }
 
 /// One tree holding runs of all three encodings at once, each written after

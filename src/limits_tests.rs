@@ -9,7 +9,7 @@ use crate::block::{
     Value,
 };
 use crate::memtable::{Memtable, TARGET_RUN_LEN};
-use crate::run::{Codec, RAW_BLOCK_CAP, ReadWorkspace, Run, RunBuilder};
+use crate::run::{Codec, MAX_RAW_BLOCK_CAP, ReadWorkspace, Run, RunBuilder};
 
 #[test]
 #[ignore = "large allocations; run with scripts/validate.sh limits"]
@@ -49,7 +49,7 @@ fn full_builder_rejects_the_record_and_can_still_finish() {
 #[test]
 #[ignore = "large allocations; run with scripts/validate.sh limits"]
 fn block_may_fill_exactly_to_the_length_limit() {
-    for (small_records, directory_growth) in [(0, 0), (RESTART_INTERVAL - 1, 4)] {
+    for (small_records, directory_growth) in [(0, 0), (RESTART_INTERVAL - 1, 12)] {
         let mut builder = BlockBuilder::new();
         let value = vec![0; MAX_VALUE_LEN];
         builder.add(b"a", 1, Value::Bytes(&value)).unwrap();
@@ -58,9 +58,12 @@ fn block_may_fill_exactly_to_the_length_limit() {
             builder.add(key.as_bytes(), 1, Value::Tombstone).unwrap();
         }
 
-        // Last record overhead: shared, suffix_len, 4-byte tag, seq, 1-byte key.
+        // Two key-length bytes, a four-byte tag, sequence and one-byte suffix.
+        // Converting the singleton's common tag to per-record tags costs four
+        // additional metadata bytes; its header and directory changes cancel.
         let remaining = MAX_BLOCK_LEN - builder.encoded_len();
-        let filler_len = remaining - (1 + 1 + 4 + 1 + 1) - directory_growth;
+        let tag_expansion = if small_records == 0 { 4 } else { 0 };
+        let filler_len = remaining - 8 - directory_growth - tag_expansion;
         let filler = vec![0; filler_len + 1];
         assert_eq!(
             builder.add(b"b", 1, Value::Bytes(&filler)),
@@ -84,7 +87,7 @@ fn block_may_fill_exactly_to_the_length_limit() {
 fn run_never_reports_a_full_block() {
     let largest = vec![1; MAX_VALUE_LEN];
     // Just below the target, so these are not treated as oversized.
-    let near_target = vec![2; RAW_BLOCK_CAP - 2];
+    let near_target = vec![2; MAX_RAW_BLOCK_CAP - 2];
 
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::with_raw_block_target(codec, usize::MAX);

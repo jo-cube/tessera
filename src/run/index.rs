@@ -74,12 +74,6 @@ impl<'a> IndexKey<'a> {
             std::cmp::Ordering::Less
         }
     }
-    pub fn copy_into(&self, out: &mut Vec<u8>) {
-        out.clear();
-        for piece in &self.pieces[..self.count] {
-            out.extend_from_slice(piece);
-        }
-    }
     pub fn extend_into(&self, out: &mut Vec<u8>) {
         for piece in &self.pieces[..self.count] {
             out.extend_from_slice(piece);

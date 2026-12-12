@@ -1,7 +1,7 @@
 //! Independently published disjoint ranges, with reservations covering every
 //! builder's unpublished output before it allocates stored frames.
 use super::*;
-use std::sync::Condvar;
+use std::collections::HashMap;
 #[cfg(any(test, feature = "diagnostics"))]
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -9,6 +9,8 @@ struct Piece {
     index: usize,
     inputs: Vec<SharedRun>,
     request: usize,
+    /// The workspace its build needs, which is all it charges.
+    need: usize,
     #[cfg(feature = "diagnostics")]
     waited: bool,
 }
@@ -35,97 +37,56 @@ struct Queue {
     thread_busy_ns: u64,
     #[cfg(feature = "diagnostics")]
     retries: usize,
+    #[cfg(feature = "diagnostics")]
+    wait_started: Option<std::time::Instant>,
 }
-struct Pipeline {
-    queue: Mutex<Queue>,
-    changed: Condvar,
-    capacity: usize,
-    /// Whether `capacity` is a hard limit that refuses larger pieces, as
-    /// tests force. Otherwise a larger piece runs alone.
-    #[cfg(test)]
-    hard_cap: bool,
-}
-struct Lease<'a> {
-    pipeline: &'a Pipeline,
-    bytes: usize,
-}
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        let mut queue = self
-            .pipeline
-            .queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        queue.reserved -= self.bytes;
-        queue.running -= 1;
-        if std::thread::panicking() {
-            queue.stopped = true;
+impl Queue {
+    /// Admits the next piece if fewer than `workers` build, its request fits
+    /// beside those reserved, and `charge` admits its workspace through the
+    /// ledger. When nothing is running in this job, `charge` blocks until the
+    /// ledger admits it (progress rule); otherwise it is non-blocking so the
+    /// coordinator can collect and publish finished pieces.
+    fn admit<C>(
+        &mut self,
+        capacity: usize,
+        workers: usize,
+        charge: impl FnOnce(&Piece, bool) -> Option<C>,
+    ) -> Option<(Piece, C)> {
+        let next = self.pending.front()?;
+        if self.stopped || self.running >= workers {
+            return None;
         }
-        self.pipeline.changed.notify_all();
-    }
-}
-impl Pipeline {
-    /// Whether a piece that exceeded its request may retry with more.
-    fn grows(&self, piece: &Piece) -> bool {
-        #[cfg(test)]
-        if self.hard_cap {
-            return piece.request < self.capacity;
-        }
-        let _ = piece;
-        true
-    }
-    fn take(&self) -> Option<(Piece, Lease<'_>)> {
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(feature = "diagnostics")]
-        let mut wait_started: Option<std::time::Instant> = None;
-        loop {
-            if queue.stopped || queue.pending.is_empty() {
-                #[cfg(feature = "diagnostics")]
-                if let Some(started) = wait_started {
-                    queue.take_wait_ns = queue.take_wait_ns.saturating_add(
-                        started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-                    );
-                }
-                return None;
-            }
-            let request = queue.pending[0].request;
-            // A piece larger than the whole allowance runs alone.
-            if request <= self.capacity - queue.reserved.min(self.capacity) || queue.reserved == 0 {
-                let piece = queue.pending.pop_front().unwrap();
-                queue.reserved += piece.request;
-                queue.running += 1;
-                #[cfg(any(test, feature = "diagnostics"))]
-                {
-                    queue.peak_reserved = queue.peak_reserved.max(queue.reserved);
-                    queue.peak_running = queue.peak_running.max(queue.running);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    if piece.waited {
-                        queue.waited_pieces += 1;
-                    }
-                    if let Some(started) = wait_started {
-                        queue.take_wait_ns = queue.take_wait_ns.saturating_add(
-                            started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-                        );
-                    }
-                }
-                let lease = Lease {
-                    pipeline: self,
-                    bytes: piece.request,
-                };
-                return Some((piece, lease));
-            }
+        let fits = next.request <= capacity - self.reserved.min(capacity) || self.reserved == 0;
+        let blocking = self.running == 0;
+        let Some(charged) = fits.then(|| charge(next, blocking)).flatten() else {
             #[cfg(feature = "diagnostics")]
             {
-                queue.pending[0].waited = true;
-                wait_started.get_or_insert_with(std::time::Instant::now);
+                self.pending[0].waited = true;
+                self.wait_started
+                    .get_or_insert_with(std::time::Instant::now);
             }
-            queue = self
-                .changed
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
+            return None;
+        };
+        let piece = self.pending.pop_front()?;
+        self.reserved += piece.request;
+        self.running += 1;
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self.peak_reserved = self.peak_reserved.max(self.reserved);
+            self.peak_running = self.peak_running.max(self.running);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            if piece.waited {
+                self.waited_pieces += 1;
+            }
+            if let Some(started) = self.wait_started.take() {
+                self.take_wait_ns = self
+                    .take_wait_ns
+                    .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+            }
+        }
+        Some((piece, charged))
     }
 }
 
@@ -184,6 +145,7 @@ impl CompactionJob<'_> {
                 index,
                 inputs,
                 request: 0,
+                need: 0,
                 #[cfg(feature = "diagnostics")]
                 waited: false,
             })
@@ -224,14 +186,14 @@ impl CompactionJob<'_> {
                 .map_err(|_| CompactionError::Stale)?;
             space
                 .runs
-                .retain(|r| !split.iter().any(|(old, _)| Arc::ptr_eq(old, r)));
+                .remove_named(&split.iter().map(|(old, _)| old.clone()).collect::<Vec<_>>());
             space
                 .runs
                 .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
             state.published(
                 [self.keyspace],
-                &self.engine.level0_flushes,
-                &self.engine.dir_version,
+                &self.engine.gates.level0_flushes,
+                &self.engine.gates.dir_version,
             );
         }
         drop(split);
@@ -239,17 +201,26 @@ impl CompactionJob<'_> {
         drop(workspace);
         drop(workspace_charge);
         for piece in &mut tasks {
-            let estimate = piece.inputs.iter().fold(0usize, |sum, r| {
-                sum.saturating_add(r.run.range_stored_estimate())
+            let (estimate, blocks) = piece.inputs.iter().fold((0usize, 0usize), |sum, r| {
+                let (bytes, blocks) = r.run.range_estimate();
+                (sum.0.saturating_add(bytes), sum.1.saturating_add(blocks))
             });
-            // Inputs, an eighth for recompression and copied frames, and
-            // each output run's footer and index minimum. It is not capped by
-            // the allowance: a piece above it waits to run alone.
+            // What the builder reserves, from the inputs: their stored bytes
+            // and an eighth for recompression, their blocks' held metadata,
+            // and each output run's fixed part and two whole keys, as long as
+            // the inputs' longest bounds. It is not capped by the capacity: a
+            // piece above it waits to run alone.
             let runs = estimate / self.estimated_run_bytes.max(1) + piece.inputs.len() + 1;
-            piece.request = estimate
-                .saturating_add(estimate / 8)
-                .saturating_add(runs.saturating_mul(1024))
-                .max(output_budget);
+            let key_len = piece.inputs.iter().filter_map(|r| r.run.key_range());
+            let key_len = key_len.map(|k| k.min.len().max(k.max.len())).max();
+            piece.request = crate::run::reservation_bound(
+                estimate.saturating_add(estimate / 8),
+                blocks,
+                runs,
+                key_len.unwrap_or(0),
+            )
+            .max(output_budget);
+            piece.need = self.workspace_need(&piece.inputs);
             #[cfg(test)]
             if forced != 0 {
                 piece.request = piece.request.min(forced_capacity);
@@ -260,23 +231,13 @@ impl CompactionJob<'_> {
                 n => piece.request = n,
             }
         }
-        let max_piece_needed = tasks
-            .iter()
-            .map(|p| crate::run::workspace_estimate(p.inputs.iter().map(|r| r.largest_block)))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let workers = self
-            .engine
-            .background_threads
-            .min(tasks.len())
-            .min(self.options.max_workspace_bytes / max_piece_needed)
-            .max(1);
+        let workers = self.engine.background_threads.min(tasks.len()).max(1);
         // Admit up to `workers` pieces at once by sizing the shared output
-        // capacity to the sum of the `workers` largest piece allowances,
+        // capacity to the sum of the `workers` largest piece requests,
         // bounded by `memory_limit` when configured. Unpublished output stays
         // within `capacity` because each running piece is capped by its
-        // `OutputBudget` and charged through `resources`.
+        // `OutputBudget` and charged through `resources`. Workspace is
+        // admitted per piece against the engine-wide bound.
         let mut requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
         requests.sort_unstable_by(|a, b| b.cmp(a));
         let sum = requests[..workers]
@@ -291,61 +252,44 @@ impl CompactionJob<'_> {
         } else {
             capacity
         };
+        #[cfg(test)]
+        let hard_cap = forced != 0;
+        #[cfg(not(test))]
+        let hard_cap = false;
         #[cfg(feature = "diagnostics")]
         let initial_requests: Vec<usize> = tasks.iter().map(|p| p.request).collect();
-        let pipeline = Pipeline {
-            queue: Mutex::new(Queue {
-                pending: tasks.into(),
-                reserved: 0,
-                running: 0,
-                stopped: false,
-                error: None,
-                report,
-                completed: 0,
-                peak_output: 0,
-                #[cfg(any(test, feature = "diagnostics"))]
-                peak_reserved: 0,
-                #[cfg(any(test, feature = "diagnostics"))]
-                peak_running: 0,
-                #[cfg(feature = "diagnostics")]
-                waited_pieces: 0,
-                #[cfg(feature = "diagnostics")]
-                take_wait_ns: 0,
-                #[cfg(feature = "diagnostics")]
-                piece_build_ns: 0,
-                #[cfg(feature = "diagnostics")]
-                thread_busy_ns: 0,
-                #[cfg(feature = "diagnostics")]
-                retries: 0,
-            }),
-            changed: Condvar::new(),
-            capacity,
-            #[cfg(test)]
-            hard_cap: forced != 0,
+        let mut queue = Queue {
+            pending: tasks.into(),
+            reserved: 0,
+            running: 0,
+            stopped: false,
+            error: None,
+            report,
+            completed: 0,
+            peak_output: 0,
+            #[cfg(any(test, feature = "diagnostics"))]
+            peak_reserved: 0,
+            #[cfg(any(test, feature = "diagnostics"))]
+            peak_running: 0,
+            #[cfg(feature = "diagnostics")]
+            waited_pieces: 0,
+            #[cfg(feature = "diagnostics")]
+            take_wait_ns: 0,
+            #[cfg(feature = "diagnostics")]
+            piece_build_ns: 0,
+            #[cfg(feature = "diagnostics")]
+            thread_busy_ns: 0,
+            #[cfg(feature = "diagnostics")]
+            retries: 0,
+            #[cfg(feature = "diagnostics")]
+            wait_started: None,
         };
         #[cfg(feature = "diagnostics")]
         self.engine
             .resources
             .output_limit
             .fetch_max(capacity, Relaxed);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let job = &self;
-                    let pipeline = &pipeline;
-                    scope.spawn(move || job.piece_worker(pipeline, workers))
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            }
-        });
-        let queue = pipeline
-            .queue
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        self.run_pieces(&mut queue, capacity, workers, hard_cap);
         #[cfg(any(test, feature = "diagnostics"))]
         {
             self.engine
@@ -402,117 +346,114 @@ impl CompactionJob<'_> {
         Ok(report)
     }
 
-    fn piece_worker(&self, pipeline: &Pipeline, workers: usize) {
-        let mut workspace = MergeWorkspace::new();
-        while let Some((mut piece, lease)) = pipeline.take() {
-            #[cfg(feature = "diagnostics")]
-            let piece_started = std::time::Instant::now();
-            #[cfg(any(test, feature = "diagnostics"))]
-            {
-                let queue = pipeline
-                    .queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.engine
-                    .resources
-                    .peak_reserved
-                    .fetch_max(queue.peak_reserved, Relaxed);
-                self.engine
-                    .resources
-                    .peak_active
-                    .fetch_max(queue.peak_running, Relaxed);
-            }
-            #[cfg(test)]
-            {
-                let hook = self.engine.before_piece.lock().unwrap().clone();
-                if let Some(hook) = hook {
-                    hook(piece.index);
+    /// Builds the queued pieces on the builder pool, `workers` at once
+    /// within `capacity`, and publishes each as it finishes, in any order.
+    fn run_pieces(&self, queue: &mut Queue, capacity: usize, workers: usize, hard_cap: bool) {
+        let mut held: HashMap<usize, (Piece, resources::BuildCharge)> = HashMap::new();
+        // Join running tasks before releasing their charges when unwinding.
+        let batch = builders::Batch::new(&self.engine.builders, builders::Priority::Compaction);
+        let class = self.build_class();
+        loop {
+            let resources = &self.engine.resources;
+            let charge = |piece: &Piece, blocking| {
+                if blocking {
+                    Some(resources.admit_build(class, piece.need))
+                } else {
+                    resources.try_admit_build(class, piece.need)
                 }
+            };
+            while let Some((piece, charge)) = queue.admit(capacity, workers, charge) {
+                let budget = crate::run::OutputBudget::new(&resources.outputs, piece.request);
+                let spec = self.spec(&piece.inputs, piece.need, Some(&budget));
+                let (index, live) = (piece.index, Arc::clone(&self.live));
+                #[cfg(test)]
+                let hook = self.engine.before_piece.lock().unwrap().clone();
+                batch.submit(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook(index);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    let started = std::time::Instant::now();
+                    // A dropped keyspace's pieces are not built.
+                    let built = live
+                        .load(Ordering::Acquire)
+                        .then(|| spec.build(&mut MergeWorkspace::new(), None));
+                    #[cfg(not(feature = "diagnostics"))]
+                    let ns = 0u64;
+                    #[cfg(feature = "diagnostics")]
+                    let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    (index, built, ns)
+                });
+                held.insert(index, (piece, charge));
             }
-            if self.dropped() {
-                // Pieces already building find the queue stopped.
-                pipeline
-                    .queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .stopped = true;
-                continue;
-            }
-            let budget =
-                crate::run::OutputBudget::new(&self.engine.resources.outputs, piece.request);
+            let Some((index, built, _build_ns)) = batch.next() else {
+                return;
+            };
             #[cfg(feature = "diagnostics")]
-            let build_started = std::time::Instant::now();
-            let result = self.build_inputs(
-                &piece.inputs,
-                &mut workspace,
-                None,
-                self.options.max_workspace_bytes / workers,
-                Some(budget.clone()),
-            );
-            #[cfg(feature = "diagnostics")]
-            let build_ns = build_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            let mut queue = pipeline
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let published = std::time::Instant::now();
+            let (mut piece, mut charge) = held.remove(&index).expect("admitted");
+            queue.reserved -= piece.request;
+            queue.running -= 1;
             #[cfg(feature = "diagnostics")]
             {
-                queue.piece_build_ns = queue.piece_build_ns.saturating_add(build_ns);
+                queue.piece_build_ns = queue.piece_build_ns.saturating_add(_build_ns);
             }
-            if !queue.stopped && !self.dropped() {
-                match result {
-                    Err(CompactionError::OutputLimit { .. }) if pipeline.grows(&piece) => {
-                        // Drop failed output, then retry with at least the
-                        // whole allowance, so alone, and double the request
-                        // each time. Output is finite, so this ends. The
-                        // shared cap is unchanged, and no partial range was exposed.
-                        piece.request = piece.request.saturating_mul(2).max(pipeline.capacity);
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            piece.waited = false;
-                            queue.retries += 1;
-                        }
-                        queue.pending.push_front(piece);
-                        #[cfg(feature = "diagnostics")]
-                        self.engine.resources.piece_retries.fetch_add(1, Relaxed);
+            match built {
+                _ if queue.stopped => {}
+                None => queue.stopped = true,
+                Some(Err(CompactionError::OutputLimit { .. }))
+                    if !hard_cap || piece.request < capacity =>
+                {
+                    // Drop failed output, then retry with at least the
+                    // whole allowance, so alone, and double the request
+                    // each time. Output is finite, so this ends. The
+                    // shared cap is unchanged, and no partial range was exposed.
+                    piece.request = piece.request.saturating_mul(2).max(capacity);
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    self.engine.resources.piece_retries.fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        piece.waited = false;
+                        queue.retries += 1;
                     }
-                    Err(error) => {
-                        queue.error = Some(error);
-                        queue.stopped = true;
-                    }
-                    Ok((output, charge)) => {
-                        let bytes = output.output_bytes + output.held_bytes;
-                        match self.publish_inputs(&piece.inputs, output, charge, false) {
-                            Ok(part) => {
-                                queue.completed += 1;
-                                queue.peak_output = queue.peak_output.max(bytes);
-                                add_report(&mut queue.report, part);
-                                if self.dropped() {
-                                    queue.stopped = true;
-                                }
-                            }
-                            Err(error) => {
-                                queue.error = Some(error);
+                    queue.pending.push_front(piece);
+                }
+                Some(Err(error)) => {
+                    queue.error = Some(error);
+                    queue.stopped = true;
+                }
+                Some(Ok(output)) => {
+                    let bytes = output.output_bytes + output.held_bytes;
+                    self.built(&mut charge);
+                    let result = self.publish_inputs(&piece.inputs, output, false);
+                    drop(piece);
+                    drop(charge);
+                    match result {
+                        Ok(part) => {
+                            queue.completed += 1;
+                            queue.peak_output = queue.peak_output.max(bytes);
+                            add_report(&mut queue.report, part);
+                            if self.dropped() {
                                 queue.stopped = true;
                             }
                         }
+                        Err(error) => {
+                            queue.error = Some(error);
+                            queue.stopped = true;
+                        }
                     }
                 }
-            } else {
-                queue.stopped = true;
-                drop(result);
             }
             #[cfg(feature = "diagnostics")]
             {
-                queue.thread_busy_ns = queue.thread_busy_ns.saturating_add(
-                    piece_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-                );
+                queue.thread_busy_ns =
+                    queue
+                        .thread_busy_ns
+                        .saturating_add(_build_ns.saturating_add(
+                            published.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                        ));
             }
-            drop(queue);
-            // Release input references and output accounting before admitting
-            // another piece. The lease also unwinds on a builder panic.
-            drop(budget);
-            drop(lease);
         }
     }
 }

@@ -22,6 +22,16 @@ pub struct MergeWorkspace {
 }
 
 impl MergeWorkspace {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.runs.capacity() * size_of::<ReadWorkspace>()
+            + self
+                .runs
+                .iter()
+                .map(ReadWorkspace::retained_bytes)
+                .sum::<usize>()
+            + (self.heap.capacity() + self.pending.capacity()) * size_of::<usize>()
+    }
+
     /// Creates an empty workspace, which allocates nothing until first used.
     pub fn new() -> Self {
         Self::default()
@@ -276,6 +286,20 @@ impl<'a> MergeCursor<'a> {
         Ok(above(head) && above(pending))
     }
 
+    /// Recovers the exact maximum using the boundary cursor's existing
+    /// workspace, passing every key of the block to `keys` if given.
+    pub(super) fn block_max(
+        &mut self,
+        out: &mut Vec<u8>,
+        keys: Option<super::reader::KeyVisitor<'_>>,
+    ) -> Result<(), CorruptRun> {
+        let b = self.boundary.expect("standing before a block");
+        self.cursors[b.input]
+            .single()
+            .expect("one run")
+            .block_max(out, keys)
+    }
+
     /// Passes over the reported block undecoded. The caller takes only a
     /// block whose records all have sequence 0.
     pub(super) fn take_block(&mut self) {
@@ -323,21 +347,25 @@ impl<'a> MergeCursor<'a> {
     /// Moves to the first record whose user key starts with `prefix` and
     /// iterates only while keys do, with the behavior of
     /// [`RunCursor::seek_prefix`](super::reader::RunCursor::seek_prefix)
-    /// applied to every input.
-    pub fn seek_prefix(&mut self, prefix: &[u8]) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_prefix(prefix))
+    /// applied to every input. `partition`, if known, is the hash of the
+    /// partition key every key with the prefix has: a group whose run there
+    /// rules it out by its partition filter decodes nothing.
+    pub fn seek_prefix(&mut self, prefix: &[u8], partition: Option<u64>) -> Result<(), CorruptRun> {
+        self.reposition(|cursor| cursor.seek_prefix(prefix, partition))
     }
 
     /// Moves every input before its first record at or above `target` and
     /// iterates only while keys are within `end`, with the behavior of
     /// [`RunCursor::seek_range`](super::reader::RunCursor::seek_range)
-    /// applied to every input.
+    /// applied to every input, and `partition` as for
+    /// [`seek_prefix`](Self::seek_prefix), for every key in bounds.
     pub fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
+        partition: Option<u64>,
     ) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_range(target, end))
+        self.reposition(|cursor| cursor.seek_range(target, end, partition))
     }
 
     fn reposition(
@@ -383,7 +411,6 @@ impl<'a> MergeCursor<'a> {
     }
 
     /// The input position holding the current record.
-    #[cfg(feature = "diagnostics")]
     pub(super) fn current_input(&self) -> Option<usize> {
         Some(self.cursors[*self.heap.first()?].position())
     }
@@ -421,12 +448,21 @@ impl<'a> MergeCursor<'a> {
     /// Removes identical copies of the current internal key, rejecting any
     /// disagreement, and returns the number removed.
     pub(crate) fn collapse_copies(&mut self) -> Result<usize, ReadError> {
+        self.collapse_copies_with(|_, _| {})
+    }
+
+    /// Also counts work from each identical copy before advancing it.
+    pub(super) fn collapse_copies_with(
+        &mut self,
+        mut consumed: impl FnMut(usize, Record<'_>),
+    ) -> Result<usize, ReadError> {
         let mut count = 0;
         while let Some(at) = self.next_copy() {
-            if let Some([(first, record), (other, copy)]) = self.copies(at)
-                && record.value != copy.value
-            {
-                return Err(conflict(record.key, record.seq, first, other));
+            if let Some([(first, record), (other, copy)]) = self.copies(at) {
+                if record.value != copy.value {
+                    return Err(conflict(record.key, record.seq, first, other));
+                }
+                consumed(other, copy);
             }
             self.drop_copy(at)?;
             count += 1;

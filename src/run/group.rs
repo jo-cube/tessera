@@ -29,7 +29,8 @@ pub(crate) trait RunList: fmt::Debug + Sync {
 #[derive(Debug)]
 pub(super) struct GroupCursor<'a> {
     cursor: RunCursor<'a>,
-    /// The list holding a group of several runs; `None` for a single run.
+    /// The list holding the group's runs; `None` for a run given alone, as a
+    /// view.
     runs: Option<&'a dyn RunList>,
     /// The positions of the group's runs.
     members: Range<usize>,
@@ -63,7 +64,7 @@ impl<'a> GroupCursor<'a> {
         let cursor = runs.run(members.start).view().cursor(workspace);
         Self {
             cursor,
-            runs: (members.len() > 1).then_some(runs),
+            runs: Some(runs),
             current: members.start,
             members,
             closed: false,
@@ -84,20 +85,38 @@ impl<'a> GroupCursor<'a> {
 
     /// Positions at the first record at or above `target` and reads only
     /// while keys are within `end`, as [`RunCursor::seek_range`] does.
+    /// `partition`, if known, is the hash of the partition key every key in
+    /// bounds has.
     pub(super) fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
+        partition: Option<u64>,
     ) -> Result<(), CorruptRun> {
         self.enter(target);
-        self.closed = false;
+        self.closed = self.excluded(partition);
+        if self.closed {
+            self.cursor.exhaust();
+            return Ok(());
+        }
         self.cursor.seek_range(target, end)
     }
 
     /// Positions at the first record whose key starts with `prefix` and reads
-    /// only while keys do, as [`RunCursor::seek_prefix`] does.
-    pub(super) fn seek_prefix(&mut self, prefix: &[u8]) -> Result<(), CorruptRun> {
+    /// only while keys do, as [`RunCursor::seek_prefix`] does. `partition`,
+    /// if known, is the hash of the partition key every key with the prefix
+    /// has.
+    pub(super) fn seek_prefix(
+        &mut self,
+        prefix: &[u8],
+        partition: Option<u64>,
+    ) -> Result<(), CorruptRun> {
         self.enter(prefix);
+        if self.excluded(partition) {
+            self.cursor.exhaust();
+            self.closed = true;
+            return Ok(());
+        }
         let result = self.cursor.seek_prefix(prefix);
         // A run cursor keeps a prefix only if some key could match it; it
         // never refuses the empty one. A refusal by the first run that could
@@ -126,6 +145,16 @@ impl<'a> GroupCursor<'a> {
             self.current = low;
             self.cursor.continue_into(runs.run(low).view());
         }
+    }
+
+    /// Whether the entered run's partition filter rules out the partition
+    /// key hashing to `partition`. Then no key in bounds is in that run, and
+    /// none is in a later one: the run's largest key is at or above the
+    /// seek's target, so it lies above every key in bounds, as later runs do.
+    fn excluded(&self, partition: Option<u64>) -> bool {
+        partition
+            .zip(self.runs)
+            .is_some_and(|(hash, runs)| runs.run(self.current).excludes_partition(hash))
     }
 
     /// Opens the next run if it can hold a key in bounds. Returns whether it
@@ -174,7 +203,7 @@ impl<'a> GroupCursor<'a> {
         self.cursor.head_key()
     }
 
-    /// The cursor of a group of one run, for copying its blocks forward.
+    /// The cursor of a run given alone, for copying its blocks forward.
     pub(super) fn single(&mut self) -> Option<&mut RunCursor<'a>> {
         self.runs.is_none().then_some(&mut self.cursor)
     }

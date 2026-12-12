@@ -275,7 +275,8 @@ fn a_released_table_is_charged_only_what_its_snapshots_can_hold() {
 }
 
 /// Snapshots after every write cost no generation: nothing is frozen or
-/// flushed for them, and a write after each copies one leaf at most.
+/// flushed for them, and a write or small batch after each copies one leaf
+/// at most.
 #[test]
 fn frequent_snapshots_freeze_and_flush_nothing() {
     let engine = Engine::in_memory(manual()).unwrap();
@@ -283,9 +284,17 @@ fn frequent_snapshots_freeze_and_flush_nothing() {
     for i in 0..2_000 {
         engine.ks().put(&key(i), b"0").unwrap();
     }
+    let mut batch = crate::WriteBatch::new();
     for i in 0..2_000 {
         let snapshot = engine.snapshot();
-        engine.ks().put(&key(i * 7 % 2_000), b"1").unwrap();
+        if i % 2 == 0 {
+            engine.ks().put(&key(i * 7 % 2_000), b"1").unwrap();
+        } else {
+            batch.clear();
+            batch.put(&engine.ks(), &key(i * 7 % 2_000), b"1");
+            batch.put(&engine.ks(), &key(i), b"0");
+            engine.write(&batch).unwrap();
+        }
         assert!(engine.engine_stats().active.pinned > 0);
         assert_eq!(value(&snapshot, &key(i * 7 % 2_000)).unwrap(), b"0");
     }
@@ -302,8 +311,10 @@ fn frequent_snapshots_freeze_and_flush_nothing() {
 fn pinned_history_is_charged_to_the_budget_until_the_snapshot_is_dropped() {
     // Leave room for the snapshot's copied partial arena chunk before rotation.
     const BUDGET: usize = 80 << 10;
+    // One partition, so the charge is exact rather than rolled up per partition.
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
+        partitions: Some(1),
         ..manual()
     })
     .unwrap();
@@ -452,11 +463,20 @@ fn a_point_read_keeps_no_replaced_run_alive_after_it_returns() {
         engine.flush().unwrap();
     }
     let ks = engine.ks();
+    let replaced: Vec<_> = engine
+        .core
+        .read_shared()
+        .only()
+        .runs
+        .iter()
+        .map(|run| run.run.retirement())
+        .collect();
     let mut reader = engine.reader();
     assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"1"[..]));
     assert_eq!(reader.get(&ks, b"c").unwrap(), None);
     assert!(compact_all(&engine) > 0);
     wait_until(|| engine.engine_stats().retained_sources == 0);
+    assert!(replaced.iter().all(|run| run.upgrade().is_none()));
     let stats = engine.engine_stats();
     assert_eq!(
         (stats.runs, stats.retained_sources, stats.retained_bytes),

@@ -1,10 +1,13 @@
-//! Run-local Bloom filters over user keys.
+//! Run-local Bloom filters over user keys, and over the partition keys
+//! [`PartitionKey`] finds in them.
 //!
 //! Filters accompany checkpoint run bytes with their own checksum. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
 //! format fixes the blocked layout and probe sequence below. Every version
-//! and tombstone contributes its key; a negative is exact.
+//! and tombstone contributes its key and its partition key; a negative is
+//! exact.
 
+use crate::PartitionKey;
 use std::fmt;
 
 /// Ten bits per distinct key in 512-bit blocks. With Poisson block occupancy,
@@ -166,10 +169,16 @@ impl KeyHashes {
     /// adjacent and hash alike. Two adjacent distinct keys with one hash are
     /// also kept once, which sets the same bits.
     pub(crate) fn add(&mut self, key: &[u8]) {
+        if !self.over {
+            self.add_hash(hash(key));
+        }
+    }
+
+    /// Notes a key by its hash, as [`add`](Self::add) does.
+    pub(crate) fn add_hash(&mut self, hash: u64) {
         if self.over {
             return;
         }
-        let hash = hash(key);
         if self.hashes.last() == Some(&hash) {
             return;
         }
@@ -204,6 +213,135 @@ impl KeyHashes {
             blocks,
             build_bytes: self.held_bytes(),
         })
+    }
+}
+
+/// A run keeps a partition filter only if it holds at least this many records
+/// per distinct partition key, so the filter costs at most 10/16 of a bit
+/// per record.
+const RECORDS_PER_PARTITION: usize = 16;
+
+/// A run's Bloom filter over the partition keys of its records, found by the
+/// rule `tag` names. A scan whose bounds share one partition key skips a run
+/// whose filter rules that key out.
+#[derive(Clone, Debug)]
+pub(crate) struct PartitionFilter {
+    filter: KeyFilter,
+    /// [`PartitionKey::tag`] of the rule that built the filter.
+    tag: u64,
+    /// Whether the rule the engine routes by now built it: always for a run
+    /// built since the engine opened, and for a recovered one if its tag is
+    /// the current rule's.
+    usable: bool,
+}
+
+impl PartitionFilter {
+    pub(crate) fn new(filter: KeyFilter, tag: u64, usable: bool) -> Self {
+        Self {
+            filter,
+            tag,
+            usable,
+        }
+    }
+
+    /// The filter, if the engine's rule built it.
+    pub(crate) fn usable(&self) -> Option<&KeyFilter> {
+        self.usable.then_some(&self.filter)
+    }
+
+    pub(crate) fn filter(&self) -> &KeyFilter {
+        &self.filter
+    }
+
+    pub(crate) fn tag(&self) -> u64 {
+        self.tag
+    }
+}
+
+/// The hashes of a run's distinct partition keys under `rule`, collected
+/// while it is built. Keys the rule does not fit add nothing: no scan the
+/// filter serves can match them.
+#[derive(Debug)]
+pub(crate) struct PartitionHashes {
+    changes: PartitionChanges,
+    hashes: KeyHashes,
+}
+
+impl PartitionHashes {
+    /// Hashes for `rule`, or `None` for a rule that finds no partition keys.
+    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
+        Some(Self {
+            changes: PartitionChanges::new(rule)?,
+            hashes: KeyHashes::new(),
+        })
+    }
+
+    pub(crate) fn add(&mut self, key: &[u8]) {
+        if !self.hashes.over
+            && let Some(hash) = self.changes.hash_if_new(key)
+        {
+            self.hashes.add_hash(hash);
+        }
+    }
+
+    pub(crate) fn add_hash(&mut self, hash: u64) {
+        self.hashes.add_hash(hash);
+    }
+
+    pub(crate) fn limit_to(&mut self, limit: usize) {
+        self.hashes.limit_to(limit);
+    }
+
+    /// The filter for a run of `records` records, or `None` if no record has
+    /// a partition key, too many partition keys were seen, or fewer than
+    /// [`RECORDS_PER_PARTITION`] records share each.
+    pub(crate) fn finish(self, records: usize) -> Option<PartitionFilter> {
+        let distinct = self.hashes.hashes.len();
+        if distinct.saturating_mul(RECORDS_PER_PARTITION) > records {
+            return None;
+        }
+        let filter = self.hashes.finish()?;
+        Some(PartitionFilter::new(filter, self.changes.rule.tag(), true))
+    }
+}
+
+/// The partition keys `rule` finds in keys seen in order, hashed only where
+/// one differs from the previous key's: in sorted keys a partition key
+/// usually spans many records.
+#[derive(Debug)]
+pub(crate) struct PartitionChanges {
+    rule: PartitionKey,
+    last: Vec<u8>,
+    seen: bool,
+}
+
+impl PartitionChanges {
+    /// Changes under `rule`, or `None` for a rule that finds no partition
+    /// keys.
+    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
+        (rule != PartitionKey::WholeKey).then(|| Self {
+            rule,
+            last: Vec::new(),
+            seen: false,
+        })
+    }
+
+    /// Forgets the previous partition key so the next key is always hashed.
+    pub(crate) fn reset(&mut self) {
+        self.seen = false;
+    }
+
+    /// The hash of `key`'s partition key, unless the rule finds none or it is
+    /// the previous key's.
+    pub(crate) fn hash_if_new(&mut self, key: &[u8]) -> Option<u64> {
+        let slice = self.rule.slice(key)?;
+        if self.seen && self.last == slice {
+            return None;
+        }
+        self.seen = true;
+        self.last.clear();
+        self.last.extend_from_slice(slice);
+        Some(hash(slice))
     }
 }
 
@@ -274,15 +412,116 @@ mod tests {
         assert_eq!(hashes.finish().unwrap().bytes(), 64);
     }
 
+    /// Over edge keys with repeated versions, key limits drawn below and
+    /// above the keys seen, and partition rules of every kind: a key filter
+    /// exists only for some keys within its limit and holds every key, as
+    /// does the same filter decoded from its words; a partition filter exists
+    /// only where at least sixteen records share each partition key, carries
+    /// its rule's tag, and holds every partition key the rule finds, built or
+    /// decoded.
     #[test]
-    fn no_filter_without_keys_or_beyond_the_limit() {
-        assert!(KeyHashes::new().finish().is_none());
-        let mut hashes = KeyHashes::with_limit(2);
-        for key in [&b"a"[..], b"b", b"c"] {
-            hashes.add(key);
+    fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
+        let mut rng = crate::test_support::Rng(0x6669_6c74);
+        let rules = [
+            PartitionKey::Prefix(1),
+            PartitionKey::Prefix(3),
+            PartitionKey::Until(0xff),
+            PartitionKey::Until(b'/'),
+        ];
+        let mut reach = [0; 3];
+        for case in 0..240 {
+            let max_len = [12, 96, 600][rng.below(3)];
+            let count = rng.below(400);
+            let keys = match count {
+                0 => Vec::new(),
+                _ => crate::test_support::edge_keys(&mut rng, count, max_len),
+            };
+            let limit = [count / 2, count, MAX_FILTER_KEYS][rng.below(3)];
+            let rule = rules[rng.below(rules.len())];
+            let mut hashes = KeyHashes::with_limit(limit);
+            let mut partitions = PartitionHashes::new(rule).unwrap();
+            let mut records = 0;
+            for key in &keys {
+                for _ in 0..1 + rng.below(40) {
+                    hashes.add(key);
+                    partitions.add(key);
+                    records += 1;
+                }
+            }
+            let context = format!("case {case} {rule:?} limit {limit}");
+
+            let filter = hashes.finish();
+            assert_eq!(filter.is_some(), count > 0 && count <= limit, "{context}");
+            if let Some(filter) = filter {
+                let words: Vec<u8> = filter.encoded().flatten().collect();
+                let decoded = KeyFilter::decode(&words).unwrap();
+                for key in &keys {
+                    let hash = hash(key);
+                    assert!(filter.may_contain(hash), "{context} {key:02x?}");
+                    assert!(decoded.may_contain(hash), "{context} {key:02x?}");
+                }
+                reach[0] += 1;
+            }
+
+            let mut slices: Vec<&[u8]> = keys.iter().filter_map(|key| rule.slice(key)).collect();
+            slices.dedup();
+            let partition = partitions.finish(records);
+            let shared = !slices.is_empty() && slices.len() * RECORDS_PER_PARTITION <= records;
+            assert_eq!(partition.is_some(), shared, "{context}");
+            reach[1 + usize::from(shared)] += 1;
+            if let Some(partition) = partition {
+                assert_eq!(partition.tag(), rule.tag(), "{context}");
+                let usable = partition.usable().unwrap();
+                let words: Vec<u8> = usable.encoded().flatten().collect();
+                let decoded = KeyFilter::decode(&words).unwrap();
+                for slice in slices {
+                    let hash = hash(slice);
+                    assert!(usable.may_contain(hash), "{context} {slice:02x?}");
+                    assert!(decoded.may_contain(hash), "{context} {slice:02x?}");
+                }
+            }
         }
-        assert!(hashes.hashes.is_empty());
-        assert!(hashes.finish().is_none());
+        assert!(reach.iter().all(|&n| n > 0), "{reach:?}");
+    }
+
+    #[test]
+    fn partition_filters_hold_partition_keys_shared_by_sixteen_records() {
+        let rule = PartitionKey::Until(b'/');
+        let build = |keys: usize, records: usize| {
+            let mut hashes = PartitionHashes::new(rule).unwrap();
+            for key in 0..keys {
+                for record in 0..records {
+                    hashes.add(format!("{key}/{record}").as_bytes());
+                }
+            }
+            // A key the rule does not fit adds nothing.
+            hashes.add(b"unfit");
+            hashes.finish(keys * records + 1)
+        };
+        let filter = build(10, 16).unwrap();
+        let usable = filter.usable().unwrap();
+        assert!((0..10).all(|key| usable.may_contain(hash(key.to_string().as_bytes()))));
+        assert_eq!(filter.tag(), rule.tag());
+        assert_eq!(usable.bytes(), 64);
+        assert!(build(10, 15).is_none());
+        assert!(PartitionHashes::new(PartitionKey::WholeKey).is_none());
+    }
+
+    #[test]
+    fn rules_finding_different_partition_keys_have_different_tags() {
+        fn custom(_: &[u8]) -> Option<usize> {
+            Some(1)
+        }
+        let tags = [
+            PartitionKey::Prefix(1).tag(),
+            PartitionKey::Prefix(2).tag(),
+            PartitionKey::Until(1).tag(),
+            PartitionKey::Until(2).tag(),
+        ];
+        assert!(tags.iter().all(|&tag| tag != 0));
+        assert!((1..tags.len()).all(|i| !tags[..i].contains(&tags[i])));
+        assert_eq!(PartitionKey::Custom(custom).tag(), 0);
+        assert_eq!(PartitionKey::WholeKey.tag(), 0);
     }
 
     /// The buffer never holds more than its limit, nor much more than twice

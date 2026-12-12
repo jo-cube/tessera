@@ -18,39 +18,16 @@
 //!
 //! # Format
 //!
-//! All integers are either canonical unsigned LEB128 (`varint`) or
-//! little-endian `u32`. A given record sequence always encodes to the same
-//! bytes.
-//!
-//! ```text
-//! block   := record* restart* restart_count
-//! restart := u32        byte offset of a record from the start of the block
-//! restart_count := u32  number of restart entries
-//!
-//! record  := shared suffix_len value_tag seq suffix value
-//! shared     := varint  key bytes reused from the previous record's key
-//! suffix_len := varint  length of suffix
-//! value_tag  := varint  0 for a tombstone, otherwise value length + 1
-//! seq        := varint  full 64-bit sequence number
-//! suffix     := suffix_len bytes
-//! value      := value_tag - 1 bytes, absent for a tombstone
-//! ```
-//!
-//! Invariants of a valid block, all checked by [`RecordWalk`]:
-//!
-//! - Internal keys `(user key, seq)` strictly increase in block order, where
-//!   user keys compare ascending and sequence numbers descending. Strictness
-//!   means an internal key appears at most once.
-//! - `shared` never exceeds the previous key's length and is 0 for the first
-//!   record. A record's key is `previous_key[..shared] + suffix`.
-//! - Restart offsets strictly increase, each lands on a record boundary whose
-//!   `shared` is 0, and the first is 0 whenever the block has records. Restart
-//!   keys are therefore stored whole and can be binary searched in place.
-//! - Keys, values and the block respect [`MAX_KEY_LEN`], [`MAX_VALUE_LEN`] and
-//!   [`MAX_BLOCK_LEN`]. Records exactly fill the bytes before the directory.
-//!
-//! The restart spacing is a builder policy and is not part of the format, and
-//! neither is maximal prefix sharing: readers accept any valid placement.
+//! Flags, record count, metadata length and suffix length form a 13-byte
+//! header. A common value tag follows when flagged. The restart directory,
+//! record metadata, key suffixes and contiguous values follow in that order.
+//! Integers are canonical unsigned LEB128 or little-endian u32. Metadata
+//! stores shared/suffix lengths (one byte each when flagged), value tags
+//! unless common, and sequences unless all zero. Tag 0 means a tombstone;
+//! other tags mean value length plus one. Restart records have shared=0.
+//! Each restart stores a suffix offset, a metadata offset unless metadata has
+//! a fixed two-byte stride, and a value offset unless values have common width.
+//! Readers validate exact region coverage, restart placement and key order.
 
 mod builder;
 mod reader;
@@ -84,13 +61,15 @@ pub const MAX_VALUE_LEN: usize = 1 << 26;
 /// does not invalidate existing blocks.
 pub const MAX_BLOCK_LEN: usize = 1 << 27;
 
-/// Width of one restart entry, and of the trailing restart count.
-const U32_LEN: usize = size_of::<u32>();
+const HEADER_LEN: usize = 13;
+const ZERO_SEQ: u8 = 1;
+const FIXED_VALUE: u8 = 2;
+const U8_META: u8 = 4;
 
 /// Any record within the key and value limits fits in an empty block, so
 /// [`BuildError::BlockFull`] always means "start a new block".
 const _: () =
-    assert!(MAX_KEY_LEN + MAX_VALUE_LEN + 4 * varint::MAX_LEN + 2 * U32_LEN <= MAX_BLOCK_LEN);
+    assert!(MAX_KEY_LEN + MAX_VALUE_LEN + 4 * varint::MAX_LEN + HEADER_LEN + 12 <= MAX_BLOCK_LEN);
 
 /// The payload of a record: either value bytes or a deletion marker.
 ///

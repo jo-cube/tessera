@@ -107,10 +107,9 @@ mod tests {
     }
 
     #[test]
-    fn output_budget_refusal_during_probe_stops_cleanly() {
+    fn output_budget_refusal_during_block_sealing_stops_cleanly() {
         let counters = Arc::new(OutputCounters::default());
-        // Allows footer/header reserve (240), the first key (4), and one block
-        // index entry (84) during probe(), then refuses on the second block.
+        // Refuse while sealing the first few blocks.
         let budget = OutputBudget::new(&counters, 340);
         let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 512);
         builder.limit_filter_build_bytes(0);
@@ -133,14 +132,17 @@ mod tests {
                 break;
             }
         }
-        assert!(refused_during_add, "refusal must occur during probe in add");
-        // probe() must stop on the refused block rather than continuing to
-        // append the remaining ~240 records of the 64 KiB sample onto it.
         assert!(
-            builder.open_block_len() < 16,
-            "probe kept appending after refusal: {} records in open block",
-            builder.open_block_len()
+            refused_during_add,
+            "refusal must occur while adding records"
         );
+        let open = builder.open_block_len();
+        for key in 400..420u32 {
+            builder
+                .add(&key.to_be_bytes(), 0, Value::Bytes(&value))
+                .unwrap();
+        }
+        assert_eq!(builder.open_block_len(), open, "appended after refusal");
         assert!(builder.finish_checked().is_err());
         assert!(budget.used.load(Relaxed) <= budget.limit());
         drop(budget);
@@ -153,9 +155,8 @@ mod tests {
         // Enough room for the sampled 64 KiB prefix (16 KiB dictionary +
         // prefix frames + index) plus a couple of continuation blocks, then
         // refuses mid-continuation.
-        let budget = OutputBudget::new(&counters, 19 << 10);
+        let budget = OutputBudget::new(&counters, 24 << 10);
         let mut builder = RunBuilder::new(Codec::Zstd);
-        builder.limit_segment_len(crate::run::RAW_BLOCK_CAP);
         builder.limit_filter_build_bytes(0);
         builder.limit_output(budget.clone());
         let mut state = 0x517c_c1b7_2722_0a95u64;

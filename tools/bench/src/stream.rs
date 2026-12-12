@@ -567,8 +567,14 @@ pub fn crash<L: Workload>(
 ) -> (Store, usize) {
     let heap_now = || live_heap().saturating_sub(base);
     let heap_crash = heap_now();
+    // `drain()` waits for `Tail::Level0` only and may leave a level-0 tail run;
+    // it does not wait for the quiet-period promotion to deeper levels.
     store.drain();
     amp(row, mark, store.counters(), plan.logical, "drained_");
+    row.v("stored_bytes_state", "drained");
+    if let Some(engine) = store.engine() {
+        row.v("drained_level0_runs", engine.engine_stats().level0_runs);
+    }
     row.v("settled_heap_bytes", heap_now());
     let stored_crash = store.counters()[2];
     drop(store);

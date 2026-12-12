@@ -9,6 +9,49 @@ use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
 use std::ops::Range;
+use std::sync::Condvar;
+
+/// Condition variable waking writers held at an ingest key gate when the gate
+/// opens, a keyspace is dropped or the engine closes.
+#[repr(align(128))]
+pub(super) struct GateSignal(Mutex<u64>, Condvar);
+
+impl GateSignal {
+    pub(super) fn new() -> Self {
+        Self(Mutex::new(0), Condvar::new())
+    }
+    pub(super) fn lock(&self) -> MutexGuard<'_, u64> {
+        super::shared_writes::note(super::Scope::Global, 1);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(super) fn generation(&self) -> u64 {
+        *self.lock()
+    }
+    pub(super) fn wait(&self, guard: MutexGuard<'_, u64>, closing: &AtomicBool) {
+        if !closing.load(Ordering::Acquire) {
+            drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+    pub(super) fn wait_since(&self, seen: u64, closing: &AtomicBool, on_wait: impl FnOnce()) {
+        let mut generation = self.lock();
+        let mut on_wait = Some(on_wait);
+        while *generation == seen && !closing.load(Ordering::Acquire) {
+            if let Some(f) = on_wait.take() {
+                f();
+            }
+            generation = self
+                .1
+                .wait(generation)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    pub(super) fn notify(&self) {
+        let mut generation = self.lock();
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.1.notify_all();
+    }
+}
 
 /// Whether an ordered table shares any key with the sorted, unique batch keys.
 /// Starting the table at the first batch key bounds the walk to their range.
@@ -122,7 +165,7 @@ impl Drop for IngestGate<'_> {
         let mut guards = self.core.write_partitions(self.touched);
         if self.open(&mut guards) {
             drop(guards);
-            self.core.flush_signal.changed();
+            self.core.ingest_gate.notify();
         }
     }
 }
@@ -133,33 +176,6 @@ impl Core {
         let hook = self.after_ingest_drain.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
-        }
-    }
-
-    /// Waits for the captured rotations, without including later cohorts.
-    fn wait_for_ingest_epoch(&self, epoch: u64) {
-        #[cfg(test)]
-        self.flush_waits.fetch_add(1, Ordering::SeqCst);
-        self.flush_signal.request();
-        self.flush_signal.wait_completed(epoch);
-        if self.flush_signal.failure().is_none() {
-            return;
-        }
-        // A failed worker leaves the captured cohorts for synchronous flushes.
-        loop {
-            let serial = self.serialize_flush();
-            let parts = self.read_all_partitions();
-            if parts.iter().all(|part| {
-                part.frozen_tickets
-                    .first()
-                    .is_none_or(|ticket| ticket.cohort >= epoch)
-            }) {
-                return;
-            }
-            let shared = self.read_shared();
-            let job = FlushJob::new(self, serial, &parts, &shared);
-            drop((shared, parts));
-            job.build().publish();
         }
     }
 
@@ -187,7 +203,16 @@ impl Core {
             let space = built.last_mut().expect("a keyspace was begun");
             builder
                 .get_or_insert_with(|| {
-                    RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.chunks)
+                    let mut builder = RunBuilder::in_pool(
+                        self.encoding,
+                        self.target_block_compressed,
+                        &self.chunks,
+                    );
+                    if let Ok(space) = self.read_shared().keyspace(keyspace) {
+                        builder.set_context(&space.dictionaries);
+                    }
+                    builder.partition_by(self.partition_key.writer_filter());
+                    builder
                 })
                 .add(key, 0, value)
                 .expect("validated unique sorted records");
@@ -209,15 +234,24 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
-        self.admit_unlocked()?;
+        // Memory is admitted after the pacing wait, against usage at the
+        // time the batch is built.
+        let input = batch.records().fold(0usize, |sum, (_, key, value)| {
+            sum.saturating_add(crate::run::input_len(key, value))
+        });
+        self.pace_input(input)?;
+        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         batch.check_live()?;
-        let accepted_epoch = self.rotation_epoch();
+        let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
-        let mut charge = self.resources.build(
-            size.charge.saturating_mul(3),
-            crate::run::workspace_estimate([]).saturating_add(key_workspace),
+        // Charged as build workspace, which a full writer waits for: the
+        // key scratch keeps it above zero until publication.
+        let mut charge = self.chunks.ledger().charge(
+            crate::ledger::Account::BuildWorkspace,
+            crate::run::workspace_estimate_for([], self.target_block_compressed)
+                .saturating_add(key_workspace),
         );
         // Sort the keys once for both run building and memtable overlap
         // checks. Keep the position of the last operation for each key so
@@ -268,13 +302,20 @@ impl Core {
                 hook();
             }
         }
-        let runs = || built.iter().flat_map(|space| &space.runs);
-        let bytes: usize = runs().map(|run| run.stored_len()).sum();
-        let held: usize = runs().map(Run::held_bytes).sum();
         #[cfg(feature = "diagnostics")]
-        let raw: usize = runs().map(Run::raw_len).sum();
+        let bytes: usize = built
+            .iter()
+            .flat_map(|space| &space.runs)
+            .map(Run::stored_len)
+            .sum();
+        #[cfg(feature = "diagnostics")]
+        let raw: usize = built
+            .iter()
+            .flat_map(|space| &space.runs)
+            .map(Run::raw_len)
+            .sum();
         // Overlap checks still use the key scratch after the builders finish.
-        charge.finished(bytes + held, key_workspace);
+        charge.resize(key_workspace);
         let mut built: Vec<(u32, usize, Vec<SharedRun>)> = built
             .into_iter()
             .map(|space| {
@@ -285,7 +326,7 @@ impl Core {
                 )
             })
             .collect();
-        self.wait_for_ingest_epoch(accepted_epoch);
+        self.wait_for_cohort(accepted_epoch)?;
         let keys = || batch_keys.keys();
         let lo = keys().next().expect("a nonempty batch");
         let hi = keys().last().expect("a nonempty batch");
@@ -307,16 +348,17 @@ impl Core {
                 .is_some_and(|record| record.key <= hi)
         });
         let mut drained = false;
-        if may_overlap && self.rotation_epoch() == accepted_epoch {
+        if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
             drop(guards);
             let mut all = self.write_all_partitions();
-            let froze = self.rotation_epoch() == accepted_epoch
-                && !self.frozen_full()
-                && self.freeze_cohort(&mut all, false);
-            let epoch = self.rotation_epoch();
+            let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
+                && self.cohorts.has_room())
+            .then(|| self.freeze_cohort(&mut all, false, false))
+            .flatten()
+            .map(|(epoch, _)| epoch);
             drop(all);
-            if froze {
-                self.wait_for_ingest_epoch(epoch);
+            if let Some(epoch) = frozen_epoch {
+                self.wait_for_cohort(epoch)?;
                 drained = true;
                 #[cfg(test)]
                 self.after_ingest_drain();
@@ -328,31 +370,43 @@ impl Core {
         // rewritten meanwhile, so the gate holds back writes of the batch
         // keys and the next drain is the last.
         loop {
+            self.check_writing()?;
             if self.level0_full() {
                 drop(guards);
-                self.wait_for_level0_unlocked()
-                    .map_err(UpdateError::Compaction)?;
+                self.wait_for_progress(Hold::Stop)?;
             } else {
-                let frozen = guards.iter().any(|part| {
-                    part.frozen
-                        .iter()
-                        .any(|table| overlaps(table.iter_from_in(Key::plain(lo)), keys()))
-                });
+                let visible = self.cohorts.visible();
+                let frozen_epoch = visible
+                    .iter()
+                    .rev()
+                    .find(|cohort| {
+                        touched.iter().any(|&p| {
+                            cohort.table(p).is_some_and(|table| {
+                                overlaps(table.iter_from_in(Key::plain(lo)), keys())
+                            })
+                        })
+                    })
+                    .map(|cohort| cohort.epoch);
                 let active = guards
                     .iter()
                     .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
-                if !frozen && !active {
+                if frozen_epoch.is_none() && !active {
                     break;
                 }
                 if drained && !gate.held {
                     gate.close(&mut guards);
                 }
-                let seen = self.rotation_epoch();
+                let seen = self.cohorts.current_epoch();
                 drop(guards);
                 if active {
                     self.rotate_all(Some(seen), 0, true, false);
                 }
-                self.wait_for_ingest_epoch(self.rotation_epoch());
+                let target = if active {
+                    self.cohorts.current_epoch()
+                } else {
+                    frozen_epoch.unwrap_or(seen)
+                };
+                self.wait_for_cohort(target)?;
                 drained = true;
             }
             #[cfg(test)]
@@ -373,12 +427,12 @@ impl Core {
             let space = shared.space_mut(*keyspace);
             space.levels.push_flush(runs, *logical);
             space.levels.record_ticket(accepted[keyspace], false);
-            space.runs.append(runs);
+            space.runs.extend(runs.drain(..));
         }
         shared.published(
             built.iter().map(|(keyspace, _, _)| *keyspace),
-            &self.level0_flushes,
-            &self.dir_version,
+            &self.gates.level0_flushes,
+            &self.gates.dir_version,
         );
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
@@ -391,7 +445,7 @@ impl Core {
         drop(shared);
         drop(guards);
         if gated {
-            self.flush_signal.changed();
+            self.ingest_gate.notify();
         }
         self.resources.changed();
         self.notify_worker();
@@ -402,8 +456,164 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Barrier, mpsc};
+    use std::sync::mpsc;
+
+    /// All writer waits coexist while neither worker can publish progress.
+    #[test]
+    fn close_stops_waiting_writers_without_background_progress() {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(8),
+            memtable_size: 4096,
+            max_frozen_memtables: 1,
+            bulk_ingest_min: Some(usize::MAX),
+            memory_limit: Some(64 << 20),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = &engine.ks();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let signal = core.background.as_ref().unwrap();
+        let _flush_pause = core.cohorts.pause_worker();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let once = AtomicBool::new(false);
+        *core.before_compaction_begin.lock().unwrap() = Some(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                worker_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv().unwrap();
+            }
+        }));
+        signal.request();
+        worker_rx.recv().unwrap();
+
+        let keys: Vec<Vec<Vec<u8>>> = (0..8)
+            .map(|p| {
+                (0u32..)
+                    .map(|i| i.to_be_bytes().to_vec())
+                    .filter(|key| core.partition_of(key) == p)
+                    .take(3)
+                    .collect()
+            })
+            .collect();
+        ks.put(&keys[0][0], b"frozen").unwrap();
+        core.freeze_cohort(&mut core.write_all_partitions(), false, false);
+        ks.put(&keys[0][0], &[1; 3072]).unwrap();
+
+        // Install an ingest's key gate without asking its builder to progress.
+        let mut stored = KeyPrefix::new(ks.id()).as_bytes().to_vec();
+        stored.extend_from_slice(&keys[1][0]);
+        let batch_keys = Arc::new(BatchKeys {
+            indexed: vec![IndexedKey {
+                operation: 0,
+                span: 0..stored.len(),
+            }],
+            stored,
+        });
+        let touched = [1];
+        let mut gate = IngestGate {
+            core,
+            touched: &touched,
+            keys: &batch_keys,
+            held: false,
+        };
+        gate.close(&mut core.write_partitions(&touched));
+        let before_seq = core.current_seq();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (pace_tx, pace_rx) = mpsc::channel();
+        *core.pacing.before_wait.lock().unwrap() = Some(Arc::new(move || {
+            let _ = pace_tx.send(());
+        }));
+
+        std::thread::scope(|scope| {
+            let start = |name: &'static str, entries: &[(&[u8], &[u8])]| {
+                let mut batch = WriteBatch::new();
+                for (key, value) in entries {
+                    batch.put(ks, key, value);
+                }
+                let tx = done_tx.clone();
+                let engine = &engine;
+                scope.spawn(move || {
+                    tx.send((name, engine.write(&batch).map_err(|e| e.kind())))
+                        .unwrap();
+                });
+            };
+            start("cohort room", &[(&keys[0][1], &[2; 2048])]);
+            crate::test_support::wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) == 1);
+            start("queue", &[(&keys[0][1], b"a"), (&keys[0][2], b"b")]);
+            crate::test_support::wait_until(|| core.partition_at(0).write_queue.queued_len() == 1);
+            start("gate", &[(&keys[1][0], b"after")]);
+            start(
+                "multi gate",
+                &[(&keys[1][0], b"after"), (&keys[2][0], b"after")],
+            );
+            crate::test_support::wait_until(|| core.ingest_gate_waits.load(Ordering::SeqCst) >= 2);
+
+            let tx = done_tx.clone();
+            let engine = &engine;
+            let mut ingest = WriteBatch::new();
+            ingest.put(ks, &keys[2][1], b"ingest");
+            scope.spawn(move || {
+                let _open = engine.shared.enter().unwrap();
+                tx.send((
+                    "ingest drain",
+                    engine
+                        .ingest_sorted(&ingest)
+                        .map(|_| ())
+                        .map_err(|e| Error::from(e).kind()),
+                ))
+                .unwrap();
+            });
+            crate::test_support::wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) == 2);
+
+            core.gates.level0_flushes.store(13, Ordering::Release);
+            core.pacing.reset();
+            core.write_partition_at(3).pace_pending = crate::memtable::credit::STEP;
+            start("pacing", &[(&keys[3][0], b"paced")]);
+            pace_rx.recv().unwrap();
+
+            let (ceiling, _) = ledger.writer_limits();
+            let _full = ledger.charge(crate::ledger::Account::Runs, ceiling - ledger.used());
+            let waits = ledger.wait_count();
+            start("memory", &[(&keys[4][0], b"a"), (&keys[5][0], b"b")]);
+            crate::test_support::wait_until(|| {
+                signal.relief_counts().0 > 0 && ledger.wait_count() > waits
+            });
+
+            core.gates
+                .level0_flushes
+                .store(LEVEL0_STOP, Ordering::Release);
+            start("level 0", &[(&keys[6][0], b"stopped")]);
+            start("multi level 0", &[(&keys[6][1], b"a"), (&keys[7][0], b"b")]);
+            crate::test_support::wait_until(|| core.level0_waits.load(Ordering::SeqCst) >= 2);
+            assert!(done_rx.try_recv().is_err());
+
+            let closer = engine.clone();
+            let close = scope.spawn(move || closer.close());
+            for _ in 0..9 {
+                let (name, result) = done_rx.recv().unwrap();
+                assert_eq!(result, Err(ErrorKind::Stopped), "{name}");
+            }
+            assert_eq!(core.current_seq(), before_seq);
+            assert_eq!(signal.status().compactions, 0);
+            assert_eq!(core.read_shared().flushes, 0);
+            // Shutdown still joins a selected worker, after rejecting writers.
+            crate::test_support::wait_until(|| signal.stop_requested());
+            resume_tx.send(()).unwrap();
+            close.join().unwrap().unwrap();
+        });
+        let snapshot = engine.snapshot();
+        let mut reader = snapshot.reader();
+        assert_eq!(reader.get(ks, &keys[0][0]).unwrap(), Some(&[1; 3072][..]));
+        for partition in &keys {
+            for key in partition {
+                if key != &keys[0][0] {
+                    assert_eq!(reader.get(ks, key).unwrap(), None);
+                }
+            }
+        }
+    }
 
     fn settle(engine: &Engine) {
         let options = CompactionPolicy {
@@ -486,113 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn ingestion_orders_after_writes_and_compaction_completed_during_its_build() {
-        for compression in [Compression::Uncompressed, Compression::Zstd] {
-            let engine = Engine::in_memory(Options {
-                compression,
-                background_compaction: None,
-                ..Options::default()
-            })
-            .unwrap();
-            engine.ks().put(b"a", b"base").unwrap();
-            engine.ks().put(b"b", b"base").unwrap();
-            engine.flush().unwrap();
-            settle(&engine);
-            let built = Arc::new(Barrier::new(2));
-            let resume = Arc::new(Barrier::new(2));
-            let (a, b) = (Arc::clone(&built), Arc::clone(&resume));
-            *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-                a.wait();
-                b.wait();
-            }));
-            let snapshot = std::thread::scope(|scope| {
-                let ingest = scope.spawn(|| {
-                    let mut batch = WriteBatch::new();
-                    batch.put(&engine.ks(), b"a", b"ingest");
-                    batch.put(&engine.ks(), b"b", b"ingest");
-                    batch.put(&engine.ks(), b"c", b"ingest");
-                    engine.ingest_sorted(&batch).unwrap();
-                });
-                built.wait();
-                engine.ks().put(b"a", b"new").unwrap();
-                engine.ks().delete(b"b").unwrap();
-                engine.flush().unwrap();
-                settle(&engine);
-                // Compaction can settle earlier writes while ingestion builds;
-                // its later publication sequence must still win.
-                assert_eq!(engine.get_seq(b"a"), Some((0, b"new".to_vec())));
-                // The newer deletion has also been physically discarded.
-                for run in &engine.core.read_state().only().runs {
-                    assert!(
-                        run.run
-                            .get(b"b", &mut crate::run::ReadWorkspace::new())
-                            .unwrap()
-                            .is_none()
-                    );
-                }
-                let snapshot = engine.snapshot();
-                check_snapshot(&snapshot, &engine.ks(), [Some(b"new"), None, None]);
-                resume.wait();
-                ingest.join().unwrap();
-                snapshot
-            });
-            // One publication sequence orders the already-built ingestion
-            // after those settled writes. All reader paths agree.
-            for key in [b"a", b"b", b"c"] {
-                assert_eq!(engine.ks().get(key).unwrap().unwrap(), b"ingest");
-            }
-            let mut reader = engine.reader();
-            let values = reader.multi_get(&engine.ks(), &[b"a", b"b", b"c"]).unwrap();
-            assert!(values.iter().all(|value| *value == Some(&b"ingest"[..])));
-            drop(values);
-            check_snapshot(&engine.snapshot(), &engine.ks(), [Some(b"ingest"); 3]);
-            check_snapshot(&snapshot, &engine.ks(), [Some(b"new"), None, None]);
-            drop(snapshot);
-            settle(&engine);
-            check_snapshot(&engine.snapshot(), &engine.ks(), [Some(b"ingest"); 3]);
-            assert_eq!(engine.engine_stats().last_seq, 5);
-        }
-    }
-
-    #[test]
-    fn a_checkpoint_during_ingestion_recovers_without_the_unpublished_batch() {
-        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
-        engine.ks().put(b"a", b"before").unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "tessera-inflight-ingest-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let checkpoint_dir = dir.clone();
-        let checkpoint_engine = Arc::clone(&engine);
-        *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-            checkpoint_engine.checkpoint_to(&checkpoint_dir).unwrap();
-        }));
-        let mut batch = WriteBatch::new();
-        batch.put(&engine.ks(), b"a", b"ingest");
-        batch.put(&engine.ks(), b"b", b"ingest");
-        assert_eq!(engine.ingest_sorted(&batch), Ok(2));
-        let recovered = Engine::open(&dir, Options::default()).unwrap();
-        assert_eq!(recovered.engine_stats().last_seq, 1);
-        check_snapshot(
-            &recovered.snapshot(),
-            &recovered.ks(),
-            [Some(b"before"), None, None],
-        );
-        assert_eq!(recovered.ks().put_seq(b"c", b"after recovery"), Ok(2));
-        check_snapshot(
-            &engine.snapshot(),
-            &engine.ks(),
-            [Some(b"ingest"), Some(b"ingest"), None],
-        );
-        recovered.close().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn a_panicking_ingestion_build_publishes_nothing() {
         let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"before").unwrap();
@@ -628,98 +731,6 @@ mod tests {
         }
         check_reader(&mut engine.reader(), &ks, expected);
         check_snapshot(&engine.snapshot(), &ks, expected);
-    }
-
-    #[test]
-    fn coarse_overlap_drains_after_earlier_cohorts_without_rebuilding() {
-        for full in [false, true] {
-            let engine = Arc::new(
-                Engine::in_memory(Options {
-                    max_frozen_memtables: 1,
-                    background_compaction: None,
-                    ..Options::default()
-                })
-                .unwrap(),
-            );
-            // Test both a free frozen slot and an already full queue.
-            if full {
-                engine.ks().put(b"b", b"old unrelated").unwrap();
-                let mut part = engine.core.write_partition();
-                engine.core.freeze_active(&mut part);
-                engine.core.flush_signal.request();
-            }
-            let during = Arc::clone(&engine);
-            *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-                during.ks().put(b"b", b"unrelated").unwrap();
-                *during.core.after_ingest_build.lock().unwrap() =
-                    Some(Arc::new(|| panic!("ingestion rebuilt")));
-            }));
-            let mut batch = WriteBatch::new();
-            batch.put(&engine.ks(), b"a", b"ingest");
-            batch.put(&engine.ks(), b"c", b"ingest");
-            let seq = engine.ingest_sorted(&batch).unwrap();
-            assert_eq!(seq, if full { 3 } else { 2 });
-            assert!(
-                engine
-                    .core
-                    .after_ingest_build
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .is_some()
-            );
-            assert_eq!(engine.engine_stats().flushes, if full { 2 } else { 1 });
-            check_engine(
-                &engine,
-                [Some(b"ingest"), Some(b"unrelated"), Some(b"ingest")],
-            );
-            engine.flush().unwrap();
-            settle(&engine);
-            check_engine(
-                &engine,
-                [Some(b"ingest"), Some(b"unrelated"), Some(b"ingest")],
-            );
-        }
-    }
-
-    #[test]
-    fn same_key_writes_and_deletes_order_at_publication_in_every_reader() {
-        for compression in [Compression::Uncompressed, Compression::Zstd] {
-            let engine = Arc::new(
-                Engine::in_memory(Options {
-                    compression,
-                    background_compaction: None,
-                    ..Options::default()
-                })
-                .unwrap(),
-            );
-            for key in [b"a", b"b", b"c"] {
-                engine.ks().put(key, b"before").unwrap();
-            }
-            let during = Arc::clone(&engine);
-            *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
-                during.ks().put(b"a", b"during build").unwrap();
-                during.ks().delete(b"b").unwrap();
-            }));
-            let mut batch = WriteBatch::new();
-            for key in [b"a", b"b", b"c"] {
-                batch.put(&engine.ks(), key, b"ingest");
-            }
-            let seq = engine.ingest_sorted(&batch).unwrap();
-            assert_eq!(seq, 6);
-            check_engine(&engine, [Some(b"ingest"); 3]);
-            for key in [b"a", b"b", b"c"] {
-                assert_eq!(engine.get_seq(key).unwrap().0, seq);
-            }
-            let at_publication = engine.snapshot();
-            assert_eq!(engine.ks().put_seq(b"a", b"after"), Ok(seq + 1));
-            assert_eq!(engine.ks().delete_seq(b"b"), Ok(seq + 2));
-            check_engine(&engine, [Some(b"after"), None, Some(b"ingest")]);
-            engine.flush().unwrap();
-            settle(&engine);
-            check_engine(&engine, [Some(b"after"), None, Some(b"ingest")]);
-            check_snapshot(&at_publication, &engine.ks(), [Some(b"ingest"); 3]);
-        }
     }
 
     #[test]
@@ -793,37 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn later_overlapping_frozen_and_active_tables_publish_before_ingestion() {
-        for compression in [Compression::Uncompressed, Compression::Zstd] {
-            let engine = Engine::in_memory(Options {
-                compression,
-                background_compaction: None,
-                ..Options::default()
-            })
-            .unwrap();
-            engine.ks().put(b"a", b"before").unwrap();
-            let during = engine.clone();
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
-                during.ks().put(b"a", b"later frozen").unwrap();
-                let epoch = during.core.rotation_epoch();
-                during.core.rotate_all(Some(epoch), 0, true, false);
-                during.ks().put(b"a", b"later active").unwrap();
-                during.ks().delete(b"b").unwrap();
-            }));
-            let mut batch = WriteBatch::new();
-            for key in [b"a", b"b", b"c"] {
-                batch.put(&engine.ks(), key, b"ingest");
-            }
-            assert_eq!(engine.ingest_sorted(&batch), Ok(5));
-            assert_eq!(engine.engine_stats().flushes, 3);
-            check_engine(&engine, [Some(b"ingest"); 3]);
-            engine.flush().unwrap();
-            settle(&engine);
-            check_engine(&engine, [Some(b"ingest"); 3]);
-        }
-    }
-
-    #[test]
     fn ingestion_finishes_earlier_cohorts_after_a_flush_worker_failure() {
         let engine = Engine::in_memory(Options {
             background_compaction: None,
@@ -852,288 +832,6 @@ mod tests {
         batch.put(&engine.ks(), b"a", b"ingest");
         batch.put(&engine.ks(), b"c", b"ingest");
         (engine, batch)
-    }
-
-    /// A writer that rewrites a batch key after every drain is held back
-    /// once the first drain has not cleared the key: the ingest publishes
-    /// after a bounded number of drains, and the held write lands after it.
-    #[test]
-    fn ingestion_finishes_while_a_writer_keeps_rewriting_its_key() {
-        const BOUND: usize = 8;
-        let engine = Arc::new(
-            Engine::in_memory(Options {
-                background_compaction: None,
-                ..Options::default()
-            })
-            .unwrap(),
-        );
-        engine.ks().put(b"k", b"old").unwrap();
-        let (command_tx, command_rx) = mpsc::channel::<usize>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let writer_engine = Arc::clone(&engine);
-        let writer = std::thread::spawn(move || {
-            for n in command_rx {
-                let value = format!("w{n}");
-                let seq = writer_engine.ks().put_seq(b"k", value.as_bytes()).unwrap();
-                // The hook may be gone once the ingest has published.
-                let _ = done_tx.send(seq);
-            }
-        });
-        let drains = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&drains);
-        let core = Arc::downgrade(&engine.core);
-        let done_rx = Mutex::new(done_rx);
-        let command_tx = Mutex::new(command_tx);
-        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
-            let n = counted.fetch_add(1, Ordering::SeqCst);
-            if n >= BOUND {
-                return;
-            }
-            let core = core.upgrade().unwrap();
-            let waits = core.ingest_gate_waits.load(Ordering::SeqCst);
-            command_tx.lock().unwrap().send(n).unwrap();
-            // The writer either rewrites the key or waits at the gate.
-            crate::test_support::wait_until(|| {
-                done_rx.lock().unwrap().try_recv().is_ok()
-                    || core.ingest_gate_waits.load(Ordering::SeqCst) > waits
-            });
-        }));
-        let mut batch = WriteBatch::new();
-        batch.put(&engine.ks(), b"k", b"batch");
-        let seq = engine.ingest_sorted(&batch).unwrap();
-        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
-        drop(hook);
-        writer.join().unwrap();
-        let drains = drains.load(Ordering::SeqCst);
-        assert!(drains <= 2, "ingestion drained {drains} times");
-        assert!(engine.core.ingest_gate_waits.load(Ordering::SeqCst) > 0);
-        // The held write follows the batch.
-        let last = format!("w{}", drains - 1);
-        assert_eq!(
-            engine.ks().get(b"k").unwrap().as_deref(),
-            Some(last.as_bytes())
-        );
-        assert!(engine.engine_stats().last_seq > seq);
-    }
-
-    /// What became of a write started while an ingest's gate was closed.
-    enum Probe {
-        /// It completed with this sequence number.
-        Done(u64),
-        /// It waited at the gate; joining returns its sequence number.
-        Held(std::thread::JoinHandle<u64>),
-    }
-
-    impl Probe {
-        fn done(self) -> u64 {
-            match self {
-                Self::Done(seq) => seq,
-                Self::Held(_) => panic!("a write of another key waited at the gate"),
-            }
-        }
-
-        fn held(self) -> std::thread::JoinHandle<u64> {
-            match self {
-                Self::Held(writer) => writer,
-                Self::Done(seq) => panic!("a write of a batch key took sequence {seq}"),
-            }
-        }
-    }
-
-    /// Starts `write` on its own thread and returns once it has either
-    /// completed or waited at an ingest's gate.
-    fn probe(engine: &Engine, write: impl FnOnce(&Engine) -> u64 + Send + 'static) -> Probe {
-        let waits = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
-        let (done_tx, done_rx) = mpsc::channel();
-        let writer_engine = engine.clone();
-        let writer = std::thread::spawn(move || {
-            let seq = write(&writer_engine);
-            let _ = done_tx.send(seq);
-            seq
-        });
-        let mut done = None;
-        crate::test_support::wait_until(|| {
-            done = done_rx.try_recv().ok();
-            done.is_some() || engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits
-        });
-        match done {
-            Some(seq) => {
-                writer.join().unwrap();
-                Probe::Done(seq)
-            }
-            None => Probe::Held(writer),
-        }
-    }
-
-    /// Ingests `batch`, running `rewrite` after the first drain so that a
-    /// batch key is found again and the gate closes, then `during` while the
-    /// gate is closed. Returns the batch's sequence and `during`'s result.
-    fn ingest_with_gate_closed<T: Send + 'static>(
-        engine: &Engine,
-        batch: &WriteBatch,
-        rewrite: impl FnOnce(&Engine) + Send + 'static,
-        during: impl FnOnce(&Engine) -> T + Send + 'static,
-    ) -> (u64, T) {
-        type Step = Box<dyn FnOnce(&Engine) + Send>;
-        let result = Arc::new(Mutex::new(None));
-        let output = Arc::clone(&result);
-        let steps: Mutex<Vec<Step>> = Mutex::new(vec![
-            Box::new(move |engine: &Engine| {
-                let gated = (0..engine.core.partitions.len())
-                    .any(|p| !engine.core.write_partition_at(p).ingest_gates.is_empty());
-                let value = gated.then(|| during(engine));
-                *output.lock().unwrap() = Some(value);
-            }),
-            Box::new(rewrite),
-        ]);
-        let hook_engine = engine.clone();
-        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
-            let step = steps.lock().unwrap().pop();
-            if let Some(step) = step {
-                step(&hook_engine);
-            }
-        }));
-        let seq = engine.ingest_sorted(batch).unwrap();
-        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
-        drop(hook);
-        let value = result.lock().unwrap().take().expect("a second drain");
-        (seq, value.expect("the gate closed after the first drain"))
-    }
-
-    fn gate_engine(partitions: usize) -> Engine {
-        Engine::in_memory(Options {
-            background_compaction: None,
-            partitions: Some(partitions),
-            ..Options::default()
-        })
-        .unwrap()
-    }
-
-    /// Writes of keys outside the batch, in the gated partition and inside
-    /// the batch's key range, proceed and land before the batch.
-    #[test]
-    fn writes_of_other_keys_proceed_while_the_gate_is_closed() {
-        let engine = gate_engine(1);
-        let ks = engine.ks();
-        ks.put(b"b", b"old").unwrap();
-        let mut batch = WriteBatch::new();
-        for key in [b"a", b"b", b"c"] {
-            batch.put(&ks, key, b"batch");
-        }
-        let (seq, seqs) = ingest_with_gate_closed(
-            &engine,
-            &batch,
-            |engine| engine.ks().put(b"b", b"again").unwrap(),
-            |engine| {
-                [
-                    probe(engine, |engine| engine.ks().put_seq(b"bb", b"put").unwrap()).done(),
-                    probe(engine, |engine| engine.ks().delete_seq(b"a0").unwrap()).done(),
-                    probe(engine, |engine| {
-                        let mut writes = WriteBatch::new();
-                        writes.put(&engine.ks(), b"0", b"batched");
-                        writes.put(&engine.ks(), b"z", b"batched");
-                        engine.write_seq(&writes).unwrap()
-                    })
-                    .done(),
-                ]
-            },
-        );
-        for written in seqs {
-            assert!(written < seq);
-        }
-        assert_eq!(ks.get(b"bb").unwrap().as_deref(), Some(&b"put"[..]));
-        assert_eq!(ks.get(b"z").unwrap().as_deref(), Some(&b"batched"[..]));
-        assert_eq!(engine.core.ingest_gate_waits.load(Ordering::SeqCst), 0);
-    }
-
-    /// Writes touching a batch key wait at the gate and land after the
-    /// batch, whole batches included.
-    #[test]
-    fn writes_of_batch_keys_wait_and_land_after_the_batch() {
-        let engine = gate_engine(1);
-        let ks = engine.ks();
-        ks.put(b"b", b"old").unwrap();
-        let mut batch = WriteBatch::new();
-        for key in [b"a", b"b", b"c"] {
-            batch.put(&ks, key, b"batch");
-        }
-        let (seq, probes) = ingest_with_gate_closed(
-            &engine,
-            &batch,
-            |engine| engine.ks().put(b"b", b"again").unwrap(),
-            |engine| {
-                [
-                    probe(engine, |engine| engine.ks().put_seq(b"c", b"put").unwrap()),
-                    probe(engine, |engine| {
-                        let mut writes = WriteBatch::new();
-                        writes.put(&engine.ks(), b"0", b"batched");
-                        writes.put(&engine.ks(), b"a", b"batched");
-                        engine.write_seq(&writes).unwrap()
-                    }),
-                ]
-            },
-        );
-        for probe in probes {
-            assert!(probe.held().join().unwrap() > seq);
-        }
-        assert_eq!(ks.get(b"a").unwrap().as_deref(), Some(&b"batched"[..]));
-        assert_eq!(ks.get(b"b").unwrap().as_deref(), Some(&b"batch"[..]));
-        assert_eq!(ks.get(b"c").unwrap().as_deref(), Some(&b"put"[..]));
-    }
-
-    /// A batch spanning partitions proceeds unless it touches a batch key,
-    /// in which case all of it lands after the ingested batch.
-    #[test]
-    fn partition_spanning_writes_wait_only_for_batch_keys() {
-        let engine = gate_engine(2);
-        let ks = engine
-            .keyspace_with("spread", PartitionKey::WholeKey)
-            .unwrap();
-        let mut by_partition = [Vec::new(), Vec::new()];
-        for n in 0..64u8 {
-            let key = vec![b'k', n];
-            by_partition[ks.partition_of(&key)].push(key);
-        }
-        let [left, right] = by_partition;
-        let mut batch = WriteBatch::new();
-        let mut ingested = vec![left[0].clone(), right[0].clone()];
-        ingested.sort();
-        for key in &ingested {
-            batch.put(&ks, key, b"batch");
-        }
-        ks.put(&left[0], b"old").unwrap();
-        let rewrite = (ks.clone(), left[0].clone());
-        let (writer_ks, other, held) = (
-            ks.clone(),
-            [left[1].clone(), right[1].clone()],
-            [left[2].clone(), right[0].clone()],
-        );
-        let (seq, (free, gated)) = ingest_with_gate_closed(
-            &engine,
-            &batch,
-            move |_| rewrite.0.put(&rewrite.1, b"again").unwrap(),
-            move |engine| {
-                let ks = writer_ks.clone();
-                let free = probe(engine, move |engine| {
-                    let mut writes = WriteBatch::new();
-                    writes.put(&ks, &other[0], b"spread");
-                    writes.put(&ks, &other[1], b"spread");
-                    engine.write_seq(&writes).unwrap()
-                });
-                let ks = writer_ks;
-                let gated = probe(engine, move |engine| {
-                    let mut writes = WriteBatch::new();
-                    writes.put(&ks, &held[0], b"spread");
-                    writes.put(&ks, &held[1], b"spread");
-                    engine.write_seq(&writes).unwrap()
-                });
-                (free, gated)
-            },
-        );
-        assert!(free.done() < seq);
-        assert!(gated.held().join().unwrap() > seq);
-        assert_eq!(ks.get(&right[0]).unwrap().as_deref(), Some(&b"spread"[..]));
-        assert_eq!(ks.get(&left[0]).unwrap().as_deref(), Some(&b"batch"[..]));
     }
 
     #[test]

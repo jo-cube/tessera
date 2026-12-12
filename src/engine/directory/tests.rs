@@ -156,29 +156,38 @@ fn live(model: &Model, key: &[u8]) -> Option<(u64, Vec<u8>)> {
 fn check_invariants(runs: &[SharedRun], directory: &RunDirectory) {
     assert_eq!(directory.len(), runs.len());
     for run in runs {
-        let held = directory
-            .runs()
-            .iter()
-            .filter(|held| Arc::ptr_eq(held, run));
-        assert_eq!(held.count(), 1, "every run once");
+        assert_eq!(
+            directory
+                .runs()
+                .iter()
+                .filter(|held| Arc::ptr_eq(held, run))
+                .count(),
+            1,
+            "every run once"
+        );
     }
     let mut previous_bound = u64::MAX;
     let mut covered = 0;
-    for group in &directory.groups {
-        assert_eq!(group.start, covered, "groups tile the runs");
-        assert!(group.end > group.start, "no empty group");
-        covered = group.end;
-        let members = &directory.runs[group.start..group.end];
-        for pair in members.windows(2) {
-            let (left, right) = (pair[0].run.key_range(), pair[1].run.key_range());
-            assert!(left.unwrap().max < right.unwrap().min, "strictly disjoint");
+    for (bound, start, members) in directory.scan_slices() {
+        assert_eq!(start, covered, "groups tile the runs");
+        assert!(!members.is_empty());
+        covered += members.len();
+        for (left, right) in members.iter().zip(members.iter().skip(1)) {
+            assert!(left.run.key_range().unwrap().max < right.run.key_range().unwrap().min);
         }
-        let bound = members.iter().map(|run| run.run.max_seq()).max().unwrap();
-        assert_eq!(group.max_seq, bound);
-        assert!(bound <= previous_bound, "newest group first");
+        assert_eq!(
+            bound,
+            members.iter().map(|run| run.run.max_seq()).max().unwrap()
+        );
+        if directory.greedy {
+            assert!(bound <= previous_bound);
+        }
         previous_bound = bound;
     }
     assert_eq!(covered, runs.len());
+    if !directory.greedy {
+        return;
+    }
     assert_eq!(directory.group_count(), deepest_overlap(runs));
 
     let again = RunDirectory::build(runs);
@@ -186,7 +195,7 @@ fn check_invariants(runs: &[SharedRun], directory: &RunDirectory) {
         .runs()
         .iter()
         .zip(directory.runs())
-        .all(|(a, b)| Arc::ptr_eq(a, b));
+        .all(|(a, b)| Arc::ptr_eq(a, &b));
     assert!(same, "deterministic");
     assert_eq!(again.groups.len(), directory.groups.len());
 }
@@ -198,7 +207,7 @@ fn grouped_scan(
     workspace: &mut LogicalWorkspace,
 ) -> Result<Vec<Live>, ReadError> {
     let mut cursor = LogicalCursor::grouped(directory, directory.groups(), workspace);
-    cursor.seek_prefix(prefix)?;
+    cursor.seek_prefix(prefix, None)?;
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record()? {
         out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -213,7 +222,7 @@ fn flat_scan(
     workspace: &mut LogicalWorkspace,
 ) -> Result<Vec<Live>, ReadError> {
     let mut cursor = LogicalCursor::over(runs.iter().map(|run| run.run.view()), workspace);
-    cursor.seek_prefix(prefix)?;
+    cursor.seek_prefix(prefix, None)?;
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record()? {
         out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -273,7 +282,7 @@ fn directory_reads_agree_with_the_model_and_the_flat_readers() {
             let flat = flat_order(&runs);
             for probe in &probes {
                 let want = live(&model, probe);
-                let found = owned(latest_from(directory.lookup(), probe, &mut logical));
+                let found = owned(latest_from(directory.lookup(), probe, &mut logical, None));
                 assert_eq!(found, Ok(want.clone()), "lookup {probe:02x?}");
                 let flat = owned(latest_in(
                     flat.iter().map(|run| &run.run),
@@ -331,7 +340,7 @@ fn runs_sharing_an_end_key_are_in_different_groups() {
     check_invariants(&runs, &directory);
     assert_eq!(directory.group_count(), 2);
     let mut logical = LogicalWorkspace::new();
-    let found = owned(latest_from(directory.lookup(), b"c", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"c", &mut logical, None));
     assert_eq!(found, Ok(Some((3, b"3".to_vec()))));
     let all = grouped_scan(&directory, b"", &mut logical).unwrap();
     let keys: Vec<&[u8]> = all.iter().map(|(key, _, _)| key.as_slice()).collect();
@@ -353,7 +362,7 @@ fn equal_sequence_copies_in_other_groups_are_still_read() {
         assert_eq!(directory.group_count(), 2);
         assert_eq!(directory.groups[0].max_seq, directory.groups[1].max_seq);
         let mut logical = LogicalWorkspace::new();
-        let found = owned(latest_from(directory.lookup(), b"b", &mut logical));
+        let found = owned(latest_from(directory.lookup(), b"b", &mut logical, None));
         let scanned = grouped_scan(&directory, b"b", &mut logical);
         if conflict {
             let expected = ReadError::ConflictingCopies(ConflictingCopies {
@@ -388,7 +397,7 @@ fn versions_across_groups_resolve_by_sequence() {
     assert_eq!(directory.group_count(), 3);
     let mut logical = LogicalWorkspace::new();
     assert_eq!(
-        owned(latest_from(directory.lookup(), b"k1", &mut logical)),
+        owned(latest_from(directory.lookup(), b"k1", &mut logical, None)),
         Ok(None)
     );
     let keys: Vec<Vec<u8>> = grouped_scan(&directory, b"k", &mut logical)
@@ -409,7 +418,7 @@ fn versions_across_groups_resolve_by_sequence() {
     let mut revived = base;
     revived.push(run(&[put(b"k1", 11, b"new"), put(b"k9", 12, b"-")]));
     let directory = RunDirectory::build(&revived);
-    let found = owned(latest_from(directory.lookup(), b"k1", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"k1", &mut logical, None));
     assert_eq!(found, Ok(Some((11, b"new".to_vec()))));
 }
 
@@ -443,19 +452,19 @@ fn damage_is_reported_only_where_a_read_must_open_the_run() {
     let mut logical = LogicalWorkspace::new();
 
     // The newest group finds `m`; the older group's bound is below it.
-    let found = owned(latest_from(directory.lookup(), b"m", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"m", &mut logical, None));
     assert_eq!(found, Ok(Some((51, b"new".to_vec()))));
     // `n` is only in the damaged run, which must be opened.
-    let found = owned(latest_from(directory.lookup(), b"n", &mut logical));
+    let found = owned(latest_from(directory.lookup(), b"n", &mut logical, None));
     assert!(matches!(found, Err(ReadError::Corrupt(_))), "{found:?}");
     // Its neighbours in the group are read without touching it.
     for key in [&b"c"[..], b"p"] {
-        assert!(owned(latest_from(directory.lookup(), key, &mut logical)).is_ok());
+        assert!(owned(latest_from(directory.lookup(), key, &mut logical, None)).is_ok());
     }
 
     // A scan that reaches the damaged run fails, and keeps failing.
     let mut cursor = LogicalCursor::grouped(&directory, directory.groups(), &mut logical);
-    cursor.seek_prefix(b"").unwrap();
+    cursor.seek_prefix(b"", None).unwrap();
     let mut failed = None;
     for _ in 0..10 {
         if let Err(error) = cursor.next_record() {
@@ -536,7 +545,7 @@ fn heavy_overlap_reads_like_the_flat_order() {
     let mut flat_ws = LogicalWorkspace::new();
     for key in [&b"a"[..], b"m07", b"m39", b"m", b"z"] {
         let (before_grouped, before_flat) = (grouped_ws.blocks_loaded(), flat_ws.blocks_loaded());
-        let grouped = owned(latest_from(directory.lookup(), key, &mut grouped_ws));
+        let grouped = owned(latest_from(directory.lookup(), key, &mut grouped_ws, None));
         let flat = owned(latest_in(
             flat.iter().map(|run| &run.run),
             key,
@@ -570,13 +579,13 @@ fn key(index: u64) -> Vec<u8> {
 /// The directory holds exactly the state's runs.
 fn assert_published(engine: &Engine) {
     let state = engine.core.read_state();
-    check_invariants(&state.only().runs, &state.only().directory);
+    check_invariants(&state.only().runs.to_vec(), &state.only().directory);
 }
 
 /// Flushes, compactions and recovery each publish a directory of exactly the
 /// runs they leave; a snapshot keeps the directory it was taken with.
 #[test]
-fn every_publication_rebuilds_the_directory_and_snapshots_keep_theirs() {
+fn every_publication_updates_the_directory_and_snapshots_keep_theirs() {
     let engine = Engine::in_memory(small()).unwrap();
     let value = vec![7u8; 100];
     let mut merge = MergeWorkspace::new();
@@ -699,10 +708,9 @@ fn readers_see_whole_directories_while_runs_are_published() {
     assert_published(&engine);
 }
 
-/// The directory's own memory: one pointer per run and a few words per
-/// group.
+/// The directory counts all reachable page and descriptor payloads.
 #[test]
-fn the_directory_holds_a_pointer_per_run() {
+fn the_directory_counts_reachable_pages_and_descriptors() {
     let runs: Vec<SharedRun> = (0..10u64)
         .map(|index| run(&[put(format!("{index}").as_bytes(), index + 1, b"-")]))
         .collect();
@@ -710,6 +718,8 @@ fn the_directory_holds_a_pointer_per_run() {
     assert_eq!(directory.group_count(), 1);
     assert_eq!(
         directory.heap_bytes(),
-        10 * size_of::<SharedRun>() + size_of::<Group>()
+        directory.groups[0].members.heap_bytes() + size_of::<Group>()
     );
 }
+
+mod incremental;

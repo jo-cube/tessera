@@ -54,7 +54,7 @@ fn parallel_jobs_match_serial_and_preserve_snapshots_and_settled_sequences() {
         }
         engine.flush().unwrap();
         let options = CompactionPolicy {
-            max_overlap: 1,
+            max_overlap: 2,
             ..CompactionPolicy::default()
         };
         let job = engine.core.begin_job(options).unwrap().unwrap();
@@ -66,7 +66,7 @@ fn parallel_jobs_match_serial_and_preserve_snapshots_and_settled_sequences() {
             .iter()
             .map(|run| run.run.key_range().unwrap())
             .collect();
-        let floors = job.seq_floors();
+        let floors = crate::engine::compaction::seq_floors(job.zero_seq, &job.others, &job.inputs);
         let serial = crate::run::compact_erasing(
             &views,
             |key| ranges.iter().any(|r| r.min <= key && key <= r.max),

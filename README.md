@@ -2,19 +2,19 @@
 
 [![ci](https://github.com/jo-cube/tessera/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jo-cube/tessera/actions/workflows/ci.yml)
 
-Tessera is an embedded key–value engine for Rust that keeps the whole dataset
-in RAM as compressed, sorted runs and writes to disk only on explicit
-checkpoints. It is a log-structured merge tree in safe Rust
+Tessera is an in-memory state store for materialized views and stream
+processing. It keeps sorted key–value data compressed in RAM, supports fast
+point reads and bulk loading, and persists state through explicit checkpoints.
+The engine is a log-structured merge tree written in safe Rust
 (`#![forbid(unsafe_code)]`) with two dependencies (`crc32fast` and bundled
 Zstandard).
 
-- **Compressed in RAM:** Zstandard blocks targeting 1 KiB stored with
-  per-segment dictionaries, so structured data stays small and reads decode one
-  small block without disk I/O.
+- **Compressed runs** use Zstandard blocks targeting 1 KiB stored by default.
+  Runs in one keyspace can share a trained dictionary.
 - **Named keyspaces and atomic batches:** independent keyspaces share one
   memory budget; a `WriteBatch` across them commits atomically, and partitioned
   keyspaces scale concurrent writers.
-- **Lock-free snapshots and zero-copy reads:** `Reader` reuses pooled buffers
+- **Snapshots and borrowed reads:** `Reader` reuses pooled buffers
   and returns borrowed values; `Snapshot` gives a consistent cross-keyspace
   view without blocking writers.
 - **Explicit checkpoints:** no write-ahead log (writes since the last
@@ -26,7 +26,7 @@ Zstandard).
 
 ```toml
 [dependencies]
-tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.4.0-rc.1" }
+tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.4.0" }
 ```
 
 Requires Rust 1.89+ and a C compiler (for bundled Zstandard) on Linux or macOS
@@ -51,7 +51,7 @@ batch.put(&users, b"user/2", b"grace");
 batch.put(&emails, b"grace@example.com", b"user/2");
 engine.write(&batch)?;
 
-let snapshot = engine.snapshot(); // consistent across keyspaces, lock-free
+let snapshot = engine.snapshot(); // consistent across keyspaces
 let mut reader = snapshot.reader(); // keep one per thread; values borrow it
 let mut scan = reader.prefix(&users, b"user/");
 while let Some((key, value)) = scan.next()? {
@@ -74,11 +74,9 @@ Runnable programs live in [`examples/`](examples): `materialized_view`,
 
 ## When to use it, and when not
 
-**Use Tessera** when your compressed working set fits in RAM, reads (point
-lookups, multi-gets or ordered scans) dominate, and periodic checkpoints give
-enough durability—for example a materialized view rebuilt from a log, a stream
-processor's state stored beside its input offsets, or an in-memory cache over
-structured records.
+**Use Tessera** when the compressed dataset fits in RAM and you can replay
+changes since the last checkpoint. A stream processor can checkpoint its
+input offsets together with its state.
 
 **Look elsewhere** for per-write durability, datasets larger than RAM,
 replication, read/write transactions, write-CPU-minimized random updates over

@@ -1,5 +1,6 @@
 //! Tests for partition keys, routing, cuts, atomic multi-partition visibility,
-//! session rules, and a randomized model-based oracle across K = 1, 4 and 8.
+//! rule changes across reopens, partition filters, and a randomized
+//! model-based oracle across K = 1, 4 and 8.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -15,6 +16,10 @@ fn custom_second_colon(key: &[u8]) -> Option<usize> {
     let first = key.iter().position(|&b| b == b':')?;
     let second = key[first + 1..].iter().position(|&b| b == b':')?;
     Some(first + 1 + second)
+}
+
+fn custom_until_slash(key: &[u8]) -> Option<usize> {
+    key.iter().position(|&b| b == b'/')
 }
 
 fn custom_oversized(key: &[u8]) -> Option<usize> {
@@ -72,7 +77,7 @@ fn distinct_partition_keys(
 }
 
 #[test]
-fn empty_partitions_hold_no_arena_chunks_and_memory_limit_clamps_k() {
+fn empty_partitions_hold_no_arena_chunks() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
         background_compaction: None,
@@ -82,56 +87,74 @@ fn empty_partitions_hold_no_arena_chunks_and_memory_limit_clamps_k() {
     assert_eq!(engine.core.partitions.len(), 8);
     assert_eq!(engine.engine_stats().pool_in_use_bytes, 0);
 
-    // Writing to an unpartitioned keyspace uses only partition 0's single chunk.
+    // One write fills one chunk of the one partition it routes to.
     let plain = engine.keyspace("plain").unwrap();
     plain.put(b"k", b"v").unwrap();
     assert_eq!(
         engine.engine_stats().pool_in_use_bytes,
         crate::chunk::CHUNK_BYTES
     );
+}
 
-    // Memory limit clamps automatic K to <= memory_limit / 4 MiB (min 1).
-    let tight = Options {
-        memory_limit: Some(2 << 20),
-        ..Options::default()
-    };
-    assert_eq!(tight.partition_count(), 1);
-    let eight_mib = Options {
-        memory_limit: Some(8 << 20),
-        ..Options::default()
-    };
-    assert!(eight_mib.partition_count() <= 2 && eight_mib.partition_count() >= 1);
+/// Partitions holding at least one record of the active memtables.
+fn filled_partitions(engine: &Engine) -> Vec<usize> {
+    (0..engine.core.partitions.len())
+        .filter(|&p| !engine.core.read_partition_at(p).active.is_empty())
+        .collect()
 }
 
 #[test]
-fn short_keys_route_to_partition_zero_and_cross_keyspace_entity_batches_colocate() {
+fn keys_the_rule_does_not_fit_spread_by_whole_key() {
+    type MakeKey = fn(usize) -> String;
+    let unfit: [(PartitionKey, MakeKey); 3] = [
+        (PartitionKey::Prefix(8), |i| format!("s{i}")),
+        (PartitionKey::Until(b':'), |i| format!("nodelim{i}")),
+        (PartitionKey::Custom(custom_oversized), |i| {
+            format!("bad{i}:x")
+        }),
+    ];
+    for (rule, make) in unfit {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(8),
+            partition_key: rule,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("ks").unwrap();
+        for i in 0..64 {
+            let key = make(i);
+            assert_eq!(
+                ks.partition_of(key.as_bytes()),
+                PartitionKey::WholeKey.partition_of(key.as_bytes(), 8),
+                "{rule:?} {key}"
+            );
+            ks.put(key.as_bytes(), b"v").unwrap();
+        }
+        let filled = filled_partitions(&engine);
+        assert!(filled.len() > 1, "{rule:?} filled only {filled:?}");
+        // Every unfit key stays visible to full scans.
+        let mut reader = engine.reader();
+        let mut scan = reader.prefix(&ks, b"");
+        let mut seen = 0;
+        while scan.next().unwrap().is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, 64, "{rule:?}");
+    }
+}
+
+#[test]
+fn keys_sharing_a_partition_key_colocate_across_keyspaces() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
+        partition_key: PartitionKey::Until(b':'),
         background_compaction: None,
         ..Options::default()
     })
     .unwrap();
-    let p8 = engine.keyspace_with("p8", PartitionKey::Prefix(8)).unwrap();
-    let until = engine
-        .keyspace_with("until", PartitionKey::Until(b':'))
-        .unwrap();
-    let custom = engine
-        .keyspace_with("custom", PartitionKey::Custom(custom_oversized))
-        .unwrap();
-    let state = engine
-        .keyspace_with("state", PartitionKey::Until(b':'))
-        .unwrap();
-    let win = engine
-        .keyspace_with("win", PartitionKey::Until(b':'))
-        .unwrap();
-
-    // Short / missing-delimiter / None / out-of-bounds lengths go to partition 0.
-    assert_eq!(p8.partition_of(b"short"), 0);
-    assert_eq!(until.partition_of(b"no-colon"), 0);
-    assert_eq!(custom.partition_of(b"no-colon"), 0);
-    assert_eq!(custom.partition_of(b"bad:key"), 0);
-
-    // Two keyspaces sharing the same partition key co-locate onto one partition.
+    let state = engine.keyspace("state").unwrap();
+    let win = engine.keyspace("win").unwrap();
     for i in 0..32u32 {
         let k1 = format!("user{i}:state");
         let k2 = format!("user{i}:win:5");
@@ -157,154 +180,213 @@ fn short_keys_route_to_partition_zero_and_cross_keyspace_entity_batches_colocate
 }
 
 #[test]
-fn session_rule_enforces_conflicts_reuses_fixed_rule_and_resets_on_reopen() {
-    let dir = temp_dir("session-rule");
-    let engine = Engine::open(
-        &dir,
-        Options {
-            partitions: Some(4),
-            background_compaction: None,
-            ..Options::default()
-        },
-    )
-    .unwrap();
-
-    // Plain keyspace fixes "none"; keyspace_with must fail with InvalidInput.
-    let plain = engine.keyspace("plain").unwrap();
-    assert_eq!(
-        engine
-            .keyspace_with("plain", PartitionKey::WholeKey)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    plain.put(b"a", b"1").unwrap();
-
-    // Partitioned keyspace fixes its rule; matching keyspace_with and plain
-    // keyspace()/existing_keyspace() succeed and share the same routing.
-    let orders = engine
-        .keyspace_with("orders", PartitionKey::Until(b':'))
-        .unwrap();
-    let orders_same = engine
-        .keyspace_with("orders", PartitionKey::Until(b':'))
-        .unwrap();
-    let orders_plain = engine.keyspace("orders").unwrap();
-    let orders_existing = engine.existing_keyspace("orders").unwrap().unwrap();
-    assert_eq!(orders_plain.partition(), Some(PartitionKey::Until(b':')));
-    assert_eq!(orders_existing.partition(), Some(PartitionKey::Until(b':')));
-
-    // Conflicting rules return InvalidInput.
-    for conflict in [
-        PartitionKey::Prefix(4),
-        PartitionKey::Until(b'/'),
-        PartitionKey::WholeKey,
-        PartitionKey::Custom(custom_prefix_4),
-    ] {
-        assert_eq!(
-            engine.keyspace_with("orders", conflict).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-    }
-
-    // Function-pointer rules compare by address.
-    let custom = engine
-        .keyspace_with("custom", PartitionKey::Custom(custom_prefix_4))
-        .unwrap();
-    assert!(
-        engine
-            .keyspace_with("custom", PartitionKey::Custom(custom_prefix_4))
-            .is_ok()
-    );
-    assert_eq!(
-        engine
-            .keyspace_with("custom", PartitionKey::Custom(custom_second_colon))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-
-    // Handles opened via keyspace() / keyspace_with() read each other's writes.
+fn reopening_with_another_rule_reads_everything_stored() {
+    let dir = temp_dir("rule-change");
+    let open = |parts: usize, rule: PartitionKey| {
+        Engine::open(
+            &dir,
+            Options {
+                partitions: Some(parts),
+                partition_key: rule,
+                background_compaction: None,
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    };
+    let engine = open(4, PartitionKey::Until(b':'));
+    let orders = engine.keyspace("orders").unwrap();
+    let custom = engine.keyspace("custom").unwrap();
     orders.put(b"user42:order:1", b"open").unwrap();
-    assert_eq!(
-        orders_plain.get(b"user42:order:1").unwrap().as_deref(),
-        Some(&b"open"[..])
-    );
-    assert_eq!(
-        orders_same.get(b"user42:order:1").unwrap().as_deref(),
-        Some(&b"open"[..])
-    );
     custom.put(b"abcd:1", b"v").unwrap();
-
-    // Dropping a keyspace clears the session rule for a fresh keyspace of the same name.
-    assert!(engine.drop_keyspace("custom").unwrap());
-    let custom_new = engine
-        .keyspace_with("custom", PartitionKey::WholeKey)
-        .unwrap();
-    custom_new.put(b"abcd:1", b"fresh").unwrap();
-
+    // Every handle of a name routes alike.
+    let again = engine.existing_keyspace("orders").unwrap().unwrap();
+    assert_eq!(
+        again.get(b"user42:order:1").unwrap().as_deref(),
+        Some(&b"open"[..])
+    );
     engine.checkpoint().unwrap();
-    drop((
-        plain,
-        orders,
-        orders_same,
-        orders_plain,
-        orders_existing,
-        custom,
-        custom_new,
-    ));
+    drop((orders, custom, again));
     engine.close().unwrap();
 
-    // Reopen at a different K: rules are not persisted, so a new rule is accepted.
-    let reopened = Engine::open(
-        &dir,
-        Options {
-            partitions: Some(8),
+    for (parts, rule) in [
+        (8, PartitionKey::Prefix(6)),
+        (2, PartitionKey::Custom(custom_prefix_4)),
+        (8, PartitionKey::WholeKey),
+    ] {
+        let reopened = open(parts, rule);
+        let orders = reopened.existing_keyspace("orders").unwrap().unwrap();
+        assert_eq!(
+            orders.get(b"user42:order:1").unwrap().as_deref(),
+            Some(&b"open"[..])
+        );
+        orders.put(b"user42:order:2", b"shipped").unwrap();
+        let mut reader = reopened.reader();
+        let mut scan = reader.prefix(&orders, b"user42:");
+        let mut keys = Vec::new();
+        while let Some((key, _)) = scan.next().unwrap() {
+            keys.push(key.to_vec());
+        }
+        assert_eq!(
+            keys,
+            [b"user42:order:1".to_vec(), b"user42:order:2".to_vec()],
+            "{rule:?}"
+        );
+        drop(scan);
+        drop(reader);
+        // Leave the next reopen what the checkpoint held.
+        orders.delete(b"user42:order:2").unwrap();
+        drop(orders);
+        reopened.close().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Records and run blocks loaded by a prefix scan of `prefix`, and by a range
+/// scan of the same keys.
+fn scan_counts(engine: &Engine, ks: &Keyspace, prefix: &[u8]) -> [(usize, u64); 2] {
+    let upper = [prefix, &[0xff]].concat();
+    [false, true].map(|range| {
+        let mut reader = engine.reader();
+        let mut scan = if range {
+            reader.range(ks, prefix..upper.as_slice())
+        } else {
+            reader.prefix(ks, prefix)
+        };
+        let mut records = 0;
+        while scan.next().unwrap().is_some() {
+            records += 1;
+        }
+        drop(scan);
+        (records, reader.counters().blocks_loaded)
+    })
+}
+
+/// Writes items with even IDs below 64, keyed `<item:8 hex>/<location:4 hex>`,
+/// with `locations` each, and flushes them into one run.
+fn put_items(engine: &Engine, ks: &Keyspace, locations: impl Iterator<Item = u32> + Clone) {
+    for item in (0..64u32).step_by(2) {
+        for location in locations.clone() {
+            let key = format!("{item:08x}/{location:04x}");
+            ks.put(key.as_bytes(), b"location").unwrap();
+        }
+    }
+    engine.flush().unwrap();
+}
+
+#[test]
+fn scans_of_an_absent_partition_key_decode_no_block_of_a_run_that_rules_it_out() {
+    for rule in [
+        PartitionKey::Until(b'/'),
+        PartitionKey::Prefix(8),
+        PartitionKey::Custom(custom_until_slash),
+    ] {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(1),
+            partition_key: rule,
             background_compaction: None,
             ..Options::default()
-        },
-    )
-    .unwrap();
-    let orders_re = reopened
-        .keyspace_with("orders", PartitionKey::Prefix(6))
+        })
         .unwrap();
-    assert_eq!(
-        orders_re.get(b"user42:order:1").unwrap().as_deref(),
-        Some(&b"open"[..])
-    );
-    orders_re.put(b"user42:order:2", b"shipped").unwrap();
-    assert_eq!(
-        orders_re.get(b"user42:order:2").unwrap().as_deref(),
-        Some(&b"shipped"[..])
-    );
+        let ks = engine.keyspace("items").unwrap();
+        // Two level-0 runs, each spanning every item.
+        put_items(&engine, &ks, (0..64).step_by(2));
+        put_items(&engine, &ks, (1..64).step_by(2));
+        for [present, absent] in [[(); 2]; 2].map(|_| {
+            [
+                scan_counts(&engine, &ks, b"00000020/"),
+                scan_counts(&engine, &ks, b"00000021/"),
+            ]
+        }) {
+            for (records, blocks) in present {
+                assert!(records == 64 && blocks > 0, "{rule:?}: {present:?}");
+            }
+            assert_eq!(absent, [(0, 0); 2], "{rule:?}");
+            // Into the bottom level, whose runs have no key filter and may
+            // copy blocks forward.
+            let mut ws = MergeWorkspace::new();
+            while engine.compact(&mut ws).unwrap().is_some() {}
+        }
+    }
+}
 
-    // Calling existing_keyspace() first on a recovered keyspace fixes "none".
-    let plain_re = reopened.existing_keyspace("plain").unwrap().unwrap();
-    assert_eq!(plain_re.partition(), None);
-    assert_eq!(
-        reopened
-            .keyspace_with("plain", PartitionKey::Prefix(2))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(plain_re.get(b"a").unwrap().as_deref(), Some(&b"1"[..]));
+#[test]
+fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
+    let dir = temp_dir("partition-filter");
+    let options = |rule| Options {
+        partitions: Some(1),
+        partition_key: rule,
+        background_compaction: None,
+        ..Options::default()
+    };
+    let until_slash = PartitionKey::Until(b'/');
+    // Keys `<item>:<kind>/<location>`: `/` finds `<item>:<kind>`, every
+    // other rule below finds `<item>`, which the filter does not hold.
+    let engine = Engine::in_memory(options(until_slash)).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    for item in (0..64u32).step_by(2) {
+        for kind in ['a', 'b'] {
+            for location in 0..32u32 {
+                let key = format!("{item:08x}:{kind}/{location:04x}");
+                ks.put(key.as_bytes(), b"location").unwrap();
+            }
+        }
+    }
+    engine.flush().unwrap();
+    engine.checkpoint_to(&dir).unwrap();
+    drop(ks);
+    engine.close().unwrap();
+    let run_files = || -> BTreeMap<_, _> {
+        std::fs::read_dir(dir.join("runs"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), std::fs::read(path).unwrap())
+            })
+            .collect()
+    };
+    let built = run_files();
 
-    drop((orders_re, plain_re));
-    reopened.close().unwrap();
+    for rule in [
+        until_slash,
+        PartitionKey::Until(b':'),
+        PartitionKey::Prefix(8),
+        PartitionKey::Custom(custom_prefix_4),
+        until_slash,
+    ] {
+        let engine = Engine::open(&dir, options(rule)).unwrap();
+        let ks = engine.existing_keyspace("items").unwrap().unwrap();
+        for (records, _) in scan_counts(&engine, &ks, b"00000020:") {
+            assert_eq!(records, 64, "{rule:?}");
+        }
+        if rule == until_slash {
+            assert_eq!(scan_counts(&engine, &ks, b"00000020:c/"), [(0, 0); 2]);
+        }
+        // Run files keep the filter whichever rule reads them.
+        ks.put(b"zzzz", b"later").unwrap();
+        engine.checkpoint().unwrap();
+        let files = run_files();
+        assert!(
+            built
+                .iter()
+                .all(|(path, bytes)| files.get(path) == Some(bytes))
+        );
+        drop(ks);
+        engine.close().unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
+fn entity_scans_and_multi_get_lock_only_touched_partitions() {
     let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
         partitions: Some(4),
         background_compaction: None,
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("items", PartitionKey::Until(b':'))
-        .unwrap();
+    let ks = engine.keyspace("items").unwrap();
     let picked = distinct_partition_keys(&ks, 4, |i| format!("u{i}:a").into_bytes());
     for (idx, (_, key)) in picked.iter().enumerate() {
         ks.put(key, format!("v{idx}").as_bytes()).unwrap();
@@ -337,6 +419,16 @@ fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
         drop(scan);
         assert_eq!(rows, vec![(picked[0].1.clone(), b"v0".to_vec())]);
 
+        // So does a range whose bounds share that partition key.
+        let end = [prefix0, b"\xff"].concat();
+        let mut scan = reader.range(&ks, (Bound::Included(prefix0), Bound::Excluded(&end[..])));
+        let mut rows = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            rows.push((k.to_vec(), v.to_vec()));
+        }
+        drop(scan);
+        assert_eq!(rows, vec![(picked[0].1.clone(), b"v0".to_vec())]);
+
         // multi_get touching only partitions 0 and 1 never blocks on partition 3.
         let values = reader
             .multi_get(&ks, &[picked[1].1.as_slice(), picked[0].1.as_slice()])
@@ -349,17 +441,124 @@ fn prefix_scan_and_multi_get_lock_only_touched_partitions() {
     });
 }
 
+/// A scan's snapshot needs only shared partition locks: after writes it takes
+/// no exclusive lock, it completes while other readers hold every partition,
+/// and concurrent snapshots of a partition share one view of it.
 #[test]
-fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() {
+fn scans_after_writes_take_shared_locks_and_share_views() {
+    const SCANNERS: usize = 3;
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
         background_compaction: None,
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("acct", PartitionKey::Until(b':'))
-        .unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    let picked = distinct_partition_keys(&ks, 4, |i| format!("k{i}").into_bytes());
+    let _flushing = engine.core.serialize_flush();
+    let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
+    let scan = |snapshot: &Snapshot| {
+        let mut reader = snapshot.reader();
+        let mut scan = reader.prefix(&ks, b"");
+        let mut rows = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            rows.push((k.to_vec(), v.to_vec()));
+        }
+        rows
+    };
+    let expected = |round: usize| {
+        let mut rows: Vec<_> = (picked.iter())
+            .map(|(_, key)| (key.clone(), format!("v{round}").into_bytes()))
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    for (_, key) in &picked {
+        ks.put(key, b"v0").unwrap();
+    }
+    let before = write_locks();
+    let mut reader = engine.reader();
+    let mut rows = Vec::new();
+    let mut live = reader.prefix(&ks, b"");
+    while let Some((k, v)) = live.next().unwrap() {
+        rows.push((k.to_vec(), v.to_vec()));
+    }
+    drop(live);
+    assert_eq!(rows, expected(0));
+    assert_eq!(
+        write_locks(),
+        before,
+        "a scan after writes locks exclusively"
+    );
+
+    for (_, key) in &picked {
+        ks.put(key, b"v1").unwrap();
+    }
+    let before = write_locks();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let start = Barrier::new(SCANNERS);
+    let engine = &engine;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _held: Vec<_> = (0..4).map(|p| engine.core.read_partition_at(p)).collect();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        for _ in 0..SCANNERS {
+            let done_tx = done_tx.clone();
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let snapshot = engine.snapshot();
+                let rows = scan(&snapshot);
+                done_tx.send((snapshot, rows)).unwrap();
+            });
+        }
+        // Every scanner finishes while every partition is read-locked.
+        let done: Vec<(Snapshot, _)> = (0..SCANNERS).map(|_| done_rx.recv().unwrap()).collect();
+        release_tx.send(()).unwrap();
+        assert_eq!(write_locks(), before);
+        let first = &done[0].0.view.tables;
+        assert_eq!(first.len(), 4);
+        for (snapshot, rows) in &done {
+            assert_eq!(rows, &expected(1));
+            let tables = &snapshot.view.tables;
+            assert!(first.iter().zip(tables).all(|(a, b)| Arc::ptr_eq(a, b)));
+        }
+
+        // A later write changes only the partition it touches.
+        ks.put(&picked[0].1, b"v2").unwrap();
+        let after = engine.snapshot();
+        let tables = &after.view.tables;
+        assert!(!Arc::ptr_eq(&first[0], &tables[0]));
+        assert!(
+            first[1..]
+                .iter()
+                .zip(&tables[1..])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(scan(&done[0].0), expected(1));
+        let mut rows = expected(1);
+        let changed = rows.iter_mut().find(|(k, _)| *k == picked[0].1).unwrap();
+        changed.1 = b"v2".to_vec();
+        assert_eq!(scan(&after), rows);
+    });
+}
+
+#[test]
+fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() {
+    let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
+        partitions: Some(4),
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("acct").unwrap();
     let picked = distinct_partition_keys(&ks, 3, |i| format!("acct{i}:bal").into_bytes());
     let k1 = &picked[0].1;
     let k2 = &picked[1].1;
@@ -462,7 +661,7 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
 
     // A rejected multi-partition batch (dropped keyspace) consumes no sequences
     // and exposes no partial writes.
-    let drop_ks = engine.keyspace_with("tmp", PartitionKey::WholeKey).unwrap();
+    let drop_ks = engine.keyspace("tmp").unwrap();
     let before_seq = engine.engine_stats().last_seq;
     assert!(engine.drop_keyspace("tmp").unwrap());
     let mut failing = WriteBatch::new();
@@ -522,7 +721,20 @@ fn check_reader_against_model(
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        drop(scan);
         assert_eq!(actual, expected, "prefix scan mismatch for {prefix:?}");
+
+        // The same keys as a range whose bounds share the prefix.
+        let end = [prefix.as_slice(), b"\xff"].concat();
+        let mut scan = reader.range(
+            ks,
+            (Bound::Included(&prefix[..]), Bound::Excluded(&end[..])),
+        );
+        let mut ranged = Vec::new();
+        while let Some((k, v)) = scan.next().unwrap() {
+            ranged.push((k.to_vec(), v.to_vec()));
+        }
+        assert_eq!(ranged, expected, "range mismatch for {prefix:?}");
     }
 
     // Range scan with random bounds
@@ -564,11 +776,11 @@ fn check_reader_against_model(
     assert_eq!(actual, expected, "range scan mismatch");
 }
 
-fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+fn oracle_keys_and_prefixes(rule: PartitionKey) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut keys = Vec::new();
     let mut prefixes = vec![Vec::new()];
     match rule {
-        None | Some(PartitionKey::WholeKey) => {
+        PartitionKey::WholeKey => {
             for g in 0..8u8 {
                 for s in 0..5u8 {
                     keys.push(format!("g{g}:k{s}").into_bytes());
@@ -582,7 +794,7 @@ fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Ve
                 b"z".to_vec(),
             ]);
         }
-        Some(PartitionKey::Prefix(n)) => {
+        PartitionKey::Prefix(n) => {
             for g in 0..8u8 {
                 let p = format!("p{g:03}");
                 assert_eq!(p.len(), n);
@@ -591,11 +803,11 @@ fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Ve
                     keys.push(format!("{p}:item{s}").into_bytes());
                 }
             }
-            // Include keys shorter than n to exercise partition-0 fallback.
+            // Include keys shorter than n to exercise the whole-key fallback.
             keys.extend([b"a".to_vec(), b"ab".to_vec(), b"p00".to_vec()]);
             prefixes.extend([b"p0".to_vec(), b"p002:item".to_vec(), b"a".to_vec()]);
         }
-        Some(PartitionKey::Until(b':')) => {
+        PartitionKey::Until(b':') => {
             for g in 0..8u8 {
                 prefixes.push(format!("u{g}:").into_bytes());
                 for s in 0..5u8 {
@@ -614,7 +826,7 @@ fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Ve
                 b"no".to_vec(),
             ]);
         }
-        Some(PartitionKey::Custom(_)) => {
+        PartitionKey::Custom(_) => {
             for t in 0..4u8 {
                 for u in 0..3u8 {
                     prefixes.push(format!("t{t}:u{u}:").into_bytes());
@@ -631,14 +843,7 @@ fn oracle_keys_and_prefixes(rule: Option<PartitionKey>) -> (Vec<Vec<u8>>, Vec<Ve
     (keys, prefixes)
 }
 
-fn open_rule(engine: &Engine, name: &str, rule: Option<PartitionKey>) -> Keyspace {
-    match rule {
-        None => engine.keyspace(name).unwrap(),
-        Some(key) => engine.keyspace_with(name, key).unwrap(),
-    }
-}
-
-fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: u64) {
+fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
     let dir = temp_dir(&format!("oracle-k{k}-{seed}"));
     let mut rng = Rng(seed);
     let (keys, prefixes) = oracle_keys_and_prefixes(rule);
@@ -649,13 +854,14 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
         level_ratio: 2,
         background_compaction: None,
         partitions: Some(parts),
+        partition_key: rule,
         ..Options::default()
     };
 
     let mut engine = Engine::open(&dir, opts(k)).unwrap();
-    let mut main_ks = open_rule(&engine, "main", rule);
-    let mut aux_ks = open_rule(&engine, "aux", rule);
-    let mut ephem_ks = Some(open_rule(&engine, "ephem", rule));
+    let mut main_ks = engine.keyspace("main").unwrap();
+    let mut aux_ks = engine.keyspace("aux").unwrap();
+    let mut ephem_ks = Some(engine.keyspace("ephem").unwrap());
 
     let mut main_model = Model::new();
     let mut aux_model = Model::new();
@@ -668,7 +874,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
 
     for op in 0..240 {
         step += 1;
-        let rot_before = engine.core.rotations.load(Ordering::Acquire);
+        let rot_before = engine.core.cohorts.current_epoch();
         match rng.below(100) {
             0..=34 => {
                 // Single put
@@ -682,14 +888,14 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     main_ks.put(key, &val).unwrap();
                     main_model.insert(key.clone(), val);
                 }
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
             }
             35..=49 => {
                 // Single delete
                 let key = &keys[rng.below(keys.len())];
                 main_ks.delete(key).unwrap();
                 main_model.remove(key);
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
             }
             50..=64 => {
                 // Single-partition cross-keyspace batch (same key in main & aux)
@@ -708,7 +914,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                 main_model.insert(key.clone(), v1);
                 assert_eq!(batch.partitions().len(), 1);
                 engine.write(&batch).unwrap();
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
             }
             65..=79 => {
                 // Multi-partition batch (mixed puts/deletes across random keys & keyspaces)
@@ -744,7 +950,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     ephem_model.insert(key.clone(), val);
                 }
                 engine.write(&batch).unwrap();
-                auto_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
             }
             80..=84 => {
                 // Snapshot
@@ -755,7 +961,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
             85..=89 => {
                 // Flush
                 engine.flush().unwrap();
-                explicit_rotations += engine.core.rotations.load(Ordering::Acquire) - rot_before;
+                explicit_rotations += engine.core.cohorts.current_epoch() - rot_before;
             }
             90..=93 => {
                 // Compact
@@ -772,7 +978,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
                     );
                     ephem_model.clear();
                 } else {
-                    ephem_ks = Some(open_rule(&engine, "ephem", rule));
+                    ephem_ks = Some(engine.keyspace("ephem").unwrap());
                 }
             }
             _ => {
@@ -789,10 +995,10 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
 
                 let next_k = if op % 2 == 0 { reopen_k } else { k };
                 engine = Engine::open(&dir, opts(next_k)).unwrap();
-                main_ks = open_rule(&engine, "main", rule);
-                aux_ks = open_rule(&engine, "aux", rule);
+                main_ks = engine.keyspace("main").unwrap();
+                aux_ks = engine.keyspace("aux").unwrap();
                 if engine.keyspaces().iter().any(|n| n == "ephem") {
-                    ephem_ks = Some(open_rule(&engine, "ephem", rule));
+                    ephem_ks = Some(engine.keyspace("ephem").unwrap());
                 }
             }
         }
@@ -860,11 +1066,16 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
     drop((main_ks, aux_ks, ephem_ks));
     engine.close().unwrap();
 
-    let final_engine = Engine::open(&dir, opts(reopen_k)).unwrap();
-    // Reopen with a different rule too (WholeKey) and verify full recovery.
-    let final_main = final_engine
-        .keyspace_with("main", PartitionKey::WholeKey)
-        .unwrap();
+    // Reopen with another rule too and verify full recovery.
+    let other = Options {
+        partition_key: match rule {
+            PartitionKey::WholeKey => PartitionKey::Until(b':'),
+            _ => PartitionKey::WholeKey,
+        },
+        ..opts(reopen_k)
+    };
+    let final_engine = Engine::open(&dir, other).unwrap();
+    let final_main = final_engine.keyspace("main").unwrap();
     let final_aux = final_engine.keyspace("aux").unwrap();
     let mut reader = final_engine.reader();
     check_reader_against_model(
@@ -888,19 +1099,36 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: Option<PartitionKey>, seed: 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+const RULES: [PartitionKey; 4] = [
+    PartitionKey::Prefix(4),
+    PartitionKey::Until(b':'),
+    PartitionKey::WholeKey,
+    PartitionKey::Custom(custom_second_colon),
+];
+
+/// Partition counts before and after a reopen.
+const COUNTS: [(usize, usize); 3] = [(1, 4), (4, 8), (8, 1)];
+
+fn oracle_case(counts: usize, rule: usize) {
+    let (k, reopen_k) = COUNTS[counts];
+    let seed = ((k as u64) << 16) ^ (((rule as u64) + 1) * 0x9e37_79b9);
+    run_oracle_case(k, reopen_k, RULES[rule], seed);
+}
+
+/// Each rule once, and each change of partition count at least once.
 #[test]
 fn model_oracle_matches_across_partition_counts_and_rules() {
-    let rules = [
-        None,
-        Some(PartitionKey::Prefix(4)),
-        Some(PartitionKey::Until(b':')),
-        Some(PartitionKey::WholeKey),
-        Some(PartitionKey::Custom(custom_second_colon)),
-    ];
-    for &(k, reopen_k) in &[(1, 4), (4, 8), (8, 1)] {
-        for (idx, &rule) in rules.iter().enumerate() {
-            let seed = ((k as u64) << 16) ^ (((idx as u64) + 1) * 0x9e37_79b9);
-            run_oracle_case(k, reopen_k, rule, seed);
+    for rule in 0..RULES.len() {
+        oracle_case(rule % COUNTS.len(), rule);
+    }
+}
+
+#[test]
+#[ignore = "long partition oracle campaign"]
+fn long_model_oracle_matches_across_every_partition_count_and_rule() {
+    for counts in 0..COUNTS.len() {
+        for rule in 0..RULES.len() {
+            oracle_case(counts, rule);
         }
     }
 }
@@ -909,15 +1137,14 @@ fn model_oracle_matches_across_partition_counts_and_rules() {
 fn skewed_single_partition_flushes_at_memtable_size() {
     let budget = 16 << 10;
     let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
         partitions: Some(8),
         memtable_size: budget,
         background_compaction: None,
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("skew", PartitionKey::Until(b':'))
-        .unwrap();
+    let ks = engine.keyspace("skew").unwrap();
     let val = vec![b's'; 166]; // 1 prefix + 9 key + 166 val + 80 overhead = 256 B
     for i in 0..64u32 {
         let key = format!("hot:k{i:04}");
@@ -925,19 +1152,19 @@ fn skewed_single_partition_flushes_at_memtable_size() {
     }
     // Exactly 16 KiB charged on one partition must not have rotated early.
     assert_eq!(engine.engine_stats().flushes, 0);
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.cohorts.current_epoch(), 0);
     assert_eq!(engine.engine_stats().active.charged, budget);
 
     // One more record crosses `memtable_size` and triggers the first rotation.
     ks.put(b"hot:k0064", &val).unwrap();
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core.cohorts.current_epoch(), 1);
 
     // Write 3 full memtables total plus a small tail.
     for i in 65..200u32 {
         let key = format!("hot:k{i:04}");
         ks.put(key.as_bytes(), &val).unwrap();
     }
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 3);
+    assert_eq!(engine.core.cohorts.current_epoch(), 3);
     engine.flush().unwrap();
     // The flusher may take two frozen tables in one job, so count tables:
     // three rotated at `memtable_size`, then the tail.
@@ -955,15 +1182,14 @@ fn skewed_single_partition_flushes_at_memtable_size() {
 fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
     let budget = 16 << 10;
     let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
         partitions: Some(8),
         memtable_size: budget,
         background_compaction: None,
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("spread", PartitionKey::Until(b':'))
-        .unwrap();
+    let ks = engine.keyspace("spread").unwrap();
     let groups = distinct_partition_keys(&ks, 8, |i| format!("g{i:02}:").into_bytes());
     // Write 3 rounds of just over 1 * memtable_size each, spread evenly across
     // all 8 partitions (~2 KiB per partition per round, well below each
@@ -981,11 +1207,11 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
             next_id += 1;
         }
         assert_eq!(
-            engine.core.rotations.load(Ordering::Acquire),
+            engine.core.cohorts.current_epoch(),
             round,
             "round {round} should trigger one coordinated rotation across 8 partitions"
         );
-        crate::test_support::wait_until(|| engine.core.frozen_cohorts.load(Ordering::Acquire) == 0);
+        crate::test_support::wait_until(|| !engine.core.cohorts.has_frozen());
         assert_eq!(engine.engine_stats().flushes, round);
     }
     engine.flush().unwrap();
@@ -1000,10 +1226,11 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
             + stats.run_bytes
             + stats.held_bytes
             + stats.snapshot_bytes
-            + stats.pool_reserve_bytes
             + stats.pool_unaccounted_bytes
             + stats.build_output_bytes
             + stats.build_workspace_bytes
+            + stats.directory_bytes
+            + stats.reader_bytes
     );
     for i in 0..next_id {
         let (_, prefix) = &groups[(i as usize) % groups.len()];
@@ -1017,6 +1244,7 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
 fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     let budget = 4 << 10;
     let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
         partitions: Some(8),
         memtable_size: budget,
         max_frozen_memtables: 2,
@@ -1024,9 +1252,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
         ..Options::default()
     })
     .unwrap();
-    let ks = engine
-        .keyspace_with("cohorts", PartitionKey::Until(b':'))
-        .unwrap();
+    let ks = engine.keyspace("cohorts").unwrap();
     let groups = distinct_partition_keys(&ks, 8, |i| format!("c{i:02}:").into_bytes());
     let val = vec![b'c'; 200]; // ~290 B charged -> ~14 records per 4 KiB cohort
 
@@ -1048,11 +1274,11 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     };
 
     // Fill until cohort 1 freezes; flusher pauses inside `before_flush_build`.
-    while engine.core.rotations.load(Ordering::Acquire) < 1 {
+    while engine.core.cohorts.current_epoch() < 1 {
         put_next(&ks);
     }
     started.wait();
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 1);
+    assert_eq!(engine.core.cohorts.visible().len(), 1);
     assert!(
         engine.engine_stats().frozen_tables > 1,
         "cohort 1 should freeze multiple partitions together"
@@ -1060,10 +1286,10 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
 
     // Fill until cohort 2 freezes: allowed because MAX_FROZEN_MEMTABLES counts
     // cohorts (2), not individual frozen tables (up to 16).
-    while engine.core.rotations.load(Ordering::Acquire) < 2 {
+    while engine.core.cohorts.current_epoch() < 2 {
         put_next(&ks);
     }
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+    assert_eq!(engine.core.cohorts.visible().len(), 2);
     assert!(engine.engine_stats().frozen_tables >= 4);
 
     // Spawn a writer that writes enough records to require cohort 3 and must block.
@@ -1082,8 +1308,8 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
             }
             done_tx.send(()).unwrap();
         });
-        crate::test_support::wait_until(|| engine.core.flush_waits.load(Ordering::SeqCst) >= 1);
-        assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 2);
+        crate::test_support::wait_until(|| engine.core.cohorts.waits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(engine.core.cohorts.visible().len(), 2);
         assert!(done_rx.try_recv().is_err());
 
         resume.wait();
@@ -1093,7 +1319,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     next_id += 20;
 
     engine.flush().unwrap();
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.cohorts.visible().len(), 0);
     assert_eq!(engine.engine_stats().frozen_tables, 0);
     for id in 0..next_id {
         let (_, prefix) = &groups[(id as usize) % groups.len()];
@@ -1106,14 +1332,13 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
 #[test]
 fn idle_engine_freezes_and_flushes_nothing() {
     let engine = Engine::in_memory(Options {
+        partition_key: PartitionKey::Until(b':'),
         partitions: Some(8),
         ..Options::default()
     })
     .unwrap();
     let _plain = engine.keyspace("plain").unwrap();
-    let _part = engine
-        .keyspace_with("part", PartitionKey::Until(b':'))
-        .unwrap();
+    let _part = engine.keyspace("part").unwrap();
     let _snap = engine.snapshot();
     let report = engine.flush().unwrap();
     assert_eq!(report.tables, 0);
@@ -1124,14 +1349,15 @@ fn idle_engine_freezes_and_flushes_nothing() {
     assert_eq!(stats.runs, 0);
     assert_eq!(stats.active.charged, 0);
     assert_eq!(stats.pool_in_use_bytes, 0);
-    assert_eq!(engine.core.frozen_cohorts.load(Ordering::Acquire), 0);
-    assert_eq!(engine.core.rotations.load(Ordering::Acquire), 0);
+    assert_eq!(engine.core.cohorts.visible().len(), 0);
+    assert_eq!(engine.core.cohorts.current_epoch(), 0);
 }
 
 #[test]
 fn level0_shape_matches_between_k1_and_k8() {
     let run = |k: usize| {
         let engine = Engine::in_memory(Options {
+            partition_key: PartitionKey::Until(b':'),
             partitions: Some(k),
             memtable_size: 16 << 10,
             target_run_len: 8 << 10,
@@ -1140,9 +1366,7 @@ fn level0_shape_matches_between_k1_and_k8() {
             ..Options::default()
         })
         .unwrap();
-        let ks = engine
-            .keyspace_with("shape", PartitionKey::Until(b':'))
-            .unwrap();
+        let ks = engine.keyspace("shape").unwrap();
         // Establish 3 disjoint L1 runs so flush cuts exercise L1 boundaries too.
         for band in ["a", "m", "z"] {
             for i in 0..20u32 {

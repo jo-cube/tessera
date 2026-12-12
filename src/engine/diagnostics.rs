@@ -4,12 +4,21 @@
 
 pub use super::checkpoint::CheckpointReport;
 pub use super::read::ReaderCounters;
+pub use super::shared_writes::SharedWrites;
 pub use super::stats::{EngineStats, FlushReport, KeyspaceDetail};
 pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
 pub use crate::chunk::{BuildCounters, Erasure};
 pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
-pub use crate::run::{BlockDecode, MergeWorkspace, with_block_observer};
+pub use crate::run::{
+    BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
+};
+
+/// Writes the calling thread has made so far to memory the engine's other
+/// threads also use; see [`SharedWrites`].
+pub fn shared_writes() -> SharedWrites {
+    super::shared_writes::this_thread()
+}
 
 /// Engine operations for tools and tests.
 pub trait EngineDiagnostics {
@@ -21,13 +30,19 @@ pub trait EngineDiagnostics {
     /// reports what the flushes it waited for published.
     ///
     /// # Errors
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`];
     /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
     /// worker panicked.
     fn flush(&self) -> crate::Result<FlushReport>;
-    /// Requests a complete compaction pass and waits for it.
+    /// Requests a complete compaction pass and waits for it. It neither
+    /// flushes active memtables nor waits for frozen cohorts or quiet-tail
+    /// flushes, and returns once no compaction is due, possibly with a
+    /// dictionary training attempt in flight: what that adopts changes only
+    /// later builds.
     ///
     /// # Errors
-    /// A worker panic or the failure that ended the pass.
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
+    /// a worker panic or the failure that ended the pass.
     fn wait_for_compaction(&self) -> crate::Result<()>;
     /// What the compaction worker has done.
     fn background_status(&self) -> Option<BackgroundStatus>;
@@ -55,10 +70,7 @@ impl EngineDiagnostics for Engine {
     }
 
     fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core
-            .background
-            .as_ref()
-            .map(super::worker::Signal::status)
+        self.core.background.as_ref().map(|signal| signal.status())
     }
 
     fn last_checkpoint(&self) -> Option<Report> {
@@ -120,9 +132,9 @@ pub struct LevelMemory {
     pub raw: usize,
     /// Compressed frames, including headers.
     pub frames: usize,
-    /// Segment dictionaries.
+    /// Shared dictionary bytes, counted once at their first referenced level.
     pub dictionaries: usize,
-    /// Segment table entries.
+    /// Reserved; zero for runs with shared dictionaries.
     pub segment_table: usize,
     /// Block index entries, keys and rebuilt restart heads.
     pub index: usize,
@@ -130,7 +142,7 @@ pub struct LevelMemory {
     pub filters: usize,
     /// Footers.
     pub footer: usize,
-    /// Physical chunk and piece metadata.
+    /// Physical chunk metadata and prepared dictionary memory.
     pub physical: usize,
     /// Blocks in the level's runs.
     pub blocks: usize,
@@ -165,7 +177,8 @@ fn aligned_levels(state: &super::SharedState) -> Vec<Vec<super::SharedRun>> {
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
     let state = engine.core.read_shared();
-    aligned_levels(&state)
+    let mut dictionaries = std::collections::HashSet::new();
+    let mut levels: Vec<_> = aligned_levels(&state)
         .iter()
         .map(|runs| {
             let mut level = LevelMemory {
@@ -184,10 +197,26 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
                 level.footer += m.footer;
                 level.physical += m.physical;
                 level.blocks += run.run.view().block_count();
+                if let Some(dictionary) = run.run.dictionary()
+                    && dictionaries.insert(dictionary.id)
+                {
+                    level.dictionaries += dictionary.bytes.len();
+                    level.physical += dictionary.memory() - dictionary.bytes.len();
+                }
             }
             level
         })
-        .collect()
+        .collect();
+    for space in state.keyspaces.values() {
+        if let Some(dictionary) = space.dictionaries.active()
+            && dictionaries.insert(dictionary.id)
+        {
+            let level = levels.last_mut().expect("a bottom level");
+            level.dictionaries += dictionary.bytes.len();
+            level.physical += dictionary.memory() - dictionary.bytes.len();
+        }
+    }
+    levels
 }
 
 /// Maps each physical run's storage identity to its aligned level index
@@ -250,7 +279,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         max_overlap: state
             .keyspaces
             .values()
-            .map(|space| space.directory.group_count())
+            .map(|space| super::deepest_overlap(&space.runs))
             .max()
             .unwrap_or(0),
         level0_runs: levels.first().map_or(0, Vec::len),
@@ -280,7 +309,7 @@ pub fn copy_forward(engine: &Engine) -> CopyForward {
 pub use crate::run::SegmentSample;
 pub use crate::run::copy_audit::SegmentCopy;
 
-/// Starts auditing, for every later level-0 → bottom merge in this
+/// Starts auditing, for every later merge into the bottom level in this
 /// process, which bottom input blocks could be copied verbatim.
 pub fn enable_copy_audit() {
     crate::run::copy_audit::enable();
@@ -288,7 +317,8 @@ pub fn enable_copy_audit() {
 
 /// Drains the bottom input segments audited so far, one entry per segment
 /// and merge (a segment split between parallel builders appears twice), and
-/// the raw bytes of the other (level-0) inputs' blocks those merges decoded.
+/// the raw bytes of the other (upper-level) inputs' blocks those merges
+/// decoded.
 pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
     crate::run::copy_audit::take()
 }
@@ -452,24 +482,32 @@ pub struct Maintenance {
     pub write_lock_wait_ns: u64,
     /// Shared state-lock acquisitions.
     pub read_locks: u64,
+    /// Catalog read-lock acquisitions, including writer admission and readers.
+    pub catalog_read_locks: u64,
     /// Nanoseconds shared acquisitions spent from entry until they held the
     /// state lock, the writer-priority gate included.
     pub read_lock_wait_ns: u64,
-    /// Write groups executed through the combiner.
+    /// Write groups executed through a partition's write queue.
     pub write_groups: u64,
-    /// Write requests applied through the combiner (leaders and followers).
+    /// Write requests applied through a partition's write queue.
     pub grouped_writes: u64,
     /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
-    pub write_group_sizes: [u64; super::combiner::GROUP_SIZE_BUCKETS],
+    pub write_group_sizes: [u64; super::write_queue::GROUP_SIZE_BUCKETS],
     /// Output bytes published by timing- or pressure-driven compactions.
     pub forced_compaction_bytes: u64,
     /// Output bytes published by the tail cascades of complete passes.
     pub tail_compaction_bytes: u64,
     /// Merges of two small neighbouring runs.
     pub neighbour_merges: u64,
-    /// Record cache lookups that hit and missed, and the bytes it is charged.
+    /// Dictionary training attempts that compared a candidate.
+    pub dictionary_trainings: u64,
+    /// Of those, attempts that adopted the candidate.
+    pub dictionary_adoptions: u64,
+    /// Record cache lookups that hit.
     pub record_cache_hits: u64,
+    /// Record cache lookups that missed.
     pub record_cache_misses: u64,
+    /// Bytes charged to the record cache.
     pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.
@@ -498,6 +536,7 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_locks: p.write_locks.load(Relaxed),
         write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
         read_locks: p.read_locks.load(Relaxed),
+        catalog_read_locks: p.catalog_read_locks.load(Relaxed),
         read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
@@ -505,6 +544,8 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
         tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
         neighbour_merges: p.neighbour_merges.load(Relaxed),
+        dictionary_trainings: p.dictionary_trainings.load(Relaxed),
+        dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
         record_cache_misses: misses,
         record_cache_bytes: records.map_or(0, |records| records.charged()),
@@ -535,6 +576,12 @@ pub fn take_max_level0_flushes(engine: &Engine) -> usize {
     let mut shared = engine.core.write_shared();
     let current = shared.level0_flushes;
     std::mem::replace(&mut shared.max_level0_flushes, current)
+}
+
+/// Resets the recorded peak of charged build workspace to the current
+/// charge and returns it.
+pub fn take_peak_build_workspace(engine: &Engine) -> usize {
+    engine.core.chunks.ledger().take_workspace_peak()
 }
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
@@ -570,15 +617,15 @@ pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::R
 /// timing-determined rotations. Flush job count is `EngineStats::flushes`.
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
+    let (rotations, timing_rotations) = core.cohorts.counts();
     (
-        core.rotations.load(std::sync::atomic::Ordering::Relaxed),
+        rotations,
         core.read_shared()
             .keyspaces
             .values()
             .map(|s| s.levels.next_flush())
             .sum(),
-        core.timing_rotations
-            .load(std::sync::atomic::Ordering::Relaxed),
+        timing_rotations,
     )
 }
 
@@ -617,6 +664,24 @@ mod streaming_tests {
     }
 
     #[test]
+    fn streaming_shape_reports_key_overlap_not_flush_count() {
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.test_keyspace();
+        for key in [b"a", b"m", b"z"] {
+            ks.put(key, b"value").unwrap();
+            engine.flush().unwrap();
+        }
+        let shape = streaming_shape(&engine);
+        assert_eq!(shape.level0_runs, 3);
+        assert_eq!(shape.max_overlap, 1);
+        assert_eq!(shape.max_overlap, engine.engine_stats().max_overlap);
+    }
+
+    #[test]
     fn block_observer_reports_run_levels_crc_and_false_positives() {
         let engine = Engine::in_memory(Options {
             background_compaction: None,
@@ -638,18 +703,21 @@ mod streaming_tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);
         let mut reader = engine.reader();
+        let mut repeated = 0;
         with_block_observer(Box::new(move |ev| sink.borrow_mut().push(ev)), || {
             assert!(reader.get(&ks, &20u32.to_be_bytes()).unwrap().is_some());
             assert!(reader.get(&ks, &20u32.to_be_bytes()).unwrap().is_some());
+            repeated = seen.borrow().len();
             for i in 0..2_000u32 {
                 let odd = (i * 2 + 1).to_be_bytes();
                 assert!(reader.get(&ks, &odd).unwrap().is_none());
             }
         });
         let events = seen.borrow();
+        // The repeated lookup reuses the block the first one decoded.
+        assert_eq!(repeated, 1);
         assert!(events.len() >= 2);
         assert_eq!(events[0].run_id, run_id);
-        assert_eq!(events[0].block, events[1].block);
         assert!(events[0].compressed);
         assert!(events[0].decoded_bytes > 0);
         let counters = reader.counters();
@@ -659,5 +727,181 @@ mod streaming_tests {
         assert!(counters.filter_false_positives > 0);
         assert!(counters.filter_false_positives < 100);
         assert!(maintenance(&engine).write_locks >= 2_000);
+    }
+}
+
+/// A changed keyspace directory. Removed identities are absent from the new
+/// directory; snapshots and active readers can still retain their backings.
+#[derive(Clone, Debug)]
+pub struct Publication {
+    /// Engine-local keyspace number.
+    pub keyspace: u32,
+    /// New record-cache generation.
+    pub generation: u64,
+    /// Backings no longer in this keyspace directory.
+    pub removed: Vec<u64>,
+}
+
+static PUBLICATION_OBSERVER: std::sync::OnceLock<fn(Publication)> = std::sync::OnceLock::new();
+
+/// Installs a process-wide publication sampler. Called under the publication
+/// lock: the callback must not call back into the engine.
+pub fn set_publication_observer(observer: fn(Publication)) {
+    assert!(PUBLICATION_OBSERVER.set(observer).is_ok());
+}
+
+pub(super) fn observe_publication(id: u32, old: &super::RunDirectory, new: &super::RunDirectory) {
+    if let Some(observer) = PUBLICATION_OBSERVER.get() {
+        let identities = |directory: &super::RunDirectory| -> std::collections::BTreeSet<u64> {
+            directory
+                .group_slices()
+                .flat_map(|(_, _, runs)| runs.iter())
+                .map(|r| r.run.cache_identity())
+                .collect()
+        };
+        let removed = identities(old)
+            .difference(&identities(new))
+            .copied()
+            .collect();
+        observer(Publication {
+            keyspace: id,
+            generation: new.generation(),
+            removed,
+        });
+    }
+}
+
+/// Current directory generations in engine-local keyspace-number order.
+pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
+    engine
+        .core
+        .read_shared()
+        .keyspaces
+        .iter()
+        .map(|(&id, s)| (id, s.directory.generation()))
+        .collect()
+}
+
+/// The record cache's actual randomized hash of a stored key, for policy replay.
+/// Returns `None` when the record cache is disabled.
+pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
+    let mut stored = super::KeyPrefix::new(keyspace).as_bytes().to_vec();
+    stored.extend_from_slice(key);
+    engine.core.records.as_ref().map(|r| r.hash(&stored))
+}
+
+/// Empties the block cache, if enabled, so that a replay starts cold.
+pub fn clear_block_cache(engine: &Engine) {
+    if let Some(blocks) = &engine.core.blocks {
+        blocks.shed(usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod cache_trace_tests {
+    use super::*;
+    use crate::{Compression, Options};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    #[test]
+    fn lookup_observers_include_memo_hits_and_restore_outer_sinks() {
+        for compression in [Compression::Zstd, Compression::Uncompressed] {
+            let engine = Engine::in_memory(Options {
+                compression,
+                background_compaction: None,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine.keyspace("data").unwrap();
+            for i in 0..1000u32 {
+                ks.put(&i.to_be_bytes(), b"a repeated value that compresses well")
+                    .unwrap();
+            }
+            engine.flush().unwrap();
+            ks.put(b"active", b"in memory").unwrap();
+            let outer = Rc::new(RefCell::new(Vec::new()));
+            let inner = Rc::new(RefCell::new(Vec::new()));
+            let outer_sink = Rc::clone(&outer);
+            let inner_sink = Rc::clone(&inner);
+            let mut reader = engine.reader();
+            with_lookup_observer(Box::new(move |b| outer_sink.borrow_mut().push(b)), || {
+                assert_eq!(reader.get(&ks, b"active").unwrap(), Some(&b"in memory"[..]));
+                assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    with_lookup_observer(
+                        Box::new(move |b| inner_sink.borrow_mut().push(b)),
+                        || {
+                            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+                            panic!("restore the outer observer");
+                        },
+                    );
+                }));
+                assert!(result.is_err());
+                assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+            });
+            assert_eq!(outer.borrow().len(), 2);
+            assert_eq!(inner.borrow().len(), 1);
+            let first = outer.borrow()[0];
+            assert!(first.cache_id > 0);
+            assert_eq!(first.buffer, 0);
+            assert_eq!(first.compressed, compression == Compression::Zstd);
+            assert_eq!(outer.borrow()[1].cache_id, first.cache_id);
+            assert_eq!(inner.borrow()[0].block, first.block);
+            assert_eq!(
+                reader.counters().blocks_loaded,
+                if first.compressed { 1 } else { 3 }
+            );
+            assert!(reader.get(&ks, &10u32.to_be_bytes()).unwrap().is_some());
+            assert_eq!(outer.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn publications_report_removed_backings_and_preserve_unchanged_ones() {
+        static EVENTS: Mutex<Vec<Publication>> = Mutex::new(Vec::new());
+        set_publication_observer(|p| EVENTS.lock().unwrap().push(p));
+        let engine = Engine::in_memory(Options {
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.keyspace("data").unwrap();
+        ks.put(b"a", b"first").unwrap();
+        engine.flush().unwrap();
+        let first_generation = directory_generations(&engine)[0].1;
+        let source = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&source);
+        let mut reader = engine.reader();
+        with_lookup_observer(Box::new(move |b| sink.borrow_mut().push(b)), || {
+            assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"first"[..]));
+        });
+        let source = source.borrow()[0].cache_id;
+        ks.put(b"z", b"second").unwrap();
+        engine.flush().unwrap();
+        let second_generation = directory_generations(&engine)[0].1;
+        assert_ne!(first_generation, second_generation);
+        let events = EVENTS.lock().unwrap();
+        assert!(events.iter().any(|p| p.generation == first_generation));
+        let second = events
+            .iter()
+            .find(|p| p.generation == second_generation)
+            .unwrap();
+        assert!(!second.removed.contains(&source));
+        drop(events);
+        let mut merge = MergeWorkspace::new();
+        while compact_step(&engine, &mut merge).unwrap() {}
+        engine.wait_for_compaction().unwrap();
+        let generation = directory_generations(&engine)[0].1;
+        assert_ne!(generation, second_generation);
+        assert!(
+            EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.generation > second_generation && p.removed.contains(&source))
+        );
+        assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"first"[..]));
     }
 }

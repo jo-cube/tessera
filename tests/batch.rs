@@ -409,6 +409,7 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
     let mut core = crate::engine::Core::new(&options);
     core.memory_limit = Some(0);
     core.policy = crate::engine::CompactionPolicy::for_memory(Some(0));
+    core.configure_ledger();
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.ks();
     let mut batch = WriteBatch::new();

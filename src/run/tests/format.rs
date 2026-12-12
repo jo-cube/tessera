@@ -1,12 +1,12 @@
-//! Executable specification of the run format and its readers.
+//! The run format: its documented bytes, block layout, builder refusals,
+//! workspaces, and how damage is found. Reads over generated runs of every
+//! encoding are the model's, in `model.rs`.
 //!
-//! Logical behavior is checked once per codec by looping over `CODECS`. Every
-//! loop that retains data has an explicit bound, so a broken reader fails an
-//! assertion instead of exhausting memory. Bytes are assembled by hand, using
-//! the codec libraries directly, where a test must not depend on the crate's
-//! own encoder or decoder.
+//! Every loop that retains data has an explicit bound, so a broken reader
+//! fails an assertion instead of exhausting memory. Bytes are assembled by
+//! hand, using the codec libraries directly, where a test must not depend on
+//! the crate's own encoder or decoder.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -17,14 +17,13 @@ use crate::run::{
 
 type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
 type Newest = (u64, Option<Vec<u8>>);
-type Model = BTreeMap<(Vec<u8>, Reverse<u64>), Option<Vec<u8>>>;
 
 const CODECS: [Codec; 2] = [Codec::None, Codec::Zstd];
 const COMPRESSED: [Codec; 1] = [Codec::Zstd];
 const RECORD_BOUND: usize = 200_000;
 /// Bounds retained bytes too, since values can be megabytes long.
 const RETAINED_BOUND: usize = 512 << 20;
-const HEADER: usize = 12;
+const HEADER: usize = 8;
 const ENTRY: usize = 8;
 const FOOTER: usize = 48;
 
@@ -139,7 +138,7 @@ fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
             let end = if i + 1 < l.block_count {
                 u32_at(bytes, l.table + (i + 1) * ENTRY) as usize
             } else {
-                u64_at(bytes, l.footer + 24) as usize
+                l.table
             };
             (start, end)
         })
@@ -148,7 +147,7 @@ fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
 
 fn checksum(header: &[u8], stored: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&header[..8]);
+    hasher.update(&header[..4]);
     hasher.update(stored);
     hasher.finalize()
 }
@@ -158,7 +157,7 @@ fn checksum(header: &[u8], stored: &[u8]) -> u32 {
 fn reseal(bytes: &mut [u8]) {
     for (start, end) in frame_ranges(bytes) {
         let sum = checksum(&bytes[start..start + HEADER], &bytes[start + HEADER..end]);
-        put_u32(bytes, start + 8, sum);
+        put_u32(bytes, start + 4, sum);
     }
 }
 
@@ -166,7 +165,8 @@ fn reseal_index(bytes: &mut [u8]) {
     let footer = bytes.len() - FOOTER;
     let start = u64_at(bytes, footer) as usize;
     if start <= footer {
-        let sum = crc32fast::hash(&bytes[start..footer]);
+        let sum =
+            crc32fast::hash(&[&bytes[footer + 24..footer + 32], &bytes[start..footer]].concat());
         put_u32(bytes, footer + 36, sum);
     }
 }
@@ -194,14 +194,17 @@ fn compress(codec: Codec, block: &[u8]) -> Vec<u8> {
         ctx.set_parameter(parameter).unwrap();
     }
     ctx.compress2(&mut out, block).unwrap();
+    // Layout 1 stores the frame's blocks without its two-byte header.
+    out.drain(..2);
     out
 }
 fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     let stored = &frame[HEADER..];
-    let mut out = vec![0; u32_at(frame, 4) as usize];
-    match frame[0] {
+    let mut out = vec![0; (u32_at(frame, 0) >> 2) as usize];
+    match frame[0] & 3 {
         0 => out.copy_from_slice(stored),
-        1 => {
+        layout @ (1 | 2) => {
+            let stored = &super::zstd_frame(layout == 2, out.len(), stored);
             let mut ctx = zstd_safe::DCtx::create();
             ctx.set_parameter(zstd_safe::DParameter::Format(
                 zstd_safe::FrameFormat::Magicless,
@@ -214,16 +217,8 @@ fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     }
     out
 }
-fn dictionary_of<'a>(bytes: &'a [u8], frame: &[u8]) -> &'a [u8] {
-    if frame[0] == 0 {
-        return &[];
-    }
-    let footer = bytes.len() - FOOTER;
-    let segments = u64_at(bytes, footer) as usize - u32_at(bytes, footer + 32) as usize * 16;
-    let reference = u32::from_le_bytes([frame[1], frame[2], frame[3], 0]) as usize;
-    let entry = segments + (reference - 1) * 16;
-    let start = u64_at(bytes, entry) as usize;
-    &bytes[start..start + u32_at(bytes, entry + 8) as usize]
+fn dictionary_of<'a>(_bytes: &'a [u8], _frame: &[u8]) -> &'a [u8] {
+    &[]
 }
 
 /// Returns each decoded block's bytes.
@@ -261,21 +256,31 @@ fn leb128(mut value: u64, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-/// Encodes a block with whole keys and a single restart, by hand.
+/// Encodes general metadata and whole keys independently of builder policy.
 fn raw_block(records: &[Owned]) -> Vec<u8> {
-    let mut block = Vec::new();
-    for (key, seq, value) in records {
-        leb128(0, &mut block);
-        leb128(key.len() as u64, &mut block);
-        leb128(value.as_ref().map_or(0, |v| v.len() as u64 + 1), &mut block);
-        leb128(*seq, &mut block);
-        block.extend_from_slice(key);
-        block.extend_from_slice(value.as_deref().unwrap_or_default());
+    let (mut meta, mut keys, mut values, mut directory) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, (key, seq, value)) in records.iter().enumerate() {
+        if i.is_multiple_of(16) {
+            for n in [keys.len(), meta.len(), values.len()] {
+                directory.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+        }
+        leb128(0, &mut meta);
+        leb128(key.len() as u64, &mut meta);
+        leb128(value.as_ref().map_or(0, |v| v.len() as u64 + 1), &mut meta);
+        leb128(*seq, &mut meta);
+        keys.extend_from_slice(key);
+        values.extend_from_slice(value.as_deref().unwrap_or_default());
     }
-    block.extend_from_slice(&0u32.to_le_bytes());
-    if !records.is_empty() {
-        block.extend_from_slice(&1u32.to_le_bytes());
+    let mut block = vec![0];
+    for n in [records.len(), meta.len(), keys.len()] {
+        block.extend_from_slice(&(n as u32).to_le_bytes());
     }
+    block.extend(directory);
+    block.extend(meta);
+    block.extend(keys);
+    block.extend(values);
     block
 }
 
@@ -308,12 +313,17 @@ fn first_key_of(block: &[u8]) -> Option<&[u8]> {
             shift += 7;
         }
     }
-    let mut rest = block;
+    if block.len() < 13 {
+        return None;
+    }
+    let count = u32_at(block, 1) as usize;
+    let meta_len = u32_at(block, 5) as usize;
+    let mut rest = block.get(13 + count.div_ceil(16) * 12..)?;
     varint(&mut rest)?;
     let suffix_len = varint(&mut rest)?;
-    varint(&mut rest)?;
-    varint(&mut rest)?;
-    rest.get(..suffix_len)
+    block
+        .get(13 + count.div_ceil(16) * 12 + meta_len..)?
+        .get(..suffix_len)
 }
 
 fn assemble_frames_with_min(
@@ -327,8 +337,7 @@ fn assemble_frames_with_min(
     let mut keys = min_key.to_vec();
     for (at, ((codec, decoded_len, stored), key)) in frames.iter().zip(last_keys).enumerate() {
         table.extend_from_slice(&(run.len() as u32).to_le_bytes());
-        let mut header = vec![*codec, u8::from(*codec == 1), 0, 0];
-        header.extend_from_slice(&decoded_len.to_le_bytes());
+        let header = ((decoded_len << 2) | u32::from(*codec)).to_le_bytes();
         let sum = checksum(&header, stored);
         run.extend_from_slice(&header);
         run.extend_from_slice(&sum.to_le_bytes());
@@ -347,14 +356,6 @@ fn assemble_frames_with_min(
         keys.extend_from_slice(&key[shared..]);
         table.extend_from_slice(&(keys.len() as u32).to_le_bytes());
     }
-    let dictionaries_offset = run.len() as u64;
-    let has_dictionary = frames.iter().any(|f| f.0 == 1);
-    if has_dictionary {
-        run.push(0);
-        run.extend_from_slice(&dictionaries_offset.to_le_bytes());
-        run.extend_from_slice(&1u32.to_le_bytes());
-        run.extend_from_slice(&crc32fast::hash(&[0]).to_le_bytes());
-    }
     let index_offset = run.len() as u64;
     run.extend_from_slice(&table);
     run.extend_from_slice(&keys);
@@ -362,10 +363,10 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&record_count.to_le_bytes());
     run.extend_from_slice(&(frames.len() as u32).to_le_bytes());
     run.extend_from_slice(&(min_key.len() as u32).to_le_bytes());
-    run.extend_from_slice(&dictionaries_offset.to_le_bytes());
-    run.extend_from_slice(&u32::from(has_dictionary).to_le_bytes());
+    run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&1u32.to_le_bytes());
+    run.extend_from_slice(&0u32.to_le_bytes());
+    run.extend_from_slice(&4u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -444,10 +445,14 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         1, // Each record becomes its own block.
     );
 
-    let block0: &[u8] = &[0, 1, 2, 2, b'a', b'x', 0, 0, 0, 0, 1, 0, 0, 0];
-    let block1: &[u8] = &[0, 1, 0, 1, b'b', 0, 0, 0, 0, 1, 0, 0, 0];
-    let header0 = [0, 0, 0, 0, 14, 0, 0, 0];
-    let header1 = [0, 0, 0, 0, 13, 0, 0, 0];
+    let block0: &[u8] = &[
+        6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, b'a', b'x',
+    ];
+    let block1: &[u8] = &[
+        6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, b'b',
+    ];
+    let header0 = [108, 0, 0, 0];
+    let header1 = [104, 0, 0, 0];
 
     #[rustfmt::skip]
     let expected: Vec<u8> = [
@@ -460,19 +465,19 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         block1,
         // table: frame_offset, key_end
         &[0, 0, 0, 0, 4, 0, 0, 0],
-        &[26, 0, 0, 0, 7, 0, 0, 0],
+        &[35, 0, 0, 0, 7, 0, 0, 0],
         // key area: the minimum key, then each block's last key
         b"a\0\0a\0\0b",
         // footer: index_offset, record_count, block_count, min_key_len,
     // dictionaries_offset, segment_count, index_crc, version, magic
-        &[51, 0, 0, 0, 0, 0, 0, 0],
+        &[69, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0],
         &[1, 0, 0, 0],
-        &[51, 0, 0, 0, 0, 0, 0, 0],
+        &[0; 8],
         &[0; 4],
-        &crc32fast::hash(&[&[0,0,0,0,4,0,0,0][..], &[26,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[1, 0, 0, 0],
+        &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
+        &[4, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -499,14 +504,17 @@ fn compressed_frames_match_independent_codec_output() {
             context.set_parameter(parameter).unwrap();
         }
         context
-            .set_parameter(zstd_safe::CParameter::CompressionLevel(1))
+            .set_parameter(zstd_safe::CParameter::CompressionLevel(3))
             .unwrap();
         context
             .set_parameter(zstd_safe::CParameter::SrcSizeHint(512))
             .unwrap();
         context.load_dictionary(dictionary).unwrap();
         context.compress2(&mut expected, &decoded).unwrap();
-        assert_eq!(&frame[HEADER..], expected);
+        // Only headers the frame header and index determine are omitted.
+        let single = frame[0] & 3 == 2;
+        let rebuilt = super::zstd_frame(single, decoded.len(), &frame[HEADER..]);
+        assert_eq!(rebuilt[2..], expected[2..]);
     }
 }
 
@@ -580,130 +588,7 @@ fn compression_shrinks_compressible_blocks() {
     }
 }
 
-#[test]
-fn construction_is_deterministic() {
-    let records = sample_records(500);
-    for codec in CODECS {
-        assert_eq!(
-            build(codec, &records, 256).as_bytes(),
-            build(codec, &records, 256).as_bytes()
-        );
-    }
-}
-
 // Logical behavior, once per codec.
-
-#[test]
-fn single_block_run_round_trips() {
-    let records = sample_records(50);
-    for codec in CODECS {
-        let run = build(codec, &records, TARGET_BLOCK_LEN);
-        assert_eq!(run.block_count(), 1);
-        assert_eq!(run.len(), 50);
-        assert_eq!(all(&run), records);
-        for (key, seq, _) in &records {
-            assert_eq!(seq_of(&run, key), *seq);
-        }
-    }
-}
-
-#[test]
-fn multiple_blocks_preserve_order_and_every_key() {
-    let records = sample_records(2000);
-    for codec in CODECS {
-        let run = build(codec, &records, 512);
-        assert!(run.block_count() > 10);
-        assert_eq!(all(&run), records);
-        let mut workspace = ReadWorkspace::new();
-        for (key, seq, value) in &records {
-            let found = run.get(key, &mut workspace).unwrap().unwrap();
-            assert_eq!((found.seq, found.value), (*seq, as_value(value)));
-        }
-        // The records either side of every block boundary.
-        for pair in blocks(&run).windows(2) {
-            let last = pair[0].last().unwrap();
-            let first = pair[1].first().unwrap();
-            assert_eq!(seq_of(&run, &last.0), last.1);
-            assert_eq!(seq_of(&run, &first.0), first.1);
-        }
-    }
-}
-
-#[test]
-fn locate_selects_the_only_candidate_block() {
-    let records = sample_records(1000);
-    let run = build(Codec::Zstd, &records, 512);
-    let view = run.view();
-    for (index, block) in blocks(&run).iter().enumerate() {
-        for (key, ..) in block {
-            assert_eq!(view.locate(key), Ok(Some(index)));
-        }
-    }
-    assert_eq!(view.locate(b"zzz"), Ok(None));
-    assert_eq!(view.locate(b""), Ok(Some(0)));
-}
-
-#[test]
-fn lookup_returns_the_newest_version_and_iteration_exposes_all() {
-    let records = vec![
-        rec(b"a", 9, Some(b"a9")),
-        rec(b"a", 5, None),
-        rec(b"a", 1, Some(b"a1")),
-        rec(b"b", 7, None),
-        rec(b"b", 6, Some(b"b6")),
-    ];
-    for codec in CODECS {
-        for target in [1, 8, 32, 4096] {
-            let run = build(codec, &records, target);
-            assert_eq!(newest(&run, b"a"), Some((9, Some(b"a9".to_vec()))));
-            // A newest version that is a tombstone is returned, not skipped.
-            assert_eq!(newest(&run, b"b"), Some((7, None)));
-            assert_eq!(all(&run), records, "target {target}");
-        }
-    }
-}
-
-#[test]
-fn tombstone_and_empty_value_are_distinct() {
-    let records = vec![rec(b"empty", 2, Some(b"")), rec(b"gone", 1, None)];
-    for codec in CODECS {
-        let run = build(codec, &records, 1);
-        assert_eq!(newest(&run, b"empty"), Some((2, Some(Vec::new()))));
-        assert_eq!(newest(&run, b"gone"), Some((1, None)));
-    }
-}
-
-#[test]
-fn misses_are_reported_everywhere_in_the_key_space() {
-    let records = vec![
-        rec(b"b", 1, Some(b"")),
-        rec(b"d", 1, Some(b"")),
-        rec(b"dd", 1, Some(b"")),
-        rec(b"f", 1, Some(b"")),
-    ];
-    for codec in CODECS {
-        let run = build(codec, &records, 1);
-        assert_eq!(run.block_count(), 4);
-        for absent in [&b""[..], b"a", b"c", b"d\0", b"de", b"e", b"f\0", b"g"] {
-            assert_eq!(newest(&run, absent), None, "{absent:?}");
-        }
-    }
-}
-
-#[test]
-fn empty_user_key_is_supported() {
-    let records = vec![
-        rec(b"", 2, Some(b"v")),
-        rec(b"", 1, None),
-        rec(b"a", 1, None),
-    ];
-    for codec in CODECS {
-        let run = build(codec, &records, 1);
-        assert_eq!(seq_of(&run, b""), 2);
-        Run::new(run.as_bytes()).unwrap();
-        assert_eq!(all(&run), records);
-    }
-}
 
 #[test]
 fn blocks_land_near_the_target() {
@@ -744,35 +629,25 @@ fn large_ordinary_records_prefer_the_nearer_boundary() {
     }
 }
 
+/// A record longer than the target gets a block of its own, as does each
+/// of several in a row.
 #[test]
-fn oversized_record_occupies_its_own_block() {
+fn oversized_records_occupy_their_own_blocks() {
     let large = vec![9; 100 << 10];
     let records = vec![
         rec(b"a", 1, Some(b"small")),
         rec(b"b", 1, Some(&large)),
+        rec(b"b2", 1, Some(&large[..3000])),
         rec(b"c", 1, Some(b"small")),
     ];
     for codec in CODECS {
-        let run = build(codec, &records, TARGET_BLOCK_LEN);
-        let by_block = blocks(&run);
-        assert_eq!(by_block.len(), 3);
-        assert_eq!(by_block[1], vec![records[1].clone()]);
-        assert_eq!(newest(&run, b"b"), Some((1, Some(large.clone()))));
-        Run::new(run.as_bytes()).unwrap();
-        assert_eq!(all(&run), records);
-    }
-}
-
-#[test]
-fn consecutive_oversized_records_each_get_a_block() {
-    let large = vec![1; 3000];
-    let records: Vec<Owned> = (0..5)
-        .map(|i| rec(format!("k{i}").as_bytes(), 1, Some(&large)))
-        .collect();
-    for codec in CODECS {
         let run = build(codec, &records, 1024);
-        assert_eq!(run.block_count(), 5);
-        assert_eq!(all(&run), records);
+        let by_block = blocks(&run);
+        assert_eq!(by_block.len(), 4);
+        assert_eq!(by_block[1], vec![records[1].clone()]);
+        assert_eq!(by_block[2], vec![records[2].clone()]);
+        assert_eq!(newest(&run, b"b"), Some((1, Some(large.clone()))));
+        assert_eq!(all(&Run::new(run.as_bytes()).unwrap()), records);
     }
 }
 
@@ -842,163 +717,46 @@ fn exceptionally_long_chain_spans_bounded_blocks() {
     }
 }
 
-#[test]
-fn chain_boundary_blocks_keep_descending_sequence_numbers() {
-    let records: Vec<Owned> = (0..300u64)
-        .map(|i| rec(b"k", 1000 - i, Some(&[1; 8])))
-        .collect();
-    for codec in CODECS {
-        let run = build(codec, &records, 1);
-        assert_eq!(run.block_count(), 300);
-        assert_eq!(all(&run), records);
-    }
-}
-
-fn random_model(rng: &mut Rng, keys: usize) -> Model {
-    let mut model = BTreeMap::new();
-    for _ in 0..keys {
-        let len = 1 + rng.below(12);
-        let key: Vec<u8> = (0..len).map(|_| b'a' + rng.below(3) as u8).collect();
-        let versions = match rng.below(20) {
-            0 => 40 + rng.below(40),
-            1..=5 => 2 + rng.below(6),
-            _ => 1,
-        };
-        for _ in 0..versions {
-            let value = match rng.below(5) {
-                0 => None,
-                1 => Some(Vec::new()),
-                2 if rng.below(10) == 0 => Some(vec![9; 300 + rng.below(3000)]),
-                _ => Some(vec![1; rng.below(48)]),
-            };
-            model.insert((key.clone(), Reverse(rng.next() >> rng.below(64))), value);
-        }
-    }
-    model
-}
-
-fn flatten(model: &Model) -> Vec<Owned> {
-    model
-        .iter()
-        .map(|((key, seq), value)| (key.clone(), seq.0, value.clone()))
-        .collect()
-}
-
-/// One workspace serves every probe of every run, so stale data left by a
-/// differently sized block would be observed here.
-#[test]
-fn iteration_and_lookup_match_a_reference_model() {
-    let mut workspace = ReadWorkspace::new();
-    for seed in 0..48u64 {
-        let mut rng = Rng(seed);
-        let keys = 20 + rng.below(300);
-        let records = flatten(&random_model(&mut rng, keys));
-        let target = [1, 16, 64, 256, 1024, 4096, TARGET_BLOCK_LEN][seed as usize % 7];
-        let mut newest_model = BTreeMap::new();
-        for record in records.iter().rev() {
-            newest_model.insert(record.0.clone(), record);
-        }
-
-        for codec in CODECS {
-            let run = build(codec, &records, target);
-            assert_eq!(all(&run), records, "seed {seed}");
-            let validated = Run::new(run.as_bytes().to_vec()).unwrap();
-            assert_eq!(validated.len(), records.len());
-
-            for (key, (_, seq, value)) in &newest_model {
-                let found = validated.get(key, &mut workspace).unwrap().unwrap();
-                assert_eq!(
-                    (found.seq, found.value),
-                    (*seq, as_value(value)),
-                    "seed {seed}"
-                );
-            }
-            let mut probes = rng;
-            for _ in 0..200 {
-                let len = probes.below(14);
-                let probe: Vec<u8> = (0..len).map(|_| b'a' + probes.below(4) as u8).collect();
-                let expected = newest_model.get(&probe).map(|record| record.1);
-                let found = run.get(&probe, &mut workspace).unwrap();
-                assert_eq!(found.map(|v| v.seq), expected, "seed {seed}");
-            }
-        }
-    }
-}
-
 // Builder contract.
 
+/// A builder refuses a record out of internal order, a repeated version and
+/// a key over the limit, within a block and across a cut, and stays usable:
+/// a refused record changes nothing in the run it goes on to build.
 #[test]
-fn builder_rejects_invalid_ordering() {
-    let mut builder = RunBuilder::new(Codec::None);
-    builder.add(b"m", 5, Value::Tombstone).unwrap();
-    let rejected = [
-        (&b"a"[..], 9, BuildError::OutOfOrder),
-        (b"m", 6, BuildError::OutOfOrder),
-        (b"m", 5, BuildError::DuplicateKey),
-    ];
-    for (key, seq, error) in rejected {
-        assert_eq!(builder.add(key, seq, Value::Tombstone), Err(error));
-    }
-    builder.add(b"m", 4, Value::Tombstone).unwrap();
-    builder.add(b"n", 9, Value::Tombstone).unwrap();
-    assert_eq!(builder.len(), 3);
-}
-
-#[test]
-fn ordering_is_enforced_across_block_boundaries() {
+fn a_builder_refuses_disorder_and_over_limit_records_and_stays_usable() {
+    let records = sample_records(300);
+    let long_key = vec![b'k'; crate::block::MAX_KEY_LEN + 1];
     for codec in CODECS {
-        // A target of 1 cuts on every record.
         let mut builder = RunBuilder::with_raw_block_target(codec, 1);
+        assert_eq!(
+            builder.add(&long_key, 1, Value::Tombstone),
+            Err(BuildError::KeyTooLong {
+                len: long_key.len()
+            })
+        );
+        assert!(builder.is_empty());
         builder.add(b"k", 5, Value::Bytes(b"xx")).unwrap();
         builder.add(b"l", 5, Value::Bytes(b"xx")).unwrap();
         for (key, seq, error) in [
-            (&b"k"[..], 9, BuildError::OutOfOrder),
-            (b"l", 5, BuildError::DuplicateKey),
+            (&b"a"[..], 9, BuildError::OutOfOrder),
+            (b"k", 9, BuildError::OutOfOrder),
             (b"l", 6, BuildError::OutOfOrder),
+            (b"l", 5, BuildError::DuplicateKey),
         ] {
             assert_eq!(builder.add(key, seq, Value::Bytes(b"xx")), Err(error));
         }
-    }
-}
+        builder.add(b"l", 4, Value::Tombstone).unwrap();
+        assert_eq!(builder.len(), 3);
 
-#[test]
-fn limit_rejections_are_reported() {
-    let mut builder = RunBuilder::new(Codec::Zstd);
-    let key = vec![b'k'; crate::block::MAX_KEY_LEN + 1];
-    assert_eq!(
-        builder.add(&key, 1, Value::Tombstone),
-        Err(BuildError::KeyTooLong { len: key.len() })
-    );
-    assert!(builder.is_empty());
-}
-
-#[test]
-fn rejected_records_do_not_change_the_layout() {
-    let records = sample_records(300);
-    for codec in CODECS {
         let clean = build(codec, &records, 128);
         let mut builder = RunBuilder::with_raw_block_target(codec, 128);
         for (key, seq, value) in &records {
             // A large out-of-order record would force a cut if it were not
-            // rejected first.
+            // refused first.
             assert!(builder.is_empty() || builder.add(b"", 0, Value::Bytes(&[0; 4096])).is_err());
             builder.add(key, *seq, as_value(value)).unwrap();
         }
         assert_eq!(builder.finish().as_bytes(), clean.as_bytes());
-    }
-}
-
-#[test]
-fn finished_run_is_accepted_by_full_validation() {
-    for codec in CODECS {
-        for count in [0, 1, 2, 17, 500] {
-            for target in [1, 64, 1024] {
-                let run = build(codec, &sample_records(count), target);
-                let reparsed = Run::new(run.as_bytes()).unwrap();
-                assert_eq!(reparsed.len(), count);
-                assert_eq!(reparsed.block_count(), run.block_count());
-            }
-        }
     }
 }
 
@@ -1016,11 +774,11 @@ fn runs_work_over_shared_and_borrowed_storage() {
     }
 }
 
-/// Views own two pointers plus effective sequence and build metadata; storage
+/// Views own two pointers plus effective sequence and range metadata; storage
 /// type does not enlarge a view because its immutable backing is shared.
 #[test]
 fn runtime_descriptor_owns_its_storage_and_an_optional_filter() {
-    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 8]>());
+    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 7]>());
     assert_eq!(size_of::<Run<&[u8]>>(), size_of::<Run<Vec<u8>>>());
 }
 
@@ -1073,33 +831,6 @@ fn compressed_reads_borrow_the_workspace_at_exactly_the_block_size() {
             run.get(&key, &mut workspace).unwrap().unwrap();
         }
         assert_eq!(workspace.capacity(), warm);
-    }
-}
-
-#[test]
-fn one_workspace_serves_runs_of_every_codec() {
-    let small = sample_records(50);
-    let large: Vec<Owned> = (0..50)
-        .map(|i| rec(format!("key{i:05}").as_bytes(), 7, Some(&[i as u8; 2000])))
-        .collect();
-    let runs = [
-        build(Codec::Zstd, &large, 8192),
-        build(Codec::Zstd, &small, 128),
-        build(Codec::None, &small, 128),
-        build(Codec::Zstd, &large, 8192),
-        build(Codec::Zstd, &small, 128),
-    ];
-    let mut workspace = ReadWorkspace::new();
-    for round in 0..3 {
-        for run in &runs {
-            for i in 0..50 {
-                let key = format!("key{i:05}");
-                let expected = newest(run, key.as_bytes());
-                let found = run.get(key.as_bytes(), &mut workspace).unwrap().unwrap();
-                let got = Some((found.seq, owned_value(found.value)));
-                assert_eq!(got, expected, "round {round}");
-            }
-        }
     }
 }
 
@@ -1189,7 +920,8 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 2), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 3), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -1208,7 +940,7 @@ fn malformed_structures_are_rejected() {
         ("key area has trailing bytes", |b, l| b.insert(l.footer, 0), InvalidIndex),
         // The key area starts with the five bytes of the minimum key, "apple".
         ("minimum key differs", |b, l| b[l.keys] ^= 1, InvalidKeyRange),
-        ("last key differs", |b, l| b[l.keys + 9] += 1, InvalidIndex),
+        ("separator below block maximum", |b, l| b[l.keys + 18] -= 1, InvalidIndex),
         ("last key below minimum", |b, l| b[l.keys + 7] ^= 1, InvalidKeyRange),
         ("final key differs", |b, l| b[l.footer - 1] ^= 1, InvalidIndex),
         ("record count low", |b, l| put_u64(b, l.footer + 8, 4), RecordCountMismatch),
@@ -1236,33 +968,35 @@ type HeaderMutation = fn(&mut Vec<u8>);
 fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
     use RunCorruption::*;
 
-    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 5] = [
-        ("unknown codec", |b| b[0] = 4, [UnsupportedCodec; 2]),
+    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 4] = [
         (
-            "dictionary reference",
-            |b| b[2] = 1,
-            [InvalidFrame, MissingDictionary],
+            "unknown codec",
+            |b| b[0] = (b[0] & !3) | 3,
+            [UnsupportedCodec; 2],
         ),
         (
             "decoded length over the limit",
-            |b| put_u32(b, 4, MAX_BLOCK_LEN as u32 + 1),
+            |b| {
+                let flags = u32_at(b, 0) & 3;
+                put_u32(b, 0, ((MAX_BLOCK_LEN as u32 + 1) << 2) | flags);
+            },
             [InvalidFrame; 2],
         ),
         (
             "decoded length one too long",
             |b| {
-                let n = u32_at(b, 4);
-                put_u32(b, 4, n + 1);
+                let n = u32_at(b, 0);
+                put_u32(b, 0, n + 4);
             },
-            [InvalidFrame; 2],
+            [InvalidFrame, CorruptPayload],
         ),
         (
             "decoded length one too short",
             |b| {
-                let n = u32_at(b, 4);
-                put_u32(b, 4, n - 1);
+                let n = u32_at(b, 0);
+                put_u32(b, 0, n - 4);
             },
-            [InvalidFrame; 2],
+            [InvalidFrame, CorruptPayload],
         ),
     ];
     for (index, codec) in CODECS.into_iter().enumerate() {
@@ -1351,7 +1085,7 @@ fn malformed_blocks_report_their_position_in_the_run() {
     // Inside a compressed block, the position is the frame's.
     let mut overrun = good.clone();
     overrun[1] = 100;
-    for (codec, offset) in [(Codec::None, HEADER), (Codec::Zstd, 0)] {
+    for (codec, offset) in [(Codec::None, HEADER + 1), (Codec::Zstd, 0)] {
         let bytes = assemble(codec, std::slice::from_ref(&overrun), &[b"a"], 1);
         let error = Run::new(bytes.as_slice()).unwrap_err();
         assert_eq!(error.kind, RunCorruption::Block(Corruption::Truncated));
@@ -1526,18 +1260,21 @@ fn output_larger_than_declared_is_rejected_within_the_declared_size() {
 }
 
 #[test]
-fn magicless_zstd_frames_omit_redundant_fields_and_round_trip() {
+fn zstd_payloads_omit_implied_headers_and_round_trip() {
     let block = raw_block(&[rec(b"a", 1, None)]);
-    let stored = compress(Codec::Zstd, &block);
-    assert_eq!(
-        stored[0], 0,
-        "descriptor has no content size, checksum or dictionary ID"
-    );
-    assert!(!stored.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
-    let frames = [(1, block.len() as u32, stored)];
+    // Layout 1: the frame's blocks, without the frame header.
+    let blocks = compress(Codec::Zstd, &block);
+    let frames = [(1, block.len() as u32, blocks.clone())];
     let bytes = assemble_frames(&frames, &[b"a"], 1);
     assert_eq!(all(&Run::new(bytes).unwrap()), [rec(b"a", 1, None)]);
-    // Stored frames must be magicless, including when content size is omitted.
+    // Layout 2: one compressed block, without its block header either.
+    let header = u32::from_le_bytes([blocks[0], blocks[1], blocks[2], 0]);
+    assert_eq!(header & 7, 5, "a last compressed block");
+    assert_eq!((header >> 3) as usize, blocks.len() - 3);
+    let frames = [(2, block.len() as u32, blocks[3..].to_vec())];
+    let bytes = assemble_frames(&frames, &[b"a"], 1);
+    assert_eq!(all(&Run::new(bytes).unwrap()), [rec(b"a", 1, None)]);
+    // A payload that keeps a standard frame header is refused.
     let mut ctx = zstd_safe::CCtx::create();
     ctx.set_parameter(zstd_safe::CParameter::ContentSizeFlag(false))
         .unwrap();
@@ -1687,7 +1424,8 @@ fn the_default_builder_uses_adaptive_zstandard_blocks() {
         builder.add(key, *seq, as_value(value)).unwrap();
     }
     let run = builder.finish();
-    assert_eq!(run.as_bytes()[0], codec_byte(Codec::Zstd));
+    // Layout 1 or 2: Zstandard.
+    assert!(matches!(run.as_bytes()[0] & 3, 1 | 2));
     let mut explicit = RunBuilder::new(Codec::Zstd);
     for (key, seq, value) in &records {
         explicit.add(key, *seq, as_value(value)).unwrap();
@@ -1812,20 +1550,56 @@ fn prefix_compressed_index_restarts_and_damage_are_checked() {
 }
 
 #[test]
-fn prefix_chains_and_maximum_keys_find_the_first_version_across_restarts() {
-    let mut records = Vec::new();
-    for len in 1..=48 {
-        for seq in (1..=3).rev() {
-            records.push(rec(&vec![b'a'; len], seq, Some(b"v")));
+fn separators_shorten_keys_without_hiding_boundaries_or_versions() {
+    let keys: &[&[u8]] = &[
+        b"",
+        b"ablong",
+        b"acmore",
+        b"prefix/alpha00000",
+        b"prefix/gamma00000",
+        b"z",
+        b"zz",
+        b"\xff",
+        b"\xff\0",
+    ];
+    let records: Vec<_> = keys.iter().map(|k| rec(k, 0, Some(b"v"))).collect();
+    for codec in CODECS {
+        let run = build(codec, &records, 1);
+        let view = run.view();
+        assert_eq!(view.last_key(1).unwrap().to_vec(), b"ac");
+        assert_eq!(view.last_key(3).unwrap().to_vec(), b"prefix/b");
+        assert_eq!(view.key_range().unwrap().unwrap().max, b"\xff\0");
+        let restored = Run::new(run.as_bytes().into_owned()).unwrap();
+        for key in keys {
+            assert_eq!(newest(&restored, key), Some((0, Some(b"v".to_vec()))));
         }
+        for key in [b"ac".as_slice(), b"prefix/b", b"prefix/between"] {
+            assert_eq!(newest(&restored, key), None);
+        }
+        assert_eq!(all(&restored), records);
     }
-    for len in [crate::block::MAX_KEY_LEN - 1, crate::block::MAX_KEY_LEN] {
-        records.push(rec(&vec![b'b'; len], 1, Some(b"long")));
-    }
-    let run = build(Codec::None, &records, 1);
-    for at in (0..144).step_by(3).chain(144..146) {
-        assert_eq!(run.view().locate(&records[at].0).unwrap(), Some(at));
-        assert_eq!(newest(&run, &records[at].0).unwrap().0, records[at].1);
-    }
-    assert_eq!(all(&Run::new(run.as_bytes()).unwrap()), records);
+    // An upper bound equal to the next first key can hide that key unless
+    // both blocks actually contain versions of it.
+    let bytes = assemble(
+        Codec::None,
+        &[
+            raw_block(&[rec(b"a", 1, None)]),
+            raw_block(&[rec(b"b", 1, None)]),
+        ],
+        &[b"b", b"b"],
+        2,
+    );
+    assert_eq!(
+        Run::new(bytes).unwrap_err().kind,
+        RunCorruption::InvalidIndex
+    );
+}
+
+#[test]
+fn uncompressed_record_errors_point_to_the_physical_metadata() {
+    let block = raw_block(&[rec(b"b", 5, None), rec(b"a", 1, None)]);
+    let bytes = assemble(Codec::None, &[block], &[b"b"], 2);
+    let error = Run::new(bytes).unwrap_err();
+    assert_eq!(error.kind, RunCorruption::Block(Corruption::OutOfOrder));
+    assert_eq!(error.offset, HEADER + 13 + 12 + 4);
 }

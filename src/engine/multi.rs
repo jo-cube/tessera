@@ -28,6 +28,17 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn retained_bytes(&self) -> usize {
+        (self.order.capacity()
+            + self.probes.capacity()
+            + self.partitions.capacity()
+            + self.touched.capacity())
+            * size_of::<usize>()
+            + self.hits.capacity() * size_of::<Hit>()
+            + self.values.capacity()
+            + self.read.retained_bytes()
+    }
+
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn capacity(&self) -> usize {
         self.read.capacity()
@@ -85,10 +96,15 @@ impl Workspace {
         self.table_filtered(keys, None, get);
     }
 
-    fn route_keys<K: AsRef<[u8]>>(&mut self, keys: &[K], rule: Option<PartitionKey>, count: usize) {
+    pub(super) fn route_keys<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        rule: PartitionKey,
+        count: usize,
+    ) {
         self.partitions.clear();
         self.touched.clear();
-        if let Some(rule) = rule.filter(|_| count > 1) {
+        if count > 1 {
             self.partitions.reserve(keys.len());
             for key in keys {
                 let p = rule.partition_of(key.as_ref(), count);
@@ -160,11 +176,10 @@ impl Workspace {
                     break;
                 }
                 let key = keys[self.order[next]].as_ref();
-                let rest = &runs[run_idx..];
-                let first_range = rest[0].run.key_range().expect(NOT_EMPTY);
+                let first_range = runs[run_idx].run.key_range().expect(NOT_EMPTY);
                 let range = if first_range.max < key {
-                    run_idx += 1 + rest[1..]
-                        .partition_point(|r| r.run.key_range().expect(NOT_EMPTY).max < key);
+                    run_idx =
+                        runs.partition_point(|r| r.run.key_range().expect(NOT_EMPTY).max < key);
                     if run_idx >= runs.len() {
                         break;
                     }
@@ -245,7 +260,7 @@ impl Hit {
                     _ => false,
                 };
                 if !equal && self.conflict.is_none() {
-                    self.conflict = Some((self.input, input));
+                    self.conflict = Some((self.input.min(input), self.input.max(input)));
                 }
             }
             _ => self.set(version, input, values),
@@ -265,7 +280,7 @@ impl Workspace {
         &mut self,
         keys: &[K],
         view: &View,
-        partition: Option<PartitionKey>,
+        partition: PartitionKey,
         prefix: KeyPrefix,
         runs: &RunDirectory,
     ) -> Result<(), ReadError> {
@@ -359,13 +374,12 @@ impl Workspace {
 
 impl Core {
     /// Looks up `keys` in keyspace `keyspace` from one state, leaving the
-    /// values in `multi`. Run decoding holds no state lock.
-    pub(super) fn multi_get<K: AsRef<[u8]>>(
+    /// values in `multi`. The caller resolves and routes keys before admission.
+    pub(super) fn multi_get(
         &self,
         keyspace: u32,
         live: &std::sync::atomic::AtomicBool,
-        partition: Option<PartitionKey>,
-        keys: &[K],
+        keys: &[&[u8]],
         cache_slot: &mut Option<Arc<ReaderCache>>,
         multi: &mut Workspace,
     ) -> Result<()> {
@@ -380,10 +394,9 @@ impl Core {
             self.reader_cache(cache_slot);
         }
         let cache = cache_slot.as_ref().unwrap();
-        let mut guard;
+        let taken;
         {
             let prefix = KeyPrefix::new(keyspace);
-            multi.route_keys(keys, partition, self.partitions.len());
             let filter = !multi.partitions.is_empty();
             let touched = std::mem::take(&mut multi.touched);
             let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];
@@ -407,18 +420,24 @@ impl Core {
                     .unwrap_or_else(|| &overflow[idx]);
                 let by = filter.then_some(p);
                 multi.table_filtered(keys, by, |key| part.active.get_in(prefix.key(key)));
-                for table in part.frozen.iter().rev() {
-                    multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
+            }
+            if multi.unresolved > 0 && self.cohorts.has_frozen() {
+                for cohort in self.cohorts.visible().iter().rev() {
+                    for &p in &touched {
+                        if let Some(table) = cohort.table(p) {
+                            let by = filter.then_some(p);
+                            multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
+                        }
+                    }
                 }
             }
             multi.touched = touched;
             if multi.unresolved == 0 {
                 return Ok(());
             }
-            guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
-            self.cached_directories(&mut guard);
+            taken = self.take_directories(cache);
         }
-        let Some(directory) = keyspaces::directory_of(&guard.as_ref().unwrap().1, keyspace) else {
+        let Some(directory) = keyspaces::directory_of(taken.directories(), keyspace) else {
             return Err(UpdateError::KeyspaceDropped.into());
         };
         let (prefix, generation) = (KeyPrefix::new(keyspace), directory.generation());
@@ -466,7 +485,7 @@ mod tests {
             let directory = RunDirectory::build(&runs);
             for key in [b"a", b"z", b"missing".as_slice()] {
                 let mut logical = LogicalWorkspace::default();
-                let expected = latest_from(directory.lookup(), key, &mut logical)
+                let expected = latest_from(directory.lookup(), key, &mut logical, None)
                     .map(|value| value.map(|v| v.value.to_vec()));
                 let mut workspace = Workspace::default();
                 workspace.prepare(&[key]);

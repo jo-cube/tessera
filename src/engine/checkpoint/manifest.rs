@@ -29,7 +29,16 @@ pub(super) fn decode_current(bytes: &[u8]) -> Result<u64, Damage> {
 
 /// One keyspace of a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DictionaryEntry {
+    pub(super) id: u64,
+    pub(super) len: u32,
+    pub(super) sum: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeyspaceEntry {
+    pub(super) active_dictionary: u64,
+    pub(super) dictionaries: Vec<DictionaryEntry>,
     pub(super) id: u32,
     pub(super) name: String,
     /// Its levels below level 0.
@@ -38,6 +47,7 @@ pub(super) struct KeyspaceEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RunEntry {
+    pub(super) dictionary: u64,
     pub(super) id: u128,
     pub(super) keyspace: u32,
     pub(super) level: usize,
@@ -49,19 +59,21 @@ pub(super) struct RunEntry {
     pub(super) bounds: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A checkpoint's manifest, version 1. Little-endian throughout:
+/// A checkpoint's manifest, version 3. Little-endian throughout:
 ///
 /// | Offset | Field |
 /// | --- | --- |
 /// | 0 | magic `TSRCKPT\x01` |
-/// | 8 | version `u32`, 1 |
+/// | 8 | version `u32`, 3 |
 /// | 12 | flags `u32`: bit 0, application metadata present |
-/// | 16 | generation, ceiling, records, next run ID, previous generation, `u64` each |
+/// | 16 | generation, ceiling, run records, next run ID, previous generation, `u64` each |
 /// | 56 | next keyspace ID `u32` |
 /// | 60 | keyspaces `u32`, keyspace table bytes `u32`, runs `u32` |
 /// | 72 | bounds bytes `u64`, metadata bytes `u64` |
-/// | 88 | keyspace table: per keyspace, ID `u32`, depth `u32`, name length `u8`, name; ascending IDs |
-/// | | run entries, 72 bytes each: run ID `u128`, keyspace ID `u32`, level `u32`, flags `u32` (bit 0 sequence override, bit 1 bounds), override `u64`, flush `u64`, file length `u64`, run length `u64`, CRC-32 `u32`, bound lengths `u32` twice; grouped by keyspace in table order, then by level and flush |
+/// | 88 | table files `u32` |
+/// | 92 | keyspace table: per keyspace, ID `u32`, depth `u32`, active dictionary `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
+/// | | run entries, 80 bytes each: run ID `u128`, keyspace ID `u32`, level `u32`, flags `u32` (bit 0 sequence override, bit 1 bounds), override `u64`, flush `u64`, file length `u64`, run length `u64`, CRC-32 `u32`, bound lengths `u32` twice, dictionary ID `u64`; grouped by keyspace in table order, then by level and flush |
+/// | | table-file entries, 68 bytes each: file ID `u128`, cohort ID `u128`, from `u64`, to `u64`, records `u64`, file length `u64`, CRC-32 `u32`; in sequence order: cohorts oldest first, each cohort's files in one group of adjoining ranges |
 /// | | bounds, then the metadata, then a CRC-32 of everything before it |
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
@@ -74,16 +86,18 @@ pub(super) struct Manifest {
     pub(super) keyspaces: Vec<KeyspaceEntry>,
     pub(super) metadata: Option<Vec<u8>>,
     pub(super) runs: Vec<RunEntry>,
+    pub(super) tables: Vec<TableEntry>,
 }
 
 /// The fixed part of a keyspace table entry.
-const KEYSPACE_ENTRY_LEN: usize = 9;
+pub(super) const KEYSPACE_ENTRY_LEN: usize = 21;
 
 /// Where the header keeps the lengths the rest of the file needs.
 pub(super) struct Lengths {
     pub(super) keyspaces: u64,
     pub(super) table: u64,
     pub(super) runs: u64,
+    pub(super) tables: u64,
     pub(super) bounds: u64,
     pub(super) metadata: u64,
 }
@@ -98,6 +112,7 @@ impl Lengths {
             keyspaces: u32_at(60),
             table: u32_at(64),
             runs: u32_at(68),
+            tables: u32_at(88),
             bounds: u64_at(72),
             metadata: u64_at(80),
         }
@@ -107,7 +122,8 @@ impl Lengths {
     /// beyond what the formats allow, checked before anything is allocated.
     pub(super) fn file_len(&self) -> Result<u64, Damage> {
         let max_bounds = self.runs * 2 * crate::block::MAX_KEY_LEN as u64;
-        let max_table = self.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64;
+        let max_table = self.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
+            + (self.runs + self.keyspaces) * 16;
         if self.keyspaces > MAX_KEYSPACES as u64
             || self.table > max_table
             || self.table < self.keyspaces * (KEYSPACE_ENTRY_LEN as u64 + 1)
@@ -117,6 +133,7 @@ impl Lengths {
         let expected = MANIFEST_HEADER_LEN as u64
             + self.table
             + self.runs * MANIFEST_ENTRY_LEN as u64
+            + self.tables * TABLE_ENTRY_LEN as u64
             + self.bounds.min(max_bounds)
             + self.metadata.min(MAX_METADATA_LEN as u64)
             + 4;
@@ -131,7 +148,7 @@ impl Lengths {
 }
 
 /// Refuses a manifest whose first bytes are not this format's: the magic
-/// number, then version 1 with known flags. Needs at least 16 bytes.
+/// number, then version 3 with known flags. Needs at least 16 bytes.
 pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
     if bytes[..8] != MANIFEST_MAGIC {
         return Err(Damage::BadMagic);
@@ -148,6 +165,8 @@ impl Manifest {
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let run_count = u32::try_from(self.runs.len())
             .map_err(|_| io::Error::other("manifest run count exceeds u32::MAX"))?;
+        let table_count = u32::try_from(self.tables.len())
+            .map_err(|_| io::Error::other("manifest table-file count exceeds u32::MAX"))?;
         let bounds_len: usize = self
             .runs
             .iter()
@@ -157,13 +176,16 @@ impl Manifest {
         let table_len: usize = self
             .keyspaces
             .iter()
-            .map(|keyspace| KEYSPACE_ENTRY_LEN + keyspace.name.len())
+            .map(|keyspace| {
+                KEYSPACE_ENTRY_LEN + keyspace.name.len() + 16 * keyspace.dictionaries.len()
+            })
             .sum();
         let metadata = self.metadata.as_deref().unwrap_or_default();
         let mut bytes = Vec::with_capacity(
             MANIFEST_HEADER_LEN
                 + table_len
                 + self.runs.len() * MANIFEST_ENTRY_LEN
+                + self.tables.len() * TABLE_ENTRY_LEN
                 + bounds_len
                 + metadata.len()
                 + 4,
@@ -195,11 +217,19 @@ impl Manifest {
         }
         bytes.extend_from_slice(&(bounds_len as u64).to_le_bytes());
         bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&table_count.to_le_bytes());
         for keyspace in &self.keyspaces {
             bytes.extend_from_slice(&keyspace.id.to_le_bytes());
             bytes.extend_from_slice(&(keyspace.depth as u32).to_le_bytes());
+            bytes.extend_from_slice(&keyspace.active_dictionary.to_le_bytes());
+            bytes.extend_from_slice(&(keyspace.dictionaries.len() as u32).to_le_bytes());
             bytes.push(keyspace.name.len() as u8);
             bytes.extend_from_slice(keyspace.name.as_bytes());
+            for dictionary in &keyspace.dictionaries {
+                bytes.extend_from_slice(&dictionary.id.to_le_bytes());
+                bytes.extend_from_slice(&dictionary.len.to_le_bytes());
+                bytes.extend_from_slice(&dictionary.sum.to_le_bytes());
+            }
         }
         for run in &self.runs {
             bytes.extend_from_slice(&run.id.to_le_bytes());
@@ -219,6 +249,15 @@ impl Manifest {
                 .map_or((0, 0), |(a, b)| (a.len(), b.len()));
             bytes.extend_from_slice(&(min as u32).to_le_bytes());
             bytes.extend_from_slice(&(max as u32).to_le_bytes());
+            bytes.extend_from_slice(&run.dictionary.to_le_bytes());
+        }
+        for table in &self.tables {
+            bytes.extend_from_slice(&table.id.to_le_bytes());
+            bytes.extend_from_slice(&table.cohort.to_le_bytes());
+            for n in [table.from, table.to, table.records, table.len] {
+                bytes.extend_from_slice(&n.to_le_bytes());
+            }
+            bytes.extend_from_slice(&table.sum.to_le_bytes());
         }
         for (min, max) in self.runs.iter().filter_map(|r| r.bounds.as_ref()) {
             bytes.extend_from_slice(min);
@@ -273,7 +312,13 @@ impl Manifest {
         let mut runs: Vec<RunEntry> = Vec::with_capacity(count);
         let mut ids: HashMap<u128, Vec<usize>> = HashMap::with_capacity(count);
         let mut previous = (0, 0, 0);
-        let mut bounds_at = entries_at + count * MANIFEST_ENTRY_LEN;
+        let tables_at = entries_at + count * MANIFEST_ENTRY_LEN;
+        let tables = decode_tables(
+            &bytes[tables_at..tables_at + lengths.tables as usize * TABLE_ENTRY_LEN],
+            next_run_id,
+            u64_at(24),
+        )?;
+        let mut bounds_at = tables_at + tables.len() * TABLE_ENTRY_LEN;
         let bounds_end = bounds_at + lengths.bounds as usize;
         for index in 0..count {
             let at = entries_at + index * MANIFEST_ENTRY_LEN;
@@ -286,10 +331,19 @@ impl Manifest {
             let len = u64_at(at + 44);
             let run_len = u64_at(at + 52);
             let sum = u32_at(at + 60);
+            let dictionary = u64_at(at + 72);
             let (min_len, max_len) = (u32_at(at + 64) as usize, u32_at(at + 68) as usize);
             let Ok(position) = keyspaces.binary_search_by_key(&keyspace, |entry| entry.id) else {
                 return Err(Damage::UnknownKeyspace { id: keyspace });
             };
+            if dictionary != 0
+                && !keyspaces[position]
+                    .dictionaries
+                    .iter()
+                    .any(|d| d.id == dictionary)
+            {
+                return Err(Damage::Order);
+            }
             if min_len > crate::block::MAX_KEY_LEN
                 || max_len > crate::block::MAX_KEY_LEN
                 || min_len + max_len > bounds_end - bounds_at
@@ -315,7 +369,9 @@ impl Manifest {
                     found: run_len,
                 });
             }
-            let max_len = run_len + crate::run::MAX_FILTER_BYTES as u64 + 4;
+            let max_len = run_len
+                + 2 * crate::run::MAX_FILTER_BYTES as u64
+                + super::write::FILTER_TRAILER_LEN as u64;
             if len > max_len {
                 return Err(Damage::Length {
                     expected: max_len,
@@ -330,15 +386,16 @@ impl Manifest {
                 || (level > 0 && flush != 0)
                 || (position, level, flush) < previous
                 || flush == u64::MAX
-                || run_len > len.saturating_sub(4)
-                || len < 4
+                || len < super::write::FILTER_TRAILER_LEN as u64
+                || run_len > len - super::write::FILTER_TRAILER_LEN as u64
             {
                 return Err(Damage::Order);
             }
             if let Some(previous_views) = ids.get(&id) {
                 for &index in previous_views {
                     let previous = &runs[index];
-                    if previous.keyspace != keyspace
+                    if previous.dictionary != dictionary
+                        || previous.keyspace != keyspace
                         || previous.len != len
                         || previous.run_len != run_len
                         || previous.sum != sum
@@ -355,6 +412,7 @@ impl Manifest {
             ids.entry(id).or_default().push(runs.len());
             previous = (position, level, flush);
             runs.push(RunEntry {
+                dictionary,
                 id,
                 keyspace,
                 level,
@@ -379,19 +437,70 @@ impl Manifest {
             keyspaces,
             metadata: has_metadata.then(|| bytes[bounds_end..body].to_vec()),
             runs,
+            tables,
         })
     }
 }
 
+/// Decodes and checks the table-file entries: distinct file IDs below
+/// `next_run_id`, nonempty ranges at or below `ceiling`, lengths that can
+/// hold their records, and each cohort's files in one group whose ranges
+/// adjoin.
+fn decode_tables(
+    entries: &[u8],
+    next_run_id: u64,
+    ceiling: u64,
+) -> Result<Vec<TableEntry>, Damage> {
+    let mut tables: Vec<TableEntry> = Vec::with_capacity(entries.len() / TABLE_ENTRY_LEN);
+    let mut ids = HashSet::with_capacity(tables.capacity());
+    let mut cohorts = HashSet::new();
+    for entry in entries.as_chunks::<TABLE_ENTRY_LEN>().0 {
+        let u64_at = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+        let table = TableEntry {
+            id: u128::from_le_bytes(entry[..16].try_into().unwrap()),
+            cohort: u128::from_le_bytes(entry[16..32].try_into().unwrap()),
+            from: u64_at(32),
+            to: u64_at(40),
+            records: u64_at(48),
+            len: u64_at(56),
+            sum: u32::from_le_bytes(entry[64..].try_into().unwrap()),
+        };
+        let continues = tables
+            .last()
+            .is_some_and(|previous| previous.cohort == table.cohort);
+        if table.id as u64 == 0
+            || table.id as u64 >= next_run_id
+            || !ids.insert(table.id)
+            || table.cohort == 0
+            || table.from >= table.to
+            || table.to > ceiling
+            || table.records == 0
+            || table.len < min_table_len(table.records)
+            || (continues && tables.last().unwrap().to != table.from)
+            || (!continues && !cohorts.insert(table.cohort))
+        {
+            return Err(Damage::Order);
+        }
+        tables.push(table);
+    }
+    Ok(tables)
+}
+
+/// Maximum level depth a keyspace can hold with `level_ratio >= 2`.
+const MAX_DEPTH: usize = 64;
+
 /// Decodes and checks the keyspace table: `count` entries filling `table`
 /// exactly, with ascending IDs below `next`, valid and distinct names, and
-/// depths a manifest of `runs` runs can hold.
+/// depths in `1..=MAX_DEPTH`.
 fn decode_keyspaces(
     table: &[u8],
     count: usize,
     next: u32,
     runs: usize,
 ) -> Result<Vec<KeyspaceEntry>, Damage> {
+    if count > table.len() / KEYSPACE_ENTRY_LEN {
+        return Err(Damage::Keyspaces);
+    }
     let mut keyspaces: Vec<KeyspaceEntry> = Vec::with_capacity(count);
     let mut names = HashSet::with_capacity(count);
     let mut at = 0;
@@ -401,13 +510,41 @@ fn decode_keyspaces(
             .ok_or(Damage::Keyspaces)?;
         let id = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let depth = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let len = usize::from(fixed[8]);
+        let active_dictionary = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
+        let dictionary_count = u32::from_le_bytes(fixed[16..20].try_into().unwrap()) as usize;
+        let len = usize::from(fixed[20]);
+        if dictionary_count > runs.saturating_add(1) {
+            return Err(Damage::Order);
+        }
         at += KEYSPACE_ENTRY_LEN;
         let name = table.get(at..at + len).ok_or(Damage::Keyspaces)?;
         at += len;
         let name = std::str::from_utf8(name).map_err(|_| Damage::Keyspaces)?;
-        if !super::super::handle::valid_name(name) || depth == 0 || depth > runs.saturating_add(64)
-        {
+        if dictionary_count > (table.len() - at) / 16 {
+            return Err(Damage::Order);
+        }
+        let mut dictionaries = Vec::with_capacity(dictionary_count);
+        for _ in 0..dictionary_count {
+            let entry = table.get(at..at + 16).ok_or(Damage::Order)?;
+            at += 16;
+            let id = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+            let sum = u32::from_le_bytes(entry[12..].try_into().unwrap());
+            if id == 0
+                || len < 24
+                || len as usize > crate::run::MAX_DICTIONARY + 24
+                || dictionaries
+                    .last()
+                    .is_some_and(|d: &DictionaryEntry| d.id >= id)
+            {
+                return Err(Damage::Order);
+            }
+            dictionaries.push(DictionaryEntry { id, len, sum });
+        }
+        if active_dictionary != 0 && !dictionaries.iter().any(|d| d.id == active_dictionary) {
+            return Err(Damage::Order);
+        }
+        if !super::super::handle::valid_name(name) || depth == 0 || depth > MAX_DEPTH {
             return Err(Damage::Keyspaces);
         }
         if id >= next {
@@ -422,6 +559,8 @@ fn decode_keyspaces(
             return Err(Damage::DuplicateKeyspace);
         }
         keyspaces.push(KeyspaceEntry {
+            active_dictionary,
+            dictionaries,
             id,
             name: name.to_owned(),
             depth,

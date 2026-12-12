@@ -14,8 +14,8 @@ this file explains how the parts fit and why they are shaped this way.
 
 ```text
 put / delete / write ─▶ Partition[0..K] active memtable ─cohort rotate─▶ frozen cohorts (≤ 2)
-  (routed by PartitionKey,  (keys prefixed by LEB128 keyspace ID,            │ flush worker,
-   default partition 0)      shared memtable_size cohort budget)             │ split by keyspace
+  (routed by partition_key, (keys prefixed by LEB128 keyspace ID,            │ flush worker,
+   default whole-key hash)   shared memtable_size cohort budget)             │ split by keyspace
                                                                              ▼
 large write ─▶ private runs ────────────────────────────────────▶ level 0 per keyspace (overlapping)
                                                                              │ compaction worker
@@ -23,23 +23,54 @@ large write ─▶ private runs ────────────────
                                                                   levels 1..n per keyspace (disjoint)
 ```
 
-- **Partitioned memtables.** At open, the engine creates `K` partitions
-  (`available_parallelism().clamp(1, 32)`, capped by `(memory_limit / 4 MiB).max(1)`).
+- **Partitioned memtables.** At open, the engine creates `K` partitions (see
+  [partition count](docs/options.md#partition-count)).
   Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
-  chunk pool and a list of frozen tables. Each tree holds only the newest update
+  chunk pool. Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
-  overhead, and its 1–5 B keyspace prefix. All partitions share one
+  overhead, and its 1–5 B keyspace prefix. A write descends its tree once,
+  copying the shared nodes on its path, and the shared partly filled chunk,
+  as it goes; copies are charged as counted. While a snapshot shares the
+  table, admission first checks a bound that needs no descent (every node on
+  each write's path, plus the chunk once); only when that does not fit are
+  exact charges planned, a descent per write, so refusals and rotations follow
+  exact charges. All partitions share one
   `memtable_size` (default 64 MiB) rotation budget, tracked via atomic rollups
   with step `min(64 KiB, max(1, memtable_size / (16 * K)))`.
 - **Cohort rotation and flush.** When combined active charge reaches
   `memtable_size` (or one partition fills), `rotate_all` freezes every non-empty
-  partition together as one cohort in constant time (writers wait while 2 frozen
-  cohorts await flush). A dedicated flush worker merges the oldest frozen cohort
-  across partitions outside partition locks, splits output by keyspace and
-  `TARGET_RUN_LEN` (64 MiB), strips keyspace prefixes and publishes into each
-  keyspace's level 0. Ordinary flushes do not cut at level-1 boundaries so flush
-  output stays independent of compaction timing.
+  partition together into one immutable `Cohort` owned by `CohortQueue`
+  (`src/engine/cohorts.rs`). Each cohort progresses through
+  `Frozen → Building → Published → Released`, with dedicated condition variables
+  for flush work, frozen-slot room (at most 2 cohorts awaiting flush) and
+  post-publication table release. Each cohort keeps the `u128` ID its tables
+  had while active, which checkpoints use to name its table files; a cohort
+  recovered from table files keeps theirs.
+  Freezing always enqueues the cohort for the flush worker, and dropping an
+  unpublished `FlushClaim` returns it to `Frozen` and wakes the worker. A
+  dedicated flush worker merges the oldest cohort outside partition locks,
+  splits output by keyspace and `TARGET_RUN_LEN` (64 MiB), strips keyspace
+  prefixes and publishes into each keyspace's level 0 under `shared.write()`
+  without taking partition locks. It builds the cohort in key-range slices on
+  the builder pool, cut at keys sampled from the frozen trees' branch levels:
+  each of at least 128 raw-cap blocks
+  (8 MiB at the default block size), with at most 32 slices per cohort, so
+  large memtables bound short runs and sampling metadata independently of
+  builder count. A slice's fixed costs (a calibration
+  block, a short last block, a short run per keyspace) stay under about 1%.
+  Slice boundaries depend on cohort input, independently of builder count;
+  each flush captures its keyspaces' active dictionaries before building, so
+  adoption during a build cannot change its later slices or runs. Identical
+  logical flushes produce identical blocks and dictionary samples with the
+  same captured dictionaries. Slices build at once only within
+  the builder count and workspace allowance, and their runs
+  publish together as one level-0 flush, the same records a single build
+  writes; quiet-tail flushes cut at level 1 build as one slice. Runs are installed and `dir_version` bumped
+  before removing the cohort from visible frozen cohorts; a `ReleaseGuard` marks
+  the cohort `Released` only after its tables drop, independent of worker
+  health. Ordinary flushes do not cut at level-1 boundaries so flush output
+  stays independent of compaction timing.
 - **Large writes.** A `WriteBatch` charged at least `memtable_size / 2` with
   strictly ascending keys, or any batch charged over `memtable_size` (sorted by
   operation positions, keeping the last operation per key), builds runs directly
@@ -51,57 +82,99 @@ large write ─▶ private runs ────────────────
   keys are rewritten after a drain, the batch closes a gate on its own keys
   until it publishes or fails, so one more drain is the last. Every write path
   checks the gate under its partition lock before taking sequence numbers: a
-  write, batch or combiner request touching a batch key waits and lands after
-  the batch; writes of other keys proceed. A combiner group stops at the first
-  held request, so its later requests also land after the batch.
+  write or batch touching a batch key waits and lands after the batch, while
+  writes of other keys proceed. In a write-queue group, a gated request steps
+  out with the observed gate generation, waits outside the queue until the gate
+  opens and resubmits, so other keys in the same group are not held back.
 - **Levels and generation cascades.** Level 0 holds flushes in publication order
   and may overlap; deeper levels are sorted and strictly disjoint with dynamic
-  targets scaled by `level_ratio` (default 10). Level 0 opens a generation
+  targets scaled by `level_ratio` (default 10). The minimum level-1 target
+  is four full runs sized at the bottom level’s compression ratio. Until a
+  full run’s worth of merge history is available, the estimate uses flush
+  or existing run sizes. Level 0 has one owner
+  (`src/engine/level0.rs`): the run directory's per-flush catalog is its only
+  list of runs, so publication, checkpoint and catalog order are one sequence,
+  and its physical bytes and flush tickets change only through its named
+  operations (add a flush, replace a run, merge a tail). Bottom runs obey a
+  normalisation invariant: every bottom run that no older overlapping run
+  contests holds zero sequence numbers, no key filter, no tombstones and no
+  dead versions, however its records arrived. Level 0 opens a generation
   cascade at 4 flush tickets when every deeper level is empty, otherwise at
   `COMPACTION_TRIGGER = 8`; writers stall at
   `LEVEL0_STOP = 2 * 8 + 4 = 20` (room for one generation compacting, the next
   accumulating, and deeper cascade steps; up to 22 with 2 pending frozen
-  cohorts). A cascade first processes its generation's level-0 runs (moving
-  disjoint runs by relabelling, or merging all generation runs with overlapping
-  level-1 runs), then compacts overfull deeper levels (`1..last`, highest
-  `bytes / target` score first), then merges small adjacent neighbours (both
-  under half a full run), until idle.
+  cohorts). A cascade first processes its generation's level-0 runs — moving
+  disjoint runs by relabelling into intermediate levels, or into the bottom
+  level only when already normalised; unnormalised disjoint level-0 runs
+  entering the bottom level rewrite directly and absorb adjacent under-full
+  bottom runs whose combined logical length fits one target run (re-packing
+  sub-segment runs rather than copying them forward), while overlapping generations
+  merge with overlapping level-1 runs. It then compacts overfull deeper levels
+  (`1..last`, highest `bytes / target` score first), cleans uncontested
+  unnormalised bottom runs, and coalesces contiguous adjacent runs whose
+  combined logical length fits one target run (bounded by `level_ratio` full
+  runs overlapped below when above the bottom), until idle. Uncontested
+  unnormalised bottom runs and fitting neighbours are also scheduled outside
+  cascades as ordinary compaction work, so normalisation does not depend on
+  idle periods. Cascade steps and their output depend only on the flushes
+  published, not on builder count or when the worker runs.
 - **Pressure, quiet settle and pieces.** Under `memory_limit` pressure,
-  `plan_reclaim` runs eagerly (`trigger = 1`) and lets overlapping level-0 runs
+  `plan_reclaim` runs eagerly (`trigger = 1`), rewrites isolated runs that hold
+  tombstones or old versions (or any unnormalised bottom run), and lets
+  overlapping level-0 runs
   join a merge oldest-first up to optional fan-in bounds (32 inputs, 256 MiB
   source bytes and the shared parallel workspace allowance), counting only
-  source bytes against the byte bound. The shared
-  parallel workspace allowance is 64 MiB per configured builder, capped at
-  one eighth of `memory_limit` when set; tight budgets reduce concurrency. When ordinary work is idle and either level 0 is non-empty or active
+  source bytes against the byte bound. The
+  build workspace bound (`B`) is 64 MiB per configured builder, capped at one
+  eighth of `memory_limit` when set. Every flush, compaction, ingest and
+  training build charges `Account::BuildWorkspace` in the engine's one build
+  ledger. Only flush slices and compaction pieces count toward `B`.
+  When neither has workspace charged, the highest-priority eligible flush,
+  piece or training attempt can start even if its workspace exceeds `B` or
+  `memory_limit`. Otherwise, the new
+  workspace plus total charged memory must fit the limit, if set. Flush
+  slices and pieces then share `B`, with pieces leaving room for one flush
+  slice. A flush waits for admission when it has no running
+  slice and tries without waiting for each additional slice.
+  When ordinary work is idle and either level 0 is non-empty or active
   charge reaches `memtable_size / 8`, the compaction worker waits 5 quiet
-  seconds, then flushes the active cohort (aligned to the oldest level-0 group's
-  level-1 cuts so tail slices coalesce in one settle) and promotes level 0
-  (rewriting isolated bottom promotions to drop filters and tombstones).
+  seconds (a write starts them again; a pending flush defers them), then flushes the active cohort (aligned to the oldest level-0 group's
+  level-1 cuts so tail slices coalesce in one settle) and promotes level 0 under
+  the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
-  built concurrently by up to `background_threads` builders (capped by the
-  shared workspace allowance divided by the largest piece's needed workspace,
-  down to one builder) within a shared output allowance; a piece that outgrows
-  its reservation retries alone with a doubled request.
+  built concurrently on the builder pool by up to `background_threads` within a
+  shared output allowance. Admission gives priority to flushes, then
+  reclaiming pieces, ordinary pieces and training, oldest first within
+  each class. A piece's output request is what its builder reserves, estimated from its
+  inputs: their stored bytes plus an eighth for recompression, 64 bytes of
+  held metadata per input block, and per output run its footer, fixed fields
+  and two keys sized by the longest input key-range endpoint, capped at
+  `MAX_KEY_LEN`. Builders reserve each
+  index entry as appended, so only compressed frame sizes are estimated; a
+  piece that outgrows its request retries alone with a doubled request.
 
 ## Keyspaces
 
 Each keyspace has a name, an internal `u32` ID (never reused; up to `2³² - 1`
 lifetime, 4096 live), and its own runs, levels, `RunDirectory` and byte counts.
 Memtables, sequence counter, memory budget, chunk pool, workers, builder
-allowance and reader buffer pool are shared.
+allowance and reader buffer registrations are shared.
 
 - **Memtable prefixing and partitioning.** Memtable keys are
   `LEB128(id) ++ key`, compared as composite `(prefix, key)` without allocation.
   Because LEB128 is prefix-free, keyspaces occupy disjoint ordered ranges and a
   cross-keyspace `WriteBatch` commits atomically in one sequence range.
-  `Engine::keyspace_with` attaches a session-scoped `PartitionKey` (`Unset` on
-  recovery, fixed to `Plain` or `Key` on first open handle) that hashes only the
-  extracted slice so matching entities co-locate across keyspaces.
+  One engine-wide [`Options::partition_key`](docs/options.md#partition_key)
+  routes every keyspace's keys by hashing only the extracted slice, so matching
+  entities co-locate across keyspaces. Runs hold no partitions; only run
+  partition filters (below) depend on the rule.
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
-  (a keyspace at `LEVEL0_STOP` always ranks first; ties go round-robin; under
-  memory pressure, highest reclaimable bytes wins).
+  (priority classes: `LEVEL0_STOP`, then cascades and overfull levels, then
+  uncontested bottom normalisation weighted by bytes, then neighbour
+  coalescing; ties go round-robin; under memory pressure, highest reclaimable
+  bytes wins).
 - **Drop and recreate.** Dropping takes every partition write lock and the
   shared lock (it does not wait for flushes or compactions; each checks the
   keyspace when publishing), removes the keyspace from the catalog and retires
@@ -111,98 +184,335 @@ allowance and reader buffer pool are shared.
 
 ## Runs
 
-A run is an immutable sorted file image held in pooled 1 MiB chunks, built in
-one pass.
+A run is an immutable sorted file image held in pooled 1 MiB chunks and built
+from sorted records with bounded raw buffering.
 
-- **Blocks.** Prefix-compressed records with restart keys every 16 records. Each
-  segment probes its first 64 KiB at zstd level 1 without a dictionary to set
-  the raw block length targeting `block_size` (default 1 KiB stored), capped at
-  64 KiB raw (`Uncompressed` uses fixed 16 KiB raw blocks).
-- **Segments and dictionaries.** Each sampled segment buffers its first 4 MiB
-  raw to sample a raw-content zstd dictionary of at most 16 KiB from evenly
-  spaced records. Compressible segments continue streaming blocks against that
-  prepared dictionary until stored frames reach 16× dictionary length (256 KiB
-  for a full dictionary), raw bytes reach 32 MiB, or a 64 KiB check window's
-  stored-to-raw ratio drifts above the prefix ratio by more than a quarter of
-  the pro-rated dictionary cost. High-entropy segments exceed the stored target
-  within their 4 MiB prefix and close immediately.
-- **Frames, index and filters.** Magicless zstd frames carry a header (codec,
-  dictionary ref, decoded length) and a CRC-32 verified on every decode. A
-  sparse prefix-compressed index stores each block's last key with whole-key
-  restarts every 16 entries and rebuilt `u64` search heads. Non-bottom runs
-  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Every run records
+- **Blocks.** Blocks separate record metadata, prefix-compressed
+  key suffixes and contiguous values, with restart keys every 16 records.
+  Per-block flags omit all-zero sequences and repeated value tags, and select
+  one-byte key lengths when possible. The raw block length targets
+  `block_size` using actual encoder observations with the captured keyspace dictionary;
+  see [block sizing](docs/options.md#block_size) for the cap and oversized records.
+- **Dictionaries.** Each keyspace can have one active immutable trained
+  dictionary. Flush, ingestion and compaction builders capture
+  its `Arc` before encoding a run; each run retains that dictionary by ID.
+  Runs and snapshots keep older dictionaries alive until their last reference
+  disappears. Dropping a keyspace prevents an in-flight trainer publishing.
+  No rewrite is scheduled to retire a dictionary.
+  **Training opportunities follow compaction progress.** After every published
+  compaction step and whenever nothing is due, the worker tries to claim an
+  eligible keyspace in ascending ID order, subject to build admission. Writers stop at the level-0 stop until a step publishes, bounding
+  further flushes before another selection opportunity once any attempt in
+  flight ends. This is not a per-keyspace service bound: earlier eligible
+  keyspaces can win again. The worker tracks one training attempt per engine
+  (`worker::Attempt`), a builder-pool task
+  queued with compaction tasks: flush tasks go
+  first, compaction tasks submitted later wait behind it, and a coordinator
+  builds its own tasks when no thread is free. Its own length is bounded work
+  (the sample below), not bytes ingested. Before a step that builds runs, the
+  worker waits for the attempt, so that the step encodes with what it adopts,
+  until it ends or waiting would hold up writers: level 0 reaches the
+  compaction trigger, well before the stop, or a writer asks for memory
+  relief. Flush coordination can continue while training occupies a builder.
+  With nothing due, a pass ends without waiting for the attempt, which then
+  changes only later builds; waiting for compaction does not wait for it.
+  Sampling and training run outside catalog locks;
+  explicit flushes and compactions continue using the captured dictionary.
+  The target is `clamp(stored / 16, 16 KiB, 256 KiB)`, with no training below
+  256 KiB stored. A bounded, evenly distributed sample contains at most
+  `min(100 * target, 24 MiB)` raw bytes, including chunks across oversized
+  records, and less where the build bound is smaller (see
+  [Memory and admission](docs/guide.md#memory-and-admission)). A cached bounded-byte weight per run selects evenly spaced block
+  ordinals without walking every block header; sampling visits the run list
+  and only the selected blocks. Recovery rebuilds two `u64` totals per run:
+  bounded sampling weight and raw block bytes. Both are charged as held
+  metadata. A tenth of sampled blocks is held out.
+  A drift-triggered job samples the newest runs covering one observation
+  window, so old schemas do not dominate retraining. A candidate must improve
+  both the current dictionary and no dictionary by 3%, including amortized
+  dictionary bytes over the same raw block representation; otherwise the
+  current choice remains, or becomes no dictionary if that improves it by 3%.
+  Encoders probe without a dictionary every 64th block. Attempts are at least
+  `max(32 MiB, 128 * target)` newly encoded bytes apart. After an attempt that
+  changed the choice, the next is due once as many bytes are encoded as the
+  keyspace's runs held raw at that attempt, so a growing or rewritten keyspace
+  is reconsidered each time its data doubles or turns over; after one that
+  kept it, once twice as many bytes are encoded as that attempt waited for,
+  so unchanged data is reconsidered ever more rarely. Either wait is at least
+  16 times the bytes the attempt sampled: training costs more per byte than
+  encoding, so this bounds repeated training by a share of the encoding
+  between attempts. A 20% stored/raw ratio
+  rise together with a 40% loss of dictionary gain, or with no active
+  dictionary a 20% ratio change, also makes one due. Each reopened keyspace
+  may attempt once. The byte baseline is captured when training is claimed, so encodes completed during training
+  count toward the next window. Recovery establishes a fresh observation baseline.
+  Bytes and owned prepared compression/decompression tables are charged once
+  through a shared ledger, including retired dictionaries held by snapshots.
+  Safe owned Zstd constructors retain internal content copies. Raw-literal
+  encoding uses a private prepared compression context; normal encoding and
+  all decoding share the immutable prepared tables. Training reserves
+  `2 * sample + largest_block + 13 MiB` workspace under the
+  [build admission rules](#data-flow). If admission fails, the worker skips
+  the attempt and keeps the observation window open.
+- **Frames, index and filters.** A frame carries an 8-byte header: two
+  layout bits and 30 decoded-length bits, then CRC-32. Zstd payloads store
+  no header byte the frame header or index determines: the frame header is
+  always omitted, and a single compressed block also drops its block header;
+  decoding rebuilds them in a reused buffer (see `src/run/mod.rs`). The run
+  footer records its dictionary ID, bound by the index checksum. CRC-32 is
+  verified on every compressed decode. A
+  sparse prefix-compressed index stores upper separators between blocks, with
+  whole-key restarts every 16 entries and rebuilt `u64` search heads. The
+  final key remains the exact maximum. Recovery checks both sides of each
+  separator; copying a compressed block recovers its exact maximum with the
+  existing merge workspace before indexing it in a new run. Non-bottom runs
+  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Under a
+  `partition_key` other than `WholeKey`, runs at any level can also
+  carry a partition filter: the same Bloom over the partition keys of its
+  records (10 bits per distinct partition key), kept only when at least 16
+  records share each, so it costs at most 0.625 bits per record. Building it
+  holds 8 bytes per distinct partition key; a compaction builder may hold up to
+  64 KiB of these beyond its admitted workspace. A copied block
+  is walked for its partition keys while its exact maximum is recovered. The
+  filter is tagged with its rule (`Prefix` and `Until` by their parameter;
+  `Custom` cannot be compared across opens); a recovered filter whose tag is
+  not the current rule's is kept for later checkpoints but never probed.
+  Point operations resolve routing before taking an open stripe so a custom
+  rule cannot block close while holding that stripe. Direct ingestion,
+  synchronous fallback flushes and compaction during write pressure omit
+  custom filters for the same reason. Background builds can still add them.
+  Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
 
-## Reads and record cache
+## Reads and caches
 
-- **Run directory.** Rebuilt on every publication (`src/engine/directory.rs`):
-  greedy interval partitioning splits published runs into the fewest strictly
-  disjoint key-range groups, ordered by descending `max_seq`. Each directory
-  gets a unique process-wide `generation`. Per-reader `ReaderCache` slots cache
-  the shared `Directories` list and clear when runs retire.
+- **Run directory.** Immutable versions share B+ pages with the scheduling
+  owner (`src/engine/directory.rs`, `src/engine/pages.rs`). Named publication
+  edits copy index paths and O(levels) descriptors. Level 0 has an interval
+  index for lookups and a weighted catalog of disjoint per-flush scan lists;
+  deeper levels share their sorted run pages directly. A point read visits
+  containing L0 entries and at most one candidate per deeper level, so at most
+  one range-rejected candidate per deeper level exceeds the whole-set maximum
+  overlap. Those candidates cause no filter probe or decode. Every publication
+  that changes the run set gets a unique process-wide `generation`; a
+  level-only move keeps the old one, since it changes no run's records.
+  Snapshots keep their own roots.
+  Per-reader `ReaderCache` slots cache the shared `Directories` catalog and
+  clear when runs retire. A read moves the catalog out of its slot while
+  decoding and returns it only if current, so clearing never waits for a read.
+  Live membership and per-level/per-keyspace physical backing counts update
+  by named acquisitions and releases; aliases count once in each owner's
+  totals. Retirement pruning advances a bounded cursor. Recovery stages these
+  owners before taking the shared lock.
+- **Reader buffers.** One idle set per thread and engine reuses decoding
+  storage, contexts, directory registration and result vectors. Its retained
+  Rust capacity is charged on return, and released on checkout, clearing or
+  thread exit. Convenience gets borrow the buffers in place: once warm, the
+  unchanged capacity makes no shared ledger write. Native contexts and
+  checked-out reader buffers are outside this charge.
+  Engine drop clears registered idle slots; thread exit frees its slots. Weak
+  lifetime tokens distinguish engines without keeping their state alive.
+  The two point-lookup buffers also memoize decoded blocks by a never-reused
+  process-wide backing identity and block index. Hits skip decompression and
+  checksum work while preserving run search order and sequence overrides.
+  They own bytes, never runs. Memoization admits any decoded block up to the
+  buffer trim bound (1 MiB per buffer, at most 2 MiB across both point-lookup
+  buffers per idle thread/engine set), retaining no bytes beyond the scratch
+  capacity already reused up to 1 MiB per buffer; larger single-record buffers
+  are neither memoized nor retained on return. A point-lookup slot can also
+  borrow an immutable block shared with the block cache; its payload
+  contributes zero to reader capacity and the reader memory charge. Decoding
+  into the slot drops the shared block and reuses the slot's owned scratch,
+  and returning buffers idle retains shared blocks only while the cache still
+  owns them, checked by an atomic membership flag rather than reference counts.
+  Eviction clears that flag; an idle set may pin up to two blocks evicted
+  after it went idle, uncharged, until its next read or thread exit. Scan and multi-get
+  workspaces include their retained Rust capacity in the same idle charge.
 - **Point lookups and multi-get.** A latest-state lookup takes only its key's
-  partition read lock to probe active and frozen memtables, then releases the
-  lock and searches the keyspace's `RunDirectory` (at most one candidate per
-  group by binary search, pruned by key range, Bloom filter and sequence floor
-  before decoding one block into pooled reusable buffers). `multi_get` routes
-  keys by partition, sorts them and decodes each block once per call.
+  partition read lock to probe the active memtable, releases the lock, checks
+  any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
+  none are frozen), and searches the keyspace's `RunDirectory` (at most one
+  candidate per group by binary search, pruned by key range, Bloom filter and
+  sequence floor before decoding one block per admitted candidate into reused
+  buffers). Each block a lookup decodes is at most its run's raw cap plus one
+  record (an oversized single record occupies its own block); a get on settled
+  data (disjoint runs with at most one candidate per key) decodes at most one
+  such block, while overlapping runs (for example, a miss that passes multiple
+  L0 Bloom filters) may decode one block per admitted candidate.
+  `multi_get` routes keys by partition, sorts them and decodes each block once
+  per call.
 - **Record cache.** Opt-in (`record_cache_size`), 16 mutex-sharded maps with a
   second-chance eviction queue and second-miss admission filter. A latest-state
   get or multi-get that misses memtables probes the cache with the exact
   `RunDirectory::generation` it is about to read and stores found values or
-  absences tagged with that generation. Any publication produces a new
-  generation, so stale entries are never served and writes/publications do zero
-  cache work. Older-generation inserts never overwrite newer entries. Snapshots
-  skip the cache.
-- **Scans and conflicts.** Unpartitioned keyspaces and qualifying
-  `Reader::prefix` scans snapshot one partition; broader scans snapshot all
-  partitions. Scans merge memtable cursors with one cursor per disjoint
-  directory group. Identical copies of an update deduplicate; differing copies
+  absences tagged with that generation, if the ledger has room below the
+  writer ceiling. Any publication that changes the run
+  set produces a new generation, so stale entries are never served and
+  writes/publications do zero cache work. Older-generation inserts never
+  overwrite newer entries. Dropping a keyspace sweeps its entries out of every
+  shard. Snapshots skip the cache.
+- **Block cache.** Opt-in (`block_cache_size`, `src/run/cache.rs`): decoded
+  blocks keyed by backing identity and block index, so an entry never goes
+  stale and publications do no cache work. A point or snapshot get whose
+  block misses its thread's memo probes one shard mutex (shards are a power of
+  two, about four per CPU, merged until each holds 16 of the largest
+  multi-record blocks). A hit clones the block's `Arc` into the memo slot
+  under the lock. On a miss the shard records the hash in its
+  [first-request filter](docs/guide.md#block-cache) if space permits.
+  A second miss decodes outside the lock, copies the block into an `Arc`
+  and inserts it, evicting by CLOCK, if the ledger has room below the writer
+  ceiling. Each shard charges the `Cache` ledger
+  account in steps of a sixteenth of the shard, so steady traffic writes no
+  shared ledger line. Writers that need memory shed both caches in proportion
+  to their charges. A backing lazily allocates one residency bit per block on
+  its first admission. Admission sets the bit and eviction clears it under
+  the owning shard lock. Final backing drop queues its bitmap, after all
+  snapshots and bounded aliases release it. Admissions and shedding take
+  the retired queue and release its lock before removing blocks; publication
+  and backing drop never wait for removal. Removal visits only the retired
+  run's bitmap words and set bits. Multi-gets, scans and uncompressed frames
+  bypass the cache.
+- **Scans and conflicts.** A scan whose prefix, or the common prefix of its
+  range bounds, contains a complete partition key snapshots one partition;
+  other scans snapshot all partitions. A snapshot takes only shared partition locks: the active table
+  records it under a table-local mutex and hands the same view to every
+  snapshot until its next write, which moves the recorded views to its own
+  list under the exclusive lock. Scans therefore never take a writer's lock;
+  they wait only while a writer holds or awaits one. Scans merge memtable cursors with one cursor per disjoint
+  directory group, deferring unopened runs until their key range reaches the
+  merge frontier. When every key in bounds shares one partition key, a group
+  whose run at the seek target rules that key out by its partition filter
+  decodes nothing: that run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting
 
-`memory_limit` is an admission budget, not an allocation hook; see
-[Memory and admission](docs/guide.md#memory-and-admission) for the components
-summed in `Stats::memory_used` and the 90%/100% thresholds. Shared sources
-count once. Admission checks usage before a write without pre-reserving, so one
-write or ingested batch can exceed the limit by its own size. Maintenance
-(flushes, compaction, checkpoints) is never refused so reclamation always makes
-progress.
+`memory_limit` caps charged memory at admission, not through an allocation
+hook; see [Memory and admission](docs/guide.md#memory-and-admission) for the
+components summed in `Stats::memory_used`, the shares, the
+`Open`/`Full`/`Refused` states, dictionary training and the overshoot bound.
+Shared sources count once. Maintenance (flushes, compaction, checkpoints) is
+never refused so reclamation always makes progress.
+
+Builders charge emitted frame bytes and output metadata as they grow. Finishing
+hands the charge to the immutable run backing; retirement moves it to the
+retained account and the last backing reference returns it. Bounded views share
+one charge. Run usage needs no retired-source scan. Directory pages hold their
+own allocation charges through final drop; shared versions count each page once.
+Idle reader slots hold a charge that changes only with retained capacity.
+The ledger reads checked-out pool slack from shared partition counters;
+capacity changes only at chunk checkout and return, while appends update the
+partition's existing used-byte counter. Chunks keep those counters alive through
+final drop, including when they outlive the pool.
+Memtable credit is the family's charge: the active table reserves in 64 KiB
+steps before insertion and spends it under its existing partition lock. Unused
+credit is less than one step per active partition and is returned at freeze.
+Frozen tables carry exact charges; publication moves them to the retained
+account. The last whole-table reference releases its part, leaving the newest
+snapshot view's tree plus history pinned since the oldest view. View teardown
+updates this estimate and returns credit after releasing its nodes and arena.
+Unique families update credit without a mutex acquisition; families with views
+serialize accounting, view creation and view teardown under a family-local
+mutex.
+Workspace upper bounds, dictionaries and cache shards hold
+charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
+are read without a lock. Admitting an `Open` writer or a cache entry reads
+only ledger totals,
+without catalog or pool locks or a retired-memtable scan. Writes between
+credit refills make no shared ledger write.
+
+A writer is admitted in one loop (`admit_at`): under its partition lock it
+checks the level-0 stop, the partition's pacing debt and memory, in that
+order. Any wait releases the lock, and all three are checked again once it
+is retaken; single-partition write groups and multi-partition batches share
+it. The stop is a hold with no grant, and it and the credit hold share one
+wait: request a compaction pass, and another whenever one ends with the hold
+in place; after a failed pass or a stopped worker the writer compacts
+itself. Memory has one wait too: a writer over its ceiling asks for relief
+and waits; the compaction worker relieves before its next step, freeing
+memory or deciding that nothing more can be freed, and one relief answers
+every writer waiting when it starts (see
+[Memory and admission](docs/guide.md#memory-and-admission)). Relief
+compacts first while level 0 is at its stop and finishes the worker's own
+training attempt before waiting for builds in flight. If another rotation
+fills the last cohort slot, relief waits on the ledger for room and takes
+over unpublished cohorts if the flusher fails. Relief sees a build in
+flight only through the ledger, so every build holds a non-zero build output
+or workspace charge through publication. An ingestion keeps its key scratch
+charged. A compaction returns its parallel build slot after encoding and
+keeps one byte of workspace charged until it drops its retired inputs.
+Admission waits for level 0, pacing and memory use the
+ledger. Returned or shrunk charges, publications, compaction steps, relief
+answers and pass ends wake its waiters. Writers also wait directly on the
+cohort queue for room or release, on ingest gates and on replies from the
+partition write queue.
 
 ## Checkpoints
 
-A checkpoint pins one structural snapshot at a cohort rotation, flushes those
-tables with the normal builder and writes outside partition locks. At the
-frozen-cohort limit it first flushes one cohort and holds the freed slot, so
-writers cannot rotate into it and the rotation follows after one flush. Each run is
-written once under a stable `u128` ID (exact run bytes + Bloom words + CRC-32)
-and reused by later checkpoints. Commit protocol: sync new run files, `runs/`,
-`MANIFEST`, generation directory and parent; write and sync `CURRENT.tmp`,
-rename over `CURRENT`, sync parent; then GC files outside the union of the new
-and previous manifests. Recovery reads only `CURRENT` and validates every frame,
-dictionary, record, filter and cross-run copy before starting workers.
+A checkpoint flushes nothing. In one section under every partition lock and
+the shared state lock it pins the runs, the frozen cohorts not yet published
+and a COW snapshot of each active table at one sequence ceiling, then writes
+files outside those locks; level 0 is unchanged. Each run is written once
+under a stable `u128` ID (exact run bytes, key and partition filter words, the
+partition rule's tag, the key filter length and a CRC-32) and reused by later
+checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
+from the run-ID space, taken when its tables become the active ones. For each
+unflushed cohort, a checkpoint lists the previous commit's table files of that
+cohort (if all are present at their lengths; otherwise it writes the cohort
+in full) and adds one file with the cohort's records whose sequence numbers
+lie above them. So a checkpoint writes the records changed since the previous
+one. A cohort published since is in the runs and leaves the manifest; its
+files are collected like runs. Commit protocol: sync new run, table and
+dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation
+directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
+sync parent; then GC files outside the union of the new and previous
+manifests. Recovery reads only `CURRENT` and validates every frame,
+dictionary, record, filter and cross-run copy. Then, for each cohort in the
+table files, it checks that every live record is newer than any run version of
+the same key, routes the records to the opening engine's partitions,
+skipping dropped keyspaces' records, sorts each partition's by key, keeps
+each key's newest record and builds a frozen table from them leaf by leaf.
+The cohort returns frozen under its ID, so checkpoints list its files again,
+writing nothing for it, until the flush worker publishes it.
 
-Manifest version 1 (all little-endian, trailing CRC-32):
+Table file format 1 (little-endian): magic `TSRTBL\0\x01`, file ID and cohort
+ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`
+(bit 31 tombstone), value length `u32`, sequence `u64`, stored key (keyspace
+prefix and key) and value, each with a sequence in `(from, to]`; record count
+`u64` and a CRC-32 of everything before it.
+
+Run format 4, manifest format 3, table file format 1, dictionary file format 1
+and CURRENT format 1 are accepted; older run and manifest formats are
+rejected. Dictionary files
+contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
+trailing CRC-32. Recovery validates them before any run. The manifest lists
+each keyspace's active ID and every dictionary referenced by its runs.
+
+Manifest format (all little-endian, trailing CRC-32):
 
 ```text
-header (88 bytes)  magic "TSRCKPT\x01", version 1, flags (bit 0: metadata present);
-                   generation, sequence ceiling, records, next run ID, previous
-                   generation (u64 each); next keyspace ID, keyspace count,
-                   keyspace-table bytes, run count (u32 each); bounds bytes,
-                   metadata bytes (u64 each)
+header (92 bytes)  magic "TSRCKPT\x01", version 3, flags (bit 0: metadata present);
+                   generation, sequence ceiling, run records, next run ID,
+                   previous generation (u64 each); next keyspace ID, keyspace
+                   count, keyspace-table bytes, run count (u32 each); bounds
+                   bytes, metadata bytes (u64 each); table-file count (u32)
 keyspace table     per keyspace, ascending ID: ID u32, level depth u32,
-                   name length u8, name
-run entries        72 bytes each: run ID u128, keyspace u32, level, flags,
+                   active dictionary ID u64, dictionary count u32, name length
+                   u8, name; dictionary entries (ID u64, file length u32, CRC u32)
+run entries        80 bytes each: run ID u128, keyspace u32, level, flags,
                    sequence override, flush group, file length, run length,
-                   CRC, two bound lengths; grouped by keyspace, level, flush
+                   CRC, two bound lengths, dictionary ID; grouped by keyspace, level, flush
+table entries      68 bytes each: file ID u128, cohort ID u128, from, to, records,
+                   file length (u64 each), CRC u32; cohorts oldest first, each
+                   cohort's files together with adjoining ranges
 bounds, metadata   bounded views' keys, then the application metadata blob
 ```
 
 Recovery checks version before length and rejects unknown/duplicate keyspaces,
-IDs `>= next_keyspace`, malformed tables (`> 4096` keyspaces, bad names, zero
-depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
+IDs `>= next_keyspace`, malformed tables (`> 4096` keyspaces, bad names,
+depth outside `1..=64`, unsorted IDs), out-of-order runs, and table files whose framing, ranges
+or sequence order disagree as `ErrorKind::Corruption`.
 
 ## Concurrency
 
@@ -210,57 +520,100 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   each partition `part[0..K]` and `SharedState`, strictly ordered as:
   `checkpointing → flushing → compacting → part[0] → … → part[K-1] → shared`
   (asserted in debug/test builds by `lock_order`).
-- **Per-partition combining.** Each partition pairs a writer-priority RwLock
-  with a `WriteCombiner`. Uncontended small writes take the direct path via one
-  atomic CAS without copying. Under contention, writers push into 16
-  cache-line-aligned shards tracked by an atomic bitmask; one leader drains up
-  to 64 requests or 1 MiB payload per lock acquisition and hands off leadership
-  to waiting writers. Followers spin for at most 20 µs elapsed before parking
-  on a per-request condvar.
-- **Batches and shutdown.** Single-partition batches use the partition's
-  combiner; multi-partition batches lock every touched partition in ascending
+- **Per-partition write queue.** Each partition pairs a writer-priority RwLock
+  with a cache-line-aligned `WriteQueue` holding an atomically encoded
+  `Phase { Idle, Applying, ApplyingWithWaiters, Closed }` and a FIFO waiting
+  list of tickets under a leaf mutex (`src/engine/write_queue.rs`). When the
+  queue is `Idle`, a writer transitions it to `Applying` atomically without
+  locking the mutex, copying, or allocating, and returns to `Idle` the same
+  way when no tickets arrived. Under contention, writers build their ticket
+  outside the mutex, transition `Applying` to `ApplyingWithWaiters` while
+  enqueuing, and poll an atomic readiness flag briefly before parking on the
+  ticket's condvar; the active applier drains up to 64 groupable requests
+  (capped at 1 MiB of payload), admits the group once, applies each fitting
+  run in one sequence allocation, and hands `Lead` to the next waiting ticket
+  (or returns to `Idle`). Requests larger than 1 MiB (or batches at or above
+  `bulk_ingest_min`) queue without a copy and apply only when promoted to
+  `Lead`.
+- **Shared-line layout.** Data written by one core leaves every other core's
+  cache, so the engine's shared state is grouped by writer and rate, each
+  group on 128-byte-aligned lines: per-partition state; the sequence counter
+  and coarse active charge (written by every write); the level-0 and
+  directory-version gates (read by every operation, written about once per
+  memtable); `CohortQueue` (with its reader-side frozen flag separated from its
+  queue lock and waits); the state lock, the compaction and ingest-gate signals
+  and resource progress (written by scans, waits or background work); and the
+  settings, which are only read. The `diagnostics` feature counts each
+  operation's writes to shared memory (`diagnostics::shared_writes`).
+- **Builder pool.** `background_threads` threads start with the engine and
+  build the tasks of flushes and compactions, flush slices before compaction
+  pieces and dictionary training attempts; no thread is spawned per job. The flush worker and the compaction
+  worker still decide what to build and publish it, one flush and one
+  compaction at a time. Tasks own what they read (cohort, runs, dictionaries),
+  since safe Rust lends nothing to a long-lived thread. A coordinator collects
+  its tasks' results and, whenever the idle builders cannot take every queued
+  task (busy, stopped, or woken for other jobs' tasks), runs its own unstarted
+  tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
+  tasks end, failing the job as a serial build would. Shutdown joins the two
+  workers, then the pool.
+- **Batches and shutdown.** Single-partition batches use the partition's write
+  queue; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
-  operations check openness without bouncing one line while `Engine::close`
-  acquires all stripes exclusively to drain in-flight calls.
+  operations check openness without bouncing one line. Before draining those
+  stripes exclusively, `Engine::close` sets the core's closing latch, closes
+  every write queue and notifies the ledger, ingest gate and cohort waits.
+  Admission and writer waits check that one latch, including ingestion's wait
+  for earlier cohorts to release. Each notification pairs with the wait's
+  mutex or registered ledger predicate so a writer cannot miss shutdown while
+  parking. An applying group finishes its current writes; any remaining
+  requests that need admission after a wait are refused before taking sequences.
+  The fully closed state is committed only after the stripes drain, so an
+  admitted checkpoint finishes before shutdown joins the workers. The directory
+  lock is explicitly unlocked when its owning engine releases it, even if a
+  forked child still holds the same open file description before executing.
 
 ## Design decisions
 
-- **Partitioned memtables with cohort rotation.** One global write lock capped
-  multi-writer scaling; replacing the copy-on-write B+ tree with a lock-free
-  tree was invasive. Partitioning by `PartitionKey` with per-partition
-  combiners scales partition-local writers while cohort rotation keeps one
-  shared `memtable_size` budget and atomic multi-partition/cross-keyspace
-  batches.
-- **Adaptive 1 KiB stored blocks (64 KiB raw cap).** Larger default blocks hurt
-  point-read throughput for modest memory savings; zstd `targetCBlockSize` /
-  `maxBlockSize` early stop and key/value separation failed because zstd
-  decodes whole frames anyway.
-- **Sampled, amortized 16 KiB raw-content dictionaries.** Fixed 4 MiB scopes
-  made dictionaries a large share of stored bytes on redundant data; streaming
-  with a 64 KiB cost-based drift guard amortizes dictionary overhead without
-  hurting disjoint-group workloads. Trained dictionaries and digested entropy
-  tables were rejected for build/load CPU and residency overhead.
-- **Zstd level 1 default; `ZstdFastDecode` and `Uncompressed` opt-ins.** LZ4
-  was dropped to keep the most memory-efficient codec as default; higher zstd
-  levels traded steep write CPU for small or negative dictionary gains; raw
-  literals (`ZstdFastDecode`) stay opt-in because stored bytes grow
-  proportionally.
+- **Partitioned memtables with cohort rotation.** One global write lock caps
+  multi-writer scaling, and a lock-free B+ tree is invasive to maintain.
+  Partitioning by `partition_key` with per-partition write queues scales
+  partition-local writers while cohort rotation keeps one shared `memtable_size`
+  budget and atomic multi-partition/cross-keyspace batches.
+- **One engine-wide partition rule.** A rule per keyspace must be fixed per
+  session and reopened in order, since nothing stores it. Partitions are
+  shared by all keyspaces and runs hold none, so one open-time option routes
+  every keyspace, a key it does not fit hashes whole rather than crowding one
+  partition, and keyspaces that need different groups use `Custom`.
+- **Adaptive stored blocks with bounded raw decoding.** Actual dictionary
+  compression determines the length estimate; the raw cap bounds point-read
+  work independently of compression ratio.
+- **Shared trained dictionaries with held-out adoption.** Dictionary content
+  and entropy tables amortize across a keyspace's runs. The lifecycle and
+  byte-based drift policy are described under [Runs](#runs).
+- **Zstd level 3; `ZstdFastDecode` and `Uncompressed` opt-ins.** Flush and
+  compaction use the same level. Raw literals remain an opt-in trade between
+  stored size and decode work.
 - **Frame CRCs on decode; dictionaries trusted after build/validation.**
-  Per-decode dictionary CRCs added noticeable write/read CPU on bytes already
-  validated like run structure.
-- **Single-pass building and non-bottom Bloom filters.** Two-pass segment
-  buffering doubled encoding work; bottom-level filters would cost the most
-  RAM where lookups usually hit.
+  Per-decode dictionary CRCs add write and read CPU on bytes already validated
+  like run structure.
+- **Bounded buffering and non-bottom Bloom filters.** Raw prefixes are re-cut
+  using real encoder observations; bottom-level key filters would cost the most
+  RAM where lookups usually hit. Partition filters cost bits per partition key,
+  not per key, so they cover the bottom level too, where an entity scan would
+  otherwise decode a block of the run spanning an absent entity.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations
   (4 flushes for the first generation while deeper levels are empty) reduces
   bottom-level rewrites
   while `LEVEL0_STOP = 20` leaves room for one compacting generation, one
   accumulating and deeper steps. Piecewise L0 → bottom merges bound transient
-  memory. Per-record bottom-level sequence erasure and verbatim copy-forward of
-  settled blocks avoid recompressing untouched key ranges without cross-run
-  chunk sharing. Quiet flushes require `memtable_size / 8` so small write
-  trickles do not rewrite bottom runs.
+  memory. Per-record bottom-level sequence erasure, debt-scheduled bottom
+  normalisation and verbatim copy-forward of settled blocks (on overlapping
+  merges into the bottom from any upper level and segment-sized adjacent
+  bottom absorptions) keep settled size tied
+  to live data rather than write history while avoiding recompressing untouched
+  key ranges without cross-run chunk sharing. Quiet flushes require `memtable_size / 8` so small write trickles do not
+  rewrite bottom runs.
 - **One memory budget, 80 B/entry charge, external allocator tuning.** Charging
   80 B bounds worst-case half-full leaf occupancy; glibc retention is handled
   via allocator settings rather than engine-side mega-regions.
@@ -272,6 +625,9 @@ depth, unsorted IDs) and out-of-order runs as `ErrorKind::Corruption`.
   keyspace boundaries keeps runs zero-prefix and makes `drop_keyspace` instant.
   Shared memtables require a shared level-0 stop; priority scheduling keeps
   stalls brief.
-- **Sharded write-group combining with 20 µs follower spin.** Avoids global
-  queue mutex contention and kernel park/wake latency on short memtable groups
-  while still parking on long stalls (flushes, large batches, level-0 stop).
+- **Per-partition FIFO write queue.** One mutex-guarded phase enum and FIFO
+  ticket queue per partition amortises exclusive partition-lock acquisitions
+  under contention while keeping uncontended writes zero-copy and bounding
+  waiting writers' tail latency without sharded bitmasks; a brief `try_lock`
+  poll avoids kernel park/wake latency on short in-memory groups while parking
+  on longer stalls.

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod admission;
 mod boundary;
 
 const KEYS: u16 = 256;
@@ -20,11 +21,13 @@ fn fixture() -> Engine {
     fixture_with_threads(1)
 }
 fn fixture_with_threads(background_threads: usize) -> Engine {
-    let engine = Engine::in_memory(Options {
+    fixture_with_options(Options {
         background_threads,
         ..options()
     })
-    .unwrap();
+}
+fn fixture_with_options(options: Options) -> Engine {
+    let engine = Engine::in_memory(options).unwrap();
     let runs: Vec<_> = (0..8)
         .map(|group| {
             let mut builder =
@@ -45,7 +48,11 @@ fn fixture_with_threads(background_threads: usize) -> Engine {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for key in 0..KEYS {
@@ -90,6 +97,41 @@ fn check(snapshot: &Snapshot, ks: &Keyspace, expected: impl Fn(u16) -> Option<Ve
 }
 fn ones(_: u16) -> Option<Vec<u8>> {
     Some(vec![1; 128])
+}
+
+#[test]
+fn admission_at_capacity_waits_for_the_last_piece_to_release_inputs() {
+    use crate::ledger::Account;
+    let engine = fixture_with_options(Options {
+        memory_limit: Some(64 << 20),
+        // Each piece fills more than half a run, leaving no neighbour merge.
+        target_run_len: 6 << 10,
+        ..options()
+    });
+    let (published, ready) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let go = Mutex::new(go);
+    *engine.core.after_piece_publish.lock().unwrap() = Some(Arc::new(move || {
+        published.send(()).unwrap();
+        go.lock().unwrap().recv().unwrap();
+    }));
+    let engine = &engine;
+    std::thread::scope(move |scope| {
+        let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
+        crate::test_support::wait_until(|| ready.try_recv().is_ok() || job.is_finished());
+        assert!(!job.is_finished());
+        let ledger = engine.core.chunks.ledger();
+        let ceiling = ledger.writer_limits().0;
+        // Returning the publication charge alone cannot make room.
+        let _pin = ledger.charge(Account::Runs, ceiling + 1 - ledger.used());
+        let waits = ledger.wait_count();
+        let writer = scope.spawn(|| engine.ks().put(b"after", b"v"));
+        crate::test_support::wait_until(|| writer.is_finished() || ledger.wait_count() > waits);
+        resume.send(()).unwrap();
+        job.join().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(ledger.wait_count() > waits);
+    });
 }
 
 #[test]
@@ -369,9 +411,13 @@ fn corruption_in_a_middle_piece_preserves_completed_publications() {
                 Dest::Level(1),
             )
             .unwrap();
-        let at = space.runs.iter().position(|r| Arc::ptr_eq(r, old)).unwrap();
-        space.runs[at] = new.clone();
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        space.runs.remove_named(std::slice::from_ref(old));
+        space.runs.extend([new.clone()]);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
     };
     replace(&clean, &damaged);
     assert!(matches!(
@@ -424,7 +470,10 @@ fn pieces_publish_out_of_order_and_recover_holes_with_shared_storage() {
         {
             let state = engine.core.read_state();
             assert_eq!(state.only().levels.runs()[0].len(), 7);
-            assert_eq!(physical_runs(&state.only().levels.runs()[0]).count(), 1);
+            assert_eq!(
+                physical_runs(&state.only().levels.runs()[0].to_vec()).count(),
+                1
+            );
             assert_eq!(
                 state.only().directory.group_count(),
                 deepest_overlap(&state.only().runs)
@@ -521,7 +570,10 @@ fn concurrent_output_refusal_keeps_every_view_readable_and_checkpointable() {
 
 #[test]
 fn one_builder_publishes_small_bottom_ranges_before_building_the_next() {
-    let engine = fixture_with_threads(1);
+    let engine = fixture_with_options(Options {
+        target_run_len: 4 << 10,
+        ..options()
+    });
     // Use the real planner estimate, rather than the forced-piece test mode.
     engine.core.piece_budget.store(0, Ordering::Relaxed);
     let first = engine.core.read_state().only().levels.runs()[1][0]
@@ -731,7 +783,7 @@ fn retained_bytes_stay_exact_while_split_aliases_and_a_snapshot_coexist() {
         }
     }
     let engine = fixture_with_threads(4);
-    let pinned = engine.core.read_state().only().runs.clone();
+    let pinned = engine.core.read_state().only().runs.to_vec();
     let before = engine.snapshot();
     let (step, steps) = mpsc::channel();
     let (go, gate) = mpsc::channel::<()>();
@@ -859,7 +911,7 @@ fn assert_drop_between_pieces(
             assert!(!shared.keyspaces.contains_key(&id));
             assert!(keyspaces::directory_of(&shared.directories, id).is_none());
             assert_eq!(
-                engine.core.level0_flushes.load(Ordering::Acquire),
+                engine.core.gates.level0_flushes.load(Ordering::Acquire),
                 shared.level0_flushes
             );
             drop(shared);
@@ -956,7 +1008,7 @@ fn a_drop_between_concurrent_pieces_stops_the_job() {
 }
 
 #[test]
-fn count_admission_runs_three_large_pieces_together_at_three_threads() {
+fn pieces_within_the_bound_build_at_once_on_every_builder() {
     let engine = Engine::in_memory(Options {
         memtable_size: 2 << 20,
         target_run_len: 64 << 10,
@@ -990,7 +1042,11 @@ fn count_admission_runs_three_large_pieces_together_at_three_threads() {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for round in 1..=2u8 {
@@ -1032,7 +1088,7 @@ fn count_admission_runs_three_large_pieces_together_at_three_threads() {
 }
 
 #[test]
-fn memory_limit_caps_concurrent_piece_reservations() {
+fn concurrent_piece_reservations_stay_within_the_memory_limit() {
     let limit = 4 << 20;
     let engine = Engine::in_memory(Options {
         memory_limit: Some(limit),
@@ -1069,7 +1125,11 @@ fn memory_limit_caps_concurrent_piece_reservations() {
         space.runs = published(runs).collect();
         let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
         space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
         state.split_flushes = false;
     }
     for key in 0..total_keys {
@@ -1093,59 +1153,81 @@ fn memory_limit_caps_concurrent_piece_reservations() {
     }
 }
 
+/// Pieces 0 and 1 build at once and wait for orders: one panics while the
+/// other still builds. With no pool thread free, the coordinator runs a piece
+/// itself and sees no result until that piece ends, so the panicking piece is
+/// the coordinator's if it runs one: the coordinator then unwinds while its
+/// peer builds on the pool.
 #[test]
-fn memory_limit_caps_concurrent_piece_workers_by_workspace_allowance() {
-    let limit = 512 << 20;
-    let engine = Engine::in_memory(Options {
-        memory_limit: Some(limit),
-        memtable_size: 2 << 20,
-        target_run_len: 1 << 20,
-        background_threads: 8,
-        compression: Compression::Uncompressed,
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap();
-    let keys_per_run = 300u16;
-    let total_keys = keys_per_run * 6;
-    let runs: Vec<_> = (0..6u16)
-        .map(|group| {
-            let mut builder =
-                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
-            for key in group * keys_per_run..(group + 1) * keys_per_run {
-                builder
-                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[0; 512]))
-                    .unwrap();
-            }
-            builder.finish()
-        })
-        .collect();
-    engine.ks();
-    {
-        let mut state = engine.core.write_state();
-        let id = state.only_id();
-        let space = state.only_mut();
-        space.runs = published(runs).collect();
-        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
-        space.levels = Levels::recovered(&recovered, 1, 10);
-        state.published([id], &engine.core.level0_flushes, &engine.core.dir_version);
-        state.split_flushes = false;
-    }
-    for key in 0..total_keys {
-        engine.ks().put(&key.to_be_bytes(), &[3; 600]).unwrap();
-    }
-    engine.flush().unwrap();
-    engine.core.piece_budget.store(1, Ordering::Relaxed);
-    let allowance = CompactionPolicy::for_threads(Some(limit), 8).max_workspace_bytes;
+fn a_panicking_piece_keeps_running_peers_charged_until_they_finish() {
+    let engine = fixture_with_threads(2);
+    let (started, entered) = mpsc::channel();
+    let (orders, gates): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+    let gates: Vec<_> = gates.into_iter().map(Mutex::new).collect();
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |at| {
+        started.send((at, std::thread::current().id())).unwrap();
+        // A closed gate lets the piece finish, so a failed check cannot hang.
+        if let Some(gate) = gates.get(at)
+            && gate.lock().unwrap().recv() == Ok(true)
+        {
+            panic!("injected concurrent piece failure");
+        }
+    }));
+    let charged = std::thread::scope(|scope| {
+        let orders = orders;
+        let task = scope.spawn(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.compact(&mut MergeWorkspace::new())
+            }))
+        });
+        let mut running = [entered.recv().unwrap(), entered.recv().unwrap()];
+        running.sort_unstable_by_key(|&(at, _)| at);
+        assert_eq!(running.map(|(at, _)| at), [0, 1]);
+        let coordinator = task.thread().id();
+        let failing = running
+            .iter()
+            .position(|&(_, thread)| thread == coordinator)
+            .unwrap_or(0);
+        orders[failing].send(true).unwrap();
+        crate::test_support::wait_until(|| engine.core.builders.drains.load(Ordering::SeqCst) > 0);
+        let charged = engine.engine_stats().build_workspace_bytes;
+        orders[1 - failing].send(false).unwrap();
+        assert!(task.join().unwrap().is_err());
+        charged
+    });
+    assert!(charged > 0, "a running peer must retain its build charge");
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    *engine.core.before_piece.lock().unwrap() = None;
+    while engine
+        .compact(&mut MergeWorkspace::new())
+        .unwrap()
+        .is_some()
+    {}
+    check(&engine.snapshot(), &engine.ks(), ones);
+}
+
+#[test]
+fn pacing_credit_returns_before_the_last_source_slice() {
+    let engine = fixture();
+    engine.core.pacing.reset();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = builds.clone();
+    let weak = Arc::downgrade(&engine.core);
+    *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 2 {
+            let core = weak.upgrade().unwrap();
+            assert_eq!(core.stats().level0_flushes, 1);
+            assert_eq!(
+                core.pacing.available(),
+                64 * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
+            );
+        }
+    }));
     engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
-    let peak_workspace = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
-    assert!(
-        peak_workspace <= allowance,
-        "peak workspace {peak_workspace} exceeded allowance {allowance}"
-    );
-    let peak_active = engine.core.resources.peak_active.load(Ordering::Relaxed);
-    assert!(
-        peak_active <= 2,
-        "peak active pieces {peak_active} exceeded workspace-capped workers"
+    *engine.core.after_build.lock().unwrap() = None;
+    assert!(builds.load(Ordering::SeqCst) > 2);
+    assert_eq!(
+        engine.core.pacing.available(),
+        usize::from(KEYS) * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
     );
 }

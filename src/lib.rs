@@ -1,8 +1,8 @@
-//! Tessera is a safe-Rust, RAM-first compressed LSM key–value engine with
-//! named keyspaces, atomic batches, lock-free snapshots and explicit
-//! checkpoints.
+//! Tessera is an in-memory state store for materialized views and stream
+//! processing, written in safe Rust. It supports atomic batches across named
+//! keyspaces, consistent snapshots and explicit checkpoints.
 //!
-//! Data stays in memory as Zstandard-compressed sorted runs and is written to
+//! By default, sorted runs use Zstandard compression. Data is persisted to
 //! disk only on [`Engine::checkpoint`] or [`Engine::checkpoint_with`]. There is
 //! no write-ahead log: writes since the latest checkpoint are lost when the
 //! engine closes or the process exits.
@@ -26,7 +26,7 @@
 //! batch.delete(&users, b"user/1");
 //! engine.write(&batch)?;
 //!
-//! let snapshot = engine.snapshot(); // consistent, lock-free
+//! let snapshot = engine.snapshot(); // consistent across keyspaces
 //! let mut reader = snapshot.reader(); // pooled buffers; one per thread
 //! let mut scan = reader.prefix(&users, b"user/");
 //! while let Some((key, value)) = scan.next()? {
@@ -53,39 +53,45 @@
 //! [`Engine::in_memory`] has no directory. `Engine`, [`Keyspace`] and
 //! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
 //! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
-//! and releases `LOCK` without writing. Open partitioned keyspaces with
-//! [`Engine::keyspace_with`] and [`PartitionKey`] to scale concurrent writers.
+//! and releases `LOCK` without writing. Writes spread across memtable
+//! partitions by [`Options::partition_key`].
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!
-//! # Record cache
+//! # Caches
 //!
-//! Opt-in via [`Options::record_cache_size`] (default `0`). Caches point-read
-//! results that missed memtables on their second miss, tagged with the
-//! keyspace's run-directory generation so any publication invalidates stale
-//! entries. Skipped by snapshots; see `docs/guide.md` for sizing and charges.
+//! Two opt-in caches serve point reads that miss the memtables. The record
+//! cache ([`Options::record_cache_size`]) keeps the results of exact keys,
+//! tagged with the keyspace's run-directory generation, which every
+//! publication that changes the runs replaces, so stale entries are never
+//! served; snapshots skip it. The block cache
+//! ([`Options::block_cache_size`]) shares decompressed blocks between reader
+//! threads and snapshots, for threads reading keys stored near each other.
+//! Both are off by default; see `docs/guide.md` for which fits a workload,
+//! sizing and charges.
 //!
 //! # Snapshots
 //!
-//! [`Engine::snapshot`] captures every keyspace at one moment without holding a
-//! lock and stays readable after [`Engine::close`]. It keeps alive the
+//! [`Engine::snapshot`] briefly takes shared partition locks to capture
+//! every keyspace at one moment. The snapshot holds no locks and remains
+//! readable after [`Engine::close`]. It keeps alive the
 //! memtables and runs it sees ([`Stats::snapshot_bytes`]), so drop it once
 //! read.
 //!
 //! # Memory
 //!
-//! [`Options::memory_limit`] is an engine-wide writer admission budget (at
-//! least 2 MiB; `None` is unlimited), not a cap on process RSS. Above 90%
-//! writers evict record-cache entries and wait briefly; at 100% they flush and
-//! ask compaction to reclaim, failing with [`ErrorKind::MemoryLimit`] only when
-//! nothing can be reclaimed. Reads, snapshots, checkpoints and maintenance
-//! never wait on the budget. See `docs/guide.md` and `docs/options.md`.
+//! [`Options::memory_limit`] sets a writer admission budget across keyspaces
+//! (at least 2 MiB, unlimited by default). Charged memory can exceed it,
+//! and it does not cap process RSS. Writers can evict cache entries and
+//! wait for reclamation. If relief cannot make room, the write fails with
+//! [`ErrorKind::MemoryLimit`]. See `docs/guide.md` for accounting and limits.
 //!
 //! # Checkpoints
 //!
 //! [`Engine::checkpoint`] and [`Engine::checkpoint_with`] persist every
-//! keyspace incrementally while writes continue, reusing unchanged run files
-//! and committing atomically by renaming `CURRENT`. Recovery validates every
+//! keyspace incrementally while writes continue, flushing nothing: they reuse
+//! unchanged run files, write the memtable records changed since the previous
+//! checkpoint and commit atomically by renaming `CURRENT`. Recovery validates every
 //! checksum, frame, dictionary, record, filter and cross-run copy before
 //! returning. Durability assumes a local POSIX filesystem with working `fsync`.
 //!
@@ -106,6 +112,7 @@ mod chunk;
 extern crate self as tessera;
 
 mod engine;
+mod ledger;
 mod memtable;
 mod run;
 

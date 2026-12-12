@@ -87,7 +87,6 @@ struct Bottom<'a> {
     flags: Flags,
     raw: u64,
     stored: u64,
-    dictionary_ref: u32,
     segment: SegmentCopy,
     any_block: bool,
 }
@@ -158,7 +157,6 @@ impl<'a> CopyAudit<'a> {
                         flags: Flags::default(),
                         raw: 0,
                         stored: 0,
-                        dictionary_ref: u32::MAX,
                         segment: SegmentCopy::default(),
                         any_block: false,
                     })
@@ -188,10 +186,6 @@ impl<'a> CopyAudit<'a> {
                     else {
                         return;
                     };
-                    if frame.dictionary_ref != b.dictionary_ref {
-                        b.flush_segment(&mut self.done);
-                        b.dictionary_ref = frame.dictionary_ref;
-                    }
                     b.block = block;
                     b.entered = true;
                     b.last = last.to_vec();

@@ -7,7 +7,7 @@ maps the repository and states the rules that apply to every change.
 
 - `src/lib.rs`: crate root and public re-exports.
 - `src/engine.rs`, `src/engine/`: engine core, public handles (`handle.rs`),
-  batches (`batch.rs`), partitioned write combiner (`combiner.rs`), run
+  batches (`batch.rs`), per-partition write queue (`write_queue.rs`), run
   directory (`directory.rs`), levels (`levels.rs`), compaction
   (`compaction.rs`, `pieces.rs`), flusher (`flusher.rs`, `flush_job.rs`),
   bulk ingestion (`ingest.rs`), record cache (`records.rs`), reads (`read.rs`,
@@ -18,9 +18,9 @@ maps the repository and states the rules that apply to every change.
 - `src/block/`: prefix-compressed block encoder and reader.
 - `src/chunk.rs`: pooled 1 MiB chunk allocator and counters.
 - `tests/`: integration suites (`api`, `batch`, `checkpoint`, `compaction`,
-  `engine`, `keyspaces`, `process`, `snapshot`, plus `diagnostics`-gated
-  `lookup_allocations` and `retention`). Most engine unit suites live in
-  `src/engine/*_tests.rs`.
+  `engine`, `keyspaces`, `memory`, `process`, `snapshot`, plus `diagnostics`-gated
+  `lookup_allocations`, `retention`, `ledger` and `workspace`). Most engine
+  unit suites live in `src/engine/*_tests.rs`.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,
   `hot_reads`, `materialized_view`, `stream_state`).
 - `tools/`: `counters.rs` (`diagnostics` counters), `tools/bench/` (macOS

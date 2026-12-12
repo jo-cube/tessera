@@ -2,10 +2,16 @@
 
 use super::*;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ops::{self, Bound, Deref};
 use std::sync::LazyLock;
+
+use crate::ledger::{Account, Charge, Ledger};
+
+#[cfg(test)]
+#[path = "read_tests.rs"]
+mod tests;
 
 /// The engine's state at one moment: what a [`Snapshot`] holds, and what a
 /// latest-state scan pins for its life.
@@ -60,9 +66,17 @@ impl View {
         let Visible::Live(runs) = self.visible(keyspace) else {
             return Ok(None);
         };
-        self.get_in_tables(&self.tables, KeyPrefix::new(keyspace), runs, key, logical)
+        self.get_in_tables(
+            &self.tables,
+            KeyPrefix::new(keyspace),
+            runs,
+            key,
+            logical,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_in<'r>(
         &'r self,
         partition: usize,
@@ -70,8 +84,16 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        self.get_in_tables(self.tables_for(partition), prefix, runs, key, logical)
+        self.get_in_tables(
+            self.tables_for(partition),
+            prefix,
+            runs,
+            key,
+            logical,
+            blocks,
+        )
     }
 
     fn get_in_tables<'r>(
@@ -81,10 +103,11 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
         let in_memory = tables.iter().find_map(|table| table.get_in(stored));
-        resolve(in_memory, runs, key, logical)
+        resolve(in_memory, runs, key, logical, blocks)
     }
 
     /// The one keyspace live in the view, for tests of one keyspace, or
@@ -102,6 +125,7 @@ fn resolve<'r>(
     runs: &'r RunDirectory,
     key: &[u8],
     logical: &'r mut LogicalWorkspace,
+    blocks: Option<&BlockCache>,
 ) -> Result<Option<LiveValue<'r>>, ReadError> {
     match in_memory {
         Some(Version {
@@ -109,7 +133,7 @@ fn resolve<'r>(
             value: Value::Bytes(value),
         }) => Ok(Some(LiveValue { seq, value })),
         Some(_) => Ok(None),
-        None => latest_from(runs.lookup(), key, logical),
+        None => latest_from(runs.lookup(), key, logical, blocks),
     }
 }
 
@@ -127,6 +151,8 @@ pub struct Snapshot {
     pub(super) view: Arc<View>,
     engine: u64,
     pool: Arc<Pool>,
+    /// The engine's block cache, which outlives the engine with its snapshots.
+    blocks: Option<Arc<BlockCache>>,
 }
 
 impl Snapshot {
@@ -135,10 +161,11 @@ impl Snapshot {
             view: Arc::new(view),
             engine: shared.id,
             pool: Arc::clone(&shared.pool),
+            blocks: shared.core.blocks.clone(),
         }
     }
 
-    /// A reader of this snapshot, with buffers from the engine's pool. Take
+    /// A reader of this snapshot, reusing this thread's idle buffers. Take
     /// one per thread.
     pub fn reader(&self) -> Reader<'_> {
         Reader::new(Source::Snapshot(self), &self.pool)
@@ -163,7 +190,13 @@ impl Snapshot {
         let Visible::Live(runs) = self.view.visible(id) else {
             unreachable!("the keyspace is live in the view")
         };
-        let mut scan = Scan::new(&self.view.tables, runs, limit, &mut logical, &mut spare);
+        let mut scan = Scan::new(
+            &self.view.tables,
+            runs,
+            (limit, None),
+            &mut logical,
+            &mut spare,
+        );
         let mut out = Vec::new();
         while let Some(record) = scan.next_record().unwrap() {
             out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
@@ -206,7 +239,7 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-/// Buffers a reader decodes and copies into, pooled per engine.
+/// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
     pub(super) logical: LogicalWorkspace,
@@ -220,15 +253,26 @@ pub(super) struct Buffers {
     pub(super) scan_tables: Vec<TableCursor<'static>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
-    /// Registered directory cache slot; always cleared when returned to the pool.
+    /// Registered directory cache slot, cleared when its runs retire.
     dir_cache: Option<Arc<ReaderCache>>,
 }
 
 /// Retained capacity above this is released when buffers return to the
 /// pool, so one large value does not stay allocated in every reader.
-const RETAINED_BYTES: usize = 1 << 20;
+const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 
 impl Buffers {
+    fn retained_bytes(&self) -> usize {
+        self.logical.retained_bytes()
+            + self.multi.retained_bytes()
+            + self.value.capacity()
+            + self.lower.capacity()
+            + self.upper.capacity()
+            + self.keys.capacity() * size_of::<&[u8]>()
+            + self.results.capacity() * size_of::<Option<&[u8]>>()
+            + self.scan_tables.capacity() * size_of::<TableCursor<'static>>()
+    }
+
     fn trim(&mut self) {
         for buffer in [&mut self.value, &mut self.lower, &mut self.upper] {
             if buffer.capacity() > RETAINED_BYTES {
@@ -279,41 +323,160 @@ impl Drop for ResolvedKeys<'_, '_> {
     }
 }
 
-/// Readers' buffers returned by dropped readers, reused by new ones.
-pub(super) struct Pool {
-    free: Mutex<Vec<Buffers>>,
-    capacity: usize,
+type BufferSlot = Mutex<IdleBuffers>;
+
+struct IdleBuffers {
+    buffers: Option<Buffers>,
+    // Returned after the buffers are freed, also on thread exit.
+    charge: Charge,
 }
 
-impl Pool {
-    pub(super) fn new() -> Self {
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Self {
-            free: Mutex::new(Vec::new()),
-            capacity: 2 * cpus,
+impl IdleBuffers {
+    fn resize(&mut self, bytes: usize) {
+        if self.charge.bytes() != bytes {
+            shared_writes::note(Scope::Global, 1);
+            self.charge.resize(bytes);
         }
     }
 
+    fn take(&mut self) -> Option<Buffers> {
+        let buffers = self.buffers.take();
+        self.resize(0);
+        buffers
+    }
+}
+
+/// Reconcile capacity even if the lookup unwinds while borrowing its slot.
+struct IdleReturn<'a>(&'a mut IdleBuffers);
+
+impl Drop for IdleReturn<'_> {
+    fn drop(&mut self) {
+        if let Some(buffers) = &mut self.0.buffers {
+            buffers.trim();
+        }
+        self.0
+            .resize(self.0.buffers.as_ref().map_or(0, Buffers::retained_bytes));
+    }
+}
+
+struct LocalBuffers {
+    owner: Weak<()>,
+    slot: Arc<BufferSlot>,
+}
+
+/// The panic of a pool access made while [`Pool::with_buffers`] lends this
+/// thread's buffers.
+const REENTERED: &str = "read buffers re-entered: nothing under a point lookup may use a reader or look up a key on its thread";
+
+thread_local! {
+    static LOCAL_BUFFERS: RefCell<Vec<LocalBuffers>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Weak registrations let engine drop release idle buffers on living threads;
+/// thread exit releases them without waiting for the engine to drop.
+pub(super) struct Pool {
+    owner: Arc<()>,
+    slots: Mutex<Vec<Weak<BufferSlot>>>,
+    ledger: Arc<Ledger>,
+}
+
+impl Pool {
+    pub(super) fn new(ledger: &Arc<Ledger>) -> Self {
+        Self {
+            ledger: Arc::clone(ledger),
+            owner: Arc::new(()),
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn local<R>(&self, f: impl FnOnce(&mut IdleBuffers) -> R) -> Option<R> {
+        LOCAL_BUFFERS
+            .try_with(|local| {
+                let mut local = local.try_borrow_mut().expect(REENTERED);
+                // A weak token prevents address reuse while a TLS entry exists,
+                // so a live pool matches directly without pruning on the hot path.
+                let index = local
+                    .iter()
+                    .position(|entry| entry.owner.as_ptr() == Arc::as_ptr(&self.owner))
+                    .unwrap_or_else(|| {
+                        local.retain(|entry| entry.owner.strong_count() != 0);
+                        let slot = Arc::new(Mutex::new(IdleBuffers {
+                            buffers: None,
+                            charge: self.ledger.charge(Account::Readers, 0),
+                        }));
+                        shared_writes::note(Scope::Global, 1);
+                        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                        slots.retain(|slot| slot.strong_count() != 0);
+                        slots.push(Arc::downgrade(&slot));
+                        local.push(LocalBuffers {
+                            owner: Arc::downgrade(&self.owner),
+                            slot,
+                        });
+                        local.len() - 1
+                    });
+                shared_writes::note(Scope::Striped, 1);
+                f(&mut local[index]
+                    .slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner))
+            })
+            .ok()
+    }
+
+    /// Lends `f` this thread's idle buffers in place. `f` runs while this
+    /// thread's buffer registry is borrowed: nothing under it may create,
+    /// drop or use a [`Reader`], look up a key or drop an engine, through
+    /// any engine on this thread. Such a call panics with [`REENTERED`]; the check is the
+    /// borrow flag test that borrowing the registry always makes.
+    fn with_buffers<R>(&self, f: impl FnOnce(&mut Buffers) -> R) -> R {
+        let mut f = Some(f);
+        if let Some(result) = self.local(|slot| {
+            let returned = IdleReturn(slot);
+            let buffers = returned.0.buffers.get_or_insert_with(Buffers::default);
+            f.take().expect("called once")(buffers)
+        }) {
+            return result;
+        }
+        let mut buffers = Buffers::default();
+        f.take().expect("called once")(&mut buffers)
+    }
+
     fn take(&self) -> Buffers {
-        self.free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_default()
+        self.local(IdleBuffers::take).flatten().unwrap_or_default()
     }
 
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
-        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
-        if free.len() < self.capacity {
-            free.push(buffers);
-        }
+        self.local(|slot| {
+            let bytes = buffers.retained_bytes();
+            slot.buffers = Some(buffers);
+            slot.resize(bytes);
+        });
     }
 
-    /// Buffers waiting in the pool.
+    /// Idle buffer sets on this thread.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.free.lock().unwrap().len()
+        self.local(|slot| usize::from(slot.buffers.is_some()))
+            .unwrap_or(0)
+    }
+
+    /// Frees every thread's idle buffers. Under [`Pool::with_buffers`] on this
+    /// thread it panics with [`REENTERED`] instead of waiting for the slot
+    /// that call holds.
+    pub(super) fn clear(&self) {
+        // An exiting thread has no registry left to borrow.
+        let _ = LOCAL_BUFFERS.try_with(|local| drop(local.try_borrow_mut().expect(REENTERED)));
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -325,10 +488,17 @@ enum Source<'a> {
 /// Zero-copy reads of the latest state, from [`Engine::reader`], or of a
 /// snapshot, from [`Snapshot::reader`].
 ///
-/// A reader owns buffers taken from its engine's pool and returns them when
-/// dropped, so decoded blocks, decompression contexts and result vectors
-/// are reused without allocation. Values it returns borrow it until its
-/// next call. `Send`, not `Sync`: use one per thread.
+/// A reader owns buffers reused from the calling thread and engine. Dropping
+/// it returns one idle set to that thread; engine drop or thread exit frees
+/// idle buffers. Decoding storage, contexts and result vectors are reused
+/// without allocation. Values borrow it until its next call. `Send`, not
+/// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
+/// Point lookups memoize up to two decoded candidate blocks in
+/// their existing buffers, using immutable run identities without owning runs.
+/// Any block up to the retained scratch bound (1 MiB per buffer, at most 2 MiB
+/// across both point-lookup buffers per idle thread/engine set) is memoized;
+/// larger single-record buffers are neither memoized nor retained when the
+/// reader is dropped.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}
@@ -425,12 +595,16 @@ impl<'a> Reader<'a> {
         } = &mut self.buffers;
         match self.source {
             Source::Latest(shared) => {
-                let _open = shared.enter()?;
-                own(shared.id, keyspace)?;
+                // Keep Stopped precedence without a second check on valid reads.
+                if let Err(error) = own(shared.id, keyspace) {
+                    let _open = shared.enter()?;
+                    return Err(error);
+                }
+                let (partition, _open) = shared.enter_key(key)?;
                 shared
                     .core
                     .get(
-                        keyspace.partition_of(key),
+                        partition,
                         keyspace.id(),
                         keyspace.live(),
                         key,
@@ -451,6 +625,7 @@ impl<'a> Reader<'a> {
                             runs,
                             key,
                             logical,
+                            snapshot.blocks.as_deref(),
                         )?
                         .map(|found| found.value)),
                     Visible::Later => Ok(None),
@@ -495,13 +670,17 @@ impl<'a> Reader<'a> {
                 }
                 own(shared.id, keyspace)?;
                 let resolved = ResolvedKeys::new(keys, spare_keys);
+                multi.route_keys(
+                    &resolved.keys,
+                    shared.core.partition_key,
+                    shared.core.partitions.len(),
+                );
                 let _open = shared.enter()?;
                 shared
                     .core
                     .multi_get(
                         keyspace.id(),
                         keyspace.live(),
-                        keyspace.partition(),
                         &resolved.keys,
                         dir_cache,
                         multi,
@@ -516,7 +695,7 @@ impl<'a> Reader<'a> {
                         multi.lookup_view(
                             &resolved.keys,
                             &snapshot.view,
-                            keyspace.partition(),
+                            keyspace.partition_key(),
                             KeyPrefix::new(keyspace.id()),
                             runs,
                         )?;
@@ -586,23 +765,28 @@ impl<'a> Reader<'a> {
             upper,
             ..
         } = buffers;
-        let prefix_bytes = match bounds {
-            Bounds::Prefix(prefix) => Some(prefix),
-            Bounds::Range(..) => None,
-        };
-        let single_part = keyspace.scan_partition(prefix_bytes);
+        let shared = bounds.shared_prefix();
+        let single_part = keyspace.scan_partition(shared);
+        // Every key in bounds has this partition key, so runs whose partition
+        // filter rules it out are skipped.
+        let partition = shared.and_then(|shared| keyspace.partition_key().hash_of(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
                 own(shared.id, keyspace)?;
                 let view = match single_part {
-                    Some(p) => pinned.insert(shared.core.snapshot_partition(p)),
-                    None => pinned.insert(shared.core.snapshot()),
+                    Some(p) => shared.core.snapshot_partition(p),
+                    None => shared.core.snapshot(),
                 };
-                match view.visible(keyspace.id()) {
-                    Visible::Live(runs) => Ok(Some((&view.tables[..], runs))),
-                    _ => Err(Error::keyspace_dropped(keyspace.name())),
+                // Pin the view only for a scan that will read it.
+                if !matches!(view.visible(keyspace.id()), Visible::Live(_)) {
+                    return Err(Error::keyspace_dropped(keyspace.name()));
                 }
+                let view = pinned.insert(view);
+                let Visible::Live(runs) = view.visible(keyspace.id()) else {
+                    unreachable!("checked above")
+                };
+                Ok(Some((&view.tables[..], runs)))
             }),
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
@@ -619,10 +803,12 @@ impl<'a> Reader<'a> {
             }),
         };
         match view {
-            Ok(Some((tables, runs))) => Scan::new(tables, runs, limit, logical, scan_tables),
-            Ok(None) => Scan::new(&[], &EMPTY, limit, logical, scan_tables),
+            Ok(Some((tables, runs))) => {
+                Scan::new(tables, runs, (limit, partition), logical, scan_tables)
+            }
+            Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
             Err(error) => {
-                let mut scan = Scan::new(&[], &EMPTY, limit, logical, scan_tables);
+                let mut scan = Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables);
                 scan.error = Some(error);
                 scan
             }
@@ -710,9 +896,6 @@ impl<'a> Reader<'a> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.pinned = None;
-        if let Some(cache) = &self.buffers.dir_cache {
-            cache.clear();
-        }
         self.pool.give(std::mem::take(&mut self.buffers));
     }
 }
@@ -731,6 +914,36 @@ impl fmt::Debug for Reader<'_> {
     }
 }
 
+/// Latest-state point lookup borrowing this thread's idle buffers in place.
+pub(super) fn get_latest(
+    shared: &handle::Shared,
+    keyspace: &Keyspace,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let (partition, _open) = shared.enter_key(key)?;
+    shared.pool.with_buffers(|buffers| {
+        let Buffers {
+            logical,
+            value,
+            dir_cache,
+            ..
+        } = buffers;
+        shared
+            .core
+            .get(
+                partition,
+                keyspace.id(),
+                keyspace.live(),
+                key,
+                dir_cache,
+                logical,
+                value,
+            )
+            .map(|found| found.map(<[u8]>::to_vec))
+            .map_err(|error| keyspace.named(error))
+    })
+}
+
 /// Refuses a keyspace of another engine than `engine`.
 fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
     if keyspace.engine_id() == engine {
@@ -745,9 +958,10 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks loaded, each a decompression for a compressed run.
+    /// Run blocks loaded, each a decompression for a compressed run. Memo and
+    /// block-cache hits do not load a block.
     pub blocks_loaded: u64,
-    /// Raw bytes in the blocks loaded, including misses.
+    /// Raw bytes in the blocks loaded, excluding memo and block-cache hits.
     pub decoded_bytes: u64,
     /// Bloom-filter probes by point reads, including probes that rule a run
     /// out. Scans and multi-gets are excluded.
@@ -757,8 +971,9 @@ pub struct ReaderCounters {
     pub filter_false_positives: u64,
     /// Bytes hashed by CRC-32 checks while decoding compressed frames.
     pub crc_bytes: u64,
-    /// Decoded-block bytes retained. Point lookups keep two blocks whatever
-    /// the number of runs; scans keep one per group of key-disjoint runs.
+    /// Owned decoded-block capacity retained, excluding shared block bytes.
+    /// Point lookups keep two blocks whatever the number of runs; scans keep
+    /// one per group of key-disjoint runs.
     pub capacity: usize,
     /// Bytes held by Zstandard decompression contexts, outside the Rust heap.
     pub context_bytes: usize,
@@ -885,7 +1100,24 @@ enum Bounds<'a> {
     Range(Bound<&'a [u8]>, Bound<&'a [u8]>),
 }
 
-impl Bounds<'_> {
+impl<'a> Bounds<'a> {
+    /// Bytes every key within the bounds starts with: the prefix, or the
+    /// longest common prefix of two range bounds, since any key ordered
+    /// between two keys sharing a prefix shares it too.
+    fn shared_prefix(&self) -> Option<&'a [u8]> {
+        match *self {
+            Bounds::Prefix(prefix) => Some(prefix),
+            Bounds::Range(
+                Bound::Included(lo) | Bound::Excluded(lo),
+                Bound::Included(hi) | Bound::Excluded(hi),
+            ) => {
+                let shared = lo.iter().zip(hi).take_while(|(a, b)| a == b).count();
+                Some(&lo[..shared])
+            }
+            Bounds::Range(..) => None,
+        }
+    }
+
     /// Copies the bounds into the reader's buffers, for the scan to borrow.
     /// An upper bound longer than any key is cut to [`MAX_KEY_LEN`] bytes,
     /// inclusive, which admits the same keys.
@@ -1015,26 +1247,28 @@ pub struct Scan<'r> {
     limit: Limit<'r>,
     /// An excluded start the runs have not passed yet.
     skip: Option<&'r [u8]>,
-    /// A failure found before the first step, returned by it.
+    /// A failure found before the first step, returned by every step.
     error: Option<Error>,
 }
 
 impl<'r> Scan<'r> {
-    /// Starts a scan of `tables`, newest first, and `runs` within `limit`.
+    /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
+    /// where every key has the partition key hashing to `partition`, if
+    /// known.
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
-        limit: Limit<'r>,
+        (limit, partition): (Limit<'r>, Option<u64>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {
         let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
         // A failed seek is repeated by the first read of the cursor.
         let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded),
-            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper)),
-            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper)),
+            End::Prefix => cursor.seek_prefix(limit.start, partition),
+            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, partition),
+            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper), partition),
+            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper), partition),
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
@@ -1063,12 +1297,12 @@ impl<'r> Scan<'r> {
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the scan touches;
     /// [`ErrorKind::KeyspaceDropped`], [`ErrorKind::UnknownKeyspace`] or
-    /// [`ErrorKind::Stopped`] as for [`Reader::get`], from the first step.
+    /// [`ErrorKind::Stopped`] as for [`Reader::get`], from every step.
     /// Discard the scan after an error.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
+        if let Some(error) = &self.error {
+            return Err(Error::new(error.kind(), error.to_string()));
         }
         Ok(self.next_record()?.map(|record| (record.key, record.value)))
     }
