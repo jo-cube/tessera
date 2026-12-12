@@ -110,6 +110,28 @@ fn the_charge_follows_what_the_cache_holds() {
 }
 
 #[test]
+fn admission_at_capacity_keeps_shed_doorkeepers_empty() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(16 << 20),
+        ..cached(1 << 20)
+    })
+    .unwrap();
+    let cache = blocks(&engine);
+    let ledger = engine.core.chunks.ledger();
+    let ceiling = ledger.writer_limits().0;
+    let _ = cache.get(1, 0);
+    assert!(cache.shed(usize::MAX) > 0);
+    // Even with room for the words, the rounded shard charge must fit.
+    for room in [0, 4096] {
+        let _pin = ledger.charge(Account::Runs, ceiling - room - ledger.used());
+        let _ = cache.get(1, 0);
+        assert_eq!(cache_charge(&engine), 0);
+    }
+    let _ = cache.get(1, 0);
+    assert!(cache_charge(&engine) > 0);
+}
+
+#[test]
 fn shedding_takes_from_both_caches_in_proportion() {
     let engine = Engine::in_memory(Options {
         record_cache_size: 1 << 20,

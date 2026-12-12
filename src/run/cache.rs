@@ -308,8 +308,14 @@ impl BlockCache {
         }
         shard.misses += 1;
         if shard.doorkeeper.is_empty() {
+            // A miss after shedding must have room for the whole ledger step.
+            let bytes = shard.doorkeeper_words * size_of::<u64>();
+            let target = (shard.charged + bytes).next_multiple_of(shard.step);
+            if !self.ledger.has_cache_room(target - shard.charge.bytes()) {
+                return Probe::Miss;
+            }
             shard.doorkeeper = vec![0; shard.doorkeeper_words].into_boxed_slice();
-            shard.charged += size_of_val::<[u64]>(&shard.doorkeeper);
+            shard.charged += bytes;
             shard.charge_in_ledger();
         }
         let word = (hash as usize) & (shard.doorkeeper.len() - 1);
