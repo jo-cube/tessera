@@ -262,8 +262,8 @@ from sorted records with bounded raw buffering.
   separator; copying a compressed block recovers its exact maximum with the
   existing merge workspace before indexing it in a new run. Non-bottom runs
   carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Under a
-  `partition_key` other than `WholeKey`, every run, bottom included, also
-  carries a partition filter: the same Bloom over the partition keys of its
+  `partition_key` other than `WholeKey`, runs at any level can also
+  carry a partition filter: the same Bloom over the partition keys of its
   records (10 bits per distinct partition key), kept only when at least 16
   records share each, so it costs at most 0.625 bits per record. Building it
   holds 8 bytes per distinct partition key; a compaction builder may hold up to
@@ -272,6 +272,10 @@ from sorted records with bounded raw buffering.
   filter is tagged with its rule (`Prefix` and `Until` by their parameter;
   `Custom` cannot be compared across opens); a recovered filter whose tag is
   not the current rule's is kept for later checkpoints but never probed.
+  Point operations resolve routing before taking an open stripe so a custom
+  rule cannot block close while holding that stripe. Direct ingestion,
+  synchronous fallback flushes and compaction during write pressure omit
+  custom filters for the same reason. Background builds can still add them.
   Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).

@@ -80,6 +80,15 @@ impl PartialEq for PartitionKey {
 impl Eq for PartitionKey {}
 
 impl PartitionKey {
+    /// Synchronous builds can hold a writer's open stripe. Omit the
+    /// optional partition filter if building it would call user code.
+    pub(super) fn writer_filter(self) -> Self {
+        match self {
+            Self::Custom(_) => Self::WholeKey,
+            rule => rule,
+        }
+    }
+
     /// The routing bytes the rule finds in `bytes`, or `None` if it finds none.
     pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
         match self {

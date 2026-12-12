@@ -96,7 +96,12 @@ impl Workspace {
         self.table_filtered(keys, None, get);
     }
 
-    fn route_keys<K: AsRef<[u8]>>(&mut self, keys: &[K], rule: PartitionKey, count: usize) {
+    pub(super) fn route_keys<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        rule: PartitionKey,
+        count: usize,
+    ) {
         self.partitions.clear();
         self.touched.clear();
         if count > 1 {
@@ -369,12 +374,12 @@ impl Workspace {
 
 impl Core {
     /// Looks up `keys` in keyspace `keyspace` from one state, leaving the
-    /// values in `multi`. Run decoding holds no state lock.
-    pub(super) fn multi_get<K: AsRef<[u8]>>(
+    /// values in `multi`. The caller resolves and routes keys before admission.
+    pub(super) fn multi_get(
         &self,
         keyspace: u32,
         live: &std::sync::atomic::AtomicBool,
-        keys: &[K],
+        keys: &[&[u8]],
         cache_slot: &mut Option<Arc<ReaderCache>>,
         multi: &mut Workspace,
     ) -> Result<()> {
@@ -392,7 +397,6 @@ impl Core {
         let taken;
         {
             let prefix = KeyPrefix::new(keyspace);
-            multi.route_keys(keys, self.partition_key, self.partitions.len());
             let filter = !multi.partitions.is_empty();
             let touched = std::mem::take(&mut multi.touched);
             let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];

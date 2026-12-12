@@ -43,6 +43,11 @@ impl<'e> FlushJob<'e> {
     /// built at once on the builder pool (see [`SLICE_BLOCKS`]). Several
     /// tables are merged as one, keeping each key's newest update.
     pub(super) fn build(self) -> BuiltFlush<'e> {
+        let rule = self.engine.partition_key;
+        self.build_with_filter(rule)
+    }
+
+    pub(super) fn build_with_filter(self, partition_key: PartitionKey) -> BuiltFlush<'e> {
         let (engine, cohort) = (self.engine, Arc::clone(self.claim.cohort()));
         let input: usize = (cohort.tables())
             .map(|table| table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD)
@@ -66,7 +71,7 @@ impl<'e> FlushJob<'e> {
             cohort,
             splits,
             target,
-            partition_key: engine.partition_key,
+            partition_key,
             chunks: engine.chunks.clone(),
             #[cfg(test)]
             hook: engine.before_flush_slice.lock().unwrap().clone(),

@@ -82,6 +82,13 @@ impl Shared {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Route before admission: a custom rule can wait for close, which
+    /// needs every stripe. Enter afterwards to observe a racing close.
+    pub(super) fn enter_key(&self, key: &[u8]) -> Result<(usize, RwLockReadGuard<'_, bool>)> {
+        let partition = self.core.partition_of(key);
+        Ok((partition, self.enter()?))
+    }
+
     /// Admits an operation while the engine is open, until the guard drops.
     pub(super) fn enter(&self) -> Result<RwLockReadGuard<'_, bool>> {
         super::shared_writes::note(super::Scope::Striped, 1);
@@ -693,10 +700,10 @@ impl Keyspace {
     }
 
     fn update(&self, key: &[u8], value: Value<'_>) -> Result<()> {
-        let _open = self.shared.enter()?;
+        let (partition, _open) = self.shared.enter_key(key)?;
         self.shared
             .core
-            .update(self.partition_of(key), self.id, &self.live, key, value)
+            .update(partition, self.id, &self.live, key, value)
             .map_err(|error| self.named(error.into()))?;
         Ok(())
     }
@@ -916,6 +923,46 @@ impl Keyspace {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+
+    #[test]
+    fn custom_routing_leaves_close_stripes_free() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Vec<(char, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn route(key: &[u8]) -> Option<usize> {
+            ENGINE.with_borrow(|engine| {
+                let engine = engine.as_ref().unwrap();
+                let free = engine.shared.open[open_stripe()].0.try_write().is_ok();
+                CALLS.with_borrow_mut(|calls| calls.push((char::from(key[0]), free)));
+            });
+            Some(1)
+        }
+
+        let engine = Engine::in_memory(Options {
+            partitions: Some(2),
+            partition_key: PartitionKey::Custom(route),
+            bulk_ingest_min: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        ENGINE.set(Some(engine.clone()));
+        let ks = engine.ks();
+        let mut reader = engine.reader();
+        ks.get(b"a").unwrap();
+        reader.get(&ks, b"b").unwrap();
+        reader.multi_get(&ks, &[b"d", b"c"]).unwrap();
+        ks.put(b"e", b"value").unwrap();
+        ks.delete(b"f").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"g", b"value");
+        engine.write(&batch).unwrap();
+        ENGINE.take();
+        let expected: Vec<_> = "abdcefg".chars().map(|key| (key, true)).collect();
+        assert_eq!(CALLS.take(), expected);
+    }
 
     #[test]
     fn closing_or_dropping_unlocks_a_shared_file_description() {

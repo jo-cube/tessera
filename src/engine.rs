@@ -1341,7 +1341,8 @@ impl Core {
         let shared = self.read_shared();
         let job = FlushJob::new(self, serial, claim, &shared, false);
         drop(shared);
-        job.build().publish();
+        job.build_with_filter(self.partition_key.writer_filter())
+            .publish();
         true
     }
 
@@ -1643,7 +1644,13 @@ impl Core {
         options: CompactionPolicy,
         workspace: &mut MergeWorkspace,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        self.compact_when(options, workspace, None)
+        self.compact_before(
+            options,
+            workspace,
+            None,
+            self.partition_key.writer_filter(),
+            || Ok(()),
+        )
     }
 
     fn quiet_tail_min(&self) -> usize {
@@ -1724,16 +1731,17 @@ impl Core {
         })
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     fn compact_when(
         &self,
         options: CompactionPolicy,
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        self.compact_before(options, workspace, quiet, || Ok(()))
+        self.compact_before(options, workspace, quiet, self.partition_key, || Ok(()))
     }
 
-    /// [`Self::compact_when`], calling `before` once a step that builds runs
+    /// Compacts, calling `before` once a step that builds runs
     /// is chosen, before it builds them. The step runs whatever `before`
     /// returns; an error it returns is reported after the step.
     fn compact_before(
@@ -1741,6 +1749,7 @@ impl Core {
         options: CompactionPolicy,
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
+        filter: PartitionKey,
         before: impl FnOnce() -> Result<(), CompactionError>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
         #[cfg(test)]
@@ -1756,7 +1765,8 @@ impl Core {
             _ => (false, false),
         };
         let report = match begun {
-            Some(Begun::Job(job)) => {
+            Some(Begun::Job(mut job)) => {
+                job.cuts.partition_key = filter;
                 let waited = before();
                 let report = job.execute(workspace)?;
                 waited?;
@@ -2406,12 +2416,13 @@ impl Core {
         &self,
         workspace: &mut MergeWorkspace,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        self.compact(
+        self.compact_when(
             CompactionPolicy {
                 max_overlap: 1,
                 ..self.policy
             },
             workspace,
+            None,
         )
     }
 }

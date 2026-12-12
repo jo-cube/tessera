@@ -595,12 +595,16 @@ impl<'a> Reader<'a> {
         } = &mut self.buffers;
         match self.source {
             Source::Latest(shared) => {
-                let _open = shared.enter()?;
-                own(shared.id, keyspace)?;
+                // Keep Stopped precedence without a second check on valid reads.
+                if let Err(error) = own(shared.id, keyspace) {
+                    let _open = shared.enter()?;
+                    return Err(error);
+                }
+                let (partition, _open) = shared.enter_key(key)?;
                 shared
                     .core
                     .get(
-                        keyspace.partition_of(key),
+                        partition,
                         keyspace.id(),
                         keyspace.live(),
                         key,
@@ -666,6 +670,11 @@ impl<'a> Reader<'a> {
                 }
                 own(shared.id, keyspace)?;
                 let resolved = ResolvedKeys::new(keys, spare_keys);
+                multi.route_keys(
+                    &resolved.keys,
+                    shared.core.partition_key,
+                    shared.core.partitions.len(),
+                );
                 let _open = shared.enter()?;
                 shared
                     .core
@@ -911,9 +920,7 @@ pub(super) fn get_latest(
     keyspace: &Keyspace,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let _open = shared.enter()?;
-    // A custom partition rule is user code: run it before borrowing buffers.
-    let partition = keyspace.partition_of(key);
+    let (partition, _open) = shared.enter_key(key)?;
     shared.pool.with_buffers(|buffers| {
         let Buffers {
             logical,

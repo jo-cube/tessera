@@ -164,7 +164,8 @@ Reopening a directory with another rule changes where new memtable writes
 land: runs hold no partitions, so nothing stored moves and every read sees the
 same data. Each run's partition filter records the rule that built it; under
 another rule, or after any reopen with `Custom`, scans do not use it until the
-run is rewritten by compaction.
+run is rewritten by compaction. With `Custom`, [synchronous builds](../ARCHITECTURE.md)
+can omit the optional filter, so scans may check more runs.
 
 ### Partition count
 

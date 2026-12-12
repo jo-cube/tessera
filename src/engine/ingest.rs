@@ -211,7 +211,7 @@ impl Core {
                     if let Ok(space) = self.read_shared().keyspace(keyspace) {
                         builder.set_context(&space.dictionaries);
                     }
-                    builder.partition_by(self.partition_key);
+                    builder.partition_by(self.partition_key.writer_filter());
                     builder
                 })
                 .add(key, 0, value)
