@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+Tessera 0.4.0 is an in-memory state store for materialized views and stream
+processing. Load sorted batches into compressed runs, serve point reads from
+RAM and checkpoint state together with the input position needed for replay.
+
+### Highlights
+
+- Checkpoints save unflushed records in incremental table files. Recovery
+  checks those records against the runs before making them visible.
+- Runs in a keyspace share trained Zstandard dictionaries. Bottom-level
+  compaction can reuse compressed frames for untouched key ranges.
+- Set `block_cache_size` to share decoded blocks across threads and snapshots
+  for point lookups. The cache is off by default.
+- Use `Stats::logical_bytes` and `KeyspaceStats::logical_bytes` alongside
+  `stored_bytes` to measure compression across runs.
+- Each memtable partition queues contending writes and applies them in groups.
+  Delete-only batches can use the memory reserve to free space under pressure.
+
+### Breaking changes
+
+Since 0.4.0-rc.1:
+
+- Replace `Engine::keyspace_with` with `Engine::keyspace`. Set
+  `Options::partition_key` before opening the engine. One rule applies to all
+  keyspaces and defaults to `WholeKey`.
+- `block_size` accepts 1 byte through 4 KiB. The raw block cap scales with
+  this target. The default `background_threads` is half the available CPUs,
+  at least one, without the four-thread ceiling.
+- Checkpoints use manifest format 3 and run format 4. Rebuild from your log
+  or export with rc.1 and load into a fresh directory before switching.
+- The minimum Rust version remains 1.89.
+
+### Known costs
+
+- Bulk loads before dictionary training can require a background rewrite.
+  Budget for extra memory and read work while compaction catches up.
+- Large group scans decode many blocks and bypass both caches.
+- Writes after the last checkpoint need replay after a restart.
+
 ## 0.4.0-rc.1 - 2026-12-01
 
 This is a release candidate for evaluation. Performance is being re-measured
