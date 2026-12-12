@@ -192,6 +192,13 @@ impl Store {
                 .checked_mul(1 << 20)
                 .expect("record cache size fits usize");
         }
+        if let Ok(mib) = std::env::var("TESSERA_BENCH_BLOCK_CACHE_MIB") {
+            options.block_cache_size = mib
+                .parse::<usize>()
+                .expect("integer block cache MiB")
+                .checked_mul(1 << 20)
+                .expect("block cache size fits usize");
+        }
         if let Ok(compression) = std::env::var("TESSERA_BENCH_COMPRESSION") {
             options.compression = match compression.as_str() {
                 "zstd" => Compression::Zstd,

@@ -261,7 +261,11 @@ Additional selectable cases:
   whole group. Reports `write_ops_s`, `scan_ops_s` and both latencies.
   `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per second.
 - `items` (alone, with one `--dataset` that only labels the rows): item to
-  location scans. `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
+  location scans. Set both `TESSERA_BENCH_ITEMS_MT` and
+  `TESSERA_BENCH_ITEMS_SETTINGS` to stop after settled reads. This runs
+  point gets, all-item scans and each size bin at one and four threads,
+  reporting decoded blocks per operation and shared cache probes on Tessera.
+  `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
   `TESSERA_BENCH_SCALE`) of 100 to 2,000 records, uniform by item, keyed
   `<item:8 hex>/<location:8 hex>` with 19-byte values. Every record is
   generated from its item and index, so no input is held in memory. The load
@@ -409,6 +413,8 @@ value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets
 `Options::compression` (`Zstd`, the default; `ZstdFastDecode`;
 `Uncompressed`) for every Tessera store; `environment.txt` records it.
+`TESSERA_BENCH_BLOCK_CACHE_MIB` sets `Options::block_cache_size` in MiB
+(default zero) for Tessera stores and Tessera replay.
 `TESSERA_BENCH_RECORD_CACHE_MIB` sets `Options::record_cache_size` in MiB
 (unset: 0, no cache); `stream_state` and `view` rows then report the
 cache's hit rate over the steady phase (`record_cache_hit_pct`) and its

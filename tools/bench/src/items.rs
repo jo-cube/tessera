@@ -142,7 +142,7 @@ pub fn run(engine: &str, out: &Out) {
     Rng(0x6974_6f72 ^ u64::from(count)).shuffle(&mut order);
     let n: usize = order.iter().map(|&i| records(i)).sum();
     let raw = n * (KEY_LEN + 19);
-    let bins: Vec<Vec<u32>> = BINS
+    let mut bins: Vec<Vec<u32>> = BINS
         .iter()
         .map(|&(_, lo, hi)| {
             (0..count)
@@ -222,63 +222,119 @@ pub fn run(engine: &str, out: &Out) {
     if std::env::var_os("TESSERA_BENCH_ITEMS_MT").is_some() {
         let mut scan_order: Vec<u32> = (0..count).collect();
         Rng(0x6974_7363 ^ u64::from(count)).shuffle(&mut scan_order);
-        for (threads, row) in [(1usize, "items_scan_1t"), (4usize, "items_scan_4t")] {
-            let barrier = std::sync::Barrier::new(threads + 1);
-            let stop = AtomicBool::new(false);
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for tid in 0..threads {
-                    let store = &store;
-                    let scan_order = &scan_order;
-                    let barrier = &barrier;
-                    let stop = &stop;
-                    handles.push(scope.spawn(move || {
-                        let mut r = store.reader();
-                        let mut h = hist();
-                        let mut idx = (tid * scan_order.len()) / threads;
-                        let (mut ops, mut bad) = (0u64, 0usize);
-                        barrier.wait();
-                        while !stop.load(Ordering::Relaxed) {
-                            let item = scan_order[idx];
-                            let pre = prefix(item);
-                            let t0 = Instant::now();
-                            let mut got = 0usize;
-                            store.scan(&pre, &mut r, |_k, v| {
-                                std::hint::black_box(v);
-                                got += 1;
-                            });
-                            rec(&mut h, t0);
-                            bad += usize::from(got != records(item));
-                            ops += 1;
-                            idx += 1;
-                            if idx == scan_order.len() {
-                                idx = 0;
-                            }
+        let settings = std::env::var_os("TESSERA_BENCH_ITEMS_SETTINGS").is_some();
+        {
+            let mut phases = Vec::new();
+            let mut rng = Rng(0x6765_7473);
+            let mut gets = Vec::new();
+            let mut keys = Vec::new();
+            if settings {
+                for _ in 0..200_000 {
+                    let item = rng.n(count as usize) as u32;
+                    gets.push(item);
+                    keys.push(key(item, rng.n(records(item))));
+                }
+                phases.push(("get", gets.as_slice()));
+            }
+            phases.push(("scan", scan_order.as_slice()));
+            if settings {
+                for ((name, _, _), items) in BINS.iter().zip(&mut bins) {
+                    if !items.is_empty() {
+                        rng.shuffle(items);
+                        phases.push((*name, items.as_slice()));
+                    }
+                }
+            }
+            let keys = &keys;
+            for (name, queries) in phases {
+                for threads in [1usize, 4] {
+                    let row = &format!("items_{name}_{threads}t");
+                    let before = store.engine().map(|e| e.stats());
+                    let barrier = std::sync::Barrier::new(threads + 1);
+                    let stop = AtomicBool::new(false);
+                    thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(threads);
+                        for tid in 0..threads {
+                            let store = &store;
+                            let barrier = &barrier;
+                            let stop = &stop;
+                            handles.push(scope.spawn(move || {
+                                let mut r = store.reader();
+                                let mut h = hist();
+                                let mut idx = (tid * queries.len()) / threads;
+                                let (mut ops, mut bad) = (0u64, 0usize);
+                                barrier.wait();
+                                while !stop.load(Ordering::Relaxed) {
+                                    let item = queries[idx];
+                                    if name == "get" {
+                                        let k = keys[idx];
+                                        let t0 = Instant::now();
+                                        bad += usize::from(!store.get(&k, &mut r, |v| v.is_some()));
+                                        rec(&mut h, t0);
+                                    } else {
+                                        let pre = prefix(item);
+                                        let t0 = Instant::now();
+                                        let mut got = 0usize;
+                                        store.scan(&pre, &mut r, |_k, v| {
+                                            std::hint::black_box(v);
+                                            got += 1;
+                                        });
+                                        rec(&mut h, t0);
+                                        bad += usize::from(got != records(item));
+                                    }
+                                    ops += 1;
+                                    idx += 1;
+                                    if idx == queries.len() {
+                                        idx = 0;
+                                    }
+                                }
+                                (ops, bad, h, r.read_counters().1)
+                            }));
                         }
-                        (ops, bad, h)
-                    }));
+                        barrier.wait();
+                        let started = Instant::now();
+                        thread::sleep(Duration::from_secs(2));
+                        stop.store(true, Ordering::Relaxed);
+                        let mut blocks = 0u64;
+                        let mut total_ops = 0u64;
+                        let mut total_bad = 0usize;
+                        let mut merged = hist();
+                        for handle in handles {
+                            let (ops, bad, h, decoded) = handle.join().unwrap();
+                            blocks += decoded;
+                            total_ops += ops;
+                            total_bad += bad;
+                            merged.add(&h).unwrap();
+                        }
+                        let elapsed = started.elapsed().as_secs_f64();
+                        assert_eq!(total_bad, 0, "items MT scan count mismatch in {row}");
+                        out.emit(row, "ops_s", format!("{:.1}", total_ops as f64 / elapsed));
+                        out.lat(row, &merged);
+                        if let Some(before) = before {
+                            let after = store.engine().unwrap().stats();
+                            out.emit(row, "blocks_per_op", blocks as f64 / total_ops as f64);
+                            out.emit(
+                                row,
+                                "cache_probes",
+                                after.block_cache_hits - before.block_cache_hits
+                                    + (after.block_cache_misses - before.block_cache_misses),
+                            );
+                        }
+                        out.emit(row, "errors", total_bad);
+                    });
                 }
-                barrier.wait();
-                let started = Instant::now();
-                thread::sleep(Duration::from_secs(2));
-                stop.store(true, Ordering::Relaxed);
-                let mut total_ops = 0u64;
-                let mut total_bad = 0usize;
-                let mut merged = hist();
-                for handle in handles {
-                    let (ops, bad, h) = handle.join().unwrap();
-                    total_ops += ops;
-                    total_bad += bad;
-                    merged.add(&h).unwrap();
-                }
-                let elapsed = started.elapsed().as_secs_f64();
-                assert_eq!(total_bad, 0, "items MT scan count mismatch in {row}");
-                out.emit(row, "ops_s", format!("{:.1}", total_ops as f64 / elapsed));
-                out.lat(row, &merged);
-                out.emit(row, "errors", total_bad);
-            });
+            }
         }
         mem.report(&store, out, "items_post_read", raw);
+        if settings {
+            if let Some(e) = store.engine() {
+                let stats = e.stats();
+                out.emit(case, "post_read_used", stats.memory_used);
+                out.emit(case, "post_read_cache", stats.block_cache_bytes);
+                out.emit(case, "stored", e.engine_stats().run_bytes);
+            }
+            return;
+        }
     }
 
     // After load and drain: latency, then counted scans per bin.

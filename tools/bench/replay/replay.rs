@@ -6,7 +6,7 @@ use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
-use tessera::diagnostics::{self, EngineDiagnostics};
+use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Options, PartitionKey};
 
 const GET_SAMPLE_CAP: usize = 100_000;
@@ -307,6 +307,14 @@ pub fn run() {
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
+    if let Ok(mib) = std::env::var("TESSERA_BENCH_BLOCK_CACHE_MIB") {
+        options.block_cache_size = mib
+            .parse::<usize>()
+            .expect("integer block cache MiB")
+            .checked_mul(1 << 20)
+            .expect("block cache size fits usize");
+    }
+
     if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
         options.background_threads = threads.parse().expect("integer builder count");
     }
@@ -629,6 +637,7 @@ fn run_scan_phase(
     threads: usize,
     label: &str,
 ) {
+    let before = engine.stats();
     let barrier = Barrier::new(threads + 1);
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -661,7 +670,7 @@ fn run_scan_phase(
                         idx = 0;
                     }
                 }
-                (ops, hist)
+                (ops, hist, reader.counters().blocks_loaded)
             }));
         }
         barrier.wait();
@@ -672,7 +681,15 @@ fn run_scan_phase(
         let elapsed = started.elapsed().as_secs_f64();
         let total_ops: u64 = out.iter().map(|r| r.0).sum();
         let mut merged = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
-        for (_, h) in &out {
+        let blocks: u64 = out.iter().map(|r| r.2).sum();
+        metric(&format!("{label}_blocks"), blocks);
+        let after = engine.stats();
+        metric(
+            &format!("{label}_probes"),
+            after.block_cache_hits - before.block_cache_hits
+                + (after.block_cache_misses - before.block_cache_misses),
+        );
+        for (_, h, _) in &out {
             merged.add(h).unwrap();
         }
         metric(&format!("{label}_ops"), total_ops);
@@ -846,6 +863,9 @@ fn footprint(
         drop(get_sample);
         drop(scan_sample);
         drop(last_prefix);
+        let stats = engine.stats();
+        metric("post_read_used", stats.memory_used);
+        metric("post_read_cache", stats.block_cache_bytes);
         metric("post_read_rss", rss().saturating_sub(base_rss));
         if let (Some(base_fp), Some(now_fp)) = (base_footprint, phys_footprint_bytes()) {
             metric("post_read_footprint", now_fp.saturating_sub(base_fp));
