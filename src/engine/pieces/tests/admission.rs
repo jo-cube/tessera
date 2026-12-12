@@ -1,6 +1,7 @@
 //! Piece output requests that cover what builders reserve, and piece
 //! admission by each piece's own workspace need.
 use super::*;
+use crate::test_support::HANG_GUARD;
 
 /// Long keys sharing a prefix: their index suffixes are short, but whole keys
 /// are long.
@@ -133,7 +134,7 @@ fn two_build_at_once(pieces: impl Fn(usize) -> bool + Send + Sync + 'static) -> 
         *count += 1;
         changed.notify_all();
         let (count, _) = changed
-            .wait_timeout_while(count, Duration::from_secs(60), |c| *c < 2)
+            .wait_timeout_while(count, HANG_GUARD, |c| *c < 2)
             .unwrap();
         assert!(*count >= 2, "a second piece must build beside this one");
     })
@@ -207,7 +208,7 @@ fn pieces_leave_room_for_a_flush_slice_within_the_bound() {
             release_pieces_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(HANG_GUARD)
                 .unwrap();
         }
     }));
@@ -229,10 +230,10 @@ fn pieces_leave_room_for_a_flush_slice_within_the_bound() {
     std::thread::scope(|scope| {
         let compact = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
         // Wait until both pieces are parked at `bound - flush_reserve`.
-        pieces_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        pieces_rx.recv_timeout(HANG_GUARD).unwrap();
         let flush = scope.spawn(|| engine.flush());
         // The flush's first slice fits immediately in the reserved room.
-        flush_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        flush_rx.recv_timeout(HANG_GUARD).unwrap();
         let mid_peak = engine.core.resources.peak_workspace.load(Ordering::Relaxed);
         assert!(
             mid_peak <= bound,
@@ -296,7 +297,7 @@ fn pieces_never_wait_for_the_share_of_a_training_attempt() {
         train_release_rx
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(HANG_GUARD)
             .unwrap();
     }));
 
@@ -304,9 +305,7 @@ fn pieces_never_wait_for_the_share_of_a_training_attempt() {
 
     std::thread::scope(|scope| {
         let trainer = scope.spawn(|| engine.core.train_dictionary().unwrap());
-        train_started_rx
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        train_started_rx.recv_timeout(HANG_GUARD).unwrap();
         // Training is parked with its workspace charged outside the bound.
         assert!(engine.engine_stats().build_workspace_bytes > 0);
         let compacted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -365,7 +364,7 @@ fn a_waiting_flush_is_admitted_before_any_further_piece() {
             release_piece0_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(HANG_GUARD)
                 .unwrap();
         } else {
             piece_events.lock().unwrap().push("piece");
@@ -383,7 +382,7 @@ fn a_waiting_flush_is_admitted_before_any_further_piece() {
     std::thread::scope(|scope| {
         let compact = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()));
         // Piece 0 (oversized) is admitted alone via the progress rule and parks.
-        piece0_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        piece0_rx.recv_timeout(HANG_GUARD).unwrap();
         let flush = scope.spawn(|| engine.flush());
         // The flush cannot overshoot the oversized piece, so it queues to wait.
         crate::test_support::wait_until(|| {

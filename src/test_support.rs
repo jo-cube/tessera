@@ -124,10 +124,16 @@ pub(crate) fn mutate(
 
 pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
+/// How long a test waits for another thread before it reports a hang. It
+/// bounds a stuck test, never the speed of the work it waits on, so it leaves
+/// room for builds, compactions and dictionary training in a debug build on a
+/// loaded machine. A test that passes never waits this long.
+pub(crate) const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Publication makes records visible before the worker drops its temporary
 /// source references. Retention assertions wait for that asynchronous cleanup.
 pub(crate) fn wait_until(mut ready: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while !ready() {
         assert!(
             std::time::Instant::now() < deadline,

@@ -1137,9 +1137,9 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     /// One partition, so every key meets the one write queue these tests watch.
     fn manual() -> Options {
@@ -1167,7 +1167,7 @@ mod tests {
             release_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_GUARD)
                 .expect("applier release");
         }));
         (entered_rx, release_tx)
@@ -1270,7 +1270,7 @@ mod tests {
                 flush_release_rx
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_GUARD)
                     .expect("flush release");
             }));
 
@@ -1292,7 +1292,7 @@ mod tests {
                         engine.write_seq(&batch).unwrap()
                     }));
                     if w == 0 {
-                        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        entered_rx.recv_timeout(HANG_GUARD).unwrap();
                     } else {
                         wait_for_queued(&engine.core, w);
                     }
@@ -1300,9 +1300,7 @@ mod tests {
 
                 release_tx.send(()).unwrap();
 
-                flush_entered_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
+                flush_entered_rx.recv_timeout(HANG_GUARD).unwrap();
                 crate::test_support::wait_until(|| {
                     engine.core.cohorts.waits.load(Ordering::SeqCst) > waits_before
                 });
@@ -1406,7 +1404,7 @@ mod tests {
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| live.put(b"k1", b"v1"));
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered_rx.recv_timeout(HANG_GUARD).unwrap();
 
             let t2 = scope.spawn(|| doomed.put(b"k2", b"v2"));
             wait_for_queued(&engine.core, 1);
@@ -1465,7 +1463,7 @@ mod tests {
                         std::thread::spawn(move || engine.ks().put_seq(key, b"group").unwrap())
                     };
                     let u1 = spawn(b"u1");
-                    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    entered_rx.recv_timeout(HANG_GUARD).unwrap();
                     let gated = spawn(b"k");
                     wait_for_queued(&engine.core, 1);
                     let u2 = spawn(b"u2");
@@ -1542,7 +1540,7 @@ mod tests {
                     Value::Bytes(payload.as_slice()),
                 )
             }));
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered_rx.recv_timeout(HANG_GUARD).unwrap();
 
             for i in 1..writers {
                 let key = format!("k{i:02}");
@@ -1681,7 +1679,7 @@ mod tests {
 
         let (r1, r2, r3) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| ks.put(b"k1", b"v1"));
-            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered_rx.recv_timeout(HANG_GUARD).unwrap();
 
             let t2 = scope.spawn(|| ks.put(b"k2", b"v2"));
             wait_for_queued(&engine.core, 1);
@@ -1711,17 +1709,13 @@ mod tests {
                 return;
             }
             apply_tx.send(()).unwrap();
-            panic_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            panic_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
             panic!("injected applier failure");
         }));
 
         let (r1, r2, r3, r4) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| ks.put(b"p1", b"v1"));
-            drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drain_rx.recv_timeout(HANG_GUARD).unwrap();
 
             let t2 = scope.spawn(|| ks.put(b"p2", b"v2"));
             wait_for_queued(&engine.core, 1);
@@ -1730,7 +1724,7 @@ mod tests {
 
             // Let t1 drain t2 and t3, then pause before applying.
             drain_tx.send(()).unwrap();
-            apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            apply_rx.recv_timeout(HANG_GUARD).unwrap();
 
             // Queue t4 after the drain: t4 is not in t1's group and must be
             // promoted when t1 unwinds.
@@ -1898,7 +1892,7 @@ mod tests {
                     panic_rx
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect("panic release");
                     panic!("model injected applier panic");
                 }));
@@ -1916,14 +1910,14 @@ mod tests {
                 let (leader_res, drained_res, successor_res) = std::thread::scope(|scope| {
                     let ks = &ks;
                     let t0 = scope.spawn(|| ks.put_seq(b"panic/0", b"v0"));
-                    drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drain_rx.recv_timeout(HANG_GUARD).unwrap();
 
                     let t1 = scope.spawn(|| ks.put_seq(b"panic/1", b"v1"));
                     wait_for_queued(&engine.core, 1);
 
                     // Let t0 drain t1, then pause before applying.
                     drain_tx.send(()).unwrap();
-                    apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    apply_rx.recv_timeout(HANG_GUARD).unwrap();
 
                     // Queue t2 behind the drained group.
                     let done_tx_c = done_tx.clone();
@@ -1936,10 +1930,10 @@ mod tests {
 
                     panic_tx.send(()).unwrap();
                     handoff_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect("handoff after panic");
                     done_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect("writer stranded without reply after panic");
                     (t0.join(), t1.join().unwrap(), t2.join().unwrap())
                 });
@@ -1993,7 +1987,7 @@ mod tests {
                                 release_ingest_rx
                                     .lock()
                                     .unwrap()
-                                    .recv_timeout(Duration::from_secs(5))
+                                    .recv_timeout(HANG_GUARD)
                                     .expect("ingest release");
                             }
                             _ => {}
@@ -2007,13 +2001,13 @@ mod tests {
                         batch.put(ks, gate_key, b"ingested");
                         engine.ingest_sorted(&batch).unwrap()
                     });
-                    gate_closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    gate_closed_rx.recv_timeout(HANG_GUARD).unwrap();
 
                     // Group a gated write and an ungated write together.
                     let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
                     let (ungated_tx, ungated_rx) = mpsc::channel();
                     let gated_handle = scope.spawn(|| ks.put_seq(gate_key, b"after_gate").unwrap());
-                    drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drain_rx.recv_timeout(HANG_GUARD).unwrap();
                     let ungated_handle = scope.spawn(move || {
                         let s = ks.put_seq(b"model/ungated", b"fast").unwrap();
                         ungated_tx.send(s).unwrap();
@@ -2025,7 +2019,7 @@ mod tests {
 
                     // Ungated write must complete BEFORE ingest publishes!
                     let ungated_seq = ungated_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect("ungated write must complete while ingest gate is closed");
                     crate::test_support::wait_until(|| {
                         engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits_before
@@ -2079,7 +2073,7 @@ mod tests {
                 apply_go_rx
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_GUARD)
                     .expect("apply release");
             }));
 
@@ -2101,7 +2095,7 @@ mod tests {
                 for (w, op) in ops.iter().enumerate() {
                     if w == first_group {
                         drain_tx.send(()).unwrap();
-                        apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        apply_rx.recv_timeout(HANG_GUARD).unwrap();
                     }
                     let (engine, ks, doomed) = (&engine, &ks, &doomed);
                     let max_acked = Arc::clone(&max_acked_seq);
@@ -2139,10 +2133,10 @@ mod tests {
                         done_tx.send(w).unwrap();
                     }));
                     if w == 0 {
-                        drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drain_rx.recv_timeout(HANG_GUARD).unwrap();
                     } else {
                         enq_rx
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(HANG_GUARD)
                             .expect("follower enqueue hook");
                     }
                 }
@@ -2157,7 +2151,7 @@ mod tests {
                 // Every writer must reply; timeout catches stranding bugs.
                 for _ in 0..writer_count {
                     done_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect("writer stranded without reply");
                 }
                 for h in handles {

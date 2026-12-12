@@ -3,10 +3,10 @@
 //! model-based oracle across K = 1, 4 and 8.
 
 use super::*;
+use crate::test_support::HANG_GUARD;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Barrier, mpsc};
-use std::time::Duration;
 
 fn custom_prefix_4(key: &[u8]) -> Option<usize> {
     (key.len() >= 4).then_some(4)
@@ -637,22 +637,10 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
         writer.join().unwrap();
 
         let expected = (Some(b"50".to_vec()), Some(b"150".to_vec()));
-        assert_eq!(
-            snap_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            mg_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            g1_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            expected.0
-        );
-        assert_eq!(
-            g2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            expected.1
-        );
+        assert_eq!(snap_rx.recv_timeout(HANG_GUARD).unwrap(), expected);
+        assert_eq!(mg_rx.recv_timeout(HANG_GUARD).unwrap(), expected);
+        assert_eq!(g1_rx.recv_timeout(HANG_GUARD).unwrap(), expected.0);
+        assert_eq!(g2_rx.recv_timeout(HANG_GUARD).unwrap(), expected.1);
         snap_t.join().unwrap();
         mg_t.join().unwrap();
         g1_t.join().unwrap();
@@ -1313,7 +1301,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
         assert!(done_rx.try_recv().is_err());
 
         resume.wait();
-        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        done_rx.recv_timeout(HANG_GUARD).unwrap();
         writer.join().unwrap();
     });
     next_id += 20;

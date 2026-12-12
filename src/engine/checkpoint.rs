@@ -314,6 +314,7 @@ mod table_tests;
 mod tests {
     use super::*;
     use crate::engine::{Engine, ErrorKind};
+    use crate::test_support::HANG_GUARD;
 
     #[test]
     fn recovery_gives_the_same_engine_at_any_thread_count() {
@@ -1300,9 +1301,7 @@ mod tests {
             });
             checkpoint_engine.checkpoint_to_with(&checkpoint_dir, Some(b"offset=1010"))
         });
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        ready_rx.recv_timeout(HANG_GUARD).unwrap();
         engine.ks().put(b"after-ceiling", b"excluded").unwrap();
         engine.flush().unwrap();
         let mut batch = super::super::WriteBatch::new();

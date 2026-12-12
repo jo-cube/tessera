@@ -3,9 +3,9 @@
 use super::*;
 use crate::block::Value;
 use crate::run::ReadWorkspace;
+use crate::test_support::HANG_GUARD;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::mpsc;
-use std::time::Duration;
 
 /// Keys per keyspace: three keyspaces of about 1 MiB of input each.
 const KEYS: u32 = 4000;
@@ -160,10 +160,7 @@ fn hold_first_slice(engine: &Engine) -> mpsc::Sender<()> {
     *engine.core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |at| {
         if at == 0 {
             started.send(()).unwrap();
-            gate.lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
+            gate.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         Box::new(())
     }));
@@ -171,7 +168,7 @@ fn hold_first_slice(engine: &Engine) -> mpsc::Sender<()> {
     let mut parts = engine.core.write_all_partitions();
     engine.core.freeze_cohort(&mut parts, false, false).unwrap();
     drop(parts);
-    building.recv_timeout(Duration::from_secs(10)).unwrap();
+    building.recv_timeout(HANG_GUARD).unwrap();
     release
 }
 

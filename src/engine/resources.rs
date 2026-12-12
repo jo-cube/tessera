@@ -646,9 +646,9 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Barrier, mpsc};
-    use std::time::Duration;
 
     fn estimates(progress: &Progress) -> (usize, usize) {
         (
@@ -1144,18 +1144,14 @@ mod tests {
                 return;
             }
             built_tx.send(()).unwrap();
-            resume_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            resume_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
         let engine = start(core, limit);
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let engine = &engine;
             scope.spawn(move || tx.send(engine.ks().put_seq(b"key", b"latest")).unwrap());
-            built_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            built_rx.recv_timeout(HANG_GUARD).unwrap();
             let stats = engine.engine_stats();
             assert_eq!(stats.last_seq, 3);
             assert!(stats.used >= limit);
@@ -1165,7 +1161,7 @@ mod tests {
             assert_formula(stats);
             // The one pressure merge consumes every overlapping version.
             resume_tx.send(()).unwrap();
-            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(4));
+            assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), Ok(4));
         });
         assert_eq!(engine.ks().get(b"key").unwrap().unwrap(), b"latest");
     }
@@ -1803,7 +1799,7 @@ mod tests {
             std::fs::remove_dir_all(directory).unwrap();
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(Duration::from_secs(15))
+        rx.recv_timeout(HANG_GUARD)
             .expect("resource-pressure operations must not deadlock");
         supervisor.join().unwrap();
     }
@@ -1949,11 +1945,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
             published_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            release_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
 
         let ks = engine.ks();
@@ -1962,7 +1954,7 @@ mod tests {
             let publisher = scope.spawn(move || {
                 engine_ref.core.begin_flush().unwrap().build().publish();
             });
-            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            published_rx.recv_timeout(HANG_GUARD).unwrap();
 
             let (done_tx, done_rx) = mpsc::channel();
             let ks_ref = &ks;
@@ -1980,8 +1972,7 @@ mod tests {
             });
             release_tx.send(()).unwrap();
             publisher.join().unwrap();
-            let res =
-                early.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            let res = early.unwrap_or_else(|| done_rx.recv_timeout(HANG_GUARD).unwrap());
             writer.join().unwrap();
             res
         });
@@ -2013,14 +2004,10 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
             started_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            release_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
         let engine = start(core, limit);
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(HANG_GUARD).unwrap();
 
         let ks = engine.ks();
         std::thread::scope(|scope| {
@@ -2032,7 +2019,7 @@ mod tests {
             });
             crate::test_support::wait_until(|| engine.core.chunks.ledger().wait_count() > 0);
             release_tx.send(()).unwrap();
-            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            done_rx.recv_timeout(HANG_GUARD).unwrap();
             writer.join().unwrap();
         });
         assert_eq!(

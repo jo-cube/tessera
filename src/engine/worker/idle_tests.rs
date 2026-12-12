@@ -6,9 +6,8 @@
 
 use super::*;
 use crate::engine::{Compression, Engine, Options, WriteBatch};
+use crate::test_support::HANG_GUARD;
 use std::sync::mpsc::{self, Receiver, Sender};
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn advance_clock(signal: &Signal, elapsed: Duration) {
     let mut progress = signal.lock();
@@ -19,7 +18,7 @@ fn advance_clock(signal: &Signal, elapsed: Duration) {
 fn wait_for(signal: &Signal, ready: impl Fn(&Progress) -> bool) {
     let (progress, _) = signal
         .changed
-        .wait_timeout_while(signal.lock(), TEST_TIMEOUT, |progress| !ready(progress))
+        .wait_timeout_while(signal.lock(), HANG_GUARD, |progress| !ready(progress))
         .unwrap();
     assert!(ready(&progress), "worker did not reach the expected state");
 }
@@ -53,7 +52,7 @@ fn pause_build(engine: &Engine) -> (Receiver<()>, Sender<()>) {
     *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
         if let Some(resume) = resume.lock().unwrap().take() {
             started.send(()).unwrap();
-            resume.recv_timeout(TEST_TIMEOUT).unwrap();
+            resume.recv_timeout(HANG_GUARD).unwrap();
         }
     }));
     (built, release)
@@ -66,7 +65,7 @@ fn pause_flush(engine: &Engine) -> (Receiver<()>, Sender<()>) {
     *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
         if let Some(resume) = resume.lock().unwrap().take() {
             started.send(()).unwrap();
-            resume.recv_timeout(TEST_TIMEOUT).unwrap();
+            resume.recv_timeout(HANG_GUARD).unwrap();
         }
     }));
     (paused, release)
@@ -163,7 +162,7 @@ fn a_write_during_settling_restarts_the_quiet_period() {
     let (built, release) = pause_build(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    built.recv_timeout(TEST_TIMEOUT).unwrap();
+    built.recv_timeout(HANG_GUARD).unwrap();
     left.put(b"key", b"overwritten").unwrap();
     release.send(()).unwrap();
     wait_for(signal, |progress| progress.passes > passes);
@@ -228,7 +227,7 @@ fn close_finishes_the_selected_idle_job_and_stops() {
     let signal = signal(&core);
     let (built, release) = pause_build(&engine);
     advance_clock(signal, QUIET_PERIOD);
-    built.recv_timeout(TEST_TIMEOUT).unwrap();
+    built.recv_timeout(HANG_GUARD).unwrap();
     thread::scope(|scope| {
         let close = scope.spawn(|| engine.close());
         wait_for(signal, |progress| progress.stop);
@@ -415,7 +414,7 @@ fn a_tail_crossing_during_a_failed_pass_still_arms_the_quiet_settle() {
     let (built, release) = pause_build(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    built.recv_timeout(TEST_TIMEOUT).unwrap();
+    built.recv_timeout(HANG_GUARD).unwrap();
 
     // Fail the next step in this pass, and cross the quiet-tail threshold
     // while the pass is still in flight.
@@ -462,7 +461,7 @@ fn close_during_a_quiet_tail_flush_stops_cleanly() {
     let signal = signal(&core);
     let (paused, release) = pause_flush(&engine);
     advance_clock(signal, QUIET_PERIOD);
-    paused.recv_timeout(TEST_TIMEOUT).unwrap();
+    paused.recv_timeout(HANG_GUARD).unwrap();
     thread::scope(|scope| {
         let close = scope.spawn(|| engine.close());
         wait_for(signal, |progress| progress.stop);
@@ -525,7 +524,7 @@ fn a_quiet_tail_flush_cuts_at_the_oldest_level_0_flush_groups_boundaries() {
     let signal = signal_for(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    paused.recv_timeout(TEST_TIMEOUT).unwrap();
+    paused.recv_timeout(HANG_GUARD).unwrap();
     // Quiet tail flush has published aligned slices before the first merge.
     assert_eq!(engine.engine_stats().active.charged, 0);
     assert!(engine.engine_stats().level0_runs >= l0_before * 2);
@@ -558,7 +557,7 @@ fn a_rotation_during_a_quiet_tail_flush_is_flushed_too() {
     let (paused, release) = pause_flush(&engine);
     let passes = signal.status().passes;
     advance_clock(signal, QUIET_PERIOD);
-    paused.recv_timeout(TEST_TIMEOUT).unwrap();
+    paused.recv_timeout(HANG_GUARD).unwrap();
 
     // Fill and rotate `active` into `frozen[1]` while `flush_quiet_tail` holds `flushing`.
     let val = vec![b'w'; 1200];
@@ -619,7 +618,7 @@ fn writers_rotate_past_a_panicked_quiet_tail_flush() {
             done_tx.send(()).unwrap();
         });
         assert!(
-            done_rx.recv_timeout(TEST_TIMEOUT).is_ok(),
+            done_rx.recv_timeout(HANG_GUARD).is_ok(),
             "writer deadlocked in rotate_all after quiet tail flush panic"
         );
     });
@@ -663,7 +662,7 @@ fn hold_training(engine: &Engine) -> (Receiver<usize>, Sender<()>) {
                 .level0_flushes
                 .load(std::sync::atomic::Ordering::Acquire);
             started.send(level0).unwrap();
-            resume.recv_timeout(TEST_TIMEOUT).unwrap();
+            resume.recv_timeout(HANG_GUARD).unwrap();
         }
     }));
     (held, release)
@@ -698,7 +697,7 @@ fn every_step_claims_dictionary_training_however_busy_level_0_is() {
         matches!(training, Attempt::Running(_)),
         "the step claims training"
     );
-    let level0 = started.recv_timeout(TEST_TIMEOUT).unwrap();
+    let level0 = started.recv_timeout(HANG_GUARD).unwrap();
     assert!(level0 >= 2, "level 0 was busy when training ran: {level0}");
     release.send(()).unwrap();
     training.join().unwrap();
@@ -724,7 +723,7 @@ fn flushes_and_compactions_go_on_while_training_runs() {
     let (started, release) = hold_training(&engine);
     ingest_json(&engine, &data, 0, 24_000);
     signal.request();
-    started.recv_timeout(TEST_TIMEOUT).unwrap();
+    started.recv_timeout(HANG_GUARD).unwrap();
 
     // The attempt holds the only builder thread. Ingest goes on, and once
     // level 0 reaches the compaction trigger the worker stops waiting for the
@@ -744,7 +743,7 @@ fn flushes_and_compactions_go_on_while_training_runs() {
                 done.send(()).unwrap();
             });
             flushed
-                .recv_timeout(TEST_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .expect("flushes go on while training runs");
         });
         wait_for(signal, |progress| progress.compactions > before);
@@ -770,7 +769,7 @@ fn a_pass_with_nothing_due_does_not_wait_for_training() {
     let (started, release) = hold_training(&engine);
     ingest_json(&engine, &data, 0, 24_000);
     signal.request();
-    started.recv_timeout(TEST_TIMEOUT).unwrap();
+    started.recv_timeout(HANG_GUARD).unwrap();
     // No step would encode with what the attempt adopts, so waiters return
     // while it is held.
     wait_pass(&engine);

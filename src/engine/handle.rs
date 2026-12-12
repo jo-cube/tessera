@@ -923,6 +923,7 @@ impl Keyspace {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
 
     #[test]
     fn custom_routing_leaves_close_stripes_free() {
@@ -998,7 +999,6 @@ mod close_tests {
         }
     }
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn multi_get_resolves_keys_before_taking_open_stripe() {
@@ -1011,7 +1011,7 @@ mod close_tests {
             fn as_ref(&self) -> &[u8] {
                 self.entered.send(()).unwrap();
                 self.closed
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_GUARD)
                     .expect("close must not deadlock on multi_get key resolution");
                 self.bytes
             }
@@ -1026,7 +1026,7 @@ mod close_tests {
         let closer_engine = engine.clone();
         let closer = std::thread::spawn(move || {
             entered_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_GUARD)
                 .expect("multi_get should invoke AsRef before taking an open stripe");
             closer_engine.close().unwrap();
             closed_tx.send(()).unwrap();

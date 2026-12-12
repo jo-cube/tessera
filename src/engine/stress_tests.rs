@@ -2,7 +2,7 @@
 //! writers, ingests, snapshots, flushes and checkpoints, and ingests with
 //! writes, rotations, flushes and snapshots forced into each of their stages.
 use super::*;
-use crate::test_support::{Rng, Scratch, campaign_seed, wait_until};
+use crate::test_support::{HANG_GUARD, Rng, Scratch, campaign_seed, wait_until};
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,7 +58,7 @@ impl Oracle {
 
     fn at(&self, ceiling: u64) -> Model {
         let mut history = self.history.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HANG_GUARD;
         while history.complete < ceiling {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
