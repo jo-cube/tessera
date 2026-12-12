@@ -490,6 +490,16 @@ fn copied_blocks_keep_the_output_partition_filter() {
 }
 
 #[test]
+fn copy_boundary_calibrates_the_first_rewritten_block() {
+    let base = bottom(32, |i| u64::from(i < 16), |_| false);
+    let on = merge(&[&base], true).unwrap();
+    let off = merge(&[&base], false).unwrap();
+    assert!(on.copied.blocks > 0);
+    assert_eq!(records(&on.runs), records(&off.runs));
+    assert!(on.runs[0].largest_block() <= 2 * off.runs[0].largest_block());
+}
+
+#[test]
 fn copying_forward_preserves_adaptive_block_target() {
     // Grouped compressible values: full multi-record blocks compress ~10x,
     // while 1-record blocks compress poorly. A short partial open block before

@@ -396,10 +396,14 @@ impl RunBuilder {
         {
             return Ok(false);
         }
-        // Drain any partial open block without calibrating or overwriting
-        // `block_target`: a short tail cut early by a copied frame compresses
-        // worse than a full block and must not shrink subsequent block targets.
-        self.emit_open_block(false);
+        // Repeated copies can interrupt every block before it reaches the
+        // initial raw cap. Calibrate and re-cut the first substantial prefix.
+        // Short tails compress poorly and must not shrink an established target.
+        if !self.calibrated && self.block.encoded_len() >= self.target {
+            self.flush_open_block(false);
+        } else {
+            self.emit_open_block(false);
+        }
         let stored = self
             .storage
             .frames_len
