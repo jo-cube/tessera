@@ -489,7 +489,11 @@ impl Core {
             } else {
                 writer_ceiling
             };
-            if used - self.shed_caches(used, ceiling) < ceiling {
+            // Cache charges can grow between the sample and eviction. A
+            // drain can return more than we sampled, so check current usage.
+            if used < ceiling
+                || self.shed_caches(used, ceiling) != 0 && ledger.totals().used() < ceiling
+            {
                 return Ok(ceiling);
             }
             let relief = match self.background.as_deref() {
@@ -697,6 +701,31 @@ mod tests {
             assert!(!parked, "relief waited for a failed flusher");
             assert!(core.cohorts.has_room());
         });
+    }
+
+    #[test]
+    fn admission_at_capacity_handles_cache_growth_after_sampling() {
+        let core = Core::new(&Options {
+            memory_limit: Some(16 << 20),
+            block_cache_size: 1 << 20,
+            background_compaction: None,
+            ..Options::default()
+        });
+        // A single rounded cache step exceeds this small writer ceiling.
+        let ledger = core.chunks.ledger();
+        let ceiling = 16 << 10;
+        ledger.configure_limits(0, 0, Some(ceiling), 0, 0);
+        let pin = Mutex::new(Some(
+            ledger.charge(Account::Runs, ceiling + 1 - ledger.used()),
+        ));
+        let cache = core.blocks.clone().unwrap();
+        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+            drop(pin.lock().unwrap().take());
+            cache.admit(1, 0, b"block");
+            assert!(cache.stats().bytes > ceiling + 1);
+        }));
+        assert_eq!(core.admit_unlocked(WriteKind::Put).unwrap(), ceiling);
+        assert!(ledger.used() < ceiling);
     }
 
     /// Workspace allowances as large as an unlimited bound saturate instead of
