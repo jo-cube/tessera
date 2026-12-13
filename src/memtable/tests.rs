@@ -1265,3 +1265,18 @@ fn prefixed_keys_behave_as_their_concatenation() {
         }
     }
 }
+
+/// A writer cannot still see a view whose credit has already been returned.
+#[test]
+fn a_snapshot_releases_its_pin_before_returning_credit() {
+    let mut table = Memtable::new(ROOMY, None);
+    table.put(b"key", 1, b"value").unwrap();
+    let mut snapshot = Arc::try_unwrap(table.snapshot()).unwrap();
+    let pin = Arc::downgrade(snapshot.table._pin.as_ref().unwrap());
+    table.put(b"key", 2, b"later").unwrap();
+    snapshot.table.credit.after_drop = Some(Box::new(move || {
+        assert_eq!(pin.strong_count(), 0, "returned credit has no live view");
+    }));
+    drop(snapshot);
+    assert_eq!(table.memory().pinned, 0);
+}

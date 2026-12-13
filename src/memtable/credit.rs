@@ -54,6 +54,8 @@ impl Family {
 pub(super) struct Credit {
     family: Arc<Mutex<Family>>,
     view: Option<usize>,
+    #[cfg(test)]
+    pub(super) after_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Credit {
@@ -69,6 +71,8 @@ impl Credit {
                 views: VecDeque::new(),
             })),
             view: None,
+            #[cfg(test)]
+            after_drop: None,
         }
     }
 
@@ -112,6 +116,8 @@ impl Credit {
         Self {
             family: Arc::clone(&self.family),
             view: Some(id),
+            #[cfg(test)]
+            after_drop: None,
         }
     }
 
@@ -143,5 +149,9 @@ impl Drop for Credit {
             }
             family.resize(family.used());
         });
+        #[cfg(test)]
+        if let Some(after_drop) = self.after_drop.take() {
+            after_drop();
+        }
     }
 }

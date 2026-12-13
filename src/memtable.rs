@@ -415,6 +415,8 @@ struct Recent {
 struct Table {
     arena: Arena,
     root: Arc<Node>,
+    /// A snapshot releases its view after its allocations, before its credit.
+    _pin: Option<Arc<()>>,
     depth: usize,
     len: usize,
     /// Charged for the entries of this tree.
@@ -446,6 +448,7 @@ impl Table {
         Self {
             arena: Arena::with_slot(pool, slot),
             root: Arc::new(Node::Leaf(Leaf { slots: Vec::new() })),
+            _pin: None,
             depth: 1,
             len: 0,
             live: 0,
@@ -666,10 +669,11 @@ impl Table {
 
     /// A tree sharing every node with this one, which this table's later
     /// writes do not change.
-    fn share(&self, credit: Credit) -> Self {
+    fn share(&self, credit: Credit, pin: Arc<()>) -> Self {
         Self {
             arena: self.arena.clone(),
             root: Arc::clone(&self.root),
+            _pin: Some(pin),
             depth: self.depth,
             len: self.len,
             live: self.live,
@@ -950,8 +954,7 @@ impl Memtable {
         });
         let credit = table.credit.view(table.detached, live);
         let snapshot = Arc::new(FrozenMemtable {
-            table: table.share(credit),
-            _pin: Some(pin),
+            table: table.share(credit, pin),
         });
         recent.latest = Arc::downgrade(&snapshot);
         snapshot
@@ -961,10 +964,7 @@ impl Memtable {
     pub fn freeze(mut self) -> FrozenMemtable {
         self.0.settle_views();
         self.0.credit.freeze();
-        FrozenMemtable {
-            table: self.0,
-            _pin: None,
-        }
+        FrozenMemtable { table: self.0 }
     }
 }
 
@@ -973,8 +973,6 @@ impl Memtable {
 #[derive(Debug)]
 pub struct FrozenMemtable {
     table: Table,
-    /// Held by a snapshot, so that its table knows when it is dropped.
-    _pin: Option<Arc<()>>,
 }
 
 impl FrozenMemtable {
