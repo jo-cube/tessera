@@ -496,7 +496,7 @@ ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`
 prefix and key) and value, each with a sequence in `(from, to]`; record count
 `u64` and a CRC-32 of everything before it.
 
-Run format 4, manifest format 4, table file format 1, dictionary file format 1
+Run format 5, manifest format 4, table file format 1, dictionary file format 1
 and CURRENT format 1 are accepted; older run and manifest formats are
 rejected. Dictionary files
 contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
