@@ -67,6 +67,7 @@ fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[u8]> {
 /// # Ok::<(), tessera::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub enum PartitionKey {
     /// The whole key (the default). Point writes and lookups spread across
     /// partitions; prefix and range scans read all partitions.
@@ -184,6 +185,7 @@ impl PartitionKey {
 /// # Ok::<(), tessera::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PrefixFilter {
     /// No prefix filter (the default).
     #[default]
