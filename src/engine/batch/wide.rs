@@ -15,8 +15,9 @@ const PARALLEL_OPS: usize = 64;
 const SPIN_BUDGET: Duration = Duration::from_micros(20);
 const SPIN_POLLS: usize = 32;
 
-const PENDING_HELP: u8 = 1;
-const PENDING_TERMINAL: u8 = 2;
+const OUTCOME_PENDING: u8 = 0;
+const OUTCOME_COMMITTED: u8 = 1;
+const OUTCOME_ABORTED: u8 = 2;
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
@@ -24,9 +25,11 @@ thread_local! {
 }
 
 #[inline]
-fn note_leader_wake() {
+fn note_leader_wakes(count: u64) {
     #[cfg(feature = "diagnostics")]
-    LEADER_WAKES.with(|w| w.set(w.get() + 1));
+    LEADER_WAKES.with(|w| w.set(w.get() + count));
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = count;
 }
 
 #[cfg(feature = "diagnostics")]
@@ -36,25 +39,22 @@ pub(in crate::engine) fn leader_wakes_this_thread() -> u64 {
 
 enum Reply {
     Lead(WriteBatch),
-    Help(Weak<Group>, u64),
-    Retry,
-    Done(Result<u64, UpdateError>),
-}
-
-enum Terminal {
-    Lead(WriteBatch),
+    Help {
+        group: Arc<Group>,
+        start: u64,
+        end: u64,
+    },
     Retry,
     Done(Result<u64, UpdateError>),
 }
 
 struct SlotState {
-    help: Option<(Weak<Group>, u64)>,
-    terminal: Option<Result<Terminal, ()>>,
+    reply: Option<Result<Reply, ()>>,
     parked: bool,
 }
 
 struct WaitSlot {
-    pending: AtomicU8,
+    ready: AtomicBool,
     state: Mutex<SlotState>,
     cv: Condvar,
 }
@@ -65,10 +65,9 @@ struct ReplySender {
 
 fn wait_pair() -> (ReplySender, Arc<WaitSlot>) {
     let slot = Arc::new(WaitSlot {
-        pending: AtomicU8::new(0),
+        ready: AtomicBool::new(false),
         state: Mutex::new(SlotState {
-            help: None,
-            terminal: None,
+            reply: None,
             parked: false,
         }),
         cv: Condvar::new(),
@@ -81,36 +80,31 @@ fn wait_pair() -> (ReplySender, Arc<WaitSlot>) {
     )
 }
 
+fn spin_until(ready: impl Fn() -> bool) {
+    if ready() {
+        return;
+    }
+    let start = Instant::now();
+    loop {
+        for _ in 0..SPIN_POLLS {
+            if ready() {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() >= SPIN_BUDGET {
+            return;
+        }
+    }
+}
+
 impl WaitSlot {
     fn recv(&self) -> Result<Reply, ()> {
-        if self.pending.load(Ordering::Acquire) == 0 {
-            let start = Instant::now();
-            'spin: loop {
-                for _ in 0..SPIN_POLLS {
-                    if self.pending.load(Ordering::Acquire) != 0 {
-                        break 'spin;
-                    }
-                    std::hint::spin_loop();
-                }
-                if start.elapsed() >= SPIN_BUDGET {
-                    break;
-                }
-            }
-        }
+        spin_until(|| self.ready.load(Ordering::Acquire));
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(terminal) = s.terminal.take() {
-                self.pending.store(0, Ordering::Release);
-                return match terminal {
-                    Ok(Terminal::Lead(b)) => Ok(Reply::Lead(b)),
-                    Ok(Terminal::Retry) => Ok(Reply::Retry),
-                    Ok(Terminal::Done(r)) => Ok(Reply::Done(r)),
-                    Err(()) => Err(()),
-                };
-            }
-            if let Some((group, start)) = s.help.take() {
-                self.pending.fetch_and(!PENDING_HELP, Ordering::Release);
-                return Ok(Reply::Help(group, start));
+            if let Some(reply) = s.reply.take() {
+                return reply;
             }
             s.parked = true;
             s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -120,24 +114,7 @@ impl WaitSlot {
 }
 
 impl ReplySender {
-    fn send_help(&self, group: Weak<Group>, start: u64) {
-        let parked = {
-            let mut s = self
-                .slot
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            s.help = Some((group, start));
-            self.slot.pending.fetch_or(PENDING_HELP, Ordering::Release);
-            std::mem::replace(&mut s.parked, false)
-        };
-        if parked {
-            note_leader_wake();
-            self.slot.cv.notify_one();
-        }
-    }
-
-    fn send_terminal(&self, reply: Terminal) -> bool {
+    fn send(&self, reply: Reply) -> bool {
         if Arc::strong_count(&self.slot) == 1 {
             return false;
         }
@@ -147,14 +124,12 @@ impl ReplySender {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            s.terminal = Some(Ok(reply));
-            self.slot
-                .pending
-                .fetch_or(PENDING_TERMINAL, Ordering::Release);
+            s.reply = Some(Ok(reply));
+            self.slot.ready.store(true, Ordering::Release);
             std::mem::replace(&mut s.parked, false)
         };
         if parked {
-            note_leader_wake();
+            note_leader_wakes(1);
             self.slot.cv.notify_one();
         }
         true
@@ -163,7 +138,7 @@ impl ReplySender {
 
 impl Drop for ReplySender {
     fn drop(&mut self) {
-        if self.slot.pending.load(Ordering::Acquire) & PENDING_TERMINAL != 0 {
+        if self.slot.ready.load(Ordering::Acquire) {
             return;
         }
         let parked = {
@@ -172,18 +147,16 @@ impl Drop for ReplySender {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if s.terminal.is_none() {
-                s.terminal = Some(Err(()));
-                self.slot
-                    .pending
-                    .fetch_or(PENDING_TERMINAL, Ordering::Release);
+            if s.reply.is_none() {
+                s.reply = Some(Err(()));
+                self.slot.ready.store(true, Ordering::Release);
                 std::mem::replace(&mut s.parked, false)
             } else {
                 false
             }
         };
         if parked {
-            note_leader_wake();
+            note_leader_wakes(1);
             self.slot.cv.notify_one();
         }
     }
@@ -219,9 +192,7 @@ impl Queue {
     pub(in crate::engine) fn stop(&self) {
         let pending = std::mem::take(&mut self.lock().waiting);
         for ticket in pending {
-            ticket
-                .reply
-                .send_terminal(Terminal::Done(Err(UpdateError::Stopped)));
+            ticket.reply.send(Reply::Done(Err(UpdateError::Stopped)));
         }
     }
 
@@ -255,7 +226,7 @@ impl Drop for Leader<'_> {
             let Some(ticket) = next else {
                 return;
             };
-            if ticket.reply.send_terminal(Terminal::Lead(ticket.batch)) {
+            if ticket.reply.send(Reply::Lead(ticket.batch)) {
                 return;
             }
         }
@@ -308,22 +279,19 @@ impl Core {
                         self,
                     );
                 }
-                loop {
-                    match slot.recv().map_err(|()| UpdateError::ApplierPanicked)? {
-                        Reply::Lead(owned) => return self.lead_wide(batch, Some(owned)),
-                        Reply::Help(group, start) => {
-                            if let Some(group) = group.upgrade() {
-                                group.help(
-                                    start,
-                                    #[cfg(test)]
-                                    self,
-                                );
-                            }
-                        }
-                        Reply::Done(result) => return result,
-                        Reply::Retry => return self.wide_alone(batch),
+                return match slot.recv().map_err(|()| UpdateError::ApplierPanicked)? {
+                    Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
+                    Reply::Help { group, start, end } => {
+                        group.help(
+                            start,
+                            #[cfg(test)]
+                            self,
+                        );
+                        group.wait_committed(end)
                     }
-                }
+                    Reply::Done(result) => result,
+                    Reply::Retry => self.wide_alone(batch),
+                };
             }
             state.busy = true;
             drop(state);
@@ -354,7 +322,7 @@ impl Core {
             Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
             Ok(None) | Err(_) => {
                 for ticket in &group.tickets {
-                    ticket.reply.send_terminal(Terminal::Retry);
+                    ticket.reply.send(Reply::Retry);
                 }
                 drop(leader);
                 self.wide_alone(batch)
@@ -620,8 +588,10 @@ impl Core {
             shared_writes::note(Scope::Global, 1);
             let start = previous + 1;
             let mut outcome = Ok(());
-            if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
+            let commit_guard = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
+                let guard = CommitGuard(group);
                 outcome = group.run(self, &mut guards, start);
+                Some(guard)
             } else {
                 for (&p, part) in parts.iter().zip(&mut guards) {
                     order.insert(p, part, start, |i| batches[i]);
@@ -633,7 +603,8 @@ impl Core {
                         }
                     }
                 }
-            }
+                None
+            };
             for (&p, guard) in parts.iter().zip(&mut guards) {
                 self.note_active_charged(guard);
                 self.chunks.ingested_in(p, order.buckets[p].payload);
@@ -641,11 +612,17 @@ impl Core {
             }
             self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
             drop(guards);
-            if let Some(group) = group {
+            #[cfg(test)]
+            if commit_guard.is_some() {
+                self.wide.notify(Event::BeforeCommit);
+            }
+            if let Some(commit_guard) = commit_guard {
+                commit_guard.commit();
+            } else if let Some(group) = group {
                 let mut last = start - 1 + group.own.len() as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
-                    t.reply.send_terminal(Terminal::Done(Ok(last)));
+                    t.reply.send(Reply::Done(Ok(last)));
                 }
             }
             if let Err(panic) = outcome {
@@ -656,12 +633,30 @@ impl Core {
     }
 }
 
+struct CommitGuard<'a>(&'a Group);
+
+impl CommitGuard<'_> {
+    fn commit(self) {
+        self.0.signal_outcome(OUTCOME_COMMITTED);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.signal_outcome(OUTCOME_ABORTED);
+    }
+}
+
 struct Group {
     own: WriteBatch,
     tickets: Vec<Ticket>,
     order: Order,
     next: AtomicUsize,
     jobs: Vec<Mutex<Option<PartState>>>,
+    outcome: AtomicU8,
+    commit_state: Mutex<(u8, usize)>,
+    commit_cv: Condvar,
 }
 
 impl Group {
@@ -681,7 +676,57 @@ impl Group {
             order,
             jobs,
             next: AtomicUsize::new(0),
+            outcome: AtomicU8::new(OUTCOME_PENDING),
+            commit_state: Mutex::new((OUTCOME_PENDING, 0)),
+            commit_cv: Condvar::new(),
         })
+    }
+
+    fn signal_outcome(&self, state: u8) {
+        if self.tickets.is_empty() {
+            return;
+        }
+        let wakes = {
+            let mut g = self
+                .commit_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.0 != OUTCOME_PENDING {
+                return;
+            }
+            g.0 = state;
+            self.outcome.store(state, Ordering::Release);
+            g.1
+        };
+        if wakes > 0 {
+            note_leader_wakes(wakes as u64);
+            self.commit_cv.notify_all();
+        }
+    }
+
+    fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
+        spin_until(|| self.outcome.load(Ordering::Acquire) != OUTCOME_PENDING);
+        let mut outcome = self.outcome.load(Ordering::Acquire);
+        if outcome == OUTCOME_PENDING {
+            let mut g = self
+                .commit_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while g.0 == OUTCOME_PENDING {
+                g.1 += 1;
+                g = self
+                    .commit_cv
+                    .wait(g)
+                    .unwrap_or_else(PoisonError::into_inner);
+                g.1 -= 1;
+            }
+            outcome = g.0;
+        }
+        if outcome == OUTCOME_COMMITTED {
+            Ok(end)
+        } else {
+            Err(UpdateError::ApplierPanicked)
+        }
     }
 
     fn batches(&self) -> Vec<&WriteBatch> {
@@ -739,9 +784,15 @@ impl Group {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             core.wide.lock().current = Some((Arc::downgrade(self), start));
+            let mut last = start - 1 + self.own.len() as u64;
             for t in &self.tickets {
+                last += t.batch.len() as u64;
                 shared_writes::note(Scope::Global, 1);
-                t.reply.send_help(Arc::downgrade(self), start);
+                t.reply.send(Reply::Help {
+                    group: Arc::clone(self),
+                    start,
+                    end: last,
+                });
             }
             #[cfg(test)]
             core.wide.notify(Event::Published);
@@ -771,6 +822,7 @@ enum Event {
     Published,
     Claimed,
     Inserted,
+    BeforeCommit,
 }
 
 #[cfg(test)]
