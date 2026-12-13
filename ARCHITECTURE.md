@@ -166,8 +166,10 @@ allowance and reader buffer registrations are shared.
   cross-keyspace `WriteBatch` commits atomically in one sequence range.
   One engine-wide [`Options::partition_key`](docs/options.md#partition_key)
   routes every keyspace's keys by hashing only the extracted slice, so matching
-  entities co-locate across keyspaces. Runs hold no partitions; only run
-  partition filters (below) depend on the rule.
+  entities co-locate across keyspaces. Runs hold no partitions and do not
+  depend on `partition_key`. Each keyspace instead stores its own optional
+  declarative [`PrefixFilter`](docs/options.md#keyspaceoptionsprefix_filter)
+  (persisted in the manifest and shared atomically with handles).
 - **Flushes and scheduling.** Flushes split at keyspace boundaries and skip
   records of dropped keyspaces; no run holds two keyspaces. Each keyspace sizes
   its own levels from its bottom. The compaction worker scores every keyspace
@@ -266,21 +268,25 @@ from sorted records with bounded raw buffering.
   final key remains the exact maximum. Recovery checks both sides of each
   separator; copying a compressed block recovers its exact maximum with the
   existing merge workspace before indexing it in a new run. Non-bottom runs
-  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). Under a
-  `partition_key` other than `WholeKey`, runs at any level can also
-  carry a partition filter: the same Bloom over the partition keys of its
-  records (10 bits per distinct partition key), kept only when at least 16
-  records share each, so it costs at most 0.625 bits per record. Building it
-  holds 8 bytes per distinct partition key; a compaction builder may hold up to
-  64 KiB of these beyond its admitted workspace. A copied block
-  is walked for its partition keys while its exact maximum is recovered. The
-  filter is tagged with its rule (`Prefix` and `Until` by their parameter;
-  `Custom` cannot be compared across opens); a recovered filter whose tag is
-  not the current rule's is kept for later checkpoints but never probed.
+  carry a blocked Bloom filter (10 bits/key, 512-bit blocks). When a keyspace
+  configures a [`PrefixFilter`](docs/options.md#keyspaceoptionsprefix_filter),
+  runs built for that keyspace also carry a prefix filter: the same blocked
+  Bloom over the distinct prefixes found in its records (10 bits per distinct
+  prefix), built unconditionally on non-bottom runs (so scattered-update level-0
+  flushes still prune beside writers) and kept on bottom runs when at least 16
+  records share each distinct prefix (at most 0.625 bits per record). Building
+  it holds 8 bytes per distinct prefix; a compaction builder reserves the
+  remaining hash workspace on bottom runs (or a quarter on non-bottom runs),
+  with a 64 KiB floor beyond admitted workspace. A copied settled block is
+  walked for its prefixes under the output run's rule while its exact maximum
+  is recovered, so a rule change never leaks an older rule's hashes. The filter
+  is tagged with the canonical `u64` encoding of its declarative rule (0 for
+  none); because rules are declarative, every build path builds them without
+  calling user code, recovery validates every persisted prefix filter against
+  the rule decoded from its own tag, and probes match only when the run's tag
+  equals the keyspace's current rule tag.
   Point operations resolve routing before taking an open stripe so a custom
-  rule cannot block close while holding that stripe. Direct ingestion,
-  synchronous fallback flushes and compaction during write pressure omit
-  custom filters for the same reason. Background builds can still add them.
+  `PartitionKey` rule cannot block close while holding that stripe.
   Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
@@ -379,11 +385,13 @@ from sorted records with bounded raw buffering.
   records it under a table-local mutex and hands the same view to every
   snapshot until its next write, which moves the recorded views to its own
   list under the exclusive lock. Scans therefore never take a writer's lock;
-  they wait only while a writer holds or awaits one. Scans merge memtable cursors with one cursor per disjoint
+  they wait only while a writer holds or awaits one. Scans merge non-empty memtable cursors (dropping empty and exhausted tables
+  so per-record merging visits only active sources) with one cursor per disjoint
   directory group, deferring unopened runs until their key range reaches the
-  merge frontier. When every key in bounds shares one partition key, a group
-  whose run at the seek target rules that key out by its partition filter
-  decodes nothing: that run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
+  merge frontier. When every key in bounds shares one prefix under the
+  keyspace's current `PrefixFilter`, a group whose run at the seek target carries
+  a matching-tag prefix filter that rules that prefix out decodes nothing: that
+  run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting
@@ -454,8 +462,8 @@ A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
 and a COW snapshot of each active table at one sequence ceiling, then writes
 files outside those locks; level 0 is unchanged. Each run is written once
-under a stable `u128` ID (exact run bytes, key and partition filter words, the
-partition rule's tag, the key filter length and a CRC-32) and reused by later
+under a stable `u128` ID (exact run bytes, key and prefix filter words, the
+prefix filter rule's tag, the key filter length and a CRC-32) and reused by later
 checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that
@@ -482,7 +490,7 @@ ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`
 prefix and key) and value, each with a sequence in `(from, to]`; record count
 `u64` and a CRC-32 of everything before it.
 
-Run format 4, manifest format 3, table file format 1, dictionary file format 1
+Run format 4, manifest format 4, table file format 1, dictionary file format 1
 and CURRENT format 1 are accepted; older run and manifest formats are
 rejected. Dictionary files
 contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a
@@ -492,14 +500,15 @@ each keyspace's active ID and every dictionary referenced by its runs.
 Manifest format (all little-endian, trailing CRC-32):
 
 ```text
-header (92 bytes)  magic "TSRCKPT\x01", version 3, flags (bit 0: metadata present);
+header (92 bytes)  magic "TSRCKPT\x01", version 4, flags (bit 0: metadata present);
                    generation, sequence ceiling, run records, next run ID,
                    previous generation (u64 each); next keyspace ID, keyspace
                    count, keyspace-table bytes, run count (u32 each); bounds
                    bytes, metadata bytes (u64 each); table-file count (u32)
 keyspace table     per keyspace, ascending ID: ID u32, level depth u32,
-                   active dictionary ID u64, dictionary count u32, name length
-                   u8, name; dictionary entries (ID u64, file length u32, CRC u32)
+                   active dictionary ID u64, prefix filter tag u64, dictionary
+                   count u32, name length u8, name; dictionary entries (ID u64,
+                   file length u32, CRC u32)
 run entries        80 bytes each: run ID u128, keyspace u32, level, flags,
                    sequence override, flush group, file length, run length,
                    CRC, two bound lengths, dictionary ID; grouped by keyspace, level, flush
@@ -596,11 +605,13 @@ or sequence order disagree as `ErrorKind::Corruption`.
 - **Frame CRCs on decode; dictionaries trusted after build/validation.**
   Per-decode dictionary CRCs add write and read CPU on bytes already validated
   like run structure.
-- **Bounded buffering and non-bottom Bloom filters.** Raw prefixes are re-cut
-  using real encoder observations; bottom-level key filters would cost the most
-  RAM where lookups usually hit. Partition filters cost bits per partition key,
-  not per key, so they cover the bottom level too, where an entity scan would
-  otherwise decode a block of the run spanning an absent entity.
+- **Bounded buffering, non-bottom key filters and per-keyspace prefix filters.**
+  Raw prefixes are re-cut using real encoder observations; bottom-level key
+  filters would cost the most RAM where lookups usually hit. Opt-in per-keyspace
+  prefix filters are decoupled from memtable routing, persisted with each
+  keyspace, and built unconditionally on upper runs and with a 16-record density
+  gate on bottom runs so absent prefix scans skip excluded runs in both settled
+  stores and scattered-update level-0 flushes.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations
   (4 flushes for the first generation while deeper levels are empty) reduces
