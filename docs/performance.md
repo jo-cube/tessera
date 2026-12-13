@@ -10,6 +10,9 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
 - **Compressed runs:** almost all settled memory is Zstandard blocks targeting
   `block_size` stored bytes (default 1 KiB), with raw length adapting up to
   64 × `block_size`. Memory tracks compressed size rather than raw size.
+  Blocks whose values all share one width of 2–64 bytes store them as byte
+  planes, which compress better, so such a block holds more records and a
+  point read in it decompresses more raw bytes.
 - **Dictionaries:** each compressible keyspace trains and shares one immutable
   Zstandard dictionary and its prepared tables across runs, retiring old
   generations once their runs and snapshots drop; see
