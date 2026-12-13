@@ -1,8 +1,9 @@
 //! Materialized view rebuilt from a log: `rows`, secondary index `by_status`,
-//! and per-customer `agg` keyspaces kept in step by atomic, partition-local
+//! and per-customer `agg` keyspaces kept in step by atomic
 //! batches, served by concurrent readers with a record cache, checkpointed and
 //! reopened.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -11,6 +12,7 @@ use tessera::{Engine, Keyspace, Options, PartitionKey, Snapshot, WriteBatch};
 const CUSTOMERS: [&str; 4] = ["ada", "grace", "katherine", "margaret"];
 const INITIAL_PER_CUSTOMER: u32 = 50;
 const EXTRA_PER_CUSTOMER: u32 = 25;
+const POLL_STEPS: usize = 8;
 
 fn row_key(customer: &str, id: u32) -> Vec<u8> {
     format!("{customer}/order/{id:06}").into_bytes()
@@ -73,14 +75,69 @@ fn open_view(engine: &Engine) -> tessera::Result<(Keyspace, Keyspace, Keyspace)>
     Ok((rows, by_status, agg))
 }
 
+fn update_customers(
+    engine: &Engine,
+    rows: &Keyspace,
+    by_status: &Keyspace,
+    agg: &Keyspace,
+    group: &[&str],
+) -> tessera::Result<()> {
+    let mut reader = engine.reader();
+    let mut batch = WriteBatch::new();
+    for start in (0..EXTRA_PER_CUSTOMER).step_by(POLL_STEPS) {
+        batch.clear();
+        let mut deltas = BTreeMap::new();
+        let end = (start + POLL_STEPS as u32).min(EXTRA_PER_CUSTOMER);
+        for step in start..end {
+            for &customer in group {
+                let (count, amount) = deltas.entry(agg_key(customer)).or_insert((0i64, 0i64));
+                // Close an older order on even steps and always open a new one.
+                if step.is_multiple_of(2) {
+                    let closed = i64::from(step % 40 + 1);
+                    batch.put(
+                        rows,
+                        &row_key(customer, step),
+                        format!("closed,{closed}").as_bytes(),
+                    );
+                    batch.delete(by_status, &status_key(customer, "open", step));
+                    batch.put(by_status, &status_key(customer, "closed", step), b"");
+                    *count -= 1;
+                    *amount -= closed;
+                }
+                let id = INITIAL_PER_CUSTOMER + step;
+                let opened = i64::from(id % 40 + 1);
+                batch.put(
+                    rows,
+                    &row_key(customer, id),
+                    format!("open,{opened}").as_bytes(),
+                );
+                batch.put(by_status, &status_key(customer, "open", id), b"");
+                *count += 1;
+                *amount += opened;
+            }
+        }
+        // One sorted read per poll. Only this writer updates these customers.
+        let keys: Vec<_> = deltas.keys().collect();
+        let bases = reader.multi_get(agg, &keys)?;
+        for ((key, (dc, da)), base) in deltas.iter().zip(&bases) {
+            let (count, amount) = parse_pair(base.expect("summary"));
+            let count = count.checked_add_signed(*dc).unwrap();
+            let amount = amount.checked_add_signed(*da).unwrap();
+            batch.put(agg, key, format!("{count},{amount}").as_bytes());
+        }
+        engine.write(&batch)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-view-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut options = Options::default();
     options.record_cache_size = 4 << 20;
-    // Every key starts with its customer (`ada/...`): routing by it keeps each
-    // single-customer batch and per-customer scan on one memtable partition.
+    // Every key starts with its customer (`ada/...`): each customer scan
+    // stays on one partition. A poll can update several partitions.
     options.partition_key = PartitionKey::Segments {
         delim: b'/',
         count: 1,
@@ -125,52 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .chunks(2)
             .map(|group| {
                 let (engine, rows, by_status, agg) = (&engine, &rows, &by_status, &agg);
-                scope.spawn(move || -> tessera::Result<()> {
-                    let mut reader = engine.reader();
-                    let mut batch = WriteBatch::new();
-                    for step in 0..EXTRA_PER_CUSTOMER {
-                        for &customer in group {
-                            let (mut count, mut amount) =
-                                parse_pair(reader.get(agg, &agg_key(customer))?.expect("summary"));
-                            batch.clear();
-                            // Close an older order if even, and always open a new one.
-                            if step.is_multiple_of(2) {
-                                let closed_id = step;
-                                let closed_amount = u64::from(closed_id % 40 + 1);
-                                batch.put(
-                                    rows,
-                                    &row_key(customer, closed_id),
-                                    format!("closed,{closed_amount}").as_bytes(),
-                                );
-                                batch.delete(by_status, &status_key(customer, "open", closed_id));
-                                batch.put(
-                                    by_status,
-                                    &status_key(customer, "closed", closed_id),
-                                    b"",
-                                );
-                                count -= 1;
-                                amount -= closed_amount;
-                            }
-                            let new_id = INITIAL_PER_CUSTOMER + step;
-                            let new_amount = u64::from(new_id % 40 + 1);
-                            batch.put(
-                                rows,
-                                &row_key(customer, new_id),
-                                format!("open,{new_amount}").as_bytes(),
-                            );
-                            batch.put(by_status, &status_key(customer, "open", new_id), b"");
-                            count += 1;
-                            amount += new_amount;
-                            batch.put(
-                                agg,
-                                &agg_key(customer),
-                                format!("{count},{amount}").as_bytes(),
-                            );
-                            engine.write(&batch)?;
-                        }
-                    }
-                    Ok(())
-                })
+                scope.spawn(move || update_customers(engine, rows, by_status, agg, group))
             })
             .collect();
 
@@ -234,11 +246,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(recovered_offset, next_offset);
     drop(scan);
     drop(reader);
-    // 50 initial + 25 new - 13 closed (even steps 0, 2, ..., 24) = 62 open orders per customer.
+    // Compute the open orders directly from the log, independent of polling.
+    let mut expected = (0u64, 0u64);
+    for id in 0..INITIAL_PER_CUSTOMER + EXTRA_PER_CUSTOMER {
+        if id < EXTRA_PER_CUSTOMER && id.is_multiple_of(2) {
+            continue;
+        }
+        expected.0 += 1;
+        expected.1 += u64::from(id % 40 + 1);
+    }
     for customer in CUSTOMERS {
-        let (count, amount) = check_customer(&snap, &rows, &by_status, &agg, customer)?;
-        assert_eq!(count, 62);
-        assert!(amount > 0);
+        assert_eq!(
+            check_customer(&snap, &rows, &by_status, &agg, customer)?,
+            expected
+        );
     }
     drop(snap);
     engine.close()?;

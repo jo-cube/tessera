@@ -28,11 +28,16 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
 2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
    use [sorted bulk ingestion](#bulk-loading-and-write-heavy-tuning),
    then call `engine.checkpoint()`.
-3. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
+3. **Fold changes by aggregate key.** Give each customer one writer so another
+   writer cannot change a summary between reading and writing it. Accumulate
+   each poll's count and amount changes in a `BTreeMap`. Read the sorted keys
+   with one `Reader::multi_get`, then write each updated summary once in the
+   same batch as the rows and index changes.
+4. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
    decompression buffers are reused. Use `engine.snapshot()` whenever a query
    must see consistent data across keyspaces (for example, scanning an index
    and looking up each row).
-4. **Tune for read-heavy views.** Enable `record_cache_size` (start at
+5. **Tune for read-heavy views.** Enable `record_cache_size` (start at
    4–16 MiB) when readers hit hot keys that writers rarely update, or
    `block_cache_size` when many threads read neighbouring rows (see
    [Caches](#caches)); consider
