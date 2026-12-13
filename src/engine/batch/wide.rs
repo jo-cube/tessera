@@ -156,10 +156,21 @@ impl Core {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.wide.notify(Event::Leading);
-        let order = Order::new(&[batch], self.partitions.len());
-        let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
-            drop(leader);
-            return self.wide_alone(batch);
+        let start = if batch.len() >= PARALLEL_OPS {
+            let group = Group::new(Some(batch.clone()), Vec::new(), self.partitions.len());
+            let batches = group.batches();
+            let Some(start) = self.apply_wide(&batches, &group.order, Some(&group), false)? else {
+                drop(leader);
+                return self.wide_alone(batch);
+            };
+            start
+        } else {
+            let order = Order::new(&[batch], self.partitions.len());
+            let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
+                drop(leader);
+                return self.wide_alone(batch);
+            };
+            start
         };
         // Retain the warm trees for a bounded number of groups. Release
         // partition locks and reply between groups so readers can proceed.
@@ -168,8 +179,8 @@ impl Core {
             if tickets.is_empty() {
                 break;
             }
-            let group = Group::new(tickets, self.partitions.len());
-            let batches: Vec<_> = group.tickets.iter().map(|t| &t.batch).collect();
+            let group = Group::new(None, tickets, self.partitions.len());
+            let batches = group.batches();
             if !matches!(
                 self.apply_wide(&batches, &group.order, Some(&group), false),
                 Ok(Some(_))
@@ -461,6 +472,9 @@ impl Core {
             drop(guards);
             if let Some(group) = group {
                 let mut last = start - 1;
+                if let Some(own) = &group.own {
+                    last += own.len() as u64;
+                }
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
                     let _ = t.reply.send(Reply::Done(Ok(last)));
@@ -475,6 +489,7 @@ impl Core {
 }
 
 struct Group {
+    own: Option<WriteBatch>,
     tickets: Vec<Ticket>,
     order: Order,
     next: AtomicUsize,
@@ -482,8 +497,8 @@ struct Group {
 }
 
 impl Group {
-    fn new(tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
-        let batches: Vec<_> = tickets.iter().map(|t| &t.batch).collect();
+    fn new(own: Option<WriteBatch>, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
+        let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
             (0..order.parts.len()).map(|_| Mutex::new(None)).collect()
@@ -491,6 +506,7 @@ impl Group {
             Vec::new()
         };
         Arc::new(Self {
+            own,
             tickets,
             order,
             jobs,
@@ -498,12 +514,26 @@ impl Group {
         })
     }
 
+    fn batches(&self) -> Vec<&WriteBatch> {
+        self.own
+            .iter()
+            .chain(self.tickets.iter().map(|t| &t.batch))
+            .collect()
+    }
+
+    fn batch(&self, index: usize) -> &WriteBatch {
+        match &self.own {
+            Some(own) if index == 0 => own,
+            Some(_) => &self.tickets[index - 1].batch,
+            None => &self.tickets[index].batch,
+        }
+    }
+
     fn insert(&self, i: usize, part: &mut PartState, start: u64) {
         let p = self.order.parts[i];
         let rows = self.order.rows(p);
         if part.last_seq < start + rows.last().unwrap().offset as u64 {
-            self.order
-                .insert(p, part, start, |j| &self.tickets[j].batch);
+            self.order.insert(p, part, start, |j| self.batch(j));
         }
     }
 
