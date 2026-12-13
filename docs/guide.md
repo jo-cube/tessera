@@ -19,17 +19,25 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
 1. **Split partitions at the entity.** Start every key with its entity
    (`ada/...`) and set
    [`Options::partition_key`](#keyspaces-and-partitioning) to
-   `PartitionKey::Until(b'/')`, so all of one entity's keys share a memtable
-   partition across keyspaces. A `WriteBatch` for one entity then locks only
-   that partition.
+   `PartitionKey::Segments { delim: b'/', count: 1 }`, so all of one entity's
+   keys share a memtable partition across keyspaces. A `WriteBatch` for one
+   entity then locks only that partition. On keyspaces served by prefix scans
+   that often miss, enable a matching
+   [`KeyspaceOptions::prefix_filter`](options.md#keyspaceoptionsprefix_filter)
+   through `Engine::keyspace_with`.
 2. **Rebuild with sorted batches, then checkpoint.** During initial replay,
    use [sorted bulk ingestion](#bulk-loading-and-write-heavy-tuning),
    then call `engine.checkpoint()`.
-3. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
+3. **Fold changes by aggregate key.** Give each customer one writer so another
+   writer cannot change a summary between reading and writing it. Accumulate
+   each poll's count and amount changes in a `BTreeMap`. Read the sorted keys
+   with one `Reader::multi_get`, then write each updated summary once in the
+   same batch as the rows and index changes.
+4. **Serve concurrent readers safely.** Keep one `Reader` per reader thread so
    decompression buffers are reused. Use `engine.snapshot()` whenever a query
    must see consistent data across keyspaces (for example, scanning an index
    and looking up each row).
-4. **Tune for read-heavy views.** Enable `record_cache_size` (start at
+5. **Tune for read-heavy views.** Enable `record_cache_size` (start at
    4–16 MiB) when readers hit hot keys that writers rarely update, or
    `block_cache_size` when many threads read neighbouring rows (see
    [Caches](#caches)); consider
@@ -39,10 +47,14 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
 ```rust,ignore
 let mut opts = Options::default();
 opts.record_cache_size = 8 << 20;
-opts.partition_key = PartitionKey::Until(b'/');
+opts.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
 let engine = Engine::open(&dir, opts)?;
 let rows = engine.keyspace("rows")?;
-let by_customer = engine.keyspace("by_customer")?;
+let by_customer = engine.keyspace_with(
+    "by_customer",
+    KeyspaceOptions::default()
+        .prefix_filter(PrefixFilter::Segments { delim: b'/', count: 2 }),
+)?;
 
 // Single-partition, cross-keyspace atomic upsert for customer "ada":
 let mut batch = WriteBatch::new();
@@ -74,21 +86,23 @@ re-applying already-checkpointed offsets. Full program:
    for offsets only when a single writer or an application barrier guarantees
    no write happens between choosing the metadata and calling
    `checkpoint_with`.)
-2. **Use one keyspace per tumbling window and drop closed ones.** Once a window
-   closes and its final scan finishes, call `engine.drop_keyspace(name)` to
-   reclaim its runs immediately (unless held by a live snapshot).
-3. **Checkpoint at each commit barrier.** A checkpoint flushes nothing: it
-   writes the records changed since the previous checkpoint beside the files
-   it already holds. Its cost follows the writes since the previous one, and
-   checkpointing often adds no flushes or compaction.
-4. **Reopen and resume.** On restart, verify expected keyspaces exist (with
-   `existing_keyspace` or `engine.keyspaces()`), read each partition's
-   recovered offset, and replay from there.
+2. **Split polls at offset boundaries.** Keep one keyspace per window. After
+   each poll, divide the smallest next offset by the window size. Every window
+   below that index is complete, even if the poll crossed several boundaries.
+   Have one consumer coordinate writes and closes.
+3. **Record results before cleanup.** In order, scan each complete window
+   starting at `first-open` (initially zero). Write its result and the next
+   `first-open` index in one batch, then drop the window keyspace. Only
+   checkpointed results survive a crash. Use the window ID to deduplicate
+   deliveries to external sinks.
+4. **Reopen and resume.** Retry drops below the recovered marker and finish
+   any pending closes before replaying from each partition's stored offset.
+   Reject writes below the marker before opening a window keyspace.
 
 ```rust,ignore
 // Keys start with their stream partition: each batch below locks one memtable partition.
 let mut opts = Options::default();
-opts.partition_key = PartitionKey::Until(b'/');
+opts.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
 let engine = Engine::open(&dir, opts)?;
 let state = engine.keyspace("state")?;
 let offsets = engine.keyspace("offsets")?;
@@ -99,8 +113,7 @@ batch.put(&state, b"p0/user-7", b"count=3");
 batch.put(&win, b"p0/user-7", b"1");
 batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
 engine.write(&batch)?;
-// Checkpoint at each commit barrier; drop old windows after scanning:
-engine.drop_keyspace("win-0")?;
+engine.checkpoint()?;
 ```
 
 ### Bulk loading and write-heavy tuning
@@ -158,13 +171,17 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   into partitions shared by all keyspaces, and
   [`Options::partition_key`](options.md#partition_key) routes every key to
   one; by default the whole key is hashed, so writes spread evenly.
-- **Group scans** can benefit from routing by group ID. Start with
-  `WholeKey`. For short prefix scans, try `Prefix(n)` for a fixed-width ID
-  or `Until(byte)` for a delimited ID. Include the delimiter in the scan
-  prefix, for example `b"ada/"` with `Until(b'/')`. This can lower latency
-  slightly for short scans. Larger group scans showed no consistent gain,
-  and point reads and writes for a busy group share one partition.
-  See [routing rules](options.md#partition_key) for scan bounds and filters.
+- **Group scans and prefix filters:** memtable routing and run prefix filters
+  are configured independently. Start with `PartitionKey::WholeKey` so writes
+  spread evenly (essential for time-ordered or monotonic keys). For short
+  entity-scoped batches and memtable scans, try `PartitionKey::Prefix(n)` for a
+  fixed-width ID or `PartitionKey::Segments { delim, count }` for delimited
+  prefixes. On keyspaces where prefix or narrow range scans often hit
+  absent prefixes, declare a
+  [`PrefixFilter`](options.md#keyspaceoptionsprefix_filter) through
+  `Engine::keyspace_with` (for example `PrefixFilter::Segments { delim: b'/', count: 2 }`
+  for `item/<id>/<location>`). Include the trailing delimiter in the scan
+  prefix (for example `b"item/42/"` with `count: 2`).
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.
@@ -254,8 +271,8 @@ Admission evaluates three states from ledger totals at grant time:
   delete reserve, relief rotates any non-empty active memtable.
 
 Caches admit a new entry only while the total charge stays at or below `W`
-with the entry added; otherwise the read returns
-its result without caching it. Cached entries therefore never take memory
+with the entry and any growth of the cache's own charge added; otherwise the
+read returns its result without caching it. Cached entries therefore never take memory
 writers need and are not among the overshoots below.
 
 Flushes and compactions share `B`. Dictionary training sizes its sample
@@ -368,7 +385,8 @@ miss.
   lock contention. At a fixed read demand, hits reduce reader CPU.
 - **Accounting:** each entry charges power-of-two allocator-rounded sizes for
   the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
-  128 bytes for map/queue slots.
+  128 bytes for map/queue slots. Each shard's filter of first misses (one 8-byte word
+  per slot) grows on demand and is charged too.
 
 #### Block cache
 
@@ -493,7 +511,7 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | Kind | Cause | Typical response |
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
-| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded | reject or fix the input |
+| `InvalidInput` | key, value, record, metadata or keyspace name over limit; invalid keyspace options; keyspace limit exceeded | reject or fix the input |
 | `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |

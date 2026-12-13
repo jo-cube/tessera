@@ -6,7 +6,7 @@
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
-use super::filter::{KeyHashes, PartitionHashes};
+use super::filter::{KeyHashes, PrefixHashes};
 use super::frame::Frame;
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
@@ -97,8 +97,8 @@ pub struct RunBuilder {
     min_seq: u64,
     max_seq: u64,
     key_hashes: KeyHashes,
-    /// The partition keys' hashes, if the run gets a partition filter.
-    partition_hashes: Option<PartitionHashes>,
+    /// The key prefixes' hashes, if the run gets a prefix filter.
+    prefix_hashes: Option<PrefixHashes>,
     output_budget: Option<Arc<OutputBudget>>,
     output_refused: bool,
     /// Per indexed block, its `(records, payload_bytes)` if all have
@@ -162,7 +162,7 @@ impl RunBuilder {
             min_seq: 0,
             max_seq: 0,
             key_hashes: KeyHashes::new(),
-            partition_hashes: None,
+            prefix_hashes: None,
             output_budget: None,
             output_refused: false,
             settled: Vec::new(),
@@ -282,8 +282,8 @@ impl RunBuilder {
         self.record_count += 1;
         self.max_seq = self.max_seq.max(seq);
         self.key_hashes.add(key);
-        if let Some(partitions) = &mut self.partition_hashes {
-            partitions.add(key);
+        if let Some(prefixes) = &mut self.prefix_hashes {
+            prefixes.add(key);
         }
         Ok(())
     }
@@ -359,20 +359,20 @@ impl RunBuilder {
             && self.compressor.dictionary.as_ref().map(|d| d.id) == frame.dictionary.map(|d| d.id)
     }
 
-    /// Builds a partition filter over the partition keys `rule` finds, as
-    /// [`PartitionHashes`] does. Set before the first record.
-    pub(crate) fn partition_by(&mut self, rule: crate::PartitionKey) {
+    /// Builds a prefix filter over the key prefixes `rule` finds, as
+    /// [`PrefixHashes`] does. Set before the first record.
+    pub(crate) fn prefix_filter(&mut self, rule: crate::PrefixFilter, bottom: bool) {
         assert!(
             !self.has_records(),
-            "partition rule fixed before the first record"
+            "prefix filter rule fixed before the first record"
         );
-        self.partition_hashes = PartitionHashes::new(rule);
+        self.prefix_hashes = PrefixHashes::new(rule, bottom);
     }
 
     /// Appends a compatible settled frame after draining the raw buffer.
     /// `first_key`, the frame's first key, is needed only if the run holds
-    /// no record yet; `partitions` are the hashes of its records' partition
-    /// keys under the rule set by [`partition_by`](Self::partition_by). A full run or a
+    /// no record yet; `prefixes` are the hashes of its records' prefixes
+    /// under the rule set by [`prefix_filter`](Self::prefix_filter). A full run or a
     /// required key filter declines copying. A frame whose
     /// stored bytes do not match its checksum is an error.
     pub(super) fn copy_frame(
@@ -382,7 +382,7 @@ impl RunBuilder {
         records: usize,
         payload_bytes: usize,
         first_key: Option<&[u8]>,
-        partitions: &[u64],
+        prefixes: &[u64],
     ) -> Result<bool, CorruptRun> {
         if self.output_refused
             || !self.copy_compatible(frame)
@@ -458,8 +458,8 @@ impl RunBuilder {
             u32::try_from(records).expect("bounded block"),
             payload_bytes,
         ));
-        if let Some(hashes) = &mut self.partition_hashes {
-            partitions.iter().for_each(|&hash| hashes.add_hash(hash));
+        if let Some(hashes) = &mut self.prefix_hashes {
+            prefixes.iter().for_each(|&hash| hashes.add_hash(hash));
         }
         self.record_count += records;
         self.min_seq = 0;
@@ -479,10 +479,10 @@ impl RunBuilder {
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
     }
-    /// Lowers the bytes partition-key hashes may hold; a run past it gets no
-    /// partition filter.
-    pub(crate) fn limit_partition_build_bytes(&mut self, bytes: usize) {
-        if let Some(hashes) = &mut self.partition_hashes {
+    /// Lowers the bytes prefix hashes may hold; a run past it gets no prefix
+    /// filter.
+    pub(crate) fn limit_prefix_build_bytes(&mut self, bytes: usize) {
+        if let Some(hashes) = &mut self.prefix_hashes {
             hashes.limit_to(bytes / size_of::<u64>());
         }
     }
@@ -579,7 +579,7 @@ impl RunBuilder {
             self.compressor.dictionary.clone(),
             (
                 self.key_hashes.finish(),
-                (self.partition_hashes).and_then(|hashes| hashes.finish(self.record_count)),
+                (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
             ),
             Seqs {
                 min: self.min_seq,
@@ -1103,29 +1103,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274793, 2423749774),
-        (105257, 435330099),
-        (116, 3242009937),
-        (33863, 2151547866),
-        (1343413, 3726286422),
-        (1643154, 2100387807),
-        (123, 4148043007),
-        (18047657, 181604816),
-        (2104692, 4046519302),
-        (507345, 2199612305),
-        (116, 3242009937),
-        (34160, 2873678629),
-        (211575, 259041191),
-        (52291, 3678444924),
-        (116, 3242009937),
-        (32001, 305705198),
-        (929783, 1420405729),
-        (507840, 691433839),
-        (116, 3242009937),
-        (33905, 3774349001),
-        (273857, 1153722377),
-        (110375, 1406582842),
-        (116, 3242009937),
-        (34119, 3659207281),
+        (274793, 1558019088),
+        (105257, 3579354285),
+        (116, 228009423),
+        (33863, 1284768580),
+        (1343413, 313564872),
+        (1643154, 2979749697),
+        (123, 999562337),
+        (18047657, 3329823054),
+        (2104692, 1033567384),
+        (507345, 1337027343),
+        (116, 228009423),
+        (34160, 1742920635),
+        (211575, 3285886777),
+        (52291, 401251810),
+        (116, 228009423),
+        (32001, 3734155376),
+        (929783, 2550377343),
+        (507840, 3852235249),
+        (116, 228009423),
+        (33905, 744357463),
+        (273857, 2288937111),
+        (110375, 2675753124),
+        (116, 228009423),
+        (34119, 380703471),
     ];
 }

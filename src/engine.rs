@@ -135,8 +135,8 @@ use crate::run::{
 };
 
 use directory::RunDirectory;
-pub use keyspaces::PartitionKey;
 use keyspaces::{Directories, KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
+pub use keyspaces::{KeyspaceOptions, PartitionKey, PrefixFilter};
 use levels::{Dest, Fit, Levels, Plan};
 
 type SharedRun = Arc<Published>;
@@ -1213,7 +1213,12 @@ impl Core {
         let id = match shared.names.get("test") {
             Some(&id) => id,
             None => shared
-                .create_keyspace("test", self.level_ratio, &self.gates.dir_version)
+                .create_keyspace(
+                    "test",
+                    self.level_ratio,
+                    PrefixFilter::None,
+                    &self.gates.dir_version,
+                )
                 .unwrap(),
         };
         (id, Arc::clone(&shared.keyspaces[&id].live))
@@ -1341,8 +1346,7 @@ impl Core {
         let shared = self.read_shared();
         let job = FlushJob::new(self, serial, claim, &shared, false);
         drop(shared);
-        job.build_with_filter(self.partition_key.writer_filter())
-            .publish();
+        job.build().publish();
         true
     }
 
@@ -1644,13 +1648,7 @@ impl Core {
         options: CompactionPolicy,
         workspace: &mut MergeWorkspace,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        self.compact_before(
-            options,
-            workspace,
-            None,
-            self.partition_key.writer_filter(),
-            || Ok(()),
-        )
+        self.compact_before(options, workspace, None, || Ok(()))
     }
 
     fn quiet_tail_min(&self) -> usize {
@@ -1738,7 +1736,7 @@ impl Core {
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
-        self.compact_before(options, workspace, quiet, self.partition_key, || Ok(()))
+        self.compact_before(options, workspace, quiet, || Ok(()))
     }
 
     /// Compacts, calling `before` once a step that builds runs
@@ -1749,7 +1747,6 @@ impl Core {
         options: CompactionPolicy,
         workspace: &mut MergeWorkspace,
         quiet: Option<WriteActivity>,
-        filter: PartitionKey,
         before: impl FnOnce() -> Result<(), CompactionError>,
     ) -> Result<Option<CompactionReport>, CompactionError> {
         #[cfg(test)]
@@ -1765,8 +1762,7 @@ impl Core {
             _ => (false, false),
         };
         let report = match begun {
-            Some(Begun::Job(mut job)) => {
-                job.cuts.partition_key = filter;
+            Some(Begun::Job(job)) => {
                 let waited = before();
                 let report = job.execute(workspace)?;
                 waited?;
@@ -1990,7 +1986,7 @@ impl Core {
         let space = state.space_mut(keyspace);
         let live = Arc::clone(&space.live);
         cuts.omit_filter = matches!(dest, Dest::Level(level) if level == space.levels.depth());
-        cuts.partition_key = self.partition_key;
+        cuts.prefix_filter = space.prefix_filter();
         cuts.dictionaries = Some(space.dictionaries.clone());
         let others = Self::others(space, &inputs);
         // Output into the bottom level erases the sequences no unselected
@@ -2252,7 +2248,7 @@ impl Core {
                     run_bytes: space.run_bytes + space.dictionary_storage(),
                     held_bytes: space.held_bytes,
                     filter_bytes: (physical.iter())
-                        .map(|run| run.run.filter_bytes() + run.run.partition_filter_bytes())
+                        .map(|run| run.run.filter_bytes() + run.run.prefix_filter_bytes())
                         .sum(),
                     index_bytes: physical.iter().map(|run| run.run.index_bytes()).sum(),
                     chunk_bytes_held: physical.iter().map(|run| run.run.chunk_capacity()).sum(),
@@ -2580,10 +2576,16 @@ mod tests {
         assert_eq!(reader.buffers.scan_tables.as_ptr().addr(), allocation);
         for _ in 0..3 {
             let mut scan = reader.prefix(&ks, b"c");
+            assert_eq!(scan.tables.len(), 1);
             assert_eq!(scan.tables.as_ptr().addr(), allocation);
             assert_eq!(scan.next().unwrap().unwrap().1, b"live");
+            assert!(scan.tables.is_empty());
             assert!(scan.next().unwrap().is_none());
         }
+        let mut empty = reader.prefix(&ks, b"z");
+        assert!(empty.tables.is_empty());
+        assert!(empty.next().unwrap().is_none());
+        drop(empty);
         drop(reader);
         drop(snapshot);
         job.build().publish();

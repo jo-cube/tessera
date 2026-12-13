@@ -1,19 +1,14 @@
-//! Stream-processing state with exact resume and tumbling windows.
-//!
-//! Each input partition's state updates, current window counter and next stream
-//! offset go into one partition-local `WriteBatch`. Checkpoints therefore hold
-//! offsets that match their state and windows exactly. Closed tumbling windows
-//! are scanned and dropped with `Engine::drop_keyspace`. After a simulated crash
-//! (closing without a checkpoint), the consumer reopens and replays exactly
-//! from its recovered offsets.
+//! A single consumer owns offsets, window counters and results. A checkpoint
+//! captures them together. External sinks would need their own deduplication.
+//! Event time would require watermarks and policies for late events and idle inputs.
 
 use std::collections::BTreeMap;
 
 use tessera::{Engine, Keyspace, Options, PartitionKey, WriteBatch};
 
 const PARTITIONS: u32 = 4;
-const LOG_LEN: u64 = 2_000;
-const POLL_SIZE: u64 = 100;
+const LOG_LEN: u64 = 2_173;
+const POLL_SIZE: u64 = 128;
 const WINDOW_SIZE: u64 = 500;
 
 /// Synthetic stream record for `(partition, offset)`.
@@ -32,95 +27,158 @@ fn window_name(window: u64) -> String {
     format!("win-{window}")
 }
 
-fn next_offset(offsets: &Keyspace, partition: u32) -> tessera::Result<u64> {
-    Ok(match offsets.get(&offset_key(partition))? {
-        Some(bytes) => u64::from_be_bytes(bytes.try_into().expect("8-byte offset")),
-        None => 0,
-    })
+fn number(space: &Keyspace, key: &[u8]) -> tessera::Result<u64> {
+    Ok(space
+        .get(key)?
+        .map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap())))
 }
 
-/// Scans a closed tumbling window and drops its keyspace to free its runs.
-fn close_window(engine: &Engine, window: u64) -> tessera::Result<u64> {
-    let name = window_name(window);
-    let Some(ks) = engine.existing_keyspace(&name)? else {
-        return Ok(0);
-    };
+const FIRST_OPEN: &[u8] = b"first-open";
+
+/// Commit each slice with its exclusive end offset, even within a single poll.
+fn poll(engine: &Engine, size: u64) -> tessera::Result<()> {
+    let state = engine.keyspace("state")?;
+    let offsets = engine.keyspace("offsets")?;
+    let first_open = number(&engine.keyspace("results")?, FIRST_OPEN)?;
+    let mut reader = engine.reader();
+    let mut batch = WriteBatch::new();
+    for p in 0..PARTITIONS {
+        let key = offset_key(p);
+        let mut start = number(&offsets, &key)?;
+        let end = start.saturating_add(size).min(LOG_LEN);
+        while start < end {
+            let window = start / WINDOW_SIZE;
+            assert!(window >= first_open, "cannot reopen a closed window");
+            let counters = engine.keyspace(&window_name(window))?;
+            let stop = end.min((window + 1) * WINDOW_SIZE);
+            let mut increments = BTreeMap::new();
+            batch.clear();
+            for offset in start..stop {
+                let (user, value) = log_record(p, offset);
+                batch.put(&state, &user, &value);
+                *increments.entry(user).or_insert(0u64) += 1;
+            }
+            for (user, delta) in increments {
+                let base = reader
+                    .get(&counters, &user)?
+                    .map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()));
+                batch.put(&counters, &user, &(base + delta).to_be_bytes());
+            }
+            batch.put(&offsets, &key, &stop.to_be_bytes());
+            engine.write(&batch)?;
+            start = stop;
+        }
+    }
+    Ok(())
+}
+
+fn total(engine: &Engine, counters: &Keyspace) -> tessera::Result<u64> {
     let snapshot = engine.snapshot();
     let mut reader = snapshot.reader();
-    let mut scan = reader.prefix(&ks, b"");
-    let mut events = 0u64;
+    let mut scan = reader.prefix(counters, b"");
+    let mut events = 0;
     while let Some((_, value)) = scan.next()? {
-        events += u64::from_be_bytes(value.try_into().expect("8-byte count"));
+        events += u64::from_be_bytes(value.try_into().unwrap());
     }
-    drop(scan);
-    drop(reader);
-    drop(snapshot);
-    assert!(engine.drop_keyspace(&name)?);
     Ok(events)
 }
 
-/// Consumes up to `polls` polls across all partitions, checkpointing every
-/// `checkpoint_every` polls and closing finished tumbling windows.
-fn consume(
-    engine: &Engine,
-    state: &Keyspace,
-    offsets: &Keyspace,
-    polls: usize,
-    checkpoint_every: usize,
-) -> tessera::Result<usize> {
-    let mut next: Vec<u64> = (0..PARTITIONS)
-        .map(|p| next_offset(offsets, p))
-        .collect::<tessera::Result<_>>()?;
-    let mut reader = engine.reader();
-    let mut batch = WriteBatch::new();
+fn minimum_offset(offsets: &Keyspace) -> tessera::Result<u64> {
+    let mut minimum = LOG_LEN;
+    for p in 0..PARTITIONS {
+        minimum = minimum.min(number(offsets, &offset_key(p))?);
+    }
+    Ok(minimum)
+}
 
-    for poll in 1..=polls {
-        if next.iter().all(|&n| n == LOG_LEN) {
-            return Ok(poll - 1);
-        }
-        // Process each stream partition in its own single-partition batch so
-        // writers could also run one thread per partition without cross-locking.
-        for (partition, offset) in (0..PARTITIONS).zip(next.iter_mut()) {
-            let end = (*offset + POLL_SIZE).min(LOG_LEN);
-            if *offset == end {
-                continue;
-            }
-            let window = *offset / WINDOW_SIZE;
-            let win_ks = engine.keyspace(&window_name(window))?;
-            let mut win_counts: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-            batch.clear();
-            for o in *offset..end {
-                let (key, value) = log_record(partition, o);
-                batch.put(state, &key, &value);
-                let count = match win_counts.get(&key) {
-                    Some(&c) => c,
-                    None => match reader.get(&win_ks, &key)? {
-                        Some(b) => u64::from_be_bytes(b.try_into().expect("8-byte count")),
-                        None => 0,
-                    },
-                };
-                win_counts.insert(key, count + 1);
-            }
-            for (key, count) in &win_counts {
-                batch.put(&win_ks, key, &count.to_be_bytes());
-            }
-            *offset = end;
-            batch.put(offsets, &offset_key(partition), &end.to_be_bytes());
-            engine.write(&batch)?;
-        }
-
-        // Once every partition finishes a window, scan and drop it.
-        let min_offset = *next.iter().min().unwrap();
-        if min_offset > 0 && min_offset.is_multiple_of(WINDOW_SIZE) && min_offset < LOG_LEN {
-            let finished = min_offset / WINDOW_SIZE - 1;
-            let events = close_window(engine, finished)?;
-            assert_eq!(events, WINDOW_SIZE * u64::from(PARTITIONS));
-        }
-        if poll.is_multiple_of(checkpoint_every) {
+/// The slowest partition decides which windows are complete.
+fn close_due(engine: &Engine, crash_before_drop: bool) -> tessera::Result<()> {
+    let offsets = engine.keyspace("offsets")?;
+    let results = engine.keyspace("results")?;
+    let minimum = minimum_offset(&offsets)?;
+    for window in number(&results, FIRST_OPEN)?..minimum / WINDOW_SIZE {
+        let name = window_name(window);
+        let counters = engine.existing_keyspace(&name)?.expect("complete window");
+        let events = total(engine, &counters)?;
+        let mut batch = WriteBatch::new();
+        batch.put(&results, name.as_bytes(), &events.to_be_bytes());
+        batch.put(&results, FIRST_OPEN, &(window + 1).to_be_bytes());
+        engine.write(&batch)?;
+        if crash_before_drop {
             engine.checkpoint()?;
+            return Ok(());
+        }
+        engine.drop_keyspace(&name)?;
+    }
+    Ok(())
+}
+
+fn resume(engine: &Engine) -> tessera::Result<()> {
+    let first_open = number(&engine.keyspace("results")?, FIRST_OPEN)?;
+    for name in engine.keyspaces() {
+        if let Some(id) = name.strip_prefix("win-")
+            && id.parse::<u64>().unwrap() < first_open
+        {
+            engine.drop_keyspace(&name)?;
         }
     }
-    Ok(polls)
+    // A checkpoint may also have caught a poll before any windows closed.
+    close_due(engine, false)
+}
+
+fn check_entries(
+    engine: &Engine,
+    name: &str,
+    mut expected: BTreeMap<Vec<u8>, Vec<u8>>,
+) -> tessera::Result<()> {
+    let space = engine.existing_keyspace(name)?.expect("missing keyspace");
+    let snapshot = engine.snapshot();
+    let mut reader = snapshot.reader();
+    let mut scan = reader.prefix(&space, b"");
+    while let Some((key, value)) = scan.next()? {
+        assert_eq!(expected.remove(key).as_deref(), Some(value));
+    }
+    assert!(expected.is_empty());
+    Ok(())
+}
+
+/// Replay one record at a time, independently of the poll boundaries.
+fn verify(engine: &Engine, end: u64) -> tessera::Result<()> {
+    let mut state = BTreeMap::new();
+    let mut results = BTreeMap::new();
+    let mut open = BTreeMap::new();
+    let mut totals = BTreeMap::new();
+    let first_open = end / WINDOW_SIZE;
+    let offsets = engine.existing_keyspace("offsets")?.unwrap();
+    for p in 0..PARTITIONS {
+        assert_eq!(number(&offsets, &offset_key(p))?, end);
+        for offset in 0..end {
+            let (key, value) = log_record(p, offset);
+            let window = offset / WINDOW_SIZE;
+            if window < first_open {
+                *totals.entry(window).or_insert(0u64) += 1;
+            } else {
+                *open.entry(key.clone()).or_insert(0u64) += 1;
+            }
+            state.insert(key, value);
+        }
+    }
+    for (window, count) in totals {
+        let name = window_name(window);
+        assert!(engine.existing_keyspace(&name)?.is_none());
+        results.insert(name.into_bytes(), count.to_be_bytes().to_vec());
+    }
+    results.insert(FIRST_OPEN.to_vec(), first_open.to_be_bytes().to_vec());
+    check_entries(engine, "results", results)?;
+    check_entries(engine, "state", state)?;
+    if !open.is_empty() {
+        let counts = open
+            .into_iter()
+            .map(|(k, n)| (k, n.to_be_bytes().to_vec()))
+            .collect();
+        check_entries(engine, &window_name(first_open), counts)?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -129,78 +187,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keys start with their stream partition (`p0/...`): route by it, so each
     // poll's batch and its window reads lock one memtable partition.
     let mut options = Options::default();
-    options.partition_key = PartitionKey::Until(b'/');
+    options.partition_key = PartitionKey::Segments {
+        delim: b'/',
+        count: 1,
+    };
 
-    // 1. Run 7 polls with a checkpoint at poll 5: window 0 closes and is
-    // checkpointed; polls 6–7 are uncommitted when the process exits.
+    // Poll up to a checkpoint barrier, then lose a large poll and two uncheckpointed closes.
     let engine = Engine::open(&dir, options)?;
-    let state = engine.keyspace("state")?;
-    let offsets = engine.keyspace("offsets")?;
-    assert_eq!(consume(&engine, &state, &offsets, 7, 5)?, 7);
+    let barrier = 640u64;
+    let large_poll = 1_128;
+    for start in (0..barrier).step_by(POLL_SIZE as usize) {
+        poll(&engine, POLL_SIZE.min(barrier - start))?;
+        close_due(&engine, false)?;
+    }
+    engine.checkpoint()?;
+    poll(&engine, large_poll)?;
+    close_due(&engine, false)?;
+    verify(&engine, barrier + large_poll)?;
     engine.close()?;
 
-    // 2. Reopen after the crash: verify keyspaces,
-    // confirm offsets rolled back to 500 and win-0 stays dropped, then resume.
+    // Replay the large poll. This time a checkpoint catches the first result
+    // and its marker before the corresponding keyspace has been dropped.
     let engine = Engine::open(&dir, options)?;
-    let names = engine.keyspaces();
-    assert!(names.contains(&"state".to_string()));
-    assert!(names.contains(&"offsets".to_string()));
-    assert!(!names.contains(&window_name(0)));
-    let state = engine.keyspace("state")?;
-    let offsets = engine.keyspace("offsets")?;
-    for p in 0..PARTITIONS {
-        assert_eq!(next_offset(&offsets, p)?, 500);
+    resume(&engine)?;
+    verify(&engine, barrier)?;
+    poll(&engine, large_poll)?;
+    close_due(&engine, true)?;
+    engine.close()?;
+
+    let engine = Engine::open(&dir, options)?;
+    assert_eq!(number(&engine.keyspace("results")?, FIRST_OPEN)?, 2);
+    assert!(engine.existing_keyspace("win-1")?.is_some());
+    resume(&engine)?;
+    verify(&engine, barrier + large_poll)?;
+    while minimum_offset(&engine.keyspace("offsets")?)? < LOG_LEN {
+        poll(&engine, POLL_SIZE)?;
+        close_due(&engine, false)?;
     }
-    let remaining = consume(&engine, &state, &offsets, usize::MAX, 5)?;
-    assert_eq!(remaining, 15);
     engine.checkpoint()?;
     engine.close()?;
 
-    // 3. Reopen and verify final state and the final open window against a
-    // clean reference pass over the whole log.
     let engine = Engine::open(&dir, options)?;
-    let state = engine.keyspace("state")?;
-    let last_win = engine
-        .existing_keyspace(&window_name(LOG_LEN / WINDOW_SIZE - 1))?
-        .expect("final window exists");
-    assert!(engine.existing_keyspace(&window_name(0))?.is_none());
-    assert!(engine.existing_keyspace(&window_name(1))?.is_none());
-    assert!(engine.existing_keyspace(&window_name(2))?.is_none());
-
-    let mut expected_state = BTreeMap::new();
-    let mut expected_last = BTreeMap::new();
-    for p in 0..PARTITIONS {
-        for o in 0..LOG_LEN {
-            let (k, v) = log_record(p, o);
-            expected_state.insert(k.clone(), v);
-            if o >= LOG_LEN - WINDOW_SIZE {
-                *expected_last.entry(k).or_insert(0u64) += 1;
-            }
-        }
-    }
-
-    let snapshot = engine.snapshot();
-    let mut reader = snapshot.reader();
-    let mut scan = reader.prefix(&state, b"");
-    let mut exp = expected_state.into_iter();
-    while let Some((k, v)) = scan.next()? {
-        let (ek, ev) = exp.next().expect("no extra state keys");
-        assert_eq!((k, v), (&ek[..], &ev[..]));
-    }
-    assert!(exp.next().is_none());
-    drop(scan);
-
-    let mut scan = reader.prefix(&last_win, b"");
-    let mut exp_win = expected_last.into_iter();
-    while let Some((k, v)) = scan.next()? {
-        let (ek, ec) = exp_win.next().expect("no extra window keys");
-        assert_eq!(k, &ek[..]);
-        assert_eq!(u64::from_be_bytes(v.try_into().unwrap()), ec);
-    }
-    assert!(exp_win.next().is_none());
-    drop(scan);
-    drop(reader);
-    drop(snapshot);
+    verify(&engine, LOG_LEN)?;
     engine.close()?;
     std::fs::remove_dir_all(&dir)?;
     println!("stream_state: resumed exactly and dropped closed windows");

@@ -38,6 +38,7 @@ pub(super) struct DictionaryEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeyspaceEntry {
     pub(super) active_dictionary: u64,
+    pub(super) prefix_filter: crate::PrefixFilter,
     pub(super) dictionaries: Vec<DictionaryEntry>,
     pub(super) id: u32,
     pub(super) name: String,
@@ -59,19 +60,19 @@ pub(super) struct RunEntry {
     pub(super) bounds: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A checkpoint's manifest, version 3. Little-endian throughout:
+/// A checkpoint's manifest, version 4. Little-endian throughout:
 ///
 /// | Offset | Field |
 /// | --- | --- |
 /// | 0 | magic `TSRCKPT\x01` |
-/// | 8 | version `u32`, 3 |
+/// | 8 | version `u32`, 4 |
 /// | 12 | flags `u32`: bit 0, application metadata present |
 /// | 16 | generation, ceiling, run records, next run ID, previous generation, `u64` each |
 /// | 56 | next keyspace ID `u32` |
 /// | 60 | keyspaces `u32`, keyspace table bytes `u32`, runs `u32` |
 /// | 72 | bounds bytes `u64`, metadata bytes `u64` |
 /// | 88 | table files `u32` |
-/// | 92 | keyspace table: per keyspace, ID `u32`, depth `u32`, active dictionary `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
+/// | 92 | keyspace table: per keyspace, ID `u32`, depth `u32`, active dictionary `u64`, prefix filter tag `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
 /// | | run entries, 80 bytes each: run ID `u128`, keyspace ID `u32`, level `u32`, flags `u32` (bit 0 sequence override, bit 1 bounds), override `u64`, flush `u64`, file length `u64`, run length `u64`, CRC-32 `u32`, bound lengths `u32` twice, dictionary ID `u64`; grouped by keyspace in table order, then by level and flush |
 /// | | table-file entries, 68 bytes each: file ID `u128`, cohort ID `u128`, from `u64`, to `u64`, records `u64`, file length `u64`, CRC-32 `u32`; in sequence order: cohorts oldest first, each cohort's files in one group of adjoining ranges |
 /// | | bounds, then the metadata, then a CRC-32 of everything before it |
@@ -90,7 +91,7 @@ pub(super) struct Manifest {
 }
 
 /// The fixed part of a keyspace table entry.
-pub(super) const KEYSPACE_ENTRY_LEN: usize = 21;
+pub(super) const KEYSPACE_ENTRY_LEN: usize = 29;
 
 /// Where the header keeps the lengths the rest of the file needs.
 pub(super) struct Lengths {
@@ -148,7 +149,7 @@ impl Lengths {
 }
 
 /// Refuses a manifest whose first bytes are not this format's: the magic
-/// number, then version 3 with known flags. Needs at least 16 bytes.
+/// number, then version 4 with known flags. Needs at least 16 bytes.
 pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
     if bytes[..8] != MANIFEST_MAGIC {
         return Err(Damage::BadMagic);
@@ -222,6 +223,7 @@ impl Manifest {
             bytes.extend_from_slice(&keyspace.id.to_le_bytes());
             bytes.extend_from_slice(&(keyspace.depth as u32).to_le_bytes());
             bytes.extend_from_slice(&keyspace.active_dictionary.to_le_bytes());
+            bytes.extend_from_slice(&keyspace.prefix_filter.tag().to_le_bytes());
             bytes.extend_from_slice(&(keyspace.dictionaries.len() as u32).to_le_bytes());
             bytes.push(keyspace.name.len() as u8);
             bytes.extend_from_slice(keyspace.name.as_bytes());
@@ -511,8 +513,12 @@ fn decode_keyspaces(
         let id = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let depth = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
         let active_dictionary = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
-        let dictionary_count = u32::from_le_bytes(fixed[16..20].try_into().unwrap()) as usize;
-        let len = usize::from(fixed[20]);
+        let prefix_tag = u64::from_le_bytes(fixed[16..24].try_into().unwrap());
+        let Some(prefix_filter) = crate::PrefixFilter::from_tag(prefix_tag) else {
+            return Err(Damage::Keyspaces);
+        };
+        let dictionary_count = u32::from_le_bytes(fixed[24..28].try_into().unwrap()) as usize;
+        let len = usize::from(fixed[28]);
         if dictionary_count > runs.saturating_add(1) {
             return Err(Damage::Order);
         }
@@ -560,6 +566,7 @@ fn decode_keyspaces(
         }
         keyspaces.push(KeyspaceEntry {
             active_dictionary,
+            prefix_filter,
             dictionaries,
             id,
             name: name.to_owned(),

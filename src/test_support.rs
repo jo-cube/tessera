@@ -46,6 +46,60 @@ pub(crate) fn edge_keys(rng: &mut Rng, count: usize, max_len: usize) -> Vec<Vec<
     keys.into_iter().collect()
 }
 
+/// Fixed-width edge lengths covering below, on and above the byte-plane bounds
+/// and varint boundaries.
+pub(crate) fn edge_value_width(rng: &mut Rng) -> usize {
+    const BOUNDS: [usize; 12] = [0, 1, 2, 3, 4, 8, 16, 32, 63, 64, 65, 127];
+    match rng.below(10) {
+        0..=5 => BOUNDS[rng.below(BOUNDS.len())],
+        6..=8 => 2 + rng.below(63),
+        _ => [128, 4095, 16_384][rng.below(3)],
+    }
+}
+
+/// A value of `len` bytes whose positions vary across both record ordinal and
+/// byte offset, so transposing or gathering the wrong plane or index cannot
+/// match accidentally.
+pub(crate) fn edge_value(rng: &mut Rng, ordinal: usize, len: usize) -> Vec<u8> {
+    let salt = rng.next();
+    if len > 128 {
+        let mut out = vec![(salt ^ ordinal as u64) as u8; len];
+        out[0] = (ordinal as u8).wrapping_mul(37);
+        out[len / 2] = ((ordinal >> 8) as u8).wrapping_add(salt as u8);
+        out[len - 1] = (ordinal as u8).wrapping_add(1);
+        return out;
+    }
+    match rng.below(3) {
+        // Structured record: low-variance high lanes, varying low lanes.
+        0 => (0..len)
+            .map(|b| {
+                if b % 4 == 0 {
+                    (ordinal as u8).wrapping_mul(37).wrapping_add(b as u8)
+                } else {
+                    (b as u8).wrapping_mul(13) ^ ((ordinal >> 8) as u8)
+                }
+            })
+            .collect(),
+        // Distinct byte per (ordinal, offset).
+        1 => (0..len)
+            .map(|b| {
+                let mix = salt.wrapping_add((ordinal as u64).wrapping_mul(251) ^ (b as u64 * 17));
+                (mix ^ (mix >> 8)) as u8
+            })
+            .collect(),
+        // Mostly constant with distinct endpoints.
+        _ => (0..len)
+            .map(|b| {
+                if b == 0 || b + 1 == len {
+                    (ordinal as u8).wrapping_add(b as u8).wrapping_add(1)
+                } else {
+                    (salt as u8).wrapping_add(b as u8)
+                }
+            })
+            .collect(),
+    }
+}
+
 /// A probe near `keys`, or the empty key if there are none: one of the
 /// keys, the empty key, a run of `0xff`, or a key cut short, extended by a
 /// zero byte or with its last byte raised. These sit at every boundary the
@@ -124,10 +178,16 @@ pub(crate) fn mutate(
 
 pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
+/// How long a test waits for another thread before it reports a hang. It
+/// bounds a stuck test, never the speed of the work it waits on, so it leaves
+/// room for builds, compactions and dictionary training in a debug build on a
+/// loaded machine. A test that passes never waits this long.
+pub(crate) const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Publication makes records visible before the worker drops its temporary
 /// source references. Retention assertions wait for that asynchronous cleanup.
 pub(crate) fn wait_until(mut ready: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while !ready() {
         assert!(
             std::time::Instant::now() < deadline,

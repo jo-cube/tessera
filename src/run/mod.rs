@@ -121,8 +121,8 @@ pub(crate) use compact::{
 pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
 #[cfg(test)]
 pub(crate) use compact::{compact_erasing, compact_with};
-pub(crate) use filter::MAX_FILTER_BYTES;
 pub(crate) use filter::hash as key_hash;
+pub(crate) use filter::{MAX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
 #[cfg(test)]
 pub(crate) use logical::latest_in;
@@ -215,7 +215,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 48;
 

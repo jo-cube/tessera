@@ -767,9 +767,9 @@ impl<'a> Reader<'a> {
         } = buffers;
         let shared = bounds.shared_prefix();
         let single_part = keyspace.scan_partition(shared);
-        // Every key in bounds has this partition key, so runs whose partition
-        // filter rules it out are skipped.
-        let partition = shared.and_then(|shared| keyspace.partition_key().hash_of(shared));
+        // Every key in bounds shares this prefix under the keyspace's filter
+        // rule, so runs carrying a matching filter that rules it out are skipped.
+        let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
@@ -804,7 +804,7 @@ impl<'a> Reader<'a> {
         };
         match view {
             Ok(Some((tables, runs))) => {
-                Scan::new(tables, runs, (limit, partition), logical, scan_tables)
+                Scan::new(tables, runs, (limit, prefix_probe), logical, scan_tables)
             }
             Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
             Err(error) => {
@@ -1218,7 +1218,7 @@ fn next_within<'a>(records: &mut Records<'a>, limit: &Limit<'_>) -> Option<Recor
     limit.admits(key).then_some(Record { key, ..record })
 }
 
-type TableCursor<'a> = (Records<'a>, Option<Record<'a>>);
+type TableCursor<'a> = (Records<'a>, Record<'a>);
 
 /// A lending scan of live keys in ascending order, each once with its
 /// latest value, from [`Reader::prefix`] or [`Reader::range`]. Each record
@@ -1253,32 +1253,35 @@ pub struct Scan<'r> {
 
 impl<'r> Scan<'r> {
     /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
-    /// where every key has the partition key hashing to `partition`, if
-    /// known.
+    /// where every key matches `prefix_probe`, if known.
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
-        (limit, partition): (Limit<'r>, Option<u64>),
+        (limit, prefix_probe): (Limit<'r>, Option<crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {
         let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
         // A failed seek is repeated by the first read of the cursor.
         let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start, partition),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, partition),
-            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper), partition),
-            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper), partition),
+            End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
+            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
+            End::Below => {
+                cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
+            }
+            End::Through => {
+                cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
+            }
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
-        cursors.extend(tables.iter().map(|table| {
+        cursors.extend(tables.iter().filter_map(|table| {
             let mut records = table.iter_from_in(limit.prefix.key(limit.start));
             let mut head = next_within(&mut records, &limit);
             if head.is_some_and(|record| Some(record.key) == skip) {
                 head = next_within(&mut records, &limit);
             }
-            (records, head)
+            head.map(|record| (records, record))
         }));
         Self {
             tables: cursors,
@@ -1323,7 +1326,7 @@ impl<'r> Scan<'r> {
             let smallest = self
                 .tables
                 .iter()
-                .filter_map(|(_, head)| head.map(|record| record.key))
+                .map(|(_, head)| head.key)
                 .chain(run_key)
                 .min();
             let Some(key) = smallest else {
@@ -1332,14 +1335,22 @@ impl<'r> Scan<'r> {
 
             self.runs_stale = run_key == Some(key);
             // The newest table holding the key decides it; every table
-            // holding it moves past it.
+            // holding it moves past it, and exhausted tables drop out.
             let mut decided = None;
-            for (records, head) in &mut self.tables {
-                if let Some(record) = head.filter(|record| record.key == key) {
-                    decided.get_or_insert(record);
-                    *head = next_within(records, &self.limit);
+            self.tables.retain_mut(|(records, head)| {
+                if head.key == key {
+                    decided.get_or_insert(*head);
+                    match next_within(records, &self.limit) {
+                        Some(next) => {
+                            *head = next;
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    true
                 }
-            }
+            });
 
             match decided {
                 Some(Record {

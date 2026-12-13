@@ -1,8 +1,7 @@
 use super::*;
-use crate::test_support::Scratch;
+use crate::test_support::{HANG_GUARD, Scratch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
 
 mod admission;
 mod boundary;
@@ -143,17 +142,13 @@ fn readers_snapshots_and_checkpoints_cross_piece_publications() {
     let resume_rx = Mutex::new(resume_rx);
     *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
         ready_tx.send(()).unwrap();
-        resume_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap();
+        resume_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
     }));
     let scratch = Scratch::new("piece-checkpoint");
     let mut pins = Vec::new();
     std::thread::scope(|scope| {
         let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
-        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        ready_rx.recv_timeout(HANG_GUARD).unwrap();
         let held = engine.snapshot();
         let guard = engine.core.read_shared();
         resume_tx.send(()).unwrap();
@@ -171,7 +166,7 @@ fn readers_snapshots_and_checkpoints_cross_piece_publications() {
         }
         assert!(scan.next().unwrap().is_none());
         drop(scan);
-        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        ready_rx.recv_timeout(HANG_GUARD).unwrap();
         let middle = engine.snapshot();
         check(&middle, &engine.ks(), ones);
         assert_eq!(before.get_seq(&0u16.to_be_bytes()).unwrap().0, 1);
@@ -219,7 +214,7 @@ fn readers_snapshots_and_checkpoints_cross_piece_publications() {
         });
         resume_tx.send(()).unwrap();
         for _ in 2..8 {
-            ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            ready_rx.recv_timeout(HANG_GUARD).unwrap();
             resume_tx.send(()).unwrap();
         }
         let report = job.join().unwrap();
@@ -1064,7 +1059,7 @@ fn pieces_within_the_bound_build_at_once_on_every_builder() {
             *count += 1;
             changed.notify_all();
             let (count, timed_out) = changed
-                .wait_timeout_while(count, Duration::from_secs(5), |c| *c < 3)
+                .wait_timeout_while(count, HANG_GUARD, |c| *c < 3)
                 .unwrap();
             assert!(
                 !timed_out.timed_out() && *count >= 3,

@@ -77,6 +77,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         next_keyspace: 1,
         keyspaces: vec![KeyspaceEntry {
             active_dictionary: 0,
+            prefix_filter: crate::PrefixFilter::None,
             dictionaries: Vec::new(),
             id: 0,
             name: "data".into(),

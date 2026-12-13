@@ -50,13 +50,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Route by customer prefix (`{customer}/...`) so per-customer batches and
-    // prefix scans touch one memtable partition and can skip unrelated runs.
+    // prefix scans touch one memtable partition, and enable a matching prefix
+    // filter on the customer index so absent-customer scans skip unrelated runs.
     let mut options = Options::default();
-    options.partition_key = PartitionKey::Until(b'/');
+    options.partition_key = PartitionKey::Segments {
+        delim: b'/',
+        count: 1,
+    };
 
     let engine = Engine::open(&dir, options)?;
     let orders = engine.keyspace("orders")?;
-    let by_customer = engine.keyspace("orders.by-customer")?;
+    let by_customer = engine.keyspace_with(
+        "orders.by-customer",
+        tessera::KeyspaceOptions::default().prefix_filter(tessera::PrefixFilter::Segments {
+            delim: b'/',
+            count: 1,
+        }),
+    )?;
     for id in 0..1000 {
         let customer = ["ada", "grace", "katherine"][id as usize % 3];
         place(&engine, &orders, &by_customer, id, customer, id % 50)?;

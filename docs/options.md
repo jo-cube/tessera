@@ -15,7 +15,7 @@ before any worker starts or file is touched; out-of-range values fail with
 | `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
 | `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
-| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Until(byte)`, `Custom(fn)` | Writes spread evenly vs scans and batches of one key group locking one partition |
+| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Segments { delim, count }`, `Custom(fn)` | Writes spread evenly vs scans and batches of one key group locking one partition |
 
 ## Field details
 
@@ -134,21 +134,24 @@ enable it.
 
 Which bytes of a key pick its memtable partition, in every keyspace. The
 engine hashes those bytes, never the keyspace, so keys sharing them land in one
-partition across keyspaces.
+partition across keyspaces. Only memtables use the rule; run prefix filters
+are set per keyspace (see [Keyspace options](#keyspace-options)).
 
 - `PartitionKey::WholeKey` (default): hash the whole key. Point writes and
   reads spread evenly; every prefix and range scan reads all partitions.
 - `PartitionKey::Prefix(n)`: hash the first `n` bytes.
-- `PartitionKey::Until(byte)`: hash the bytes before the first `byte`.
+- `PartitionKey::Segments { delim, count }`: hash the bytes before the
+  `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
+  `ErrorKind::Config`).
 - `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the first `n` bytes
   when the function returns `Some(n)`. It must be a pure function of the key,
   and if it returns `n` for a scan prefix it must return `n` for every key
   starting with that prefix.
 
-A key the rule does not fit (shorter than `n`, without `byte`, or `None` or a
-length past the key from `Custom`) is hashed whole, so it spreads like any
-other key. Such a key never starts with a prefix the rule fits, so routed scans
-still see every key.
+A key the rule does not fit (shorter than `n`, with fewer than `count`
+occurrences of `delim`, or `None` or a length past the key from `Custom`) is
+hashed whole, so it spreads like any other key. Such a key never starts with a
+prefix the rule fits, so routed scans still see every key.
 
 With a rule other than `WholeKey`, a `Reader::prefix` whose prefix contains a
 complete partition key reads one partition, and so does a `Reader::range`
@@ -156,12 +159,42 @@ whose two bounds share one; a `WriteBatch` whose keys share one locks one
 partition. For workload guidance see
 [Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
 
-Reopening a directory with another rule changes where new memtable writes
+Reopening a directory with another rule changes only where memtable writes
 land: runs hold no partitions, so nothing stored moves and every read sees the
-same data. Each run's partition filter records the rule that built it; under
-another rule, or after any reopen with `Custom`, scans do not use it until the
-run is rewritten by compaction. With `Custom`, [synchronous builds](../ARCHITECTURE.md)
-can omit the optional filter, so scans may check more runs.
+same data.
+
+### Keyspace options
+
+`Engine::keyspace_with(name, KeyspaceOptions)` configures options saved per
+keyspace in checkpoints. Plain `Engine::keyspace(name)` creates a new keyspace
+with defaults and keeps an existing keyspace's options unchanged.
+
+#### `KeyspaceOptions::prefix_filter`
+
+Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
+(default `PrefixFilter::None`, off). Separate from `Options::partition_key`.
+
+- `PrefixFilter::None` (default): build no prefix filters; zero memory or CPU
+  overhead.
+- `PrefixFilter::Prefix(n)`: index the first `n` bytes of each key.
+- `PrefixFilter::Segments { delim, count }`: index the bytes before the
+  `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
+  `ErrorKind::InvalidInput`).
+
+When enabled, non-bottom runs always build a prefix Bloom filter (10 bits per
+distinct prefix) and bottom runs keep one when at least 16 records share each
+distinct prefix (at most 0.625 bits per record on bottom runs). A
+`Reader::prefix` whose prefix contains a complete filter prefix, or a
+`Reader::range` whose two bounds share one, skips any run whose filter rules it
+out without decoding a block. Keys the rule does not fit add nothing to the
+filter.
+
+The rule is persisted in the checkpoint manifest: reopening with plain
+`Engine::keyspace` or `Engine::existing_keyspace` keeps it, and background
+compaction builds with it before any handle is taken. Passing a different rule
+to `Engine::keyspace_with` replaces it for later builds and scans; existing
+runs keep their filters (ignored under the new rule) until compaction rewrites
+them.
 
 ### Partition count
 

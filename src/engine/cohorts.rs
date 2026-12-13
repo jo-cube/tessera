@@ -397,8 +397,8 @@ impl Drop for WorkerPause<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     fn empty_cohort(q: &CohortQueue) -> u64 {
         q.freeze(Box::new([]), BTreeMap::new(), false, false).0
@@ -417,7 +417,7 @@ mod tests {
                 tx.send(q_ref.wait_for_frozen()).unwrap();
             });
             drop(claim);
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert!(rx.recv_timeout(HANG_GUARD).unwrap());
         });
         assert!(q.claim(u64::MAX, false).is_some());
     }
@@ -453,7 +453,7 @@ mod tests {
             crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
             assert!(rx.try_recv().is_err());
             drop(release);
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert!(rx.recv_timeout(HANG_GUARD).unwrap());
         });
     }
 
@@ -475,7 +475,7 @@ mod tests {
             crate::test_support::wait_until(|| q.waits.load(Ordering::SeqCst) == 1);
             assert!(rx.try_recv().is_err());
             drop(r1);
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert!(rx.recv_timeout(HANG_GUARD).unwrap());
         });
     }
 }

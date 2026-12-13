@@ -10,16 +10,35 @@
 
 use super::*;
 
+fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[u8]> {
+    if count == 0 {
+        return None;
+    }
+    let mut seen = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte == delim {
+            seen += 1;
+            if seen == count {
+                return Some(&bytes[..at]);
+            }
+        }
+    }
+    None
+}
+
 /// Which bytes of a key route it to a memtable partition: the engine-wide
 /// rule set by [`Options::partition_key`].
 ///
 /// The engine hashes the routing bytes, never the keyspace name or ID, so
 /// keys sharing them land in one partition across all keyspaces. A key the
-/// rule does not fit (shorter than [`Prefix`](Self::Prefix), without the
-/// [`Until`](Self::Until) byte, or where [`Custom`](Self::Custom) returns
-/// `None` or a length past the key) is routed by its whole key instead.
+/// rule does not fit (shorter than [`Prefix`](Self::Prefix), with fewer than
+/// `count` occurrences of `delim` in [`Segments`](Self::Segments), or where
+/// [`Custom`](Self::Custom) returns `None` or a length past the key) is routed
+/// by its whole key instead.
 ///
-/// The rule decides what one partition can serve alone:
+/// The rule governs memtable partitioning only; it does not affect persisted
+/// runs or run-level filters (see [`PrefixFilter`]). It decides what one
+/// partition can serve alone:
 ///
 /// - A [`WriteBatch`] whose keys share routing bytes locks one partition.
 /// - [`Reader::prefix`] reads one partition when its prefix contains a
@@ -32,9 +51,9 @@ use super::*;
 /// ```
 /// use tessera::{Engine, Options, PartitionKey};
 ///
-/// // Keys look like `user42/orders/17`: route by the part before `/`.
+/// // Keys look like `user42/orders/17`: route by the part before the first `/`.
 /// let mut options = Options::default();
-/// options.partition_key = PartitionKey::Until(b'/');
+/// options.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
 /// let engine = Engine::in_memory(options)?;
 /// let orders = engine.keyspace("orders")?;
 /// orders.put(b"user42/orders/17", b"open")?;
@@ -48,6 +67,7 @@ use super::*;
 /// # Ok::<(), tessera::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub enum PartitionKey {
     /// The whole key (the default). Point writes and lookups spread across
     /// partitions; prefix and range scans read all partitions.
@@ -55,8 +75,13 @@ pub enum PartitionKey {
     WholeKey,
     /// The first `n` bytes of the key.
     Prefix(usize),
-    /// The bytes before the first occurrence of this delimiter byte.
-    Until(u8),
+    /// The bytes before the `count`-th occurrence of `delim` (`count >= 1`).
+    Segments {
+        /// The delimiter byte separating segments.
+        delim: u8,
+        /// How many leading segments form the partition key (at least 1).
+        count: usize,
+    },
     /// A pure function of the key returning the length of its partition key
     /// (the engine hashes the key's first `n` bytes), or `None` if the key has
     /// none. If it returns `n` for a scan prefix, it must return `n` for every
@@ -70,7 +95,16 @@ impl PartialEq for PartitionKey {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Self::Prefix(a), Self::Prefix(b)) => a == b,
-            (Self::Until(a), Self::Until(b)) => a == b,
+            (
+                Self::Segments {
+                    delim: da,
+                    count: ca,
+                },
+                Self::Segments {
+                    delim: db,
+                    count: cb,
+                },
+            ) => da == db && ca == cb,
             (Self::WholeKey, Self::WholeKey) => true,
             (Self::Custom(a), Self::Custom(b)) => std::ptr::fn_addr_eq(a, b),
             _ => false,
@@ -80,42 +114,13 @@ impl PartialEq for PartitionKey {
 impl Eq for PartitionKey {}
 
 impl PartitionKey {
-    /// Synchronous builds can hold a writer's open stripe. Omit the
-    /// optional partition filter if building it would call user code.
-    pub(super) fn writer_filter(self) -> Self {
-        match self {
-            Self::Custom(_) => Self::WholeKey,
-            rule => rule,
-        }
-    }
-
     /// The routing bytes the rule finds in `bytes`, or `None` if it finds none.
     pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
         match self {
             Self::WholeKey => None,
             Self::Prefix(n) => bytes.get(..n),
-            Self::Until(delim) => bytes.iter().position(|&b| b == delim).map(|i| &bytes[..i]),
+            Self::Segments { delim, count } => segments_slice(bytes, delim, count),
             Self::Custom(f) => f(bytes).and_then(|n| bytes.get(..n)),
-        }
-    }
-
-    /// The hash of the partition key the rule finds in `bytes`, as a run's
-    /// partition filter holds it, or `None` if it finds none.
-    pub(crate) fn hash_of(self, bytes: &[u8]) -> Option<u64> {
-        self.slice(bytes).map(crate::run::key_hash)
-    }
-
-    /// The rule as persisted beside a run's partition filter: equal tags
-    /// find equal routing bytes in every key. 0 for a rule that cannot be
-    /// compared across opens ([`Custom`](Self::Custom)) or builds no filter
-    /// ([`WholeKey`](Self::WholeKey)).
-    pub(crate) fn tag(self) -> u64 {
-        match self {
-            Self::WholeKey | Self::Custom(_) => 0,
-            // No key is longer than `u32::MAX` bytes, so longer prefixes
-            // find nothing alike.
-            Self::Prefix(n) => 1 | (n.min(u32::MAX as usize) as u64) << 8,
-            Self::Until(delim) => 2 | u64::from(delim) << 8,
         }
     }
 
@@ -139,6 +144,146 @@ impl PartitionKey {
         prefix
             .and_then(|prefix| self.slice(prefix))
             .map(|s| (crate::run::key_hash(s) as usize) % count)
+    }
+}
+
+/// Which prefix of a key a keyspace indexes in its runs' prefix Bloom filters:
+/// the per-keyspace rule set through [`KeyspaceOptions`].
+///
+/// When enabled, runs built for that keyspace carry a blocked Bloom filter
+/// over the distinct prefixes the rule finds in their keys (always on
+/// non-bottom runs, and on bottom runs when at least 16 records share each
+/// distinct prefix). A [`Reader::prefix`] whose prefix contains a complete
+/// filter prefix, or a [`Reader::range`] whose two bounds share one, skips
+/// any run whose filter rules that prefix out without decoding a block. Keys
+/// the rule does not fit add nothing to the filter; such a key never starts
+/// with a scan prefix the rule fits.
+///
+/// The rule is saved with the keyspace in checkpoints. Reopening with
+/// [`Engine::keyspace`] or [`Engine::existing_keyspace`] keeps the saved rule,
+/// and background compaction uses it before any handle is taken. Passing a
+/// different rule to [`Engine::keyspace_with`] replaces it for later builds
+/// and scans; runs built under an earlier rule keep their filters, ignored
+/// under the new rule, until compaction rewrites them.
+///
+/// # Examples
+///
+/// ```
+/// use tessera::{Engine, KeyspaceOptions, Options, PrefixFilter};
+///
+/// // Keys look like `item/<id>/<location>`: filter by `item/<id>`.
+/// let engine = Engine::in_memory(Options::default())?;
+/// let items = engine.keyspace_with(
+///     "items",
+///     KeyspaceOptions::default()
+///         .prefix_filter(PrefixFilter::Segments { delim: b'/', count: 2 }),
+/// )?;
+/// items.put(b"item/0042/us-east", b"12")?;
+/// let mut reader = engine.reader();
+/// let mut scan = reader.prefix(&items, b"item/0042/");
+/// assert_eq!(scan.next()?.map(|(key, _)| key.to_vec()), Some(b"item/0042/us-east".to_vec()));
+/// # Ok::<(), tessera::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PrefixFilter {
+    /// No prefix filter (the default).
+    #[default]
+    None,
+    /// The first `n` bytes of the key.
+    Prefix(usize),
+    /// The bytes before the `count`-th occurrence of `delim` (`count >= 1`).
+    Segments {
+        /// The delimiter byte separating segments.
+        delim: u8,
+        /// How many leading segments form the prefix (at least 1).
+        count: usize,
+    },
+}
+
+impl PrefixFilter {
+    pub(super) fn validate(self) -> Result<(), Error> {
+        if let Self::Segments { count: 0, .. } = self {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "PrefixFilter::Segments count must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The prefix bytes the rule finds in `bytes`, or `None` if it finds none.
+    pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
+        match self {
+            Self::None => None,
+            Self::Prefix(n) => bytes.get(..n),
+            Self::Segments { delim, count } => segments_slice(bytes, delim, count),
+        }
+    }
+
+    /// The hash of the prefix the rule finds in `bytes`, as a run's prefix
+    /// filter holds it, or `None` if it finds none.
+    pub(crate) fn hash_of(self, bytes: &[u8]) -> Option<u64> {
+        self.slice(bytes).map(crate::run::key_hash)
+    }
+
+    /// The tagged probe for `bytes` under this rule, or `None` if the rule is
+    /// disabled or does not fit `bytes`.
+    pub(crate) fn probe(self, bytes: &[u8]) -> Option<crate::run::PrefixProbe> {
+        let tag = self.tag();
+        if tag == 0 {
+            return None;
+        }
+        let hash = self.hash_of(bytes)?;
+        Some(crate::run::PrefixProbe { tag, hash })
+    }
+
+    /// Canonical tag persisted in manifests and beside each run's prefix
+    /// filter: 0 for [`None`](Self::None), bijective over all valid rules.
+    pub(crate) fn tag(self) -> u64 {
+        match self {
+            Self::None => 0,
+            // No key is longer than `u32::MAX` bytes, so longer prefixes
+            // find nothing alike.
+            Self::Prefix(n) => 1 | ((n.min(u32::MAX as usize) as u64) << 8),
+            Self::Segments { delim, count } if count > 0 => {
+                2 | (u64::from(delim) << 8) | ((count.min(u32::MAX as usize) as u64) << 16)
+            }
+            Self::Segments { .. } => 0,
+        }
+    }
+
+    /// Decodes a canonical tag from [`Self::tag`], rejecting unknown kinds,
+    /// non-zero reserved bits and zero segment counts.
+    pub(crate) fn from_tag(tag: u64) -> Option<Self> {
+        match tag & 0xff {
+            0 if tag == 0 => Some(Self::None),
+            1 if tag >> 40 == 0 => Some(Self::Prefix(((tag >> 8) & 0xffff_ffff) as usize)),
+            2 if tag >> 48 == 0 => {
+                let delim = ((tag >> 8) & 0xff) as u8;
+                let count = ((tag >> 16) & 0xffff_ffff) as usize;
+                (count > 0).then_some(Self::Segments { delim, count })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for one keyspace, passed to [`Engine::keyspace_with`].
+/// Start from [`KeyspaceOptions::default`] and set the fields to change;
+/// fields may be added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyspaceOptions {
+    /// Run-level prefix Bloom filter rule (default [`PrefixFilter::None`]).
+    pub prefix_filter: PrefixFilter,
+}
+
+impl KeyspaceOptions {
+    /// Sets [`Self::prefix_filter`] and returns `self`.
+    pub fn prefix_filter(mut self, filter: PrefixFilter) -> Self {
+        self.prefix_filter = filter;
+        self
     }
 }
 
@@ -209,6 +354,9 @@ pub(super) struct KeyspaceState {
     pub(super) prefix: KeyPrefix,
     /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
+    /// Canonical [`PrefixFilter::tag`] for this keyspace; shared with its
+    /// handles so scans read the current rule lock-free.
+    pub(super) prefix_filter: Arc<AtomicU64>,
     /// Shared so that a compaction can read its inputs without the lock while
     /// flushes publish beside them.
     pub(super) runs: super::live::LiveRuns,
@@ -235,12 +383,23 @@ impl KeyspaceState {
             .sum()
     }
 
-    pub(super) fn new(id: u32, name: Arc<str>, level_ratio: usize) -> Self {
+    pub(super) fn prefix_filter(&self) -> PrefixFilter {
+        PrefixFilter::from_tag(self.prefix_filter.load(Ordering::Acquire))
+            .expect("valid keyspace prefix filter tag")
+    }
+
+    pub(super) fn new(
+        id: u32,
+        name: Arc<str>,
+        level_ratio: usize,
+        prefix_filter: PrefixFilter,
+    ) -> Self {
         Self {
             dictionaries: Arc::default(),
             name,
             prefix: KeyPrefix::new(id),
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefix_filter: Arc::new(AtomicU64::new(prefix_filter.tag())),
             runs: super::live::LiveRuns::default(),
             directory: Arc::new(RunDirectory::empty()),
             run_bytes: 0,
@@ -261,8 +420,15 @@ impl KeyspaceState {
     }
 }
 
-/// A keyspace's ID, prefix, flush cuts and dictionaries, as a flush uses them.
-pub(super) type FlushSpaceOf = (u32, KeyPrefix, FlushCuts, crate::run::CapturedDictionary);
+/// A keyspace's ID, prefix, flush cuts, dictionaries and prefix filter, as a
+/// flush uses them.
+pub(super) type FlushSpaceOf = (
+    u32,
+    KeyPrefix,
+    FlushCuts,
+    crate::run::CapturedDictionary,
+    PrefixFilter,
+);
 
 /// Every live keyspace's directory, by ID: what a view reads its runs from.
 pub(super) type Directories = Arc<[(u32, Arc<RunDirectory>)]>;
@@ -291,6 +457,7 @@ impl SharedState {
         &mut self,
         name: &str,
         level_ratio: usize,
+        prefix_filter: PrefixFilter,
         dir_version: &AtomicU64,
     ) -> Result<u32, UpdateError> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
@@ -301,7 +468,7 @@ impl SharedState {
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
-            .insert(id, KeyspaceState::new(id, name, level_ratio));
+            .insert(id, KeyspaceState::new(id, name, level_ratio, prefix_filter));
         self.refresh_directories(dir_version);
         Ok(id)
     }
@@ -430,6 +597,7 @@ impl SharedState {
                     space.prefix,
                     space.flush_cuts(split, target_run_len, quiet),
                     space.dictionaries.capture(),
+                    space.prefix_filter(),
                 )
             })
             .collect();

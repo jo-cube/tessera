@@ -13,7 +13,8 @@ Zstandard).
   Runs in one keyspace can share a trained dictionary.
 - **Named keyspaces and atomic batches:** independent keyspaces share one
   memory budget; a `WriteBatch` across them commits atomically, and partitioned
-  keyspaces scale concurrent writers.
+  memtables scale concurrent writers. A keyspace can declare a prefix filter
+  so its prefix scans skip runs that lack the prefix.
 - **Snapshots and borrowed reads:** `Reader` reuses pooled buffers
   and returns borrowed values; `Snapshot` gives a consistent cross-keyspace
   view without blocking writers.
@@ -26,7 +27,7 @@ Zstandard).
 
 ```toml
 [dependencies]
-tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.4.0" }
+tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.5.0" }
 ```
 
 Requires Rust 1.89+ and a C compiler (for bundled Zstandard) on Linux or macOS

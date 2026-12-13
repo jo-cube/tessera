@@ -452,14 +452,14 @@ fn incompatible_settled_blocks_are_not_decoded_twice() {
 }
 
 #[test]
-fn copied_blocks_keep_the_output_partition_filter() {
-    // `Prefix(4)` finds one partition key per hundred keys.
+fn copied_blocks_keep_the_output_prefix_filter() {
+    // `Prefix(4)` finds one prefix per hundred keys.
     let base = bottom(400, |_| 0, |_| false);
     let touch = newer(&[key(150)]);
     let views = [base.view(), touch.view()];
     let cuts = OutputCuts {
         omit_filter: true,
-        partition_key: crate::PartitionKey::Prefix(4),
+        prefix_filter: crate::PrefixFilter::Prefix(4),
         ..OutputCuts::default()
     };
     // A workspace with no room beside the merge still holds the hashes.
@@ -482,7 +482,7 @@ fn copied_blocks_keep_the_output_partition_filter() {
     assert_eq!(records(&on.runs), records(&off.runs));
     let filters = |out: &Compacted| -> Vec<Vec<[u8; 8]>> {
         (out.runs.iter())
-            .map(|run| run.partition_filter_words().collect())
+            .map(|run| run.prefix_filter_words().collect())
             .collect()
     };
     assert!(filters(&on).iter().all(|words| !words.is_empty()));
@@ -536,9 +536,9 @@ fn copying_forward_preserves_adaptive_block_target() {
     );
 }
 
-fn rebuilt_from(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
+fn rebuilt_from(run: &Run<Vec<u8>>, rule: crate::PrefixFilter) -> Run<Vec<u8>> {
     let mut builder = RunBuilder::new(Codec::Zstd);
-    builder.partition_by(rule);
+    builder.prefix_filter(rule, true);
     builder.limit_filter_build_bytes(0);
     let mut ws = ReadWorkspace::new();
     let mut cursor = run.cursor(&mut ws);
@@ -548,14 +548,13 @@ fn rebuilt_from(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
     builder.finish()
 }
 
-fn recover_with_partition(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<Vec<u8>> {
-    let partition_bytes: Vec<u8> = run.partition_filter_words().flatten().collect();
-    let tag = run.partition().map_or(0, |p| p.tag());
+fn recover_with_prefix_filter(run: &Run<Vec<u8>>) -> Run<Vec<u8>> {
+    let prefix_bytes: Vec<u8> = run.prefix_filter_words().flatten().collect();
+    let tag = run.prefix_filter().map_or(0, |p| p.tag());
     let filters = crate::run::PersistedFilters {
         keys: &[],
-        partition: &partition_bytes,
+        prefix: &prefix_bytes,
         tag,
-        rule,
     };
     let (recovered, _) = Run::recover_persisted(
         run.as_bytes().to_vec(),
@@ -568,10 +567,14 @@ fn recover_with_partition(run: &Run<Vec<u8>>, rule: crate::PartitionKey) -> Run<
 }
 
 #[test]
-fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
-    let rule = crate::PartitionKey::Prefix(3);
+fn copied_prefix_spanning_run_boundary_stays_in_prefix_filter() {
+    let old_rule = crate::PrefixFilter::Prefix(2);
+    let rule = crate::PrefixFilter::Prefix(3);
     let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
         let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 200);
+        // Build input runs under a different rule to prove copied frames
+        // re-hash keys under the output run's rule.
+        builder.prefix_filter(old_rule, true);
         for &(part, start, end) in entries {
             for i in start..end {
                 let k = format!("{part}/k{i:04}");
@@ -587,7 +590,7 @@ fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
     let views = [run_a.view(), run_b.view()];
     let cuts = OutputCuts {
         omit_filter: true,
-        partition_key: rule,
+        prefix_filter: rule,
         ..OutputCuts::default()
     };
     let on = compact_erasing(
@@ -604,31 +607,32 @@ fn copied_partition_spanning_run_boundary_stays_in_partition_filter() {
     .unwrap();
     assert!(on.copied.blocks > 0);
     assert!(on.runs.len() >= 2);
-    // Confirm the second output run starts inside partition "p1".
+    // Confirm the second output run starts inside prefix "p1/".
     let second_min = on.runs[1].key_range().unwrap().min;
     assert!(
         second_min.starts_with(b"p1/"),
         "expected boundary run to start in p1/, got {:?}",
         String::from_utf8_lossy(second_min)
     );
-    let p1_hash = rule.hash_of(b"p1/k0020").unwrap();
+    let p1_probe = rule.probe(b"p1/k0020").unwrap();
     assert!(
-        !on.runs[1].excludes_partition(p1_hash),
-        "partition filter on boundary run must admit p1"
+        !on.runs[1].excludes_prefix(p1_probe),
+        "prefix filter on boundary run must admit p1/"
     );
     for run in &on.runs {
+        assert_eq!(run.prefix_filter().unwrap().tag(), rule.tag());
         let rebuilt = rebuilt_from(run, rule);
-        let on_words: Vec<_> = run.partition_filter_words().collect();
-        let rebuilt_words: Vec<_> = rebuilt.partition_filter_words().collect();
+        let on_words: Vec<_> = run.prefix_filter_words().collect();
+        let rebuilt_words: Vec<_> = rebuilt.prefix_filter_words().collect();
         assert!(!on_words.is_empty());
         assert_eq!(on_words, rebuilt_words);
-        let _ = recover_with_partition(run, rule);
+        let _ = recover_with_prefix_filter(run);
     }
 }
 
 #[test]
 fn copied_runs_summarise_like_rebuilt_runs() {
-    let rule = crate::PartitionKey::Prefix(3);
+    let rule = crate::PrefixFilter::Prefix(3);
     let shared = "x".repeat(120);
     let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
         let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 2048);
@@ -647,7 +651,7 @@ fn copied_runs_summarise_like_rebuilt_runs() {
     let views = [run_a.view(), run_b.view()];
     let cuts = OutputCuts {
         omit_filter: true,
-        partition_key: rule,
+        prefix_filter: rule,
         ..OutputCuts::default()
     };
     let [on, off] = [true, false].map(|copy| {
@@ -683,10 +687,10 @@ fn copied_runs_summarise_like_rebuilt_runs() {
         assert_eq!(run.reclaimable(), rebuilt.reclaimable());
         assert!(run.filter().is_none() && rebuilt.filter().is_none());
         assert_eq!(
-            run.partition_filter_words().collect::<Vec<_>>(),
-            rebuilt.partition_filter_words().collect::<Vec<_>>()
+            run.prefix_filter_words().collect::<Vec<_>>(),
+            rebuilt.prefix_filter_words().collect::<Vec<_>>()
         );
-        let recovered = recover_with_partition(run, rule);
+        let recovered = recover_with_prefix_filter(run);
         assert_eq!(recovered.logical_len(), run.logical_len());
         assert_eq!(recovered.payload_bytes(), run.payload_bytes());
         assert_eq!(recovered.len(), run.len());

@@ -10,14 +10,18 @@ for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md
 - **Compressed runs:** almost all settled memory is Zstandard blocks targeting
   `block_size` stored bytes (default 1 KiB), with raw length adapting up to
   64 × `block_size`. Memory tracks compressed size rather than raw size.
+  Blocks whose values all share one width of 2–64 bytes store them as byte
+  planes, which compress better, so such a block holds more records and a
+  point read in it decompresses more raw bytes.
 - **Dictionaries:** each compressible keyspace trains and shares one immutable
   Zstandard dictionary and its prepared tables across runs, retiring old
   generations once their runs and snapshots drop; see
   [Runs](../ARCHITECTURE.md#runs).
 - **Indexes and filters:** a sparse prefix-compressed index holds each block's
   last key. Key Bloom filters (10 bits per key, 512-bit blocks) exist
-  only above the bottom level. Optional partition filters can cover every
-  level under [group routing](options.md#partition_key).
+  only above the bottom level. A keyspace that declares a
+  [prefix filter](options.md#keyspaceoptionsprefix_filter) adds one to its
+  runs: on every upper run, and on bottom runs where prefixes are dense.
 - **Memtable cohorts:** active and frozen memtables hold up to three cohorts
   (1 active + 2 frozen) of `memtable_size` each across partitions; quiet tails
   flush and settle automatically (see [Data flow](../ARCHITECTURE.md#data-flow)).
@@ -51,7 +55,7 @@ For what `Stats::memory_used` counts and what sits outside it, see
 - **Bottom-level erasure and copy-forward:** once no older run can hold a key,
   its sequence is erased. During bottom merges, compaction can reuse the
   compressed frames of untouched, settled blocks with a matching dictionary. It decodes them to
-  recover index and partition keys but skips recompression.
+  recover index keys and filter prefixes but skips recompression.
   Clustered updates leave untouched bottom ranges alone; uniform random updates
   recompress most blocks.
 - **Large sorted writes:** large batches build runs directly outside partition
@@ -62,7 +66,8 @@ For what `Stats::memory_used` counts and what sits outside it, see
   Bloom filter and sequence bound before decoding one block per admitted
   candidate into reused thread-local buffers). `multi_get` sorts keys and
   decodes each block once per call. Scans merge memtables with one cursor per
-  disjoint group. As flushes accumulate, scans can merge multiple
+  disjoint group, skipping runs whose prefix filter rules out the scan's
+  prefix. As flushes accumulate, scans can merge multiple
   generations before the [writer stop](guide.md#waits).
 
 ## Tuning trade-offs

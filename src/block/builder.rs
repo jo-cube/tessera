@@ -1,8 +1,8 @@
 //! Split block construction with flags accumulated while records arrive.
 
 use super::{
-    FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, U8_META,
-    Value, ZERO_SEQ, common_prefix_len, varint,
+    BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN,
+    RESTART_INTERVAL, U8_META, Value, ZERO_SEQ, common_prefix_len, plane_width, varint,
 };
 use std::fmt;
 
@@ -47,10 +47,14 @@ impl Shape {
         self.values += tag.saturating_sub(1) as usize;
         self
     }
+    fn plane_width(self) -> Option<usize> {
+        plane_width(self.common_tag, self.count)
+    }
     fn flags(self) -> u8 {
         (u8::from(self.zero) * ZERO_SEQ)
             | (u8::from(self.common_tag.is_some()) * FIXED_VALUE)
             | (u8::from(self.small) * U8_META)
+            | (u8::from(self.plane_width().is_some()) * BYTE_PLANES)
     }
     fn stride(self) -> usize {
         4 + if self.small && self.zero && self.common_tag.is_some() {
@@ -275,7 +279,19 @@ impl BlockBuilder {
             value += e.tag.saturating_sub(1) as usize;
         }
         out.extend_from_slice(&self.suffixes);
-        out.extend_from_slice(&self.values);
+        if let Some(width) = s.plane_width() {
+            debug_assert_eq!(self.values.len(), s.count * width);
+            let base = out.len();
+            out.resize(base + self.values.len(), 0);
+            let dst = &mut out[base..];
+            for (plane_idx, plane) in (0..width).zip(dst.chunks_exact_mut(s.count)) {
+                for (slot, value) in plane.iter_mut().zip(self.values.chunks_exact(width)) {
+                    *slot = value[plane_idx];
+                }
+            }
+        } else {
+            out.extend_from_slice(&self.values);
+        }
         self.entries.clear();
         self.suffixes.clear();
         self.values.clear();

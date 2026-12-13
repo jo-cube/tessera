@@ -7,6 +7,7 @@ use std::ops::Range;
 use crate::block::Record;
 
 use super::CorruptRun;
+use super::filter::PrefixProbe;
 use super::reader::{ReadWorkspace, Run, RunCursor};
 
 /// Runs addressed by position. A group is a range of positions whose runs
@@ -85,16 +86,16 @@ impl<'a> GroupCursor<'a> {
 
     /// Positions at the first record at or above `target` and reads only
     /// while keys are within `end`, as [`RunCursor::seek_range`] does.
-    /// `partition`, if known, is the hash of the partition key every key in
-    /// bounds has.
+    /// `prefix_probe`, if known, is the tagged prefix hash every key in bounds
+    /// shares under the keyspace's prefix filter rule.
     pub(super) fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
-        partition: Option<u64>,
+        prefix_probe: Option<PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.enter(target);
-        self.closed = self.excluded(partition);
+        self.closed = self.excluded(prefix_probe);
         if self.closed {
             self.cursor.exhaust();
             return Ok(());
@@ -103,16 +104,16 @@ impl<'a> GroupCursor<'a> {
     }
 
     /// Positions at the first record whose key starts with `prefix` and reads
-    /// only while keys do, as [`RunCursor::seek_prefix`] does. `partition`,
-    /// if known, is the hash of the partition key every key with the prefix
-    /// has.
+    /// only while keys do, as [`RunCursor::seek_prefix`] does. `prefix_probe`,
+    /// if known, is the tagged prefix hash every key with the prefix shares
+    /// under the keyspace's prefix filter rule.
     pub(super) fn seek_prefix(
         &mut self,
         prefix: &[u8],
-        partition: Option<u64>,
+        prefix_probe: Option<PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.enter(prefix);
-        if self.excluded(partition) {
+        if self.excluded(prefix_probe) {
             self.cursor.exhaust();
             self.closed = true;
             return Ok(());
@@ -147,14 +148,14 @@ impl<'a> GroupCursor<'a> {
         }
     }
 
-    /// Whether the entered run's partition filter rules out the partition
-    /// key hashing to `partition`. Then no key in bounds is in that run, and
-    /// none is in a later one: the run's largest key is at or above the
-    /// seek's target, so it lies above every key in bounds, as later runs do.
-    fn excluded(&self, partition: Option<u64>) -> bool {
-        partition
+    /// Whether the entered run's prefix filter rules out `probe`. Then no key
+    /// in bounds is in that run, and none is in a later one: the run's largest
+    /// key is at or above the seek's target, so it lies above every key in
+    /// bounds, as later runs do.
+    fn excluded(&self, probe: Option<PrefixProbe>) -> bool {
+        probe
             .zip(self.runs)
-            .is_some_and(|(hash, runs)| runs.run(self.current).excludes_partition(hash))
+            .is_some_and(|(probe, runs)| runs.run(self.current).excludes_prefix(probe))
     }
 
     /// Opens the next run if it can hold a key in bounds. Returns whether it

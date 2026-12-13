@@ -565,6 +565,7 @@ impl Core {
             if room(ledger) || stopping() {
                 return Relief::Retry;
             }
+            let epoch = self.cohorts.current_epoch();
             let mut stuck = false;
             if self.level0_full() {
                 match self.compact(self.policy, &mut MergeWorkspace::new()) {
@@ -638,6 +639,11 @@ impl Core {
             if room(ledger) {
                 return Relief::Retry;
             }
+            // A rotation by another writer during this turn left a cohort
+            // or a run this turn's checks did not see.
+            if self.cohorts.current_epoch() != epoch {
+                continue;
+            }
             return Relief::Refused;
         }
     }
@@ -646,9 +652,9 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Barrier, mpsc};
-    use std::time::Duration;
 
     fn estimates(progress: &Progress) -> (usize, usize) {
         (
@@ -703,6 +709,82 @@ mod tests {
         });
     }
 
+    /// Pauses relief before its rotation while another writer freezes every
+    /// active table, leaving empty successors. With `flush_paused`, the
+    /// flusher holds the cohort unpublished until relief answers; otherwise
+    /// it publishes first. Usage stays at the writer ceiling throughout.
+    /// Returns relief's answer and whether it parked.
+    fn relief_after_a_lost_rotation(flush_paused: bool) -> (Engine, Relief, bool) {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let ceiling = ledger.writer_limits().0;
+        let fill = || ledger.charge(Account::Runs, ceiling.saturating_sub(ledger.used()));
+        engine.ks().put(b"active", &[0; 4096]).unwrap();
+        let initial = fill();
+        let (ready, paused) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        *core.before_relief_freeze.lock().unwrap() = Some(Arc::new(move || {
+            ready.send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }));
+        let (building, built) = mpsc::channel();
+        let (publish, published) = mpsc::channel::<()>();
+        let published = Mutex::new(published);
+        if flush_paused {
+            *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+                building.send(()).unwrap();
+                // Released when the sender drops.
+                let _ = published.lock().unwrap().recv();
+            }));
+        }
+        let (relief, parked) = std::thread::scope(|scope| {
+            let relief = scope.spawn(|| core.relieve(true, None));
+            paused.recv().unwrap();
+            assert_eq!(core.freeze_if(|_| true), Some(true));
+            if flush_paused {
+                built.recv().unwrap();
+            } else {
+                crate::test_support::wait_until(|| core.cohorts.pending().is_none());
+            }
+            let pin = fill();
+            assert!(ledger.used() >= ceiling);
+            let waits = ledger.wait_count();
+            resume.send(()).unwrap();
+            crate::test_support::wait_until(|| relief.is_finished() || ledger.wait_count() > waits);
+            let parked = ledger.wait_count() > waits;
+            drop((initial, pin));
+            drop(publish);
+            (relief.join().unwrap(), parked)
+        });
+        (engine, relief, parked)
+    }
+
+    /// A rotation that another writer wins after relief's checks leaves a
+    /// pending cohort: relief waits for its flush instead of refusing.
+    #[test]
+    fn admission_at_capacity_waits_for_a_rotation_it_lost() {
+        let (_engine, relief, parked) = relief_after_a_lost_rotation(true);
+        assert!(parked, "relief answered {relief:?} with a cohort pending");
+        assert!(matches!(relief, Relief::Retry));
+    }
+
+    /// A lost rotation whose flush publishes before relief resumes leaves a
+    /// level-0 run to reclaim: relief moves it before refusing.
+    #[test]
+    fn admission_at_capacity_reclaims_a_flush_it_did_not_see() {
+        let (engine, relief, _) = relief_after_a_lost_rotation(false);
+        let level0 = engine.core.read_shared().level0_flushes;
+        assert_eq!(level0, 0, "relief answered {relief:?} without reclaiming");
+        assert!(!matches!(relief, Relief::Failed(_)), "{relief:?}");
+    }
+
     #[test]
     fn admission_at_capacity_handles_cache_growth_after_sampling() {
         let core = Core::new(&Options {
@@ -719,9 +801,14 @@ mod tests {
             ledger.charge(Account::Runs, ceiling + 1 - ledger.used()),
         ));
         let cache = core.blocks.clone().unwrap();
+        let limits = Arc::clone(ledger);
         *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
             drop(pin.lock().unwrap().take());
+            // Lifting the ceiling stands for concurrent inserts into other
+            // shards that each saw the same headroom.
+            limits.configure_limits(0, 0, None, 0, 0);
             cache.admit(1, 0, b"block");
+            limits.configure_limits(0, 0, Some(ceiling), 0, 0);
             assert!(cache.stats().bytes > ceiling + 1);
         }));
         assert_eq!(core.admit_unlocked(WriteKind::Put).unwrap(), ceiling);
@@ -1144,18 +1231,14 @@ mod tests {
                 return;
             }
             built_tx.send(()).unwrap();
-            resume_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            resume_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
         let engine = start(core, limit);
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let engine = &engine;
             scope.spawn(move || tx.send(engine.ks().put_seq(b"key", b"latest")).unwrap());
-            built_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            built_rx.recv_timeout(HANG_GUARD).unwrap();
             let stats = engine.engine_stats();
             assert_eq!(stats.last_seq, 3);
             assert!(stats.used >= limit);
@@ -1165,7 +1248,7 @@ mod tests {
             assert_formula(stats);
             // The one pressure merge consumes every overlapping version.
             resume_tx.send(()).unwrap();
-            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(4));
+            assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), Ok(4));
         });
         assert_eq!(engine.ks().get(b"key").unwrap().unwrap(), b"latest");
     }
@@ -1803,7 +1886,7 @@ mod tests {
             std::fs::remove_dir_all(directory).unwrap();
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(Duration::from_secs(15))
+        rx.recv_timeout(HANG_GUARD)
             .expect("resource-pressure operations must not deadlock");
         supervisor.join().unwrap();
     }
@@ -1949,11 +2032,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
             published_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            release_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
 
         let ks = engine.ks();
@@ -1962,7 +2041,7 @@ mod tests {
             let publisher = scope.spawn(move || {
                 engine_ref.core.begin_flush().unwrap().build().publish();
             });
-            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            published_rx.recv_timeout(HANG_GUARD).unwrap();
 
             let (done_tx, done_rx) = mpsc::channel();
             let ks_ref = &ks;
@@ -1980,8 +2059,7 @@ mod tests {
             });
             release_tx.send(()).unwrap();
             publisher.join().unwrap();
-            let res =
-                early.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            let res = early.unwrap_or_else(|| done_rx.recv_timeout(HANG_GUARD).unwrap());
             writer.join().unwrap();
             res
         });
@@ -2013,14 +2091,10 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
             started_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            release_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
         let engine = start(core, limit);
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(HANG_GUARD).unwrap();
 
         let ks = engine.ks();
         std::thread::scope(|scope| {
@@ -2032,7 +2106,7 @@ mod tests {
             });
             crate::test_support::wait_until(|| engine.core.chunks.ledger().wait_count() > 0);
             release_tx.send(()).unwrap();
-            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            done_rx.recv_timeout(HANG_GUARD).unwrap();
             writer.join().unwrap();
         });
         assert_eq!(

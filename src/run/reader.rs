@@ -7,8 +7,8 @@ use std::ops::{Bound, Range};
 use std::sync::{Arc, Weak};
 
 use crate::block::{
-    BlockPosition, BlockView, MAX_KEY_LEN, RESTART_INTERVAL, Record, RecordWalk, Value, Version,
-    common_prefix_len,
+    BlockLayout, BlockPosition, BlockView, LocatedValue, MAX_KEY_LEN, PlaneBuffer,
+    RESTART_INTERVAL, Record, RecordWalk, Value, Version, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -16,7 +16,7 @@ use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
 use super::filter::KeyHashes;
-use super::filter::{self as key_filter, KeyFilter, PartitionFilter};
+use super::filter::{self as key_filter, KeyFilter, PrefixProbe, RunPrefixFilter};
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
@@ -195,8 +195,8 @@ struct RunBacking<B> {
     restart_heads: Box<[u64]>,
     /// Boxed so that a run without one costs no more than a pointer.
     filter: Option<Box<KeyFilter>>,
-    /// The filter over the run's partition keys, boxed likewise.
-    partition: Option<Box<PartitionFilter>>,
+    /// The filter over the run's prefixes, boxed likewise.
+    prefix_filter: Option<Box<RunPrefixFilter>>,
     /// Where the smallest and largest user keys lie in `data`, or `None` for
     /// an empty run, found once so that a lookup can rule the run out
     /// without opening it.
@@ -356,7 +356,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: None,
-                partition: None,
+                prefix_filter: None,
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -376,7 +376,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         data: RunData<B>,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
-        (filter, partition): (Option<KeyFilter>, Option<PartitionFilter>),
+        (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -395,7 +395,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: filter.map(Box::new),
-                partition: partition.map(Box::new),
+                prefix_filter: prefix_filter.map(Box::new),
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -504,32 +504,30 @@ impl<B: AsRef<[u8]>> Run<B> {
             .as_deref()
             .map_or(0, KeyFilter::build_bytes)
             + self
-                .partition()
-                .map_or(0, |partition| partition.filter().build_bytes())
+                .prefix_filter()
+                .map_or(0, |pf| pf.filter().build_bytes())
     }
 
     pub(crate) fn filter(&self) -> Option<&KeyFilter> {
         self.backing.filter.as_deref()
     }
 
-    /// The run's partition filter, usable or not, as a checkpoint keeps it.
-    pub(crate) fn partition(&self) -> Option<&PartitionFilter> {
-        self.backing.partition.as_deref()
+    /// The run's prefix filter, as a checkpoint keeps it.
+    pub(crate) fn prefix_filter(&self) -> Option<&RunPrefixFilter> {
+        self.backing.prefix_filter.as_deref()
     }
 
-    /// Returns the bytes of the run's partition filter, held beside the
-    /// stored bytes: about 1.25 per distinct partition key, or 0 without one.
-    pub fn partition_filter_bytes(&self) -> usize {
-        self.partition()
-            .map_or(0, |partition| partition.filter().bytes())
+    /// Returns the bytes of the run's prefix filter, held beside the
+    /// stored bytes: about 1.25 per distinct prefix, or 0 without one.
+    pub fn prefix_filter_bytes(&self) -> usize {
+        self.prefix_filter().map_or(0, |pf| pf.filter().bytes())
     }
 
-    /// Whether the run provably holds no key whose partition key hashes to
-    /// `hash` under the engine's rule. Opens nothing.
-    pub(crate) fn excludes_partition(&self, hash: u64) -> bool {
-        self.partition()
-            .and_then(PartitionFilter::usable)
-            .is_some_and(|filter| !filter.may_contain(hash))
+    /// Whether the run provably holds no key matching `probe` under the rule
+    /// that built its prefix filter. Opens nothing.
+    pub(crate) fn excludes_prefix(&self, probe: PrefixProbe) -> bool {
+        self.prefix_filter()
+            .is_some_and(|filter| filter.excludes(probe))
     }
 
     /// The run with one stored byte inverted and everything found at
@@ -571,7 +569,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout: self.backing.layout,
                 restart_heads: self.backing.restart_heads.clone(),
                 filter: self.backing.filter.clone(),
-                partition: self.backing.partition.clone(),
+                prefix_filter: self.backing.prefix_filter.clone(),
                 bounds: self.backing.bounds.clone(),
                 largest_block: self.backing.largest_block,
                 sample_weight: self.backing.sample_weight,
@@ -591,7 +589,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// physical segment metadata, charged beside stored bytes.
     pub fn held_bytes(&self) -> usize {
         self.filter_bytes()
-            + self.partition_filter_bytes()
+            + self.prefix_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
             + self
                 .backing
@@ -899,10 +897,10 @@ impl<B: AsRef<[u8]>> Run<B> {
             .flat_map(|filter| filter.encoded())
     }
 
-    pub(crate) fn partition_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
-        self.partition()
+    pub(crate) fn prefix_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
+        self.prefix_filter()
             .into_iter()
-            .flat_map(|partition| partition.filter().encoded())
+            .flat_map(|pf| pf.filter().encoded())
     }
 
     /// Contiguous serialization only for tests of the on-disk format.
@@ -961,17 +959,15 @@ impl Run<Vec<u8>> {
     ) -> Result<(Self, u64), CorruptRun> {
         let filters = PersistedFilters {
             keys: filter,
-            partition: &[],
+            prefix: &[],
             tag: 0,
-            rule: crate::PartitionKey::WholeKey,
         };
         Self::recover_persisted(data, filters, pool, dictionary)
     }
 
     /// Checks `data` and its persisted filters as [`new`](Self::new) does,
-    /// and that every key and partition key is in its filter. A partition
-    /// filter that `filters.rule` did not build is kept unchecked and
-    /// unusable.
+    /// and verifies every key against the key filter and every record's prefix
+    /// against the prefix filter under the rule decoded from `filters.tag`.
     pub(crate) fn recover_persisted(
         data: Vec<u8>,
         filters: PersistedFilters<'_>,
@@ -987,19 +983,27 @@ impl Run<Vec<u8>> {
                 .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
         };
         let filter = decode(filters.keys)?;
-        if filters.partition.is_empty() && filters.tag != 0 {
-            return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-        }
-        let usable = filters.tag != 0 && filters.tag == filters.rule.tag();
-        let partition = decode(filters.partition)?
-            .map(|filter| PartitionFilter::new(filter, filters.tag, usable));
-        let checked = partition
+        let (prefix_filter, rule) = if filters.prefix.is_empty() {
+            if filters.tag != 0 {
+                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+            }
+            (None, None)
+        } else {
+            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
+                .filter(|&rule| rule != crate::PrefixFilter::None)
+            else {
+                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+            };
+            let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
+            (Some(RunPrefixFilter::new(decoded, filters.tag)), Some(rule))
+        };
+        let checked = prefix_filter
             .as_ref()
-            .and_then(PartitionFilter::usable)
-            .map(|filter| (filter, filters.rule));
+            .zip(rule)
+            .map(|(pf, rule)| (pf.filter(), rule));
         let (seqs, reclaimable, sizes) =
             validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
-        let filters = (filter, partition);
+        let filters = (filter, prefix_filter);
         Self::pack_recovered(data, pool, dictionary, filters, seqs, reclaimable, sizes)
     }
 
@@ -1007,7 +1011,7 @@ impl Run<Vec<u8>> {
         data: Vec<u8>,
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
-        filter: (Option<KeyFilter>, Option<PartitionFilter>),
+        filter: (Option<KeyFilter>, Option<RunPrefixFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -1042,13 +1046,11 @@ impl Run<Vec<u8>> {
 pub(crate) struct PersistedFilters<'a> {
     /// The key filter's words, empty for none.
     pub(crate) keys: &'a [u8],
-    /// The partition filter's words, empty for none.
-    pub(crate) partition: &'a [u8],
-    /// [`PartitionKey::tag`](crate::PartitionKey) of the rule that built the
-    /// partition filter.
+    /// The prefix filter's words, empty for none.
+    pub(crate) prefix: &'a [u8],
+    /// [`PrefixFilter::tag`](crate::PrefixFilter) of the rule that built the
+    /// prefix filter (0 when `prefix` is empty).
     pub(crate) tag: u64,
-    /// The rule the engine routes by now.
-    pub(crate) rule: crate::PartitionKey,
 }
 
 /// A run's smallest and largest user keys, bytewise.
@@ -1074,6 +1076,8 @@ pub struct ReadWorkspace {
     scratch: Vec<u8>,
     decompressor: Decompressor,
     position: BlockPosition,
+    #[cfg(test)]
+    gathered: PlaneBuffer,
     prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     end: Vec<u8>,
@@ -1262,6 +1266,7 @@ pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
     pub(super) candidates: super::logical::LookupQueue,
     buffers: [DecodeSlot; 2],
+    gathered: [PlaneBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
     memo: [Option<(u64, usize)>; 2],
@@ -1338,6 +1343,8 @@ enum Located<'a> {
     Stored(&'a [u8]),
     /// At these offsets in the buffer.
     Decoded(usize, usize),
+    /// Gathered into the slot's inline plane buffer.
+    Gathered(u8),
 }
 
 impl LookupWorkspace {
@@ -1385,9 +1392,11 @@ impl LookupWorkspace {
         cache: Option<&BlockCache>,
     ) -> Result<Option<(u64, Found<'a>)>, CorruptRun> {
         let scratch = &mut self.buffers[buffer];
+        let gathered = &mut self.gathered[buffer];
         let found = view.find_located(
             target,
             scratch,
+            gathered,
             &mut self.memo[buffer],
             cache,
             &mut self.decompressor,
@@ -1409,6 +1418,9 @@ impl LookupWorkspace {
             Located::Stored(value) => Value::Bytes(value),
             Located::Decoded(start, end) => {
                 Value::Bytes(&self.buffers[found.buffer].bytes()[start..end])
+            }
+            Located::Gathered(len) => {
+                Value::Bytes(self.gathered[found.buffer].as_slice(usize::from(len)))
             }
         }
     }
@@ -1470,6 +1482,8 @@ struct Head {
 #[derive(Clone, Copy, Debug)]
 struct LoadedBlock<'a> {
     frame: Frame<'a>,
+    /// The decoded block's sections, found once when it was loaded.
+    layout: BlockLayout,
     entries_len: usize,
 }
 
@@ -1577,8 +1591,9 @@ impl<'a> RunCursor<'a> {
             _ => self.load_block(index)?,
         };
         let workspace = &mut *self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let view = BlockView::open(bytes).map_err(|error| block.frame.block_error(error))?;
+        let view = block
+            .layout
+            .view(loaded_bytes(&workspace.scratch, &block.frame));
         workspace
             .position
             .seek(view, target)
@@ -1651,10 +1666,12 @@ impl<'a> RunCursor<'a> {
             return Ok(());
         };
         let workspace = &mut *self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
+        let view = block
+            .layout
+            .view(loaded_bytes(&workspace.scratch, &block.frame));
         let Some(record) = workspace
             .position
-            .next_record(BlockView::open(bytes).map_err(|error| block.frame.block_error(error))?)
+            .next_record(view)
             .map_err(|error| block.frame.block_error(error))?
         else {
             return Ok(());
@@ -1760,10 +1777,9 @@ impl<'a> RunCursor<'a> {
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
         let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let range = workspace.position.value_range();
-        let value = head
-            .value_len
-            .map_or(Value::Tombstone, |_| Value::Bytes(&bytes[range]));
+        let value = head.value_len.map_or(Value::Tombstone, |_| {
+            Value::Bytes(workspace.position.value_bytes(bytes))
+        });
         Record {
             key: workspace.position.key(),
             seq: head.seq,
@@ -1807,10 +1823,12 @@ impl<'a> RunCursor<'a> {
             frame.codec != Codec::None,
         );
         let bytes = self.workspace.load(&frame)?;
-        let entries_len = BlockView::open(bytes)
-            .map_err(|error| frame.block_error(error))?
-            .entries_len();
-        let block = LoadedBlock { frame, entries_len };
+        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+        let block = LoadedBlock {
+            frame,
+            layout: view.layout(),
+            entries_len: view.entries_len(),
+        };
         self.next_block = index + 1;
         self.loaded = Some(block);
         Ok(block)
@@ -1974,15 +1992,12 @@ impl<'a> RunView<'a> {
             position
                 .seek_restart(view, restart)
                 .map_err(|e| frame.block_error(e))?;
-            while let Some(record) = position
-                .next_record(view)
-                .map_err(|e| frame.block_error(e))?
-            {
+            while let Some(key) = position.next_key(view).map_err(|e| frame.block_error(e))? {
                 if let Some(keys) = keys.as_mut() {
-                    keys(record.key);
+                    keys(key);
                 }
                 out.clear();
-                out.extend_from_slice(record.key);
+                out.extend_from_slice(key);
             }
             Ok(())
         })();
@@ -2155,6 +2170,7 @@ impl<'a> RunView<'a> {
     {
         let ReadWorkspace {
             scratch,
+            gathered,
             decompressor,
             blocks_loaded,
             decoded_bytes,
@@ -2169,6 +2185,7 @@ impl<'a> RunView<'a> {
         let result = self.find_located(
             target,
             &mut slot,
+            gathered,
             &mut None,
             None,
             decompressor,
@@ -2187,6 +2204,7 @@ impl<'a> RunView<'a> {
             Located::Tombstone => Value::Tombstone,
             Located::Stored(bytes) => Value::Bytes(bytes),
             Located::Decoded(start, end) => Value::Bytes(&scratch[start..end]),
+            Located::Gathered(len) => Value::Bytes(gathered.as_slice(usize::from(len))),
         };
         Ok(Some(Version { seq, value }))
     }
@@ -2227,13 +2245,16 @@ impl<'a> RunView<'a> {
             );
             let bytes = workspace.load(&frame)?;
             let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+            let mut gathered = PlaneBuffer::default();
             for &index in &indices[start..next] {
                 let key = keys[index].as_ref();
                 if self.slice.is_some_and(|r| key < r.min || key > r.max) {
                     found(index, None);
                     continue;
                 }
-                let version = view.get(key).map_err(|error| frame.block_error(error))?;
+                let version = view
+                    .get(key, &mut gathered)
+                    .map_err(|error| frame.block_error(error))?;
                 found(index, version.map(|version| self.effective(version)));
             }
         }
@@ -2248,6 +2269,7 @@ impl<'a> RunView<'a> {
         self,
         target: &[u8],
         scratch: &mut DecodeSlot,
+        gathered: &mut PlaneBuffer,
         memo: &mut Option<(u64, usize)>,
         cache: Option<&BlockCache>,
         decompressor: &mut Decompressor,
@@ -2310,16 +2332,21 @@ impl<'a> RunView<'a> {
             );
         }
         if frame.codec == Codec::None {
-            let version = BlockView::open(frame.stored)
-                .and_then(|view| view.get(target))
+            let view = BlockView::open(frame.stored).map_err(|error| frame.block_error(error))?;
+            let found = view
+                .locate(target)
                 .map_err(|error| frame.block_error(error))?;
-            return Ok(version.map(|version| {
-                let version = self.effective(version);
-                let located = match version.value {
-                    Value::Tombstone => Located::Tombstone,
-                    Value::Bytes(bytes) => Located::Stored(bytes),
+            return Ok(found.map(|(seq, value)| {
+                let seq = self.seq_override.unwrap_or(seq);
+                let located = match value {
+                    LocatedValue::Tombstone => Located::Tombstone,
+                    LocatedValue::Bytes(bytes) => Located::Stored(bytes),
+                    LocatedValue::Planed(index) => {
+                        let len = view.gather_plane(index, gathered);
+                        Located::Gathered(len as u8)
+                    }
                 };
-                (version.seq, located)
+                (seq, located)
             }));
         }
         let bytes = if hit {
@@ -2343,19 +2370,24 @@ impl<'a> RunView<'a> {
                 .then_some(identity);
             bytes
         };
-        let version = BlockView::open(bytes)
-            .and_then(|view| view.get(target))
+        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+        let found = view
+            .locate(target)
             .map_err(|error| frame.block_error(error))?;
-        Ok(version.map(|version| {
-            let version = self.effective(version);
-            let located = match version.value {
-                Value::Tombstone => Located::Tombstone,
-                Value::Bytes(value) => {
+        Ok(found.map(|(seq, value)| {
+            let seq = self.seq_override.unwrap_or(seq);
+            let located = match value {
+                LocatedValue::Tombstone => Located::Tombstone,
+                LocatedValue::Bytes(value) => {
                     let range = subslice(bytes, value).expect("a value lies in its block");
                     Located::Decoded(range.start, range.end)
                 }
+                LocatedValue::Planed(index) => {
+                    let len = view.gather_plane(index, gathered);
+                    Located::Gathered(len as u8)
+                }
             };
-            (version.seq, located)
+            (seq, located)
         }))
     }
 
@@ -2495,7 +2527,7 @@ fn key_end(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
 fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
-    partition: Option<(&KeyFilter, crate::PartitionKey)>,
+    prefix_filter: Option<(&KeyFilter, crate::PrefixFilter)>,
     dictionary: Option<&SharedDictionary>,
 ) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
     let view = RunView {
@@ -2539,7 +2571,7 @@ fn validate(
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
-        let mut last_partition: Option<u64> = None;
+        let mut last_prefix: Option<u64> = None;
         previous_last.clone_from(&walk.key);
         let mut first_in_block = true;
         let mut separator_mismatch = false;
@@ -2564,12 +2596,12 @@ fn validate(
                 }
             }
             if !filter_mismatch
-                && let Some((filter, rule)) = partition
+                && let Some((filter, rule)) = prefix_filter
                 && let Some(hash) = rule.hash_of(key)
-                && last_partition != Some(hash)
+                && last_prefix != Some(hash)
             {
                 filter_mismatch = !filter.may_contain(hash);
-                last_partition = Some(hash);
+                last_prefix = Some(hash);
             }
         })
         .map_err(|error| frame.block_error(error))?;
@@ -2663,6 +2695,7 @@ pub(crate) struct RunMemory {
     pub segment_table: usize,
     pub index: usize,
     pub filters: usize,
+    pub prefix_filters: usize,
     pub footer: usize,
     pub physical: usize,
 }
@@ -2757,6 +2790,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             segment_table: 0,
             index: self.index_bytes(),
             filters: self.filter_bytes(),
+            prefix_filters: self.prefix_filter_bytes(),
             footer: FOOTER_LEN,
             physical: self.backing.data.held_bytes()
                 + size_of_val(&self.backing.sample_weight)

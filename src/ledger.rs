@@ -716,6 +716,7 @@ impl fmt::Debug for Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::mpsc;
 
     #[test]
@@ -777,7 +778,7 @@ mod tests {
             assert!(ledger.try_admit(BuildClass::Reclaim, 10).is_none());
             assert!(ledger.try_admit(BuildClass::Training, 10).is_none());
             drop(big);
-            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(20));
+            assert_eq!(done_rx.recv_timeout(HANG_GUARD), Ok(20));
         });
         assert_eq!(ledger.parallel_workspace(), 0);
         assert_eq!(ledger.used(), 0);
@@ -820,7 +821,7 @@ mod tests {
             });
             crate::test_support::wait_until(|| ledger.waiting.load(SeqCst) > 0);
             drop(charge);
-            let seen = done_rx.recv_timeout(Duration::from_secs(5));
+            let seen = done_rx.recv_timeout(HANG_GUARD);
             // Release a waiter the drop did not wake, so the test fails
             // instead of hanging at the end of the scope.
             ledger.notify();
@@ -846,7 +847,7 @@ mod tests {
             });
             crate::test_support::wait_until(|| ledger.waiting.load(SeqCst) > 0);
             charge.resize(1024);
-            let seen = done_rx.recv_timeout(Duration::from_secs(5));
+            let seen = done_rx.recv_timeout(HANG_GUARD);
             // Release a waiter the shrink did not wake, so the test fails
             // instead of hanging at the end of the scope.
             ledger.notify();

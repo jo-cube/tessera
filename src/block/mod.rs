@@ -20,14 +20,18 @@
 //!
 //! Flags, record count, metadata length and suffix length form a 13-byte
 //! header. A common value tag follows when flagged. The restart directory,
-//! record metadata, key suffixes and contiguous values follow in that order.
-//! Integers are canonical unsigned LEB128 or little-endian u32. Metadata
-//! stores shared/suffix lengths (one byte each when flagged), value tags
-//! unless common, and sequences unless all zero. Tag 0 means a tombstone;
-//! other tags mean value length plus one. Restart records have shared=0.
-//! Each restart stores a suffix offset, a metadata offset unless metadata has
-//! a fixed two-byte stride, and a value offset unless values have common width.
-//! Readers validate exact region coverage, restart placement and key order.
+//! record metadata, key suffixes and values follow in that order. When every
+//! record holds a value of the same width in `2..=64` bytes and the block has
+//! at least 4 records, the values section is flagged and stored as byte
+//! planes: byte 0 of every value, then byte 1, and so on; otherwise values
+//! are stored contiguously. Integers are canonical unsigned LEB128 or
+//! little-endian u32. Metadata stores shared/suffix lengths (one byte each
+//! when flagged), value tags unless common, and sequences unless all zero.
+//! Tag 0 means a tombstone; other tags mean value length plus one. Restart
+//! records have shared=0. Each restart stores a suffix offset, a metadata
+//! offset unless metadata has a fixed two-byte stride, and a value offset
+//! unless values have common width. Readers validate exact region coverage,
+//! plane dimensions, restart placement and key order.
 
 mod builder;
 mod reader;
@@ -41,8 +45,10 @@ use std::cmp::Ordering;
 pub use builder::{BlockBuilder, BuildError};
 #[cfg(test)]
 pub use reader::Block;
+#[cfg(test)]
+pub(crate) use reader::opens as block_view_opens;
+pub(crate) use reader::{BlockLayout, Corruption, LocatedValue, PlaneBuffer, RecordWalk};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record, Version};
-pub(crate) use reader::{Corruption, RecordWalk};
 
 /// Number of records between restart points written by [`BlockBuilder`].
 pub const RESTART_INTERVAL: usize = 16;
@@ -63,8 +69,24 @@ pub const MAX_BLOCK_LEN: usize = 1 << 27;
 
 const HEADER_LEN: usize = 13;
 const ZERO_SEQ: u8 = 1;
-const FIXED_VALUE: u8 = 2;
+pub(crate) const FIXED_VALUE: u8 = 2;
 const U8_META: u8 = 4;
+pub(crate) const BYTE_PLANES: u8 = 8;
+
+/// Inclusive value-width bounds for byte-plane storage.
+pub(crate) const MIN_PLANE_WIDTH: usize = 2;
+pub(crate) const MAX_PLANE_WIDTH: usize = 64;
+/// Minimum record count for byte-plane storage.
+pub(crate) const MIN_PLANE_RECORDS: usize = 4;
+
+/// Returns the fixed value width when `common_tag` and `count` call for
+/// byte-plane storage.
+pub(crate) fn plane_width(common_tag: Option<u64>, count: usize) -> Option<usize> {
+    let width = common_tag?.checked_sub(1)?;
+    (count >= MIN_PLANE_RECORDS
+        && (MIN_PLANE_WIDTH as u64..=MAX_PLANE_WIDTH as u64).contains(&width))
+    .then_some(width as usize)
+}
 
 /// Any record within the key and value limits fits in an empty block, so
 /// [`BuildError::BlockFull`] always means "start a new block".

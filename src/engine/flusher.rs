@@ -82,8 +82,8 @@ impl FlushReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
     use std::sync::{Barrier, mpsc};
-    use std::time::Duration;
 
     #[test]
     fn writers_continue_during_build_until_the_frozen_limit() {
@@ -113,7 +113,7 @@ mod tests {
                 engine.ks().put(b"d", b"vvv").unwrap();
                 tx.send(()).unwrap();
             });
-            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            rx.recv_timeout(HANG_GUARD).unwrap();
             crate::test_support::wait_until(|| {
                 engine
                     .core
@@ -126,7 +126,7 @@ mod tests {
             assert_eq!(engine.engine_stats().last_seq, 3);
             assert!(rx.try_recv().is_err());
             resume.wait();
-            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            rx.recv_timeout(HANG_GUARD).unwrap();
             assert_eq!(engine.engine_stats().last_seq, 4);
             writer.join().unwrap();
         });
@@ -168,11 +168,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
             published_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            release_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }));
 
         std::thread::scope(|scope| {
@@ -182,14 +178,14 @@ mod tests {
                 let report = engine_ref.flush().unwrap();
                 done_tx.send(report).unwrap();
             });
-            published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            published_rx.recv_timeout(HANG_GUARD).unwrap();
             // Frozen tables are drained, yet `job` still holds them, so
             // `flush()` must stay blocked until `job` drops them.
             assert!(!engine.core.cohorts.has_frozen());
             assert!(engine.engine_stats().retained_sources > 0);
             assert!(done_rx.try_recv().is_err());
             release_tx.send(()).unwrap();
-            let report = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let report = done_rx.recv_timeout(HANG_GUARD).unwrap();
             assert_eq!(report.tables, 1);
             flusher.join().unwrap();
         });

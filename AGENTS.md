@@ -26,7 +26,7 @@ maps the repository and states the rules that apply to every change.
 - `tools/`: `counters.rs` (`diagnostics` counters), `tools/bench/` (macOS
   RocksDB and A/B harness), `tools/entropy/`.
 - `scripts/`: `validate.sh` (Linux container runner), `repeat.py`,
-  `release.py`.
+  `release.py`, `coverage.py`.
 - `docs/`: [guide](docs/guide.md), [options](docs/options.md),
   [performance](docs/performance.md), [releases](docs/releases.md),
   [development](docs/development.md); plus [ARCHITECTURE.md](ARCHITECTURE.md).

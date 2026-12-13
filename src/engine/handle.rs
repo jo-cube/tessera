@@ -259,11 +259,13 @@ impl Engine {
         Ok(Engine { core, shared })
     }
 
-    /// Returns the keyspace `name`, creating it if it does not exist. Names
-    /// are 1 to [`MAX_KEYSPACE_NAME_LEN`] bytes of ASCII letters, digits,
-    /// `_`, `.` and `-`, compared exactly. An engine holds at most 4096 live
-    /// keyspaces. A created keyspace is durable from the next checkpoint that
-    /// starts after creation returns.
+    /// Returns the keyspace `name`, creating it with default [`KeyspaceOptions`]
+    /// if it does not exist. If it already exists (including after reopen),
+    /// its [`KeyspaceOptions`] stay unchanged. Names are 1 to
+    /// [`MAX_KEYSPACE_NAME_LEN`] bytes of ASCII letters, digits, `_`, `.` and
+    /// `-`, compared exactly. An engine holds at most 4096 live keyspaces. A
+    /// created keyspace is durable from the next checkpoint that starts after
+    /// creation returns.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules, or when
@@ -271,6 +273,43 @@ impl Engine {
     /// [`Engine::close`].
     pub fn keyspace(&self, name: &str) -> Result<Keyspace> {
         Ok(self.open_keyspace(name, true)?.unwrap())
+    }
+
+    /// Returns the keyspace `name` with `options`, creating it if it does not
+    /// exist or replacing its options if it does.
+    ///
+    /// Replacing [`KeyspaceOptions::prefix_filter`] applies to later builds
+    /// and scans; runs built under an earlier rule keep their filters, ignored
+    /// under the new rule, until compaction rewrites them. The options are
+    /// saved with the keyspace in checkpoints.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidInput`] for an invalid name, invalid options (such
+    /// as [`PrefixFilter::Segments`] with `count == 0`), or when creating the
+    /// keyspace would exceed the limit; [`ErrorKind::Stopped`] after
+    /// [`Engine::close`].
+    pub fn keyspace_with(&self, name: &str, options: KeyspaceOptions) -> Result<Keyspace> {
+        let _open = self.shared.enter()?;
+        if !valid_name(name) {
+            return Err(invalid_name(name));
+        }
+        options.prefix_filter.validate()?;
+        let mut state = self.core.write_shared();
+        if let Some(&id) = state.names.get(name) {
+            let space = state.space_mut(id);
+            space.prefix_filter.store(
+                options.prefix_filter.tag(),
+                std::sync::atomic::Ordering::Release,
+            );
+            return Ok(self.handle(id, space));
+        }
+        let id = state.create_keyspace(
+            name,
+            self.core.level_ratio,
+            options.prefix_filter,
+            &self.core.gates.dir_version,
+        )?;
+        Ok(self.handle(id, &state.keyspaces[&id]))
     }
 
     fn open_keyspace(&self, name: &str, create: bool) -> Result<Option<Keyspace>> {
@@ -290,8 +329,12 @@ impl Engine {
         if let Some(&id) = state.names.get(name) {
             return Ok(Some(self.handle(id, &state.keyspaces[&id])));
         }
-        let id =
-            state.create_keyspace(name, self.core.level_ratio, &self.core.gates.dir_version)?;
+        let id = state.create_keyspace(
+            name,
+            self.core.level_ratio,
+            PrefixFilter::None,
+            &self.core.gates.dir_version,
+        )?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
@@ -322,6 +365,7 @@ impl Engine {
             id,
             name: Arc::clone(&space.name),
             live: Arc::clone(&space.live),
+            prefix_filter: Arc::clone(&space.prefix_filter),
         }
     }
 
@@ -627,6 +671,7 @@ pub struct Keyspace {
     id: u32,
     name: Arc<str>,
     live: Arc<std::sync::atomic::AtomicBool>,
+    prefix_filter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Keyspace {
@@ -642,6 +687,15 @@ impl Keyspace {
     /// The engine's partition rule.
     pub(super) fn partition_key(&self) -> PartitionKey {
         self.shared.core.partition_key
+    }
+
+    /// The keyspace's current prefix filter rule.
+    pub(super) fn prefix_filter(&self) -> PrefixFilter {
+        PrefixFilter::from_tag(
+            self.prefix_filter
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .expect("valid keyspace prefix filter tag")
     }
 
     pub(super) fn partition_of(&self, key: &[u8]) -> usize {
@@ -923,6 +977,7 @@ impl Keyspace {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+    use crate::test_support::HANG_GUARD;
 
     #[test]
     fn custom_routing_leaves_close_stripes_free() {
@@ -998,7 +1053,6 @@ mod close_tests {
         }
     }
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn multi_get_resolves_keys_before_taking_open_stripe() {
@@ -1011,7 +1065,7 @@ mod close_tests {
             fn as_ref(&self) -> &[u8] {
                 self.entered.send(()).unwrap();
                 self.closed
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_GUARD)
                     .expect("close must not deadlock on multi_get key resolution");
                 self.bytes
             }
@@ -1026,7 +1080,7 @@ mod close_tests {
         let closer_engine = engine.clone();
         let closer = std::thread::spawn(move || {
             entered_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_GUARD)
                 .expect("multi_get should invoke AsRef before taking an open stripe");
             closer_engine.close().unwrap();
             closed_tx.send(()).unwrap();

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{Owned, build_with, case_keys, edge_builder, edge_records, owned_record};
-use crate::PartitionKey;
+use crate::PrefixFilter;
 use crate::block::Value;
 use crate::chunk::ChunkPool;
 use crate::run::{
@@ -22,11 +22,18 @@ fn dictionary() -> Arc<SharedDictionary> {
     super::dictionary::trained(5, Arc::default())
 }
 
-const RULES: [PartitionKey; 4] = [
-    PartitionKey::WholeKey,
-    PartitionKey::Prefix(1),
-    PartitionKey::Prefix(3),
-    PartitionKey::Until(0xff),
+const RULES: [PrefixFilter; 5] = [
+    PrefixFilter::None,
+    PrefixFilter::Prefix(1),
+    PrefixFilter::Prefix(3),
+    PrefixFilter::Segments {
+        delim: 0xff,
+        count: 1,
+    },
+    PrefixFilter::Segments {
+        delim: b'/',
+        count: 2,
+    },
 ];
 
 /// The newest version of each key.
@@ -87,15 +94,16 @@ fn runs(seed: u64, cases: usize) {
         let mut again = rng;
         let (mut builder, encoding) = edge_builder(&mut rng, &dictionary);
         let rule = RULES[rng.below(RULES.len())];
-        builder.partition_by(rule);
+        let bottom = rng.below(2) == 0;
+        builder.prefix_filter(rule, bottom);
         let run = build_with(builder, &records);
-        let context = format!("case {case} {encoding} {rule:?}");
+        let context = format!("case {case} {encoding} {rule:?} bottom={bottom}");
         let (mut builder, _) = edge_builder(&mut again, &dictionary);
-        builder.partition_by(rule);
+        builder.prefix_filter(rule, bottom);
         let rebuilt = build_with(builder, &records);
         assert_eq!(rebuilt.as_bytes(), run.as_bytes(), "{context}");
         let newest = newest(&records);
-        reach[0] += usize::from(run.partition().is_some());
+        reach[0] += usize::from(run.prefix_filter().is_some());
         reach[1] += usize::from(run.block_count() > newest.len());
         reach[2] += usize::from(
             keys.iter()
@@ -104,29 +112,26 @@ fn runs(seed: u64, cases: usize) {
         reach[3] += usize::from(records.is_empty());
 
         let key_words: Vec<u8> = run.filter_words().flatten().collect();
-        let partition_words: Vec<u8> = run.partition_filter_words().flatten().collect();
-        let tag = run.partition().map_or(0, |partition| partition.tag());
+        let prefix_words: Vec<u8> = run.prefix_filter_words().flatten().collect();
+        let tag = run.prefix_filter().map_or(0, |pf| pf.tag());
         let dict = (run.view().dictionary_id != 0).then(|| Arc::clone(&dictionary));
-        let reload = |keys: &[u8], partition: &[u8], tag, rule| {
-            let filters = PersistedFilters {
-                keys,
-                partition,
-                tag,
-                rule,
-            };
+        let reload = |keys: &[u8], prefix: &[u8], tag| {
+            let filters = PersistedFilters { keys, prefix, tag };
             let bytes = run.as_bytes().into_owned();
             Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone())
                 .unwrap()
                 .0
         };
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
-        let reloaded = [
-            reload(&key_words, &partition_words, tag, rule),
-            reload(&key_words, &partition_words, tag, other),
-            reload(&[], &[], 0, rule),
-        ];
+        let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
         assert_eq!(reloaded[0].filter_bytes(), run.filter_bytes(), "{context}");
-        assert_eq!(reloaded[2].filter_bytes(), 0, "{context}");
+        assert_eq!(
+            reloaded[0].prefix_filter_bytes(),
+            run.prefix_filter_bytes(),
+            "{context}"
+        );
+        assert_eq!(reloaded[1].filter_bytes(), 0, "{context}");
+        assert_eq!(reloaded[1].prefix_filter_bytes(), 0, "{context}");
 
         let mut probes: Vec<Vec<u8>> = keys.clone();
         probes.extend((0..64).map(|_| near(&mut rng, &keys)));
@@ -145,13 +150,16 @@ fn runs(seed: u64, cases: usize) {
                 .map(|first| (first.0.clone(), records.last().unwrap().0.clone()));
             assert_eq!(range, expected, "{context}");
 
-            // The rule the engine routes by: the one that built the filter,
-            // except for the reload under another rule.
-            let routing = if index == 2 { other } else { rule };
-            assert!(
-                index != 2 || !read.excludes_partition(rng.next()),
-                "{context}"
-            );
+            // A probe under another rule's tag is never excluded.
+            if other != PrefixFilter::None {
+                assert!(
+                    !read.excludes_prefix(crate::run::PrefixProbe {
+                        tag: other.tag(),
+                        hash: rng.next(),
+                    }),
+                    "{context}"
+                );
+            }
             for probe in &probes {
                 let want = newest.get(probe.as_slice()).map(|r| (r.1, r.2.clone()));
                 let found = read
@@ -163,8 +171,8 @@ fn runs(seed: u64, cases: usize) {
                 assert_eq!(viewed, want.as_ref().map(|w| w.0), "{context}");
                 if want.is_some() {
                     assert!(!read.excludes(probe, &mut None), "{context} {probe:02x?}");
-                    if let Some(hash) = routing.hash_of(probe) {
-                        assert!(!read.excludes_partition(hash), "{context} {probe:02x?}");
+                    if let Some(p) = rule.probe(probe) {
+                        assert!(!read.excludes_prefix(p), "{context} {probe:02x?}");
                     }
                 }
             }

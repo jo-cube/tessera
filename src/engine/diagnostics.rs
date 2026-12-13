@@ -138,8 +138,10 @@ pub struct LevelMemory {
     pub segment_table: usize,
     /// Block index entries, keys and rebuilt restart heads.
     pub index: usize,
-    /// Bloom filters.
+    /// Whole-key Bloom filters.
     pub filters: usize,
+    /// Prefix Bloom filters.
+    pub prefix_filters: usize,
     /// Footers.
     pub footer: usize,
     /// Physical chunk metadata and prepared dictionary memory.
@@ -194,6 +196,7 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
                 level.segment_table += m.segment_table;
                 level.index += m.index;
                 level.filters += m.filters;
+                level.prefix_filters += m.prefix_filters;
                 level.footer += m.footer;
                 level.physical += m.physical;
                 level.blocks += run.run.view().block_count();

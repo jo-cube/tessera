@@ -20,7 +20,8 @@ pub enum ErrorKind {
     /// configured for, such as a checkpoint of an in-memory engine.
     Config,
     /// A key, value, record, metadata blob or keyspace name outside its
-    /// limits, or a keyspace this engine cannot create.
+    /// limits, invalid [`KeyspaceOptions`](crate::KeyspaceOptions), or a
+    /// keyspace this engine cannot create.
     InvalidInput,
     /// Writer admission found no memory it can reclaim for this write.
     MemoryLimit,

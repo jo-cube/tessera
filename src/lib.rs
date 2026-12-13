@@ -54,7 +54,9 @@
 //! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
 //! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
 //! and releases `LOCK` without writing. Writes spread across memtable
-//! partitions by [`Options::partition_key`].
+//! partitions by [`Options::partition_key`]. [`Engine::keyspace_with`] sets
+//! a keyspace's [`KeyspaceOptions`], such as a [`PrefixFilter`] that lets
+//! prefix scans skip runs that lack the prefix; checkpoints save them.
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!
@@ -117,9 +119,9 @@ mod memtable;
 mod run;
 
 pub use engine::{
-    Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceStats, MAX_KEY_LEN,
-    MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN, MultiGet, Options, PartitionKey,
-    Reader, Result, Scan, Snapshot, Stats, WriteBatch,
+    Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceOptions, KeyspaceStats,
+    MAX_KEY_LEN, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN, MultiGet, Options,
+    PartitionKey, PrefixFilter, Reader, Result, Scan, Snapshot, Stats, WriteBatch,
 };
 
 #[cfg(feature = "diagnostics")]

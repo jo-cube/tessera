@@ -366,7 +366,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&4u32.to_le_bytes());
+    run.extend_from_slice(&5u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -477,7 +477,7 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         &[0; 8],
         &[0; 4],
         &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[4, 0, 0, 0],
+        &[5, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -784,7 +784,11 @@ fn runtime_descriptor_owns_its_storage_and_an_optional_filter() {
 
 #[test]
 fn uncompressed_reads_borrow_the_run_and_never_use_the_workspace() {
-    let run = build(Codec::None, &sample_records(200), 256);
+    let mut records = sample_records(200);
+    // Vary one value in the probed block so it stores contiguous values rather
+    // than byte planes, while another block stays fixed-width and planed.
+    records[150].2 = Some(b"variable-width-value-150".to_vec());
+    let run = build(Codec::None, &records, 256);
     let mut workspace = ReadWorkspace::new();
     let ranges: Vec<_> = run.chunks().map(<[u8]>::as_ptr_range).collect();
     let found = run.get(b"key00150", &mut workspace).unwrap().unwrap();
@@ -792,6 +796,11 @@ fn uncompressed_reads_borrow_the_run_and_never_use_the_workspace() {
         panic!("expected a value");
     };
     assert!(ranges.iter().any(|range| range.contains(&value.as_ptr())));
+    assert_eq!(workspace.capacity(), 0);
+
+    // Byte-planed uncompressed blocks still allocate no workspace scratch.
+    let found = run.get(b"key00180", &mut workspace).unwrap().unwrap();
+    assert_eq!(found.value, Value::Bytes(b"value-180"));
     assert_eq!(workspace.capacity(), 0);
 
     let mut cursor = run.cursor(&mut workspace);
@@ -920,8 +929,8 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("previous version", |b, l| put_u32(b, l.footer + 40, 3), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 4), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 6), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -1602,4 +1611,105 @@ fn uncompressed_record_errors_point_to_the_physical_metadata() {
     let error = Run::new(bytes).unwrap_err();
     assert_eq!(error.kind, RunCorruption::Block(Corruption::OutOfOrder));
     assert_eq!(error.offset, HEADER + 13 + 12 + 4);
+}
+
+#[test]
+fn damaged_byte_plane_blocks_are_rejected_by_recovery() {
+    let records: Vec<Owned> = (0..12u32)
+        .map(|i| {
+            let key = format!("k{i:03}").into_bytes();
+            let val: Vec<u8> = (0..8u8)
+                .map(|b| (i as u8).wrapping_mul(29).wrapping_add(b * 7))
+                .collect();
+            (key, 0, Some(val))
+        })
+        .collect();
+    let built = build(Codec::None, &records, 4096);
+    let blocks = decoded_blocks(&built.as_bytes());
+    assert_eq!(blocks.len(), 1);
+    let valid_block = &blocks[0];
+    assert_ne!(
+        valid_block[0] & crate::block::BYTE_PLANES,
+        0,
+        "fixed-width run block must use byte planes"
+    );
+
+    let assemble_plane = |codec: Codec, block: &[u8]| {
+        let frames = [(
+            codec_byte(codec),
+            block.len() as u32,
+            compress(codec, block),
+        )];
+        assemble_frames_with_min(&frames, b"k000", &[b"k011"], 12)
+    };
+
+    // Intact run recovers cleanly under every codec and serves point, batch and scan reads.
+    for codec in CODECS {
+        let intact = assemble_plane(codec, valid_block);
+        let run = Run::new(intact).unwrap();
+        assert_eq!(all(&run), records);
+        for (key, seq, val) in &records {
+            assert_eq!(newest(&run, key), Some((*seq, val.clone())));
+        }
+        let keys: Vec<&[u8]> = records.iter().map(|(k, _, _)| k.as_slice()).collect();
+        let indices: Vec<usize> = (0..keys.len()).collect();
+        let mut ws = ReadWorkspace::new();
+        let mut batch = vec![None; keys.len()];
+        run.view()
+            .get_many(&keys, &indices, &mut ws, |i, ver| {
+                batch[i] = ver.map(|v| (v.seq, owned_value(v.value)));
+            })
+            .unwrap();
+        for (i, (_, seq, val)) in records.iter().enumerate() {
+            assert_eq!(batch[i], Some((*seq, val.clone())));
+        }
+    }
+
+    let cases: [(&str, HeaderMutation, Corruption); 6] = [
+        (
+            "truncated plane",
+            |b| b.truncate(b.len() - 1),
+            Corruption::Truncated,
+        ),
+        (
+            "widened plane tag",
+            |b| b[13] = 12 + 1,
+            Corruption::Truncated,
+        ),
+        (
+            "narrowed plane tag",
+            |b| b[13] = 4 + 1,
+            Corruption::InvalidRestarts,
+        ),
+        (
+            "width below plane bound",
+            |b| b[13] = 1 + 1,
+            Corruption::InvalidRestarts,
+        ),
+        (
+            "width above plane bound",
+            |b| b[13] = 65 + 1,
+            Corruption::InvalidRestarts,
+        ),
+        (
+            "planes without fixed value",
+            |b| b[0] &= !crate::block::FIXED_VALUE,
+            Corruption::InvalidRestarts,
+        ),
+    ];
+
+    for codec in CODECS {
+        for (name, mutate, expected) in &cases {
+            let mut damaged = valid_block.clone();
+            mutate(&mut damaged);
+            let run_bytes = assemble_plane(codec, &damaged);
+            let err = Run::new(run_bytes.as_slice()).expect_err(name);
+            assert_eq!(
+                err.kind,
+                RunCorruption::Block(*expected),
+                "{codec:?} {name}"
+            );
+            assert_read_paths_are_safe(&run_bytes);
+        }
+    }
 }
