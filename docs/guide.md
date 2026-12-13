@@ -271,8 +271,8 @@ Admission evaluates three states from ledger totals at grant time:
   delete reserve, relief rotates any non-empty active memtable.
 
 Caches admit a new entry only while the total charge stays at or below `W`
-with the entry added; otherwise the read returns
-its result without caching it. Cached entries therefore never take memory
+with the entry and any growth of the cache's own charge added; otherwise the
+read returns its result without caching it. Cached entries therefore never take memory
 writers need and are not among the overshoots below.
 
 Flushes and compactions share `B`. Dictionary training sizes its sample
@@ -385,7 +385,8 @@ miss.
   lock contention. At a fixed read demand, hits reduce reader CPU.
 - **Accounting:** each entry charges power-of-two allocator-rounded sizes for
   the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
-  128 bytes for map/queue slots.
+  128 bytes for map/queue slots. Each shard's filter of first misses (one 8-byte word
+  per slot) grows on demand and is charged too.
 
 #### Block cache
 
