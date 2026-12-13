@@ -299,26 +299,9 @@ impl<'e> BuiltFlush<'e> {
         let (cohort, _release) = claim.publish();
         for table in cohort.tables() {
             table.retire();
-            // `Cohort` holds the engine's sole `Arc<FrozenMemtable>` (queue,
-            // job and reader caches share `Arc<Cohort>`), and snapshots clone
-            // the table under `shared.read()`, so a count above 1 means a
-            // snapshot holds the whole table.
-            let charged = table.memory().charged;
-            let held = if Arc::strong_count(table) > 1 {
-                charged
-            } else {
-                table.held_by_snapshots()
-            };
-            shared.retire(table.family() as Weak<dyn Send + Sync>, held, None);
-            // `cohort` frees the table after the lock is released; until then
-            // the rest of its charge is counted through the table itself.
-            if held < charged {
-                shared.retire(
-                    Arc::downgrade(table) as Weak<dyn Send + Sync>,
-                    charged - held,
-                    None,
-                );
-            }
+            // The family's credit follows whole-table references and earlier
+            // views through their releases, including while the cohort drops.
+            shared.retire(super::Retired::Memtable(table.retained_credit()));
         }
         if notify_compaction {
             // Requested under the lock so a reader who sees the run also sees

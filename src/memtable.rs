@@ -392,8 +392,6 @@ struct View {
     pin: Weak<()>,
     /// The table's `detached` when it was taken.
     mark: usize,
-    /// The table's `live` when it was taken: the charge of the tree it holds.
-    live: usize,
 }
 
 impl View {
@@ -481,19 +479,6 @@ impl Table {
             .iter()
             .find(|view| view.is_alive())
             .map_or(0, |view| self.detached - view.mark)
-    }
-
-    /// What this table's live snapshots hold without the table: the newest
-    /// one's tree and the history pinned since the oldest. A node an older
-    /// snapshot holds that the newest does not was detached between them,
-    /// so the two cover every snapshot.
-    fn held_by_views(&self) -> usize {
-        let mut views = self.views.iter().filter(|view| view.is_alive());
-        let Some(oldest) = views.next() else {
-            return 0;
-        };
-        let newest = views.next_back().unwrap_or(oldest);
-        newest.live + (newest.mark - oldest.mark)
     }
 
     /// Whether `key` has a slot, and what writing it would detach: every
@@ -950,7 +935,6 @@ impl Memtable {
         recent.views.push(View {
             pin: Arc::downgrade(&pin),
             mark: table.detached,
-            live,
         });
         let credit = table.credit.view(table.detached, live);
         let snapshot = Arc::new(FrozenMemtable {
@@ -1121,17 +1105,9 @@ impl FrozenMemtable {
         self.table.memory()
     }
 
-    /// A reference that lives while this table, the table it came from, or
-    /// any snapshot of that table does.
-    pub(crate) fn family(&self) -> Weak<()> {
-        Arc::downgrade(&self.table.family)
-    }
-
-    /// An upper estimate of what the live snapshots of this table hold once
-    /// this table is dropped, in the terms of its charge: at most
-    /// [`MemoryUsage::charged`], and zero without live snapshots.
-    pub(crate) fn held_by_snapshots(&self) -> usize {
-        self.table.held_by_views()
+    /// Observes this family's charge after publication, until its last view drops.
+    pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
+        self.table.credit.retained()
     }
 
     /// Returns an iterator that builds this table's runs one at a time, with

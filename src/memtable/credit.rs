@@ -1,7 +1,7 @@
 //! Owned credit for a writable tree and the snapshot views sharing its family.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::ledger::{Account, Charge, Ledger};
 
@@ -46,6 +46,25 @@ impl Family {
             used
         };
         self.charge.resize(bytes);
+    }
+}
+
+/// Observes a retired family's charge without keeping its allocations alive.
+pub(crate) struct RetainedCredit(Weak<Mutex<Family>>);
+
+impl RetainedCredit {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.upgrade().map_or(0, |family| {
+            family
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .charge
+                .bytes()
+        })
     }
 }
 
@@ -126,6 +145,10 @@ impl Credit {
             family.frozen = true;
             family.resize(family.used());
         });
+    }
+
+    pub(super) fn retained(&self) -> RetainedCredit {
+        RetainedCredit(Arc::downgrade(&self.family))
     }
 
     pub(super) fn retire(&self) {

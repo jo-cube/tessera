@@ -1556,7 +1556,7 @@ mod tests {
         let job = core.begin_flush().unwrap();
         let table = Arc::clone(job.claim.cohort().table(0).unwrap());
         assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
-        let (held, charged) = (table.held_by_snapshots(), table.memory().charged);
+        let (held, charged) = (first.tables[0].memory().charged, table.memory().charged);
         assert!(0 < held && held < charged, "held {held} of {charged}");
         drop(table);
         job.build().publish();
@@ -1572,6 +1572,34 @@ mod tests {
         assert_eq!(core.stats().snapshot_bytes, charged);
         drop(whole);
         assert_eq!(core.stats().snapshot_bytes, 0);
+    }
+
+    /// Whole-table and earlier views share one shrinking retirement charge,
+    /// whichever of them is released first.
+    #[test]
+    fn retired_memtables_follow_the_surviving_views() {
+        for whole_first in [false, true] {
+            let core = fixture(0);
+            core.put(b"key", &[1; 4096]).unwrap();
+            let before = core.snapshot();
+            core.put(b"key", &[2; 4096]).unwrap();
+            let job = core.begin_flush().unwrap();
+            let whole = core.snapshot();
+            job.build().publish();
+            assert_memtable_ledger(&core, 0);
+            let survivor = if whole_first {
+                drop(whole);
+                before
+            } else {
+                drop(before);
+                whole
+            };
+            assert_memtable_ledger(&core, 0);
+            assert_eq!(core.read_shared().retained().sources, 1);
+            drop(survivor);
+            assert_memtable_ledger(&core, 0);
+            assert_eq!(core.read_shared().retained().bytes, 0);
+        }
     }
 
     /// A merge workspace's decode buffers and contexts are charged with its

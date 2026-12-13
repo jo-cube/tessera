@@ -888,7 +888,6 @@ fn snapshots_that_outlive_their_table_are_charged_for_their_history() {
     table.put(b"key", 4, &[4; 4096]).unwrap();
     let owner = table.freeze();
     let held = newest.memory().charged + history;
-    assert_eq!(owner.held_by_snapshots(), held);
     drop(owner);
     assert_eq!(ledger.held(Account::Retained), held);
     drop(middle);

@@ -415,11 +415,22 @@ struct SharedState {
 }
 
 /// A source the engine released, with the bytes it accounts for.
-struct Retired {
-    source: Weak<dyn Send + Sync>,
-    bytes: usize,
-    /// For a run, key filter and physical segment metadata bytes.
-    held_bytes: Option<usize>,
+enum Retired {
+    Run {
+        source: Weak<dyn Send + Sync>,
+        bytes: usize,
+        held_bytes: usize,
+    },
+    Memtable(crate::memtable::credit::RetainedCredit),
+}
+
+impl Retired {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Run { source, .. } => source.strong_count() > 0,
+            Self::Memtable(credit) => credit.is_alive(),
+        }
+    }
 }
 
 /// What snapshots alone keep.
@@ -432,8 +443,7 @@ struct Retained {
 }
 
 impl SharedState {
-    /// `held_bytes` is `Some` for a run.
-    fn retire(&mut self, source: Weak<dyn Send + Sync>, bytes: usize, held_bytes: Option<usize>) {
+    fn retire(&mut self, retired: Retired) {
         // The cursor owns pruning progress. An insertion never walks all
         // snapshot-pinned sources, nor reallocates a flat retirement vector.
         if self
@@ -449,7 +459,7 @@ impl SharedState {
             .iter_mut()
             .zip(self.retired.range(self.retirement_cursor..))
         {
-            *slot = Some((id, retired.source.strong_count() == 0));
+            *slot = Some((id, !retired.is_alive()));
         }
         for (id, dead) in checked.into_iter().flatten() {
             self.retirement_cursor = (id.0, id.1 + 1);
@@ -457,19 +467,13 @@ impl SharedState {
                 self.retired.remove(&id);
             }
         }
-        if source.strong_count() > 0 {
+        if retired.is_alive() {
             let id = self.retirement_next;
             self.retirement_next = id
                 .checked_add(1)
                 .expect("retirement ordinals are exhausted");
-            self.retired.insert(
-                (held_bytes.is_some(), id),
-                Retired {
-                    source,
-                    bytes,
-                    held_bytes,
-                },
-            );
+            self.retired
+                .insert((matches!(retired, Retired::Run { .. }), id), retired);
         }
     }
 
@@ -478,17 +482,17 @@ impl SharedState {
     fn retained(&self) -> Retained {
         self.retired
             .values()
-            .filter(|retired| retired.source.strong_count() > 0)
+            .filter(|retired| retired.is_alive())
             .fold(Retained::default(), |sum, retired| {
-                let filter = retired.held_bytes.unwrap_or(0);
-                let run = if retired.held_bytes.is_some() {
-                    retired.bytes
-                } else {
-                    0
+                let (bytes, run, filter) = match retired {
+                    Retired::Run {
+                        bytes, held_bytes, ..
+                    } => (bytes + held_bytes, *bytes, *held_bytes),
+                    Retired::Memtable(credit) => (credit.bytes(), 0, 0),
                 };
                 Retained {
                     sources: sum.sources + 1,
-                    bytes: sum.bytes + retired.bytes + filter,
+                    bytes: sum.bytes + bytes,
                     run_bytes: sum.run_bytes + run,
                     held_bytes: sum.held_bytes + filter,
                 }

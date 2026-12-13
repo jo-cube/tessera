@@ -583,11 +583,11 @@ impl SharedState {
                 continue;
             }
             input.run.retire();
-            self.retire(
-                input.run.retirement(),
-                input.run.stored_len(),
-                Some(input.run.held_bytes()),
-            );
+            self.retire(super::Retired::Run {
+                source: input.run.retirement(),
+                bytes: input.run.stored_len(),
+                held_bytes: input.run.held_bytes(),
+            });
         }
     }
 
