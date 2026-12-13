@@ -81,16 +81,18 @@ re-applying already-checkpointed offsets. Full program:
    for offsets only when a single writer or an application barrier guarantees
    no write happens between choosing the metadata and calling
    `checkpoint_with`.)
-2. **Use one keyspace per tumbling window and drop closed ones.** Once a window
-   closes and its final scan finishes, call `engine.drop_keyspace(name)` to
-   reclaim its runs immediately (unless held by a live snapshot).
-3. **Checkpoint at each commit barrier.** A checkpoint flushes nothing: it
-   writes the records changed since the previous checkpoint beside the files
-   it already holds. Its cost follows the writes since the previous one, and
-   checkpointing often adds no flushes or compaction.
-4. **Reopen and resume.** On restart, verify expected keyspaces exist (with
-   `existing_keyspace` or `engine.keyspaces()`), read each partition's
-   recovered offset, and replay from there.
+2. **Split polls at offset boundaries.** Keep one keyspace per window. After
+   each poll, divide the smallest next offset by the window size. Every window
+   below that index is complete, even if the poll crossed several boundaries.
+   Have one consumer coordinate writes and closes.
+3. **Record results before cleanup.** In order, scan each complete window
+   starting at `first-open` (initially zero). Write its result and the next
+   `first-open` index in one batch, then drop the window keyspace. Only
+   checkpointed results survive a crash. Use the window ID to deduplicate
+   deliveries to external sinks.
+4. **Reopen and resume.** Retry drops below the recovered marker and finish
+   any pending closes before replaying from each partition's stored offset.
+   Reject writes below the marker before opening a window keyspace.
 
 ```rust,ignore
 // Keys start with their stream partition: each batch below locks one memtable partition.
@@ -106,8 +108,7 @@ batch.put(&state, b"p0/user-7", b"count=3");
 batch.put(&win, b"p0/user-7", b"1");
 batch.put(&offsets, b"p0/offset", &next_offset.to_be_bytes());
 engine.write(&batch)?;
-// Checkpoint at each commit barrier; drop old windows after scanning:
-engine.drop_keyspace("win-0")?;
+engine.checkpoint()?;
 ```
 
 ### Bulk loading and write-heavy tuning
