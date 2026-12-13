@@ -565,6 +565,7 @@ impl Core {
             if room(ledger) || stopping() {
                 return Relief::Retry;
             }
+            let epoch = self.cohorts.current_epoch();
             let mut stuck = false;
             if self.level0_full() {
                 match self.compact(self.policy, &mut MergeWorkspace::new()) {
@@ -638,6 +639,11 @@ impl Core {
             if room(ledger) {
                 return Relief::Retry;
             }
+            // A rotation by another writer during this turn left a cohort
+            // or a run this turn's checks did not see.
+            if self.cohorts.current_epoch() != epoch {
+                continue;
+            }
             return Relief::Refused;
         }
     }
@@ -701,6 +707,82 @@ mod tests {
             assert!(!parked, "relief waited for a failed flusher");
             assert!(core.cohorts.has_room());
         });
+    }
+
+    /// Pauses relief before its rotation while another writer freezes every
+    /// active table, leaving empty successors. With `flush_paused`, the
+    /// flusher holds the cohort unpublished until relief answers; otherwise
+    /// it publishes first. Usage stays at the writer ceiling throughout.
+    /// Returns relief's answer and whether it parked.
+    fn relief_after_a_lost_rotation(flush_paused: bool) -> (Engine, Relief, bool) {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let ceiling = ledger.writer_limits().0;
+        let fill = || ledger.charge(Account::Runs, ceiling.saturating_sub(ledger.used()));
+        engine.ks().put(b"active", &[0; 4096]).unwrap();
+        let initial = fill();
+        let (ready, paused) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        *core.before_relief_freeze.lock().unwrap() = Some(Arc::new(move || {
+            ready.send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }));
+        let (building, built) = mpsc::channel();
+        let (publish, published) = mpsc::channel::<()>();
+        let published = Mutex::new(published);
+        if flush_paused {
+            *core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+                building.send(()).unwrap();
+                // Released when the sender drops.
+                let _ = published.lock().unwrap().recv();
+            }));
+        }
+        let (relief, parked) = std::thread::scope(|scope| {
+            let relief = scope.spawn(|| core.relieve(true, None));
+            paused.recv().unwrap();
+            assert_eq!(core.freeze_if(|_| true), Some(true));
+            if flush_paused {
+                built.recv().unwrap();
+            } else {
+                crate::test_support::wait_until(|| core.cohorts.pending().is_none());
+            }
+            let pin = fill();
+            assert!(ledger.used() >= ceiling);
+            let waits = ledger.wait_count();
+            resume.send(()).unwrap();
+            crate::test_support::wait_until(|| relief.is_finished() || ledger.wait_count() > waits);
+            let parked = ledger.wait_count() > waits;
+            drop((initial, pin));
+            drop(publish);
+            (relief.join().unwrap(), parked)
+        });
+        (engine, relief, parked)
+    }
+
+    /// A rotation that another writer wins after relief's checks leaves a
+    /// pending cohort: relief waits for its flush instead of refusing.
+    #[test]
+    fn admission_at_capacity_waits_for_a_rotation_it_lost() {
+        let (_engine, relief, parked) = relief_after_a_lost_rotation(true);
+        assert!(parked, "relief answered {relief:?} with a cohort pending");
+        assert!(matches!(relief, Relief::Retry));
+    }
+
+    /// A lost rotation whose flush publishes before relief resumes leaves a
+    /// level-0 run to reclaim: relief moves it before refusing.
+    #[test]
+    fn admission_at_capacity_reclaims_a_flush_it_did_not_see() {
+        let (engine, relief, _) = relief_after_a_lost_rotation(false);
+        let level0 = engine.core.read_shared().level0_flushes;
+        assert_eq!(level0, 0, "relief answered {relief:?} without reclaiming");
+        assert!(!matches!(relief, Relief::Failed(_)), "{relief:?}");
     }
 
     #[test]
