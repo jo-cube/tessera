@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
-const PARALLEL_OPS: usize = 64;
+const PARALLEL_OPS: usize = 32;
 // Spin briefly while waiting off-lock for a short group to finish, then park.
 const SPIN_BUDGET: Duration = Duration::from_micros(20);
 const SPIN_POLLS: usize = 32;
