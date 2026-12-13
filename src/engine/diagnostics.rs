@@ -9,7 +9,7 @@ pub use super::stats::{EngineStats, FlushReport, KeyspaceDetail};
 pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
 pub use crate::chunk::{BuildCounters, Erasure};
-pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
+pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage, TreeWork, take_tree_work};
 pub use crate::run::{
     BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
 };

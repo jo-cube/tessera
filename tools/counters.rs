@@ -7,7 +7,7 @@
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT] [--copy-audit]
 //! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [--shared-writes] [SCENARIO...]`
+//! [--shared-writes] [--tree] [SCENARIO...]`
 //!
 //! `--cache-trace OPLOG` exports settled live-key block probes and publication
 //! events; `--cache-mixed` also replays writes with ten read-back gets each.
@@ -1241,7 +1241,105 @@ fn worst_point(
     drop(held);
 }
 
+/// Active-table operations with structured keys and grouped item batches.
+fn tree() {
+    fn emit(shape: &str, op: &str, n: usize) {
+        let w = diagnostics::take_tree_work();
+        println!(
+            "tree,{shape},{op},{n},{},{},{},{},{},{}",
+            w.nodes, w.comparisons, w.arena_reads, w.cow_nodes, w.cow_node_bytes, w.cow_chunk_bytes
+        );
+    }
+    fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    println!("tree,shape,op,count,nodes,comparisons,arena_reads,cow_nodes,node_bytes,chunk_bytes");
+    let mut rng = Rng(0x7472_6565);
+    for shape in ["C", "items"] {
+        let mut opts = Options::default();
+        opts.memtable_size = 256 << 20;
+        let engine = Engine::in_memory(opts).unwrap();
+        let ks = engine.keyspace("rows").unwrap();
+        let mut reader = engine.reader();
+        let mut rows = Vec::new();
+        if shape == "C" {
+            for i in 0..500_000 {
+                rows.push((key_bytes(i, Kind::Small), value(i, 0, Kind::Small, 0)));
+            }
+            rng.shuffle(&mut rows);
+        } else {
+            let mut items: Vec<_> = (0..480_u64).collect();
+            rng.shuffle(&mut items);
+            for item in items {
+                for j in 0..100 + mix(0x6974_656d ^ item) % 1901 {
+                    let loc = (mix(item) as u32).wrapping_add((j as u32).wrapping_mul(0x9e37_79b1));
+                    let h = mix((item << 32) ^ j);
+                    rows.push((
+                        format!("{:08x}/{loc:08x}", item * 2).into_bytes(),
+                        format!(
+                            "q={:04};t={:010}",
+                            h % 10_000,
+                            1_700_000_000 + (h >> 20) % 100_000_000
+                        )
+                        .into_bytes(),
+                    ));
+                }
+            }
+        }
+        diagnostics::take_tree_work();
+        if shape == "C" {
+            for (k, v) in &rows {
+                ks.put(k, v).unwrap();
+            }
+        } else {
+            for group in rows.chunks(256) {
+                let mut batch = WriteBatch::new();
+                for (k, v) in group {
+                    batch.put(&ks, k, v);
+                }
+                engine.write(&batch).unwrap();
+            }
+        }
+        emit(shape, "load", rows.len());
+        rng.shuffle(&mut rows);
+        for (k, v) in &rows[..50_000] {
+            assert_eq!(reader.get(&ks, k).unwrap().unwrap(), v.as_slice());
+        }
+        emit(shape, "hit", 50_000);
+        for (k, _) in &rows[..50_000] {
+            let mut missing = k.clone();
+            missing.push(0);
+            assert!(reader.get(&ks, &missing).unwrap().is_none());
+        }
+        emit(shape, "miss", 50_000);
+        if shape == "items" {
+            for i in 0..480 {
+                let prefix = format!("{:08x}/", i * 2);
+                let mut scan = reader.prefix(&ks, prefix.as_bytes());
+                let mut n = 0;
+                while scan.next().unwrap().is_some() {
+                    n += 1;
+                }
+                assert_eq!(n, 100 + mix(0x6974_656d ^ i) % 1901);
+            }
+            emit(shape, "prefix", 480);
+        }
+        drop(reader);
+        diagnostics::take_tree_work();
+        for (k, v) in &rows[..50_000] {
+            ks.put(k, v).unwrap();
+        }
+        emit(shape, "overwrite", 50_000);
+        assert_eq!(diagnostics::level0_flushes(&engine), 0);
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--tree") {
+        return tree();
+    }
     entry(None);
 }
 

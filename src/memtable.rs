@@ -67,7 +67,11 @@ use crate::chunk::ChunkPool;
 use crate::run::TARGET_BLOCK_COMPRESSED;
 use crate::run::{Encoding, RECORD_INPUT_OVERHEAD, Run, RunBuilder};
 mod arena;
+#[cfg(feature = "diagnostics")]
+mod work;
 use arena::{Arena, Location};
+#[cfg(feature = "diagnostics")]
+pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
 use credit::Credit;
 
@@ -217,6 +221,8 @@ fn node_buffer<T: Clone>(items: &[T]) -> Vec<T> {
 impl Clone for Node {
     /// Copies the node, sharing its updates and children.
     fn clone(&self) -> Self {
+        #[cfg(feature = "diagnostics")]
+        work::copied(self.bytes());
         match self {
             Self::Leaf(leaf) => Self::Leaf(Leaf {
                 slots: node_buffer(&leaf.slots),
@@ -240,8 +246,13 @@ impl Node {
 
 impl Leaf {
     fn search(&self, key: Key<'_>, arena: &Arena) -> Result<usize, usize> {
-        self.slots
-            .binary_search_by(|slot| key.order(slot.key(arena)))
+        #[cfg(feature = "diagnostics")]
+        work::visit();
+        self.slots.binary_search_by(|slot| {
+            #[cfg(feature = "diagnostics")]
+            work::compare(true);
+            key.order(slot.key(arena))
+        })
     }
 
     /// Splits an overfull leaf. Appending at the right edge leaves the left
@@ -266,8 +277,13 @@ impl Leaf {
 impl Branch {
     /// The child whose range holds `key`.
     fn route(&self, key: Key<'_>) -> usize {
-        self.separators
-            .partition_point(|separator| key.order(separator) != Ordering::Greater)
+        #[cfg(feature = "diagnostics")]
+        work::visit();
+        self.separators.partition_point(|separator| {
+            #[cfg(feature = "diagnostics")]
+            work::compare(false);
+            key.order(separator) != Ordering::Greater
+        })
     }
 
     /// Splits an overfull branch, like [`Leaf::split`].
@@ -621,9 +637,13 @@ impl Table {
                     node = &branch.children[at];
                 }
                 Node::Leaf(leaf) => {
-                    let at = leaf
-                        .slots
-                        .partition_point(|slot| start.order(slot.key(&self.arena)).is_lt());
+                    #[cfg(feature = "diagnostics")]
+                    work::visit();
+                    let at = leaf.slots.partition_point(|slot| {
+                        #[cfg(feature = "diagnostics")]
+                        work::compare(true);
+                        start.order(slot.key(&self.arena)).is_lt()
+                    });
                     return Records {
                         arena: &self.arena,
                         path,

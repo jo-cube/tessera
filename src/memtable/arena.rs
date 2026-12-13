@@ -93,7 +93,13 @@ impl Arena {
                 }
             };
             let copied = self.copy_charge(len);
+            #[cfg(feature = "diagnostics")]
+            let old = Arc::as_ptr(&self.pages[at]);
             let page = Arc::make_mut(&mut self.pages[at]);
+            #[cfg(feature = "diagnostics")]
+            if !std::ptr::eq(old, page) {
+                super::work::chunk(page.used);
+            }
             let offset = page.used;
             let mut end = offset;
             for part in parts {
