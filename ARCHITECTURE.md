@@ -590,17 +590,25 @@ or sequence order disagree as `ErrorKind::Corruption`.
   tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
-- **Multi-partition batches.** A caller applies its borrowed batch, then
-  drains up to eight groups of waiting callers. Each group holds at most
-  16 batches, 2048 operations and 1 MiB of payload. Larger individual
-  requests skip the queue. The caller groups operation indexes by partition,
-  locks the union in ascending order and reserves one contiguous range
-  after admission. Each operation keeps its original sequence offset.
-  A group that fails admission splits before reservation so each caller
-  can wait or fail independently. For queued groups of at least 64 operations,
-  waiting and arriving callers can claim partitions. The coordinator retains
-  every exclusive guard while the state moves to a job and back. It finishes
-  unclaimed work and joins only claimed jobs before releasing the locks.
+- **Multi-partition batches.** A leader drains queued callers into its own
+  first group (up to 16 batches, 2048 operations and 1 MiB of payload in
+  total) and hands leadership directly to the next waiting caller when it
+  leaves. Larger individual requests skip the queue. An uncontended small
+  batch (under 32 operations with no waiters) stays borrowed, and the leader
+  drains at most one warm follow-up group before releasing leadership. The
+  leader groups operation indexes by partition, locks the union in ascending
+  order and reserves one contiguous sequence range after admission; each
+  operation keeps its original offset. A group that fails admission or a
+  keyspace-liveness check splits before reservation so each caller waits or
+  fails independently. Any group of at least 32 operations publishes for
+  parallel partition inserts so both drained callers and late arrivals can
+  claim partitions while the leader retains every exclusive guard; the leader
+  finishes unclaimed or abandoned work and restores every partition before
+  unlocking. Waiting callers and helpers spin for a short bounded interval
+  off-lock before parking on a condition variable. Each queued caller
+  receives one reply, and parallel helpers finish on the group's commit
+  state, which a drop guard marks aborted on unwind so no participant hangs.
+  Per-thread caches recycle wait slots and small queued batch buffers.
   Single-partition batches stay on their partition's write queue.
 - **Shutdown.** Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line. Point operations
