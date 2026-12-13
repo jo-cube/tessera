@@ -583,10 +583,9 @@ fn pass<'a>(
         }
         // Keep no uncharged decode buffers or native contexts while idle.
         let mut workspace = MergeWorkspace::new();
-        let result =
-            core.compact_before(options, &mut workspace, quiet, core.partition_key, || {
-                training.finish(core, signal, options)
-            });
+        let result = core.compact_before(options, &mut workspace, quiet, || {
+            training.finish(core, signal, options)
+        });
         drop(workspace);
         // Writers stop at the level-0 stop until a step publishes, so a
         // claim after every step bounds the flushes an eligible keyspace

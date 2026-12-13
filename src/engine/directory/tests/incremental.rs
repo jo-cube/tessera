@@ -68,7 +68,14 @@ fn equivalent(
 fn seeded_publications_match_rebuilds_and_keep_snapshot_roots() {
     let mut rng = Rng(0x6c79_0e18_3d55);
     let mut spaces: Vec<_> = (0..3)
-        .map(|id| KeyspaceState::new(id, Arc::from(format!("s{id}")), 10))
+        .map(|id| {
+            KeyspaceState::new(
+                id,
+                Arc::from(format!("s{id}")),
+                10,
+                crate::PrefixFilter::None,
+            )
+        })
         .collect();
     let mut snapshots = Vec::new();
     let mut workspace = LogicalWorkspace::new();
@@ -141,7 +148,12 @@ fn seeded_publications_match_rebuilds_and_keep_snapshot_roots() {
             }
             (4, _, _) if step > 20 => {
                 // Dropping the scheduling/live owners cannot mutate a pinned directory.
-                *space = KeyspaceState::new(selected as u32, space.name.clone(), 10);
+                *space = KeyspaceState::new(
+                    selected as u32,
+                    space.name.clone(),
+                    10,
+                    crate::PrefixFilter::None,
+                );
                 transitions[4] += 1;
             }
             _ => {
@@ -626,7 +638,7 @@ fn large_flush_catalogs_keep_weighted_ranks_and_snapshot_pages() {
             key += 4;
         }
     }
-    let mut space = KeyspaceState::new(0, Arc::from("catalog"), 10);
+    let mut space = KeyspaceState::new(0, Arc::from("catalog"), 10, crate::PrefixFilter::None);
     space.levels = Levels::recovered(&entries, 1, 10);
     space.runs = entries.iter().map(|(_, _, run)| run.clone()).collect();
     publish(&mut space);

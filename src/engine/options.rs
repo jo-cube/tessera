@@ -217,6 +217,15 @@ impl Options {
             (usize::MAX / 2) as u64,
             "the cache's charges must not overflow the memory usage",
         )?;
+        if let PartitionKey::Segments { count, .. } = self.partition_key {
+            ConfigError::check(
+                "Options::partition_key",
+                count as u64,
+                1,
+                usize::MAX as u64,
+                "segment count must be at least one",
+            )?;
+        }
         Ok(())
     }
 }

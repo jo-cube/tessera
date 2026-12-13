@@ -81,7 +81,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.record_cache_size = 4 << 20;
     // Every key starts with its customer (`ada/...`): routing by it keeps each
     // single-customer batch and per-customer scan on one memtable partition.
-    options.partition_key = PartitionKey::Until(b'/');
+    options.partition_key = PartitionKey::Segments {
+        delim: b'/',
+        count: 1,
+    };
     let engine = Engine::open(&dir, options)?;
     let (rows, by_status, agg) = open_view(&engine)?;
 

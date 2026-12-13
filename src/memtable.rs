@@ -1191,8 +1191,8 @@ pub(crate) struct FlushSpace<'a> {
     pub(crate) dictionaries: Option<&'a crate::run::CapturedDictionary>,
     pub(crate) prefix: &'a [u8],
     pub(crate) cuts: &'a FlushCuts,
-    /// The rule runs build their partition filters by.
-    pub(crate) partition_key: crate::PartitionKey,
+    /// The rule runs build their prefix filters by.
+    pub(crate) prefix_filter: crate::PrefixFilter,
 }
 
 /// What a flush built for one [`FlushSpace`].
@@ -1377,7 +1377,7 @@ pub(crate) fn flush_merged(
                 if let Some(context) = spaces[at].dictionaries {
                     builder.set_captured(context);
                 }
-                builder.partition_by(spaces[at].partition_key);
+                builder.prefix_filter(spaces[at].prefix_filter, false);
                 builder
             })
             .add(key, record.seq, record.value)

@@ -322,6 +322,13 @@ fn error_kinds_by_failure() {
             ErrorKind::InvalidInput
         );
         assert_eq!(
+            engine
+                .keyspace_with(name, crate::KeyspaceOptions::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
             engine.drop_keyspace(name).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
@@ -702,6 +709,13 @@ fn close_stops_every_handle_but_snapshots_keep_reading() {
     assert_eq!(ks.stats().unwrap_err().kind(), ErrorKind::Stopped);
     assert_eq!(
         other.keyspace("data").unwrap_err().kind(),
+        ErrorKind::Stopped
+    );
+    assert_eq!(
+        other
+            .keyspace_with("data", crate::KeyspaceOptions::default())
+            .unwrap_err()
+            .kind(),
         ErrorKind::Stopped
     );
     assert_eq!(

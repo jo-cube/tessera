@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use crate::block::{Record, cmp_internal};
 
+use super::filter::PrefixProbe;
 use super::group::{GroupCursor, RunList};
 use super::logical::conflict;
 use super::reader::{ReadWorkspace, RunCursor, RunView};
@@ -347,25 +348,29 @@ impl<'a> MergeCursor<'a> {
     /// Moves to the first record whose user key starts with `prefix` and
     /// iterates only while keys do, with the behavior of
     /// [`RunCursor::seek_prefix`](super::reader::RunCursor::seek_prefix)
-    /// applied to every input. `partition`, if known, is the hash of the
-    /// partition key every key with the prefix has: a group whose run there
-    /// rules it out by its partition filter decodes nothing.
-    pub fn seek_prefix(&mut self, prefix: &[u8], partition: Option<u64>) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_prefix(prefix, partition))
+    /// applied to every input. `prefix_probe`, if known, is the tagged prefix
+    /// hash every key with the prefix shares: a group whose run there rules it
+    /// out by its prefix filter decodes nothing.
+    pub fn seek_prefix(
+        &mut self,
+        prefix: &[u8],
+        prefix_probe: Option<PrefixProbe>,
+    ) -> Result<(), CorruptRun> {
+        self.reposition(|cursor| cursor.seek_prefix(prefix, prefix_probe))
     }
 
     /// Moves every input before its first record at or above `target` and
     /// iterates only while keys are within `end`, with the behavior of
     /// [`RunCursor::seek_range`](super::reader::RunCursor::seek_range)
-    /// applied to every input, and `partition` as for
+    /// applied to every input, and `prefix_probe` as for
     /// [`seek_prefix`](Self::seek_prefix), for every key in bounds.
     pub fn seek_range(
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
-        partition: Option<u64>,
+        prefix_probe: Option<PrefixProbe>,
     ) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek_range(target, end, partition))
+        self.reposition(|cursor| cursor.seek_range(target, end, prefix_probe))
     }
 
     fn reposition(

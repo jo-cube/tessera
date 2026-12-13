@@ -1,5 +1,5 @@
 //! Tests for partition keys, routing, cuts, atomic multi-partition visibility,
-//! rule changes across reopens, partition filters, and a randomized
+//! rule changes across reopens, per-keyspace prefix filters, and a randomized
 //! model-based oracle across K = 1, 4 and 8.
 
 use super::*;
@@ -7,6 +7,10 @@ use crate::test_support::HANG_GUARD;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Barrier, mpsc};
+
+const fn seg(delim: u8, count: usize) -> PartitionKey {
+    PartitionKey::Segments { delim, count }
+}
 
 fn custom_prefix_4(key: &[u8]) -> Option<usize> {
     (key.len() >= 4).then_some(4)
@@ -16,10 +20,6 @@ fn custom_second_colon(key: &[u8]) -> Option<usize> {
     let first = key.iter().position(|&b| b == b':')?;
     let second = key[first + 1..].iter().position(|&b| b == b':')?;
     Some(first + 1 + second)
-}
-
-fn custom_until_slash(key: &[u8]) -> Option<usize> {
-    key.iter().position(|&b| b == b'/')
 }
 
 fn custom_oversized(key: &[u8]) -> Option<usize> {
@@ -106,9 +106,10 @@ fn filled_partitions(engine: &Engine) -> Vec<usize> {
 #[test]
 fn keys_the_rule_does_not_fit_spread_by_whole_key() {
     type MakeKey = fn(usize) -> String;
-    let unfit: [(PartitionKey, MakeKey); 3] = [
+    let unfit: [(PartitionKey, MakeKey); 4] = [
         (PartitionKey::Prefix(8), |i| format!("s{i}")),
-        (PartitionKey::Until(b':'), |i| format!("nodelim{i}")),
+        (seg(b':', 1), |i| format!("nodelim{i}")),
+        (seg(b':', 2), |i| format!("one:delim{i}")),
         (PartitionKey::Custom(custom_oversized), |i| {
             format!("bad{i}:x")
         }),
@@ -148,7 +149,7 @@ fn keys_the_rule_does_not_fit_spread_by_whole_key() {
 fn keys_sharing_a_partition_key_colocate_across_keyspaces() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         background_compaction: None,
         ..Options::default()
     })
@@ -194,7 +195,7 @@ fn reopening_with_another_rule_reads_everything_stored() {
         )
         .unwrap()
     };
-    let engine = open(4, PartitionKey::Until(b':'));
+    let engine = open(4, seg(b':', 1));
     let orders = engine.keyspace("orders").unwrap();
     let custom = engine.keyspace("custom").unwrap();
     orders.put(b"user42:order:1", b"open").unwrap();
@@ -262,12 +263,17 @@ fn scan_counts(engine: &Engine, ks: &Keyspace, prefix: &[u8]) -> [(usize, u64); 
     })
 }
 
-/// Writes items with even IDs below 64, keyed `<item:8 hex>/<location:4 hex>`,
+/// Writes items with even IDs below 64, keyed `{lead}{item:08x}/{location:04x}`,
 /// with `locations` each, and flushes them into one run.
-fn put_items(engine: &Engine, ks: &Keyspace, locations: impl Iterator<Item = u32> + Clone) {
+fn put_items(
+    engine: &Engine,
+    ks: &Keyspace,
+    lead: &str,
+    locations: impl Iterator<Item = u32> + Clone,
+) {
     for item in (0..64u32).step_by(2) {
         for location in locations.clone() {
-            let key = format!("{item:08x}/{location:04x}");
+            let key = format!("{lead}{item:08x}/{location:04x}");
             ks.put(key.as_bytes(), b"location").unwrap();
         }
     }
@@ -275,59 +281,139 @@ fn put_items(engine: &Engine, ks: &Keyspace, locations: impl Iterator<Item = u32
 }
 
 #[test]
-fn scans_of_an_absent_partition_key_decode_no_block_of_a_run_that_rules_it_out() {
-    for rule in [
-        PartitionKey::Until(b'/'),
-        PartitionKey::Prefix(8),
-        PartitionKey::Custom(custom_until_slash),
+fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
+    for (rule, lead) in [
+        (
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 1,
+            },
+            "",
+        ),
+        (
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 2,
+            },
+            "item/",
+        ),
+        (PrefixFilter::Prefix(8), ""),
     ] {
+        // Default WholeKey routing proves prefix filters are decoupled from
+        // memtable partitioning.
         let engine = Engine::in_memory(Options {
-            partitions: Some(1),
-            partition_key: rule,
+            partitions: Some(4),
             background_compaction: None,
             ..Options::default()
         })
         .unwrap();
-        let ks = engine.keyspace("items").unwrap();
-        // Two level-0 runs, each spanning every item.
-        put_items(&engine, &ks, (0..64).step_by(2));
-        put_items(&engine, &ks, (1..64).step_by(2));
-        for [present, absent] in [[(); 2]; 2].map(|_| {
-            [
-                scan_counts(&engine, &ks, b"00000020/"),
-                scan_counts(&engine, &ks, b"00000021/"),
-            ]
-        }) {
-            for (records, blocks) in present {
-                assert!(records == 64 && blocks > 0, "{rule:?}: {present:?}");
-            }
-            assert_eq!(absent, [(0, 0); 2], "{rule:?}");
-            // Into the bottom level, whose runs have no key filter and may
-            // copy blocks forward.
-            let mut ws = MergeWorkspace::new();
-            while engine.compact(&mut ws).unwrap().is_some() {}
+        let ks = engine
+            .keyspace_with("items", KeyspaceOptions::default().prefix_filter(rule))
+            .unwrap();
+        let plain = engine.keyspace("plain").unwrap();
+        // Sibling keyspace with no prefix filter pays nothing.
+        put_items(&engine, &plain, lead, 0..2);
+        assert_eq!(
+            engine
+                .core
+                .read_shared()
+                .keyspaces
+                .get(&plain.id())
+                .unwrap()
+                .runs
+                .iter()
+                .map(|r| r.run.prefix_filter_bytes())
+                .sum::<usize>(),
+            0,
+            "{rule:?}"
+        );
+
+        let present_prefix = format!("{lead}00000020/");
+        let absent_prefix = format!("{lead}00000021/");
+        // Two level-0 runs, each spanning every item (>= 16 records/item).
+        put_items(&engine, &ks, lead, (0..64).step_by(2));
+        put_items(&engine, &ks, lead, (1..64).step_by(2));
+        // Compact into the bottom level, then verify settled runs skip absent
+        // prefixes with 0 block decodes (and present scans return all 64).
+        let mut ws = MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        for (records, blocks) in scan_counts(&engine, &ks, present_prefix.as_bytes()) {
+            assert!(records == 64 && blocks > 0, "{rule:?}: settled present");
         }
+        assert_eq!(
+            scan_counts(&engine, &ks, absent_prefix.as_bytes()),
+            [(0, 0); 2],
+            "{rule:?}: settled absent"
+        );
+
+        // Beside settled data, add scattered-update level-0 flushes with only
+        // 1 or 2 locations per item (far below the 16-record bottom gate).
+        put_items(&engine, &ks, lead, 0..1);
+        put_items(&engine, &ks, lead, 1..3);
+        for (records, blocks) in scan_counts(&engine, &ks, present_prefix.as_bytes()) {
+            assert!(records == 64 && blocks > 0, "{rule:?}: writer present");
+        }
+        assert_eq!(
+            scan_counts(&engine, &ks, absent_prefix.as_bytes()),
+            [(0, 0); 2],
+            "{rule:?}: scattered L0 absent must load zero blocks"
+        );
     }
 }
 
 #[test]
-fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
-    let dir = temp_dir("partition-filter");
-    let options = |rule| Options {
+fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
+    let dir = temp_dir("prefix-filter");
+    let manual_opts = || Options {
         partitions: Some(1),
-        partition_key: rule,
         background_compaction: None,
         ..Options::default()
     };
-    let until_slash = PartitionKey::Until(b'/');
-    // Keys `<item>:<kind>/<location>`: `/` finds `<item>:<kind>`, every
-    // other rule below finds `<item>`, which the filter does not hold.
-    let engine = Engine::in_memory(options(until_slash)).unwrap();
-    let ks = engine.keyspace("items").unwrap();
+    let rule_a = PrefixFilter::Segments {
+        delim: b'/',
+        count: 2,
+    };
+    let rule_b = PrefixFilter::Segments {
+        delim: b':',
+        count: 1,
+    };
+    // Invalid zero segment count is rejected for both APIs.
+    assert_eq!(
+        Engine::in_memory(Options {
+            partition_key: PartitionKey::Segments {
+                delim: b'/',
+                count: 0,
+            },
+            ..manual_opts()
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Config
+    );
+
+    // Keys `item/<item>:<kind>/<location>`: `rule_a` (2 `/`-segments) extracts
+    // `item/<item>:<kind>`; `rule_b` (1 `:`-segment) extracts `item/<item>`.
+    let engine = Engine::in_memory(manual_opts()).unwrap();
+    assert_eq!(
+        engine
+            .keyspace_with(
+                "bad",
+                KeyspaceOptions::default().prefix_filter(PrefixFilter::Segments {
+                    delim: b'/',
+                    count: 0,
+                }),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let ks = engine
+        .keyspace_with("items", KeyspaceOptions::default().prefix_filter(rule_a))
+        .unwrap();
     for item in (0..64u32).step_by(2) {
         for kind in ['a', 'b'] {
             for location in 0..32u32 {
-                let key = format!("{item:08x}:{kind}/{location:04x}");
+                let key = format!("item/{item:08x}:{kind}/{location:04x}");
                 ks.put(key.as_bytes(), b"location").unwrap();
             }
         }
@@ -336,6 +422,7 @@ fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
     engine.checkpoint_to(&dir).unwrap();
     drop(ks);
     engine.close().unwrap();
+
     let run_files = || -> BTreeMap<_, _> {
         std::fs::read_dir(dir.join("runs"))
             .unwrap()
@@ -347,22 +434,61 @@ fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
     };
     let built = run_files();
 
-    for rule in [
-        until_slash,
-        PartitionKey::Until(b':'),
-        PartitionKey::Prefix(8),
-        PartitionKey::Custom(custom_prefix_4),
-        until_slash,
-    ] {
-        let engine = Engine::open(&dir, options(rule)).unwrap();
-        let ks = engine.existing_keyspace("items").unwrap().unwrap();
-        for (records, _) in scan_counts(&engine, &ks, b"00000020:") {
-            assert_eq!(records, 64, "{rule:?}");
+    // 1. Reopening with plain `keyspace` preserves the saved rule, and
+    // background compaction compacts before any handle is taken using it.
+    {
+        let engine = Engine::open(
+            &dir,
+            Options {
+                partitions: Some(1),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        // Force a compaction pass before taking any Keyspace handle.
+        engine.core.complete_compaction().unwrap();
+        let ks = engine.keyspace("items").unwrap();
+        for (records, _) in scan_counts(&engine, &ks, b"item/00000020:") {
+            assert_eq!(records, 64);
         }
-        if rule == until_slash {
-            assert_eq!(scan_counts(&engine, &ks, b"00000020:c/"), [(0, 0); 2]);
+        assert_eq!(
+            scan_counts(&engine, &ks, b"item/00000020:c/"),
+            [(0, 0); 2],
+            "reopened engine and pre-handle compaction must use saved rule"
+        );
+        // Leave the checkpoint on disk unchanged for the next phase.
+        drop(ks);
+        engine.close().unwrap();
+    }
+
+    // 2. Reopening, switching the rule to `rule_b` ignores old-tag filters
+    // until runs are rewritten, keeps old run files intact across checkpoints,
+    // and builds rewritten runs with `rule_b`.
+    {
+        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let old_handle = engine.existing_keyspace("items").unwrap().unwrap();
+        assert_eq!(
+            scan_counts(&engine, &old_handle, b"item/00000020:c/"),
+            [(0, 0); 2]
+        );
+
+        let ks = engine
+            .keyspace_with("items", KeyspaceOptions::default().prefix_filter(rule_b))
+            .unwrap();
+        // Present keys under rule_b remain visible; old filter is ignored
+        // (even through the older handle, because both share the atomic rule).
+        for handle in [&old_handle, &ks] {
+            for (records, _) in scan_counts(&engine, handle, b"item/00000020:") {
+                assert_eq!(records, 64);
+            }
+            // Old run's filter has rule_a's tag, so rule_b ignores it and
+            // loads a block to prove absence.
+            for (records, blocks) in scan_counts(&engine, handle, b"item/00000021:") {
+                assert_eq!(records, 0);
+                assert!(blocks > 0, "old-tag filter must be ignored under new rule");
+            }
         }
-        // Run files keep the filter whichever rule reads them.
+        // Checkpointing keeps old run files byte-identical while saving rule_b.
         ks.put(b"zzzz", b"later").unwrap();
         engine.checkpoint().unwrap();
         let files = run_files();
@@ -371,6 +497,34 @@ fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
                 .iter()
                 .all(|(path, bytes)| files.get(path) == Some(bytes))
         );
+        // Rewrite the runs by flushing and compacting into the bottom level:
+        // rewritten runs carry `rule_b` and skip absent `rule_b` prefixes.
+        engine.flush().unwrap();
+        let mut ws = MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        assert_eq!(
+            scan_counts(&engine, &ks, b"item/00000021:"),
+            [(0, 0); 2],
+            "rewritten runs must carry the new rule"
+        );
+        // Checkpoint and reopen: `rule_b` is now the saved rule.
+        engine.checkpoint().unwrap();
+        drop((old_handle, ks));
+        engine.close().unwrap();
+    }
+
+    {
+        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let ks = engine.existing_keyspace("items").unwrap().unwrap();
+        assert_eq!(scan_counts(&engine, &ks, b"item/00000021:"), [(0, 0); 2]);
+        // Turning the filter off replaces it with None for subsequent rewrites.
+        let ks = engine
+            .keyspace_with("items", KeyspaceOptions::default())
+            .unwrap();
+        for (records, blocks) in scan_counts(&engine, &ks, b"item/00000021:") {
+            assert_eq!(records, 0);
+            assert!(blocks > 0, "PrefixFilter::None must not probe old filters");
+        }
         drop(ks);
         engine.close().unwrap();
     }
@@ -380,7 +534,7 @@ fn partition_filters_survive_checkpoints_and_are_ignored_under_another_rule() {
 #[test]
 fn entity_scans_and_multi_get_lock_only_touched_partitions() {
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(4),
         background_compaction: None,
         ..Options::default()
@@ -552,7 +706,7 @@ fn scans_after_writes_take_shared_locks_and_share_views() {
 #[test]
 fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() {
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(4),
         background_compaction: None,
         ..Options::default()
@@ -795,7 +949,10 @@ fn oracle_keys_and_prefixes(rule: PartitionKey) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) 
             keys.extend([b"a".to_vec(), b"ab".to_vec(), b"p00".to_vec()]);
             prefixes.extend([b"p0".to_vec(), b"p002:item".to_vec(), b"a".to_vec()]);
         }
-        PartitionKey::Until(b':') => {
+        PartitionKey::Segments {
+            delim: b':',
+            count: 1,
+        } => {
             for g in 0..8u8 {
                 prefixes.push(format!("u{g}:").into_bytes());
                 for s in 0..5u8 {
@@ -814,7 +971,11 @@ fn oracle_keys_and_prefixes(rule: PartitionKey) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) 
                 b"no".to_vec(),
             ]);
         }
-        PartitionKey::Custom(_) => {
+        PartitionKey::Segments {
+            delim: b':',
+            count: 2,
+        }
+        | PartitionKey::Custom(_) => {
             for t in 0..4u8 {
                 for u in 0..3u8 {
                     prefixes.push(format!("t{t}:u{u}:").into_bytes());
@@ -1057,7 +1218,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
     // Reopen with another rule too and verify full recovery.
     let other = Options {
         partition_key: match rule {
-            PartitionKey::WholeKey => PartitionKey::Until(b':'),
+            PartitionKey::WholeKey => seg(b':', 1),
             _ => PartitionKey::WholeKey,
         },
         ..opts(reopen_k)
@@ -1087,9 +1248,10 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-const RULES: [PartitionKey; 4] = [
+const RULES: [PartitionKey; 5] = [
     PartitionKey::Prefix(4),
-    PartitionKey::Until(b':'),
+    seg(b':', 1),
+    seg(b':', 2),
     PartitionKey::WholeKey,
     PartitionKey::Custom(custom_second_colon),
 ];
@@ -1125,7 +1287,7 @@ fn long_model_oracle_matches_across_every_partition_count_and_rule() {
 fn skewed_single_partition_flushes_at_memtable_size() {
     let budget = 16 << 10;
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
         background_compaction: None,
@@ -1170,7 +1332,7 @@ fn skewed_single_partition_flushes_at_memtable_size() {
 fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
     let budget = 16 << 10;
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
         background_compaction: None,
@@ -1232,7 +1394,7 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
 fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
     let budget = 4 << 10;
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
         max_frozen_memtables: 2,
@@ -1320,7 +1482,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
 #[test]
 fn idle_engine_freezes_and_flushes_nothing() {
     let engine = Engine::in_memory(Options {
-        partition_key: PartitionKey::Until(b':'),
+        partition_key: seg(b':', 1),
         partitions: Some(8),
         ..Options::default()
     })
@@ -1345,7 +1507,7 @@ fn idle_engine_freezes_and_flushes_nothing() {
 fn level0_shape_matches_between_k1_and_k8() {
     let run = |k: usize| {
         let engine = Engine::in_memory(Options {
-            partition_key: PartitionKey::Until(b':'),
+            partition_key: seg(b':', 1),
             partitions: Some(k),
             memtable_size: 16 << 10,
             target_run_len: 8 << 10,

@@ -16,7 +16,7 @@ use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
 use super::filter::KeyHashes;
-use super::filter::{self as key_filter, KeyFilter, PartitionFilter};
+use super::filter::{self as key_filter, KeyFilter, PrefixProbe, RunPrefixFilter};
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
@@ -195,8 +195,8 @@ struct RunBacking<B> {
     restart_heads: Box<[u64]>,
     /// Boxed so that a run without one costs no more than a pointer.
     filter: Option<Box<KeyFilter>>,
-    /// The filter over the run's partition keys, boxed likewise.
-    partition: Option<Box<PartitionFilter>>,
+    /// The filter over the run's prefixes, boxed likewise.
+    prefix_filter: Option<Box<RunPrefixFilter>>,
     /// Where the smallest and largest user keys lie in `data`, or `None` for
     /// an empty run, found once so that a lookup can rule the run out
     /// without opening it.
@@ -356,7 +356,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: None,
-                partition: None,
+                prefix_filter: None,
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -376,7 +376,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         data: RunData<B>,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
-        (filter, partition): (Option<KeyFilter>, Option<PartitionFilter>),
+        (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -395,7 +395,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout,
                 restart_heads,
                 filter: filter.map(Box::new),
-                partition: partition.map(Box::new),
+                prefix_filter: prefix_filter.map(Box::new),
                 bounds,
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
@@ -504,32 +504,30 @@ impl<B: AsRef<[u8]>> Run<B> {
             .as_deref()
             .map_or(0, KeyFilter::build_bytes)
             + self
-                .partition()
-                .map_or(0, |partition| partition.filter().build_bytes())
+                .prefix_filter()
+                .map_or(0, |pf| pf.filter().build_bytes())
     }
 
     pub(crate) fn filter(&self) -> Option<&KeyFilter> {
         self.backing.filter.as_deref()
     }
 
-    /// The run's partition filter, usable or not, as a checkpoint keeps it.
-    pub(crate) fn partition(&self) -> Option<&PartitionFilter> {
-        self.backing.partition.as_deref()
+    /// The run's prefix filter, as a checkpoint keeps it.
+    pub(crate) fn prefix_filter(&self) -> Option<&RunPrefixFilter> {
+        self.backing.prefix_filter.as_deref()
     }
 
-    /// Returns the bytes of the run's partition filter, held beside the
-    /// stored bytes: about 1.25 per distinct partition key, or 0 without one.
-    pub fn partition_filter_bytes(&self) -> usize {
-        self.partition()
-            .map_or(0, |partition| partition.filter().bytes())
+    /// Returns the bytes of the run's prefix filter, held beside the
+    /// stored bytes: about 1.25 per distinct prefix, or 0 without one.
+    pub fn prefix_filter_bytes(&self) -> usize {
+        self.prefix_filter().map_or(0, |pf| pf.filter().bytes())
     }
 
-    /// Whether the run provably holds no key whose partition key hashes to
-    /// `hash` under the engine's rule. Opens nothing.
-    pub(crate) fn excludes_partition(&self, hash: u64) -> bool {
-        self.partition()
-            .and_then(PartitionFilter::usable)
-            .is_some_and(|filter| !filter.may_contain(hash))
+    /// Whether the run provably holds no key matching `probe` under the rule
+    /// that built its prefix filter. Opens nothing.
+    pub(crate) fn excludes_prefix(&self, probe: PrefixProbe) -> bool {
+        self.prefix_filter()
+            .is_some_and(|filter| filter.excludes(probe))
     }
 
     /// The run with one stored byte inverted and everything found at
@@ -571,7 +569,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 layout: self.backing.layout,
                 restart_heads: self.backing.restart_heads.clone(),
                 filter: self.backing.filter.clone(),
-                partition: self.backing.partition.clone(),
+                prefix_filter: self.backing.prefix_filter.clone(),
                 bounds: self.backing.bounds.clone(),
                 largest_block: self.backing.largest_block,
                 sample_weight: self.backing.sample_weight,
@@ -591,7 +589,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// physical segment metadata, charged beside stored bytes.
     pub fn held_bytes(&self) -> usize {
         self.filter_bytes()
-            + self.partition_filter_bytes()
+            + self.prefix_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
             + self
                 .backing
@@ -899,10 +897,10 @@ impl<B: AsRef<[u8]>> Run<B> {
             .flat_map(|filter| filter.encoded())
     }
 
-    pub(crate) fn partition_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
-        self.partition()
+    pub(crate) fn prefix_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
+        self.prefix_filter()
             .into_iter()
-            .flat_map(|partition| partition.filter().encoded())
+            .flat_map(|pf| pf.filter().encoded())
     }
 
     /// Contiguous serialization only for tests of the on-disk format.
@@ -961,17 +959,15 @@ impl Run<Vec<u8>> {
     ) -> Result<(Self, u64), CorruptRun> {
         let filters = PersistedFilters {
             keys: filter,
-            partition: &[],
+            prefix: &[],
             tag: 0,
-            rule: crate::PartitionKey::WholeKey,
         };
         Self::recover_persisted(data, filters, pool, dictionary)
     }
 
     /// Checks `data` and its persisted filters as [`new`](Self::new) does,
-    /// and that every key and partition key is in its filter. A partition
-    /// filter that `filters.rule` did not build is kept unchecked and
-    /// unusable.
+    /// and verifies every key against the key filter and every record's prefix
+    /// against the prefix filter under the rule decoded from `filters.tag`.
     pub(crate) fn recover_persisted(
         data: Vec<u8>,
         filters: PersistedFilters<'_>,
@@ -987,19 +983,27 @@ impl Run<Vec<u8>> {
                 .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
         };
         let filter = decode(filters.keys)?;
-        if filters.partition.is_empty() && filters.tag != 0 {
-            return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-        }
-        let usable = filters.tag != 0 && filters.tag == filters.rule.tag();
-        let partition = decode(filters.partition)?
-            .map(|filter| PartitionFilter::new(filter, filters.tag, usable));
-        let checked = partition
+        let (prefix_filter, rule) = if filters.prefix.is_empty() {
+            if filters.tag != 0 {
+                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+            }
+            (None, None)
+        } else {
+            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
+                .filter(|&rule| rule != crate::PrefixFilter::None)
+            else {
+                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+            };
+            let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
+            (Some(RunPrefixFilter::new(decoded, filters.tag)), Some(rule))
+        };
+        let checked = prefix_filter
             .as_ref()
-            .and_then(PartitionFilter::usable)
-            .map(|filter| (filter, filters.rule));
+            .zip(rule)
+            .map(|(pf, rule)| (pf.filter(), rule));
         let (seqs, reclaimable, sizes) =
             validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
-        let filters = (filter, partition);
+        let filters = (filter, prefix_filter);
         Self::pack_recovered(data, pool, dictionary, filters, seqs, reclaimable, sizes)
     }
 
@@ -1007,7 +1011,7 @@ impl Run<Vec<u8>> {
         data: Vec<u8>,
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
-        filter: (Option<KeyFilter>, Option<PartitionFilter>),
+        filter: (Option<KeyFilter>, Option<RunPrefixFilter>),
         seqs: Seqs,
         reclaimable: bool,
         sizes: BlockSizes,
@@ -1042,13 +1046,11 @@ impl Run<Vec<u8>> {
 pub(crate) struct PersistedFilters<'a> {
     /// The key filter's words, empty for none.
     pub(crate) keys: &'a [u8],
-    /// The partition filter's words, empty for none.
-    pub(crate) partition: &'a [u8],
-    /// [`PartitionKey::tag`](crate::PartitionKey) of the rule that built the
-    /// partition filter.
+    /// The prefix filter's words, empty for none.
+    pub(crate) prefix: &'a [u8],
+    /// [`PrefixFilter::tag`](crate::PrefixFilter) of the rule that built the
+    /// prefix filter (0 when `prefix` is empty).
     pub(crate) tag: u64,
-    /// The rule the engine routes by now.
-    pub(crate) rule: crate::PartitionKey,
 }
 
 /// A run's smallest and largest user keys, bytewise.
@@ -2495,7 +2497,7 @@ fn key_end(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
 fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
-    partition: Option<(&KeyFilter, crate::PartitionKey)>,
+    prefix_filter: Option<(&KeyFilter, crate::PrefixFilter)>,
     dictionary: Option<&SharedDictionary>,
 ) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
     let view = RunView {
@@ -2539,7 +2541,7 @@ fn validate(
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
-        let mut last_partition: Option<u64> = None;
+        let mut last_prefix: Option<u64> = None;
         previous_last.clone_from(&walk.key);
         let mut first_in_block = true;
         let mut separator_mismatch = false;
@@ -2564,12 +2566,12 @@ fn validate(
                 }
             }
             if !filter_mismatch
-                && let Some((filter, rule)) = partition
+                && let Some((filter, rule)) = prefix_filter
                 && let Some(hash) = rule.hash_of(key)
-                && last_partition != Some(hash)
+                && last_prefix != Some(hash)
             {
                 filter_mismatch = !filter.may_contain(hash);
-                last_partition = Some(hash);
+                last_prefix = Some(hash);
             }
         })
         .map_err(|error| frame.block_error(error))?;
@@ -2663,6 +2665,7 @@ pub(crate) struct RunMemory {
     pub segment_table: usize,
     pub index: usize,
     pub filters: usize,
+    pub prefix_filters: usize,
     pub footer: usize,
     pub physical: usize,
 }
@@ -2757,6 +2760,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             segment_table: 0,
             index: self.index_bytes(),
             filters: self.filter_bytes(),
+            prefix_filters: self.prefix_filter_bytes(),
             footer: FOOTER_LEN,
             physical: self.backing.data.held_bytes()
                 + size_of_val(&self.backing.sample_weight)

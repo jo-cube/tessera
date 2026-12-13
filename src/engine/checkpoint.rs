@@ -20,18 +20,17 @@
 //! ceiling are left out.
 //!
 //! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
-//! by the little-endian Bloom words of the key filter, then of the partition filter, the
-//! partition rule's tag (`u64`, 0 for none or a rule that cannot be compared across opens),
+//! by the little-endian Bloom words of the key filter, then of the prefix filter, the
+//! prefix filter rule's tag (`u64`, 0 for none),
 //! the key filter's length in bytes (`u32`) and a CRC-32 of everything after the run;
 //! `dicts/<16-hex-digit DictionaryId>`
 //! holds each referenced trained dictionary (format 1) with its CRC-32. The manifest records both
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
-//! in `run/filter.rs`; recovery validates runs and filter membership, then
-//! checks copies across runs, without rebuilding filters. A partition filter
-//! whose tag is not the opening engine's rule is kept for later checkpoints but
-//! neither checked nor used.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 3; see [`Manifest`])
-//! records the keyspaces with their IDs, names and level depths, the next
+//! in `run/filter.rs`; recovery validates runs and filter membership (validating each
+//! persisted prefix filter against the rule decoded from its own tag), then
+//! checks copies across runs, without rebuilding filters.
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 4; see [`Manifest`])
+//! records the keyspaces with their IDs, names, prefix filter rules and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
 //! sequence overrides, the table files, ceiling, next run ID counter and
 //! application metadata.
@@ -113,7 +112,7 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 3;
+const MANIFEST_VERSION: u32 = 4;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 const MANIFEST_HEADER_LEN: usize = 92;

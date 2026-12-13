@@ -665,9 +665,23 @@ fn recovery_names_each_resealed_inconsistency() {
     // The last keyspace counting a dictionary entry past the table, resealed.
     let mut bytes = manifest.encode().unwrap();
     let last = MANIFEST_HEADER_LEN + 2 * (KEYSPACE_ENTRY_LEN + 1);
-    bytes[last + 16..last + 20].copy_from_slice(&1u32.to_le_bytes());
+    bytes[last + 24..last + 28].copy_from_slice(&1u32.to_le_bytes());
     reseal(&mut bytes);
     rejected(&scratch, &bytes, ORDER);
+    // An invalid keyspace prefix-filter tag (unknown kind, reserved bits, zero
+    // segment count), resealed.
+    for bad_tag in [
+        3u64,
+        1u64 << 40,
+        2u64 | (u64::from(b'/') << 8),
+        2u64 | (u64::from(b'/') << 8) | (1 << 16) | (1u64 << 48),
+    ] {
+        let mut bytes = manifest.encode().unwrap();
+        let first = MANIFEST_HEADER_LEN;
+        bytes[first + 16..first + 24].copy_from_slice(&bad_tag.to_le_bytes());
+        reseal(&mut bytes);
+        rejected(&scratch, &bytes, "malformed keyspace table");
+    }
     // A dictionary entry of ID 0, and an active dictionary not listed.
     rejected(
         &scratch,
@@ -869,7 +883,7 @@ fn recovery_names_each_resealed_inconsistency() {
             );
         }
     }
-    // A non-zero partition filter tag without a partition filter is corruption.
+    // A non-zero prefix filter tag without a prefix filter is corruption.
     {
         let mut bytes = fs::read(&run_path).unwrap();
         let tag = bytes.len() - 16;
@@ -883,6 +897,109 @@ fn recovery_names_each_resealed_inconsistency() {
             &[(run_path.clone(), bytes), (manifest_path.clone(), resealed)],
             "filter",
         );
+    }
+    // Truncating the filter trailer below FILTER_TRAILER_LEN is corruption,
+    // both with the original manifest length and resealed to the shorter file.
+    {
+        let mut bytes = fs::read(&run_path).unwrap();
+        bytes.truncate(run.run_len as usize + 8);
+        rejected_files(&scratch, &[(run_path.clone(), bytes.clone())], "length");
+        let resealed = damaged(&|m| {
+            m.runs[0].len = bytes.len() as u64;
+            m.runs[0].sum = crc(&[&bytes]);
+        });
+        rejected_files(
+            &scratch,
+            &[(run_path.clone(), bytes), (manifest_path.clone(), resealed)],
+            ORDER,
+        );
+    }
+    // A keyspace with a prefix filter: a damaged tag (0 or unknown kind),
+    // truncated trailer or cleared prefix-filter bit is detected at recovery.
+    {
+        let pf_scratch = Scratch::new("prefix-filter-damage");
+        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let ks = engine
+            .keyspace_with(
+                "items",
+                crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Segments {
+                    delim: b'/',
+                    count: 2,
+                }),
+            )
+            .unwrap();
+        for i in 0..8u32 {
+            ks.put(format!("item/{i:04}/loc").as_bytes(), b"v").unwrap();
+        }
+        engine.flush().unwrap();
+        engine.checkpoint_to(&pf_scratch.0).unwrap();
+        drop(ks);
+        engine.close().unwrap();
+
+        let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
+        let pf_run = &pf_manifest.runs[0];
+        let pf_run_path = pf_scratch.0.join(RUNS).join(run_name(pf_run.id));
+        let original = fs::read(&pf_run_path).unwrap();
+        let reseal_run = |bytes: &[u8]| {
+            let mut copy = Manifest {
+                keyspaces: pf_manifest.keyspaces.clone(),
+                runs: pf_manifest.runs.clone(),
+                tables: pf_manifest.tables.clone(),
+                metadata: pf_manifest.metadata.clone(),
+                ..pf_manifest
+            };
+            copy.runs[0].len = bytes.len() as u64;
+            copy.runs[0].sum = crc(&[bytes]);
+            copy.encode().unwrap()
+        };
+        // Tag 0 or invalid tag beside a non-empty prefix filter.
+        for bad_tag in [0u64, 3u64, 2u64 | (u64::from(b'/') << 8)] {
+            let mut bytes = original.clone();
+            let tag_at = bytes.len() - 16;
+            bytes[tag_at..tag_at + 8].copy_from_slice(&bad_tag.to_le_bytes());
+            let end = bytes.len() - 4;
+            let sum = crc(&[&bytes[pf_run.run_len as usize..end]]);
+            bytes[end..].copy_from_slice(&sum.to_le_bytes());
+            let resealed = reseal_run(&bytes);
+            rejected_files(
+                &pf_scratch,
+                &[
+                    (pf_run_path.clone(), bytes),
+                    (pf_manifest_path.clone(), resealed),
+                ],
+                "filter",
+            );
+        }
+        // Cleared prefix-filter bits (with valid filter CRC and file CRC):
+        // membership validation against the tag's rule catches it.
+        {
+            let mut bytes = original.clone();
+            let key_len =
+                u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap())
+                    as usize;
+            let pf_start = pf_run.run_len as usize + key_len;
+            let pf_end = bytes.len() - 16;
+            assert!(pf_end > pf_start, "run carries a prefix filter");
+            bytes[pf_start..pf_end].fill(0);
+            let end = bytes.len() - 4;
+            let sum = crc(&[&bytes[pf_run.run_len as usize..end]]);
+            bytes[end..].copy_from_slice(&sum.to_le_bytes());
+            let resealed = reseal_run(&bytes);
+            rejected_files(
+                &pf_scratch,
+                &[
+                    (pf_run_path.clone(), bytes),
+                    (pf_manifest_path.clone(), resealed),
+                ],
+                "filter",
+            );
+        }
+        // Truncated inside the prefix filter words.
+        {
+            let mut bytes = original.clone();
+            bytes.truncate(bytes.len() - 20);
+            rejected_files(&pf_scratch, &[(pf_run_path.clone(), bytes)], "length");
+        }
     }
     // A keyspace level depth above 64 is corruption regardless of run count.
     rejected_files(
@@ -911,7 +1028,7 @@ fn recovery_names_each_resealed_inconsistency() {
 fn recovery_names_an_unsupported_manifest_version() {
     let scratch = Scratch::new("manifest-version");
     let manifest = keyspace_checkpoint(&scratch);
-    for version in [0, 1, 5, u32::MAX] {
+    for version in [0, 1, 3, 5, u32::MAX] {
         let mut bytes = manifest.encode().unwrap();
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
         reseal(&mut bytes);

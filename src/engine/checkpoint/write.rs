@@ -242,6 +242,7 @@ fn reclaim(
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
     active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
+    prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
     depth: usize,
@@ -302,6 +303,7 @@ impl Core {
                 .iter()
                 .map(|(&id, space)| ImageKeyspace {
                     active_dictionary: space.dictionaries.active(),
+                    prefix_filter: space.prefix_filter(),
                     id,
                     name: Arc::clone(&space.name),
                     depth: space.levels.depth(),
@@ -331,10 +333,10 @@ pub(super) fn run_parts(
         filter_sum.update(bytes);
         part(bytes)
     };
-    for word in run.filter_words().chain(run.partition_filter_words()) {
+    for word in run.filter_words().chain(run.prefix_filter_words()) {
         filter_part(&word)?;
     }
-    let tag = run.partition().map_or(0, |partition| partition.tag());
+    let tag = run.prefix_filter().map_or(0, |pf| pf.tag());
     filter_part(&tag.to_le_bytes())?;
     let key_filter_len = u32::try_from(run.filter_bytes()).expect("bounded filter");
     filter_part(&key_filter_len.to_le_bytes())?;
@@ -346,8 +348,7 @@ pub(super) const FILTER_TRAILER_LEN: usize = 16;
 
 /// The length of `run`'s checkpoint file.
 pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
-    (run.stored_len() + run.filter_bytes() + run.partition_filter_bytes() + FILTER_TRAILER_LEN)
-        as u64
+    (run.stored_len() + run.filter_bytes() + run.prefix_filter_bytes() + FILTER_TRAILER_LEN) as u64
 }
 
 struct Written {
@@ -505,6 +506,7 @@ fn write_runs(
                 .iter()
                 .map(|space| KeyspaceEntry {
                     active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
+                    prefix_filter: space.prefix_filter,
                     dictionaries: Vec::new(),
                     id: space.id,
                     name: space.name.to_string(),

@@ -10,7 +10,7 @@ use crate::chunk::ChunkPool;
 use std::sync::Arc;
 
 use super::codec::CDICT_ALLOWANCE;
-use super::filter::{self as key_filter, KeyFilter, PartitionChanges};
+use super::filter::{self as key_filter, KeyFilter, PrefixChanges};
 use super::frame::Frame;
 use super::merge::Step;
 use super::{
@@ -18,10 +18,10 @@ use super::{
     RECORD_INPUT_OVERHEAD, ReadError, Run, RunBuilder, RunView,
 };
 
-/// Bytes an output builder may hold for partition-key hashes even where the
-/// workspace leaves no room for filter scratch: 8,192 partition keys per run,
+/// Bytes an output builder may hold for prefix hashes even where the
+/// workspace leaves no room for filter scratch: 8,192 prefixes per run,
 /// beyond the admitted workspace by at most this much per builder.
-const PARTITION_HASH_FLOOR: usize = 64 << 10;
+const PREFIX_HASH_FLOOR: usize = 64 << 10;
 
 const BUILDABLE: &str = "merged records are ordered, within the limits, and fit in one run";
 
@@ -249,9 +249,8 @@ pub struct OutputCuts {
     /// The destination is the bottom level at selection time: output runs
     /// get no key filter.
     pub omit_filter: bool,
-    /// The rule output runs build their partition filters by, at every
-    /// level.
-    pub(crate) partition_key: crate::PartitionKey,
+    /// The rule output runs build their prefix filters by, at every level.
+    pub(crate) prefix_filter: crate::PrefixFilter,
     /// Inputs whose consumed logical bytes are returned as publication work.
     /// Empty when the caller needs no input progress count.
     pub(crate) progress_inputs: Vec<bool>,
@@ -780,8 +779,8 @@ fn compact_range_checked<'a>(
         copied_scope: false,
         stats: CopyStats::default(),
         last_key: Vec::new(),
-        partitions: Vec::new(),
-        changes: PartitionChanges::new(cuts.partition_key),
+        prefixes: Vec::new(),
+        changes: PrefixChanges::new(cuts.prefix_filter),
     };
     if copies.contains(&true) {
         merge.copy_blocks(copies);
@@ -907,10 +906,10 @@ struct Forward<'e> {
     copied_scope: bool,
     stats: CopyStats,
     last_key: Vec<u8>,
-    /// The hashes of the partition keys in the block offered last.
-    partitions: Vec<u64>,
-    /// Finds them, under the output's partition rule.
-    changes: Option<PartitionChanges>,
+    /// The hashes of the prefixes in the block offered last.
+    prefixes: Vec<u64>,
+    /// Finds them, under the output's prefix filter rule.
+    changes: Option<PrefixChanges>,
 }
 
 impl Forward<'_> {
@@ -953,13 +952,14 @@ impl Forward<'_> {
         if !output.copy_compatible(&frame) {
             return Ok(0);
         }
-        // The block is decoded for its last key; its partition keys are
-        // read from it too, so a copy keeps the output's partition filter.
-        let partitions = &mut self.partitions;
-        partitions.clear();
+        // The block is decoded for its last key; its prefixes are read from it
+        // too under the output's rule, so a copy keeps the output's prefix
+        // filter and never leaks an older rule's hashes.
+        let prefixes = &mut self.prefixes;
+        prefixes.clear();
         let mut note = self.changes.as_mut().map(|changes| {
             changes.reset();
-            move |key: &[u8]| partitions.extend(changes.hash_if_new(key))
+            move |key: &[u8]| prefixes.extend(changes.hash_if_new(key))
         });
         let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
@@ -969,7 +969,7 @@ impl Forward<'_> {
             records,
             payload_bytes,
             first,
-            &self.partitions,
+            &self.prefixes,
         )? {
             return Ok(0);
         }
@@ -1097,21 +1097,22 @@ impl<'c> Output<'c> {
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
             }
-            builder.partition_by(self.cuts.partition_key);
-            // Partition keys are far fewer than keys wherever a run keeps
-            // their filter; their hashes get a sixteenth of the room, and at
-            // least the floor, which bottom-level jobs often leave no room
-            // for.
-            let partition_bytes = if self.cuts.partition_key == crate::PartitionKey::WholeKey {
+            builder.prefix_filter(self.cuts.prefix_filter, self.cuts.omit_filter);
+            // Bottom runs have no key filter, so prefix hashes can use the
+            // remaining workspace (at least the floor); upper runs share the
+            // workspace between key hashes and prefix hashes.
+            let prefix_bytes = if self.cuts.prefix_filter == crate::PrefixFilter::None {
                 0
+            } else if self.cuts.omit_filter {
+                self.hash_bytes.max(PREFIX_HASH_FLOOR)
             } else {
-                (self.hash_bytes / 16).max(PARTITION_HASH_FLOOR)
+                (self.hash_bytes / 4).max(PREFIX_HASH_FLOOR)
             };
-            builder.limit_partition_build_bytes(partition_bytes);
+            builder.limit_prefix_build_bytes(prefix_bytes);
             builder.limit_filter_build_bytes(if self.cuts.omit_filter {
                 0
             } else {
-                self.hash_bytes.saturating_sub(partition_bytes)
+                self.hash_bytes.saturating_sub(prefix_bytes)
             });
             builder
         })
@@ -1123,7 +1124,7 @@ impl<'c> Output<'c> {
 
     /// Copies a compatible frame without extending a run beyond its target
     /// by more than a single frame. Returns whether the frame was copied.
-    /// `partitions` are the hashes of its records' partition keys.
+    /// `prefixes` are the hashes of its records' prefixes.
     fn copy(
         &mut self,
         frame: &Frame<'_>,
@@ -1131,7 +1132,7 @@ impl<'c> Output<'c> {
         records: usize,
         payload_bytes: usize,
         first: Option<&[u8]>,
-        partitions: &[u64],
+        prefixes: &[u64],
     ) -> Result<bool, Halt> {
         if !self.builder().copy_compatible(frame) {
             return Ok(false);
@@ -1141,7 +1142,7 @@ impl<'c> Output<'c> {
             self.finish_run().map_err(|()| Halt::Refused)?;
         }
         let builder = self.builder();
-        let copied = builder.copy_frame(frame, last, records, payload_bytes, first, partitions)?;
+        let copied = builder.copy_frame(frame, last, records, payload_bytes, first, prefixes)?;
         if builder.output_refused() {
             return Err(Halt::Refused);
         }

@@ -767,9 +767,9 @@ impl<'a> Reader<'a> {
         } = buffers;
         let shared = bounds.shared_prefix();
         let single_part = keyspace.scan_partition(shared);
-        // Every key in bounds has this partition key, so runs whose partition
-        // filter rules it out are skipped.
-        let partition = shared.and_then(|shared| keyspace.partition_key().hash_of(shared));
+        // Every key in bounds shares this prefix under the keyspace's filter
+        // rule, so runs carrying a matching filter that rules it out are skipped.
+        let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => shared.enter().and_then(|_open| {
@@ -804,7 +804,7 @@ impl<'a> Reader<'a> {
         };
         match view {
             Ok(Some((tables, runs))) => {
-                Scan::new(tables, runs, (limit, partition), logical, scan_tables)
+                Scan::new(tables, runs, (limit, prefix_probe), logical, scan_tables)
             }
             Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
             Err(error) => {
@@ -1253,22 +1253,25 @@ pub struct Scan<'r> {
 
 impl<'r> Scan<'r> {
     /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
-    /// where every key has the partition key hashing to `partition`, if
-    /// known.
+    /// where every key matches `prefix_probe`, if known.
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
-        (limit, partition): (Limit<'r>, Option<u64>),
+        (limit, prefix_probe): (Limit<'r>, Option<crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {
         let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
         // A failed seek is repeated by the first read of the cursor.
         let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start, partition),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, partition),
-            End::Below => cursor.seek_range(limit.start, Bound::Excluded(limit.upper), partition),
-            End::Through => cursor.seek_range(limit.start, Bound::Included(limit.upper), partition),
+            End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
+            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
+            End::Below => {
+                cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
+            }
+            End::Through => {
+                cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
+            }
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);

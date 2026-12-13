@@ -140,6 +140,7 @@ fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
 /// One recovered keyspace.
 struct LoadedKeyspace {
     active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
+    prefix_filter: crate::PrefixFilter,
     id: u32,
     name: String,
     depth: usize,
@@ -168,7 +169,12 @@ impl Loaded {
         let mut recovered = Vec::with_capacity(self.keyspaces.len());
         for keyspace in self.keyspaces {
             let name: Arc<str> = Arc::from(keyspace.name);
-            let mut space = KeyspaceState::new(keyspace.id, Arc::clone(&name), options.level_ratio);
+            let mut space = KeyspaceState::new(
+                keyspace.id,
+                Arc::clone(&name),
+                options.level_ratio,
+                keyspace.prefix_filter,
+            );
             space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
             space.runs = keyspace
                 .runs
@@ -315,7 +321,6 @@ fn read_run(
     entry: &RunEntry,
     pool: &ChunkPool,
     dictionaries: &HashMap<u64, Arc<crate::run::SharedDictionary>>,
-    rule: crate::PartitionKey,
 ) -> Result<(Run<Vec<u8>>, u64), OpenError> {
     let file = dir.join(RUNS).join(run_name(entry.id));
     let mut data = read_bounded(&file, entry.len)?;
@@ -352,13 +357,8 @@ fn read_run(
     }
     let words = words.to_vec();
     data.truncate(filter_at);
-    let (keys, partition) = words.split_at(key_filter_len);
-    let filters = crate::run::PersistedFilters {
-        keys,
-        partition,
-        tag,
-        rule,
-    };
+    let (keys, prefix) = words.split_at(key_filter_len);
+    let filters = crate::run::PersistedFilters { keys, prefix, tag };
     Run::recover_persisted(
         data,
         filters,
@@ -411,7 +411,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         .filter(|entry| seen.insert(entry.id))
         .collect();
     let mut read = read_in_order(&files, threads, &manifest_path, |entry| {
-        read_run(dir, entry, &pool, &dictionaries, options.partition_key)
+        read_run(dir, entry, &pool, &dictionaries)
     })?
     .into_iter();
     for entry in &manifest.runs {
@@ -514,6 +514,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         .zip(runs_by_keyspace)
         .map(|(keyspace, runs)| LoadedKeyspace {
             active_dictionary: dictionaries.get(&keyspace.active_dictionary).cloned(),
+            prefix_filter: keyspace.prefix_filter,
             id: keyspace.id,
             name: keyspace.name,
             depth: keyspace.depth,

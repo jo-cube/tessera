@@ -43,17 +43,12 @@ impl<'e> FlushJob<'e> {
     /// built at once on the builder pool (see [`SLICE_BLOCKS`]). Several
     /// tables are merged as one, keeping each key's newest update.
     pub(super) fn build(self) -> BuiltFlush<'e> {
-        let rule = self.engine.partition_key;
-        self.build_with_filter(rule)
-    }
-
-    pub(super) fn build_with_filter(self, partition_key: PartitionKey) -> BuiltFlush<'e> {
         let (engine, cohort) = (self.engine, Arc::clone(self.claim.cohort()));
         let input: usize = (cohort.tables())
             .map(|table| table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD)
             .sum();
         let min_slice = SLICE_BLOCKS * crate::run::raw_block_cap(engine.target_block_compressed);
-        let cut = (self.spaces.iter()).any(|(_, _, cuts, _)| !cuts.at.is_empty());
+        let cut = (self.spaces.iter()).any(|(_, _, cuts, _, _)| !cuts.at.is_empty());
         let slices = if cut {
             1
         } else {
@@ -71,7 +66,6 @@ impl<'e> FlushJob<'e> {
             cohort,
             splits,
             target,
-            partition_key,
             chunks: engine.chunks.clone(),
             #[cfg(test)]
             hook: engine.before_flush_slice.lock().unwrap().clone(),
@@ -158,8 +152,6 @@ struct Slices {
     splits: Vec<Vec<u8>>,
     /// The run length, encoding and block size of flush runs.
     target: (usize, Encoding, usize),
-    /// The rule flush runs build their partition filters by.
-    partition_key: crate::PartitionKey,
     chunks: crate::chunk::ChunkPool,
     #[cfg(test)]
     hook: Option<SliceHook>,
@@ -171,12 +163,14 @@ impl Slices {
         let _held = self.hook.as_ref().map(|hook| hook(at));
         let tables: Vec<&FrozenMemtable> = self.cohort.tables().map(Arc::as_ref).collect();
         let spaces: Vec<FlushSpace<'_>> = (self.spaces.iter())
-            .map(|(_, prefix, cuts, dictionaries)| FlushSpace {
-                dictionaries: Some(dictionaries),
-                prefix: prefix.as_bytes(),
-                cuts,
-                partition_key: self.partition_key,
-            })
+            .map(
+                |(_, prefix, cuts, dictionaries, prefix_filter)| FlushSpace {
+                    dictionaries: Some(dictionaries),
+                    prefix: prefix.as_bytes(),
+                    cuts,
+                    prefix_filter: *prefix_filter,
+                },
+            )
             .collect();
         let start = at.checked_sub(1).map_or(&[][..], |i| &self.splits[i]);
         let range = (start, self.splits.get(at).map(Vec::as_slice));

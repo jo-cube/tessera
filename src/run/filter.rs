@@ -1,13 +1,13 @@
-//! Run-local Bloom filters over user keys, and over the partition keys
-//! [`PartitionKey`] finds in them.
+//! Run-local Bloom filters over user keys, and over the key prefixes
+//! [`PrefixFilter`] finds in them.
 //!
 //! Filters accompany checkpoint run bytes with their own checksum. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
 //! format fixes the blocked layout and probe sequence below. Every version
-//! and tombstone contributes its key and its partition key; a negative is
+//! and tombstone contributes its key and its extracted prefix; a negative is
 //! exact.
 
-use crate::PartitionKey;
+use crate::PrefixFilter;
 use std::fmt;
 
 /// Ten bits per distinct key in 512-bit blocks. With Poisson block occupancy,
@@ -216,37 +216,37 @@ impl KeyHashes {
     }
 }
 
-/// A run keeps a partition filter only if it holds at least this many records
-/// per distinct partition key, so the filter costs at most 10/16 of a bit
-/// per record.
-const RECORDS_PER_PARTITION: usize = 16;
+/// A bottom run keeps a prefix filter only if it holds at least this many
+/// records per distinct prefix, so the filter costs at most 10/16 of a bit
+/// per record on bottom runs.
+const BOTTOM_RECORDS_PER_PREFIX: usize = 16;
 
-/// A run's Bloom filter over the partition keys of its records, found by the
-/// rule `tag` names. A scan whose bounds share one partition key skips a run
-/// whose filter rules that key out.
-#[derive(Clone, Debug)]
-pub(crate) struct PartitionFilter {
-    filter: KeyFilter,
-    /// [`PartitionKey::tag`] of the rule that built the filter.
-    tag: u64,
-    /// Whether the rule the engine routes by now built it: always for a run
-    /// built since the engine opened, and for a recovered one if its tag is
-    /// the current rule's.
-    usable: bool,
+/// A tagged prefix hash probed against a run's [`RunPrefixFilter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixProbe {
+    pub(crate) tag: u64,
+    pub(crate) hash: u64,
 }
 
-impl PartitionFilter {
-    pub(crate) fn new(filter: KeyFilter, tag: u64, usable: bool) -> Self {
-        Self {
-            filter,
-            tag,
-            usable,
-        }
+/// A run's Bloom filter over the prefixes of its records found by the
+/// [`PrefixFilter`] rule that `tag` names. A scan whose bounds share one
+/// prefix under that rule skips a run whose filter rules that prefix out.
+#[derive(Clone, Debug)]
+pub(crate) struct RunPrefixFilter {
+    filter: KeyFilter,
+    /// [`PrefixFilter::tag`] of the rule that built the filter.
+    tag: u64,
+}
+
+impl RunPrefixFilter {
+    pub(crate) fn new(filter: KeyFilter, tag: u64) -> Self {
+        Self { filter, tag }
     }
 
-    /// The filter, if the engine's rule built it.
-    pub(crate) fn usable(&self) -> Option<&KeyFilter> {
-        self.usable.then_some(&self.filter)
+    /// Whether this filter was built under `probe.tag` and rules `probe.hash`
+    /// out. Never consults a filter under a rule other than the one that built it.
+    pub(crate) fn excludes(&self, probe: PrefixProbe) -> bool {
+        self.tag == probe.tag && !self.filter.may_contain(probe.hash)
     }
 
     pub(crate) fn filter(&self) -> &KeyFilter {
@@ -258,21 +258,23 @@ impl PartitionFilter {
     }
 }
 
-/// The hashes of a run's distinct partition keys under `rule`, collected
-/// while it is built. Keys the rule does not fit add nothing: no scan the
-/// filter serves can match them.
+/// The hashes of a run's distinct prefixes under `rule`, collected while it
+/// is built. Keys the rule does not fit add nothing: no scan the filter
+/// serves can match them.
 #[derive(Debug)]
-pub(crate) struct PartitionHashes {
-    changes: PartitionChanges,
+pub(crate) struct PrefixHashes {
+    changes: PrefixChanges,
     hashes: KeyHashes,
+    bottom: bool,
 }
 
-impl PartitionHashes {
-    /// Hashes for `rule`, or `None` for a rule that finds no partition keys.
-    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
+impl PrefixHashes {
+    /// Hashes for `rule`, or `None` for [`PrefixFilter::None`] (or an invalid rule).
+    pub(crate) fn new(rule: PrefixFilter, bottom: bool) -> Option<Self> {
         Some(Self {
-            changes: PartitionChanges::new(rule)?,
+            changes: PrefixChanges::new(rule)?,
             hashes: KeyHashes::new(),
+            bottom,
         })
     }
 
@@ -292,47 +294,46 @@ impl PartitionHashes {
         self.hashes.limit_to(limit);
     }
 
-    /// The filter for a run of `records` records, or `None` if no record has
-    /// a partition key, too many partition keys were seen, or fewer than
-    /// [`RECORDS_PER_PARTITION`] records share each.
-    pub(crate) fn finish(self, records: usize) -> Option<PartitionFilter> {
+    /// The filter for a run of `records` records, or `None` if no record fits
+    /// the rule, too many distinct prefixes were seen, or (on a bottom run)
+    /// fewer than [`BOTTOM_RECORDS_PER_PREFIX`] records share each prefix.
+    pub(crate) fn finish(self, records: usize) -> Option<RunPrefixFilter> {
         let distinct = self.hashes.hashes.len();
-        if distinct.saturating_mul(RECORDS_PER_PARTITION) > records {
+        if self.bottom && distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) > records {
             return None;
         }
         let filter = self.hashes.finish()?;
-        Some(PartitionFilter::new(filter, self.changes.rule.tag(), true))
+        Some(RunPrefixFilter::new(filter, self.changes.rule.tag()))
     }
 }
 
-/// The partition keys `rule` finds in keys seen in order, hashed only where
-/// one differs from the previous key's: in sorted keys a partition key
-/// usually spans many records.
+/// The prefixes `rule` finds in keys seen in order, hashed only where one
+/// differs from the previous key's: in sorted keys a prefix usually spans
+/// many records.
 #[derive(Debug)]
-pub(crate) struct PartitionChanges {
-    rule: PartitionKey,
+pub(crate) struct PrefixChanges {
+    rule: PrefixFilter,
     last: Vec<u8>,
     seen: bool,
 }
 
-impl PartitionChanges {
-    /// Changes under `rule`, or `None` for a rule that finds no partition
-    /// keys.
-    pub(crate) fn new(rule: PartitionKey) -> Option<Self> {
-        (rule != PartitionKey::WholeKey).then(|| Self {
+impl PrefixChanges {
+    /// Changes under `rule`, or `None` for a rule that builds no filter.
+    pub(crate) fn new(rule: PrefixFilter) -> Option<Self> {
+        (rule.tag() != 0).then(|| Self {
             rule,
             last: Vec::new(),
             seen: false,
         })
     }
 
-    /// Forgets the previous partition key so the next key is always hashed.
+    /// Forgets the previous prefix so the next key is always hashed.
     pub(crate) fn reset(&mut self) {
         self.seen = false;
     }
 
-    /// The hash of `key`'s partition key, unless the rule finds none or it is
-    /// the previous key's.
+    /// The hash of `key`'s prefix, unless the rule finds none or it is the
+    /// previous key's.
     pub(crate) fn hash_if_new(&mut self, key: &[u8]) -> Option<u64> {
         let slice = self.rule.slice(key)?;
         if self.seen && self.last == slice {
@@ -413,22 +414,32 @@ mod tests {
     }
 
     /// Over edge keys with repeated versions, key limits drawn below and
-    /// above the keys seen, and partition rules of every kind: a key filter
+    /// above the keys seen, and prefix filter rules of every kind: a key filter
     /// exists only for some keys within its limit and holds every key, as
-    /// does the same filter decoded from its words; a partition filter exists
-    /// only where at least sixteen records share each partition key, carries
-    /// its rule's tag, and holds every partition key the rule finds, built or
-    /// decoded.
+    /// does the same filter decoded from its words; a bottom prefix filter
+    /// exists only where at least sixteen records share each prefix (an upper
+    /// prefix filter exists whenever any key fits the rule), carries its
+    /// rule's tag, and holds every prefix the rule finds, built or decoded.
     #[test]
     fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
         let mut rng = crate::test_support::Rng(0x6669_6c74);
         let rules = [
-            PartitionKey::Prefix(1),
-            PartitionKey::Prefix(3),
-            PartitionKey::Until(0xff),
-            PartitionKey::Until(b'/'),
+            PrefixFilter::Prefix(1),
+            PrefixFilter::Prefix(3),
+            PrefixFilter::Segments {
+                delim: 0xff,
+                count: 1,
+            },
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 1,
+            },
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 2,
+            },
         ];
-        let mut reach = [0; 3];
+        let mut reach = [0; 4];
         for case in 0..240 {
             let max_len = [12, 96, 600][rng.below(3)];
             let count = rng.below(400);
@@ -438,17 +449,18 @@ mod tests {
             };
             let limit = [count / 2, count, MAX_FILTER_KEYS][rng.below(3)];
             let rule = rules[rng.below(rules.len())];
+            let bottom = rng.below(2) == 0;
             let mut hashes = KeyHashes::with_limit(limit);
-            let mut partitions = PartitionHashes::new(rule).unwrap();
+            let mut prefixes = PrefixHashes::new(rule, bottom).unwrap();
             let mut records = 0;
             for key in &keys {
                 for _ in 0..1 + rng.below(40) {
                     hashes.add(key);
-                    partitions.add(key);
+                    prefixes.add(key);
                     records += 1;
                 }
             }
-            let context = format!("case {case} {rule:?} limit {limit}");
+            let context = format!("case {case} {rule:?} bottom={bottom} limit {limit}");
 
             let filter = hashes.finish();
             assert_eq!(filter.is_some(), count > 0 && count <= limit, "{context}");
@@ -465,18 +477,25 @@ mod tests {
 
             let mut slices: Vec<&[u8]> = keys.iter().filter_map(|key| rule.slice(key)).collect();
             slices.dedup();
-            let partition = partitions.finish(records);
-            let shared = !slices.is_empty() && slices.len() * RECORDS_PER_PARTITION <= records;
-            assert_eq!(partition.is_some(), shared, "{context}");
-            reach[1 + usize::from(shared)] += 1;
-            if let Some(partition) = partition {
-                assert_eq!(partition.tag(), rule.tag(), "{context}");
-                let usable = partition.usable().unwrap();
-                let words: Vec<u8> = usable.encoded().flatten().collect();
+            let prefix = prefixes.finish(records);
+            let expected = !slices.is_empty()
+                && (!bottom || slices.len() * BOTTOM_RECORDS_PER_PREFIX <= records);
+            assert_eq!(prefix.is_some(), expected, "{context}");
+            reach[1 + usize::from(expected) + usize::from(!bottom)] += 1;
+            if let Some(prefix) = prefix {
+                assert_eq!(prefix.tag(), rule.tag(), "{context}");
+                let filter = prefix.filter();
+                let words: Vec<u8> = filter.encoded().flatten().collect();
                 let decoded = KeyFilter::decode(&words).unwrap();
                 for slice in slices {
                     let hash = hash(slice);
-                    assert!(usable.may_contain(hash), "{context} {slice:02x?}");
+                    assert!(
+                        !prefix.excludes(PrefixProbe {
+                            tag: rule.tag(),
+                            hash,
+                        }),
+                        "{context} {slice:02x?}"
+                    );
                     assert!(decoded.may_contain(hash), "{context} {slice:02x?}");
                 }
             }
@@ -485,43 +504,85 @@ mod tests {
     }
 
     #[test]
-    fn partition_filters_hold_partition_keys_shared_by_sixteen_records() {
-        let rule = PartitionKey::Until(b'/');
-        let build = |keys: usize, records: usize| {
-            let mut hashes = PartitionHashes::new(rule).unwrap();
+    fn prefix_filters_apply_density_gate_only_on_bottom_runs() {
+        let rule = PrefixFilter::Segments {
+            delim: b'/',
+            count: 2,
+        };
+        let build = |keys: usize, records: usize, bottom: bool| {
+            let mut hashes = PrefixHashes::new(rule, bottom).unwrap();
             for key in 0..keys {
                 for record in 0..records {
-                    hashes.add(format!("{key}/{record}").as_bytes());
+                    hashes.add(format!("item/{key}/{record}").as_bytes());
                 }
             }
-            // A key the rule does not fit adds nothing.
+            // Keys the rule does not fit add nothing.
             hashes.add(b"unfit");
-            hashes.finish(keys * records + 1)
+            hashes.add(b"item/only-one-slash");
+            hashes.finish(keys * records + 2)
         };
-        let filter = build(10, 16).unwrap();
-        let usable = filter.usable().unwrap();
-        assert!((0..10).all(|key| usable.may_contain(hash(key.to_string().as_bytes()))));
-        assert_eq!(filter.tag(), rule.tag());
-        assert_eq!(usable.bytes(), 64);
-        assert!(build(10, 15).is_none());
-        assert!(PartitionHashes::new(PartitionKey::WholeKey).is_none());
+        let bottom_ok = build(10, 16, true).unwrap();
+        assert!((0..10).all(|key| {
+            !bottom_ok.excludes(PrefixProbe {
+                tag: rule.tag(),
+                hash: hash(format!("item/{key}").as_bytes()),
+            })
+        }));
+        assert_eq!(bottom_ok.tag(), rule.tag());
+        assert_eq!(bottom_ok.filter().bytes(), 64);
+        assert!(build(10, 15, true).is_none());
+        // Upper runs build even with 1 record per prefix.
+        let upper_ok = build(10, 1, false).unwrap();
+        assert!((0..10).all(|key| {
+            !upper_ok.excludes(PrefixProbe {
+                tag: rule.tag(),
+                hash: hash(format!("item/{key}").as_bytes()),
+            })
+        }));
+        // A probe under a different tag is never excluded.
+        assert!(!upper_ok.excludes(PrefixProbe {
+            tag: PrefixFilter::Prefix(4).tag(),
+            hash: hash(b"absent"),
+        }));
+        assert!(PrefixHashes::new(PrefixFilter::None, false).is_none());
     }
 
     #[test]
-    fn rules_finding_different_partition_keys_have_different_tags() {
-        fn custom(_: &[u8]) -> Option<usize> {
-            Some(1)
-        }
-        let tags = [
-            PartitionKey::Prefix(1).tag(),
-            PartitionKey::Prefix(2).tag(),
-            PartitionKey::Until(1).tag(),
-            PartitionKey::Until(2).tag(),
+    fn prefix_filter_tags_round_trip_and_reject_invalid_encodings() {
+        let rules = [
+            PrefixFilter::Prefix(0),
+            PrefixFilter::Prefix(1),
+            PrefixFilter::Prefix(4),
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 1,
+            },
+            PrefixFilter::Segments {
+                delim: b'/',
+                count: 2,
+            },
+            PrefixFilter::Segments {
+                delim: b':',
+                count: 2,
+            },
         ];
+        let tags: Vec<u64> = rules.iter().map(|r| r.tag()).collect();
         assert!(tags.iter().all(|&tag| tag != 0));
         assert!((1..tags.len()).all(|i| !tags[..i].contains(&tags[i])));
-        assert_eq!(PartitionKey::Custom(custom).tag(), 0);
-        assert_eq!(PartitionKey::WholeKey.tag(), 0);
+        for (rule, tag) in rules.into_iter().zip(tags) {
+            assert_eq!(PrefixFilter::from_tag(tag), Some(rule));
+        }
+        assert_eq!(PrefixFilter::None.tag(), 0);
+        assert_eq!(PrefixFilter::from_tag(0), Some(PrefixFilter::None));
+        // Unknown kind, non-zero upper bits, zero segment count.
+        assert_eq!(PrefixFilter::from_tag(1 << 8), None);
+        assert_eq!(PrefixFilter::from_tag(3), None);
+        assert_eq!(PrefixFilter::from_tag(1 | (1u64 << 40)), None);
+        assert_eq!(PrefixFilter::from_tag(2 | (u64::from(b'/') << 8)), None);
+        assert_eq!(
+            PrefixFilter::from_tag(2 | (u64::from(b'/') << 8) | (1 << 16) | (1u64 << 48)),
+            None
+        );
     }
 
     /// The buffer never holds more than its limit, nor much more than twice

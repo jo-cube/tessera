@@ -129,7 +129,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keys start with their stream partition (`p0/...`): route by it, so each
     // poll's batch and its window reads lock one memtable partition.
     let mut options = Options::default();
-    options.partition_key = PartitionKey::Until(b'/');
+    options.partition_key = PartitionKey::Segments {
+        delim: b'/',
+        count: 1,
+    };
 
     // 1. Run 7 polls with a checkpoint at poll 5: window 0 closes and is
     // checkpointed; polls 6–7 are uncommitted when the process exits.
