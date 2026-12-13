@@ -7,8 +7,8 @@ use std::ops::{Bound, Range};
 use std::sync::{Arc, Weak};
 
 use crate::block::{
-    BlockPosition, BlockView, LocatedValue, MAX_KEY_LEN, PlaneBuffer, RESTART_INTERVAL, Record,
-    RecordWalk, Value, Version, common_prefix_len,
+    BlockLayout, BlockPosition, BlockView, LocatedValue, MAX_KEY_LEN, PlaneBuffer,
+    RESTART_INTERVAL, Record, RecordWalk, Value, Version, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -1482,6 +1482,8 @@ struct Head {
 #[derive(Clone, Copy, Debug)]
 struct LoadedBlock<'a> {
     frame: Frame<'a>,
+    /// The decoded block's sections, found once when it was loaded.
+    layout: BlockLayout,
     entries_len: usize,
 }
 
@@ -1589,8 +1591,9 @@ impl<'a> RunCursor<'a> {
             _ => self.load_block(index)?,
         };
         let workspace = &mut *self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let view = BlockView::open(bytes).map_err(|error| block.frame.block_error(error))?;
+        let view = block
+            .layout
+            .view(loaded_bytes(&workspace.scratch, &block.frame));
         workspace
             .position
             .seek(view, target)
@@ -1663,10 +1666,12 @@ impl<'a> RunCursor<'a> {
             return Ok(());
         };
         let workspace = &mut *self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
+        let view = block
+            .layout
+            .view(loaded_bytes(&workspace.scratch, &block.frame));
         let Some(record) = workspace
             .position
-            .next_record(BlockView::open(bytes).map_err(|error| block.frame.block_error(error))?)
+            .next_record(view)
             .map_err(|error| block.frame.block_error(error))?
         else {
             return Ok(());
@@ -1818,10 +1823,12 @@ impl<'a> RunCursor<'a> {
             frame.codec != Codec::None,
         );
         let bytes = self.workspace.load(&frame)?;
-        let entries_len = BlockView::open(bytes)
-            .map_err(|error| frame.block_error(error))?
-            .entries_len();
-        let block = LoadedBlock { frame, entries_len };
+        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+        let block = LoadedBlock {
+            frame,
+            layout: view.layout(),
+            entries_len: view.entries_len(),
+        };
         self.next_block = index + 1;
         self.loaded = Some(block);
         Ok(block)

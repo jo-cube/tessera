@@ -45,8 +45,10 @@ use std::cmp::Ordering;
 pub use builder::{BlockBuilder, BuildError};
 #[cfg(test)]
 pub use reader::Block;
+#[cfg(test)]
+pub(crate) use reader::opens as block_view_opens;
+pub(crate) use reader::{BlockLayout, Corruption, LocatedValue, PlaneBuffer, RecordWalk};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record, Version};
-pub(crate) use reader::{Corruption, LocatedValue, PlaneBuffer, RecordWalk};
 
 /// Number of records between restart points written by [`BlockBuilder`].
 pub const RESTART_INTERVAL: usize = 16;

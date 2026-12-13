@@ -248,6 +248,52 @@ impl BlockPosition {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Block views this thread opened by parsing a header.
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The block views this thread has opened by parsing a header so far.
+#[cfg(test)]
+pub(crate) fn opens() -> usize {
+    OPENS.with(std::cell::Cell::get)
+}
+
+/// The sections of a block that [`BlockView::open`] accepted, so that a view
+/// of the same bytes can be rebuilt by slicing, without parsing the header.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockLayout {
+    directory_start: usize,
+    metadata_start: usize,
+    suffixes_start: usize,
+    values_start: usize,
+    len: usize,
+    count: usize,
+    flags: u8,
+    common_tag: Option<u64>,
+    stride: usize,
+}
+
+impl BlockLayout {
+    /// The view of `bytes`, which must be the bytes the layout was taken
+    /// from.
+    pub(crate) fn view(self, bytes: &[u8]) -> BlockView<'_> {
+        debug_assert_eq!(bytes.len(), self.len, "a layout views its own block");
+        BlockView {
+            directory: &bytes[self.directory_start..self.metadata_start],
+            metadata: &bytes[self.metadata_start..self.suffixes_start],
+            suffixes: &bytes[self.suffixes_start..self.values_start],
+            values: &bytes[self.values_start..self.len],
+            count: self.count,
+            flags: self.flags,
+            common_tag: self.common_tag,
+            stride: self.stride,
+            values_start: self.values_start,
+        }
+    }
+}
+
 /// Constant-time view of previously validated block bytes. Reads check every
 /// range they touch; full validation must precede trusting order or metadata.
 #[derive(Clone, Copy, Debug)]
@@ -334,7 +380,25 @@ impl<'a> BlockView<'a> {
         if count > 0 && block.restart(0)? != State::default() {
             return Err(corrupt(1, Corruption::InvalidRestarts));
         }
+        #[cfg(test)]
+        OPENS.with(|opens| opens.set(opens.get() + 1));
         Ok(block)
+    }
+    /// Where this view's sections lie in the bytes it was opened from.
+    pub(crate) fn layout(self) -> BlockLayout {
+        let suffixes_start = self.values_start - self.suffixes.len();
+        let metadata_start = suffixes_start - self.metadata.len();
+        BlockLayout {
+            directory_start: metadata_start - self.directory.len(),
+            metadata_start,
+            suffixes_start,
+            values_start: self.values_start,
+            len: self.values_start + self.values.len(),
+            count: self.count,
+            flags: self.flags,
+            common_tag: self.common_tag,
+            stride: self.stride,
+        }
     }
     /// Number of records; cursor offsets use record ordinals.
     pub(crate) fn entries_len(self) -> usize {

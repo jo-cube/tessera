@@ -166,6 +166,22 @@ fn prefix_scans_stop_without_loading_later_blocks() {
     }
 }
 
+#[test]
+fn a_walk_parses_each_block_header_once() {
+    let records = numbered(300);
+    for codec in CODECS {
+        let run = build(codec, &records, SMALL_BLOCK);
+        let mut workspace = ReadWorkspace::new();
+        let opened = crate::block::block_view_opens();
+        let mut cursor = run.cursor(&mut workspace);
+        cursor.seek(&records[0].0).unwrap();
+        assert_eq!(rest(&mut cursor).unwrap(), records);
+        let blocks = workspace.blocks_loaded() as usize;
+        assert!(blocks > 1, "the walk crosses blocks");
+        assert_eq!(crate::block::block_view_opens() - opened, blocks);
+    }
+}
+
 fn frame_starts(bytes: &[u8]) -> Vec<usize> {
     let footer = bytes.len() - 48;
     let table = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
