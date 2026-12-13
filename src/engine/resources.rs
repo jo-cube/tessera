@@ -719,9 +719,14 @@ mod tests {
             ledger.charge(Account::Runs, ceiling + 1 - ledger.used()),
         ));
         let cache = core.blocks.clone().unwrap();
+        let limits = Arc::clone(ledger);
         *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
             drop(pin.lock().unwrap().take());
+            // Lifting the ceiling stands for concurrent inserts into other
+            // shards that each saw the same headroom.
+            limits.configure_limits(0, 0, None, 0, 0);
             cache.admit(1, 0, b"block");
+            limits.configure_limits(0, 0, Some(ceiling), 0, 0);
             assert!(cache.stats().bytes > ceiling + 1);
         }));
         assert_eq!(core.admit_unlocked(WriteKind::Put).unwrap(), ceiling);

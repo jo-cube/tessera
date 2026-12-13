@@ -375,6 +375,14 @@ impl BlockCache {
         }
         let target = shard.capacity.saturating_sub(charge);
         shard.evict_to(target, &mut evicted);
+        // The ledger is charged in whole steps, so the block may start one.
+        let growth = (shard.charged + charge)
+            .next_multiple_of(shard.step)
+            .saturating_sub(shard.charge.bytes());
+        if growth > charge && !self.ledger.has_cache_room(growth) {
+            shard.charge_in_ledger();
+            return;
+        }
         let index =
             u32::try_from(shard.entries.len()).expect("a shard holds fewer than 2^32 blocks");
         shard.entries.push(Entry {
@@ -703,6 +711,34 @@ mod tests {
         }
         assert!(matches!(cache.get(0, 0), Probe::Hit(_)));
         assert!(matches!(cache.get(1, 0), Probe::Miss));
+    }
+
+    #[test]
+    fn a_block_starts_a_charge_step_only_below_the_writer_ceiling() {
+        let (ledger, cache) = cache(64 << 10, 1);
+        let ceiling = 1 << 20;
+        ledger.configure_limits(0, 0, Some(ceiling), 0, 0);
+        let block = vec![1; 1000];
+        let charge = entry_charge(block.len());
+        let step = (64 << 10) / CHARGE_STEPS;
+        // Fill the first step until the next block would start a second.
+        let mut id = 0;
+        loop {
+            assert!(matches!(cache.get(id, 0), Probe::Miss));
+            if lock(&cache.shards[0].0).charged + charge > step {
+                break;
+            }
+            assert!(matches!(cache.get(id, 0), Probe::Admit));
+            cache.admit(id, 0, &block);
+            id += 1;
+        }
+        assert_eq!(ledger.held(Account::Cache), step);
+        // Room for the block, but not for the step it starts.
+        let _pin = ledger.charge(Account::Runs, ceiling - ledger.used() - charge);
+        assert!(matches!(cache.get(id, 0), Probe::Admit));
+        cache.admit(id, 0, &block);
+        assert!(ledger.used() <= ceiling, "{} over", ledger.used() - ceiling);
+        assert!(matches!(cache.get(id, 0), Probe::Miss));
     }
 
     #[test]
