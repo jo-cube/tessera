@@ -507,16 +507,6 @@ impl Table {
     }
 
     fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
-        self.write_with(key, value, Some(seq), || seq).map(|_| ())
-    }
-
-    fn write_with(
-        &mut self,
-        key: Key<'_>,
-        value: Value<'_>,
-        check_seq: Option<u64>,
-        alloc_seq: impl FnOnce() -> u64,
-    ) -> Result<u64, TableError> {
         let bytes = match value {
             Value::Bytes(bytes) => Some(bytes),
             Value::Tombstone => None,
@@ -529,9 +519,7 @@ impl Table {
         if value_len > MAX_VALUE_LEN {
             return Err(TableError::ValueTooLong { len: value_len });
         }
-        if let Some(seq) = check_seq
-            && let Some(last) = self.last_seq.filter(|&last| seq <= last)
-        {
+        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
         // Both lengths are within the limits above, so this cannot overflow.
@@ -572,10 +560,6 @@ impl Table {
             needed
         };
         self.credit.reserve(reserve);
-        let seq = alloc_seq();
-        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
-            return Err(TableError::SequenceNotIncreasing { seq, last });
-        }
         note_descent();
         let (released, split) = insert(
             &mut self.root,
@@ -605,7 +589,7 @@ impl Table {
         self.last_seq = Some(seq);
         self.credit
             .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
-        Ok(seq)
+        Ok(())
     }
 
     fn get(&self, key: Key<'_>) -> Option<Version<'_>> {
