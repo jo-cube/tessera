@@ -485,11 +485,12 @@ impl Table {
     /// snapshot holds that the newest does not was detached between them,
     /// so the two cover every snapshot.
     fn held_by_views(&self) -> usize {
-        self.views
-            .iter()
-            .rev()
-            .find(|view| view.is_alive())
-            .map_or(0, |view| view.live + self.pinned())
+        let mut views = self.views.iter().filter(|view| view.is_alive());
+        let Some(oldest) = views.next() else {
+            return 0;
+        };
+        let newest = views.next_back().unwrap_or(oldest);
+        newest.live + (newest.mark - oldest.mark)
     }
 
     /// Whether `key` has a slot, and what writing it would detach: every

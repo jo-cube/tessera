@@ -434,7 +434,8 @@ steps before insertion and spends it under its existing partition lock. Unused
 credit is less than one step per active partition and is returned at freeze.
 Frozen tables carry exact charges; publication moves them to the retained
 account. The last whole-table reference releases its part, leaving the newest
-snapshot view's tree plus history pinned since the oldest view. View teardown
+snapshot view's tree plus history detached between the oldest and newest
+surviving views. View teardown
 updates this estimate and returns credit after releasing its nodes and arena.
 Unique families update credit without a mutex acquisition; families with views
 serialize accounting, view creation and view teardown under a family-local

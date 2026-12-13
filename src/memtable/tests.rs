@@ -872,6 +872,34 @@ fn a_snapshot_pins_copied_nodes_and_the_partial_arena_chunk() {
     assert_eq!(table.memory().charged, charged + 3 * 101);
 }
 
+/// Once the owner is gone, only history between surviving views is charged.
+#[test]
+fn snapshots_that_outlive_their_table_are_charged_for_their_history() {
+    let pool = ChunkPool::new(0);
+    let ledger = pool.ledger();
+    let mut table = Memtable::in_pool(ROOMY, None, &pool);
+    table.put(b"key", 1, &[1; 4096]).unwrap();
+    let first = table.snapshot();
+    table.put(b"key", 2, &[2; 4096]).unwrap();
+    let middle = table.snapshot();
+    table.put(b"key", 3, &[3; 4096]).unwrap();
+    let newest = table.snapshot();
+    let history = table.0.detached;
+    table.put(b"key", 4, &[4; 4096]).unwrap();
+    let owner = table.freeze();
+    let held = newest.memory().charged + history;
+    assert_eq!(owner.held_by_snapshots(), held);
+    drop(owner);
+    assert_eq!(ledger.held(Account::Retained), held);
+    drop(middle);
+    assert_eq!(ledger.held(Account::Retained), held);
+    drop(newest);
+    assert_eq!(ledger.held(Account::Retained), first.memory().charged);
+    assert_eq!(first.get(b"key").unwrap().seq, 1);
+    drop(first);
+    assert_eq!(ledger.held(Account::Retained), 0);
+}
+
 /// What an exact plan says a write will be charged: its appended bytes, its
 /// entry if the key is new, every shared node on its path and the shared
 /// partial chunk it copies.

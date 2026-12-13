@@ -27,13 +27,16 @@ struct Family {
 
 impl Family {
     fn used(&self) -> usize {
-        let pinned = self.views.front().map_or(0, |v| self.detached - v.mark);
-        let base = if self.owner {
-            self.base
+        if self.owner {
+            self.base + self.views.front().map_or(0, |v| self.detached - v.mark)
         } else {
-            self.views.back().map_or(0, |v| v.live)
-        };
-        base + pinned
+            self.views
+                .front()
+                .zip(self.views.back())
+                .map_or(0, |(oldest, newest)| {
+                    newest.live + (newest.mark - oldest.mark)
+                })
+        }
     }
 
     fn resize(&mut self, used: usize) {
