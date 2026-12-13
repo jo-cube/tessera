@@ -1218,7 +1218,7 @@ fn next_within<'a>(records: &mut Records<'a>, limit: &Limit<'_>) -> Option<Recor
     limit.admits(key).then_some(Record { key, ..record })
 }
 
-type TableCursor<'a> = (Records<'a>, Option<Record<'a>>);
+type TableCursor<'a> = (Records<'a>, Record<'a>);
 
 /// A lending scan of live keys in ascending order, each once with its
 /// latest value, from [`Reader::prefix`] or [`Reader::range`]. Each record
@@ -1272,13 +1272,13 @@ impl<'r> Scan<'r> {
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
-        cursors.extend(tables.iter().map(|table| {
+        cursors.extend(tables.iter().filter_map(|table| {
             let mut records = table.iter_from_in(limit.prefix.key(limit.start));
             let mut head = next_within(&mut records, &limit);
             if head.is_some_and(|record| Some(record.key) == skip) {
                 head = next_within(&mut records, &limit);
             }
-            (records, head)
+            head.map(|record| (records, record))
         }));
         Self {
             tables: cursors,
@@ -1323,7 +1323,7 @@ impl<'r> Scan<'r> {
             let smallest = self
                 .tables
                 .iter()
-                .filter_map(|(_, head)| head.map(|record| record.key))
+                .map(|(_, head)| head.key)
                 .chain(run_key)
                 .min();
             let Some(key) = smallest else {
@@ -1332,14 +1332,22 @@ impl<'r> Scan<'r> {
 
             self.runs_stale = run_key == Some(key);
             // The newest table holding the key decides it; every table
-            // holding it moves past it.
+            // holding it moves past it, and exhausted tables drop out.
             let mut decided = None;
-            for (records, head) in &mut self.tables {
-                if let Some(record) = head.filter(|record| record.key == key) {
-                    decided.get_or_insert(record);
-                    *head = next_within(records, &self.limit);
+            self.tables.retain_mut(|(records, head)| {
+                if head.key == key {
+                    decided.get_or_insert(*head);
+                    match next_within(records, &self.limit) {
+                        Some(next) => {
+                            *head = next;
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    true
                 }
-            }
+            });
 
             match decided {
                 Some(Record {

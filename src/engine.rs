@@ -2580,10 +2580,16 @@ mod tests {
         assert_eq!(reader.buffers.scan_tables.as_ptr().addr(), allocation);
         for _ in 0..3 {
             let mut scan = reader.prefix(&ks, b"c");
+            assert_eq!(scan.tables.len(), 1);
             assert_eq!(scan.tables.as_ptr().addr(), allocation);
             assert_eq!(scan.next().unwrap().unwrap().1, b"live");
+            assert!(scan.tables.is_empty());
             assert!(scan.next().unwrap().is_none());
         }
+        let mut empty = reader.prefix(&ks, b"z");
+        assert!(empty.tables.is_empty());
+        assert!(empty.next().unwrap().is_none());
+        drop(empty);
         drop(reader);
         drop(snapshot);
         job.build().publish();
