@@ -179,9 +179,11 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   prefixes. On keyspaces where prefix or narrow range scans often hit
   absent prefixes, declare a
   [`PrefixFilter`](options.md#keyspaceoptionsprefix_filter) through
-  `Engine::keyspace_with` (for example `PrefixFilter::Segments { delim: b'/', count: 2 }`
-  for `item/<id>/<location>`). Include the trailing delimiter in the scan
-  prefix (for example `b"item/42/"` with `count: 2`).
+  `Engine::keyspace_with`: `PrefixFilter::Segments { delim: b'/', count: 2 }`
+  for scans at one depth (`item/<id>/`), or `PrefixFilter::SegmentsUpTo { delim: b'/', count: 2 }`
+  when scans query multiple depths (`<item>/` and `<item>/<location>/`). Include
+  the trailing delimiter in the scan prefix (for example `b"item/42/"` with
+  `count: 2`).
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.

@@ -280,7 +280,14 @@ from sorted records with bounded raw buffering.
   Bloom over the distinct prefixes found in its records (10 bits per distinct
   prefix), built unconditionally on non-bottom runs (so scattered-update level-0
   flushes still prune beside writers) and kept on bottom runs when at least 16
-  records share each distinct prefix (at most 0.625 bits per record). Building
+  records share each distinct prefix (at most 0.625 bits per record per kept
+  level). Under `PrefixFilter::SegmentsUpTo { delim, count }`, levels
+  `1..=min(count, 64)` share one Bloom filter per run (distinct levels carry
+  different delimiter counts, so slices never collide across levels); each level
+  is gated independently on bottom runs, tight build budgets drop the largest
+  level first so coarser levels survive, and each run records a 64-bit mask of
+  kept levels so a scan makes a single Bloom probe at the deepest kept level
+  present in its shared prefix. Building
   it holds 8 bytes per distinct prefix; a compaction builder reserves the
   remaining hash workspace on bottom runs (or a quarter on non-bottom runs),
   with a 64 KiB floor beyond admitted workspace. A copied settled block is
@@ -466,8 +473,10 @@ A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
 and a COW snapshot of each active table at one sequence ceiling, then writes
 files outside those locks; level 0 is unchanged. Each run is written once
-under a stable `u128` ID (exact run bytes, key and prefix filter words, the
-prefix filter rule's tag, the key filter length and a CRC-32) and reused by later
+under a stable `u128` ID (exact run bytes, key and prefix filter words — with
+an 8-byte kept-levels mask prepended to the prefix filter words for
+`SegmentsUpTo` — the prefix filter rule's tag, the key filter length and a
+CRC-32) and reused by later
 checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that

@@ -180,14 +180,28 @@ Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
 - `PrefixFilter::Segments { delim, count }`: index the bytes before the
   `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
   `ErrorKind::InvalidInput`).
+- `PrefixFilter::SegmentsUpTo { delim, count }`: index every leading segment
+  prefix from 1 through `count` occurrences of `delim` (up to 64 levels;
+  `count >= 1`; `count == 0` fails with `ErrorKind::InvalidInput`) together in
+  one Bloom filter per run.
+
+Pick `Segments` when a keyspace is scanned at a single depth, so other levels
+pay nothing. Pick `SegmentsUpTo` when scans query multiple leading depths on the
+same keyspace (for example both `<item>/` and `<item>/<location>/` over
+`<item>/<location>/<date>` keys); a constant leading segment (such as
+`item/<id>/<location>/…`) shifts each level by one and costs about one distinct
+prefix per run without filtering anything.
 
 When enabled, non-bottom runs always build a prefix Bloom filter (10 bits per
 distinct prefix) and bottom runs keep one when at least 16 records share each
-distinct prefix (at most 0.625 bits per record on bottom runs). A
-`Reader::prefix` whose prefix contains a complete filter prefix, or a
-`Reader::range` whose two bounds share one, skips any run whose filter rules it
-out without decoding a block. Keys the rule does not fit add nothing to the
-filter.
+distinct prefix (at most 0.625 bits per record per kept level on bottom runs).
+Under `SegmentsUpTo`, each level faces the 16-record bottom-run gate on its own;
+a run keeps whichever levels are dense enough, and a scan probes the deepest
+kept level contained in its shared prefix (falling back to a coarser kept level
+if a bottom run dropped a finer one). A `Reader::prefix` whose prefix contains a
+complete filter prefix, or a `Reader::range` whose two bounds share one, skips
+any run whose filter rules it out without decoding a block. Keys the rule does
+not fit add nothing to the filter.
 
 The rule is persisted in the checkpoint manifest: reopening with plain
 `Engine::keyspace` or `Engine::existing_keyspace` keeps it, and background
