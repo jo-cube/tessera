@@ -20,6 +20,11 @@ pub fn shared_writes() -> SharedWrites {
     super::shared_writes::this_thread()
 }
 
+/// OS unparks this thread has issued while leading wide-batch groups.
+pub fn wide_leader_wakes() -> u64 {
+    super::batch::wide::leader_wakes_this_thread()
+}
+
 /// Engine operations for tools and tests.
 pub trait EngineDiagnostics {
     /// Detailed statistics, totalled over keyspaces.

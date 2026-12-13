@@ -3,12 +3,36 @@
 use super::*;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::Condvar;
+use std::sync::atomic::AtomicU8;
+use std::time::{Duration, Instant};
 
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
 const PARALLEL_OPS: usize = 64;
+// Spin briefly while waiting off-lock for a short group to finish, then park.
+const SPIN_BUDGET: Duration = Duration::from_micros(20);
+const SPIN_POLLS: usize = 32;
+
+const PENDING_HELP: u8 = 1;
+const PENDING_TERMINAL: u8 = 2;
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static LEADER_WAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_leader_wake() {
+    #[cfg(feature = "diagnostics")]
+    LEADER_WAKES.with(|w| w.set(w.get() + 1));
+}
+
+#[cfg(feature = "diagnostics")]
+pub(in crate::engine) fn leader_wakes_this_thread() -> u64 {
+    LEADER_WAKES.with(std::cell::Cell::get)
+}
 
 enum Reply {
     Lead(WriteBatch),
@@ -17,9 +41,157 @@ enum Reply {
     Done(Result<u64, UpdateError>),
 }
 
+enum Terminal {
+    Lead(WriteBatch),
+    Retry,
+    Done(Result<u64, UpdateError>),
+}
+
+struct SlotState {
+    help: Option<(Weak<Group>, u64)>,
+    terminal: Option<Result<Terminal, ()>>,
+    parked: bool,
+}
+
+struct WaitSlot {
+    pending: AtomicU8,
+    state: Mutex<SlotState>,
+    cv: Condvar,
+}
+
+struct ReplySender {
+    slot: Arc<WaitSlot>,
+}
+
+fn wait_pair() -> (ReplySender, Arc<WaitSlot>) {
+    let slot = Arc::new(WaitSlot {
+        pending: AtomicU8::new(0),
+        state: Mutex::new(SlotState {
+            help: None,
+            terminal: None,
+            parked: false,
+        }),
+        cv: Condvar::new(),
+    });
+    (
+        ReplySender {
+            slot: Arc::clone(&slot),
+        },
+        slot,
+    )
+}
+
+impl WaitSlot {
+    fn recv(&self) -> Result<Reply, ()> {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            let start = Instant::now();
+            'spin: loop {
+                for _ in 0..SPIN_POLLS {
+                    if self.pending.load(Ordering::Acquire) != 0 {
+                        break 'spin;
+                    }
+                    std::hint::spin_loop();
+                }
+                if start.elapsed() >= SPIN_BUDGET {
+                    break;
+                }
+            }
+        }
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(terminal) = s.terminal.take() {
+                self.pending.store(0, Ordering::Release);
+                return match terminal {
+                    Ok(Terminal::Lead(b)) => Ok(Reply::Lead(b)),
+                    Ok(Terminal::Retry) => Ok(Reply::Retry),
+                    Ok(Terminal::Done(r)) => Ok(Reply::Done(r)),
+                    Err(()) => Err(()),
+                };
+            }
+            if let Some((group, start)) = s.help.take() {
+                self.pending.fetch_and(!PENDING_HELP, Ordering::Release);
+                return Ok(Reply::Help(group, start));
+            }
+            s.parked = true;
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+            s.parked = false;
+        }
+    }
+}
+
+impl ReplySender {
+    fn send_help(&self, group: Weak<Group>, start: u64) {
+        let parked = {
+            let mut s = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            s.help = Some((group, start));
+            self.slot.pending.fetch_or(PENDING_HELP, Ordering::Release);
+            std::mem::replace(&mut s.parked, false)
+        };
+        if parked {
+            note_leader_wake();
+            self.slot.cv.notify_one();
+        }
+    }
+
+    fn send_terminal(&self, reply: Terminal) -> bool {
+        if Arc::strong_count(&self.slot) == 1 {
+            return false;
+        }
+        let parked = {
+            let mut s = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            s.terminal = Some(Ok(reply));
+            self.slot
+                .pending
+                .fetch_or(PENDING_TERMINAL, Ordering::Release);
+            std::mem::replace(&mut s.parked, false)
+        };
+        if parked {
+            note_leader_wake();
+            self.slot.cv.notify_one();
+        }
+        true
+    }
+}
+
+impl Drop for ReplySender {
+    fn drop(&mut self) {
+        if self.slot.pending.load(Ordering::Acquire) & PENDING_TERMINAL != 0 {
+            return;
+        }
+        let parked = {
+            let mut s = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if s.terminal.is_none() {
+                s.terminal = Some(Err(()));
+                self.slot
+                    .pending
+                    .fetch_or(PENDING_TERMINAL, Ordering::Release);
+                std::mem::replace(&mut s.parked, false)
+            } else {
+                false
+            }
+        };
+        if parked {
+            note_leader_wake();
+            self.slot.cv.notify_one();
+        }
+    }
+}
+
 struct Ticket {
     batch: WriteBatch,
-    reply: SyncSender<Reply>,
+    reply: ReplySender,
 }
 
 #[derive(Default)]
@@ -47,7 +219,9 @@ impl Queue {
     pub(in crate::engine) fn stop(&self) {
         let pending = std::mem::take(&mut self.lock().waiting);
         for ticket in pending {
-            let _ = ticket.reply.send(Reply::Done(Err(UpdateError::Stopped)));
+            ticket
+                .reply
+                .send_terminal(Terminal::Done(Err(UpdateError::Stopped)));
         }
     }
 
@@ -81,7 +255,7 @@ impl Drop for Leader<'_> {
             let Some(ticket) = next else {
                 return;
             };
-            if ticket.reply.send(Reply::Lead(ticket.batch)).is_ok() {
+            if ticket.reply.send_terminal(Terminal::Lead(ticket.batch)) {
                 return;
             }
         }
@@ -114,9 +288,7 @@ impl Core {
         let mut state = self.wide.lock();
         if state.busy {
             drop(state);
-            // At most one invitation and one result. No sender ever has to
-            // wait for a follower, including during shutdown and unwind.
-            let (reply, rx) = mpsc::sync_channel(2);
+            let (reply, slot) = wait_pair();
             let ticket = Ticket {
                 batch: batch.clone(),
                 reply,
@@ -137,7 +309,7 @@ impl Core {
                     );
                 }
                 loop {
-                    match rx.recv().map_err(|_| UpdateError::ApplierPanicked)? {
+                    match slot.recv().map_err(|()| UpdateError::ApplierPanicked)? {
                         Reply::Lead(owned) => return self.lead_wide(batch, Some(owned)),
                         Reply::Help(group, start) => {
                             if let Some(group) = group.upgrade() {
@@ -182,7 +354,7 @@ impl Core {
             Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
             Ok(None) | Err(_) => {
                 for ticket in &group.tickets {
-                    let _ = ticket.reply.send(Reply::Retry);
+                    ticket.reply.send_terminal(Terminal::Retry);
                 }
                 drop(leader);
                 self.wide_alone(batch)
@@ -473,7 +645,7 @@ impl Core {
                 let mut last = start - 1 + group.own.len() as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
-                    let _ = t.reply.send(Reply::Done(Ok(last)));
+                    t.reply.send_terminal(Terminal::Done(Ok(last)));
                 }
             }
             if let Err(panic) = outcome {
@@ -569,7 +741,7 @@ impl Group {
             core.wide.lock().current = Some((Arc::downgrade(self), start));
             for t in &self.tickets {
                 shared_writes::note(Scope::Global, 1);
-                let _ = t.reply.send(Reply::Help(Arc::downgrade(self), start));
+                t.reply.send_help(Arc::downgrade(self), start);
             }
             #[cfg(test)]
             core.wide.notify(Event::Published);

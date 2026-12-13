@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::HANG_GUARD;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
