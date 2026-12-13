@@ -135,8 +135,8 @@ impl RecordCache {
     /// Records `value` as what stored key `key` reads in the directory with
     /// `generation`. An entry from a newer directory is kept, and a key not
     /// cached enters on its second miss. Nothing changes unless the ledger
-    /// has room for the entry below the writer ceiling; a stale entry left
-    /// then only misses.
+    /// has room below the writer ceiling for the entry and any miss-table
+    /// growth; a stale entry left then only misses.
     pub(super) fn insert(&self, key: &[u8], generation: u64, value: Option<&[u8]>) {
         let charge = charge(key, value);
         if !self.ledger.has_cache_room(charge) {
@@ -157,7 +157,10 @@ impl RecordCache {
             entry.marked = true;
             entry.value = value.map(Box::from);
         } else {
-            let grew = entries.ensure_missed();
+            let room = |growth| self.ledger.has_cache_room(charge + growth);
+            let Some(grew) = entries.ensure_missed(room) else {
+                return;
+            };
             let slot = (hash / SHARDS as u64) as usize % entries.missed.len();
             if std::mem::replace(&mut entries.missed[slot], hash) != hash {
                 entries.missed_inserts += 1;
@@ -272,17 +275,21 @@ impl Entries {
         }
     }
 
-    /// Allocates or grows `missed` on demand, returning whether its byte charge
-    /// increased.
-    fn ensure_missed(&mut self) -> bool {
+    /// Allocates or grows `missed` on demand if `room` holds for the bytes
+    /// that adds, returning whether its byte charge increased, or `None` if
+    /// `room` refused them.
+    fn ensure_missed(&mut self, room: impl FnOnce(usize) -> bool) -> Option<bool> {
         let target = if self.missed.is_empty() {
             INITIAL_MISSED_WORDS.min(self.missed_cap)
         } else if self.missed.len() < self.missed_cap && self.missed_inserts >= self.missed.len() {
             self.missed.len().saturating_mul(2).min(self.missed_cap)
         } else {
-            return false;
+            return Some(false);
         };
         let old_bytes = size_of_val::<[u64]>(&self.missed);
+        if !room(target * size_of::<u64>() - old_bytes) {
+            return None;
+        }
         let mut next = vec![0u64; target].into_boxed_slice();
         for &hash in &self.missed {
             if hash != 0 {
@@ -293,7 +300,7 @@ impl Entries {
         self.missed_inserts = 0;
         let new_bytes = size_of_val::<[u64]>(&self.missed);
         self.charged = self.charged - old_bytes + new_bytes;
-        true
+        Some(true)
     }
 
     /// Evicts unmarked entries, oldest first, until at most `bytes` are

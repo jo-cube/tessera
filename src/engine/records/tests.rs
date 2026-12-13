@@ -197,3 +197,21 @@ fn miss_table_starts_empty_and_grows_on_demand_within_bound() {
             .any(|shard| shard.lock().missed.len() > INITIAL_MISSED_WORDS)
     );
 }
+
+#[test]
+fn miss_table_growth_stays_below_the_writer_ceiling() {
+    let ledger = Ledger::new();
+    let ceiling = 1 << 20;
+    ledger.configure_limits(0, 0, Some(ceiling), 0, 0);
+    let cache = RecordCache::new(SHARDS * INITIAL_MISSED_WORDS * BYTES_PER_MISS, &ledger);
+    let key = b"8 bytes!";
+    let entry = charge(key, None);
+    let first_table = INITIAL_MISSED_WORDS * size_of::<u64>();
+    assert!(entry < first_table);
+    // Room for the entry, but not for the miss table its first miss allocates.
+    let _pin = ledger.charge(Account::Runs, ceiling - first_table + 1);
+    cache.insert(key, 1, None);
+    assert!(ledger.used() <= ceiling, "{} over", ledger.used() - ceiling);
+    assert_eq!(cache.charged(), 0);
+    assert_eq!(cache.recounted(), 0);
+}
