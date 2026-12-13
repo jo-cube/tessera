@@ -296,8 +296,10 @@ from sorted records with bounded raw buffering.
   is tagged with the canonical `u64` encoding of its declarative rule (0 for
   none); because rules are declarative, every build path builds them without
   calling user code, recovery validates every persisted prefix filter against
-  the rule decoded from its own tag, and probes match only when the run's tag
-  equals the keyspace's current rule tag.
+  the rule decoded from its own tag (for `SegmentsUpTo` it also rejects an
+  empty kept-levels mask or one with bits beyond `min(count, 64)`, and checks
+  each key's prefixes at the kept levels only), and probes match only when the
+  run's tag equals the keyspace's current rule tag.
   Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
@@ -402,7 +404,10 @@ from sorted records with bounded raw buffering.
   merge frontier. When every key in bounds shares one prefix under the
   keyspace's current `PrefixFilter`, a group whose run at the seek target carries
   a matching-tag prefix filter that rules that prefix out decodes nothing: that
-  run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
+  run lies above the bounds, and so do later ones. Under `SegmentsUpTo` the
+  prefix probed in each run is the one at that run's deepest kept level
+  complete within the shared bytes; a run that keeps none of those levels is
+  read. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting
@@ -625,8 +630,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   filters would cost the most RAM where lookups usually hit. Opt-in per-keyspace
   prefix filters are decoupled from memtable routing, persisted with each
   keyspace, and built unconditionally on upper runs and with a 16-record density
-  gate on bottom runs so absent prefix scans skip excluded runs in both settled
-  stores and scattered-update level-0 flushes.
+  gate on bottom runs (applied to each level separately under `SegmentsUpTo`)
+  so absent prefix scans skip excluded runs in both settled stores and
+  scattered-update level-0 flushes.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations
   (4 flushes for the first generation while deeper levels are empty) reduces
