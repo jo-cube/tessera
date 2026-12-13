@@ -280,7 +280,6 @@ impl Drop for Leader<'_> {
         loop {
             let next = {
                 let mut state = self.0.lock();
-                state.current = None;
                 match state.waiting.pop_front() {
                     Some(ticket) => Some(ticket),
                     None => {
