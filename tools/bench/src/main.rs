@@ -507,7 +507,7 @@ impl Span {
 
 const CASES: &str = "load,update,reads,scan,mixed,bulk";
 const ALL_CASES: &str = "load,update,update_heavy,reads,scan,mixed,bulk,reader_scale,writer_scale,zipf,\
-    scan_write,stream_state,view,items";
+    scan_write,stream_state,view,items,items_levels";
 
 /// Comma-separated selections; each defaults to everything.
 struct Filter {
@@ -557,6 +557,13 @@ impl Filter {
         assert!(
             !wants(&f.cases, "items") || (f.cases == "items" && !f.datasets.contains(',')),
             "items runs alone with one --dataset, which only labels its rows"
+        );
+        assert!(
+            !wants(&f.cases, "items_levels")
+                || (f.cases == "items_levels"
+                    && !f.datasets.contains(',')
+                    && f.engines == "tessera"),
+            "items_levels runs alone with --engine tessera and one --dataset"
         );
         assert!(
             !wants(&f.cases, "view")
@@ -738,6 +745,10 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
     };
     if cases == "items" {
         items::run(engine, &out);
+        return;
+    }
+    if cases == "items_levels" {
+        items::run_levels(&out);
         return;
     }
     let t = Instant::now();
