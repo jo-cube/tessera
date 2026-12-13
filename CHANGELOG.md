@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-13
+
 Tessera 0.5.0 lets each keyspace declare a prefix filter, so prefix and range
 scans skip runs that cannot hold the prefix. Partitioned memtables route by
 `PartitionKey::Segments`, and blocks of fixed-width values store them as byte
@@ -32,7 +34,8 @@ planes.
 - Checkpoints use manifest format 4 and run format 5. Recovery rejects 0.4.0
   directories; load the data into a fresh directory with 0.5.0 (see
   [Checkpoint format](docs/releases.md#checkpoint-format)).
-- The minimum Rust version remains 1.89.
+- `PartitionKey` and `PrefixFilter` are `#[non_exhaustive]`: a `match` on
+  either needs a `_` arm.
 
 ### Known costs
 
@@ -42,6 +45,26 @@ planes.
   key's prefix while building them.
 - Bulk loads before dictionary training still need a background rewrite.
   Budget for extra memory and read work while compaction catches up.
+
+### Features
+
+- block: store fixed-width values as byte planes (f68085a)
+
+### Fixes
+
+- memory: check room for miss-table growth in the record cache (97b1528)
+- memory: check room for a whole charge step in the block cache (ffd11b5)
+- engine: retry relief when a rotation raced its checks (201b17f)
+
+### Performance
+
+- read: drop empty and exhausted memtable cursors in scans (df2dad9)
+- run: parse a block header once per scanned block (0faf3e2)
+
+### API
+
+- api: add per-keyspace prefix filters and Segments routing **(breaking)** (1699497)
+- api: mark PartitionKey and PrefixFilter non-exhaustive **(breaking)** (82cc81c)
 
 ## 0.4.0 - 2026-12-12
 
