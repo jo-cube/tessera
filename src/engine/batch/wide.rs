@@ -44,8 +44,8 @@ enum Reply {
         start: u64,
         end: u64,
     },
-    Retry,
-    Done(Result<u64, UpdateError>),
+    Retry(Option<WriteBatch>),
+    Done(Result<u64, UpdateError>, Option<WriteBatch>),
 }
 
 struct SlotState {
@@ -63,21 +63,85 @@ struct ReplySender {
     slot: Arc<WaitSlot>,
 }
 
+struct LocalCache {
+    slots: [Option<Arc<WaitSlot>>; 2],
+    batch: Option<WriteBatch>,
+}
+
+thread_local! {
+    static LOCAL_CACHE: std::cell::RefCell<LocalCache> = const {
+        std::cell::RefCell::new(LocalCache {
+            slots: [None, None],
+            batch: None,
+        })
+    };
+}
+
 fn wait_pair() -> (ReplySender, Arc<WaitSlot>) {
-    let slot = Arc::new(WaitSlot {
-        ready: AtomicBool::new(false),
-        state: Mutex::new(SlotState {
-            reply: None,
-            parked: false,
-        }),
-        cv: Condvar::new(),
-    });
+    let slot = LOCAL_CACHE
+        .with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for entry in &mut cache.slots {
+                if let Some(slot) = entry.as_mut()
+                    && let Some(exclusive) = Arc::get_mut(slot)
+                {
+                    *exclusive.ready.get_mut() = false;
+                    let state = exclusive
+                        .state
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.reply = None;
+                    state.parked = false;
+                    return entry.take();
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| {
+            Arc::new(WaitSlot {
+                ready: AtomicBool::new(false),
+                state: Mutex::new(SlotState {
+                    reply: None,
+                    parked: false,
+                }),
+                cv: Condvar::new(),
+            })
+        });
     (
         ReplySender {
             slot: Arc::clone(&slot),
         },
         slot,
     )
+}
+
+fn recycle_slot(slot: Arc<WaitSlot>) {
+    LOCAL_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.slots[0].is_none() {
+            cache.slots[0] = Some(slot);
+        } else if cache.slots[1].is_none() {
+            cache.slots[1] = Some(slot);
+        } else {
+            cache.slots[0] = Some(slot);
+        }
+    });
+}
+
+fn copy_batch_for_queue(src: &WriteBatch) -> WriteBatch {
+    let mut dst = LOCAL_CACHE
+        .with(|cache| cache.borrow_mut().batch.take())
+        .unwrap_or_default();
+    src.copy_for_queue(&mut dst);
+    dst
+}
+
+fn recycle_batch(batch: WriteBatch) {
+    if batch.cacheable_for_queue() {
+        LOCAL_CACHE.with(|cache| {
+            cache.borrow_mut().batch = Some(batch);
+        });
+    }
 }
 
 fn spin_until(ready: impl Fn() -> bool) {
@@ -192,7 +256,9 @@ impl Queue {
     pub(in crate::engine) fn stop(&self) {
         let pending = std::mem::take(&mut self.lock().waiting);
         for ticket in pending {
-            ticket.reply.send(Reply::Done(Err(UpdateError::Stopped)));
+            ticket
+                .reply
+                .send(Reply::Done(Err(UpdateError::Stopped), None));
         }
     }
 
@@ -261,7 +327,7 @@ impl Core {
             drop(state);
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
-                batch: batch.clone(),
+                batch: copy_batch_for_queue(batch),
                 reply,
             };
             state = self.wide.lock();
@@ -279,7 +345,9 @@ impl Core {
                         self,
                     );
                 }
-                return match slot.recv().map_err(|()| UpdateError::ApplierPanicked)? {
+                let received = slot.recv();
+                recycle_slot(slot);
+                return match received.map_err(|()| UpdateError::ApplierPanicked)? {
                     Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
                     Reply::Help { group, start, end } => {
                         group.help(
@@ -289,13 +357,29 @@ impl Core {
                         );
                         group.wait_committed(end)
                     }
-                    Reply::Done(result) => result,
-                    Reply::Retry => self.wide_alone(batch),
+                    Reply::Done(result, recycled) => {
+                        if let Some(recycled) = recycled {
+                            recycle_batch(recycled);
+                        }
+                        result
+                    }
+                    Reply::Retry(recycled) => {
+                        if let Some(recycled) = recycled {
+                            recycle_batch(recycled);
+                        }
+                        self.wide_alone(batch)
+                    }
                 };
             }
             state.busy = true;
             drop(state);
-            return self.lead_wide(batch, Some(ticket.batch));
+            let Ticket {
+                batch: owned,
+                reply,
+            } = ticket;
+            drop(reply);
+            recycle_slot(slot);
+            return self.lead_wide(batch, Some(owned));
         }
         state.busy = true;
         drop(state);
@@ -308,6 +392,9 @@ impl Core {
         self.wide.notify(Event::Leading);
         let tickets = leader.drain(MAX_BATCHES - 1, batch.len(), batch.payload_bytes());
         if tickets.is_empty() && batch.len() < PARALLEL_OPS {
+            if let Some(owned) = owned {
+                recycle_batch(owned);
+            }
             let order = Order::new(&[batch], self.partitions.len());
             let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
                 drop(leader);
@@ -326,7 +413,7 @@ impl Core {
                         Ok(Some(_))
                     ) {
                         for ticket in &group.tickets {
-                            ticket.reply.send(Reply::Retry);
+                            ticket.reply.send(Reply::Retry(None));
                         }
                     }
                 } else {
@@ -335,14 +422,14 @@ impl Core {
                     match self.apply_wide(&batches, &order, None, false) {
                         Ok(Some(follow_start)) => {
                             let mut last = follow_start - 1;
-                            for ticket in &follow {
+                            for ticket in follow {
                                 last += ticket.batch.len() as u64;
-                                ticket.reply.send(Reply::Done(Ok(last)));
+                                ticket.reply.send(Reply::Done(Ok(last), Some(ticket.batch)));
                             }
                         }
                         Ok(None) | Err(_) => {
-                            for ticket in &follow {
-                                ticket.reply.send(Reply::Retry);
+                            for ticket in follow {
+                                ticket.reply.send(Reply::Retry(Some(ticket.batch)));
                             }
                         }
                     }
@@ -350,14 +437,14 @@ impl Core {
             }
             return Ok(start + (batch.len() - 1) as u64);
         }
-        let own = owned.unwrap_or_else(|| batch.clone());
+        let own = owned.unwrap_or_else(|| copy_batch_for_queue(batch));
         let group = Group::new(Some(own), tickets, self.partitions.len());
         let batches = group.batches();
         match self.apply_wide(&batches, &group.order, Some(&group), false) {
             Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
             Ok(None) | Err(_) => {
                 for ticket in &group.tickets {
-                    ticket.reply.send(Reply::Retry);
+                    ticket.reply.send(Reply::Retry(None));
                 }
                 drop(leader);
                 self.wide_alone(batch)
@@ -657,7 +744,7 @@ impl Core {
                 let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
-                    t.reply.send(Reply::Done(Ok(last)));
+                    t.reply.send(Reply::Done(Ok(last), None));
                 }
             }
             if let Err(panic) = outcome {

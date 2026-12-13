@@ -97,6 +97,37 @@ impl WriteBatch {
         self.operations.is_empty()
     }
 
+    /// Copies this validated batch into `dst`, reusing `dst`'s buffers and
+    /// omitting engine-check metadata that queued execution no longer reads.
+    pub(super) fn copy_for_queue(&self, dst: &mut Self) {
+        dst.bytes.clear();
+        dst.bytes.extend_from_slice(&self.bytes);
+        dst.operations.clear();
+        dst.operations.extend_from_slice(&self.operations);
+        dst.engine = None;
+        dst.foreign = None;
+        let same_live = dst.live.len() == self.live.len()
+            && dst
+                .live
+                .iter()
+                .zip(&self.live)
+                .all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1));
+        if !same_live {
+            dst.live.clear();
+            dst.live.extend(self.live.iter().cloned());
+        }
+        dst.mixed = self.mixed;
+        dst.first_partition = self.first_partition;
+        dst.multi_partition = self.multi_partition;
+        dst.has_put = self.has_put;
+    }
+
+    /// Whether this batch's buffers are small enough to retain in a per-thread
+    /// queue-copy cache without holding onto oversized payloads.
+    pub(super) fn cacheable_for_queue(&self) -> bool {
+        self.bytes.capacity() <= 64 * 1024 && self.operations.capacity() <= 512
+    }
+
     /// Removes all operations while keeping both buffers' capacity.
     pub fn clear(&mut self) {
         self.bytes.clear();
