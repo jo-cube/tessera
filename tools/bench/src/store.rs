@@ -480,6 +480,11 @@ impl Store {
                 out.emit(phase, &format!("level_{idx}_dict_bytes"), l.dictionaries);
                 out.emit(phase, &format!("level_{idx}_stored_bytes"), stored);
                 out.emit(phase, &format!("level_{idx}_filter_bytes"), l.filters);
+                out.emit(
+                    phase,
+                    &format!("level_{idx}_prefix_filter_bytes"),
+                    l.prefix_filters,
+                );
             }
             out.emit(phase, "bottom_level_index", bottom);
             out.emit(

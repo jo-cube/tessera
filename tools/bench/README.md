@@ -289,8 +289,10 @@ Additional selectable cases:
   blocks per scan per bin, and the memtables' pinned bytes, frozen
   tables and level-0 runs sampled before every eighth scan, plus each
   phase's lock acquisitions and waits, writer waits and flushes.
-  `TESSERA_BENCH_ITEM_RULE=hashed|until` keys the Tessera keyspace with
-  `WholeKey` (default) or `Until(b'/')`. `TESSERA_BENCH_ITEM_MODES` lists
+  `TESSERA_BENCH_ITEM_RULE=hashed|until|filter` selects `WholeKey` with no
+  prefix filter (default), `Segments { delim: b'/', count: 1 }` routing with
+  the matching prefix filter (`until`), or `WholeKey` routing with the prefix
+  filter only (`filter`). `TESSERA_BENCH_ITEM_MODES` lists
   the writer phases instead, in order; besides the above, on Tessera only:
   `snap_hold` and `snap_release`, scanners of the `miss_out` prefix only (a
   snapshot without block decodes), and `pin<ms>` (`pin` is `pin20`), which

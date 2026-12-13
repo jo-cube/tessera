@@ -289,7 +289,10 @@ pub fn run() {
     let rule = match args[6].as_str() {
         "whole" => PartitionKey::WholeKey,
         r if r.starts_with("prefix:") => PartitionKey::Prefix(r[7..].parse().unwrap()),
-        r if r.starts_with("until:") => PartitionKey::Until(r[6..].parse().unwrap()),
+        r if r.starts_with("until:") => PartitionKey::Segments {
+            delim: r[6..].parse().unwrap(),
+            count: 1,
+        },
         _ => panic!("unknown partition rule"),
     };
     let specs = &args[7..];

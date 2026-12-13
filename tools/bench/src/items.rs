@@ -163,16 +163,40 @@ pub fn run(engine: &str, out: &Out) {
         << 20;
     let store = match engine {
         "tessera" => {
-            let key = match rule.as_str() {
-                "hashed" => tessera::PartitionKey::WholeKey,
-                "until" => tessera::PartitionKey::Until(b'/'),
-                other => panic!("TESSERA_BENCH_ITEM_RULE=hashed|until, not {other}"),
+            let (key, filter) = match rule.as_str() {
+                "hashed" => (tessera::PartitionKey::WholeKey, tessera::PrefixFilter::None),
+                "until" => (
+                    tessera::PartitionKey::Segments {
+                        delim: b'/',
+                        count: 1,
+                    },
+                    tessera::PrefixFilter::Segments {
+                        delim: b'/',
+                        count: 1,
+                    },
+                ),
+                "filter" => (
+                    tessera::PartitionKey::WholeKey,
+                    tessera::PrefixFilter::Segments {
+                        delim: b'/',
+                        count: 1,
+                    },
+                ),
+                other => panic!("TESSERA_BENCH_ITEM_RULE=hashed|until|filter, not {other}"),
             };
             out.emit(case, "rule", &rule);
             let mut options = Store::tessera_options();
             options.partition_key = key;
             let e = tessera::Engine::in_memory(options).unwrap();
-            let ks = e.keyspace("bench").unwrap();
+            let ks = match filter {
+                tessera::PrefixFilter::None => e.keyspace("bench").unwrap(),
+                filter => e
+                    .keyspace_with(
+                        "bench",
+                        tessera::KeyspaceOptions::default().prefix_filter(filter),
+                    )
+                    .unwrap(),
+            };
             Store::T(e, ks)
         }
         "r-small" => Store::rocks(&dir, r_small_cache),
