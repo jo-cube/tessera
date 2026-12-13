@@ -11,7 +11,7 @@ const MAX_BATCHES: usize = 16;
 const PARALLEL_OPS: usize = 64;
 
 enum Reply {
-    Requeue,
+    Lead(WriteBatch),
     Help(Weak<Group>, u64),
     Retry,
     Done(Result<u64, UpdateError>),
@@ -60,32 +60,41 @@ impl Queue {
     }
 }
 
-// Dropping the last sender fails a drained request on unwind. Release
-// undrained callers to compete again. No sleeping caller owns the queue.
+// Hand leadership to the next waiting caller, or mark the queue idle when
+// none remains. No sleeping caller owns the queue without a live message.
 struct Leader<'a>(&'a Queue);
 
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.current = None;
-        state.busy = false;
-        let pending = std::mem::take(&mut state.waiting);
-        drop(state);
-        for ticket in pending {
-            let _ = ticket.reply.send(Reply::Requeue);
+        loop {
+            let next = {
+                let mut state = self.0.lock();
+                state.current = None;
+                match state.waiting.pop_front() {
+                    Some(ticket) => Some(ticket),
+                    None => {
+                        state.busy = false;
+                        None
+                    }
+                }
+            };
+            let Some(ticket) = next else {
+                return;
+            };
+            if ticket.reply.send(Reply::Lead(ticket.batch)).is_ok() {
+                return;
+            }
         }
     }
 }
 
 impl Leader<'_> {
-    fn drain(&self) -> Vec<Ticket> {
+    fn drain(&self, mut ops: usize, mut bytes: usize) -> Vec<Ticket> {
         let mut state = self.0.lock();
-        let mut ops = 0;
-        let mut bytes = 0;
         let count = state
             .waiting
             .iter()
-            .take(MAX_BATCHES)
+            .take(MAX_BATCHES - 1)
             .take_while(|t| {
                 ops += t.batch.len();
                 bytes += t.batch.payload_bytes();
@@ -102,96 +111,83 @@ impl Core {
         if batch.len() > MAX_OPS || batch.payload_bytes() > write_queue::GROUP_MAX_BYTES {
             return self.wide_alone(batch);
         }
-        'submit: loop {
-            let mut state = self.wide.lock();
+        let mut state = self.wide.lock();
+        if state.busy {
+            drop(state);
+            // At most one invitation and one result. No sender ever has to
+            // wait for a follower, including during shutdown and unwind.
+            let (reply, rx) = mpsc::sync_channel(2);
+            let ticket = Ticket {
+                batch: batch.clone(),
+                reply,
+            };
+            state = self.wide.lock();
+            self.check_writing()?;
             if state.busy {
+                state.waiting.push_back(ticket);
+                let help = state.current.clone();
                 drop(state);
-                // At most one invitation and one result. No sender ever has to
-                // wait for a follower, including during shutdown and unwind.
-                let (reply, rx) = mpsc::sync_channel(2);
-                let ticket = Ticket {
-                    batch: batch.clone(),
-                    reply,
-                };
-                state = self.wide.lock();
-                self.check_writing()?;
-                if state.busy {
-                    state.waiting.push_back(ticket);
-                    let help = state.current.clone();
-                    drop(state);
-                    #[cfg(test)]
-                    self.wide.notify(Event::Queued);
-                    if let Some((group, start)) = help.and_then(|(g, s)| Some((g.upgrade()?, s))) {
-                        group.help(
-                            start,
-                            #[cfg(test)]
-                            self,
-                        );
-                    }
-                    loop {
-                        match rx.recv().map_err(|_| UpdateError::ApplierPanicked)? {
-                            Reply::Requeue => continue 'submit,
-                            Reply::Help(group, start) => {
-                                if let Some(group) = group.upgrade() {
-                                    group.help(
-                                        start,
-                                        #[cfg(test)]
-                                        self,
-                                    );
-                                }
+                #[cfg(test)]
+                self.wide.notify(Event::Queued);
+                if let Some((group, start)) = help.and_then(|(g, s)| Some((g.upgrade()?, s))) {
+                    group.help(
+                        start,
+                        #[cfg(test)]
+                        self,
+                    );
+                }
+                loop {
+                    match rx.recv().map_err(|_| UpdateError::ApplierPanicked)? {
+                        Reply::Lead(owned) => return self.lead_wide(batch, Some(owned)),
+                        Reply::Help(group, start) => {
+                            if let Some(group) = group.upgrade() {
+                                group.help(
+                                    start,
+                                    #[cfg(test)]
+                                    self,
+                                );
                             }
-                            Reply::Done(result) => return result,
-                            Reply::Retry => return self.wide_alone(batch),
                         }
+                        Reply::Done(result) => return result,
+                        Reply::Retry => return self.wide_alone(batch),
                     }
                 }
             }
             state.busy = true;
             drop(state);
-            return self.lead_wide(batch);
+            return self.lead_wide(batch, Some(ticket.batch));
         }
+        state.busy = true;
+        drop(state);
+        self.lead_wide(batch, None)
     }
 
-    fn lead_wide(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
+    fn lead_wide(&self, batch: &WriteBatch, owned: Option<WriteBatch>) -> Result<u64, UpdateError> {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.wide.notify(Event::Leading);
-        let start = if batch.len() >= PARALLEL_OPS {
-            let group = Group::new(Some(batch.clone()), Vec::new(), self.partitions.len());
-            let batches = group.batches();
-            let Some(start) = self.apply_wide(&batches, &group.order, Some(&group), false)? else {
-                drop(leader);
-                return self.wide_alone(batch);
-            };
-            start
-        } else {
+        let tickets = leader.drain(batch.len(), batch.payload_bytes());
+        if tickets.is_empty() && batch.len() < PARALLEL_OPS {
             let order = Order::new(&[batch], self.partitions.len());
             let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
                 drop(leader);
                 return self.wide_alone(batch);
             };
-            start
-        };
-        // Retain the warm trees for a bounded number of groups. Release
-        // partition locks and reply between groups so readers can proceed.
-        for _ in 0..8 {
-            let tickets = leader.drain();
-            if tickets.is_empty() {
-                break;
-            }
-            let group = Group::new(None, tickets, self.partitions.len());
-            let batches = group.batches();
-            if !matches!(
-                self.apply_wide(&batches, &group.order, Some(&group), false),
-                Ok(Some(_))
-            ) {
+            return Ok(start + (batch.len() - 1) as u64);
+        }
+        let own = owned.unwrap_or_else(|| batch.clone());
+        let group = Group::new(own, tickets, self.partitions.len());
+        let batches = group.batches();
+        match self.apply_wide(&batches, &group.order, Some(&group), false) {
+            Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
+            Ok(None) | Err(_) => {
                 for ticket in &group.tickets {
                     let _ = ticket.reply.send(Reply::Retry);
                 }
-                break;
+                drop(leader);
+                self.wide_alone(batch)
             }
         }
-        Ok(start + (batch.len() - 1) as u64)
     }
 
     fn wide_alone(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
@@ -415,8 +411,11 @@ impl Core {
                 self.wait_for_ingest_gate(guards)?;
                 continue;
             }
-            for batch in batches {
-                batch.check_live()?;
+            if batches.iter().any(|batch| batch.check_live().is_err()) {
+                if !wait {
+                    return Ok(None);
+                }
+                return Err(UpdateError::KeyspaceDropped);
             }
             let est = self.est_active_charged_multi(&guards);
             if let Err((total, local_full)) =
@@ -471,10 +470,7 @@ impl Core {
             self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
             drop(guards);
             if let Some(group) = group {
-                let mut last = start - 1;
-                if let Some(own) = &group.own {
-                    last += own.len() as u64;
-                }
+                let mut last = start - 1 + group.own.len() as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
                     let _ = t.reply.send(Reply::Done(Ok(last)));
@@ -489,7 +485,7 @@ impl Core {
 }
 
 struct Group {
-    own: Option<WriteBatch>,
+    own: WriteBatch,
     tickets: Vec<Ticket>,
     order: Order,
     next: AtomicUsize,
@@ -497,8 +493,10 @@ struct Group {
 }
 
 impl Group {
-    fn new(own: Option<WriteBatch>, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
-        let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
+    fn new(own: WriteBatch, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
+        let batches: Vec<_> = std::iter::once(&own)
+            .chain(tickets.iter().map(|t| &t.batch))
+            .collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
             (0..order.parts.len()).map(|_| Mutex::new(None)).collect()
@@ -515,17 +513,16 @@ impl Group {
     }
 
     fn batches(&self) -> Vec<&WriteBatch> {
-        self.own
-            .iter()
+        std::iter::once(&self.own)
             .chain(self.tickets.iter().map(|t| &t.batch))
             .collect()
     }
 
     fn batch(&self, index: usize) -> &WriteBatch {
-        match &self.own {
-            Some(own) if index == 0 => own,
-            Some(_) => &self.tickets[index - 1].batch,
-            None => &self.tickets[index].batch,
+        if index == 0 {
+            &self.own
+        } else {
+            &self.tickets[index - 1].batch
         }
     }
 
