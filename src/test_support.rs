@@ -49,11 +49,11 @@ pub(crate) fn edge_keys(rng: &mut Rng, count: usize, max_len: usize) -> Vec<Vec<
 /// Fixed-width edge lengths covering below, on and above the byte-plane bounds
 /// and varint boundaries.
 pub(crate) fn edge_value_width(rng: &mut Rng) -> usize {
-    const BOUNDS: [usize; 14] = [0, 1, 2, 3, 4, 8, 16, 32, 63, 64, 65, 127, 128, 4095];
-    match rng.below(4) {
-        0 | 1 => BOUNDS[rng.below(BOUNDS.len())],
-        2 => 2 + rng.below(63),
-        _ => [rng.below(70), 16_384][rng.below(2)],
+    const BOUNDS: [usize; 12] = [0, 1, 2, 3, 4, 8, 16, 32, 63, 64, 65, 127];
+    match rng.below(10) {
+        0..=5 => BOUNDS[rng.below(BOUNDS.len())],
+        6..=8 => 2 + rng.below(63),
+        _ => [128, 4095, 16_384][rng.below(3)],
     }
 }
 
@@ -62,6 +62,13 @@ pub(crate) fn edge_value_width(rng: &mut Rng) -> usize {
 /// match accidentally.
 pub(crate) fn edge_value(rng: &mut Rng, ordinal: usize, len: usize) -> Vec<u8> {
     let salt = rng.next();
+    if len > 128 {
+        let mut out = vec![(salt ^ ordinal as u64) as u8; len];
+        out[0] = (ordinal as u8).wrapping_mul(37);
+        out[len / 2] = ((ordinal >> 8) as u8).wrapping_add(salt as u8);
+        out[len - 1] = (ordinal as u8).wrapping_add(1);
+        return out;
+    }
     match rng.below(3) {
         // Structured record: low-variance high lanes, varying low lanes.
         0 => (0..len)

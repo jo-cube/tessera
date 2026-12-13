@@ -1665,35 +1665,35 @@ fn damaged_byte_plane_blocks_are_rejected_by_recovery() {
         }
     }
 
-    let cases: [(&str, Box<dyn Fn(&mut Vec<u8>)>, Corruption); 6] = [
+    let cases: [(&str, HeaderMutation, Corruption); 6] = [
         (
             "truncated plane",
-            Box::new(|b| b.truncate(b.len() - 1)),
+            |b| b.truncate(b.len() - 1),
             Corruption::Truncated,
         ),
         (
             "widened plane tag",
-            Box::new(|b| b[13] = 12 + 1),
+            |b| b[13] = 12 + 1,
             Corruption::Truncated,
         ),
         (
             "narrowed plane tag",
-            Box::new(|b| b[13] = 4 + 1),
+            |b| b[13] = 4 + 1,
             Corruption::InvalidRestarts,
         ),
         (
             "width below plane bound",
-            Box::new(|b| b[13] = 1 + 1),
+            |b| b[13] = 1 + 1,
             Corruption::InvalidRestarts,
         ),
         (
             "width above plane bound",
-            Box::new(|b| b[13] = 65 + 1),
+            |b| b[13] = 65 + 1,
             Corruption::InvalidRestarts,
         ),
         (
             "planes without fixed value",
-            Box::new(|b| b[0] &= !crate::block::FIXED_VALUE),
+            |b| b[0] &= !crate::block::FIXED_VALUE,
             Corruption::InvalidRestarts,
         ),
     ];
