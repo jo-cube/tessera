@@ -291,8 +291,6 @@ from sorted records with bounded raw buffering.
   calling user code, recovery validates every persisted prefix filter against
   the rule decoded from its own tag, and probes match only when the run's tag
   equals the keyspace's current rule tag.
-  Point operations resolve routing before taking an open stripe so a custom
-  `PartitionKey` rule cannot block close while holding that stripe.
   Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
@@ -574,7 +572,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
 - **Batches and shutdown.** Single-partition batches use the partition's write
   queue; multi-partition batches lock every touched partition in ascending
   order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
-  operations check openness without bouncing one line. Before draining those
+  operations check openness without bouncing one line. Point operations
+  resolve routing before taking a stripe, so a custom `PartitionKey` rule
+  cannot block close while holding one. Before draining those
   stripes exclusively, `Engine::close` sets the core's closing latch, closes
   every write queue and notifies the ledger, ingest gate and cohort waits.
   Admission and writer waits check that one latch, including ingestion's wait
