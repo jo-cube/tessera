@@ -19,8 +19,9 @@ planes.
 - Both caches admit an entry only when the writer ceiling has room for all
   the charge it adds, and memory relief retries when a memtable rotation
   races its checks.
-- The `materialized_view` and `stream_state` examples fold changes per poll
-  and resume closing windows after a restart.
+- The `materialized_view` example folds each poll's summary changes into one
+  write per customer; `stream_state` closes every window a poll completes and
+  finishes pending closes after a restart.
 
 ### Breaking changes
 
