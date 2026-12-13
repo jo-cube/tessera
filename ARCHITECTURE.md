@@ -607,7 +607,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   unlocking. Waiting callers and helpers spin for a short bounded interval
   off-lock before parking on a condition variable. Each queued caller
   receives one reply, and parallel helpers finish on the group's commit
-  state, which a drop guard marks aborted on unwind so no participant hangs.
+  state. The leader marks it committed once every partition insert is
+  applied; a drop guard marks it aborted on an earlier unwind so no
+  participant hangs.
   Per-thread caches recycle wait slots and small queued batch buffers.
   Single-partition batches stay on their partition's write queue.
 - **Shutdown.** Sixteen cache-line-aligned open-state stripes let

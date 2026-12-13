@@ -439,6 +439,8 @@ impl Core {
         }
         let own = owned.unwrap_or_else(|| copy_batch_for_queue(batch));
         let group = Group::new(Some(own), tickets, self.partitions.len());
+        #[cfg(test)]
+        self.wide.notify(Event::Grouped);
         let batches = group.batches();
         match self.apply_wide(&batches, &group.order, Some(&group), false) {
             Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
@@ -710,10 +712,13 @@ impl Core {
             shared_writes::note(Scope::Global, 1);
             let start = previous + 1;
             let mut outcome = Ok(());
-            let commit_guard = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
+            let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
                 let guard = CommitGuard(group);
                 outcome = group.run(self, &mut guards, start);
-                Some(guard)
+                // `run` returns only after every job is applied, so a later
+                // unwind cannot fail helpers whose writes are in place.
+                guard.commit();
+                true
             } else {
                 for (&p, part) in parts.iter().zip(&mut guards) {
                     order.insert(p, part, start, |i| batches[i]);
@@ -725,7 +730,7 @@ impl Core {
                         }
                     }
                 }
-                None
+                false
             };
             for (&p, guard) in parts.iter().zip(&mut guards) {
                 self.note_active_charged(guard);
@@ -735,12 +740,10 @@ impl Core {
             self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
             drop(guards);
             #[cfg(test)]
-            if commit_guard.is_some() {
-                self.wide.notify(Event::BeforeCommit);
+            if helped {
+                self.wide.notify(Event::Applied);
             }
-            if let Some(commit_guard) = commit_guard {
-                commit_guard.commit();
-            } else if let Some(group) = group {
+            if let Some(group) = group.filter(|_| !helped) {
                 let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
@@ -943,7 +946,8 @@ enum Event {
     Published,
     Claimed,
     Inserted,
-    BeforeCommit,
+    Grouped,
+    Applied,
 }
 
 #[cfg(test)]

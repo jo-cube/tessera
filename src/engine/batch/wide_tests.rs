@@ -297,45 +297,61 @@ fn wide_late_helper_joins_leaders_own_group_while_snapshot_waits() {
     assert!(!engine.core.wide.lock().busy);
 }
 
+// A leader panic fails its helpers only while none of the group is applied.
+// Once the group is applied and visible, helpers receive their sequences.
 #[test]
-fn wide_leader_abort_after_helper_claim_wakes_helpers_and_frees_queue() {
-    let (engine, ks, keys) = setup();
-    let (first, second, third) = (
-        batch(&ks, &keys, 1),
-        batch(&ks, &keys, 2),
-        batch(&ks, &keys, 3),
-    );
-    let (tx, claimed) = mpsc::channel();
-    let claimed = Mutex::new(claimed);
-    let (rx, release) = pause(&engine, move |e| match e {
-        Event::Claimed => {
-            let _ = tx.send(());
+fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
+    for fault in [Event::Grouped, Event::Applied] {
+        let (engine, ks, keys) = setup();
+        let (first, second, third) = (
+            batch(&ks, &keys, 1),
+            batch(&ks, &keys, 2),
+            batch(&ks, &keys, 3),
+        );
+        let (tx, claimed) = mpsc::channel();
+        let claimed = Mutex::new(claimed);
+        let (rx, release) = pause(&engine, move |e| match e {
+            Event::Claimed => {
+                let _ = tx.send(());
+            }
+            Event::Published => {
+                claimed.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+            }
+            e if e == fault => panic!("injected leader panic"),
+            _ => {}
+        });
+        let start = engine.core.current_seq();
+        thread::scope(|s| {
+            let leader = s.spawn(|| engine.write_seq(&first));
+            expect(&rx, Event::Leading);
+            let helper = s.spawn(|| engine.write_seq(&second));
+            expect(&rx, Event::Queued);
+            release.send(()).unwrap();
+            assert!(leader.join().is_err());
+            let helper = helper.join().unwrap();
+            if fault == Event::Applied {
+                assert_eq!(helper.unwrap(), start + 128);
+            } else {
+                assert!(matches!(helper, Err(UpdateError::ApplierPanicked)));
+            }
+        });
+        let applied = fault == Event::Applied;
+        assert_eq!(
+            engine.core.current_seq(),
+            start + if applied { 128 } else { 0 }
+        );
+        for key in &keys {
+            let expected = applied.then(|| vec![2, 15]);
+            assert_eq!(ks.get(key).unwrap(), expected);
         }
-        Event::Published => {
-            claimed.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+        assert!(!engine.core.wide.lock().busy);
+        *engine.core.wide.hook.lock().unwrap() = None;
+        engine.write(&third).unwrap();
+        for key in &keys {
+            assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
         }
-        Event::BeforeCommit => panic!("injected leader abort before commit"),
-        _ => {}
-    });
-    thread::scope(|s| {
-        let leader = s.spawn(|| engine.write_seq(&first));
-        expect(&rx, Event::Leading);
-        let helper = s.spawn(|| engine.write_seq(&second));
-        expect(&rx, Event::Queued);
-        release.send(()).unwrap();
-        assert!(leader.join().is_err());
-        assert!(matches!(
-            helper.join().unwrap(),
-            Err(UpdateError::ApplierPanicked)
-        ));
-    });
-    assert!(!engine.core.wide.lock().busy);
-    *engine.core.wide.hook.lock().unwrap() = None;
-    engine.write(&third).unwrap();
-    for key in &keys {
-        assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
+        assert!(!engine.core.wide.lock().busy);
     }
-    assert!(!engine.core.wide.lock().busy);
 }
 
 #[test]
