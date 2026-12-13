@@ -590,9 +590,19 @@ or sequence order disagree as `ErrorKind::Corruption`.
   tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
-- **Batches and shutdown.** Single-partition batches use the partition's write
-  queue; multi-partition batches lock every touched partition in ascending
-  order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
+- **Multi-partition batches.** A caller applies its borrowed batch, then
+  drains up to eight groups of waiting callers. Each group holds at most
+  16 batches, 2048 operations and 1 MiB of payload. Larger individual
+  requests skip the queue. The caller groups operation indexes by partition,
+  locks the union in ascending order and reserves one contiguous range
+  after admission. Each operation keeps its original sequence offset.
+  A group that fails admission splits before reservation so each caller
+  can wait or fail independently. For queued groups of at least 64 operations,
+  waiting and arriving callers can claim partitions. The coordinator retains
+  every exclusive guard while the state moves to a job and back. It finishes
+  unclaimed work and joins only claimed jobs before releasing the locks.
+  Single-partition batches stay on their partition's write queue.
+- **Shutdown.** Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line. Point operations
   resolve routing before taking a stripe, so a custom `PartitionKey` rule
   cannot block close while holding one. Before draining those

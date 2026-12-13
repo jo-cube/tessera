@@ -43,6 +43,7 @@ mod multi;
 mod options;
 mod pacing;
 mod write_queue;
+use batch::wide;
 use pacing::Hold;
 mod pages;
 mod pieces;
@@ -289,8 +290,25 @@ impl<G: std::ops::DerefMut> std::ops::DerefMut for LockGuard<G> {
     }
 }
 
-type PartReadGuard<'a> = LockGuard<RwLockReadGuard<'a, PartState>>;
-type PartWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, PartState>>;
+// Only a wide group can temporarily move the state to a helper. The
+// coordinator retains the exclusive guard until the state is back.
+struct LockedPart<G>(G);
+
+impl<G: std::ops::Deref<Target = Option<PartState>>> std::ops::Deref for LockedPart<G> {
+    type Target = PartState;
+    fn deref(&self) -> &PartState {
+        self.0.as_ref().expect("partition state installed")
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = Option<PartState>>> std::ops::DerefMut for LockedPart<G> {
+    fn deref_mut(&mut self) -> &mut PartState {
+        self.0.as_mut().expect("partition state installed")
+    }
+}
+
+type PartReadGuard<'a> = LockGuard<LockedPart<RwLockReadGuard<'a, Option<PartState>>>>;
+type PartWriteGuard<'a> = LockGuard<LockedPart<RwLockWriteGuard<'a, Option<PartState>>>>;
 type SharedReadGuard<'a> = LockGuard<RwLockReadGuard<'a, SharedState>>;
 type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
 
@@ -345,7 +363,7 @@ impl PartState {
 
 #[repr(align(128))]
 struct Partition {
-    state: RwLock<PartState>,
+    state: RwLock<Option<PartState>>,
     /// Gives writers priority: a writer holds it while waiting for `state`,
     /// and a reader passes through it only while a writer is waiting.
     gate: Mutex<()>,
@@ -356,14 +374,14 @@ struct Partition {
 impl Partition {
     fn new(last_seq: u64, active: Memtable) -> Self {
         Self {
-            state: RwLock::new(PartState {
+            state: RwLock::new(Some(PartState {
                 last_seq,
                 active,
                 reported_active: 0,
                 accepted: BTreeMap::new(),
                 pace_pending: 0,
                 ingest_gates: Vec::new(),
-            }),
+            })),
             gate: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
             write_queue: write_queue::WriteQueue::default(),
@@ -620,6 +638,7 @@ struct Core {
     chunks: ChunkPool,
     /// Per-partition memtable state, lock, writer-priority gate and write queue.
     partitions: Box<[Partition]>,
+    wide: wide::Queue,
     /// Written by every write.
     writes: WriteCounters,
     /// Read by every operation, written once per memtable's worth of writes.
@@ -826,6 +845,7 @@ impl Core {
             #[cfg(test)]
             before_dictionary: Mutex::new(None),
             partitions,
+            wide: wide::Queue::default(),
             writes: WriteCounters {
                 last_seq: AtomicU64::new(last_seq),
                 active_charged: AtomicUsize::new(0),
@@ -1070,6 +1090,7 @@ impl Core {
 
     fn stop_writers(&self) {
         self.closing.store(true, Ordering::Release);
+        self.wide.stop();
         for partition in &self.partitions {
             partition.write_queue.close();
         }
@@ -2281,7 +2302,7 @@ impl Core {
             let guard = part.state.read().expect(LOCK);
             #[cfg(any(test, feature = "diagnostics"))]
             self.resources.note_lock(false, start);
-            guard
+            LockedPart(guard)
         })
     }
 
@@ -2303,7 +2324,7 @@ impl Core {
             let guard = part.state.write().expect(LOCK);
             #[cfg(any(test, feature = "diagnostics"))]
             self.resources.note_lock(true, start);
-            guard
+            LockedPart(guard)
         })
     }
 
