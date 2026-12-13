@@ -5,11 +5,25 @@ use std::sync::Arc;
 
 use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Location {
     allocation: u32,
     offset: u32,
     len: u32,
+}
+
+impl Location {
+    pub(super) fn prefix(self, len: usize) -> Self {
+        debug_assert!(len <= self.len as usize);
+        Self {
+            len: len as u32,
+            ..self
+        }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.len == 0
+    }
 }
 
 #[derive(Clone, Debug)]

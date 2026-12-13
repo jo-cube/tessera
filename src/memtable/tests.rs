@@ -233,12 +233,12 @@ fn freezing_preserves_contents_and_accounting() {
 fn leaves(node: &super::Node, sizes: &mut Vec<usize>) -> usize {
     match node {
         super::Node::Leaf(leaf) => {
-            sizes.push(leaf.slots.len());
+            sizes.push(leaf.len());
             1
         }
         super::Node::Branch(branch) => {
-            let heights: Vec<_> = (branch.children.iter())
-                .map(|child| leaves(child, sizes))
+            let heights: Vec<_> = (0..branch.len())
+                .map(|i| leaves(branch.child(i), sizes))
                 .collect();
             assert!(heights.iter().all(|&h| h == heights[0]));
             heights[0] + 1
@@ -1278,4 +1278,94 @@ fn a_snapshot_releases_its_pin_before_returning_credit() {
     }));
     drop(snapshot);
     assert_eq!(table.memory().pinned, 0);
+}
+
+#[test]
+fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
+    use std::collections::BTreeMap;
+
+    // The first two streams fill and split multiple levels from opposite
+    // ends. The third comes back into full leaves behind the right edge.
+    for stream in 0..3 {
+        let mut map = BTreeMap::new();
+        let mut table = table();
+        let mut views = Vec::new();
+        for step in 0..4096u32 {
+            let id = match stream {
+                0 => step,
+                1 => 4095 - step,
+                _ if step < 2048 => 2 * step,
+                _ => 2 * (step - 2048) + 1,
+            };
+            let mut bytes = vec![0x82; 128];
+            bytes.extend_from_slice(&(id / 128).to_be_bytes());
+            // Many unequal keys tie even after skipping the fence prefix.
+            if stream == 2 {
+                // The next byte runs backwards. Skipping one byte too
+                // many at a split would reverse the order.
+                let byte = (id % 128) as u8;
+                bytes.extend_from_slice(&[byte, !byte]);
+            }
+            bytes.extend_from_slice(&[0; 12]);
+            bytes.extend_from_slice(&id.to_be_bytes());
+            if id % 2 == 0 {
+                bytes.push(0);
+            }
+            let seq = u64::from(step);
+            let (prefix, key) = bytes.split_at((id % 6) as usize);
+            let value = if id % 7 == 0 {
+                Value::Tombstone
+            } else {
+                Value::Bytes(key)
+            };
+            table.write(Key { prefix, key }, seq, value).unwrap();
+            let entry = owned(Record {
+                key: &bytes,
+                seq,
+                value,
+            });
+            map.insert(bytes, entry);
+            if matches!(step, 31 | 1023 | 2047 | 4095) {
+                views.push((table.snapshot(), map.clone()));
+            }
+        }
+
+        // Shrink the common prefix at both extremes, overwrite, and add
+        // prefix/extension pairs with identical zero-padded heads.
+        for (i, key) in [b"".as_slice(), &[0], &[0, 0], &[0xff], &[0], &[0x82; 128]]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = 4096 + i as u64;
+            table.delete(key, seq).unwrap();
+            map.insert(key.to_vec(), (key.to_vec(), seq, None));
+        }
+        views.push((table.snapshot(), map));
+        for (view, model) in views {
+            assert_eq!(
+                frozen_contents(&view),
+                model.values().cloned().collect::<Vec<_>>()
+            );
+            for (bytes, (_, seq, _)) in &model {
+                assert_eq!(view.get(bytes).unwrap().seq, *seq);
+                let mut start = bytes.clone();
+                start.push(0);
+                let (prefix, key) = start.split_at(start.len().min(5));
+                let got = view
+                    .iter_from_in(Key { prefix, key })
+                    .take(3)
+                    .map(owned)
+                    .collect::<Vec<_>>();
+                let want = model
+                    .range(start..)
+                    .take(3)
+                    .map(|(_, entry)| entry.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(got, want);
+            }
+            for cut in view.split_keys(64) {
+                assert!(model.contains_key(cut));
+            }
+        }
+    }
 }

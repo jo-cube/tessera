@@ -26,7 +26,13 @@ large write ─▶ private runs ────────────────
 - **Partitioned memtables.** At open, the engine creates `K` partitions (see
   [partition count](docs/options.md#partition-count)).
   Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
-  chunk pool. Each tree holds only the newest update
+  chunk pool. A node holds up to 32 entries or children in one allocation.
+  Branch separators refer to full keys in the append-only arena. Between
+  two separators, every search key shares their common prefix. Nodes skip
+  those bytes and compare inline heads (two bytes in leaves, four in
+  branches), fetching full keys on ties. An open boundary gives no common
+  prefix. A write above the table maximum follows the right edge directly.
+  Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
   overhead, and its 1–5 B keyspace prefix. A write descends its tree once,
