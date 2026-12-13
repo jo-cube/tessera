@@ -286,9 +286,43 @@ fn run_reader_point(
     assert_eq!(total_bad, 0, "reader_scale oracle mismatch in {case}");
 }
 
+/// Parses `TESSERA_BENCH_WRITER_RECORDS` into an optional per-case fixed record
+/// limit. Accepts either a single integer applied to every case or
+/// comma-separated `case=count` entries (with `*` as an optional fallback).
+fn fixed_writer_records(case: &str) -> Option<usize> {
+    let raw = std::env::var("TESSERA_BENCH_WRITER_RECORDS").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(count) = trimmed.parse::<usize>() {
+        assert!(count > 0, "TESSERA_BENCH_WRITER_RECORDS must be positive");
+        return Some(count);
+    }
+    let mut fallback = None;
+    for entry in trimmed.split(',') {
+        let (k, v) = entry
+            .split_once('=')
+            .expect("expected case=count in TESSERA_BENCH_WRITER_RECORDS");
+        let count = v
+            .trim()
+            .parse::<usize>()
+            .expect("valid count in TESSERA_BENCH_WRITER_RECORDS");
+        assert!(count > 0, "TESSERA_BENCH_WRITER_RECORDS must be positive");
+        match k.trim() {
+            "*" => fallback = Some(count),
+            name if name == case => return Some(count),
+            _ => {}
+        }
+    }
+    fallback
+}
+
 /// Writer scaling across 1, 2, 4, 8 writer threads, batch sizes {1, 16, 256},
 /// and disjoint vs overlapping key sets, each on a fresh store with oracle gate.
 /// Batch 1 adds 32 writers to measure more writers than cores.
+/// Set `TESSERA_BENCH_WRITER_RECORDS` to stop at an exact record count instead
+/// of the fixed time window so drained rates compare equal volume.
 pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
     let n = data.recs.len();
     let pool = 4_096usize.min(n);
@@ -310,7 +344,11 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 };
                 let stop = AtomicBool::new(false);
                 let go = AtomicBool::new(false);
-                let total_cap = n;
+                let fixed_records = fixed_writer_records(&case);
+                let total_cap = match fixed_records {
+                    Some(target) => (target.min(n) / batch_size).max(1) * batch_size,
+                    None => n,
+                };
                 let global_written = AtomicUsize::new(0);
                 let span = Span::new();
                 let (write_wall, per_thread) = thread::scope(|s| {
@@ -360,12 +398,15 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                     let t0 = Instant::now();
                     crate::trace_phase(&case);
                     go.store(true, Ordering::Release);
-                    let end = t0 + SCALE_WINDOW;
-                    while Instant::now() < end && global_written.load(Ordering::Relaxed) < total_cap
-                    {
-                        thread::sleep(Duration::from_millis(5));
+                    if fixed_records.is_none() {
+                        let end = t0 + SCALE_WINDOW;
+                        while Instant::now() < end
+                            && global_written.load(Ordering::Relaxed) < total_cap
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        stop.store(true, Ordering::Relaxed);
                     }
-                    stop.store(true, Ordering::Relaxed);
                     let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
                     (t0.elapsed().as_secs_f64(), res)
                 });
