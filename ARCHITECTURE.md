@@ -190,11 +190,17 @@ A run is an immutable sorted file image held in pooled 1 MiB chunks and built
 from sorted records with bounded raw buffering.
 
 - **Blocks.** Blocks separate record metadata, prefix-compressed
-  key suffixes and contiguous values, with restart keys every 16 records.
+  key suffixes and values, with restart keys every 16 records.
   Per-block flags omit all-zero sequences and repeated value tags, and select
-  one-byte key lengths when possible. The raw block length targets
-  `block_size` using actual encoder observations with the captured keyspace dictionary;
-  see [block sizing](docs/options.md#block_size) for the cap and oversized records.
+  one-byte key lengths when possible. When every record in a block holds a
+  value of the same width in 2–64 bytes across at least 4 records, a per-block
+  flag stores the values section as byte planes (byte 0 of every value, then
+  byte 1, and so on) below the codec, so dictionary training and compression
+  see homogeneous byte lanes while point lookups and scans gather only the
+  touched record's bytes into a 64-byte inline buffer. The raw block length
+  targets `block_size` using actual encoder observations with the captured
+  keyspace dictionary; see [block sizing](docs/options.md#block_size) for the
+  cap and oversized records.
 - **Dictionaries.** Each keyspace can have one active immutable trained
   dictionary. Flush, ingestion and compaction builders capture
   its `Arc` before encoding a run; each run retains that dictionary by ID.
