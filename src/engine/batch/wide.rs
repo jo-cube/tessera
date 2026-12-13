@@ -234,12 +234,12 @@ impl Drop for Leader<'_> {
 }
 
 impl Leader<'_> {
-    fn drain(&self, mut ops: usize, mut bytes: usize) -> Vec<Ticket> {
+    fn drain(&self, max_batches: usize, mut ops: usize, mut bytes: usize) -> Vec<Ticket> {
         let mut state = self.0.lock();
         let count = state
             .waiting
             .iter()
-            .take(MAX_BATCHES - 1)
+            .take(max_batches)
             .take_while(|t| {
                 ops += t.batch.len();
                 bytes += t.batch.payload_bytes();
@@ -306,17 +306,52 @@ impl Core {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.wide.notify(Event::Leading);
-        let tickets = leader.drain(batch.len(), batch.payload_bytes());
+        let tickets = leader.drain(MAX_BATCHES - 1, batch.len(), batch.payload_bytes());
         if tickets.is_empty() && batch.len() < PARALLEL_OPS {
             let order = Order::new(&[batch], self.partitions.len());
             let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
                 drop(leader);
                 return self.wide_alone(batch);
             };
+            // After a small singleton batch, drain one warm follow-up group
+            // before handing off so two-writer small batches reuse hot trees.
+            let follow = leader.drain(MAX_BATCHES, 0, 0);
+            if !follow.is_empty() {
+                let total_ops: usize = follow.iter().map(|t| t.batch.len()).sum();
+                if total_ops >= PARALLEL_OPS {
+                    let group = Group::new(None, follow, self.partitions.len());
+                    let batches = group.batches();
+                    if !matches!(
+                        self.apply_wide(&batches, &group.order, Some(&group), false),
+                        Ok(Some(_))
+                    ) {
+                        for ticket in &group.tickets {
+                            ticket.reply.send(Reply::Retry);
+                        }
+                    }
+                } else {
+                    let batches: Vec<_> = follow.iter().map(|t| &t.batch).collect();
+                    let order = Order::new(&batches, self.partitions.len());
+                    match self.apply_wide(&batches, &order, None, false) {
+                        Ok(Some(follow_start)) => {
+                            let mut last = follow_start - 1;
+                            for ticket in &follow {
+                                last += ticket.batch.len() as u64;
+                                ticket.reply.send(Reply::Done(Ok(last)));
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            for ticket in &follow {
+                                ticket.reply.send(Reply::Retry);
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(start + (batch.len() - 1) as u64);
         }
         let own = owned.unwrap_or_else(|| batch.clone());
-        let group = Group::new(own, tickets, self.partitions.len());
+        let group = Group::new(Some(own), tickets, self.partitions.len());
         let batches = group.batches();
         match self.apply_wide(&batches, &group.order, Some(&group), false) {
             Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
@@ -619,7 +654,7 @@ impl Core {
             if let Some(commit_guard) = commit_guard {
                 commit_guard.commit();
             } else if let Some(group) = group {
-                let mut last = start - 1 + group.own.len() as u64;
+                let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
                     t.reply.send(Reply::Done(Ok(last)));
@@ -649,7 +684,7 @@ impl Drop for CommitGuard<'_> {
 }
 
 struct Group {
-    own: WriteBatch,
+    own: Option<WriteBatch>,
     tickets: Vec<Ticket>,
     order: Order,
     next: AtomicUsize,
@@ -660,10 +695,8 @@ struct Group {
 }
 
 impl Group {
-    fn new(own: WriteBatch, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
-        let batches: Vec<_> = std::iter::once(&own)
-            .chain(tickets.iter().map(|t| &t.batch))
-            .collect();
+    fn new(own: Option<WriteBatch>, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
+        let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
             (0..order.parts.len()).map(|_| Mutex::new(None)).collect()
@@ -730,16 +763,17 @@ impl Group {
     }
 
     fn batches(&self) -> Vec<&WriteBatch> {
-        std::iter::once(&self.own)
+        self.own
+            .iter()
             .chain(self.tickets.iter().map(|t| &t.batch))
             .collect()
     }
 
     fn batch(&self, index: usize) -> &WriteBatch {
-        if index == 0 {
-            &self.own
-        } else {
-            &self.tickets[index - 1].batch
+        match &self.own {
+            Some(own) if index == 0 => own,
+            Some(_) => &self.tickets[index - 1].batch,
+            None => &self.tickets[index].batch,
         }
     }
 
@@ -784,7 +818,7 @@ impl Group {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             core.wide.lock().current = Some((Arc::downgrade(self), start));
-            let mut last = start - 1 + self.own.len() as u64;
+            let mut last = start - 1 + self.own.as_ref().map_or(0, WriteBatch::len) as u64;
             for t in &self.tickets {
                 last += t.batch.len() as u64;
                 shared_writes::note(Scope::Global, 1);
