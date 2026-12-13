@@ -450,11 +450,12 @@ mod tests {
             let limit = [count / 2, count, MAX_FILTER_KEYS][rng.below(3)];
             let rule = rules[rng.below(rules.len())];
             let bottom = rng.below(2) == 0;
+            let max_versions = [3, 40][rng.below(2)];
             let mut hashes = KeyHashes::with_limit(limit);
             let mut prefixes = PrefixHashes::new(rule, bottom).unwrap();
             let mut records = 0;
             for key in &keys {
-                for _ in 0..1 + rng.below(40) {
+                for _ in 0..1 + rng.below(max_versions) {
                     hashes.add(key);
                     prefixes.add(key);
                     records += 1;
@@ -481,7 +482,11 @@ mod tests {
             let expected = !slices.is_empty()
                 && (!bottom || slices.len() * BOTTOM_RECORDS_PER_PREFIX <= records);
             assert_eq!(prefix.is_some(), expected, "{context}");
-            reach[1 + usize::from(expected) + usize::from(!bottom)] += 1;
+            if bottom {
+                reach[1 + usize::from(expected)] += 1;
+            } else if expected {
+                reach[3] += 1;
+            }
             if let Some(prefix) = prefix {
                 assert_eq!(prefix.tag(), rule.tag(), "{context}");
                 let filter = prefix.filter();
