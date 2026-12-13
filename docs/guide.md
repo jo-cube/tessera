@@ -176,14 +176,12 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   spread evenly (essential for time-ordered or monotonic keys). For short
   entity-scoped batches and memtable scans, try `PartitionKey::Prefix(n)` for a
   fixed-width ID or `PartitionKey::Segments { delim, count }` for delimited
-  prefixes. On keyspaces where prefix or narrow range scans frequently hit
-  absent prefixes, opt into a per-keyspace
-  [`PrefixFilter`](options.md#keyspaceoptionsprefix_filter) via
+  prefixes. On keyspaces where prefix or narrow range scans often hit
+  absent prefixes, declare a
+  [`PrefixFilter`](options.md#keyspaceoptionsprefix_filter) through
   `Engine::keyspace_with` (for example `PrefixFilter::Segments { delim: b'/', count: 2 }`
-  for `item/<id>/<location>`, or `PrefixFilter::Prefix(4)` for time-bucketed
-  streams). Include the trailing delimiter in the scan prefix (for example
-  `b"item/42/"` with `count: 2`). Keyspaces without a declared rule pay no
-  prefix-filter overhead.
+  for `item/<id>/<location>`). Include the trailing delimiter in the scan
+  prefix (for example `b"item/42/"` with `count: 2`).
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.
@@ -512,7 +510,7 @@ failing path (if any), `source()` returns the underlying `io::Error`, and
 | Kind | Cause | Typical response |
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
-| `InvalidInput` | key, value, record, metadata or keyspace name over limit; keyspace limit exceeded | reject or fix the input |
+| `InvalidInput` | key, value, record, metadata or keyspace name over limit; invalid keyspace options; keyspace limit exceeded | reject or fix the input |
 | `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |

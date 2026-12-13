@@ -54,7 +54,9 @@
 //! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
 //! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
 //! and releases `LOCK` without writing. Writes spread across memtable
-//! partitions by [`Options::partition_key`].
+//! partitions by [`Options::partition_key`]. [`Engine::keyspace_with`] sets
+//! a keyspace's [`KeyspaceOptions`], such as a [`PrefixFilter`] that lets
+//! prefix scans skip runs that lack the prefix; checkpoints save them.
 //! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
 //! [`Scan`] return values borrowing the reader's pooled buffers.
 //!

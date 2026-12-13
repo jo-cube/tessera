@@ -134,9 +134,8 @@ enable it.
 
 Which bytes of a key pick its memtable partition, in every keyspace. The
 engine hashes those bytes, never the keyspace, so keys sharing them land in one
-partition across keyspaces. Memtable partitioning is ephemeral: it never
-affects persisted runs or run-level filters (see
-[Keyspace options](#keyspace-options)).
+partition across keyspaces. Only memtables use the rule; run prefix filters
+are set per keyspace (see [Keyspace options](#keyspace-options)).
 
 - `PartitionKey::WholeKey` (default): hash the whole key. Point writes and
   reads spread evenly; every prefix and range scan reads all partitions.
