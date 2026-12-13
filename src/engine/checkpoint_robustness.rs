@@ -953,7 +953,12 @@ fn recovery_names_each_resealed_inconsistency() {
             copy.encode().unwrap()
         };
         // Tag 0 or invalid tag beside a non-empty prefix filter.
-        for bad_tag in [0u64, 3u64, 2u64 | (u64::from(b'/') << 8)] {
+        for bad_tag in [
+            0u64,
+            4u64,
+            2u64 | (u64::from(b'/') << 8),
+            3u64 | (u64::from(b'/') << 8),
+        ] {
             let mut bytes = original.clone();
             let tag_at = bytes.len() - 16;
             bytes[tag_at..tag_at + 8].copy_from_slice(&bad_tag.to_le_bytes());
@@ -999,6 +1004,95 @@ fn recovery_names_each_resealed_inconsistency() {
             let mut bytes = original.clone();
             bytes.truncate(bytes.len() - 20);
             rejected_files(&pf_scratch, &[(pf_run_path.clone(), bytes)], "length");
+        }
+    }
+    // SegmentsUpTo: zero kept-levels mask, out-of-range level bit, unindexed
+    // level bit claimed, and cleared filter bits are all caught at recovery.
+    {
+        let pf_scratch = Scratch::new("segments-up-to-damage");
+        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let ks = engine
+            .keyspace_with(
+                "items",
+                crate::KeyspaceOptions::default().prefix_filter(
+                    crate::PrefixFilter::SegmentsUpTo {
+                        delim: b'/',
+                        count: 2,
+                    },
+                ),
+            )
+            .unwrap();
+        // 4 items x 8 locations x 4 dates = 128 records: bottom run keeps L1 (32 rec/item)
+        // and drops L2 (4 rec/loc), leaving levels == 0b01.
+        for item in 0..4u32 {
+            for loc in 0..8u32 {
+                for date in 0..4u32 {
+                    ks.put(format!("i{item}/l{loc}/d{date}").as_bytes(), b"v")
+                        .unwrap();
+                }
+            }
+        }
+        engine.flush().unwrap();
+        let mut ws = crate::run::MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        engine.checkpoint_to(&pf_scratch.0).unwrap();
+        drop(ks);
+        engine.close().unwrap();
+
+        let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
+        let pf_run = &pf_manifest.runs[0];
+        let pf_run_path = pf_scratch.0.join(RUNS).join(run_name(pf_run.id));
+        let original = fs::read(&pf_run_path).unwrap();
+        let key_len = u32::from_le_bytes(
+            original[original.len() - 8..original.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let pf_start = pf_run.run_len as usize + key_len;
+        let reseal = |mut bytes: Vec<u8>| {
+            let end = bytes.len() - 4;
+            let sum = crc(&[&bytes[pf_run.run_len as usize..end]]);
+            bytes[end..].copy_from_slice(&sum.to_le_bytes());
+            let mut copy = Manifest {
+                keyspaces: pf_manifest.keyspaces.clone(),
+                runs: pf_manifest.runs.clone(),
+                tables: pf_manifest.tables.clone(),
+                metadata: pf_manifest.metadata.clone(),
+                ..pf_manifest
+            };
+            copy.runs[0].len = bytes.len() as u64;
+            copy.runs[0].sum = crc(&[&bytes]);
+            (bytes, copy.encode().unwrap())
+        };
+        // Zero mask, out-of-range bit (level 3 > count 2), and claiming dropped level 2.
+        for bad_levels in [0u64, 0b101u64, 0b11u64] {
+            let mut bytes = original.clone();
+            bytes[pf_start..pf_start + 8].copy_from_slice(&bad_levels.to_le_bytes());
+            let (bytes, resealed) = reseal(bytes);
+            rejected_files(
+                &pf_scratch,
+                &[
+                    (pf_run_path.clone(), bytes),
+                    (pf_manifest_path.clone(), resealed),
+                ],
+                "filter",
+            );
+        }
+        // Cleared Bloom bits after the 8-byte levels header.
+        {
+            let mut bytes = original.clone();
+            let pf_end = bytes.len() - 16;
+            assert!(pf_end > pf_start + 8);
+            bytes[pf_start + 8..pf_end].fill(0);
+            let (bytes, resealed) = reseal(bytes);
+            rejected_files(
+                &pf_scratch,
+                &[
+                    (pf_run_path.clone(), bytes),
+                    (pf_manifest_path.clone(), resealed),
+                ],
+                "filter",
+            );
         }
     }
     // A keyspace level depth above 64 is corruption regardless of run count.

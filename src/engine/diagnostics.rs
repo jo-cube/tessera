@@ -800,6 +800,12 @@ pub fn clear_block_cache(engine: &Engine) {
     }
 }
 
+/// Returns and resets the number of prefix hashes computed while building runs
+/// (excluding checkpoint validation).
+pub fn take_prefix_hashes_built() -> u64 {
+    crate::run::take_prefix_hashes_built()
+}
+
 #[cfg(test)]
 mod cache_trace_tests {
     use super::*;

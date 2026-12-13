@@ -803,9 +803,13 @@ impl<'a> Reader<'a> {
             }),
         };
         match view {
-            Ok(Some((tables, runs))) => {
-                Scan::new(tables, runs, (limit, prefix_probe), logical, scan_tables)
-            }
+            Ok(Some((tables, runs))) => Scan::new(
+                tables,
+                runs,
+                (limit, prefix_probe.as_ref()),
+                logical,
+                scan_tables,
+            ),
             Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
             Err(error) => {
                 let mut scan = Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables);
@@ -1257,7 +1261,7 @@ impl<'r> Scan<'r> {
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
-        (limit, prefix_probe): (Limit<'r>, Option<crate::run::PrefixProbe>),
+        (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {

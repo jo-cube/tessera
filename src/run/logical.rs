@@ -514,7 +514,7 @@ impl<'r> LogicalCursor<'r> {
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), ReadError> {
         self.reposition(|merge| merge.seek_range(target, end, prefix_probe))
     }
@@ -526,7 +526,7 @@ impl<'r> LogicalCursor<'r> {
     pub fn seek_prefix(
         &mut self,
         prefix: &[u8],
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), ReadError> {
         self.reposition(|merge| merge.seek_prefix(prefix, prefix_probe))
     }

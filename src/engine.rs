@@ -135,6 +135,8 @@ use crate::run::{
 };
 
 use directory::RunDirectory;
+#[cfg(test)]
+pub(crate) use keyspaces::segments_slice;
 use keyspaces::{Directories, KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
 pub use keyspaces::{KeyspaceOptions, PartitionKey, PrefixFilter};
 use levels::{Dest, Fit, Levels, Plan};

@@ -354,7 +354,7 @@ impl<'a> MergeCursor<'a> {
     pub fn seek_prefix(
         &mut self,
         prefix: &[u8],
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.reposition(|cursor| cursor.seek_prefix(prefix, prefix_probe))
     }
@@ -368,7 +368,7 @@ impl<'a> MergeCursor<'a> {
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.reposition(|cursor| cursor.seek_range(target, end, prefix_probe))
     }

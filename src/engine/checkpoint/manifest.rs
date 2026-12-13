@@ -372,7 +372,8 @@ impl Manifest {
                 });
             }
             let max_len = run_len
-                + 2 * crate::run::MAX_FILTER_BYTES as u64
+                + crate::run::MAX_FILTER_BYTES as u64
+                + crate::run::MAX_PREFIX_FILTER_BYTES as u64
                 + super::write::FILTER_TRAILER_LEN as u64;
             if len > max_len {
                 return Err(Damage::Length {

@@ -92,7 +92,7 @@ impl<'a> GroupCursor<'a> {
         &mut self,
         target: &[u8],
         end: std::ops::Bound<&[u8]>,
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.enter(target);
         self.closed = self.excluded(prefix_probe);
@@ -110,7 +110,7 @@ impl<'a> GroupCursor<'a> {
     pub(super) fn seek_prefix(
         &mut self,
         prefix: &[u8],
-        prefix_probe: Option<PrefixProbe>,
+        prefix_probe: Option<&PrefixProbe>,
     ) -> Result<(), CorruptRun> {
         self.enter(prefix);
         if self.excluded(prefix_probe) {
@@ -152,7 +152,7 @@ impl<'a> GroupCursor<'a> {
     /// in bounds is in that run, and none is in a later one: the run's largest
     /// key is at or above the seek's target, so it lies above every key in
     /// bounds, as later runs do.
-    fn excluded(&self, probe: Option<PrefixProbe>) -> bool {
+    fn excluded(&self, probe: Option<&PrefixProbe>) -> bool {
         probe
             .zip(self.runs)
             .is_some_and(|(probe, runs)| runs.run(self.current).excludes_prefix(probe))

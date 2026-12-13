@@ -10,7 +10,7 @@ use crate::chunk::ChunkPool;
 use std::sync::Arc;
 
 use super::codec::CDICT_ALLOWANCE;
-use super::filter::{self as key_filter, KeyFilter, PrefixChanges};
+use super::filter::{self as key_filter, KeyFilter, PrefixChanges, PrefixEntry};
 use super::frame::Frame;
 use super::merge::Step;
 use super::{
@@ -907,7 +907,7 @@ struct Forward<'e> {
     stats: CopyStats,
     last_key: Vec<u8>,
     /// The hashes of the prefixes in the block offered last.
-    prefixes: Vec<u64>,
+    prefixes: Vec<PrefixEntry>,
     /// Finds them, under the output's prefix filter rule.
     changes: Option<PrefixChanges>,
 }
@@ -959,7 +959,7 @@ impl Forward<'_> {
         prefixes.clear();
         let mut note = self.changes.as_mut().map(|changes| {
             changes.reset();
-            move |key: &[u8]| prefixes.extend(changes.hash_if_new(key))
+            move |key: &[u8]| changes.for_each_new(key, |entry| prefixes.push(entry))
         });
         let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
@@ -1132,7 +1132,7 @@ impl<'c> Output<'c> {
         records: usize,
         payload_bytes: usize,
         first: Option<&[u8]>,
-        prefixes: &[u64],
+        prefixes: &[PrefixEntry],
     ) -> Result<bool, Halt> {
         if !self.builder().copy_compatible(frame) {
             return Ok(false);

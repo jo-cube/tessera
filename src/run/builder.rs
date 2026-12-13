@@ -6,7 +6,7 @@
 use super::OutputBudget;
 use super::codec::{Codec, Compressor, Encoding};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
-use super::filter::{KeyHashes, PrefixHashes};
+use super::filter::{KeyHashes, PrefixEntry, PrefixHashes};
 use super::frame::Frame;
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
@@ -382,7 +382,7 @@ impl RunBuilder {
         records: usize,
         payload_bytes: usize,
         first_key: Option<&[u8]>,
-        prefixes: &[u64],
+        prefixes: &[PrefixEntry],
     ) -> Result<bool, CorruptRun> {
         if self.output_refused
             || !self.copy_compatible(frame)
@@ -459,7 +459,7 @@ impl RunBuilder {
             payload_bytes,
         ));
         if let Some(hashes) = &mut self.prefix_hashes {
-            prefixes.iter().for_each(|&hash| hashes.add_hash(hash));
+            prefixes.iter().for_each(|&entry| hashes.add_entry(entry));
         }
         self.record_count += records;
         self.min_seq = 0;

@@ -285,7 +285,8 @@ impl Engine {
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for an invalid name, invalid options (such
-    /// as [`PrefixFilter::Segments`] with `count == 0`), or when creating the
+    /// as [`PrefixFilter::Segments`] or [`PrefixFilter::SegmentsUpTo`] with
+    /// `count == 0`), or when creating the
     /// keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace_with(&self, name: &str, options: KeyspaceOptions) -> Result<Keyspace> {

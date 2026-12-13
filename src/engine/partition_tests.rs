@@ -359,6 +359,126 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             "{rule:?}: scattered L0 absent must load zero blocks"
         );
     }
+
+    // SegmentsUpTo filters both coarse (level 1) and fine (level 2) prefix and
+    // range scans in settled and scattered runs, and falls back to level 1 when
+    // a bottom run drops sparse level 2.
+    {
+        let rule = PrefixFilter::SegmentsUpTo {
+            delim: b'/',
+            count: 2,
+        };
+        let engine = Engine::in_memory(Options {
+            partitions: Some(4),
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine
+            .keyspace_with("items", KeyspaceOptions::default().prefix_filter(rule))
+            .unwrap();
+        let put_two_level = |dates: std::ops::Range<u32>| {
+            for item in (0..32u32).step_by(2) {
+                for loc in (0..8u32).step_by(2) {
+                    for date in dates.clone() {
+                        let key = format!("{item:08x}/{loc:04x}/{date:04x}");
+                        ks.put(key.as_bytes(), b"v").unwrap();
+                    }
+                }
+            }
+            engine.flush().unwrap();
+        };
+        // 16 items x 4 locations x 20 dates = 1280 records (both L1 and L2 >= 16 rec/prefix).
+        put_two_level(0..10);
+        put_two_level(10..20);
+        let mut ws = MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        // Present at L1 (80 records) and L2 (20 records).
+        for (records, blocks) in scan_counts(&engine, &ks, b"00000010/") {
+            assert!(records == 80 && blocks > 0, "settled L1 present");
+        }
+        for (records, blocks) in scan_counts(&engine, &ks, b"00000010/0002/") {
+            assert!(records == 20 && blocks > 0, "settled L2 present");
+        }
+        // Absent at L1, absent item at L2, and present item + absent location at L2.
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000011/"),
+            [(0, 0); 2],
+            "settled L1 absent"
+        );
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000011/0002/"),
+            [(0, 0); 2],
+            "settled L2 absent item"
+        );
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000010/0003/"),
+            [(0, 0); 2],
+            "settled L2 absent location"
+        );
+        // Range scan whose bounds share only level 1 (`00000011/`).
+        let mut reader = engine.reader();
+        let mut scan = reader.range(&ks, &b"00000011/0000/0000"[..]..&b"00000011/ffff/ffff"[..]);
+        assert!(scan.next().unwrap().is_none());
+        drop(scan);
+        assert_eq!(
+            reader.counters().blocks_loaded,
+            0,
+            "range sharing only L1 must skip"
+        );
+
+        // Scattered L0 updates (1 date per item-location) still skip at both levels.
+        put_two_level(0..1);
+        put_two_level(1..2);
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000011/"),
+            [(0, 0); 2],
+            "scattered L0 L1 absent"
+        );
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000011/0002/"),
+            [(0, 0); 2],
+            "scattered L0 L2 absent item"
+        );
+        assert_eq!(
+            scan_counts(&engine, &ks, b"00000010/0003/"),
+            [(0, 0); 2],
+            "scattered L0 L2 absent location"
+        );
+
+        // Sparse level 2 on a bottom run (4 dates/location < 16, but 32 records/item >= 16):
+        // bottom run keeps L1 only, so absent-item scans at both L1 and L2 decode 0 blocks.
+        let sparse = engine
+            .keyspace_with("sparse", KeyspaceOptions::default().prefix_filter(rule))
+            .unwrap();
+        for item in (0..32u32).step_by(2) {
+            for loc in (0..16u32).step_by(2) {
+                for date in 0..4u32 {
+                    let key = format!("{item:08x}/{loc:04x}/{date:04x}");
+                    sparse.put(key.as_bytes(), b"v").unwrap();
+                }
+            }
+        }
+        engine.flush().unwrap();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        assert_eq!(
+            scan_counts(&engine, &sparse, b"00000011/"),
+            [(0, 0); 2],
+            "sparse L2 bottom run keeps L1"
+        );
+        assert_eq!(
+            scan_counts(&engine, &sparse, b"00000011/0002/"),
+            [(0, 0); 2],
+            "L2 absent item falls back to L1 on sparse bottom run"
+        );
+        for (records, blocks) in scan_counts(&engine, &sparse, b"00000010/0003/") {
+            assert_eq!(records, 0);
+            assert!(
+                blocks > 0,
+                "dropped L2 cannot prune absent location of present item"
+            );
+        }
+    }
 }
 
 #[test]
@@ -399,6 +519,19 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
             .keyspace_with(
                 "bad",
                 KeyspaceOptions::default().prefix_filter(PrefixFilter::Segments {
+                    delim: b'/',
+                    count: 0,
+                }),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        engine
+            .keyspace_with(
+                "bad",
+                KeyspaceOptions::default().prefix_filter(PrefixFilter::SegmentsUpTo {
                     delim: b'/',
                     count: 0,
                 }),
@@ -524,6 +657,32 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
         for (records, blocks) in scan_counts(&engine, &ks, b"item/00000021:") {
             assert_eq!(records, 0);
             assert!(blocks > 0, "PrefixFilter::None must not probe old filters");
+        }
+        // Switching to SegmentsUpTo survives checkpoint, reopen and pre-handle compaction.
+        let multi = PrefixFilter::SegmentsUpTo {
+            delim: b'/',
+            count: 2,
+        };
+        let ks = engine
+            .keyspace_with("items", KeyspaceOptions::default().prefix_filter(multi))
+            .unwrap();
+        ks.put(b"zzzz/loc/0", b"later").unwrap();
+        engine.flush().unwrap();
+        let mut ws = MergeWorkspace::new();
+        while engine.compact(&mut ws).unwrap().is_some() {}
+        assert_eq!(scan_counts(&engine, &ks, b"absent/"), [(0, 0); 2]);
+        assert_eq!(scan_counts(&engine, &ks, b"item/00000021:a/"), [(0, 0); 2]);
+        engine.checkpoint().unwrap();
+        drop(ks);
+        engine.close().unwrap();
+    }
+    {
+        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let ks = engine.existing_keyspace("items").unwrap().unwrap();
+        assert_eq!(scan_counts(&engine, &ks, b"absent/"), [(0, 0); 2]);
+        assert_eq!(scan_counts(&engine, &ks, b"item/00000021:a/"), [(0, 0); 2]);
+        for (records, _) in scan_counts(&engine, &ks, b"item/00000020:a/") {
+            assert_eq!(records, 32);
         }
         drop(ks);
         engine.close().unwrap();

@@ -122,7 +122,9 @@ pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
 #[cfg(test)]
 pub(crate) use compact::{compact_erasing, compact_with};
 pub(crate) use filter::hash as key_hash;
-pub(crate) use filter::{MAX_FILTER_BYTES, PrefixProbe};
+#[cfg(feature = "diagnostics")]
+pub(crate) use filter::take_prefix_hashes_built;
+pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
 #[cfg(test)]
 pub(crate) use logical::latest_in;
