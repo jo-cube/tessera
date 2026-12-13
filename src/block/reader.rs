@@ -1,7 +1,8 @@
 //! Borrowed split-block access and full structural validation.
 use super::{
-    FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, U8_META,
-    Value, ZERO_SEQ, cmp_internal, common_prefix_len, varint,
+    BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
+    MAX_VALUE_LEN, RESTART_INTERVAL, U8_META, Value, ZERO_SEQ, cmp_internal, common_prefix_len,
+    plane_width, varint,
 };
 use std::cmp::Ordering;
 use std::fmt;
@@ -29,8 +30,8 @@ impl<B: AsRef<[u8]>> Block<B> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
-        self.view().get(key).expect("validated block")
+    pub fn get<'b>(&'b self, key: &[u8], scratch: &'b mut PlaneBuffer) -> Option<Version<'b>> {
+        self.view().get(key, scratch).expect("validated block")
     }
     pub fn view(&self) -> BlockView<'_> {
         BlockView::open(self.data.as_ref()).expect("validated block")
@@ -78,6 +79,31 @@ impl Cursor<'_> {
     }
 }
 
+/// Inline buffer for gathering one fixed-width value from a byte-planed block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlaneBuffer([u8; MAX_PLANE_WIDTH]);
+
+impl Default for PlaneBuffer {
+    fn default() -> Self {
+        Self([0; MAX_PLANE_WIDTH])
+    }
+}
+
+impl PlaneBuffer {
+    #[inline]
+    pub(crate) fn as_slice(&self, len: usize) -> &[u8] {
+        &self.0[..len]
+    }
+}
+
+/// Where a value found by [`BlockView::locate`] lives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LocatedValue<'a> {
+    Tombstone,
+    Bytes(&'a [u8]),
+    Planed(usize),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct State {
     index: usize,
@@ -86,12 +112,15 @@ struct State {
     value: usize,
 }
 
-/// Resumable traversal that retains one reconstructed key.
+/// Resumable traversal that retains one reconstructed key and, for
+/// byte-planed blocks, the current gathered value.
 #[derive(Clone, Debug, Default)]
 pub struct BlockPosition {
     state: State,
     key: Vec<u8>,
     value: Range<usize>,
+    value_buf: PlaneBuffer,
+    gathered_len: u8,
 }
 impl BlockPosition {
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -105,6 +134,7 @@ impl BlockPosition {
         self.state = State::default();
         self.key.clear();
         self.value = 0..0;
+        self.gathered_len = 0;
     }
     #[cfg(test)]
     pub fn is_finished(&self, block: BlockView<'_>) -> bool {
@@ -117,8 +147,12 @@ impl BlockPosition {
     pub(crate) fn offset(&self) -> usize {
         self.state.index
     }
-    pub(crate) fn value_range(&self) -> Range<usize> {
-        self.value.clone()
+    pub(crate) fn value_bytes<'p>(&'p self, block_bytes: &'p [u8]) -> &'p [u8] {
+        if self.gathered_len != 0 {
+            self.value_buf.as_slice(usize::from(self.gathered_len))
+        } else {
+            &block_bytes[self.value.clone()]
+        }
     }
     pub(crate) fn seek_restart(
         &mut self,
@@ -126,6 +160,8 @@ impl BlockPosition {
         restart: usize,
     ) -> Result<(), CorruptBlock> {
         self.key.clear();
+        self.value = 0..0;
+        self.gathered_len = 0;
         self.state = block.restart(restart)?;
         Ok(())
     }
@@ -141,7 +177,7 @@ impl BlockPosition {
         self.state = block.search_start(target)?;
         while self.state.index < block.count {
             let mut next = self.state;
-            let record = block.decode(&mut next)?;
+            let record = block.decode_meta(&mut next)?;
             record
                 .check_key_len(self.key.len())
                 .map_err(|kind| block.error(self.state.meta, kind))?;
@@ -154,6 +190,25 @@ impl BlockPosition {
         }
         Ok(())
     }
+    pub(crate) fn next_key<'p>(
+        &'p mut self,
+        block: BlockView<'p>,
+    ) -> Result<Option<&'p [u8]>, CorruptBlock> {
+        if self.state.index == block.count {
+            return Ok(None);
+        }
+        let mut next = self.state;
+        let record = block.decode_meta(&mut next)?;
+        record
+            .check_key_len(self.key.len())
+            .map_err(|kind| block.error(self.state.meta, kind))?;
+        self.key.truncate(record.shared);
+        self.key.extend_from_slice(record.suffix);
+        self.value = 0..0;
+        self.gathered_len = 0;
+        self.state = next;
+        Ok(Some(&self.key))
+    }
     pub fn next_record<'p>(
         &'p mut self,
         block: BlockView<'p>,
@@ -161,19 +216,34 @@ impl BlockPosition {
         if self.state.index == block.count {
             return Ok(None);
         }
+        let index = self.state.index;
+        let value_start = self.state.value;
         let mut next = self.state;
-        let record = block.decode(&mut next)?;
+        let record = block.decode_meta(&mut next)?;
         record
             .check_key_len(self.key.len())
             .map_err(|kind| block.error(self.state.meta, kind))?;
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
-        self.value = block.values_start + self.state.value..block.values_start + next.value;
+        let value = if record.tag == 0 {
+            self.value = 0..0;
+            self.gathered_len = 0;
+            Value::Tombstone
+        } else if block.is_byte_planed() {
+            let len = block.gather_plane(index, &mut self.value_buf);
+            self.value = 0..0;
+            self.gathered_len = len as u8;
+            Value::Bytes(self.value_buf.as_slice(len))
+        } else {
+            self.value = block.values_start + value_start..block.values_start + next.value;
+            self.gathered_len = 0;
+            Value::Bytes(&block.values[value_start..next.value])
+        };
         self.state = next;
         Ok(Some(Record {
             key: &self.key,
             seq: record.seq,
-            value: record.value,
+            value,
         }))
     }
 }
@@ -201,7 +271,7 @@ impl<'a> BlockView<'a> {
             .get(..HEADER_LEN)
             .ok_or(corrupt(0, Corruption::Truncated))?;
         let flags = header[0];
-        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META) != 0 {
+        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META | BYTE_PLANES) != 0 {
             return Err(corrupt(0, Corruption::InvalidRestarts));
         }
         let count = number(header, 1)?;
@@ -220,7 +290,8 @@ impl<'a> BlockView<'a> {
         if count > meta_len / 2 {
             return Err(corrupt(1, Corruption::Truncated));
         }
-        let direct_meta = flags == ZERO_SEQ | FIXED_VALUE | U8_META;
+        let direct_meta =
+            (flags & (ZERO_SEQ | FIXED_VALUE | U8_META)) == (ZERO_SEQ | FIXED_VALUE | U8_META);
         let stride = 4 + if direct_meta { 0 } else { 4 } + if common_tag.is_some() { 0 } else { 4 };
         let directory_len = count
             .div_ceil(RESTART_INTERVAL)
@@ -230,6 +301,20 @@ impl<'a> BlockView<'a> {
         let metadata = take(&mut rest, meta_len)?;
         let suffixes = take(&mut rest, suffix_len)?;
         let values_start = bytes.len() - rest.len();
+        if flags & BYTE_PLANES != 0 {
+            let Some(width) = plane_width(common_tag, count) else {
+                return Err(corrupt(0, Corruption::InvalidRestarts));
+            };
+            let expected = count
+                .checked_mul(width)
+                .ok_or(corrupt(0, Corruption::InvalidRestarts))?;
+            if rest.len() < expected {
+                return Err(corrupt(values_start, Corruption::Truncated));
+            }
+            if rest.len() > expected {
+                return Err(corrupt(values_start, Corruption::InvalidRestarts));
+            }
+        }
         let block = Self {
             metadata,
             suffixes,
@@ -292,7 +377,26 @@ impl<'a> BlockView<'a> {
             kind,
         )
     }
-    fn decode(self, state: &mut State) -> Result<RawRecord<'a>, CorruptBlock> {
+    #[inline]
+    fn is_byte_planed(self) -> bool {
+        self.flags & BYTE_PLANES != 0
+    }
+    /// Gathers record `index`'s fixed-width value from byte planes into `out`,
+    /// returning its byte width.
+    pub(crate) fn gather_plane(self, index: usize, out: &mut PlaneBuffer) -> usize {
+        debug_assert!(self.is_byte_planed());
+        let width = self.common_tag.expect("plane block has common tag") as usize - 1;
+        let count = self.count;
+        assert!(index < count);
+        for (byte, plane) in out.0[..width]
+            .iter_mut()
+            .zip(self.values.chunks_exact(count))
+        {
+            *byte = plane[index];
+        }
+        width
+    }
+    fn decode_meta(self, state: &mut State) -> Result<DecodedMeta<'a>, CorruptBlock> {
         let offset = state.meta;
         let err = |kind| self.error(offset, kind);
         if state.index >= self.count {
@@ -333,24 +437,20 @@ impl<'a> BlockView<'a> {
             .and_then(|s| s.get(..suffix_len as usize))
             .ok_or(err(Corruption::Truncated))?;
         let len = tag.saturating_sub(1) as usize;
-        let bytes = self
-            .values
-            .get(state.value..)
-            .and_then(|s| s.get(..len))
+        let value_end = state
+            .value
+            .checked_add(len)
+            .filter(|&end| end <= self.values.len())
             .ok_or(err(Corruption::Truncated))?;
         state.index += 1;
         state.meta = self.metadata.len() - meta.len();
         state.suffix += suffix.len();
-        state.value += len;
-        Ok(RawRecord {
+        state.value = value_end;
+        Ok(DecodedMeta {
             shared: shared as usize,
             suffix,
             seq,
-            value: if tag == 0 {
-                Value::Tombstone
-            } else {
-                Value::Bytes(bytes)
-            },
+            tag,
         })
     }
     fn search_start(self, target: &[u8]) -> Result<State, CorruptBlock> {
@@ -359,7 +459,7 @@ impl<'a> BlockView<'a> {
             let mid = lo + (hi - lo) / 2;
             let mut state = self.restart(mid)?;
             let offset = state.meta;
-            let record = self.decode(&mut state)?;
+            let record = self.decode_meta(&mut state)?;
             if record.shared != 0 {
                 return Err(self.error(offset, Corruption::InvalidRestarts));
             }
@@ -374,12 +474,18 @@ impl<'a> BlockView<'a> {
         }
         self.restart(lo.saturating_sub(1))
     }
-    /// Returns the newest matching version without allocating or rebuilding keys.
-    pub fn get(self, target: &[u8]) -> Result<Option<Version<'a>>, CorruptBlock> {
+    /// Locates the newest matching version without allocating, rebuilding keys
+    /// or gathering byte planes.
+    pub(crate) fn locate(
+        self,
+        target: &[u8],
+    ) -> Result<Option<(u64, LocatedValue<'a>)>, CorruptBlock> {
         let mut state = self.search_start(target)?;
         let mut matched = 0;
         while state.index < self.count {
-            let r = self.decode(&mut state)?;
+            let index = state.index;
+            let value_start = state.value;
+            let r = self.decode_meta(&mut state)?;
             if r.shared > matched {
                 continue;
             }
@@ -390,14 +496,41 @@ impl<'a> BlockView<'a> {
                 Ordering::Less => {}
                 Ordering::Greater => return Ok(None),
                 Ordering::Equal => {
-                    return Ok(Some(Version {
-                        seq: r.seq,
-                        value: r.value,
-                    }));
+                    let value = if r.tag == 0 {
+                        LocatedValue::Tombstone
+                    } else if self.is_byte_planed() {
+                        LocatedValue::Planed(index)
+                    } else {
+                        LocatedValue::Bytes(&self.values[value_start..state.value])
+                    };
+                    return Ok(Some((r.seq, value)));
                 }
             }
         }
         Ok(None)
+    }
+    /// Returns the newest matching version without allocating or rebuilding
+    /// keys, gathering a byte-planed value into `scratch`.
+    pub(crate) fn get<'b>(
+        self,
+        target: &[u8],
+        scratch: &'b mut PlaneBuffer,
+    ) -> Result<Option<Version<'b>>, CorruptBlock>
+    where
+        'a: 'b,
+    {
+        let Some((seq, located)) = self.locate(target)? else {
+            return Ok(None);
+        };
+        let value = match located {
+            LocatedValue::Tombstone => Value::Tombstone,
+            LocatedValue::Bytes(bytes) => Value::Bytes(bytes),
+            LocatedValue::Planed(index) => {
+                let len = self.gather_plane(index, scratch);
+                Value::Bytes(scratch.as_slice(len))
+            }
+        };
+        Ok(Some(Version { seq, value }))
     }
 }
 fn corrupt(offset: usize, kind: Corruption) -> CorruptBlock {
@@ -422,13 +555,13 @@ fn cmp_joined(prefix: &[u8], suffix: &[u8], target: &[u8]) -> Ordering {
     let (head, tail) = target.split_at(prefix.len().min(target.len()));
     prefix.cmp(head).then_with(|| suffix.cmp(tail))
 }
-struct RawRecord<'a> {
+struct DecodedMeta<'a> {
     shared: usize,
     suffix: &'a [u8],
     seq: u64,
-    value: Value<'a>,
+    tag: u64,
 }
-impl RawRecord<'_> {
+impl DecodedMeta<'_> {
     fn check_key_len(&self, previous_len: usize) -> Result<(), Corruption> {
         if self.shared > previous_len {
             return Err(Corruption::InvalidPrefix);
@@ -492,8 +625,9 @@ impl RecordWalk {
                     return Err(corrupt(offset, Corruption::InvalidRestarts));
                 }
             }
-            let record = block.decode(&mut state)?;
-            self.block_settled &= record.seq == 0 && record.value != Value::Tombstone;
+            let record = block.decode_meta(&mut state)?;
+            let is_tombstone = record.tag == 0;
+            self.block_settled &= record.seq == 0 && !is_tombstone;
 
             if (state.index - 1).is_multiple_of(RESTART_INTERVAL) && record.shared != 0 {
                 return Err(corrupt(offset, Corruption::InvalidRestarts));
@@ -516,15 +650,12 @@ impl RecordWalk {
                 }
             }
 
-            self.reclaimable |= record.value == Value::Tombstone
+            self.reclaimable |= is_tombstone
                 || (self.record_count > 0 && self.key[record.shared..] == *record.suffix);
             self.key.truncate(record.shared);
             self.key.extend_from_slice(record.suffix);
             visit(&self.key);
-            let value_bytes = match record.value {
-                Value::Bytes(bytes) => bytes.len(),
-                Value::Tombstone => 0,
-            };
+            let value_bytes = record.tag.saturating_sub(1) as usize;
             let payload = self.key.len() + value_bytes;
             self.payload_bytes = self.payload_bytes.saturating_add(payload);
             self.seq = record.seq;

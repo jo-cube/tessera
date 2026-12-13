@@ -5,8 +5,8 @@
 //! `scripts/validate.sh limits`.
 
 use crate::block::{
-    Block, BlockBuilder, BuildError, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL,
-    Value,
+    Block, BlockBuilder, BuildError, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN, PlaneBuffer,
+    RESTART_INTERVAL, Value,
 };
 use crate::memtable::{Memtable, TARGET_RUN_LEN};
 use crate::run::{Codec, MAX_RAW_BLOCK_CAP, ReadWorkspace, Run, RunBuilder};
@@ -21,7 +21,11 @@ fn largest_allowed_record_round_trips() {
 
     let block = Block::new(builder.finish()).unwrap();
     assert_eq!(block.cursor().next_record().unwrap().key, key.as_slice());
-    assert_eq!(block.get(&key).unwrap().value, Value::Bytes(&value));
+    let mut scratch = PlaneBuffer::default();
+    assert_eq!(
+        block.get(&key, &mut scratch).unwrap().value,
+        Value::Bytes(&value)
+    );
 }
 
 #[test]

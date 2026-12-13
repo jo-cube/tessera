@@ -7,8 +7,8 @@ use std::ops::{Bound, Range};
 use std::sync::{Arc, Weak};
 
 use crate::block::{
-    BlockPosition, BlockView, MAX_KEY_LEN, RESTART_INTERVAL, Record, RecordWalk, Value, Version,
-    common_prefix_len,
+    BlockPosition, BlockView, LocatedValue, MAX_KEY_LEN, PlaneBuffer, RESTART_INTERVAL, Record,
+    RecordWalk, Value, Version, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -1076,6 +1076,8 @@ pub struct ReadWorkspace {
     scratch: Vec<u8>,
     decompressor: Decompressor,
     position: BlockPosition,
+    #[cfg(test)]
+    gathered: PlaneBuffer,
     prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     end: Vec<u8>,
@@ -1264,6 +1266,7 @@ pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
     pub(super) candidates: super::logical::LookupQueue,
     buffers: [DecodeSlot; 2],
+    gathered: [PlaneBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
     memo: [Option<(u64, usize)>; 2],
@@ -1340,6 +1343,8 @@ enum Located<'a> {
     Stored(&'a [u8]),
     /// At these offsets in the buffer.
     Decoded(usize, usize),
+    /// Gathered into the slot's inline plane buffer.
+    Gathered(u8),
 }
 
 impl LookupWorkspace {
@@ -1387,9 +1392,11 @@ impl LookupWorkspace {
         cache: Option<&BlockCache>,
     ) -> Result<Option<(u64, Found<'a>)>, CorruptRun> {
         let scratch = &mut self.buffers[buffer];
+        let gathered = &mut self.gathered[buffer];
         let found = view.find_located(
             target,
             scratch,
+            gathered,
             &mut self.memo[buffer],
             cache,
             &mut self.decompressor,
@@ -1411,6 +1418,9 @@ impl LookupWorkspace {
             Located::Stored(value) => Value::Bytes(value),
             Located::Decoded(start, end) => {
                 Value::Bytes(&self.buffers[found.buffer].bytes()[start..end])
+            }
+            Located::Gathered(len) => {
+                Value::Bytes(self.gathered[found.buffer].as_slice(usize::from(len)))
             }
         }
     }
@@ -1762,10 +1772,9 @@ impl<'a> RunCursor<'a> {
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
         let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let range = workspace.position.value_range();
-        let value = head
-            .value_len
-            .map_or(Value::Tombstone, |_| Value::Bytes(&bytes[range]));
+        let value = head.value_len.map_or(Value::Tombstone, |_| {
+            Value::Bytes(workspace.position.value_bytes(bytes))
+        });
         Record {
             key: workspace.position.key(),
             seq: head.seq,
@@ -1976,15 +1985,12 @@ impl<'a> RunView<'a> {
             position
                 .seek_restart(view, restart)
                 .map_err(|e| frame.block_error(e))?;
-            while let Some(record) = position
-                .next_record(view)
-                .map_err(|e| frame.block_error(e))?
-            {
+            while let Some(key) = position.next_key(view).map_err(|e| frame.block_error(e))? {
                 if let Some(keys) = keys.as_mut() {
-                    keys(record.key);
+                    keys(key);
                 }
                 out.clear();
-                out.extend_from_slice(record.key);
+                out.extend_from_slice(key);
             }
             Ok(())
         })();
@@ -2157,6 +2163,7 @@ impl<'a> RunView<'a> {
     {
         let ReadWorkspace {
             scratch,
+            gathered,
             decompressor,
             blocks_loaded,
             decoded_bytes,
@@ -2171,6 +2178,7 @@ impl<'a> RunView<'a> {
         let result = self.find_located(
             target,
             &mut slot,
+            gathered,
             &mut None,
             None,
             decompressor,
@@ -2189,6 +2197,7 @@ impl<'a> RunView<'a> {
             Located::Tombstone => Value::Tombstone,
             Located::Stored(bytes) => Value::Bytes(bytes),
             Located::Decoded(start, end) => Value::Bytes(&scratch[start..end]),
+            Located::Gathered(len) => Value::Bytes(gathered.as_slice(usize::from(len))),
         };
         Ok(Some(Version { seq, value }))
     }
@@ -2229,13 +2238,16 @@ impl<'a> RunView<'a> {
             );
             let bytes = workspace.load(&frame)?;
             let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+            let mut gathered = PlaneBuffer::default();
             for &index in &indices[start..next] {
                 let key = keys[index].as_ref();
                 if self.slice.is_some_and(|r| key < r.min || key > r.max) {
                     found(index, None);
                     continue;
                 }
-                let version = view.get(key).map_err(|error| frame.block_error(error))?;
+                let version = view
+                    .get(key, &mut gathered)
+                    .map_err(|error| frame.block_error(error))?;
                 found(index, version.map(|version| self.effective(version)));
             }
         }
@@ -2250,6 +2262,7 @@ impl<'a> RunView<'a> {
         self,
         target: &[u8],
         scratch: &mut DecodeSlot,
+        gathered: &mut PlaneBuffer,
         memo: &mut Option<(u64, usize)>,
         cache: Option<&BlockCache>,
         decompressor: &mut Decompressor,
@@ -2312,16 +2325,21 @@ impl<'a> RunView<'a> {
             );
         }
         if frame.codec == Codec::None {
-            let version = BlockView::open(frame.stored)
-                .and_then(|view| view.get(target))
+            let view = BlockView::open(frame.stored).map_err(|error| frame.block_error(error))?;
+            let found = view
+                .locate(target)
                 .map_err(|error| frame.block_error(error))?;
-            return Ok(version.map(|version| {
-                let version = self.effective(version);
-                let located = match version.value {
-                    Value::Tombstone => Located::Tombstone,
-                    Value::Bytes(bytes) => Located::Stored(bytes),
+            return Ok(found.map(|(seq, value)| {
+                let seq = self.seq_override.unwrap_or(seq);
+                let located = match value {
+                    LocatedValue::Tombstone => Located::Tombstone,
+                    LocatedValue::Bytes(bytes) => Located::Stored(bytes),
+                    LocatedValue::Planed(index) => {
+                        let len = view.gather_plane(index, gathered);
+                        Located::Gathered(len as u8)
+                    }
                 };
-                (version.seq, located)
+                (seq, located)
             }));
         }
         let bytes = if hit {
@@ -2345,19 +2363,24 @@ impl<'a> RunView<'a> {
                 .then_some(identity);
             bytes
         };
-        let version = BlockView::open(bytes)
-            .and_then(|view| view.get(target))
+        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+        let found = view
+            .locate(target)
             .map_err(|error| frame.block_error(error))?;
-        Ok(version.map(|version| {
-            let version = self.effective(version);
-            let located = match version.value {
-                Value::Tombstone => Located::Tombstone,
-                Value::Bytes(value) => {
+        Ok(found.map(|(seq, value)| {
+            let seq = self.seq_override.unwrap_or(seq);
+            let located = match value {
+                LocatedValue::Tombstone => Located::Tombstone,
+                LocatedValue::Bytes(value) => {
                     let range = subslice(bytes, value).expect("a value lies in its block");
                     Located::Decoded(range.start, range.end)
                 }
+                LocatedValue::Planed(index) => {
+                    let len = view.gather_plane(index, gathered);
+                    Located::Gathered(len as u8)
+                }
             };
-            (version.seq, located)
+            (seq, located)
         }))
     }
 

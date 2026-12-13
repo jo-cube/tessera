@@ -46,6 +46,53 @@ pub(crate) fn edge_keys(rng: &mut Rng, count: usize, max_len: usize) -> Vec<Vec<
     keys.into_iter().collect()
 }
 
+/// Fixed-width edge lengths covering below, on and above the byte-plane bounds
+/// and varint boundaries.
+pub(crate) fn edge_value_width(rng: &mut Rng) -> usize {
+    const BOUNDS: [usize; 14] = [0, 1, 2, 3, 4, 8, 16, 32, 63, 64, 65, 127, 128, 4095];
+    match rng.below(4) {
+        0 | 1 => BOUNDS[rng.below(BOUNDS.len())],
+        2 => 2 + rng.below(63),
+        _ => [rng.below(70), 16_384][rng.below(2)],
+    }
+}
+
+/// A value of `len` bytes whose positions vary across both record ordinal and
+/// byte offset, so transposing or gathering the wrong plane or index cannot
+/// match accidentally.
+pub(crate) fn edge_value(rng: &mut Rng, ordinal: usize, len: usize) -> Vec<u8> {
+    let salt = rng.next();
+    match rng.below(3) {
+        // Structured record: low-variance high lanes, varying low lanes.
+        0 => (0..len)
+            .map(|b| {
+                if b % 4 == 0 {
+                    (ordinal as u8).wrapping_mul(37).wrapping_add(b as u8)
+                } else {
+                    (b as u8).wrapping_mul(13) ^ ((ordinal >> 8) as u8)
+                }
+            })
+            .collect(),
+        // Distinct byte per (ordinal, offset).
+        1 => (0..len)
+            .map(|b| {
+                let mix = salt.wrapping_add((ordinal as u64).wrapping_mul(251) ^ (b as u64 * 17));
+                (mix ^ (mix >> 8)) as u8
+            })
+            .collect(),
+        // Mostly constant with distinct endpoints.
+        _ => (0..len)
+            .map(|b| {
+                if b == 0 || b + 1 == len {
+                    (ordinal as u8).wrapping_add(b as u8).wrapping_add(1)
+                } else {
+                    (salt as u8).wrapping_add(b as u8)
+                }
+            })
+            .collect(),
+    }
+}
+
 /// A probe near `keys`, or the empty key if there are none: one of the
 /// keys, the empty key, a run of `0xff`, or a key cut short, extended by a
 /// zero byte or with its last byte raised. These sit at every boundary the

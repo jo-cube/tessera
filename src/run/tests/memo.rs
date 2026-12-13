@@ -277,3 +277,73 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
     workspace.trim(usize::MAX);
     assert!(workspace.buffers[0].shared.is_none() && workspace.memo[0].is_none());
 }
+
+fn distinct_fixed_run(seed: u8, records: u32) -> Run<Vec<u8>> {
+    let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
+    for i in 0..records {
+        let val: [u8; 16] = std::array::from_fn(|b| {
+            seed.wrapping_add((i as u8).wrapping_mul(19))
+                .wrapping_add((b as u8).wrapping_mul(11))
+        });
+        builder
+            .add(&i.to_be_bytes(), 0, Value::Bytes(&val))
+            .unwrap();
+    }
+    builder.finish()
+}
+
+#[test]
+fn byte_planed_blocks_memoize_and_share_without_redecoding() {
+    let first = distinct_fixed_run(1, 64);
+    let second = distinct_fixed_run(100, 64);
+    let expected = |seed: u8, i: u32| -> [u8; 16] {
+        std::array::from_fn(|b| {
+            seed.wrapping_add((i as u8).wrapping_mul(19))
+                .wrapping_add((b as u8).wrapping_mul(11))
+        })
+    };
+
+    // Both lookup slots hold independent gathered plane values concurrently.
+    let mut workspace = LookupWorkspace::default();
+    let (_, found0) = workspace
+        .get(first.view(), &3u32.to_be_bytes(), 0, None)
+        .unwrap()
+        .unwrap();
+    let (_, found1) = workspace
+        .get(second.view(), &7u32.to_be_bytes(), 1, None)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(found0.value, Located::Gathered(16)));
+    assert!(matches!(found1.value, Located::Gathered(16)));
+    assert_eq!(workspace.value(found0), Value::Bytes(&expected(1, 3)));
+    assert_eq!(workspace.value(found1), Value::Bytes(&expected(100, 7)));
+
+    // Memo hit on slot 0 returns another record from the same block without decoding.
+    let loaded = workspace.blocks_loaded();
+    let (_, found0_next) = workspace
+        .get(first.view(), &19u32.to_be_bytes(), 0, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(workspace.blocks_loaded(), loaded);
+    assert_eq!(workspace.value(found0_next), Value::Bytes(&expected(1, 19)));
+    assert_eq!(workspace.value(found1), Value::Bytes(&expected(100, 7)));
+
+    // BlockCache shares the byte-planed decoded block across workspaces without redecoding.
+    let ledger = crate::ledger::Ledger::new();
+    let cache = BlockCache::new(1 << 20, 64 << 10, &ledger);
+    for _ in 0..2 {
+        let mut ws = LookupWorkspace::default();
+        ws.get(first.view(), &0u32.to_be_bytes(), 0, Some(&cache))
+            .unwrap();
+        assert_eq!(ws.blocks_loaded(), 1);
+    }
+    let mut ws = LookupWorkspace::default();
+    let (_, hit) = ws
+        .get(first.view(), &42u32.to_be_bytes(), 0, Some(&cache))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ws.blocks_loaded(), 0);
+    assert_eq!(ws.capacity(), 0);
+    assert_eq!(ws.retained_bytes(), 0);
+    assert_eq!(ws.value(hit), Value::Bytes(&expected(1, 42)));
+}
