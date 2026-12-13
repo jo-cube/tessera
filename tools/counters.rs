@@ -32,6 +32,7 @@ pub(crate) mod c2;
 mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
+mod segment_levels;
 mod zipf;
 
 const MEMBERS: usize = 64;
@@ -1371,6 +1372,10 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "--reuse" => flags.reuse = true,
             "--shared-writes" => {
                 shared_writes();
+                return;
+            }
+            "--segment-levels" => {
+                segment_levels::run();
                 return;
             }
             "--keyspaces" => {

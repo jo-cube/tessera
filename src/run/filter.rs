@@ -75,12 +75,16 @@ pub(crate) fn hash(key: &[u8]) -> u64 {
 
 #[cfg(feature = "diagnostics")]
 static PREFIX_HASHES_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Returns and resets the count of prefix hashes computed while building runs
-/// (excluding checkpoint validation).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn take_prefix_hashes_built() -> u64 {
-    PREFIX_HASHES_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel)
+static PREFIX_RECORDS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns and resets `(prefix_hashes, records_visited)` computed while
+/// building runs (excluding checkpoint validation).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_prefix_hashes_built() -> (u64, u64) {
+    let hashes = PREFIX_HASHES_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let records = PREFIX_RECORDS_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
+    (hashes, records)
 }
 
 /// Block selection and local probes use separate halves of the mixed hash.
@@ -715,6 +719,8 @@ pub(crate) struct PrefixChanges {
     count_built: bool,
     #[cfg(feature = "diagnostics")]
     hashes_built: u64,
+    #[cfg(feature = "diagnostics")]
+    records_built: u64,
 }
 
 impl PrefixChanges {
@@ -753,6 +759,8 @@ impl PrefixChanges {
             count_built: _count_built,
             #[cfg(feature = "diagnostics")]
             hashes_built: 0,
+            #[cfg(feature = "diagnostics")]
+            records_built: 0,
         })
     }
 
@@ -776,6 +784,10 @@ impl PrefixChanges {
     /// Calls `emit` for every prefix of `key` under this rule that differs
     /// from the previous key's.
     pub(crate) fn for_each_new(&mut self, key: &[u8], mut emit: impl FnMut(PrefixEntry)) {
+        #[cfg(feature = "diagnostics")]
+        if self.count_built {
+            self.records_built += 1;
+        }
         match &mut self.state {
             ChangesState::Single { last, seen } => {
                 let Some(slice) = self.rule.slice(key) else {
@@ -861,8 +873,15 @@ impl PrefixChanges {
 #[cfg(feature = "diagnostics")]
 impl Drop for PrefixChanges {
     fn drop(&mut self) {
-        if self.count_built && self.hashes_built != 0 {
-            PREFIX_HASHES_BUILT.fetch_add(self.hashes_built, std::sync::atomic::Ordering::Relaxed);
+        if self.count_built {
+            if self.hashes_built != 0 {
+                PREFIX_HASHES_BUILT
+                    .fetch_add(self.hashes_built, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.records_built != 0 {
+                PREFIX_RECORDS_BUILT
+                    .fetch_add(self.records_built, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
