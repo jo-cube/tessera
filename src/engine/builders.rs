@@ -150,6 +150,17 @@ impl Pool {
     pub(super) fn idle(&self) -> usize {
         self.lock().idle
     }
+
+    /// Whether every thread waits and no ticket is queued. A woken thread
+    /// counts as idle until it takes a ticket, so `idle` alone may count a
+    /// thread that a queued ticket will occupy. From here, while at most one
+    /// ticket per thread is queued, each has an idle thread, since taking a
+    /// ticket lowers both counts together.
+    #[cfg(test)]
+    pub(super) fn quiet(&self) -> bool {
+        let queues = self.lock();
+        queues.idle == queues.threads.len() && queues.tickets.iter().all(VecDeque::is_empty)
+    }
 }
 
 struct State<T> {

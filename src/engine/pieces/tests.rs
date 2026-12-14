@@ -455,6 +455,9 @@ fn pieces_publish_out_of_order_and_recover_holes_with_shared_storage() {
         }
     }));
     let scratch = Scratch::new("out-of-order-piece-holes");
+    // Only the coordinator publishes, so it must not build a held piece:
+    // with every builder idle it leaves all of them to the pool.
+    crate::test_support::wait_until(|| engine.core.builders.quiet());
     std::thread::scope(|scope| {
         let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
         crate::test_support::wait_until(|| engine.get_seq(&32u16.to_be_bytes()).unwrap().0 == 0);
