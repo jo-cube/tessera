@@ -484,7 +484,7 @@ impl PlanItem {
 /// every bottom run belongs wholly to one piece, while level-0 ranges below,
 /// between, or above bottom runs are split into balanced pieces near
 /// `l0_budget`.
-fn plan_cuts(
+pub(super) fn plan_cuts(
     sources: &[SharedRun],
     bottom: &[SharedRun],
     bottom_budget: usize,

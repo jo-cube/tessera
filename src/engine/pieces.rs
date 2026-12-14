@@ -53,15 +53,9 @@ impl<'e> CompactionJob<'e> {
             .map(|r| r.run.stored_len())
             .sum();
         let budget = self.piece_budget();
-        let concurrent = self.engine.background_threads > 1;
-        let piecewise = if concurrent {
-            let l0_budget = budget.max(MIN_PIECE_BUDGET);
-            bottom_bytes > budget
-                || (bottom_bytes > 0
-                    && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2))
-        } else {
-            bottom_bytes > budget
-        };
+        let l0_budget = budget.max(MIN_PIECE_BUDGET);
+        let piecewise = bottom_bytes > budget
+            || (bottom_bytes > 0 && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2));
         if self.source_count == 0 || !self.zero_seq || !piecewise {
             #[cfg(feature = "diagnostics")]
             let (engine, level, bottom, started) = (
@@ -102,7 +96,7 @@ impl<'e> CompactionJob<'e> {
             }
             return Ok(report);
         }
-        if concurrent {
+        if self.engine.background_threads > 1 {
             self.execute_concurrent()
         } else {
             self.execute_pieces(workspace)
@@ -121,42 +115,31 @@ impl<'e> CompactionJob<'e> {
         let mut thread_busy_ns = 0u64;
         let mut report = self.begin_report();
         let budget = self.piece_budget();
+        let l0_budget = budget.max(MIN_PIECE_BUDGET);
+        let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
         let mut sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
-        let mut bottom: VecDeque<_> = std::mem::take(&mut self.inputs).into();
+        let bottom: Vec<_> = std::mem::take(&mut self.inputs);
+        #[cfg(feature = "diagnostics")]
+        let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
+        let starts = concurrent::plan_cuts(&sources, &bottom, budget, l0_budget, max_metadata);
+        let mut pieces_bottom: Vec<Vec<SharedRun>> = vec![Vec::new(); starts.len() + 1];
+        for run in bottom {
+            let range = run.run.key_range().expect(NOT_EMPTY);
+            let idx = starts.partition_point(|s| s.as_slice() <= range.min);
+            debug_assert!(idx == 0 || starts[idx - 1].as_slice() <= range.min);
+            debug_assert!(idx == starts.len() || range.max < starts[idx].as_slice());
+            pieces_bottom[idx].push(run);
+        }
         let mut piece_count = 0;
         #[cfg(feature = "diagnostics")]
         let mut peak_output = 0;
-        #[cfg(feature = "diagnostics")]
-        let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
-        while !bottom.is_empty() {
+        for piece_idx in 0..=starts.len() {
             // A dropped keyspace retired every piece published so far.
             if self.dropped() {
                 break;
             }
-            #[cfg(test)]
-            if self
-                .engine
-                .fail_piece
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == piece_count + 1
-            {
-                return Err(CompactionError::Stale);
-            }
-            let mut bytes = 0usize;
-            let mut selected = Vec::new();
-            while let Some(next) = bottom.front() {
-                // A piece takes runs until it holds a full run's bytes, so
-                // that a short run joins its neighbour rather than making a
-                // short piece of its own.
-                if !selected.is_empty() && bytes >= budget {
-                    break;
-                }
-                bytes = bytes.saturating_add(next.run.stored_len());
-                selected.push(bottom.pop_front().unwrap());
-            }
-            let end = bottom
-                .front()
-                .map(|r| r.run.key_range().unwrap().min.to_vec());
+            let selected = std::mem::take(&mut pieces_bottom[piece_idx]);
+            let end = starts.get(piece_idx).cloned();
             // Charged for the split only, so never beside this piece's build.
             let reader_charge = self.read_charge(&sources);
             let mut reader = crate::run::ReadWorkspace::new();
@@ -182,6 +165,19 @@ impl<'e> CompactionJob<'e> {
             }
             drop(reader);
             drop(reader_charge);
+            if self.inputs.is_empty() && selected.is_empty() {
+                sources.extend(replacements.into_iter().map(|(source, _)| source));
+                continue;
+            }
+            #[cfg(test)]
+            if self
+                .engine
+                .fail_piece
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == piece_count + 1
+            {
+                return Err(CompactionError::Stale);
+            }
             self.inputs.extend(selected.iter().cloned());
             #[cfg(test)]
             self.trace_cuts.lock().unwrap().extend(end.clone());
@@ -207,7 +203,9 @@ impl<'e> CompactionJob<'e> {
                 );
             }
             #[cfg(test)]
-            if bottom.is_empty() {
+            if replacements.iter().all(|(_, r)| r.is_none())
+                && pieces_bottom[piece_idx + 1..].iter().all(Vec::is_empty)
+            {
                 let hook = self.engine.after_piece_publish.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook();
