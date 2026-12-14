@@ -593,7 +593,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   since safe Rust lends nothing to a long-lived thread. A coordinator collects
   its tasks' results and, whenever the idle builders cannot take every queued
   task (busy, stopped, or woken for other jobs' tasks), runs its own unstarted
-  tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
+  tasks, so no job waits on a task nobody can start. A piecewise merge's
+  coordinator does so only while none of its pieces builds, so it stays free
+  to start and publish pieces as others finish. A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
 - **Multi-partition batches.** A leader drains queued callers into its own

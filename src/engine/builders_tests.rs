@@ -192,3 +192,47 @@ fn a_coordinator_runs_its_task_when_the_idle_thread_woke_for_another() {
     drop((compaction, flush));
     pool.stop();
 }
+
+#[test]
+fn a_coordinator_waiting_for_finished_tasks_leaves_queued_ones_to_the_pool() {
+    let here = std::thread::current().id();
+    let pool = Arc::new(Pool::default());
+    pool.start(1).unwrap();
+    let (log, order) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let (started, running) = mpsc::channel();
+    let batch = Batch::new(&pool, Priority::Compaction);
+    let first = log.clone();
+    batch.submit(move || {
+        started.send(()).unwrap();
+        let _ = gate.recv();
+        first.send("first ends").unwrap();
+        std::thread::current().id()
+    });
+    running.recv().unwrap();
+    // The only thread builds the first task, so the second's ticket waits.
+    batch.submit(move || {
+        log.send("second starts").unwrap();
+        std::thread::current().id()
+    });
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(release);
+    });
+    let ran = [batch.next_finished(), batch.next_finished()];
+    assert_eq!(batch.next_finished(), None);
+    releaser.join().unwrap();
+    let order: Vec<_> = order.try_iter().collect();
+    assert_eq!(order, ["first ends", "second starts"]);
+    assert_ne!(ran[0], Some(here));
+    drop(batch);
+    pool.stop();
+
+    // With none of its tasks running, it runs one itself as `next` does.
+    let (pool, release) = occupied(1);
+    let batch = Batch::new(&pool, Priority::Compaction);
+    batch.submit(|| std::thread::current().id());
+    assert_eq!(batch.next_finished(), Some(here));
+    drop((batch, release));
+    pool.stop();
+}

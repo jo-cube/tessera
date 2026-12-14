@@ -233,6 +233,18 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
     /// The next finished result, in completion order, or `None` once every
     /// submitted task's result is taken. A task's panic resumes here.
     pub(super) fn next(&self) -> Option<T> {
+        self.collect(true)
+    }
+
+    /// Like [`Batch::next`], but while any of this batch's tasks runs it
+    /// waits for a result instead of running an unstarted task itself, so a
+    /// coordinator that starts tasks as others finish stays free to start
+    /// them. With none running it runs one as `next` does.
+    pub(super) fn next_finished(&self) -> Option<T> {
+        self.collect(false)
+    }
+
+    fn collect(&self, help_while_running: bool) -> Option<T> {
         let mut state = lock(&self.shared);
         loop {
             if let Some(done) = state.done.pop_front() {
@@ -247,7 +259,10 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             let queued: usize = pool.tickets.iter().map(VecDeque::len).sum();
             let free = !pool.stopped && pool.idle >= queued;
             drop(pool);
-            if !free && let Some(task) = state.unstarted.pop_front() {
+            if !free
+                && (help_while_running || state.running == 0)
+                && let Some(task) = state.unstarted.pop_front()
+            {
                 drop(state);
                 return Some(task());
             }

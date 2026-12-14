@@ -384,7 +384,9 @@ impl CompactionJob<'_> {
                 });
                 held.insert(index, (piece, charge));
             }
-            let Some((index, built, _build_ns)) = batch.next() else {
+            // Waiting rather than building a piece here keeps admission and
+            // publication going while other pieces build.
+            let Some((index, built, _build_ns)) = batch.next_finished() else {
                 return;
             };
             #[cfg(feature = "diagnostics")]
