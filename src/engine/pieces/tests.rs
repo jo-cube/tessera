@@ -1319,15 +1319,18 @@ fn level0_heavy_merge_above_small_bottom_run_respects_memory_limit() {
 }
 
 /// All level-0 keys lie inside one bottom range. Even when its size requires
-/// an output reservation, several builders can share that range.
+/// an output reservation, several builders can share that range. When that
+/// shared reservation refuses the output, the whole range builds again on
+/// several builders with a larger one.
 #[test]
 fn level0_inside_one_bottom_run_builds_on_several_builders() {
-    for budget in [130 << 10, 64 << 10] {
-        check_parallel_bottom_range(budget);
+    // (piece budget, forced first output request; 0 keeps the estimate)
+    for (budget, request) in [(130 << 10, 0), (64 << 10, 0), (64 << 10, 1)] {
+        check_parallel_bottom_range(budget, request);
     }
 }
 
-fn check_parallel_bottom_range(budget: usize) {
+fn check_parallel_bottom_range(budget: usize, request: usize) {
     let engine = Engine::in_memory(Options {
         memtable_size: 4 << 20,
         target_run_len: 128 << 10,
@@ -1367,6 +1370,7 @@ fn check_parallel_bottom_range(budget: usize) {
     }
     engine.flush().unwrap();
     engine.core.piece_budget.store(budget, Ordering::Relaxed);
+    engine.core.piece_request.store(request, Ordering::Relaxed);
 
     let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let gate = Arc::clone(&rendezvous);
@@ -1376,8 +1380,9 @@ fn check_parallel_bottom_range(budget: usize) {
             let mut count = arrived.lock().unwrap();
             *count += 1;
             changed.notify_all();
+            // Each attempt's first two parts meet here.
             let (count, timed_out) = changed
-                .wait_timeout_while(count, HANG_GUARD, |c| *c < 2)
+                .wait_timeout_while(count, HANG_GUARD, |c| *c % 2 != 0)
                 .unwrap();
             assert!(
                 !timed_out.timed_out(),
@@ -1388,10 +1393,12 @@ fn check_parallel_bottom_range(budget: usize) {
 
     let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
     *engine.core.before_parallel_piece.lock().unwrap() = None;
+    let retries = engine.core.resources.piece_retries.load(Ordering::Relaxed);
+    assert_eq!(retries > 0, request != 0);
     assert_eq!(
         *rendezvous.0.lock().unwrap(),
-        2,
-        "the job builds on two builders at once"
+        2 * (1 + retries),
+        "every attempt builds on two builders at once"
     );
     let reserved = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
     assert_eq!(reserved > 0, budget == 64 << 10);
@@ -1402,7 +1409,7 @@ fn check_parallel_bottom_range(budget: usize) {
         let state = engine.core.read_state();
         state.only().levels.check(&state.only().runs);
     }
-    for key in (0..=last_key).step_by(7) {
+    for key in 0..=last_key {
         let expected = if kept_bottom(key) { [1; 256] } else { [2; 256] };
         assert_eq!(
             engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
