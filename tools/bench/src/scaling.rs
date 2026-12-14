@@ -345,9 +345,18 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 let stop = AtomicBool::new(false);
                 let go = AtomicBool::new(false);
                 let fixed_records = fixed_writer_records(&case);
+                let own_cap = |tid: usize| -> usize {
+                    let slots = n.saturating_sub(tid).div_ceil(threads);
+                    (slots / batch_size) * batch_size
+                };
+                let max_cap = if key_mode == "disjoint" {
+                    (0..threads).map(own_cap).sum()
+                } else {
+                    n
+                };
                 let total_cap = match fixed_records {
-                    Some(target) => (target.min(n) / batch_size).max(1) * batch_size,
-                    None => n,
+                    Some(target) => (target.min(max_cap) / batch_size).max(1) * batch_size,
+                    None => max_cap,
                 };
                 let global_written = AtomicUsize::new(0);
                 let span = Span::new();
@@ -356,6 +365,11 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                     for tid in 0..threads {
                         let (stop, go, global_written, store) =
                             (&stop, &go, &global_written, &store);
+                        let writer_cap = if key_mode == "disjoint" {
+                            own_cap(tid)
+                        } else {
+                            usize::MAX
+                        };
                         handles.push(s.spawn(move || {
                             let mut b = store.batch();
                             let mut h = hist();
@@ -368,13 +382,17 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                                 thread::yield_now();
                             }
                             while !stop.load(Ordering::Relaxed) {
+                                if step.saturating_add(batch_size) > writer_cap {
+                                    break;
+                                }
                                 let prev = global_written.fetch_add(batch_size, Ordering::Relaxed);
                                 if prev >= total_cap {
                                     break;
                                 }
                                 for _ in 0..batch_size {
                                     if key_mode == "disjoint" {
-                                        let idx = (tid + step * threads) % n;
+                                        let idx = tid + step * threads;
+                                        debug_assert!(idx < n);
                                         b.push(data.recs[idx].key(), Some(data.value(idx)));
                                     } else {
                                         let idx = rng.n(pool);
@@ -415,12 +433,28 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 let drain_s = drain_start.elapsed().as_secs_f64();
 
                 let total_records: usize = per_thread.iter().map(|r| r.1).sum();
+                let steps_vec: Vec<usize> = per_thread.iter().map(|r| r.2).collect();
+                let step_spread = steps_vec.iter().max().copied().unwrap_or(0)
+                    - steps_vec.iter().min().copied().unwrap_or(0);
                 let mut h = hist();
                 per_thread.iter().for_each(|r| h.add(&r.0).unwrap());
 
                 out.emit(&case, "threads", threads);
                 out.emit(&case, "batch", batch_size);
                 out.emit(&case, "written_records", total_records);
+                if key_mode == "disjoint" {
+                    out.emit(&case, "distinct_keys", total_records);
+                }
+                out.emit(
+                    &case,
+                    "writer_steps",
+                    steps_vec
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(";"),
+                );
+                out.emit(&case, "writer_step_spread", step_spread);
                 out.emit(&case, "write_wall_s", format!("{write_wall:.3}"));
                 out.emit(
                     &case,
@@ -470,10 +504,15 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 let mut bad = 0usize;
                 if key_mode == "disjoint" {
                     for (tid, &(_, _, steps)) in per_thread.iter().enumerate() {
-                        let checked = steps.min(n / threads).min(500);
-                        let stride = (steps.min(n / threads) / checked.max(1)).max(1);
+                        assert!(
+                            steps <= own_cap(tid),
+                            "disjoint writer {tid} wrapped in {case}: {steps} > {}",
+                            own_cap(tid)
+                        );
+                        let checked = steps.min(500);
+                        let stride = (steps / checked.max(1)).max(1);
                         for j in 0..checked {
-                            let idx = (tid + (j * stride) * threads) % n;
+                            let idx = tid + (j * stride) * threads;
                             bad += store
                                 .get(data.recs[idx].key(), &mut r, |v| v != Some(data.value(idx)))
                                 as usize;
