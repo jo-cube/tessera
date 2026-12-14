@@ -315,6 +315,22 @@ fn init_piece_observer() {
     });
 }
 
+/// Piece jobs observed so far, to mark where a case's jobs begin.
+pub(crate) fn piece_job_count() -> usize {
+    PIECE_JOBS.get().map_or(0, |log| log.lock().unwrap().len())
+}
+
+/// Piece jobs observed after the first `first`.
+pub(crate) fn piece_jobs_since(first: usize) -> Vec<tessera::diagnostics::PieceJob> {
+    PIECE_JOBS.get().map_or_else(Vec::new, |log| {
+        let jobs = log.lock().unwrap();
+        jobs.iter()
+            .skip(first)
+            .map(|(_, job)| job.clone())
+            .collect()
+    })
+}
+
 fn set_piece_phase(idx: usize) {
     PIECE_PHASE.store(idx, Ordering::Relaxed);
 }

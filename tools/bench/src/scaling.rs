@@ -318,6 +318,49 @@ fn fixed_writer_records(case: &str) -> Option<usize> {
     fallback
 }
 
+/// Comma-separated values of `var`, or `None` when it is unset or empty.
+fn env_list(var: &str) -> Option<Vec<String>> {
+    let raw = std::env::var(var).ok()?;
+    let items: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Emits each bottom merge's path and piece concurrency since `first`, and
+/// the engine's work counters by destination.
+fn emit_merge_work(out: &Out, case: &str, store: &Store, first: usize) {
+    let Some(engine) = store.engine() else {
+        return;
+    };
+    let jobs: Vec<String> = crate::piece_jobs_since(first)
+        .iter()
+        .filter(|job| job.bottom)
+        .map(|job| {
+            format!(
+                "{}:{}:{}:{:.1}:{:.1}:{:.1}",
+                job.mode,
+                job.pieces,
+                job.max_active,
+                job.wall_ns as f64 / 1e6,
+                job.piece_build_ns as f64 / 1e6,
+                job.input_bytes as f64 / (1 << 20) as f64,
+            )
+        })
+        .collect();
+    out.emit(case, "bottom_jobs", jobs.join(";"));
+    for (slot, work) in tessera::diagnostics::work(engine).iter().enumerate() {
+        if work.raw_in | work.raw_out | work.stored != 0 {
+            out.emit(case, &format!("work_{slot}_raw_in"), work.raw_in);
+            out.emit(case, &format!("work_{slot}_raw_out"), work.raw_out);
+            out.emit(case, &format!("work_{slot}_stored"), work.stored);
+        }
+    }
+}
+
 /// Key assignment for `disjoint` writer scaling runs, keeping every writer's
 /// keys strictly distinct without wrapping past `n`.
 #[derive(Clone, Copy)]
@@ -419,20 +462,35 @@ impl DisjointLayout {
 /// Set `TESSERA_BENCH_WRITER_RECORDS` to stop at an exact record count instead
 /// of the fixed time window so drained rates compare equal volume, and
 /// `TESSERA_BENCH_DISJOINT_LAYOUT` (`stride`, `shards`, `stagger`, `backfill`)
-/// to select the disjoint key layout.
+/// to select the disjoint key layout. `TESSERA_BENCH_WRITER_THREADS` replaces
+/// the writer counts and `TESSERA_BENCH_WRITER_CASES` keeps only the named
+/// cases, both comma-separated.
 pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
     let n = data.recs.len();
     let pool = 4_096usize.min(n);
     let disjoint_layout = DisjointLayout::from_env();
+    let only_cases = env_list("TESSERA_BENCH_WRITER_CASES");
+    let only_threads: Option<Vec<usize>> = env_list("TESSERA_BENCH_WRITER_THREADS").map(|v| {
+        v.iter()
+            .map(|t| t.parse().expect("integer writer count"))
+            .collect()
+    });
     for key_mode in ["disjoint", "overlap"] {
         for batch_size in [1usize, 16, 256] {
-            let thread_counts: &[usize] = if batch_size == 1 {
-                &[1, 2, 4, 8, 32]
-            } else {
-                &[1, 2, 4, 8]
+            let thread_counts: &[usize] = match &only_threads {
+                Some(counts) => counts,
+                None if batch_size == 1 => &[1, 2, 4, 8, 32],
+                None => &[1, 2, 4, 8],
             };
             for &threads in thread_counts {
                 let case = format!("wscale_{key_mode}_b{batch_size}_{threads}t");
+                if only_cases
+                    .as_ref()
+                    .is_some_and(|cases| !cases.contains(&case))
+                {
+                    continue;
+                }
+                let first_job = crate::piece_job_count();
                 let sub = format!("{dir}/{case}");
                 fs::create_dir_all(&sub).unwrap();
                 let store = match engine {
@@ -560,6 +618,7 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 );
                 out.emit(&case, "drain_s", format!("{drain_s:.3}"));
                 span.finish(out, &case, total_records, 0);
+                emit_merge_work(out, &case, &store, first_job);
                 out.lat(&case, &h);
                 if let Some(m) = store.maintenance() {
                     out.emit(&case, "write_locks", m.write_locks);
