@@ -2308,7 +2308,13 @@ impl Core {
                 self.resources.gate_waits.fetch_add(1, Ordering::Release);
                 drop(part.pass_gate());
             }
-            let guard = part.state.read().expect(LOCK);
+            let guard = match part.state.try_read() {
+                Err(std::sync::TryLockError::WouldBlock) => self
+                    .wide
+                    .with_waiting_reader(|| part.state.read())
+                    .expect(LOCK),
+                result => result.expect(LOCK),
+            };
             #[cfg(any(test, feature = "diagnostics"))]
             self.resources.note_lock(false, start);
             LockedPart(guard)

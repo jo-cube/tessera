@@ -572,7 +572,8 @@ or sequence order disagree as `ErrorKind::Corruption`.
   way when no tickets arrived. Under contention, writers build their ticket
   outside the mutex, transition `Applying` to `ApplyingWithWaiters` while
   enqueuing, and poll an atomic readiness flag briefly before parking on the
-  ticket's condvar; the active applier drains up to 64 groupable requests
+  ticket's condvar. These tickets poll independently of reader contention.
+  The active applier drains up to 64 groupable requests
   (capped at 1 MiB of payload), admits the group once, applies each fitting
   run in one sequence allocation, and hands `Lead` to the next waiting ticket
   (or returns to `Idle`). Requests larger than 1 MiB (or batches at or above
@@ -624,8 +625,12 @@ or sequence order disagree as `ErrorKind::Corruption`.
   parallel partition inserts so both drained callers and late arrivals can
   claim partitions while the leader retains every exclusive guard; the leader
   finishes unclaimed or abandoned work and restores every partition before
-  unlocking. Waiting callers and helpers spin for a short bounded interval
-  off-lock before parking on a condition variable. Each queued caller
+  unlocking. Waiting callers and helpers poll briefly off-lock before
+  parking on a condition variable. A reader that finds a partition lock
+  busy signals the wide queue. If a wide group starts while the hint is
+  set, callers starting a ticket wait skip polling. A contended reader
+  acquiring its lock clears the hint even if others still wait. Helpers
+  keep their bounded poll for commit. Each queued caller
   receives one reply, and parallel helpers finish on the group's commit
   state. The leader marks it committed once every partition insert is
   applied; a drop guard marks it aborted on an earlier unwind so no

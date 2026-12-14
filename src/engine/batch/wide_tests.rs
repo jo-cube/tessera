@@ -355,13 +355,28 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
 }
 
 #[test]
-fn wide_oversubscribed_spin_then_park_completes_without_starvation() {
+fn wide_waiters_back_off_when_a_group_starts_during_a_reader_wait() {
+    let (engine, ks, keys) = setup();
+    let queue = &engine.core.wide;
+    let write = batch(&ks, &keys, 1);
+    engine.write(&write).unwrap();
+    assert!(!queue.skip_poll());
+    queue.with_waiting_reader(|| {
+        assert!(!queue.skip_poll());
+        engine.write(&write).unwrap();
+        assert!(queue.skip_poll());
+    });
+    assert!(!queue.skip_poll());
+}
+
+#[test]
+fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
     // Deterministically exercise the park -> notify_one wake path on WaitSlot.
     let (sender, slot) = wait_pair();
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
     thread::scope(|s| {
-        let waiter = s.spawn(|| slot.recv());
+        let waiter = s.spawn(|| slot.recv(&Queue::default()));
         let deadline = Instant::now() + HANG_GUARD;
         while !slot.state.lock().unwrap().parked {
             assert!(Instant::now() < deadline, "waiter failed to park");

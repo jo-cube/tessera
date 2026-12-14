@@ -163,8 +163,10 @@ fn spin_until(ready: impl Fn() -> bool) {
 }
 
 impl WaitSlot {
-    fn recv(&self) -> Result<Reply, ()> {
-        spin_until(|| self.ready.load(Ordering::Acquire));
+    fn recv(&self, queue: &Queue) -> Result<Reply, ()> {
+        if !queue.skip_poll() {
+            spin_until(|| self.ready.load(Ordering::Acquire));
+        }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(reply) = s.reply.take() {
@@ -239,15 +241,45 @@ struct State {
     current: Option<(Weak<Group>, u64)>,
 }
 
+// A scheduling hint only. Any contended reader making progress clears it,
+// even if other readers are still waiting. No lock or reply depends on it.
+const NO_READER: u8 = 0;
+const READER_WAITING: u8 = 1;
+const BACK_OFF: u8 = 2;
+
 #[repr(align(128))]
 #[derive(Default)]
 pub(in crate::engine) struct Queue {
+    reader: AtomicU8,
     state: Mutex<State>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
 }
 
 impl Queue {
+    pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
+        self.reader.store(READER_WAITING, Ordering::Relaxed);
+        let result = acquire();
+        self.reader.store(NO_READER, Ordering::Relaxed);
+        result
+    }
+
+    // Only back off if another wide write starts while a reader is blocked.
+    fn before_group(&self) {
+        if self.reader.load(Ordering::Relaxed) == READER_WAITING {
+            let _ = self.reader.compare_exchange(
+                READER_WAITING,
+                BACK_OFF,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn skip_poll(&self) -> bool {
+        self.reader.load(Ordering::Relaxed) == BACK_OFF
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         shared_writes::note(Scope::Global, 1);
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -344,7 +376,7 @@ impl Core {
                         self,
                     );
                 }
-                let received = slot.recv();
+                let received = slot.recv(&self.wide);
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
                     Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
@@ -631,6 +663,7 @@ impl Core {
         let parts = &order.parts;
         loop {
             self.check_writing()?;
+            self.wide.before_group();
             let mut guards = self.write_partitions(parts);
             self.check_writing()?;
             let hold = if self.level0_full() {
