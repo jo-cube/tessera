@@ -2050,6 +2050,8 @@ impl Core {
             cursor,
             estimated_run_bytes,
             source_count,
+            #[cfg(feature = "diagnostics")]
+            activity: Arc::default(),
             copy_forward_dests,
             #[cfg(any(test, feature = "diagnostics"))]
             tail,
@@ -2142,6 +2144,8 @@ impl Core {
             cursor: None,
             estimated_run_bytes,
             source_count: 0,
+            #[cfg(feature = "diagnostics")]
+            activity: Arc::default(),
             copy_forward_dests: false,
             tail: false,
             trace_inputs: Vec::new(),

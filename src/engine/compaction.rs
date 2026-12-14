@@ -202,6 +202,8 @@ pub(super) struct CompactionJob<'e> {
     pub(super) estimated_run_bytes: usize,
     /// Number of leading level-0 sources, for bottom-range publication.
     pub(super) source_count: usize,
+    #[cfg(feature = "diagnostics")]
+    pub(super) activity: Arc<diagnostics::BuildActivity>,
     /// Whether settled destination blocks may be copied forward: overlapping
     /// merges into the bottom always do, and disjoint adjacent-bottom merges
     /// do once an absorbed bottom run reaches the minimum copy-forward size.
@@ -356,10 +358,7 @@ impl<'e> CompactionJob<'e> {
         budget: Option<Arc<crate::run::OutputBudget>>,
     ) -> Result<(crate::run::Compacted, resources::BuildCharge), CompactionError> {
         let (spec, mut charge) = self.build_spec(inputs, workspace_allowance, budget.as_ref());
-        let output = match budget {
-            Some(_) => spec.build(workspace, None),
-            None => self.build_parallel(Arc::new(spec), workspace, threads),
-        };
+        let output = self.build_parallel(Arc::new(spec), workspace, threads);
         // The workspace's buffers and contexts are charged only as part of
         // this build, so they do not outlive it.
         *workspace = MergeWorkspace::new();
@@ -476,22 +475,51 @@ impl<'e> CompactionJob<'e> {
 
     /// Builds `spec` in pieces on the builder pool, up to `threads` at once,
     /// or in one piece here with `threads` of `None` or a job of one piece.
-    fn build_parallel(
+    pub(super) fn build_parallel(
         &self,
         spec: Arc<BuildSpec>,
         workspace: &mut MergeWorkspace,
         threads: Option<usize>,
     ) -> Result<crate::run::Compacted, CompactionError> {
-        let views: Vec<RunView<'_>> = spec.inputs.iter().map(|run| run.run.view()).collect();
-        let plan = threads.map(|threads| {
-            let run_bytes = self.estimated_run_bytes;
-            crate::run::plan_pieces(&views, spec.limits, &spec.cuts, threads, run_bytes)
-        });
-        let Some(plan) = plan.transpose()?.flatten().map(Arc::new) else {
+        let Some(threads) = threads else {
             return spec.build(workspace, None);
         };
+        let views: Vec<RunView<'_>> = spec.inputs.iter().map(|run| run.run.view()).collect();
+        // Level estimates include indexes and filters. The partitioner
+        // weighs only frames, so use the same units for its run target.
+        let total: usize = spec
+            .inputs
+            .iter()
+            .map(|r| r.run.stored_len() + r.run.held_bytes())
+            .sum();
+        let frames: usize = spec.inputs.iter().map(|r| r.run.frame_bytes()).sum();
+        let run_bytes =
+            (self.estimated_run_bytes as u128 * frames as u128 / total.max(1) as u128) as usize;
+        // Each input can have a block straddling the chosen fence. Leave
+        // room for those records to avoid a short extra output run, capped
+        // at a sixteenth so high fan-in cannot drive the target to zero.
+        let slack = spec
+            .limits
+            .target_block_compressed
+            .saturating_mul(views.len());
+        let run_bytes = run_bytes.saturating_sub(slack.min(run_bytes / 16));
+        let plan = crate::run::plan_pieces(&views, spec.limits, &spec.cuts, threads, run_bytes)?;
+        let crate::run::BuildPlan::Parts(plan) = plan else {
+            #[cfg(feature = "diagnostics")]
+            self.activity.planned(
+                1,
+                threads > 1 && matches!(plan, crate::run::BuildPlan::Workspace),
+            );
+            return spec.build(workspace, None);
+        };
+        #[cfg(feature = "diagnostics")]
+        self.activity
+            .planned(plan.pieces(), threads > 1 && plan.workers == 1);
+        let plan = Arc::new(plan);
         let pieces = (0..plan.pieces()).map(|at| {
             let (spec, plan) = (Arc::clone(&spec), Arc::clone(&plan));
+            #[cfg(feature = "diagnostics")]
+            let activity = Arc::clone(&self.activity);
             #[cfg(test)]
             let hook = self.engine.before_parallel_piece.lock().unwrap().clone();
             move || {
@@ -499,7 +527,10 @@ impl<'e> CompactionJob<'e> {
                 if let Some(hook) = hook {
                     hook(at);
                 }
-                spec.build(&mut MergeWorkspace::new(), Some((&plan, at)))
+                let build = || spec.build(&mut MergeWorkspace::new(), Some((&plan, at)));
+                #[cfg(feature = "diagnostics")]
+                let build = || activity.measure(build);
+                build()
             }
         });
         let priority = builders::Priority::Compaction;
@@ -550,13 +581,14 @@ impl BuildSpec {
         #[cfg(feature = "diagnostics")]
         crate::run::copy_audit::set_bottom_inputs(self.bottom.clone());
         let built = match (&self.budget, piece) {
-            (Some(budget), _) => {
+            (budget, Some((plan, at))) => {
+                let build = (build.0, build.1, budget.clone());
+                crate::run::compact_piece(&views, keep, plan, at, cuts, build).map_err(Into::into)
+            }
+            (Some(budget), None) => {
                 let build = (workspace, build.0, build.1);
                 crate::run::compact_limited_in(&views, keep, limits, cuts, build, budget.clone())
                     .map_err(CompactionError::from)
-            }
-            (None, Some((plan, at))) => {
-                crate::run::compact_piece(&views, keep, plan, at, cuts, build).map_err(Into::into)
             }
             (None, None) => {
                 crate::run::compact_with_in(&views, keep, limits, cuts, workspace, build)

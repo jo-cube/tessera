@@ -419,14 +419,16 @@ pub(crate) fn compact_with_in<'a>(
     )
 }
 
-/// Input bytes per piece of a parallel build, in estimated full runs: each
-/// piece ends its last output run early, so a piece covers several.
-const PIECE_RUNS: usize = 2;
+/// A job either has no useful split, cannot afford partition metadata, or
+/// has fixed cuts that can be built with as many workers as fit.
+pub(crate) enum BuildPlan {
+    Serial,
+    Workspace,
+    Parts(PiecePlan),
+}
 
-/// Where the pieces of a job built in parallel start, and how many build at
-/// once. The pieces come from the inputs alone, one per [`PIECE_RUNS`]
-/// estimated full runs of input, cut at fixed index keys, so the output is
-/// the same for any number of builders.
+/// Boundaries depend only on the input, so the output is the same for any
+/// number of builders. Only concurrent workspace scales with worker count.
 #[derive(Debug)]
 pub(crate) struct PiecePlan {
     starts: Vec<Vec<u8>>,
@@ -444,15 +446,14 @@ impl PiecePlan {
     }
 }
 
-/// Plans a job's pieces for up to `threads` builders, or `None` for a
-/// single-output neighbour merge or a job of one piece, which builds serially.
+/// Give each estimated full run a task, leaving the partial run at the end.
 pub(crate) fn plan_pieces(
     inputs: &[RunView<'_>],
     limits: CompactLimits,
     cuts: &OutputCuts,
     threads: usize,
     estimated_run_bytes: usize,
-) -> Result<Option<PiecePlan>, ReadError> {
+) -> Result<BuildPlan, ReadError> {
     let needed = workspace_bytes_for(inputs, limits.target_block_compressed)?;
     let limits = CompactLimits {
         max_workspace_bytes: limits.max_workspace_bytes.max(needed),
@@ -461,9 +462,9 @@ pub(crate) fn plan_pieces(
     let stored: usize = inputs.iter().map(|input| input.frame_bytes()).sum();
     // The planner's stored size of a full run in the destination level.
     let estimated_run_bytes = estimated_run_bytes.max(1);
-    let pieces = stored / estimated_run_bytes.saturating_mul(PIECE_RUNS);
-    if pieces <= 1 || cuts.single {
-        return Ok(None);
+    let pieces = stored / estimated_run_bytes;
+    if pieces < 2 || cuts.single {
+        return Ok(BuildPlan::Serial);
     }
     // Size the sparse-index key buffer before allocating partition scratch so
     // Vec growth cannot exceed max_workspace_bytes and any serial fallback
@@ -472,7 +473,7 @@ pub(crate) fn plan_pieces(
     let max_metadata = limits.max_workspace_bytes.saturating_sub(needed);
     let fixed_metadata = count.saturating_mul(size_of::<(std::ops::Range<usize>, usize)>());
     if fixed_metadata > max_metadata {
-        return Ok(None);
+        return Ok(BuildPlan::Workspace);
     }
     let mut key_bytes = 0usize;
     for input in inputs {
@@ -481,13 +482,13 @@ pub(crate) fn plan_pieces(
             input.append_index_key(block, &mut key)?;
             key_bytes = key_bytes.saturating_add(key.len());
             if fixed_metadata.saturating_add(key_bytes) > max_metadata {
-                return Ok(None);
+                return Ok(BuildPlan::Workspace);
             }
         }
     }
     let pieces = pieces.min(count);
     if pieces <= 1 {
-        return Ok(None);
+        return Ok(BuildPlan::Serial);
     }
     let mut boundary_bytes = Vec::new();
     boundary_bytes.reserve_exact(key_bytes);
@@ -508,7 +509,7 @@ pub(crate) fn plan_pieces(
         .saturating_add(boundaries.capacity() * size_of::<(std::ops::Range<usize>, usize)>())
         .saturating_add(starts_bytes);
     if peak_metadata > max_metadata {
-        return Ok(None);
+        return Ok(BuildPlan::Workspace);
     }
     boundaries
         .sort_unstable_by(|a, b| boundary_bytes[a.0.clone()].cmp(&boundary_bytes[b.0.clone()]));
@@ -521,7 +522,7 @@ pub(crate) fn plan_pieces(
     );
     drop(boundaries);
     if starts.is_empty() {
-        return Ok(None);
+        return Ok(BuildPlan::Serial);
     }
     // Charged as the index keys and start slices it was planned from, which
     // hold more than the owned starts kept.
@@ -529,7 +530,7 @@ pub(crate) fn plan_pieces(
         .capacity()
         .saturating_add(starts.capacity() * size_of::<&[u8]>());
     if metadata > max_metadata {
-        return Ok(None);
+        return Ok(BuildPlan::Workspace);
     }
     // Every builder holds a full segment, as a serial build does; as many
     // run at once as the threads and the workspace allow.
@@ -538,7 +539,7 @@ pub(crate) fn plan_pieces(
         .min(starts.len() + 1)
         .min(room / needed.max(1))
         .max(1);
-    Ok(Some(PiecePlan {
+    Ok(BuildPlan::Parts(PiecePlan {
         starts: starts.into_iter().map(<[u8]>::to_vec).collect(),
         workers,
         room,
@@ -555,9 +556,9 @@ pub(crate) fn compact_piece(
     plan: &PiecePlan,
     at: usize,
     cuts: &OutputCuts,
-    (pool, floors): (&ChunkPool, &[SeqFloor<'_>]),
-) -> Result<Compacted, ReadError> {
-    compact_range(
+    (pool, floors, budget): (&ChunkPool, &[SeqFloor<'_>], Option<Arc<OutputBudget>>),
+) -> Result<Compacted, CompactBuildError> {
+    compact_range_checked(
         inputs,
         keep_tombstone,
         CompactLimits {
@@ -573,6 +574,7 @@ pub(crate) fn compact_piece(
             end: plan.starts.get(at).map(Vec::as_slice),
             needed: plan.needed,
         },
+        budget,
     )
 }
 
@@ -650,7 +652,7 @@ fn partition_with<'a>(
             at += 1;
         }
         let split_run = (full_runs as u128 * (starts.len() + 1) as u128 / threads as u128) as usize;
-        if seen >= split_run * target && at < len {
+        if seen >= split_run * target && (at < len || starts.is_empty()) {
             // Splitting before the first key would create an empty builder.
             if key != key_at(0) {
                 starts.push(key);

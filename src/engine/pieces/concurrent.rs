@@ -228,6 +228,15 @@ impl CompactionJob<'_> {
                 n => piece.request = n,
             }
         }
+        // With one publication there are no peers to admit. Reserve the
+        // ordinary parallel allowance once, including partition scratch.
+        if let [only] = tasks.as_mut_slice() {
+            only.need = only.need.max(
+                self.options
+                    .max_workspace_bytes
+                    .min(self.engine.resources.piece_bound()),
+            );
+        }
         let workers = self.engine.background_threads.min(tasks.len()).max(1);
         // Admit up to `workers` pieces at once by sizing the shared output
         // capacity to the sum of the `workers` largest piece requests,
@@ -309,17 +318,13 @@ impl CompactionJob<'_> {
                 .resources
                 .merge_busy_ns
                 .fetch_add(wall_ns, Relaxed);
-            self.engine
-                .resources
-                .merge_thread_busy_ns
-                .fetch_add(queue.thread_busy_ns, Relaxed);
             diagnostics::bottom_job(
                 queue.completed,
                 bottom_bytes,
                 report.output_bytes,
                 queue.peak_output,
             );
-            diagnostics::piece_job(diagnostics::PieceJob {
+            let mut job = diagnostics::PieceJob {
                 mode: "concurrent",
                 dest_level: dest_level(self.dest),
                 bottom: self.zero_seq,
@@ -335,7 +340,14 @@ impl CompactionJob<'_> {
                 retries: queue.retries,
                 input_bytes: report.input_bytes,
                 output_bytes: report.output_bytes,
-            });
+            };
+            self.activity.record(&mut job);
+            let publish_ns = queue.thread_busy_ns.saturating_sub(queue.piece_build_ns);
+            self.engine
+                .resources
+                .merge_thread_busy_ns
+                .fetch_add(job.piece_build_ns.saturating_add(publish_ns), Relaxed);
+            diagnostics::piece_job(job);
         }
         #[cfg(test)]
         self.emit_trace(report.output_bytes);
@@ -359,13 +371,14 @@ impl CompactionJob<'_> {
                     resources.try_admit_build(class, piece.need)
                 }
             };
+            let mut ready = None;
             while let Some((piece, charge)) = queue.admit(capacity, workers, charge) {
                 let budget = crate::run::OutputBudget::new(&resources.outputs, piece.request);
                 let spec = self.spec(&piece.inputs, piece.need, Some(&budget));
                 let (index, live) = (piece.index, Arc::clone(&self.live));
                 #[cfg(test)]
                 let hook = self.engine.before_piece.lock().unwrap().clone();
-                batch.submit(move || {
+                let build = move |parallel: Option<&CompactionJob<'_>>| {
                     #[cfg(test)]
                     if let Some(hook) = hook {
                         hook(index);
@@ -373,20 +386,35 @@ impl CompactionJob<'_> {
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
                     // A dropped keyspace's pieces are not built.
-                    let built = live
-                        .load(Ordering::Acquire)
-                        .then(|| spec.build(&mut MergeWorkspace::new(), None));
+                    let built = live.load(Ordering::Acquire).then(|| {
+                        let mut workspace = MergeWorkspace::new();
+                        match parallel {
+                            Some(job) => job.build_parallel(
+                                Arc::new(spec),
+                                &mut workspace,
+                                Some(job.engine.background_threads),
+                            ),
+                            None => spec.build(&mut workspace, None),
+                        }
+                    });
                     #[cfg(not(feature = "diagnostics"))]
                     let ns = 0u64;
                     #[cfg(feature = "diagnostics")]
                     let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
                     (index, built, ns)
-                });
+                };
                 held.insert(index, (piece, charge));
+                if workers == 1 {
+                    // Coordinate parallel parts here, without occupying a
+                    // pool thread or changing retry and publication order.
+                    ready = Some(build(Some(self)));
+                    break;
+                }
+                batch.submit(move || build(None));
             }
             // Waiting rather than building a piece here keeps admission and
             // publication going while other pieces build.
-            let Some((index, built, _build_ns)) = batch.next_finished() else {
+            let Some((index, built, _build_ns)) = ready.or_else(|| batch.next_finished()) else {
                 return;
             };
             #[cfg(feature = "diagnostics")]

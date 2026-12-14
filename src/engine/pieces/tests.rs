@@ -1318,10 +1318,16 @@ fn level0_heavy_merge_above_small_bottom_run_respects_memory_limit() {
     }
 }
 
-/// Level-0 input inside one sub-budget bottom run's range leaves no cut, so
-/// the job is one piece, which builds in parallel parts on several builders.
+/// All level-0 keys lie inside one bottom range. Even when its size requires
+/// an output reservation, several builders can share that range.
 #[test]
-fn level0_inside_one_sub_budget_bottom_run_builds_on_several_builders() {
+fn level0_inside_one_bottom_run_builds_on_several_builders() {
+    for budget in [130 << 10, 64 << 10] {
+        check_parallel_bottom_range(budget);
+    }
+}
+
+fn check_parallel_bottom_range(budget: usize) {
     let engine = Engine::in_memory(Options {
         memtable_size: 4 << 20,
         target_run_len: 128 << 10,
@@ -1331,8 +1337,7 @@ fn level0_inside_one_sub_budget_bottom_run_builds_on_several_builders() {
         ..Options::default()
     })
     .unwrap();
-    // One ~100 KiB bottom run over the whole key range, below the 130 KiB
-    // budget, and ~1.4 MiB of level-0 keys between its keys.
+    // One ~100 KiB bottom run and ~1.4 MiB of level-0 keys between its keys.
     let last_key = 6_000u16;
     let mut builder = crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
     for key in (0..=last_key).step_by(16) {
@@ -1361,7 +1366,7 @@ fn level0_inside_one_sub_budget_bottom_run_builds_on_several_builders() {
         engine.ks().put(&key.to_be_bytes(), &[2; 256]).unwrap();
     }
     engine.flush().unwrap();
-    engine.core.piece_budget.store(130 << 10, Ordering::Relaxed);
+    engine.core.piece_budget.store(budget, Ordering::Relaxed);
 
     let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let gate = Arc::clone(&rendezvous);
@@ -1388,6 +1393,8 @@ fn level0_inside_one_sub_budget_bottom_run_builds_on_several_builders() {
         2,
         "the job builds on two builders at once"
     );
+    let reserved = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert_eq!(reserved > 0, budget == 64 << 10);
     assert_eq!(report.stats.records_written, usize::from(last_key) + 1);
     assert_eq!(engine.engine_stats().build_output_bytes, 0);
     assert_eq!(engine.engine_stats().build_workspace_bytes, 0);

@@ -154,8 +154,11 @@ large write ─▶ private runs ────────────────
   level-0 block bytes and cuts level-0 ranges outside bottom runs into balanced
   ~1-run pieces at index fence keys, so both bottom-heavy and level-0-heavy
   merges keep builders busy without creating short trailing runs. A merge
-  planned as one piece whose bottom input fits one piece builds as an ordinary
-  job. Admission gives priority to flushes, then
+  without a publication cut keeps one output reservation if its bottom
+  input exceeds the piece budget. All builders of that range draw from the
+  same reservation and retry together on exhaustion. A smaller bottom input
+  without a cut takes the ordinary build path.
+  Admission gives priority to flushes, then
   reclaiming pieces, ordinary pieces and training, oldest first within
   each class. A piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of
@@ -595,7 +598,16 @@ or sequence order disagree as `ErrorKind::Corruption`.
   task (busy, stopped, or woken for other jobs' tasks), runs its own unstarted
   tasks, so no job waits on a task nobody can start. A piecewise merge's
   coordinator does so only while none of its pieces builds, so it stays free
-  to start and publish pieces as others finish. A task's panic resumes in its coordinator after the job's running
+  to start and publish pieces as others finish.
+  A job with one publication can still divide the build at index keys.
+  Each estimated full run of input gets a task, with the remainder in the
+  last task. The estimate excludes index and filter bytes and allows for
+  one straddling block per input, up to a sixteenth of a run. Equal keys
+  stay together. The coordinator assembles the results
+  in key order. Single-output neighbour merges stay intact. The workspace
+  charge covers planning and every active builder. If the index scratch
+  cannot fit, or only one builder fits, diagnostics report `workspace`.
+  A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
 - **Multi-partition batches.** A leader drains queued callers into its own

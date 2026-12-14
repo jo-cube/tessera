@@ -404,18 +404,63 @@ pub(super) fn bottom_job(
     }
 }
 
+/// Activity within a single publication, including budgeted parts.
+#[derive(Default)]
+pub(super) struct BuildActivity {
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    parts: std::sync::atomic::AtomicUsize,
+    busy: std::sync::atomic::AtomicU64,
+    limited: std::sync::atomic::AtomicBool,
+}
+
+impl BuildActivity {
+    pub(super) fn measure<T>(&self, build: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        let active = self.active.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(active, Relaxed);
+        let started = std::time::Instant::now();
+        let result = build();
+        self.active.fetch_sub(1, Relaxed);
+        self.busy
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        result
+    }
+
+    pub(super) fn planned(&self, parts: usize, limited: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.parts.store(parts, Relaxed);
+        self.limited.store(limited, Relaxed);
+    }
+
+    pub(super) fn record(&self, job: &mut PieceJob) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.limited.load(Relaxed) {
+            job.mode = "workspace";
+        }
+        let parts = self.parts.load(Relaxed);
+        if parts > 1 {
+            job.pieces = parts;
+            job.max_active = self.peak.load(Relaxed);
+            job.piece_build_ns = self.busy.load(Relaxed);
+        }
+    }
+}
+
 /// Per-job piece concurrency and admission statistics.
 #[derive(Clone, Debug)]
 pub struct PieceJob {
-    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`.
+    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`. A build
+    /// forced to one worker by partition scratch or workspace reports `"workspace"`.
     pub mode: &'static str,
     /// Destination level index, or `usize::MAX` if not a level.
     pub dest_level: usize,
     /// Whether the destination is the bottom level.
     pub bottom: bool,
-    /// Number of pieces in this merge.
+    /// Number of build pieces, including parts of a single publication.
     pub pieces: usize,
-    /// Peak pieces building simultaneously during this merge.
+    /// Peak simultaneous builders for one publication, or peak admitted
+    /// pieces when the merge publishes several ranges.
     pub max_active: usize,
     /// Total job wall time in nanoseconds.
     pub wall_ns: u64,

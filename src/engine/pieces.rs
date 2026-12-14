@@ -77,6 +77,8 @@ impl<'e> CompactionJob<'e> {
                 self.zero_seq,
                 std::time::Instant::now(),
             );
+            #[cfg(feature = "diagnostics")]
+            let activity = Arc::clone(&self.activity);
             let report = self.build(workspace)?.publish()?;
             #[cfg(feature = "diagnostics")]
             {
@@ -85,11 +87,7 @@ impl<'e> CompactionJob<'e> {
                     .resources
                     .merge_busy_ns
                     .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
-                engine
-                    .resources
-                    .merge_thread_busy_ns
-                    .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
-                diagnostics::piece_job(diagnostics::PieceJob {
+                let mut job = diagnostics::PieceJob {
                     mode: "single",
                     dest_level: level,
                     bottom,
@@ -105,7 +103,13 @@ impl<'e> CompactionJob<'e> {
                     retries: 0,
                     input_bytes: report.input_bytes,
                     output_bytes: report.output_bytes,
-                });
+                };
+                activity.record(&mut job);
+                engine
+                    .resources
+                    .merge_thread_busy_ns
+                    .fetch_add(job.piece_build_ns, std::sync::atomic::Ordering::Relaxed);
+                diagnostics::piece_job(job);
             }
             return Ok(report);
         };
@@ -142,6 +146,8 @@ impl<'e> CompactionJob<'e> {
             debug_assert!(idx == starts.len() || range.max < starts[idx].as_slice());
             pieces_bottom[idx].push(run);
         }
+        // A lone publication uses the same build boundaries at every thread count.
+        let threads = starts.is_empty().then_some(1);
         let mut ends = starts.into_iter().map(Some).chain(std::iter::once(None));
         let mut piece_count = 0;
         #[cfg(feature = "diagnostics")]
@@ -199,7 +205,7 @@ impl<'e> CompactionJob<'e> {
                 job,
                 output,
                 charge,
-            } = self.build_with_threads(workspace, None)?;
+            } = self.build_with_threads(workspace, threads)?;
             self = job;
             #[cfg(feature = "diagnostics")]
             {
