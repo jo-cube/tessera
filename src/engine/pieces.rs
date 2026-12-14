@@ -122,7 +122,8 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
         let starts = concurrent::plan_cuts(&sources, &bottom, budget, l0_budget, max_metadata);
-        let mut pieces_bottom: Vec<Vec<SharedRun>> = vec![Vec::new(); starts.len() + 1];
+        let mut pieces_bottom: VecDeque<Vec<SharedRun>> =
+            (0..=starts.len()).map(|_| Vec::new()).collect();
         for run in bottom {
             let range = run.run.key_range().expect(NOT_EMPTY);
             let idx = starts.partition_point(|s| s.as_slice() <= range.min);
@@ -130,16 +131,16 @@ impl<'e> CompactionJob<'e> {
             debug_assert!(idx == starts.len() || range.max < starts[idx].as_slice());
             pieces_bottom[idx].push(run);
         }
+        let mut ends = starts.into_iter().map(Some).chain(std::iter::once(None));
         let mut piece_count = 0;
         #[cfg(feature = "diagnostics")]
         let mut peak_output = 0;
-        for piece_idx in 0..=starts.len() {
+        while let Some(selected) = pieces_bottom.pop_front() {
             // A dropped keyspace retired every piece published so far.
             if self.dropped() {
                 break;
             }
-            let selected = std::mem::take(&mut pieces_bottom[piece_idx]);
-            let end = starts.get(piece_idx).cloned();
+            let end = ends.next().unwrap();
             // Charged for the split only, so never beside this piece's build.
             let reader_charge = self.read_charge(&sources);
             let mut reader = crate::run::ReadWorkspace::new();
@@ -204,7 +205,7 @@ impl<'e> CompactionJob<'e> {
             }
             #[cfg(test)]
             if replacements.iter().all(|(_, r)| r.is_none())
-                && pieces_bottom[piece_idx + 1..].iter().all(Vec::is_empty)
+                && pieces_bottom.iter().all(Vec::is_empty)
             {
                 let hook = self.engine.after_piece_publish.lock().unwrap().take();
                 if let Some(hook) = hook {
