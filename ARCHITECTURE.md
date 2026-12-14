@@ -153,7 +153,8 @@ large write ─▶ private runs ────────────────
   bottom run by its stored bytes plus overlapping level-0 block bytes and cuts
   level-0 ranges outside bottom runs into balanced ~1-run pieces at index fence
   keys, so both bottom-heavy and level-0-heavy merges keep builders busy without
-  creating short trailing runs. Admission gives priority to flushes, then
+  creating short trailing runs. A merge planned as one piece whose bottom input
+  fits one piece builds as an ordinary job. Admission gives priority to flushes, then
   reclaiming pieces, ordinary pieces and training, oldest first within
   each class. A piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of

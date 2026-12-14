@@ -54,9 +54,22 @@ impl<'e> CompactionJob<'e> {
             .sum();
         let budget = self.piece_budget();
         let l0_budget = budget.max(MIN_PIECE_BUDGET);
-        let piecewise = bottom_bytes > budget
-            || (bottom_bytes > 0 && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2));
-        if self.source_count == 0 || !self.zero_seq || !piecewise {
+        let oversized = bottom_bytes > budget;
+        let piecewise = self.source_count > 0
+            && self.zero_seq
+            && (oversized
+                || (bottom_bytes > 0
+                    && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2)));
+        // A bottom input within budget that has no cut is one piece, which the
+        // single path builds in parallel parts.
+        let starts = piecewise
+            .then(|| {
+                let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
+                let (sources, bottom) = self.inputs.split_at(self.source_count);
+                concurrent::plan_cuts(sources, bottom, budget, l0_budget, max_metadata)
+            })
+            .filter(|starts| oversized || !starts.is_empty());
+        let Some(starts) = starts else {
             #[cfg(feature = "diagnostics")]
             let (engine, level, bottom, started) = (
                 self.engine,
@@ -95,17 +108,19 @@ impl<'e> CompactionJob<'e> {
                 });
             }
             return Ok(report);
-        }
+        };
         if self.engine.background_threads > 1 {
-            self.execute_concurrent()
+            self.execute_concurrent(starts)
         } else {
-            self.execute_pieces(workspace)
+            self.execute_pieces(workspace, starts)
         }
     }
 
+    /// Builds and publishes the pieces that `starts` begin, one at a time.
     fn execute_pieces(
         mut self,
         workspace: &mut MergeWorkspace,
+        starts: Vec<Vec<u8>>,
     ) -> Result<CompactionReport, CompactionError> {
         #[cfg(feature = "diagnostics")]
         let job_started = std::time::Instant::now();
@@ -114,14 +129,10 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         let mut thread_busy_ns = 0u64;
         let mut report = self.begin_report();
-        let budget = self.piece_budget();
-        let l0_budget = budget.max(MIN_PIECE_BUDGET);
-        let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
         let mut sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
         let bottom: Vec<_> = std::mem::take(&mut self.inputs);
         #[cfg(feature = "diagnostics")]
         let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
-        let starts = concurrent::plan_cuts(&sources, &bottom, budget, l0_budget, max_metadata);
         let mut pieces_bottom: VecDeque<Vec<SharedRun>> =
             (0..=starts.len()).map(|_| Vec::new()).collect();
         for run in bottom {

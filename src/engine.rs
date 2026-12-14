@@ -718,6 +718,9 @@ struct Core {
     fail_piece: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     before_piece: Mutex<Option<PieceHook>>,
+    /// Runs as each piece of a single job's parallel build starts, with its index.
+    #[cfg(test)]
+    before_parallel_piece: Mutex<Option<PieceHook>>,
     /// Runs as each flush slice starts, with its index; the slice holds
     /// what it returns until it ends.
     #[cfg(test)]
@@ -927,6 +930,8 @@ impl Core {
             fail_piece: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             before_piece: Mutex::new(None),
+            #[cfg(test)]
+            before_parallel_piece: Mutex::new(None),
             #[cfg(test)]
             before_flush_slice: Mutex::new(None),
             #[cfg(test)]

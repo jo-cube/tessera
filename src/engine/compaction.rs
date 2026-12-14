@@ -492,7 +492,15 @@ impl<'e> CompactionJob<'e> {
         };
         let pieces = (0..plan.pieces()).map(|at| {
             let (spec, plan) = (Arc::clone(&spec), Arc::clone(&plan));
-            move || spec.build(&mut MergeWorkspace::new(), Some((&plan, at)))
+            #[cfg(test)]
+            let hook = self.engine.before_parallel_piece.lock().unwrap().clone();
+            move || {
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook(at);
+                }
+                spec.build(&mut MergeWorkspace::new(), Some((&plan, at)))
+            }
         });
         let priority = builders::Priority::Compaction;
         let parts = self.engine.builders.run_all(priority, plan.workers, pieces);

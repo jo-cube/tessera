@@ -1315,6 +1315,92 @@ fn level0_heavy_merge_above_small_bottom_run_respects_memory_limit() {
     }
 }
 
+/// Level-0 input inside one sub-budget bottom run's range leaves no cut, so
+/// the job is one piece, which builds in parallel parts on several builders.
+#[test]
+fn level0_inside_one_sub_budget_bottom_run_builds_on_several_builders() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 4 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // One ~100 KiB bottom run over the whole key range, below the 130 KiB
+    // budget, and ~1.4 MiB of level-0 keys between its keys.
+    let last_key = 6_000u16;
+    let mut builder = crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+    for key in (0..=last_key).step_by(16) {
+        builder
+            .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 256]))
+            .unwrap();
+    }
+    let bottom_run = builder.finish();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(vec![bottom_run]).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let kept_bottom = |key: u16| key % 32 == 16;
+    for key in (0..=last_key).filter(|&key| !kept_bottom(key)) {
+        engine.ks().put(&key.to_be_bytes(), &[2; 256]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(130 << 10, Ordering::Relaxed);
+
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_parallel_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 2 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, HANG_GUARD, |c| *c < 2)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out(),
+                "two builders must run at once; saw {count}"
+            );
+        }
+    }));
+
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    *engine.core.before_parallel_piece.lock().unwrap() = None;
+    assert_eq!(
+        *rendezvous.0.lock().unwrap(),
+        2,
+        "the job builds on two builders at once"
+    );
+    assert_eq!(report.stats.records_written, usize::from(last_key) + 1);
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+    }
+    for key in (0..=last_key).step_by(7) {
+        let expected = if kept_bottom(key) { [1; 256] } else { [2; 256] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
 /// Pieces 0 and 1 build at once and wait for orders: one panics while the
 /// other still builds. With no pool thread free, the coordinator runs a piece
 /// itself and sees no result until that piece ends, so the panicking piece is

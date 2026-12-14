@@ -91,7 +91,10 @@ impl Queue {
 }
 
 impl CompactionJob<'_> {
-    pub(super) fn execute_concurrent(mut self) -> Result<CompactionReport, CompactionError> {
+    pub(super) fn execute_concurrent(
+        mut self,
+        starts: Vec<Vec<u8>>,
+    ) -> Result<CompactionReport, CompactionError> {
         #[cfg(feature = "diagnostics")]
         let job_started = std::time::Instant::now();
         let mut report = self.begin_report();
@@ -99,7 +102,6 @@ impl CompactionJob<'_> {
             .iter()
             .map(|r| r.run.stored_len())
             .sum();
-        let bottom_budget = self.piece_budget();
         // Each piece's allowance has the same floor as its input group, so
         // that one group always fits. Tests can force smaller input groups
         // without reducing the allowance to a few bytes.
@@ -115,9 +117,6 @@ impl CompactionJob<'_> {
         let forced_capacity = output_budget.saturating_mul(self.engine.background_threads);
         let sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
         let bottom: Vec<_> = std::mem::take(&mut self.inputs);
-        let l0_budget = bottom_budget.max(MIN_PIECE_BUDGET);
-        let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
-        let starts = plan_cuts(&sources, &bottom, bottom_budget, l0_budget, max_metadata);
         #[cfg(test)]
         self.trace_cuts
             .lock()
