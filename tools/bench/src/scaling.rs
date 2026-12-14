@@ -318,14 +318,112 @@ fn fixed_writer_records(case: &str) -> Option<usize> {
     fallback
 }
 
+/// Key assignment for `disjoint` writer scaling runs, keeping every writer's
+/// keys strictly distinct without wrapping past `n`.
+#[derive(Clone, Copy)]
+enum DisjointLayout {
+    /// Interleaved stride: writer `tid` writes `tid + step * threads`.
+    Stride,
+    /// Contiguous shard per writer: `[tid * chunk .. (tid + 1) * chunk)`.
+    Shards,
+    /// Interleaved strides starting out of phase across writers.
+    Stagger,
+    /// Hot forward append across writers with 1% early-range backfill on writer 0.
+    Backfill,
+}
+
+impl DisjointLayout {
+    fn from_env() -> Self {
+        match std::env::var("TESSERA_BENCH_DISJOINT_LAYOUT")
+            .unwrap_or_else(|_| "stride".to_string())
+            .trim()
+        {
+            "stride" | "" => Self::Stride,
+            "shards" => Self::Shards,
+            "stagger" => Self::Stagger,
+            "backfill" => Self::Backfill,
+            other => {
+                panic!("TESSERA_BENCH_DISJOINT_LAYOUT=stride|shards|stagger|backfill, not {other}")
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stride => "stride",
+            Self::Shards => "shards",
+            Self::Stagger => "stagger",
+            Self::Backfill => "backfill",
+        }
+    }
+
+    fn own_cap(self, tid: usize, threads: usize, n: usize, batch_size: usize) -> usize {
+        match self {
+            Self::Stride | Self::Stagger => {
+                let slots = n.saturating_sub(tid).div_ceil(threads);
+                (slots / batch_size) * batch_size
+            }
+            Self::Shards => (n / threads / batch_size) * batch_size,
+            Self::Backfill => {
+                let early = n / 10;
+                let main_n = n - early;
+                if tid == 0 {
+                    let early_batches = early / batch_size;
+                    let main_batches = main_n.div_ceil(threads) / batch_size;
+                    let from_early = early_batches.saturating_mul(100).saturating_add(99);
+                    let from_main = main_batches.saturating_add(main_batches / 99);
+                    from_early.min(from_main) * batch_size
+                } else {
+                    let slots = main_n.saturating_sub(tid).div_ceil(threads);
+                    (slots / batch_size) * batch_size
+                }
+            }
+        }
+    }
+
+    fn index(self, tid: usize, threads: usize, n: usize, batch_size: usize, step: usize) -> usize {
+        match self {
+            Self::Stride => tid + step * threads,
+            Self::Shards => {
+                let chunk = (n / threads / batch_size) * batch_size;
+                tid * chunk + step
+            }
+            Self::Stagger => {
+                let slots = n.saturating_sub(tid).div_ceil(threads);
+                let shift = (tid * (slots / 4)) / threads.max(1);
+                let slot = (step + shift) % slots;
+                tid + slot * threads
+            }
+            Self::Backfill => {
+                let early = n / 10;
+                if tid == 0 {
+                    let b = step / batch_size;
+                    let off = step % batch_size;
+                    if b % 100 == 99 {
+                        (b / 100) * batch_size + off
+                    } else {
+                        let main_step = (b - b / 100) * batch_size + off;
+                        early + main_step * threads
+                    }
+                } else {
+                    early + tid + step * threads
+                }
+            }
+        }
+    }
+}
+
 /// Writer scaling across 1, 2, 4, 8 writer threads, batch sizes {1, 16, 256},
 /// and disjoint vs overlapping key sets, each on a fresh store with oracle gate.
 /// Batch 1 adds 32 writers to measure more writers than cores.
 /// Set `TESSERA_BENCH_WRITER_RECORDS` to stop at an exact record count instead
-/// of the fixed time window so drained rates compare equal volume.
+/// of the fixed time window so drained rates compare equal volume, and
+/// `TESSERA_BENCH_DISJOINT_LAYOUT` (`stride`, `shards`, `stagger`, `backfill`)
+/// to select the disjoint key layout.
 pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
     let n = data.recs.len();
     let pool = 4_096usize.min(n);
+    let disjoint_layout = DisjointLayout::from_env();
     for key_mode in ["disjoint", "overlap"] {
         for batch_size in [1usize, 16, 256] {
             let thread_counts: &[usize] = if batch_size == 1 {
@@ -345,10 +443,7 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 let stop = AtomicBool::new(false);
                 let go = AtomicBool::new(false);
                 let fixed_records = fixed_writer_records(&case);
-                let own_cap = |tid: usize| -> usize {
-                    let slots = n.saturating_sub(tid).div_ceil(threads);
-                    (slots / batch_size) * batch_size
-                };
+                let own_cap = |tid: usize| disjoint_layout.own_cap(tid, threads, n, batch_size);
                 let max_cap = if key_mode == "disjoint" {
                     (0..threads).map(own_cap).sum()
                 } else {
@@ -391,7 +486,8 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                                 }
                                 for _ in 0..batch_size {
                                     if key_mode == "disjoint" {
-                                        let idx = tid + step * threads;
+                                        let idx = disjoint_layout
+                                            .index(tid, threads, n, batch_size, step);
                                         debug_assert!(idx < n);
                                         b.push(data.recs[idx].key(), Some(data.value(idx)));
                                     } else {
@@ -443,6 +539,7 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 out.emit(&case, "batch", batch_size);
                 out.emit(&case, "written_records", total_records);
                 if key_mode == "disjoint" {
+                    out.emit(&case, "disjoint_layout", disjoint_layout.name());
                     out.emit(&case, "distinct_keys", total_records);
                 }
                 out.emit(
@@ -512,7 +609,8 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                         let checked = steps.min(500);
                         let stride = (steps / checked.max(1)).max(1);
                         for j in 0..checked {
-                            let idx = tid + (j * stride) * threads;
+                            let idx =
+                                disjoint_layout.index(tid, threads, n, batch_size, j * stride);
                             bad += store
                                 .get(data.recs[idx].key(), &mut r, |v| v != Some(data.value(idx)))
                                 as usize;
