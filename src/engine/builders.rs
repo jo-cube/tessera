@@ -5,8 +5,9 @@
 //! A job's coordinator submits its tasks as a [`Batch`], collects the
 //! results and publishes them. Whenever the idle pool threads cannot take
 //! every queued ticket, because the pool is busy, stopped or never started,
-//! the coordinator runs its own unstarted tasks, so a job never waits for a
-//! task nobody can start.
+//! a coordinator collecting with [`Batch::next`] runs its own unstarted
+//! tasks, so a job never waits for a task nobody can start; one collecting
+//! with [`Batch::next_finished`] does so only while none of its tasks runs.
 //! Tasks own what they read: safe Rust lends nothing to a long-lived thread.
 
 use std::collections::VecDeque;
