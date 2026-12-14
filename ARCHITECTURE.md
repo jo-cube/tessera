@@ -149,7 +149,11 @@ large write ─▶ private runs ────────────────
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
   built concurrently on the builder pool by up to `background_threads` within a
-  shared output allowance. Admission gives priority to flushes, then
+  shared output allowance. Concurrent piece planning weights each indivisible
+  bottom run by its stored bytes plus overlapping level-0 block bytes and cuts
+  level-0 ranges outside bottom runs into balanced ~1-run pieces at index fence
+  keys, so both bottom-heavy and level-0-heavy merges keep builders busy without
+  creating short trailing runs. Admission gives priority to flushes, then
   reclaiming pieces, ordinary pieces and training, oldest first within
   each class. A piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of

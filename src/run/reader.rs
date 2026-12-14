@@ -850,6 +850,36 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// Visits each visible block's index fence key (clipped to this run's
+    /// view) and compressed frame bytes without allocating per block.
+    pub(crate) fn visit_block_weights(&self, mut visit: impl FnMut(&[u8], usize)) {
+        let Some(range) = self.key_range() else {
+            return;
+        };
+        let view = self.view();
+        let mut key = IndexKey::new();
+        let mut scratch = Vec::new();
+        let mut prev_le_max = true;
+        for block in 0..view.block_count() {
+            view.append_index_key(block, &mut key).expect(VALIDATED);
+            let cur_le_max = key.cmp(range.max).is_le();
+            if prev_le_max && key.cmp(range.min).is_ge() {
+                let bytes = view.block_bytes(block);
+                if cur_le_max {
+                    scratch.clear();
+                    key.extend_into(&mut scratch);
+                    visit(&scratch, bytes);
+                } else {
+                    visit(range.max, bytes);
+                }
+            }
+            if !cur_le_max {
+                break;
+            }
+            prev_le_max = true;
+        }
+    }
+
     /// The ledger that owns this run backing.
     pub(crate) fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
         self.backing

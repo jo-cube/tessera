@@ -52,7 +52,17 @@ impl<'e> CompactionJob<'e> {
             .iter()
             .map(|r| r.run.stored_len())
             .sum();
-        if self.source_count == 0 || !self.zero_seq || bottom_bytes <= self.piece_budget() {
+        let budget = self.piece_budget();
+        let concurrent = self.engine.background_threads > 1;
+        let piecewise = if concurrent {
+            let l0_budget = budget.max(MIN_PIECE_BUDGET);
+            bottom_bytes > budget
+                || (bottom_bytes > 0
+                    && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2))
+        } else {
+            bottom_bytes > budget
+        };
+        if self.source_count == 0 || !self.zero_seq || !piecewise {
             #[cfg(feature = "diagnostics")]
             let (engine, level, bottom, started) = (
                 self.engine,
@@ -92,7 +102,7 @@ impl<'e> CompactionJob<'e> {
             }
             return Ok(report);
         }
-        if self.engine.background_threads > 1 {
+        if concurrent {
             self.execute_concurrent()
         } else {
             self.execute_pieces(workspace)

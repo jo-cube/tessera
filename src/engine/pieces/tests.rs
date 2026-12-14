@@ -1148,6 +1148,173 @@ fn concurrent_piece_reservations_stay_within_the_memory_limit() {
     }
 }
 
+#[test]
+fn large_level0_ranges_around_sub_budget_bottom_runs_build_concurrently() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 4 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Two bottom runs (~110 KiB and ~34 KiB) whose sum exceeds the 130 KiB
+    // budget while the first alone sits below it, surrounded by level-0 keys
+    // below, between, and above them.
+    let bottom_ranges: [(u16, u16); 2] = [(1_000, 1_400), (2_000, 2_120)];
+    let runs: Vec<_> = bottom_ranges
+        .iter()
+        .map(|&(lo, hi)| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in lo..hi {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 256]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let total_keys = 4_200u16;
+    for key in 0..total_keys {
+        let in_bottom = bottom_ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&key));
+        if !in_bottom || key % 2 == 0 {
+            engine.ks().put(&key.to_be_bytes(), &[2; 256]).unwrap();
+        }
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(130 << 10, Ordering::Relaxed);
+
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 4 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, HANG_GUARD, |c| *c < 4)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out() && *count >= 4,
+                "all 4 builders must run concurrently; saw {count}"
+            );
+        }
+    }));
+
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    assert!(
+        engine.core.resources.peak_active.load(Ordering::Relaxed) >= 4,
+        "peak active pieces must reach 4"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+    }
+    for key in (0..total_keys).step_by(7) {
+        let in_bottom = bottom_ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&key));
+        let expected = if in_bottom && key % 2 == 1 {
+            [1; 256]
+        } else {
+            [2; 256]
+        };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
+#[test]
+fn level0_heavy_merge_above_small_bottom_run_respects_memory_limit() {
+    let limit = 4 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let mut builder = crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+    for key in 0..100u16 {
+        builder
+            .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 512]))
+            .unwrap();
+    }
+    let bottom_run = builder.finish();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(vec![bottom_run]).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let total_keys = 2_100u16;
+    for key in 90..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 512]).unwrap();
+    }
+    engine.flush().unwrap();
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    let peak_reserved = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert!(
+        peak_reserved > 0,
+        "concurrent pieces must record reservations"
+    );
+    assert!(
+        peak_reserved <= limit,
+        "peak reserved {peak_reserved} exceeded memory_limit {limit}"
+    );
+    assert!(
+        peak_reserved < 512 << 10,
+        "expected 1 MiB level-0 tail to split into small budgeted pieces, got peak reserved {peak_reserved}"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    for key in (0..total_keys).step_by(19) {
+        let expected = if key < 90 { [1; 512] } else { [3; 512] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
 /// Pieces 0 and 1 build at once and wait for orders: one panics while the
 /// other still builds. With no pool thread free, the coordinator runs a piece
 /// itself and sees no result until that piece ends, so the panicking piece is

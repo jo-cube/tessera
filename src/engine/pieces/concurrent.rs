@@ -114,92 +114,90 @@ impl CompactionJob<'_> {
         #[cfg(test)]
         let forced_capacity = output_budget.saturating_mul(self.engine.background_threads);
         let sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
-        let mut bottom: VecDeque<_> = std::mem::take(&mut self.inputs).into();
-        let mut groups: Vec<Vec<SharedRun>> = Vec::new();
-        while !bottom.is_empty() {
-            let mut bytes = 0usize;
-            let mut group = Vec::new();
-            while let Some(next) = bottom.front() {
-                if !group.is_empty() && bytes >= bottom_budget {
-                    break;
-                }
-                bytes = bytes.saturating_add(next.run.stored_len());
-                group.push(bottom.pop_front().unwrap());
-            }
-            groups.push(group);
-        }
-        let starts: Vec<_> = groups
-            .iter()
-            .skip(1)
-            .map(|g| g[0].run.key_range().unwrap().min.to_vec())
-            .collect();
+        let bottom: Vec<_> = std::mem::take(&mut self.inputs);
+        let l0_budget = bottom_budget.max(MIN_PIECE_BUDGET);
+        let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
+        let starts = plan_cuts(&sources, &bottom, bottom_budget, l0_budget, max_metadata);
         #[cfg(test)]
         self.trace_cuts
             .lock()
             .unwrap()
             .extend(starts.iter().cloned());
-        let mut tasks: Vec<_> = groups
-            .into_iter()
-            .enumerate()
-            .map(|(index, inputs)| Piece {
+        let mut tasks: Vec<_> = (0..=starts.len())
+            .map(|index| Piece {
                 index,
-                inputs,
+                inputs: Vec::new(),
                 request: 0,
                 need: 0,
                 #[cfg(feature = "diagnostics")]
                 waited: false,
             })
             .collect();
+        for run in bottom {
+            let range = run.run.key_range().expect(NOT_EMPTY);
+            let idx = starts.partition_point(|s| s.as_slice() <= range.min);
+            debug_assert!(idx == 0 || starts[idx - 1].as_slice() <= range.min);
+            debug_assert!(idx == starts.len() || range.max < starts[idx].as_slice());
+            tasks[idx].inputs.push(run);
+        }
         if self.dropped() {
             return Ok(report);
         }
-        let mut split = Vec::with_capacity(sources.len());
-        let workspace_charge = self.read_charge(&sources);
-        let mut workspace = crate::run::ReadWorkspace::new();
-        for source in sources {
-            let mut aliases = Vec::new();
-            for piece in &mut tasks {
-                let lo = piece.index.checked_sub(1).map(|i| starts[i].as_slice());
-                let hi = starts.get(piece.index).map(Vec::as_slice);
-                if let Some(run) = source
-                    .run
-                    .bounded(lo, hi, &mut workspace)
-                    .map_err(ReadError::from)?
-                {
-                    let alias = view_of(&source, run);
-                    aliases.push(alias.clone());
-                    piece.inputs.push(alias);
+        if starts.is_empty() {
+            tasks[0].inputs.extend(sources);
+        } else {
+            let mut split = Vec::with_capacity(sources.len());
+            let workspace_charge = self.read_charge(&sources);
+            let mut workspace = crate::run::ReadWorkspace::new();
+            for source in sources {
+                let mut aliases = Vec::new();
+                for piece in &mut tasks {
+                    let lo = piece.index.checked_sub(1).map(|i| starts[i].as_slice());
+                    let hi = starts.get(piece.index).map(Vec::as_slice);
+                    if let Some(run) = source
+                        .run
+                        .bounded(lo, hi, &mut workspace)
+                        .map_err(ReadError::from)?
+                    {
+                        let alias = view_of(&source, run);
+                        aliases.push(alias.clone());
+                        piece.inputs.push(alias);
+                    }
                 }
+                split.push((source, aliases));
             }
-            split.push((source, aliases));
+            // Metadata-only publication partitions each source exactly once, so
+            // every piece owns its own directory entries and can finish in any order.
+            {
+                let mut state = self.engine.write_shared();
+                let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
+                    return Ok(report);
+                };
+                space
+                    .levels
+                    .split_sources(&split)
+                    .map_err(|_| CompactionError::Stale)?;
+                space
+                    .runs
+                    .remove_named(&split.iter().map(|(old, _)| old.clone()).collect::<Vec<_>>());
+                space
+                    .runs
+                    .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
+                state.published(
+                    [self.keyspace],
+                    &self.engine.gates.level0_flushes,
+                    &self.engine.gates.dir_version,
+                );
+            }
+            drop(split);
+            drop(workspace);
+            drop(workspace_charge);
+            tasks.retain(|piece| !piece.inputs.is_empty());
+            for (index, piece) in tasks.iter_mut().enumerate() {
+                piece.index = index;
+            }
         }
-        // Metadata-only publication partitions each source exactly once, so
-        // every piece owns its own directory entries and can finish in any order.
-        {
-            let mut state = self.engine.write_shared();
-            let Some(space) = state.keyspaces.get_mut(&self.keyspace) else {
-                return Ok(report);
-            };
-            space
-                .levels
-                .split_sources(&split)
-                .map_err(|_| CompactionError::Stale)?;
-            space
-                .runs
-                .remove_named(&split.iter().map(|(old, _)| old.clone()).collect::<Vec<_>>());
-            space
-                .runs
-                .extend(split.iter().flat_map(|(_, views)| views.iter().cloned()));
-            state.published(
-                [self.keyspace],
-                &self.engine.gates.level0_flushes,
-                &self.engine.gates.dir_version,
-            );
-        }
-        drop(split);
         drop(starts);
-        drop(workspace);
-        drop(workspace_charge);
         for piece in &mut tasks {
             let (estimate, blocks) = piece.inputs.iter().fold((0usize, 0usize), |sum, r| {
                 let (bytes, blocks) = r.run.range_estimate();
@@ -456,4 +454,221 @@ impl CompactionJob<'_> {
             }
         }
     }
+}
+
+/// One atomic unit along the sorted key range of a concurrent bottom merge:
+/// either an indivisible bottom run (weighted by itself plus its overlapping
+/// level-0 blocks) or a bucketed level-0 sample key strictly outside every
+/// bottom run.
+enum PlanItem {
+    Bottom {
+        index: usize,
+        weight: usize,
+    },
+    L0 {
+        key: std::ops::Range<usize>,
+        weight: usize,
+    },
+}
+
+impl PlanItem {
+    fn weight(&self) -> usize {
+        match *self {
+            Self::Bottom { weight, .. } | Self::L0 { weight, .. } => weight,
+        }
+    }
+}
+
+/// Plans strictly ascending piece boundary keys across both `bottom` runs and
+/// level-0 `sources`. No cut falls inside any bottom run's `[min, max]`, so
+/// every bottom run belongs wholly to one piece, while level-0 ranges below,
+/// between, or above bottom runs are split into balanced pieces near
+/// `l0_budget`.
+fn plan_cuts(
+    sources: &[SharedRun],
+    bottom: &[SharedRun],
+    bottom_budget: usize,
+    l0_budget: usize,
+    max_metadata: usize,
+) -> Vec<Vec<u8>> {
+    let bottom_ranges: Vec<_> = bottom
+        .iter()
+        .map(|r| r.run.key_range().expect(NOT_EMPTY))
+        .collect();
+    let mut bottom_weights: Vec<usize> = bottom.iter().map(|r| r.run.stored_len()).collect();
+
+    let step = (l0_budget / 64).max(1);
+    let entry_size = std::mem::size_of::<(usize, std::ops::Range<usize>, usize)>();
+    let mut key_buf = Vec::new();
+    let mut outside: Vec<(usize, std::ops::Range<usize>, usize)> = Vec::new();
+    let mut meta_bytes = 0usize;
+    let mut pending_key = Vec::new();
+
+    for source in sources {
+        let mut pending_gap: Option<usize> = None;
+        let mut pending_bytes = 0usize;
+
+        let flush = |pending_gap: &mut Option<usize>,
+                     pending_key: &Vec<u8>,
+                     pending_bytes: &mut usize,
+                     key_buf: &mut Vec<u8>,
+                     outside: &mut Vec<(usize, std::ops::Range<usize>, usize)>,
+                     meta_bytes: &mut usize| {
+            let Some(gap) = pending_gap.take() else {
+                return;
+            };
+            let bytes = std::mem::take(pending_bytes);
+            if bytes == 0 {
+                return;
+            }
+            let add = pending_key.len().saturating_add(entry_size);
+            if meta_bytes.saturating_add(add) <= max_metadata {
+                let start = key_buf.len();
+                key_buf.extend_from_slice(pending_key);
+                outside.push((gap, start..key_buf.len(), bytes));
+                *meta_bytes = meta_bytes.saturating_add(add);
+            } else if let Some(last) = outside.last_mut().filter(|e| e.0 == gap) {
+                last.2 = last.2.saturating_add(bytes);
+            }
+        };
+
+        source.run.visit_block_weights(|key, weight| {
+            let pos = bottom_ranges.partition_point(|r| r.max < key);
+            if pos < bottom_ranges.len() && bottom_ranges[pos].min <= key {
+                flush(
+                    &mut pending_gap,
+                    &pending_key,
+                    &mut pending_bytes,
+                    &mut key_buf,
+                    &mut outside,
+                    &mut meta_bytes,
+                );
+                bottom_weights[pos] = bottom_weights[pos].saturating_add(weight);
+            } else {
+                if pending_gap != Some(pos) {
+                    flush(
+                        &mut pending_gap,
+                        &pending_key,
+                        &mut pending_bytes,
+                        &mut key_buf,
+                        &mut outside,
+                        &mut meta_bytes,
+                    );
+                    pending_gap = Some(pos);
+                }
+                pending_key.clear();
+                pending_key.extend_from_slice(key);
+                pending_bytes = pending_bytes.saturating_add(weight);
+                if pending_bytes >= step {
+                    flush(
+                        &mut pending_gap,
+                        &pending_key,
+                        &mut pending_bytes,
+                        &mut key_buf,
+                        &mut outside,
+                        &mut meta_bytes,
+                    );
+                }
+            }
+        });
+        flush(
+            &mut pending_gap,
+            &pending_key,
+            &mut pending_bytes,
+            &mut key_buf,
+            &mut outside,
+            &mut meta_bytes,
+        );
+    }
+
+    outside.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| key_buf[a.1.clone()].cmp(&key_buf[b.1.clone()]))
+    });
+
+    let mut items = Vec::with_capacity(bottom.len() + outside.len());
+    let mut out_idx = 0usize;
+    let mut push_gap = |gap: usize, items: &mut Vec<PlanItem>| {
+        while out_idx < outside.len() && outside[out_idx].0 == gap {
+            let range = outside[out_idx].1.clone();
+            let mut weight = outside[out_idx].2;
+            out_idx += 1;
+            while out_idx < outside.len()
+                && outside[out_idx].0 == gap
+                && key_buf[outside[out_idx].1.clone()] == key_buf[range.clone()]
+            {
+                weight = weight.saturating_add(outside[out_idx].2);
+                out_idx += 1;
+            }
+            items.push(PlanItem::L0 { key: range, weight });
+        }
+    };
+    for (index, weight) in bottom_weights.into_iter().enumerate() {
+        push_gap(index, &mut items);
+        items.push(PlanItem::Bottom { index, weight });
+    }
+    push_gap(bottom.len(), &mut items);
+
+    let total: usize = items
+        .iter()
+        .map(PlanItem::weight)
+        .fold(0usize, usize::saturating_add);
+    let mut starts: Vec<Vec<u8>> = Vec::new();
+    let mut cur_weight = 0usize;
+    let mut cur_has_bottom = false;
+    let mut cur_has_l0 = false;
+    let mut seen = 0usize;
+
+    for item in &items {
+        let weight = item.weight();
+        let rem = total.saturating_sub(seen);
+        if cur_weight > 0 {
+            let cut = match item {
+                PlanItem::Bottom { .. } => {
+                    cur_weight >= bottom_budget
+                        || (cur_weight >= bottom_budget / 2
+                            && cur_weight.saturating_add(weight) > bottom_budget
+                            && rem >= bottom_budget / 2)
+                }
+                PlanItem::L0 { .. } => {
+                    if cur_has_bottom && !cur_has_l0 && cur_weight >= bottom_budget {
+                        rem >= l0_budget
+                    } else {
+                        let span = cur_weight.saturating_add(rem);
+                        let min_split = l0_budget.saturating_add(l0_budget / 2);
+                        if span >= min_split {
+                            let pieces_left = span.div_ceil(l0_budget).max(2);
+                            let target = span / pieces_left;
+                            cur_weight >= target && rem >= l0_budget / 2
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+            if cut {
+                let key = match item {
+                    PlanItem::Bottom { index, .. } => bottom_ranges[*index].min.to_vec(),
+                    PlanItem::L0 { key, .. } => key_buf[key.clone()].to_vec(),
+                };
+                if starts
+                    .last()
+                    .is_none_or(|prev| prev.as_slice() < key.as_slice())
+                {
+                    starts.push(key);
+                    cur_weight = 0;
+                    cur_has_bottom = false;
+                    cur_has_l0 = false;
+                }
+            }
+        }
+        cur_weight = cur_weight.saturating_add(weight);
+        match item {
+            PlanItem::Bottom { .. } => cur_has_bottom = true,
+            PlanItem::L0 { .. } => cur_has_l0 = true,
+        }
+        seen = seen.saturating_add(weight);
+    }
+
+    starts
 }
