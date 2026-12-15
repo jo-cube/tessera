@@ -589,6 +589,100 @@ mod write_each {
         }
     }
 
+    /// A slice that queues behind another writer of its partition applies its
+    /// puts and deletes to each of its keyspaces in input order, or, if one
+    /// of them is dropped while it waits, not at all.
+    #[test]
+    fn a_queued_slice_of_mixed_operations_applies_whole_or_is_reported_unapplied() {
+        const KEYS: usize = MAX_SLICED_OPS.div_ceil(4);
+        for drop_one in [false, true] {
+            let engine = engine();
+            let kept = engine.keyspace("kept").unwrap();
+            let other = engine.keyspace("other").unwrap();
+            let spaces = [&kept, &other];
+            let mut model = BTreeMap::new();
+            for i in 0..KEYS {
+                for (s, ks) in spaces.iter().enumerate() {
+                    ks.put(&key(i), b"old").unwrap();
+                    model.insert((s, key(i)), b"old".to_vec());
+                }
+            }
+            // Each key is changed twice in both keyspaces.
+            let ops: Vec<_> = (0..MAX_SLICED_OPS)
+                .map(|i| {
+                    let value = (i % 3 != 2).then(|| format!("new/{i}").into_bytes());
+                    (i % 2, key(i / 4), value)
+                })
+                .collect();
+            let mut batch = WriteBatch::new();
+            for (s, key, value) in &ops {
+                match value {
+                    Some(value) => batch.put(spaces[*s], key, value),
+                    None => batch.delete(spaces[*s], key),
+                }
+            }
+
+            // Another writer holds the partition of the first key.
+            let held = engine.core.partition_of(&key(0));
+            let blocker = (KEYS..)
+                .map(key)
+                .find(|key| engine.core.partition_of(key) == held)
+                .unwrap();
+            let (entered, release) = pause_at_apply(&engine, 1);
+            let (queued_tx, queued) = mpsc::channel();
+            *engine.core.after_queue_enqueue.lock().unwrap() = Some(Arc::new(move || {
+                queued_tx.send(()).unwrap();
+            }));
+            let _other = engine.core.each_caller();
+            let result = thread::scope(|scope| {
+                let holder = scope.spawn(|| kept.put(&blocker, b"blocker"));
+                entered.recv_timeout(HANG_GUARD).unwrap();
+                let writer = scope.spawn(|| engine.write_each(&batch));
+                queued.recv_timeout(HANG_GUARD).unwrap();
+                if drop_one {
+                    assert!(engine.drop_keyspace("other").unwrap());
+                }
+                release.send(()).unwrap();
+                holder.join().unwrap().unwrap();
+                writer.join().unwrap()
+            });
+            let grouped = engine.core.resources.grouped_writes.load(Ordering::SeqCst);
+            assert_eq!(grouped, 2, "the holder applied the queued slice");
+
+            let unapplied = match &result {
+                Ok(()) => Vec::new(),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
+                    unapplied(error)
+                }
+            };
+            assert_eq!(result.is_err(), drop_one);
+            for (i, (s, key, value)) in ops.iter().enumerate() {
+                if engine.core.partition_of(key) == held {
+                    assert_eq!(unapplied.contains(&i), drop_one, "position {i}");
+                }
+                if !unapplied.contains(&i) {
+                    match value {
+                        Some(value) => model.insert((*s, *key), value.clone()),
+                        None => model.remove(&(*s, *key)),
+                    };
+                }
+            }
+            // Positions of the dropped keyspace cannot be read back, but
+            // they share their slice's fate with the kept keyspace's.
+            for i in (0..MAX_SLICED_OPS - 1).step_by(2) {
+                assert_eq!(unapplied.contains(&i), unapplied.contains(&(i + 1)), "{i}");
+            }
+            assert_eq!(kept.get(&blocker).unwrap().unwrap(), b"blocker");
+            for (s, ks) in spaces.iter().enumerate().take(if drop_one { 1 } else { 2 }) {
+                for i in 0..KEYS {
+                    let expected = model.get(&(s, key(i))).cloned();
+                    assert_eq!(ks.get(&key(i)).unwrap(), expected, "keyspace {s}, key {i}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_memory_refusal_mid_call_stops_it_with_the_exact_unapplied_positions() {
         let engine = Engine::in_memory(Options {
