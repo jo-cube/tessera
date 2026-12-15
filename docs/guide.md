@@ -188,9 +188,11 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   key apply in batch order; other writes may apply between parts; reads,
   snapshots and checkpoints taken during the call may hold any parts applied
   so far, a later operation without an earlier one. After success every
-  operation is applied. A failed key, value, record or keyspace check
-  applies nothing; otherwise the call stops at the first part that fails,
-  and `Error::unapplied_indices` lists the positions it did not apply.
+  operation is applied. The call first checks every key, value, record and
+  keyspace and applies nothing if a check fails; after that it stops at the
+  first part that fails, for example because a keyspace was dropped
+  meanwhile, and `Error::unapplied_indices` lists the positions it did not
+  apply.
 - **Latest-state reads:** `Keyspace::get` copies the latest value. `Engine::reader`
   returns a `Reader` whose `get` and `multi_get` each see the state of their
   moment (`multi_get` is consistent across its keys; separate calls may see
@@ -380,9 +382,10 @@ compaction and report its error if that fails.
 in its runs, including retained versions and tombstones, excluding
 memtables); memtable bytes are shared and not split per keyspace.
 A write group admitted together can land up to one group (at most 1 MiB of
-payload) past the writer ceiling `W`. Checked-out reader buffers, queued
-write-queue copies (up to 1 MiB per waiting writer),
-allocator overhead and native Zstandard contexts sit outside the budget.
+payload) past the writer ceiling `W`. Checked-out reader buffers, copies of
+batches being queued or combined (up to 1 MiB of payload per writer), one
+small batch buffer kept per writing thread, allocator overhead and native
+Zstandard contexts sit outside the budget.
 See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
 capacity and ownership. Readers only charge retained capacity; they never wait
 on the budget. On Linux with glibc,
@@ -488,7 +491,8 @@ and snapshot gets. Multi-gets bypass it.
   joins both workers, then the pool, and releases `LOCK` without writing to
   disk. Closing wakes waiting writers with `Stopped` without waiting for
   background progress; a refused write takes no sequence number and leaves no
-  partial batch. Writes already applying finish. After `close`, writes,
+  partial batch, except that a `write_each` call keeps the parts it applied
+  before the refusal. Writes already applying finish. After `close`, writes,
   latest-state reads (including every step of a scan), keyspace changes and
   checkpoints fail with `Stopped`.
   `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
@@ -547,8 +551,9 @@ unsupported, and CRC-32 detects accidental corruption rather than tampering.
 ### Errors
 
 Match on `Error::kind()`. `Display` gives details, `Error::path()` returns the
-failing path (if any), `source()` returns the underlying `io::Error`, and
-`From<Error> for io::Error` maps kinds for `?` ergonomics.
+failing path (if any), `Error::unapplied_indices()` lists the batch positions
+a failed `write_each` did not apply, `source()` returns the underlying
+`io::Error`, and `From<Error> for io::Error` maps kinds for `?` ergonomics.
 
 | Kind | Cause | Typical response |
 | --- | --- | --- |
@@ -569,7 +574,8 @@ synchronous work where needed and `Engine::close` returns `ErrorKind::Background
 If a writer waiting at the level-0 stop or at `memory_limit` then compacts
 itself and that fails, the write returns the compaction's error: `Corruption` for damaged or
 conflicting inputs, `MemoryLimit` for a range over the compaction's output
-allowance. The write used no sequence number.
+allowance. The refused write, or the refused part of a `write_each` call,
+used no sequence number.
 
 ### Limits
 

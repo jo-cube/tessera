@@ -472,17 +472,19 @@ only ledger totals,
 without catalog or pool locks or a retired-memtable scan. Writes between
 credit refills make no shared ledger write.
 
-A writer is admitted in one loop (`admit_at`): under its partition lock it
-checks the level-0 stop, the partition's pacing debt and memory, in that
-order. Any wait releases the lock, and all three are checked again once it
-is retaken; single-partition write groups and multi-partition batches share
-it. The stop is a hold with no grant, and it and the credit hold share one
-wait: request a compaction pass, and another whenever one ends with the hold
-in place; after a failed pass or a stopped worker the writer compacts
-itself. Memory has one wait too: a writer over its ceiling asks for relief
-and waits; the compaction worker relieves before its next step, freeing
-memory or deciding that nothing more can be freed, and one relief answers
-every writer waiting when it starts (see
+A writer to one partition, alone or leading a group, is admitted in one loop
+(`admit_at`): under its partition lock it checks the level-0 stop, the
+partition's pacing debt and memory, in that order. Any wait releases the
+lock, and all three are checked again once it is retaken. Multi-partition
+batches make the same checks in the same order over all their partitions
+(`apply_wide`); a combined group that would have to wait splits, so that each
+caller waits alone. The stop is a hold with no grant, and it and the credit
+hold share one wait: request a compaction pass, and another whenever one ends
+with the hold in place; after a failed pass or a stopped worker the writer
+compacts itself. Memory has one wait too: a writer over its ceiling asks for
+relief and waits; the compaction worker relieves before its next step,
+freeing memory or deciding that nothing more can be freed, and one relief
+answers every writer waiting when it starts (see
 [Memory and admission](docs/guide.md#memory-and-admission)). Relief
 compacts first while level 0 is at its stop and finishes the worker's own
 training attempt before waiting for builds in flight. If another rotation
@@ -496,7 +498,7 @@ Admission waits for level 0, pacing and memory use the
 ledger. Returned or shrunk charges, publications, compaction steps, relief
 answers and pass ends wake its waiters. Writers also wait directly on the
 cohort queue for room or release, on ingest gates and on replies from the
-partition write queue.
+partition write queue or the multi-partition batch queue.
 
 ## Checkpoints
 
@@ -673,8 +675,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   operations check openness without bouncing one line. Point operations
   resolve routing before taking a stripe, so a custom `PartitionKey` rule
   cannot block close while holding one. Before draining those
-  stripes exclusively, `Engine::close` sets the core's closing latch, closes
-  every write queue and notifies the ledger, ingest gate and cohort waits.
+  stripes exclusively, `Engine::close` sets the core's closing latch, stops
+  the multi-partition batch queue and every partition write queue, and
+  notifies the ledger, ingest gate and cohort waits.
   Admission and writer waits check that one latch, including ingestion's wait
   for earlier cohorts to release. Each notification pairs with the wait's
   mutex or registered ledger predicate so a writer cannot miss shutdown while
