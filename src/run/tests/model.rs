@@ -22,7 +22,7 @@ fn dictionary() -> Arc<SharedDictionary> {
     super::dictionary::trained(5, Arc::default())
 }
 
-const RULES: [PrefixFilter; 5] = [
+const RULES: [PrefixFilter; 8] = [
     PrefixFilter::None,
     PrefixFilter::Prefix(1),
     PrefixFilter::Prefix(3),
@@ -33,6 +33,18 @@ const RULES: [PrefixFilter; 5] = [
     PrefixFilter::Segments {
         delim: b'/',
         count: 2,
+    },
+    PrefixFilter::SegmentsUpTo {
+        delim: 0xff,
+        count: 2,
+    },
+    PrefixFilter::SegmentsUpTo {
+        delim: b'/',
+        count: 2,
+    },
+    PrefixFilter::SegmentsUpTo {
+        delim: b'/',
+        count: 3,
     },
 ];
 
@@ -85,7 +97,26 @@ fn runs(seed: u64, cases: usize) {
     let mut reach = [0; 4];
     for case in 0..cases {
         let count = 1 + rng.below(300);
-        let keys = case_keys(&mut rng, count);
+        let mut keys = case_keys(&mut rng, count);
+        // Include delimited edge keys: fewer than count delimiters, empty
+        // segments, and a trailing delimiter.
+        if case % 2 == 0 {
+            for extra in [
+                &b"/"[..],
+                b"//",
+                b"/a/",
+                b"a/",
+                b"a//b",
+                b"a/b/",
+                b"a/b/c/",
+                b"a/b0",
+                b"a/c/d/e",
+            ] {
+                keys.push(extra.to_vec());
+            }
+            keys.sort();
+            keys.dedup();
+        }
         let share = 1 + rng.below(4);
         let mut records = edge_records(&mut rng, &keys, u64::MAX, |rng| rng.below(share) == 0);
         if case % 16 == 15 {
@@ -153,10 +184,10 @@ fn runs(seed: u64, cases: usize) {
             // A probe under another rule's tag is never excluded.
             if other != PrefixFilter::None {
                 assert!(
-                    !read.excludes_prefix(crate::run::PrefixProbe {
-                        tag: other.tag(),
-                        hash: rng.next(),
-                    }),
+                    !read
+                        .excludes_prefix(
+                            &crate::run::PrefixProbe::single(other.tag(), rng.next(),)
+                        ),
                     "{context}"
                 );
             }
@@ -172,7 +203,36 @@ fn runs(seed: u64, cases: usize) {
                 if want.is_some() {
                     assert!(!read.excludes(probe, &mut None), "{context} {probe:02x?}");
                     if let Some(p) = rule.probe(probe) {
-                        assert!(!read.excludes_prefix(p), "{context} {probe:02x?}");
+                        assert!(!read.excludes_prefix(&p), "{context} {probe:02x?}");
+                    }
+                    // Every coarse level prefix of a present key is never excluded,
+                    // and a range whose bounds share only that coarse level never
+                    // excludes the run either.
+                    if let PrefixFilter::SegmentsUpTo { delim, count } = rule {
+                        for level in 1..=count {
+                            if let Some(slice) = crate::engine::segments_slice(probe, delim, level)
+                            {
+                                let mut prefix = slice.to_vec();
+                                prefix.push(delim);
+                                let p = rule.probe(&prefix).unwrap();
+                                assert!(
+                                    !read.excludes_prefix(&p),
+                                    "{context} L{level} {prefix:02x?}"
+                                );
+                                // Two range bounds `[prefix + "0", prefix + "z"]`
+                                // whose LCP is exactly `prefix` (coarse level only).
+                                let mut lo = prefix.clone();
+                                lo.push(0x00);
+                                let mut hi = prefix.clone();
+                                hi.push(0xff);
+                                let shared = lo.iter().zip(&hi).take_while(|(a, b)| a == b).count();
+                                let rp = rule.probe(&lo[..shared]).unwrap();
+                                assert!(
+                                    !read.excludes_prefix(&rp),
+                                    "{context} range L{level} {prefix:02x?}"
+                                );
+                            }
+                        }
                     }
                 }
             }

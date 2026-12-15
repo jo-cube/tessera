@@ -43,6 +43,7 @@ mod multi;
 mod options;
 mod pacing;
 mod write_queue;
+use batch::{each, wide};
 use pacing::Hold;
 mod pages;
 mod pieces;
@@ -119,6 +120,7 @@ use crate::run::{ConflictingCopies, LiveRecord, LiveValue, ReadError};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -135,6 +137,8 @@ use crate::run::{
 };
 
 use directory::RunDirectory;
+#[cfg(test)]
+pub(crate) use keyspaces::segments_slice;
 use keyspaces::{Directories, KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
 pub use keyspaces::{KeyspaceOptions, PartitionKey, PrefixFilter};
 use levels::{Dest, Fit, Levels, Plan};
@@ -287,8 +291,25 @@ impl<G: std::ops::DerefMut> std::ops::DerefMut for LockGuard<G> {
     }
 }
 
-type PartReadGuard<'a> = LockGuard<RwLockReadGuard<'a, PartState>>;
-type PartWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, PartState>>;
+// Only a wide group can temporarily move the state to a helper. The
+// coordinator retains the exclusive guard until the state is back.
+struct LockedPart<G>(G);
+
+impl<G: std::ops::Deref<Target = Option<PartState>>> std::ops::Deref for LockedPart<G> {
+    type Target = PartState;
+    fn deref(&self) -> &PartState {
+        self.0.as_ref().expect("partition state installed")
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = Option<PartState>>> std::ops::DerefMut for LockedPart<G> {
+    fn deref_mut(&mut self) -> &mut PartState {
+        self.0.as_mut().expect("partition state installed")
+    }
+}
+
+type PartReadGuard<'a> = LockGuard<LockedPart<RwLockReadGuard<'a, Option<PartState>>>>;
+type PartWriteGuard<'a> = LockGuard<LockedPart<RwLockWriteGuard<'a, Option<PartState>>>>;
 type SharedReadGuard<'a> = LockGuard<RwLockReadGuard<'a, SharedState>>;
 type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
 
@@ -343,7 +364,7 @@ impl PartState {
 
 #[repr(align(128))]
 struct Partition {
-    state: RwLock<PartState>,
+    state: RwLock<Option<PartState>>,
     /// Gives writers priority: a writer holds it while waiting for `state`,
     /// and a reader passes through it only while a writer is waiting.
     gate: Mutex<()>,
@@ -354,14 +375,14 @@ struct Partition {
 impl Partition {
     fn new(last_seq: u64, active: Memtable) -> Self {
         Self {
-            state: RwLock::new(PartState {
+            state: RwLock::new(Some(PartState {
                 last_seq,
                 active,
                 reported_active: 0,
                 accepted: BTreeMap::new(),
                 pace_pending: 0,
                 ingest_gates: Vec::new(),
-            }),
+            })),
             gate: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
             write_queue: write_queue::WriteQueue::default(),
@@ -413,11 +434,22 @@ struct SharedState {
 }
 
 /// A source the engine released, with the bytes it accounts for.
-struct Retired {
-    source: Weak<dyn Send + Sync>,
-    bytes: usize,
-    /// For a run, key filter and physical segment metadata bytes.
-    held_bytes: Option<usize>,
+enum Retired {
+    Run {
+        source: Weak<dyn Send + Sync>,
+        bytes: usize,
+        held_bytes: usize,
+    },
+    Memtable(crate::memtable::credit::RetainedCredit),
+}
+
+impl Retired {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Run { source, .. } => source.strong_count() > 0,
+            Self::Memtable(credit) => credit.is_alive(),
+        }
+    }
 }
 
 /// What snapshots alone keep.
@@ -430,8 +462,7 @@ struct Retained {
 }
 
 impl SharedState {
-    /// `held_bytes` is `Some` for a run.
-    fn retire(&mut self, source: Weak<dyn Send + Sync>, bytes: usize, held_bytes: Option<usize>) {
+    fn retire(&mut self, retired: Retired) {
         // The cursor owns pruning progress. An insertion never walks all
         // snapshot-pinned sources, nor reallocates a flat retirement vector.
         if self
@@ -447,7 +478,7 @@ impl SharedState {
             .iter_mut()
             .zip(self.retired.range(self.retirement_cursor..))
         {
-            *slot = Some((id, retired.source.strong_count() == 0));
+            *slot = Some((id, !retired.is_alive()));
         }
         for (id, dead) in checked.into_iter().flatten() {
             self.retirement_cursor = (id.0, id.1 + 1);
@@ -455,19 +486,13 @@ impl SharedState {
                 self.retired.remove(&id);
             }
         }
-        if source.strong_count() > 0 {
+        if retired.is_alive() {
             let id = self.retirement_next;
             self.retirement_next = id
                 .checked_add(1)
                 .expect("retirement ordinals are exhausted");
-            self.retired.insert(
-                (held_bytes.is_some(), id),
-                Retired {
-                    source,
-                    bytes,
-                    held_bytes,
-                },
-            );
+            self.retired
+                .insert((matches!(retired, Retired::Run { .. }), id), retired);
         }
     }
 
@@ -476,17 +501,17 @@ impl SharedState {
     fn retained(&self) -> Retained {
         self.retired
             .values()
-            .filter(|retired| retired.source.strong_count() > 0)
+            .filter(|retired| retired.is_alive())
             .fold(Retained::default(), |sum, retired| {
-                let filter = retired.held_bytes.unwrap_or(0);
-                let run = if retired.held_bytes.is_some() {
-                    retired.bytes
-                } else {
-                    0
+                let (bytes, run, filter) = match retired {
+                    Retired::Run {
+                        bytes, held_bytes, ..
+                    } => (bytes + held_bytes, *bytes, *held_bytes),
+                    Retired::Memtable(credit) => (credit.bytes(), 0, 0),
                 };
                 Retained {
                     sources: sum.sources + 1,
-                    bytes: sum.bytes + retired.bytes + filter,
+                    bytes: sum.bytes + bytes,
                     run_bytes: sum.run_bytes + run,
                     held_bytes: sum.held_bytes + filter,
                 }
@@ -578,6 +603,9 @@ struct WriteCounters {
     /// Coarse sum of active memtable charges across partitions, folded in
     /// once a partition's charge moves by `active_charge_step`.
     active_charged: AtomicUsize,
+    /// The `write_each` calls in flight on batches small enough to slice.
+    /// Each slice allocates sequences on this line anyway.
+    each_callers: AtomicUsize,
 }
 
 /// What every write checks before it proceeds (level-0 limits) and every
@@ -614,6 +642,7 @@ struct Core {
     chunks: ChunkPool,
     /// Per-partition memtable state, lock, writer-priority gate and write queue.
     partitions: Box<[Partition]>,
+    wide: wide::Queue,
     /// Written by every write.
     writes: WriteCounters,
     /// Read by every operation, written once per memtable's worth of writes.
@@ -693,6 +722,9 @@ struct Core {
     fail_piece: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     before_piece: Mutex<Option<PieceHook>>,
+    /// Runs as each piece of a single job's parallel build starts, with its index.
+    #[cfg(test)]
+    before_parallel_piece: Mutex<Option<PieceHook>>,
     /// Runs as each flush slice starts, with its index; the slice holds
     /// what it returns until it ends.
     #[cfg(test)]
@@ -719,6 +751,10 @@ struct Core {
     before_queue_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_queue_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs before each write-queue request is written, under its partition's
+    /// lock.
+    #[cfg(test)]
+    before_queue_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_queue_enqueue: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -820,9 +856,11 @@ impl Core {
             #[cfg(test)]
             before_dictionary: Mutex::new(None),
             partitions,
+            wide: wide::Queue::default(),
             writes: WriteCounters {
                 last_seq: AtomicU64::new(last_seq),
                 active_charged: AtomicUsize::new(0),
+                each_callers: AtomicUsize::new(0),
             },
             gates: Gates {
                 level0_flushes: AtomicUsize::new(0),
@@ -902,6 +940,8 @@ impl Core {
             #[cfg(test)]
             before_piece: Mutex::new(None),
             #[cfg(test)]
+            before_parallel_piece: Mutex::new(None),
+            #[cfg(test)]
             before_flush_slice: Mutex::new(None),
             #[cfg(test)]
             piece_output_budget: std::sync::atomic::AtomicUsize::new(0),
@@ -921,6 +961,8 @@ impl Core {
             before_queue_drain: Mutex::new(None),
             #[cfg(test)]
             before_queue_apply: Mutex::new(None),
+            #[cfg(test)]
+            before_queue_write: Mutex::new(None),
             #[cfg(test)]
             after_queue_enqueue: Mutex::new(None),
             #[cfg(test)]
@@ -1064,6 +1106,7 @@ impl Core {
 
     fn stop_writers(&self) {
         self.closing.store(true, Ordering::Release);
+        self.wide.stop();
         for partition in &self.partitions {
             partition.write_queue.close();
         }
@@ -1449,12 +1492,16 @@ impl Core {
             }
             Value::Tombstone => false,
         };
-        let in_memory = {
-            let part = self.read_partition_at(partition);
-            if !live.load(Ordering::Acquire) {
-                return Err(UpdateError::KeyspaceDropped.into());
+        let in_memory = match self.read_partition_or(partition, || {
+            self.wide.try_get(partition, live, stored, &mut copy)
+        }) {
+            ControlFlow::Break(present) => Some(present),
+            ControlFlow::Continue(part) => {
+                if !live.load(Ordering::Acquire) {
+                    return Err(UpdateError::KeyspaceDropped.into());
+                }
+                part.active.get_in(stored).map(&mut copy)
             }
-            part.active.get_in(stored).map(&mut copy)
         }
         .or_else(|| {
             self.cohorts.has_frozen().then(|| {
@@ -2018,6 +2065,8 @@ impl Core {
             cursor,
             estimated_run_bytes,
             source_count,
+            #[cfg(feature = "diagnostics")]
+            activity: Arc::default(),
             copy_forward_dests,
             #[cfg(any(test, feature = "diagnostics"))]
             tail,
@@ -2110,6 +2159,8 @@ impl Core {
             cursor: None,
             estimated_run_bytes,
             source_count: 0,
+            #[cfg(feature = "diagnostics")]
+            activity: Arc::default(),
             copy_forward_dests: false,
             tail: false,
             trace_inputs: Vec::new(),
@@ -2263,19 +2314,57 @@ impl Core {
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {
-        self.lock(lock_partition_level(slot), || {
+        self.read_partition_or(slot, || None::<()>)
+            .continue_value()
+            .unwrap()
+    }
+
+    fn read_partition_or<T>(
+        &self,
+        slot: usize,
+        alternate: impl FnOnce() -> Option<T>,
+    ) -> ControlFlow<T, PartReadGuard<'_>> {
+        let locked = self.lock(lock_partition_level(slot), || {
             let part = self.partition_at(slot);
+            // A free lock costs one addition to the thread's own stripe; the
+            // clock and the shared wait total are for acquisitions that wait.
             #[cfg(any(test, feature = "diagnostics"))]
-            let start = std::time::Instant::now();
+            self.resources.note_read_lock();
+            #[cfg(any(test, feature = "diagnostics"))]
+            let mut waiting = None;
             if part.waiting_writers.load(Ordering::Acquire) != 0 {
                 #[cfg(any(test, feature = "diagnostics"))]
-                self.resources.gate_waits.fetch_add(1, Ordering::Release);
+                {
+                    waiting = Some(std::time::Instant::now());
+                    self.resources.gate_waits.fetch_add(1, Ordering::Release);
+                }
                 drop(part.pass_gate());
             }
-            let guard = part.state.read().expect(LOCK);
+            let guard = match part.state.try_read() {
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    waiting.get_or_insert_with(std::time::Instant::now);
+                    if let Some(answer) = alternate() {
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        self.resources.note_read_wait(waiting);
+                        return ControlFlow::Break(answer);
+                    }
+                    #[cfg(test)]
+                    self.wide.notify(wide::Event::ReadBlocked);
+                    self.wide
+                        .with_waiting_reader(|| part.state.read())
+                        .expect(LOCK)
+                }
+                result => result.expect(LOCK),
+            };
             #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_lock(false, start);
-            guard
+            self.resources.note_read_wait(waiting);
+            ControlFlow::Continue(LockedPart(guard))
+        });
+        ControlFlow::Continue(LockGuard {
+            guard: locked.guard?,
+            #[cfg(any(test, debug_assertions))]
+            _order: locked._order,
         })
     }
 
@@ -2296,8 +2385,8 @@ impl Core {
             let _gate = part.pass_gate();
             let guard = part.state.write().expect(LOCK);
             #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_lock(true, start);
-            guard
+            self.resources.note_write_lock(start);
+            LockedPart(guard)
         })
     }
 
@@ -2630,25 +2719,21 @@ mod tests {
         assert_eq!(ks.get(b"k").unwrap().unwrap(), b"new");
     }
 
-    /// Each acquisition's wait runs from entry, before the gate, until it
-    /// holds the lock: a writer kept out by a read guard and a reader kept
-    /// at the gate behind it both wait at least as long as the guard is held
-    /// after both are known to be waiting.
+    /// A wait starts before the gate and ends when the lock is held: a writer
+    /// kept out by a read guard and a reader kept at the gate behind it both
+    /// wait at least as long as the guard is held after both are known to be
+    /// waiting. A shared lock that is free at once adds no wait.
     #[test]
-    fn lock_waits_are_timed_from_entry_until_the_lock_is_held() {
+    fn lock_waits_are_timed_from_the_gate_until_the_lock_is_held() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"old").unwrap();
         let p = &engine.core.resources;
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Acquire);
-        let before = [
-            &p.write_locks,
-            &p.write_lock_wait_ns,
-            &p.read_locks,
-            &p.read_lock_wait_ns,
-        ]
-        .map(load);
+        let before = [&p.write_locks, &p.write_lock_wait_ns, &p.read_lock_wait_ns].map(load);
+        let read_locks = p.read_locks();
         let held = engine.core.read_partition();
+        assert_eq!(load(&p.read_lock_wait_ns), before[2]);
         let part = engine.core.partition();
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| ks.put(b"k", b"new").unwrap());
@@ -2667,11 +2752,11 @@ mod tests {
             assert_eq!(reader.join().unwrap().as_deref(), Some(&b"new"[..]));
             let at_least = u64::try_from(held_for.as_nanos()).unwrap();
             assert!(load(&p.write_lock_wait_ns) - before[1] >= at_least);
-            assert!(load(&p.read_lock_wait_ns) - before[3] >= at_least);
+            assert!(load(&p.read_lock_wait_ns) - before[2] >= at_least);
         });
         assert!(load(&p.write_locks) > before[0]);
         // The guard held here is one shared acquisition, the reader another.
-        assert!(load(&p.read_locks) >= before[2] + 2);
+        assert!(p.read_locks() >= read_locks + 2);
     }
 
     #[test]

@@ -348,7 +348,8 @@ pub(super) const FILTER_TRAILER_LEN: usize = 16;
 
 /// The length of `run`'s checkpoint file.
 pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
-    (run.stored_len() + run.filter_bytes() + run.prefix_filter_bytes() + FILTER_TRAILER_LEN) as u64
+    (run.stored_len() + run.filter_bytes() + run.prefix_filter_encoded_bytes() + FILTER_TRAILER_LEN)
+        as u64
 }
 
 struct Written {

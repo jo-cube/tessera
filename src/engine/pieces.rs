@@ -20,7 +20,171 @@ fn dest_level(dest: Dest) -> usize {
     }
 }
 
+/// Skipped bottom runs omitted from a level-0 merge and the mandatory piece
+/// boundaries that keep outputs disjoint from them.
+#[derive(Default)]
+struct PrunedBottom {
+    /// Mandatory piece boundary keys separating active windows across skipped
+    /// bottom runs, strictly ascending.
+    mandatory: Vec<Vec<u8>>,
+    /// Inclusive `[min, max]` key ranges of skipped bottom runs, sorted and
+    /// disjoint, so piece planning ignores index fence keys inside them.
+    skipped: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 impl<'e> CompactionJob<'e> {
+    /// Removes bottom runs that hold no level-0 key and need no rewrite
+    /// (normalised, matching the keyspace's current dictionary and prefix
+    /// filter rule, and strictly inside the sources' key span so adjacent
+    /// disjoint-merge absorption stays intact). Under a rule that builds
+    /// filters, a run without one is rewritten, even if its prefixes are too
+    /// sparse to earn one. Returns mandatory cut keys separating active
+    /// windows across any skipped runs.
+    fn prune_untouched_bottom(&mut self) -> Result<PrunedBottom, CompactionError> {
+        if self.source_count == 0 || !self.zero_seq || self.inputs.len() <= self.source_count {
+            return Ok(PrunedBottom::default());
+        }
+        let (sources, bottom) = self.inputs.split_at(self.source_count);
+        let lo = sources
+            .iter()
+            .map(|r| r.run.key_range().expect(NOT_EMPTY).min)
+            .min()
+            .unwrap();
+        let hi = sources
+            .iter()
+            .map(|r| r.run.key_range().expect(NOT_EMPTY).max)
+            .max()
+            .unwrap();
+        let active_dict = (self.engine.encoding.codec == crate::run::Codec::Zstd)
+            .then(|| {
+                self.cuts
+                    .dictionaries
+                    .as_ref()
+                    .and_then(|d| d.active())
+                    .map(|d| d.id)
+            })
+            .flatten();
+        let prefix_tag = self.cuts.prefix_filter.tag();
+        let bottom_ranges: Vec<_> = bottom
+            .iter()
+            .map(|r| r.run.key_range().expect(NOT_EMPTY))
+            .collect();
+        let mut keep: Vec<bool> = bottom
+            .iter()
+            .zip(&bottom_ranges)
+            .map(|(run, range)| {
+                !(lo < range.min && range.max < hi)
+                    || levels::unnormalised_bottom(run)
+                    || run.run.dictionary().map(|d| d.id) != active_dict
+                    || run.run.prefix_filter().map_or(0, |pf| pf.tag()) != prefix_tag
+            })
+            .collect();
+        if keep.iter().all(|&k| k) {
+            return Ok(PrunedBottom::default());
+        }
+        let mut gap_occupied = vec![false; bottom.len() + 1];
+        {
+            let _reader_charge = self.read_charge(sources);
+            let mut workspace = crate::run::ReadWorkspace::new();
+            for source in sources {
+                let s_range = source.run.key_range().expect(NOT_EMPTY);
+                let view = source.run.view();
+                let mut i = bottom_ranges.partition_point(|r| r.max < s_range.min);
+                if i == bottom_ranges.len() || s_range.min < bottom_ranges[i].min {
+                    gap_occupied[i] = true;
+                }
+                let end_gap = bottom_ranges.partition_point(|r| r.max < s_range.max);
+                if end_gap == bottom_ranges.len() || s_range.max < bottom_ranges[end_gap].min {
+                    gap_occupied[end_gap] = true;
+                }
+                let mut cursor = view.cursor(&mut workspace);
+                while i < bottom_ranges.len() && bottom_ranges[i].min <= s_range.max {
+                    if keep[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let br = bottom_ranges[i];
+                    if s_range.min >= br.min || s_range.max <= br.max {
+                        keep[i] = true;
+                        i += 1;
+                        continue;
+                    }
+                    // s_range.min < br.min && br.max < s_range.max: if an entire
+                    // block sits strictly inside [br.min, br.max], the run is
+                    // touched without decoding any block.
+                    let b_lo = view.locate(br.min).map_err(ReadError::from)?;
+                    let b_hi = view.locate(br.max).map_err(ReadError::from)?;
+                    if let (Some(lo_b), Some(hi_b)) = (b_lo, b_hi)
+                        && lo_b + 1 < hi_b
+                    {
+                        keep[i] = true;
+                        i += 1;
+                        continue;
+                    }
+                    cursor.seek(br.min).map_err(ReadError::from)?;
+                    let Some(key) = cursor.peek_key().map_err(ReadError::from)? else {
+                        break;
+                    };
+                    if key <= br.max {
+                        keep[i] = true;
+                        i += 1;
+                    } else {
+                        let next_i = bottom_ranges.partition_point(|r| r.max < key);
+                        if next_i == bottom_ranges.len() || key < bottom_ranges[next_i].min {
+                            gap_occupied[next_i] = true;
+                        }
+                        i = next_i;
+                    }
+                }
+            }
+        }
+        if keep.iter().all(|&k| k) {
+            return Ok(PrunedBottom::default());
+        }
+        let mut mandatory = Vec::new();
+        let mut skipped = Vec::new();
+        let mut seen_active = gap_occupied[0];
+        let mut pending_barrier: Option<Vec<u8>> = None;
+        for (i, &kept) in keep.iter().enumerate() {
+            if kept {
+                if let Some(bar) = pending_barrier.take() {
+                    mandatory.push(bar);
+                }
+                seen_active = true;
+            } else {
+                let br = bottom_ranges[i];
+                skipped.push((br.min.to_vec(), br.max.to_vec()));
+                if seen_active && pending_barrier.is_none() {
+                    pending_barrier = Some(br.min.to_vec());
+                }
+            }
+            if gap_occupied[i + 1] {
+                if let Some(bar) = pending_barrier.take() {
+                    mandatory.push(bar);
+                }
+                seen_active = true;
+            }
+        }
+        debug_assert!(!skipped.is_empty() && !mandatory.is_empty());
+        let source_count = self.source_count;
+        let mut idx = 0usize;
+        self.inputs.retain(|_| {
+            let retain = idx < source_count || keep[idx - source_count];
+            idx += 1;
+            retain
+        });
+        #[cfg(test)]
+        {
+            let mut idx = 0usize;
+            self.trace_inputs.retain(|_| {
+                let retain = idx < source_count || keep[idx - source_count];
+                idx += 1;
+                retain
+            });
+        }
+        Ok(PrunedBottom { mandatory, skipped })
+    }
+
     fn piece_budget(&self) -> usize {
         #[cfg(test)]
         {
@@ -45,14 +209,50 @@ impl<'e> CompactionJob<'e> {
     }
 
     pub(super) fn execute(
-        self,
+        mut self,
         workspace: &mut MergeWorkspace,
     ) -> Result<CompactionReport, CompactionError> {
+        let pruned =
+            if self.source_count > 0 && self.zero_seq && self.inputs.len() > self.source_count {
+                if self.dropped() {
+                    return Ok(self.begin_report());
+                }
+                self.prune_untouched_bottom()?
+            } else {
+                PrunedBottom::default()
+            };
         let bottom_bytes: usize = self.inputs[self.source_count..]
             .iter()
             .map(|r| r.run.stored_len())
             .sum();
-        if self.source_count == 0 || !self.zero_seq || bottom_bytes <= self.piece_budget() {
+        let budget = self.piece_budget();
+        let l0_budget = budget.max(MIN_PIECE_BUDGET);
+        let oversized = bottom_bytes > budget;
+        let has_barriers = !pruned.mandatory.is_empty();
+        let piecewise = self.source_count > 0
+            && self.zero_seq
+            && (has_barriers
+                || oversized
+                || (bottom_bytes > 0
+                    && self.input_bytes() >= l0_budget.saturating_add(l0_budget / 2)));
+        // A bottom input within budget that has no cut is one piece, which the
+        // single path builds in parallel parts.
+        let starts = piecewise
+            .then(|| {
+                let max_metadata = self.engine.resources.piece_bound().clamp(64 << 10, 4 << 20);
+                let (sources, bottom) = self.inputs.split_at(self.source_count);
+                concurrent::plan_cuts(
+                    sources,
+                    bottom,
+                    budget,
+                    l0_budget,
+                    max_metadata,
+                    &pruned.mandatory,
+                    &pruned.skipped,
+                )
+            })
+            .filter(|starts| oversized || !starts.is_empty());
+        let Some(starts) = starts else {
             #[cfg(feature = "diagnostics")]
             let (engine, level, bottom, started) = (
                 self.engine,
@@ -60,6 +260,8 @@ impl<'e> CompactionJob<'e> {
                 self.zero_seq,
                 std::time::Instant::now(),
             );
+            #[cfg(feature = "diagnostics")]
+            let activity = Arc::clone(&self.activity);
             let report = self.build(workspace)?.publish()?;
             #[cfg(feature = "diagnostics")]
             {
@@ -68,11 +270,7 @@ impl<'e> CompactionJob<'e> {
                     .resources
                     .merge_busy_ns
                     .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
-                engine
-                    .resources
-                    .merge_thread_busy_ns
-                    .fetch_add(wall_ns, std::sync::atomic::Ordering::Relaxed);
-                diagnostics::piece_job(diagnostics::PieceJob {
+                let mut job = diagnostics::PieceJob {
                     mode: "single",
                     dest_level: level,
                     bottom,
@@ -88,20 +286,28 @@ impl<'e> CompactionJob<'e> {
                     retries: 0,
                     input_bytes: report.input_bytes,
                     output_bytes: report.output_bytes,
-                });
+                };
+                activity.record(&mut job);
+                engine
+                    .resources
+                    .merge_thread_busy_ns
+                    .fetch_add(job.piece_build_ns, std::sync::atomic::Ordering::Relaxed);
+                diagnostics::piece_job(job);
             }
             return Ok(report);
-        }
+        };
         if self.engine.background_threads > 1 {
-            self.execute_concurrent()
+            self.execute_concurrent(starts)
         } else {
-            self.execute_pieces(workspace)
+            self.execute_pieces(workspace, starts)
         }
     }
 
+    /// Builds and publishes the pieces that `starts` begin, one at a time.
     fn execute_pieces(
         mut self,
         workspace: &mut MergeWorkspace,
+        starts: Vec<Vec<u8>>,
     ) -> Result<CompactionReport, CompactionError> {
         #[cfg(feature = "diagnostics")]
         let job_started = std::time::Instant::now();
@@ -110,43 +316,31 @@ impl<'e> CompactionJob<'e> {
         #[cfg(feature = "diagnostics")]
         let mut thread_busy_ns = 0u64;
         let mut report = self.begin_report();
-        let budget = self.piece_budget();
         let mut sources: Vec<_> = self.inputs.drain(..self.source_count).collect();
-        let mut bottom: VecDeque<_> = std::mem::take(&mut self.inputs).into();
+        let bottom: Vec<_> = std::mem::take(&mut self.inputs);
+        #[cfg(feature = "diagnostics")]
+        let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
+        let mut pieces_bottom: VecDeque<Vec<SharedRun>> =
+            (0..=starts.len()).map(|_| Vec::new()).collect();
+        for run in bottom {
+            let range = run.run.key_range().expect(NOT_EMPTY);
+            let idx = starts.partition_point(|s| s.as_slice() <= range.min);
+            debug_assert!(idx == 0 || starts[idx - 1].as_slice() <= range.min);
+            debug_assert!(idx == starts.len() || range.max < starts[idx].as_slice());
+            pieces_bottom[idx].push(run);
+        }
+        // A lone publication uses the same build boundaries at every thread count.
+        let threads = starts.is_empty().then_some(1);
+        let mut ends = starts.into_iter().map(Some).chain(std::iter::once(None));
         let mut piece_count = 0;
         #[cfg(feature = "diagnostics")]
         let mut peak_output = 0;
-        #[cfg(feature = "diagnostics")]
-        let rewritten_bottom = bottom.iter().map(|r| r.run.stored_len()).sum::<usize>();
-        while !bottom.is_empty() {
+        while let Some(selected) = pieces_bottom.pop_front() {
             // A dropped keyspace retired every piece published so far.
             if self.dropped() {
                 break;
             }
-            #[cfg(test)]
-            if self
-                .engine
-                .fail_piece
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == piece_count + 1
-            {
-                return Err(CompactionError::Stale);
-            }
-            let mut bytes = 0usize;
-            let mut selected = Vec::new();
-            while let Some(next) = bottom.front() {
-                // A piece takes runs until it holds a full run's bytes, so
-                // that a short run joins its neighbour rather than making a
-                // short piece of its own.
-                if !selected.is_empty() && bytes >= budget {
-                    break;
-                }
-                bytes = bytes.saturating_add(next.run.stored_len());
-                selected.push(bottom.pop_front().unwrap());
-            }
-            let end = bottom
-                .front()
-                .map(|r| r.run.key_range().unwrap().min.to_vec());
+            let end = ends.next().unwrap();
             // Charged for the split only, so never beside this piece's build.
             let reader_charge = self.read_charge(&sources);
             let mut reader = crate::run::ReadWorkspace::new();
@@ -172,6 +366,19 @@ impl<'e> CompactionJob<'e> {
             }
             drop(reader);
             drop(reader_charge);
+            if self.inputs.is_empty() && selected.is_empty() {
+                sources.extend(replacements.into_iter().map(|(source, _)| source));
+                continue;
+            }
+            #[cfg(test)]
+            if self
+                .engine
+                .fail_piece
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == piece_count + 1
+            {
+                return Err(CompactionError::Stale);
+            }
             self.inputs.extend(selected.iter().cloned());
             #[cfg(test)]
             self.trace_cuts.lock().unwrap().extend(end.clone());
@@ -181,7 +388,7 @@ impl<'e> CompactionJob<'e> {
                 job,
                 output,
                 charge,
-            } = self.build_with_threads(workspace, None)?;
+            } = self.build_with_threads(workspace, threads)?;
             self = job;
             #[cfg(feature = "diagnostics")]
             {
@@ -197,7 +404,9 @@ impl<'e> CompactionJob<'e> {
                 );
             }
             #[cfg(test)]
-            if bottom.is_empty() {
+            if replacements.iter().all(|(_, r)| r.is_none())
+                && pieces_bottom.iter().all(Vec::is_empty)
+            {
                 let hook = self.engine.after_piece_publish.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook();

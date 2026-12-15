@@ -455,6 +455,9 @@ fn pieces_publish_out_of_order_and_recover_holes_with_shared_storage() {
         }
     }));
     let scratch = Scratch::new("out-of-order-piece-holes");
+    // Only the coordinator publishes, so it must not build a held piece:
+    // with every builder idle it leaves all of them to the pool.
+    crate::test_support::wait_until(|| engine.core.builders.quiet());
     std::thread::scope(|scope| {
         let job = scope.spawn(|| engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap());
         crate::test_support::wait_until(|| engine.get_seq(&32u16.to_be_bytes()).unwrap().0 == 0);
@@ -1148,6 +1151,273 @@ fn concurrent_piece_reservations_stay_within_the_memory_limit() {
     }
 }
 
+#[test]
+fn large_level0_ranges_around_sub_budget_bottom_runs_build_concurrently() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 4 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // Two bottom runs (~110 KiB and ~34 KiB) whose sum exceeds the 130 KiB
+    // budget while the first alone sits below it, surrounded by level-0 keys
+    // below, between, and above them.
+    let bottom_ranges: [(u16, u16); 2] = [(1_000, 1_400), (2_000, 2_120)];
+    let runs: Vec<_> = bottom_ranges
+        .iter()
+        .map(|&(lo, hi)| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+            for key in lo..hi {
+                builder
+                    .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 256]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let total_keys = 4_200u16;
+    for key in 0..total_keys {
+        let in_bottom = bottom_ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&key));
+        if !in_bottom || key % 2 == 0 {
+            engine.ks().put(&key.to_be_bytes(), &[2; 256]).unwrap();
+        }
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(130 << 10, Ordering::Relaxed);
+
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 4 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, HANG_GUARD, |c| *c < 4)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out() && *count >= 4,
+                "all 4 builders must run concurrently; saw {count}"
+            );
+        }
+    }));
+
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    assert!(
+        engine.core.resources.peak_active.load(Ordering::Relaxed) >= 4,
+        "peak active pieces must reach 4"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+    }
+    for key in (0..total_keys).step_by(7) {
+        let in_bottom = bottom_ranges
+            .iter()
+            .any(|&(lo, hi)| (lo..hi).contains(&key));
+        let expected = if in_bottom && key % 2 == 1 {
+            [1; 256]
+        } else {
+            [2; 256]
+        };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
+#[test]
+fn level0_heavy_merge_above_small_bottom_run_respects_memory_limit() {
+    let limit = 4 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 2 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let mut builder = crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+    for key in 0..100u16 {
+        builder
+            .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 512]))
+            .unwrap();
+    }
+    let bottom_run = builder.finish();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(vec![bottom_run]).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let total_keys = 2_100u16;
+    for key in 90..total_keys {
+        engine.ks().put(&key.to_be_bytes(), &[3; 512]).unwrap();
+    }
+    engine.flush().unwrap();
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    assert_eq!(report.stats.records_written, usize::from(total_keys));
+    let peak_reserved = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert!(
+        peak_reserved > 0,
+        "concurrent pieces must record reservations"
+    );
+    assert!(
+        peak_reserved <= limit,
+        "peak reserved {peak_reserved} exceeded memory_limit {limit}"
+    );
+    assert!(
+        peak_reserved < 512 << 10,
+        "expected 1 MiB level-0 tail to split into small budgeted pieces, got peak reserved {peak_reserved}"
+    );
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    for key in (0..total_keys).step_by(19) {
+        let expected = if key < 90 { [1; 512] } else { [3; 512] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
+/// All level-0 keys lie inside one bottom range. Even when its size requires
+/// an output reservation, several builders can share that range. When that
+/// shared reservation refuses the output, the whole range builds again on
+/// several builders with a larger one.
+#[test]
+fn level0_inside_one_bottom_run_builds_on_several_builders() {
+    // (piece budget, forced first output request; 0 keeps the estimate)
+    for (budget, request) in [(130 << 10, 0), (64 << 10, 0), (64 << 10, 1)] {
+        check_parallel_bottom_range(budget, request);
+    }
+}
+
+fn check_parallel_bottom_range(budget: usize, request: usize) {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 4 << 20,
+        target_run_len: 128 << 10,
+        background_threads: 4,
+        compression: Compression::Uncompressed,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    // One ~100 KiB bottom run and ~1.4 MiB of level-0 keys between its keys.
+    let last_key = 6_000u16;
+    let mut builder = crate::run::RunBuilder::in_pool(Codec::None, 4096, &engine.core.chunks);
+    for key in (0..=last_key).step_by(16) {
+        builder
+            .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 256]))
+            .unwrap();
+    }
+    let bottom_run = builder.finish();
+    engine.ks();
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(vec![bottom_run]).collect();
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    let kept_bottom = |key: u16| key % 32 == 16;
+    for key in (0..=last_key).filter(|&key| !kept_bottom(key)) {
+        engine.ks().put(&key.to_be_bytes(), &[2; 256]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.core.piece_budget.store(budget, Ordering::Relaxed);
+    engine.core.piece_request.store(request, Ordering::Relaxed);
+
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let gate = Arc::clone(&rendezvous);
+    *engine.core.before_parallel_piece.lock().unwrap() = Some(Arc::new(move |index| {
+        if index < 2 {
+            let (arrived, changed) = &*gate;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            // Each attempt's first two parts meet here.
+            let (count, timed_out) = changed
+                .wait_timeout_while(count, HANG_GUARD, |c| *c % 2 != 0)
+                .unwrap();
+            assert!(
+                !timed_out.timed_out(),
+                "two builders must run at once; saw {count}"
+            );
+        }
+    }));
+
+    let report = engine.compact(&mut MergeWorkspace::new()).unwrap().unwrap();
+    *engine.core.before_parallel_piece.lock().unwrap() = None;
+    let retries = engine.core.resources.piece_retries.load(Ordering::Relaxed);
+    assert_eq!(retries > 0, request != 0);
+    assert_eq!(
+        *rendezvous.0.lock().unwrap(),
+        2 * (1 + retries),
+        "every attempt builds on two builders at once"
+    );
+    let reserved = engine.core.resources.peak_reserved.load(Ordering::Relaxed);
+    assert_eq!(reserved > 0, budget == 64 << 10);
+    assert_eq!(report.stats.records_written, usize::from(last_key) + 1);
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+    }
+    for key in 0..=last_key {
+        let expected = if kept_bottom(key) { [1; 256] } else { [2; 256] };
+        assert_eq!(
+            engine.ks().get(&key.to_be_bytes()).unwrap().as_deref(),
+            Some(&expected[..])
+        );
+    }
+}
+
 /// Pieces 0 and 1 build at once and wait for orders: one panics while the
 /// other still builds. With no pool thread free, the coordinator runs a piece
 /// itself and sees no result until that piece ends, so the panicking piece is
@@ -1225,4 +1495,337 @@ fn pacing_credit_returns_before_the_last_source_slice() {
         engine.core.pacing.available(),
         usize::from(KEYS) * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
     );
+}
+
+#[test]
+fn untouched_bottom_runs_with_an_outdated_dictionary_or_prefix_filter_are_rewritten() {
+    let train_dict = |ledger: Arc<crate::ledger::Ledger>, tag: &str| {
+        let mut samples = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..300u32 {
+            let s = format!(
+                "{{\"tag\":\"{tag}\",\"id\":{i},\"payload\":\"repeated-{tag}-vocabulary-{}\"}}",
+                i % 16
+            );
+            samples.extend_from_slice(s.as_bytes());
+            sizes.push(s.len());
+        }
+        crate::run::SharedDictionary::train(&samples, &sizes, crate::run::MIN_DICTIONARY, ledger)
+            .expect("trained dictionary")
+    };
+    let build_with_dict = |pool: &crate::chunk::ChunkPool,
+                           dict: Option<Arc<crate::run::SharedDictionary>>,
+                           start: u16| {
+        let mut builder = crate::run::RunBuilder::in_pool(Codec::Zstd, 128, pool);
+        builder.limit_filter_build_bytes(0);
+        builder.set_dictionary(dict);
+        for key in start..start + 32 {
+            builder
+                .add(&key.to_be_bytes(), 0, Value::Bytes(&[b'x'; 96]))
+                .unwrap();
+        }
+        builder.finish()
+    };
+
+    for threads in [1usize, 3] {
+        let engine = Engine::in_memory(Options {
+            memtable_size: 1 << 20,
+            target_run_len: 4 << 20,
+            background_threads: threads,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ledger = Arc::clone(engine.core.chunks.ledger());
+        let old_dict = train_dict(Arc::clone(&ledger), "old");
+        let cur_dict = train_dict(ledger, "cur");
+        engine.ks();
+        let runs = vec![
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 0),
+            build_with_dict(&engine.core.chunks, None, 100),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&old_dict)), 200),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 300),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 400),
+        ];
+        let original_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            space.dictionaries.state.lock().unwrap().active = Some(Arc::clone(&cur_dict));
+            space.runs = published(runs).collect();
+            original_runs = space.runs.iter().cloned().collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+            state.split_flushes = false;
+        }
+        // Single flush touching only B0 (key 5) and B4 (key 405).
+        engine.ks().put(&5u16.to_be_bytes(), b"new0").unwrap();
+        engine.ks().put(&405u16.to_be_bytes(), b"new4").unwrap();
+        engine.flush().unwrap();
+        let eager = CompactionPolicy {
+            max_overlap: 1,
+            ..CompactionPolicy::default()
+        };
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        // 1 L0 source + 4 bottom runs (B0 touched, B1 dict=None, B2 dict=old, B4 touched);
+        // only B3 (untouched + cur_dict) is skipped.
+        assert_eq!(report.inputs, 5, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        let has = |orig: &SharedRun| bottom.iter().any(|r| Arc::ptr_eq(r, orig));
+        assert!(
+            has(&original_runs[3]),
+            "untouched run on active dictionary must stay shared"
+        );
+        assert!(
+            !has(&original_runs[1]),
+            "untouched run with no dictionary must be upgraded"
+        );
+        assert!(
+            !has(&original_runs[2]),
+            "untouched run with older dictionary must be upgraded"
+        );
+        for run in bottom {
+            assert_eq!(
+                run.run.dictionary().map(|d| d.id),
+                Some(cur_dict.id),
+                "every bottom run must use the active dictionary"
+            );
+        }
+        drop(state);
+        drop(original_runs);
+
+        // Retiring the active dictionary to None rewrites untouched runs holding
+        // the retired dictionary while leaving untouched dict-None runs shared.
+        let retired_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            space.dictionaries.state.lock().unwrap().active = None;
+            let r0 = build_with_dict(&engine.core.chunks, None, 0);
+            let r1 = build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 100);
+            let r2 = build_with_dict(&engine.core.chunks, None, 200);
+            let r3 = build_with_dict(&engine.core.chunks, None, 300);
+            space.runs = published(vec![r0, r1, r2, r3]).collect();
+            retired_runs = space.runs.iter().cloned().collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+        }
+        engine.ks().put(&5u16.to_be_bytes(), b"ret0").unwrap();
+        engine.ks().put(&305u16.to_be_bytes(), b"ret3").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        // L0 + r0 (touched) + r1 (retired dict) + r3 (touched); r2 (None) skipped.
+        assert_eq!(report.inputs, 4, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        let has = |orig: &SharedRun| bottom.iter().any(|r| Arc::ptr_eq(r, orig));
+        assert!(has(&retired_runs[2]));
+        assert!(!has(&retired_runs[1]));
+        for run in bottom {
+            assert!(run.run.dictionary().is_none());
+        }
+        drop(state);
+        drop(retired_runs);
+
+        // Turning on a prefix filter rule rewrites untouched runs that have no
+        // filter. Each run holds one prefix of 32 records.
+        let rule = crate::PrefixFilter::Prefix(1);
+        let items = engine
+            .keyspace_with(
+                engine.ks().name(),
+                crate::KeyspaceOptions::default().prefix_filter(rule),
+            )
+            .unwrap();
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            let runs = (1..5u16)
+                .map(|prefix| build_with_dict(&engine.core.chunks, None, prefix << 8))
+                .collect();
+            space.runs = published(runs).collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+        }
+        items.put(&0x0105u16.to_be_bytes(), b"first").unwrap();
+        items.put(&0x0405u16.to_be_bytes(), b"last").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.inputs, 5, "threads={threads}: {report:?}");
+        let filtered: Vec<SharedRun>;
+        {
+            let state = engine.core.read_state();
+            state.only().levels.check(&state.only().runs);
+            filtered = state.only().levels.runs()[1].iter().cloned().collect();
+        }
+        for run in &filtered {
+            assert_eq!(
+                run.run.prefix_filter().map(|pf| pf.tag()),
+                Some(rule.tag()),
+                "every bottom run must carry the current rule's filter"
+            );
+        }
+
+        // The next merge spanning those runs leaves them shared.
+        items.put(&0u16.to_be_bytes(), b"below").unwrap();
+        items.put(&u16::MAX.to_be_bytes(), b"above").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.inputs, 1, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        for run in &filtered {
+            assert!(bottom.iter().any(|r| Arc::ptr_eq(r, run)));
+        }
+    }
+}
+
+#[test]
+fn piece_failure_across_skipped_bottom_runs_keeps_published_windows_and_recovers() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 1 << 20,
+        target_run_len: 4 << 20,
+        background_threads: 1,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let runs: Vec<_> = (0..6u16)
+        .map(|g| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::Zstd, 128, &engine.core.chunks);
+            builder.limit_filter_build_bytes(0);
+            for k in g * 100..g * 100 + 32 {
+                builder
+                    .add(&k.to_be_bytes(), 0, Value::Bytes(&[b'v'; 96]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    let skipped_runs: Vec<SharedRun>;
+    let last_run: SharedRun;
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        skipped_runs = space.runs.iter().skip(1).take(4).cloned().collect();
+        last_run = Arc::clone(&space.runs[5]);
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    engine.ks().put(&5u16.to_be_bytes(), b"first").unwrap();
+    engine.ks().put(&505u16.to_be_bytes(), b"last").unwrap();
+    engine.flush().unwrap();
+
+    // Fail the second window after the first window publishes.
+    let eager = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+    engine.core.fail_piece.store(2, Ordering::Relaxed);
+    assert_eq!(
+        engine.core.compact(eager, &mut MergeWorkspace::new()),
+        Err(CompactionError::Stale)
+    );
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        for orig in &skipped_runs {
+            assert!(bottom.iter().any(|r| Arc::ptr_eq(r, orig)));
+        }
+        assert!(bottom.iter().any(|r| Arc::ptr_eq(r, &last_run)));
+    }
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    let scratch = Scratch::new("skipped-piece-refused");
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let recovered = Engine::open(&scratch.0, options()).unwrap();
+    assert_eq!(
+        recovered.ks().get(&5u16.to_be_bytes()).unwrap().as_deref(),
+        Some(&b"first"[..])
+    );
+    assert_eq!(
+        recovered
+            .ks()
+            .get(&505u16.to_be_bytes())
+            .unwrap()
+            .as_deref(),
+        Some(&b"last"[..])
+    );
+    assert_eq!(
+        recovered
+            .ks()
+            .get(&210u16.to_be_bytes())
+            .unwrap()
+            .as_deref(),
+        Some(&[b'v'; 96][..])
+    );
+    recovered.close().unwrap();
+
+    engine.core.fail_piece.store(0, Ordering::Relaxed);
+    let report = engine
+        .core
+        .compact(eager, &mut MergeWorkspace::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.kind, CompactionKind::Merge);
+    assert_eq!(report.inputs, 2);
+    let state = engine.core.read_state();
+    state.only().levels.check(&state.only().runs);
+    assert!(state.only().levels.runs()[0].is_empty());
+    let bottom = &state.only().levels.runs()[1];
+    for orig in &skipped_runs {
+        assert!(
+            bottom.iter().any(|r| Arc::ptr_eq(r, orig)),
+            "skipped bottom runs remain shared after recovery"
+        );
+    }
+    assert!(!bottom.iter().any(|r| Arc::ptr_eq(r, &last_run)));
 }

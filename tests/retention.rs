@@ -90,6 +90,10 @@ fn drop_one<T>(rng: &mut Rng, held: &mut Vec<T>) {
 /// pointer per source.
 const OWN: usize = 1 << 10;
 
+/// Each retained source keeps a small uncharged handle, such as a run's
+/// backing structure, so each is allowed this many bytes.
+const HANDLE: usize = 512;
+
 /// An engine whose memtable never fills in these tests, so that only the
 /// history its snapshots pin is retained.
 fn memtable_only() -> (Engine, Keyspace) {
@@ -174,6 +178,37 @@ fn whole_table_replaced() {
     );
 }
 
+/// A view surviving overwrites and publication is charged close to its used
+/// allocations. Pool padding is accounted separately from used arena bytes.
+fn a_snapshot_outlives_its_flushed_table() {
+    let (engine, ks) = memtable_only();
+    for key in 0..512u128 {
+        ks.put(&key.to_be_bytes(), &[1; 1007]).unwrap();
+    }
+    let arena = engine.engine_stats().active.arena_bytes;
+    let snapshot = engine.snapshot();
+    for key in 0..512u128 {
+        ks.put(&key.to_be_bytes(), &[2; 1007]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let hold = diagnostics::hold_compaction(&engine);
+    let before = engine.engine_stats();
+    let freed = freed_by(|| drop(snapshot));
+    let after = engine.engine_stats();
+    let returned = before.pool_in_use_bytes - after.pool_in_use_bytes;
+    let reserve = after.pool_reserve_bytes - before.pool_reserve_bytes;
+    let held = freed + reserve - (returned - arena);
+    let charged = before.snapshot_bytes;
+    println!("snapshot_used,charged,{charged},held,{held}");
+    assert!(
+        charged.abs_diff(held) * 10 <= held,
+        "charged {charged}, held {held}"
+    );
+    assert_eq!(after.snapshot_bytes, 0);
+    drop(hold);
+}
+
 fn engine_options() -> Options {
     let mut options = options();
     options.memtable_size = 96 << 10;
@@ -233,7 +268,7 @@ fn engine_checkpoints(seed: u64) -> usize {
             }
             let stats = engine.engine_stats();
             let sources: usize = stats.runs + stats.frozen_tables + 1;
-            let allowance = held.len() * (OWN + 8 * sources);
+            let allowance = held.len() * (OWN + 8 * sources) + stats.retained_sources * HANDLE;
             let freed = freed_by(|| held.clear());
             let dropped = engine.engine_stats();
             drop(hold);
@@ -268,6 +303,7 @@ fn engine_checkpoints(seed: u64) -> usize {
 
 #[test]
 fn dropping_snapshots_frees_no_more_than_was_reported_retained() {
+    a_snapshot_outlives_its_flushed_table();
     whole_table_replaced();
     let mut checked = 0;
     for seed in 1..=6 {

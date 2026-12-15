@@ -36,10 +36,11 @@ Accepted format versions are listed in
 No cross-version checkpoint compatibility is promised before 1.0.
 
 - Patch releases read and write the exact format of their minor release.
-- A minor release that changes any file bumps its version and notes it in
-  `CHANGELOG.md`. Recovery rejects unsupported file versions with
-  `ErrorKind::Corruption` without altering
-  the directory.
+- A minor release that changes the layout of existing files bumps their
+  version and notes it in `CHANGELOG.md`; files written with a newly added
+  option may be rejected by older releases without a version change. Recovery
+  rejects unsupported file versions with `ErrorKind::Corruption` without
+  altering the directory.
 - There is no in-place converter: to cross a format change, open the directory
   with the older release, read every keyspace into an engine on the target
   release, and checkpoint to a fresh directory.
@@ -80,7 +81,7 @@ Other Unix platforms are untested.
 
 1. On a clean, CI-green `dev`, run `just release-prep X.Y.Z`. It rejects older
    versions or existing tags/sections, updates `Cargo.toml`, `Cargo.lock` and
-   `tools/bench/Cargo.lock`, prepends a `CHANGELOG.md` section from
+   the lockfiles under `tools/`, prepends a `CHANGELOG.md` section from
    conventional commits since the previous tag (folding `## Unreleased`), and
    commits `chore: release X.Y.Z`. Review the generated list and update the
    [installation tag](../README.md#install) in the release commit. The script
@@ -93,8 +94,8 @@ Other Unix platforms are untested.
 3. In the [GitHub Releases UI](https://github.com/jo-cube/tessera/releases/new),
    create tag `vX.Y.Z` on `main`, write release notes and publish. The
    **release** workflow runs three jobs on the same resolved commit:
-   - **prepare:** validates the tag matches `Cargo.toml`, both lockfiles,
-     `origin/main` ancestry and `CHANGELOG.md`.
+   - **prepare:** validates the tag matches `Cargo.toml`, `Cargo.lock` and the
+     lockfiles under `tools/`, plus `origin/main` ancestry and `CHANGELOG.md`.
    - **verify:** runs the full **ci** workflow with `package: true` (all four
      platforms + MSRV) and uploads the checked `.crate` artifact.
    - **publish:** adopts the release if it has no assets (or creates a draft),

@@ -48,6 +48,13 @@ impl<'a> WriteKind<'a> {
     }
 }
 
+/// Shared partition-lock acquisitions by the threads of one stripe, on a cache
+/// line of their own so that counting them adds no sharing between readers.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Default)]
+#[repr(align(128))]
+struct ReadLocks(std::sync::atomic::AtomicU64);
+
 /// Aligned so that waits and background builds, which write it, share no
 /// line with the engine's read-only settings.
 #[derive(Default)]
@@ -79,7 +86,7 @@ pub(super) struct Progress {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) write_lock_wait_ns: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) read_locks: std::sync::atomic::AtomicU64,
+    read_locks: [ReadLocks; super::handle::OPEN_STRIPES],
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) catalog_read_locks: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "diagnostics"))]
@@ -151,18 +158,39 @@ impl Progress {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts one state-lock acquisition and the time from `start` until it
-    /// held the lock, the writer-priority gate included.
+    /// Counts one exclusive state-lock acquisition and the time from `start`
+    /// until it held the lock, the writer-priority gate included.
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) fn note_lock(&self, exclusive: bool, start: std::time::Instant) {
+    pub(super) fn note_write_lock(&self, start: std::time::Instant) {
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let (count, wait) = if exclusive {
-            (&self.write_locks, &self.write_lock_wait_ns)
-        } else {
-            (&self.read_locks, &self.read_lock_wait_ns)
-        };
-        count.fetch_add(1, Ordering::Relaxed);
-        wait.fetch_add(ns, Ordering::Relaxed);
+        self.write_locks.fetch_add(1, Ordering::Relaxed);
+        self.write_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Counts one shared state-lock acquisition on the thread's stripe.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn note_read_lock(&self) {
+        self.read_locks[super::handle::open_stripe()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the time since `waiting`, if the shared acquisition had to wait.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn note_read_wait(&self, waiting: Option<std::time::Instant>) {
+        if let Some(start) = waiting {
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.read_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// Shared state-lock acquisitions so far, over all stripes.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn read_locks(&self) -> u64 {
+        self.read_locks
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Charges one writer wait at the level-0 stop, counted and timed.
@@ -1556,7 +1584,7 @@ mod tests {
         let job = core.begin_flush().unwrap();
         let table = Arc::clone(job.claim.cohort().table(0).unwrap());
         assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
-        let (held, charged) = (table.held_by_snapshots(), table.memory().charged);
+        let (held, charged) = (first.tables[0].memory().charged, table.memory().charged);
         assert!(0 < held && held < charged, "held {held} of {charged}");
         drop(table);
         job.build().publish();
@@ -1572,6 +1600,34 @@ mod tests {
         assert_eq!(core.stats().snapshot_bytes, charged);
         drop(whole);
         assert_eq!(core.stats().snapshot_bytes, 0);
+    }
+
+    /// Whole-table and earlier views share one shrinking retirement charge,
+    /// whichever of them is released first.
+    #[test]
+    fn retired_memtables_follow_the_surviving_views() {
+        for whole_first in [false, true] {
+            let core = fixture(0);
+            core.put(b"key", &[1; 4096]).unwrap();
+            let before = core.snapshot();
+            core.put(b"key", &[2; 4096]).unwrap();
+            let job = core.begin_flush().unwrap();
+            let whole = core.snapshot();
+            job.build().publish();
+            assert_memtable_ledger(&core, 0);
+            let survivor = if whole_first {
+                drop(whole);
+                before
+            } else {
+                drop(before);
+                whole
+            };
+            assert_memtable_ledger(&core, 0);
+            assert_eq!(core.read_shared().retained().sources, 1);
+            drop(survivor);
+            assert_memtable_ledger(&core, 0);
+            assert_eq!(core.read_shared().retained().bytes, 0);
+        }
     }
 
     /// A merge workspace's decode buffers and contexts are charged with its

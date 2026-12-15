@@ -5,8 +5,9 @@
 //! A job's coordinator submits its tasks as a [`Batch`], collects the
 //! results and publishes them. Whenever the idle pool threads cannot take
 //! every queued ticket, because the pool is busy, stopped or never started,
-//! the coordinator runs its own unstarted tasks, so a job never waits for a
-//! task nobody can start.
+//! a coordinator collecting with [`Batch::next`] runs its own unstarted
+//! tasks, so a job never waits for a task nobody can start; one collecting
+//! with [`Batch::next_finished`] does so only while none of its tasks runs.
 //! Tasks own what they read: safe Rust lends nothing to a long-lived thread.
 
 use std::collections::VecDeque;
@@ -150,6 +151,17 @@ impl Pool {
     pub(super) fn idle(&self) -> usize {
         self.lock().idle
     }
+
+    /// Whether every thread waits and no ticket is queued. A woken thread
+    /// counts as idle until it takes a ticket, so `idle` alone may count a
+    /// thread that a queued ticket will occupy. From here, while at most one
+    /// ticket per thread is queued, each has an idle thread, since taking a
+    /// ticket lowers both counts together.
+    #[cfg(test)]
+    pub(super) fn quiet(&self) -> bool {
+        let queues = self.lock();
+        queues.idle == queues.threads.len() && queues.tickets.iter().all(VecDeque::is_empty)
+    }
 }
 
 struct State<T> {
@@ -233,6 +245,18 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
     /// The next finished result, in completion order, or `None` once every
     /// submitted task's result is taken. A task's panic resumes here.
     pub(super) fn next(&self) -> Option<T> {
+        self.collect(true)
+    }
+
+    /// Like [`Batch::next`], but while any of this batch's tasks runs it
+    /// waits for a result instead of running an unstarted task itself, so a
+    /// coordinator that starts tasks as others finish stays free to start
+    /// them. With none running it runs one as `next` does.
+    pub(super) fn next_finished(&self) -> Option<T> {
+        self.collect(false)
+    }
+
+    fn collect(&self, help_while_running: bool) -> Option<T> {
         let mut state = lock(&self.shared);
         loop {
             if let Some(done) = state.done.pop_front() {
@@ -247,7 +271,10 @@ impl<'p, T: Send + 'static> Batch<'p, T> {
             let queued: usize = pool.tickets.iter().map(VecDeque::len).sum();
             let free = !pool.stopped && pool.idle >= queued;
             drop(pool);
-            if !free && let Some(task) = state.unstarted.pop_front() {
+            if !free
+                && (help_while_running || state.running == 0)
+                && let Some(task) = state.unstarted.pop_front()
+            {
                 drop(state);
                 return Some(task());
             }

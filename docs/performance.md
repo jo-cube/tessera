@@ -61,14 +61,16 @@ For what `Stats::memory_used` counts and what sits outside it, see
 - **Large sorted writes:** large batches build runs directly outside partition
   locks, skipping the memtable and first flush; see
   [Bulk loading and write-heavy tuning](guide.md#bulk-loading-and-write-heavy-tuning).
-- **Point reads and scans:** point lookups probe the key's partition memtables,
-  then at most one run per disjoint directory group (pruned by key range,
-  Bloom filter and sequence bound before decoding one block per admitted
-  candidate into reused thread-local buffers). `multi_get` sorts keys and
-  decodes each block once per call. Scans merge memtables with one cursor per
-  disjoint group, skipping runs whose prefix filter rules out the scan's
-  prefix. As flushes accumulate, scans can merge multiple
-  generations before the [writer stop](guide.md#waits).
+- **Point reads and scans:** point lookups probe the key's partition
+  [memtable trees](../ARCHITECTURE.md#data-flow). Keys that differ early
+  in their inline heads need fewer arena reads, including on scan seeks.
+  A lookup then probes at most one run per disjoint directory group
+  (pruned by key range, Bloom filter and sequence bound before decoding
+  one block per admitted candidate into reused thread-local buffers).
+  `multi_get` sorts keys and decodes each block once per call. Scans merge
+  memtables with one cursor per disjoint group, skipping runs whose
+  prefix filter rules out the scan's prefix. As flushes accumulate, scans can
+  merge multiple generations before the [writer stop](guide.md#waits).
 
 ## Tuning trade-offs
 

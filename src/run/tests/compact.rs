@@ -440,7 +440,8 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
         };
         let keep = |key: &[u8]| key < b"k06000".as_slice();
         let serial = compact_with(&views, keep, limits, &cuts, &mut MergeWorkspace::new()).unwrap();
-        for threads in [1, 4] {
+        let mut expected = None;
+        for threads in [1, 2, 4] {
             let parallel = compact_parallel(
                 &views,
                 keep,
@@ -451,6 +452,12 @@ fn subcompactions_match_serial_versions_tombstones_sequences_and_cuts() {
                 &mut MergeWorkspace::new(),
             )
             .unwrap();
+            let bytes: Vec<_> = parallel
+                .runs
+                .iter()
+                .map(|r| r.as_bytes().into_owned())
+                .collect();
+            assert_eq!(&bytes, expected.get_or_insert_with(|| bytes.clone()));
             assert_eq!(merged(&serial), merged(&parallel));
             assert_eq!(serial.stats, parallel.stats);
             assert!(parallel.stats.copies_collapsed > 0);
@@ -491,13 +498,17 @@ fn subcompactions_share_limits_and_fall_back_with_tight_workspace() {
         max_workspace_bytes: needed,
         ..UNLIMITED
     };
+    assert!(matches!(
+        super::super::plan_pieces(&views, limits, &OutputCuts::default(), 4, 256 << 10).unwrap(),
+        super::super::BuildPlan::Workspace
+    ));
     let out = compact_parallel(
         &views,
         |_| true,
         limits,
         &OutputCuts::default(),
         4,
-        limits.target_run_len,
+        256 << 10,
         &mut MergeWorkspace::new(),
     )
     .unwrap();
@@ -544,13 +555,24 @@ fn subcompaction_splits_balance_whole_runs_and_leave_one_tail() {
         (b"c".as_slice(), 20),
     ];
     assert_eq!(partition_starts(&repeated, 100, 2), [b"b".as_slice()]);
+    let pair = [(b"a".as_slice(), 100), (b"b".as_slice(), 100)];
+    assert_eq!(partition_starts(&pair, 100, 2), [b"b".as_slice()]);
 }
 
 #[test]
-fn fewer_than_two_estimated_full_runs_use_the_serial_builder() {
+fn parallel_builds_start_at_two_estimated_full_runs() {
     let runs = parallel_inputs();
     let views: Vec<_> = runs.iter().map(Run::view).collect();
     let stored: usize = views.iter().map(|v| v.frame_bytes()).sum();
+    for runs in 2..=4 {
+        let super::super::BuildPlan::Parts(plan) =
+            super::super::plan_pieces(&views, UNLIMITED, &OutputCuts::default(), 4, stored / runs)
+                .unwrap()
+        else {
+            panic!("several full runs")
+        };
+        assert!(plan.workers >= runs);
+    }
     for target in [stored, stored / 2 + 1] {
         let limits = CompactLimits {
             max_workspace_bytes: 64 << 20,
@@ -639,7 +661,8 @@ fn compact_parallel<'a>(
     workspace: &'a mut MergeWorkspace,
 ) -> Result<Compacted, ReadError> {
     let pool = crate::chunk::ChunkPool::new(0);
-    let Some(plan) = super::super::plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)?
+    let super::super::BuildPlan::Parts(plan) =
+        super::super::plan_pieces(inputs, limits, cuts, threads, estimated_run_bytes)?
     else {
         return super::super::compact_with_in(
             inputs,
@@ -652,7 +675,18 @@ fn compact_parallel<'a>(
     };
     let parts = (0..plan.pieces())
         .map(|at| {
-            super::super::compact_piece(inputs, &mut keep_tombstone, &plan, at, cuts, (&pool, &[]))
+            super::super::compact_piece(
+                inputs,
+                &mut keep_tombstone,
+                &plan,
+                at,
+                cuts,
+                (&pool, &[], None),
+            )
+            .map_err(|error| match error {
+                super::super::CompactBuildError::Read(error) => error,
+                super::super::CompactBuildError::OutputLimit { .. } => unreachable!(),
+            })
         })
         .collect();
     super::super::assemble_pieces(&plan, parts)

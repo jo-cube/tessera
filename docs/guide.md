@@ -137,6 +137,36 @@ engine.checkpoint()?;
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
   trade-offs.
+- **Many writers of independent updates:** first group updates into larger
+  `Engine::write` batches if you can. Batches of hundreds of operations are
+  faster than small `write_each` ones and stay atomic. If batches must stay
+  small and their records are independent, `Engine::write_each` lets them
+  proceed in parallel on different partitions, where `write` makes
+  overlapping batches spanning partitions take turns; see
+  [its guarantees](#operations-and-consistency).
+  - **When it pays:** three or more threads writing at full speed. Point
+    reads beside them also wait much less than beside small `write` batches.
+  - **When it does not:** two writers can be somewhat slower than with
+    `write`, for example on separate, interleaved keys: they no longer move
+    in step, so each memtable covers more scattered keys and flushing costs
+    more. A lone writer, or a batch of 32 operations or more, takes `write`'s
+    path and performs the same. Measure with your own workload.
+  - **What must stay on `write`:** anything that must apply whole, such as
+    rows with their indexes or state with its source offsets. A checkpoint
+    taken during a `write_each` call may hold only part of it, so write a
+    durable source offset with `write`, after the call returns.
+
+  Retry the unapplied positions only when that is safe against writes in
+  between, as in an idempotent replay where each key has one writer:
+
+  ```rust,ignore
+  if let Err(e) = engine.write_each(&batch) {
+      for i in e.unapplied_indices() {
+          retry.push(events[i].clone());
+      }
+      return Err(e);
+  }
+  ```
 - **Level-0 peak:** heavy updates consume compaction credits before the
   [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
   pending frozen cohorts finishing their flush.
@@ -152,7 +182,17 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   `Engine::write` applies a `WriteBatch` atomically across any number of
   keyspaces of the same engine; later operations on a key win, and a failed
   batch applies nothing. A batch referencing a dropped keyspace fails whole
-  with `ErrorKind::KeyspaceDropped`.
+  with `ErrorKind::KeyspaceDropped`. `Engine::write_each` applies a batch in
+  parts, each the operations that share a partition.
+  Each part is atomic and admitted like a write of its own; operations on one
+  key apply in batch order; other writes may apply between parts; reads,
+  snapshots and checkpoints taken during the call may hold any parts applied
+  so far, a later operation without an earlier one. After success every
+  operation is applied. The call first checks every key, value, record and
+  keyspace and applies nothing if a check fails; after that it stops at the
+  first part that fails, for example because a keyspace was dropped
+  meanwhile, and `Error::unapplied_indices` lists the positions it did not
+  apply.
 - **Latest-state reads:** `Keyspace::get` copies the latest value. `Engine::reader`
   returns a `Reader` whose `get` and `multi_get` each see the state of their
   moment (`multi_get` is consistent across its keys; separate calls may see
@@ -179,9 +219,13 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   prefixes. On keyspaces where prefix or narrow range scans often hit
   absent prefixes, declare a
   [`PrefixFilter`](options.md#keyspaceoptionsprefix_filter) through
-  `Engine::keyspace_with` (for example `PrefixFilter::Segments { delim: b'/', count: 2 }`
-  for `item/<id>/<location>`). Include the trailing delimiter in the scan
-  prefix (for example `b"item/42/"` with `count: 2`).
+  `Engine::keyspace_with`. For `<item>/<location>/<date>` keys, use
+  `PrefixFilter::Segments { delim: b'/', count: 2 }` when scans only query
+  `<item>/<location>/`, or `PrefixFilter::SegmentsUpTo { delim: b'/', count: 2 }`
+  when they query both `<item>/` and `<item>/<location>/`. A scan prefix uses a
+  level only if it includes that level's trailing delimiter: `b"42/7/"` uses
+  level 2, while `b"42/7"` uses level 1 under `SegmentsUpTo` and nothing under
+  `Segments`.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.
@@ -338,9 +382,10 @@ compaction and report its error if that fails.
 in its runs, including retained versions and tombstones, excluding
 memtables); memtable bytes are shared and not split per keyspace.
 A write group admitted together can land up to one group (at most 1 MiB of
-payload) past the writer ceiling `W`. Checked-out reader buffers, queued
-write-queue copies (up to 1 MiB per waiting writer),
-allocator overhead and native Zstandard contexts sit outside the budget.
+payload) past the writer ceiling `W`. Checked-out reader buffers, copies of
+batches being queued or combined (up to 1 MiB of payload per writer), one
+small batch buffer kept per writing thread, allocator overhead and native
+Zstandard contexts sit outside the budget.
 See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
 capacity and ownership. Readers only charge retained capacity; they never wait
 on the budget. On Linux with glibc,
@@ -446,7 +491,8 @@ and snapshot gets. Multi-gets bypass it.
   joins both workers, then the pool, and releases `LOCK` without writing to
   disk. Closing wakes waiting writers with `Stopped` without waiting for
   background progress; a refused write takes no sequence number and leaves no
-  partial batch. Writes already applying finish. After `close`, writes,
+  partial batch, except that a `write_each` call keeps the parts it applied
+  before the refusal. Writes already applying finish. After `close`, writes,
   latest-state reads (including every step of a scan), keyspace changes and
   checkpoints fail with `Stopped`.
   `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
@@ -505,8 +551,9 @@ unsupported, and CRC-32 detects accidental corruption rather than tampering.
 ### Errors
 
 Match on `Error::kind()`. `Display` gives details, `Error::path()` returns the
-failing path (if any), `source()` returns the underlying `io::Error`, and
-`From<Error> for io::Error` maps kinds for `?` ergonomics.
+failing path (if any), `Error::unapplied_indices()` lists the batch positions
+a failed `write_each` did not apply, `source()` returns the underlying
+`io::Error`, and `From<Error> for io::Error` maps kinds for `?` ergonomics.
 
 | Kind | Cause | Typical response |
 | --- | --- | --- |
@@ -527,7 +574,8 @@ synchronous work where needed and `Engine::close` returns `ErrorKind::Background
 If a writer waiting at the level-0 stop or at `memory_limit` then compacts
 itself and that fails, the write returns the compaction's error: `Corruption` for damaged or
 conflicting inputs, `MemoryLimit` for a range over the compaction's output
-allowance. The write used no sequence number.
+allowance. The refused write, or the refused part of a `write_each` call,
+used no sequence number.
 
 ### Limits
 

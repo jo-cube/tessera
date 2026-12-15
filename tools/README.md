@@ -52,6 +52,11 @@ counts; per-partition ones; striped ones), as `diagnostics::shared_writes`
 counts them. Each lock acquisition counts once. Fewer engine-wide writes per
 operation is what lets an operation scale across cores.
 
+`--segment-levels` also runs alone: on keys with two and five prefix levels it
+compares no prefix filter, `Segments` and `SegmentsUpTo` by filter bits and
+prefix hashes per record and, with two levels, by blocks decoded per absent
+and present prefix scan.
+
 Audit flags: `--copy-audit` prints, per bottom input segment of every level-0
 → bottom merge, how many blocks could be copied verbatim (no other input's key
 in range, all sequences 0, no tombstone), and the level-0 block bytes those

@@ -26,7 +26,13 @@ large write ─▶ private runs ────────────────
 - **Partitioned memtables.** At open, the engine creates `K` partitions (see
   [partition count](docs/options.md#partition-count)).
   Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
-  chunk pool. Each tree holds only the newest update
+  chunk pool. A node holds up to 32 entries or children in one allocation.
+  Branch separators refer to full keys in the append-only arena. Between
+  two separators, every search key shares their common prefix. Nodes skip
+  those bytes and compare inline heads (two bytes in leaves, four in
+  branches), fetching full keys on ties. An open boundary gives no common
+  prefix. A write above the table maximum follows the right edge directly.
+  Each tree holds only the newest update
   per key; versions are shared trees pinned by snapshots rather than in-tree
   chains. Each entry charges arena bytes (including overwritten payloads), 80 B
   overhead, and its 1–5 B keyspace prefix. A write descends its tree once,
@@ -143,7 +149,21 @@ large write ─▶ private runs ────────────────
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
   built concurrently on the builder pool by up to `background_threads` within a
-  shared output allowance. Admission gives priority to flushes, then
+  shared output allowance. Before piece planning, a level-0 → bottom merge
+  omits any bottom run strictly inside the sources' key span that holds no
+  level-0 key, is already normalised, uses the keyspace's active dictionary
+  and carries a prefix filter of its current rule (or none if the rule is
+  `PrefixFilter::None`); mandatory piece boundaries around the
+  omitted runs keep every published window ordered and non-overlapping. Piece planning, the same for any thread count,
+  weights each indivisible bottom run by its stored bytes plus overlapping
+  level-0 block bytes and cuts level-0 ranges outside bottom runs into balanced
+  ~1-run pieces at index fence keys, so both bottom-heavy and level-0-heavy
+  merges keep builders busy without creating short trailing runs. A merge
+  without a publication cut keeps one output reservation if its bottom
+  input exceeds the piece budget. All builders of that range draw from the
+  same reservation and retry together on exhaustion. A smaller bottom input
+  without a cut takes the ordinary build path.
+  Admission gives priority to flushes, then
   reclaiming pieces, ordinary pieces and training, oldest first within
   each class. A piece's output request is what its builder reserves, estimated from its
   inputs: their stored bytes plus an eighth for recompression, 64 bytes of
@@ -280,7 +300,14 @@ from sorted records with bounded raw buffering.
   Bloom over the distinct prefixes found in its records (10 bits per distinct
   prefix), built unconditionally on non-bottom runs (so scattered-update level-0
   flushes still prune beside writers) and kept on bottom runs when at least 16
-  records share each distinct prefix (at most 0.625 bits per record). Building
+  records share each distinct prefix (at most 0.625 bits per record per kept
+  level). Under `PrefixFilter::SegmentsUpTo { delim, count }`, levels
+  `1..=min(count, 64)` share one Bloom filter per run (distinct levels carry
+  different delimiter counts, so slices never collide across levels); each level
+  is gated independently on bottom runs, tight build budgets drop the largest
+  level first so coarser levels survive, and each run records a 64-bit mask of
+  kept levels so a scan makes a single Bloom probe at the deepest kept level
+  present in its shared prefix. Building
   it holds 8 bytes per distinct prefix; a compaction builder reserves the
   remaining hash workspace on bottom runs (or a quarter on non-bottom runs),
   with a 64 KiB floor beyond admitted workspace. A copied settled block is
@@ -289,8 +316,10 @@ from sorted records with bounded raw buffering.
   is tagged with the canonical `u64` encoding of its declarative rule (0 for
   none); because rules are declarative, every build path builds them without
   calling user code, recovery validates every persisted prefix filter against
-  the rule decoded from its own tag, and probes match only when the run's tag
-  equals the keyspace's current rule tag.
+  the rule decoded from its own tag (for `SegmentsUpTo` it also rejects an
+  empty kept-levels mask or one with bits beyond `min(count, 64)`, and checks
+  each key's prefixes at the kept levels only), and probes match only when the
+  run's tag equals the keyspace's current rule tag.
   Every run records
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
@@ -339,8 +368,13 @@ from sorted records with bounded raw buffering.
   Eviction clears that flag; an idle set may pin up to two blocks evicted
   after it went idle, uncharged, until its next read or thread exit. Scan and multi-get
   workspaces include their retained Rust capacity in the same idle charge.
-- **Point lookups and multi-get.** A latest-state lookup takes only its key's
-  partition read lock to probe the active memtable, releases the lock, checks
+- **Point lookups and multi-get.** A latest-state get probes the active memtable
+  under its key's partition read lock. If the lock is busy during a
+  [multi-partition batch](#concurrency), the get can instead try the
+  partition's job mutex once and copy a live keyspace's active record
+  (including a tombstone) whose sequence precedes the group's reservation.
+  Any other result requires the ordinary lock. After an active miss the get
+  releases the lock, checks
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
   none are frozen), and searches the keyspace's `RunDirectory` (at most one
   candidate per group by binary search, pruned by key range, Bloom filter and
@@ -395,7 +429,10 @@ from sorted records with bounded raw buffering.
   merge frontier. When every key in bounds shares one prefix under the
   keyspace's current `PrefixFilter`, a group whose run at the seek target carries
   a matching-tag prefix filter that rules that prefix out decodes nothing: that
-  run lies above the bounds, and so do later ones. Identical copies of an update deduplicate; differing copies
+  run lies above the bounds, and so do later ones. Under `SegmentsUpTo` the
+  prefix probed in each run is the one at that run's deepest kept level
+  complete within the shared bytes; a run that keeps none of those levels is
+  read. Identical copies of an update deduplicate; differing copies
   at the same key and sequence fail with `ErrorKind::Corruption`.
 
 ## Memory accounting
@@ -422,7 +459,8 @@ steps before insertion and spends it under its existing partition lock. Unused
 credit is less than one step per active partition and is returned at freeze.
 Frozen tables carry exact charges; publication moves them to the retained
 account. The last whole-table reference releases its part, leaving the newest
-snapshot view's tree plus history pinned since the oldest view. View teardown
+snapshot view's tree plus history detached between the oldest and newest
+surviving views. View teardown
 updates this estimate and returns credit after releasing its nodes and arena.
 Unique families update credit without a mutex acquisition; families with views
 serialize accounting, view creation and view teardown under a family-local
@@ -434,17 +472,19 @@ only ledger totals,
 without catalog or pool locks or a retired-memtable scan. Writes between
 credit refills make no shared ledger write.
 
-A writer is admitted in one loop (`admit_at`): under its partition lock it
-checks the level-0 stop, the partition's pacing debt and memory, in that
-order. Any wait releases the lock, and all three are checked again once it
-is retaken; single-partition write groups and multi-partition batches share
-it. The stop is a hold with no grant, and it and the credit hold share one
-wait: request a compaction pass, and another whenever one ends with the hold
-in place; after a failed pass or a stopped worker the writer compacts
-itself. Memory has one wait too: a writer over its ceiling asks for relief
-and waits; the compaction worker relieves before its next step, freeing
-memory or deciding that nothing more can be freed, and one relief answers
-every writer waiting when it starts (see
+A writer to one partition, alone or leading a group, is admitted in one loop
+(`admit_at`): under its partition lock it checks the level-0 stop, the
+partition's pacing debt and memory, in that order. Any wait releases the
+lock, and all three are checked again once it is retaken. Multi-partition
+batches make the same checks in the same order over all their partitions
+(`apply_wide`); a combined group that would have to wait splits, so that each
+caller waits alone. The stop is a hold with no grant, and it and the credit
+hold share one wait: request a compaction pass, and another whenever one ends
+with the hold in place; after a failed pass or a stopped worker the writer
+compacts itself. Memory has one wait too: a writer over its ceiling asks for
+relief and waits; the compaction worker relieves before its next step,
+freeing memory or deciding that nothing more can be freed, and one relief
+answers every writer waiting when it starts (see
 [Memory and admission](docs/guide.md#memory-and-admission)). Relief
 compacts first while level 0 is at its stop and finishes the worker's own
 training attempt before waiting for builds in flight. If another rotation
@@ -458,7 +498,7 @@ Admission waits for level 0, pacing and memory use the
 ledger. Returned or shrunk charges, publications, compaction steps, relief
 answers and pass ends wake its waiters. Writers also wait directly on the
 cohort queue for room or release, on ingest gates and on replies from the
-partition write queue.
+partition write queue or the multi-partition batch queue.
 
 ## Checkpoints
 
@@ -466,8 +506,10 @@ A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
 and a COW snapshot of each active table at one sequence ceiling, then writes
 files outside those locks; level 0 is unchanged. Each run is written once
-under a stable `u128` ID (exact run bytes, key and prefix filter words, the
-prefix filter rule's tag, the key filter length and a CRC-32) and reused by later
+under a stable `u128` ID (exact run bytes, key and prefix filter words — with
+an 8-byte kept-levels mask prepended to the prefix filter words for
+`SegmentsUpTo` — the prefix filter rule's tag, the key filter length and a
+CRC-32) and reused by later
 checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that
@@ -542,7 +584,8 @@ or sequence order disagree as `ErrorKind::Corruption`.
   way when no tickets arrived. Under contention, writers build their ticket
   outside the mutex, transition `Applying` to `ApplyingWithWaiters` while
   enqueuing, and poll an atomic readiness flag briefly before parking on the
-  ticket's condvar; the active applier drains up to 64 groupable requests
+  ticket's condvar. These tickets poll independently of reader contention.
+  The active applier drains up to 64 groupable requests
   (capped at 1 MiB of payload), admits the group once, applies each fitting
   run in one sequence allocation, and hands `Lead` to the next waiting ticket
   (or returns to `Idle`). Requests larger than 1 MiB (or batches at or above
@@ -566,17 +609,75 @@ or sequence order disagree as `ErrorKind::Corruption`.
   since safe Rust lends nothing to a long-lived thread. A coordinator collects
   its tasks' results and, whenever the idle builders cannot take every queued
   task (busy, stopped, or woken for other jobs' tasks), runs its own unstarted
-  tasks, so no job waits on a task nobody can start. A task's panic resumes in its coordinator after the job's running
+  tasks, so no job waits on a task nobody can start. A piecewise merge's
+  coordinator does so only while none of its pieces builds, so it stays free
+  to start and publish pieces as others finish.
+  A job with one publication can still divide the build at index keys.
+  Each estimated full run of input gets a task, with the remainder in the
+  last task. The estimate excludes index and filter bytes and allows for
+  one straddling block per input, up to a sixteenth of a run. Equal keys
+  stay together. The coordinator assembles the results
+  in key order. Single-output neighbour merges stay intact. The workspace
+  charge covers planning and every active builder. If the index scratch
+  cannot fit, or only one builder fits, diagnostics report `workspace`.
+  A task's panic resumes in its coordinator after the job's running
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
-- **Batches and shutdown.** Single-partition batches use the partition's write
-  queue; multi-partition batches lock every touched partition in ascending
-  order (`write_batch_multi`). Sixteen cache-line-aligned open-state stripes let
+- **Multi-partition batches.** A leader drains queued callers into its own
+  first group (up to 16 batches, 2048 operations and 1 MiB of payload in
+  total) and hands leadership directly to the next waiting caller when it
+  leaves. Larger individual requests skip the queue. An uncontended small
+  batch (under 32 operations with no waiters) stays borrowed, and the leader
+  drains at most one warm follow-up group before releasing leadership. The
+  leader groups operation indexes by partition, locks the union in ascending
+  order and reserves one contiguous sequence range after admission; each
+  operation keeps its original offset. A group that fails admission or a
+  keyspace-liveness check splits before reservation so each caller waits or
+  fails independently. Any group of at least 32 operations publishes for
+  parallel partition inserts so both drained callers and late arrivals can
+  claim partitions while the leader retains every exclusive guard; the leader
+  finishes unclaimed or abandoned work and restores every partition before
+  unlocking. Waiting callers and helpers poll briefly off-lock before
+  parking on a condition variable. Restoring a partition empties its
+  job slot under the same mutex used by point lookups, so no lookup can
+  still access the old state after publication. A reader that must wait
+  for a partition lock signals the wide queue. If a wide group starts while the hint is
+  set, callers starting a ticket wait skip polling. A contended reader
+  acquiring its lock clears the hint even if others still wait. Helpers
+  keep their bounded poll for commit. Each queued caller
+  receives one reply, and parallel helpers finish on the group's commit
+  state. The leader marks it committed once every partition insert is
+  applied; a drop guard marks it aborted on an earlier unwind so no
+  participant hangs.
+  Per-thread caches recycle wait slots and small queued batch buffers.
+  Single-partition batches stay on their partition's write queue.
+- **Batches without atomicity.** `Engine::write_each` calls `write` for a
+  batch on one partition, one of 32 operations or more, or a call meeting
+  no other `write_each` call. The test is a counter of calls in flight,
+  raised and lowered once per call whose batch spans partitions and is small
+  enough to slice; it shares the line of the sequence counter, which every
+  slice moves anyway. A larger batch gains little from
+  slicing: the atomic path already spreads it over partitions with helpers
+  and commits concurrent callers together, while callers left to run apart
+  drift, so that each memtable holds more scattered keys and flushes and
+  merges cost more. A batch to slice is first checked as `write` checks it
+  (engine, sizes, live keyspaces); one charged at least the bulk-ingest
+  minimum goes to `write` instead. It is then split by partition with a
+  stable counting sort, so operations on one key keep their order, and each
+  partition's slice goes through that partition's write queue: admitted,
+  checked for its own keyspaces' liveness and ingest gates, and sequenced
+  like any single-partition batch. A slice borrows the caller's batch and is
+  copied only if it queues. The partition order is drawn per call, since
+  callers visiting partitions in one fixed order convoy behind each other.
+  The call stops at the first failed slice; the error records applied
+  positions in a 32-bit mask.
+- **Shutdown.** Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line. Point operations
   resolve routing before taking a stripe, so a custom `PartitionKey` rule
   cannot block close while holding one. Before draining those
-  stripes exclusively, `Engine::close` sets the core's closing latch, closes
-  every write queue and notifies the ledger, ingest gate and cohort waits.
+  stripes exclusively, `Engine::close` sets the core's closing latch, stops
+  the multi-partition batch queue and every partition write queue, and
+  notifies the ledger, ingest gate and cohort waits.
   Admission and writer waits check that one latch, including ingestion's wait
   for earlier cohorts to release. Each notification pairs with the wait's
   mutex or registered ledger predicate so a writer cannot miss shutdown while
@@ -616,8 +717,9 @@ or sequence order disagree as `ErrorKind::Corruption`.
   filters would cost the most RAM where lookups usually hit. Opt-in per-keyspace
   prefix filters are decoupled from memtable routing, persisted with each
   keyspace, and built unconditionally on upper runs and with a 16-record density
-  gate on bottom runs so absent prefix scans skip excluded runs in both settled
-  stores and scattered-update level-0 flushes.
+  gate on bottom runs (applied to each level separately under `SegmentsUpTo`)
+  so absent prefix scans skip excluded runs in both settled stores and
+  scattered-update level-0 flushes.
 - **Generation cascades (4-flush initial generation, trigger 8, stop 20),
   piecewise merges, erasure and copy-forward.** Batching 8-flush generations
   (4 flushes for the first generation while deeper levels are empty) reduces

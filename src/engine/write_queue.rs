@@ -327,6 +327,7 @@ enum OpRef<'a> {
         batch: &'a WriteBatch,
         charge: usize,
     },
+    Slice(each::Slice<'a>),
 }
 
 impl<'a> OpRef<'a> {
@@ -336,6 +337,7 @@ impl<'a> OpRef<'a> {
                 keyspace, value, ..
             } => resources::WriteKind::for_single(keyspace, value),
             Self::Batch { batch, .. } => resources::WriteKind::for_batch(batch),
+            Self::Slice(slice) => slice.write_kind(),
         }
     }
 
@@ -348,6 +350,13 @@ impl<'a> OpRef<'a> {
             }
             Self::Batch { batch, .. } => {
                 for ks in batch.keyspace_ids() {
+                    if !out.contains(&ks) {
+                        out.push(ks);
+                    }
+                }
+            }
+            Self::Slice(slice) => {
+                for &ks in slice.keyspaces() {
                     if !out.contains(&ks) {
                         out.push(ks);
                     }
@@ -366,6 +375,7 @@ impl<'a> OpRef<'a> {
                     }
             }
             Self::Batch { batch, .. } => batch.payload_bytes(),
+            Self::Slice(slice) => slice.payload_bytes(),
         }
     }
 
@@ -375,6 +385,7 @@ impl<'a> OpRef<'a> {
                 KeyPrefix::new(keyspace).as_bytes().len() + self.payload_bytes() + ENTRY_OVERHEAD
             }
             Self::Batch { charge, .. } => charge,
+            Self::Slice(slice) => slice.charge(),
         }
     }
 
@@ -382,6 +393,7 @@ impl<'a> OpRef<'a> {
         match self {
             Self::Single { .. } => 1,
             Self::Batch { batch, .. } => batch.len() as u64,
+            Self::Slice(slice) => slice.len() as u64,
         }
     }
 
@@ -395,6 +407,7 @@ impl<'a> OpRef<'a> {
                 }
             }
             Self::Batch { batch, .. } => batch.check_live(),
+            Self::Slice(slice) => slice.check_live(),
         }
     }
 
@@ -402,6 +415,7 @@ impl<'a> OpRef<'a> {
         match self {
             Self::Single { keyspace, key, .. } => part.gated(keyspace, key),
             Self::Batch { batch, .. } => part.gated_batch(batch),
+            Self::Slice(slice) => slice.gated(part),
         }
     }
 }
@@ -702,6 +716,17 @@ impl Core {
         })
     }
 
+    /// Writes one slice of a batch to partition `p` as a single-partition
+    /// batch, copying it only if it queues.
+    pub(super) fn write_slice(&self, p: usize, slice: each::Slice<'_>) -> Result<u64, UpdateError> {
+        let can_group =
+            slice.charge() < self.bulk_ingest_min && slice.payload_bytes() <= GROUP_MAX_BYTES;
+        self.submit_single_partition(p, OpRef::Slice(slice), can_group, || Request::Batch {
+            batch: slice.to_batch(),
+            charge: slice.charge(),
+        })
+    }
+
     fn submit_single_partition(
         &self,
         p: usize,
@@ -879,9 +904,11 @@ impl Core {
                 run_count -= 1;
             }
             for _ in 0..run_count {
+                // The guard owns the ticket until it has a reply, so that a
+                // panic while writing it still completes it.
+                let op = guard.pending.front().unwrap().request.as_op();
+                let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
                 let ticket = guard.pending.pop_front().unwrap();
-                let end =
-                    self.write_preallocated(p, &mut part, ticket.request.as_op(), &mut next_seq);
                 guard.completed.push((ticket.reply, Reply::Done(Ok(end))));
             }
             let after = self.note_active_charged(&mut part);
@@ -980,8 +1007,9 @@ impl Core {
         if first_outcome.is_none() {
             *first_outcome = Some(self.apply_single_admitted_delete(p, first));
         }
-        while let Some(ticket) = guard.pending.pop_front() {
+        while let Some(ticket) = guard.pending.front() {
             let outcome = self.apply_single_admitted_delete(p, ticket.request.as_op());
+            let ticket = guard.pending.pop_front().unwrap();
             guard.completed.push((ticket.reply, outcome.into_reply()));
         }
     }
@@ -1097,6 +1125,7 @@ impl Core {
             OpRef::Batch { batch, charge } => {
                 Self::batch_needed_for(part, batch, None, charge, room)
             }
+            OpRef::Slice(slice) => slice.needed(part, room),
         }
     }
 
@@ -1107,6 +1136,13 @@ impl Core {
         op: OpRef<'_>,
         next_seq: &mut u64,
     ) -> u64 {
+        #[cfg(test)]
+        {
+            let hook = self.before_queue_write.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         match op {
             OpRef::Single {
                 keyspace,
@@ -1129,6 +1165,11 @@ impl Core {
                 let start = *next_seq;
                 *next_seq = next_seq.wrapping_add(batch.len() as u64);
                 self.write_batch_into(p, part, batch, start)
+            }
+            OpRef::Slice(slice) => {
+                let start = *next_seq;
+                *next_seq = next_seq.wrapping_add(slice.len() as u64);
+                slice.write_into(self, p, part, start)
             }
         }
     }
@@ -1748,6 +1789,74 @@ mod tests {
         ks.put(b"after", b"ok").unwrap();
         assert_eq!(ks.get(b"after").unwrap().as_deref(), Some(&b"ok"[..]));
         engine.close().unwrap();
+    }
+
+    /// A drained ticket has its reply by the time the applier has unwound,
+    /// also when applying that ticket's own request is what panicked: in a
+    /// group admitted at once, and in one at capacity whose deletes are
+    /// admitted one by one.
+    #[test]
+    fn a_panic_writing_a_queued_request_fails_it_and_the_rest_of_its_group() {
+        for at_capacity in [false, true] {
+            let engine = Engine::in_memory(Options {
+                memory_limit: Some(64 << 20),
+                ..manual()
+            })
+            .unwrap();
+            let live = engine.keyspace("live").unwrap();
+            let empty = engine.keyspace("empty").unwrap();
+            live.put(b"k1", b"v").unwrap();
+            live.put(b"k2", b"v").unwrap();
+            let ledger = engine.core.chunks.ledger();
+            let (ceiling, reserve) = ledger.writer_limits();
+            let _pin = at_capacity.then(|| {
+                ledger.charge(
+                    crate::ledger::Account::Runs,
+                    ceiling + reserve / 2 - ledger.used(),
+                )
+            });
+            let writes = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&writes);
+            *engine.core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
+                assert!(seen.fetch_add(1, Ordering::SeqCst) == 0, "injected failure");
+            }));
+
+            let (entered, resume) = pause_before_drain(&engine.core);
+            let waiters = std::thread::scope(|scope| {
+                let applier = scope.spawn(|| live.delete(b"k1"));
+                entered.recv_timeout(HANG_GUARD).unwrap();
+                // Tickets no thread waits on, so that a missing reply shows.
+                let waiters = [(&live, b"k2"), (&empty, b"k3")].map(|(ks, key)| {
+                    let waiter = Arc::new(Waiter::new());
+                    let ticket = Ticket {
+                        request: Some(Request::single(
+                            ks.id(),
+                            &ks.shared_live(),
+                            key,
+                            Value::Tombstone,
+                        )),
+                        reply: Arc::clone(&waiter),
+                    };
+                    let queue = &engine.core.partition().write_queue;
+                    match queue.enqueue_or_enter(ticket, waiter) {
+                        Submit::Wait(waiter) => waiter,
+                        _ => panic!("the applier holds the queue"),
+                    }
+                });
+                resume.send(()).unwrap();
+                assert!(applier.join().is_err(), "the applier panics");
+                waiters
+            });
+            assert_eq!(writes.load(Ordering::SeqCst), 2, "the second write panics");
+            for (i, waiter) in waiters.iter().enumerate() {
+                let reply = &waiter.state.lock().unwrap().reply;
+                assert!(
+                    matches!(reply, Reply::Done(Err(UpdateError::ApplierPanicked))),
+                    "ticket {i}, at capacity: {at_capacity}"
+                );
+            }
+            assert_eq!(engine.core.partition().write_queue.phase(), Phase::Idle);
+        }
     }
 
     struct ModelRng(u64);

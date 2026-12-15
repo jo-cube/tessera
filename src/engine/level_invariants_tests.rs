@@ -1262,3 +1262,153 @@ fn adjacent_runs_coalesce_when_their_sum_fits_one_target_run() {
     );
     assert_eq!(scan(&engine.snapshot()).len(), 48);
 }
+
+#[test]
+fn level_0_merge_leaves_untouched_bottom_runs_shared_and_cuts_around_them() {
+    let build_clean = |pool: &crate::chunk::ChunkPool, id: u128, range: std::ops::Range<u64>| {
+        let mut builder = crate::run::RunBuilder::in_pool(crate::run::Codec::Zstd, 128, pool);
+        builder.limit_filter_build_bytes(0);
+        for i in range {
+            builder
+                .add(&key(i), 0, crate::block::Value::Bytes(&[b'b'; 80]))
+                .unwrap();
+        }
+        let run = builder.finish();
+        Arc::new(Published {
+            id,
+            largest_block: run.largest_block(),
+            run,
+            checkpoint_crc: std::sync::OnceLock::new(),
+        })
+    };
+
+    for threads in [1usize, 3] {
+        // Subcase 1: single L0 run touches B0, inserts into the gap between B3
+        // and B4, and touches B7. target_run_len is huge so without barrier
+        // cuts every merged record would collapse into one run spanning B1..B6.
+        let engine = Engine::in_memory(Options {
+            memtable_size: 1 << 20,
+            target_run_len: 4 << 20,
+            background_threads: threads,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.ks();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let bottom_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            let runs: Vec<_> = (0..8u64)
+                .map(|g| {
+                    let start = g * 100 + 10;
+                    for i in start..start + 30 {
+                        model.insert(key(i), vec![b'b'; 80]);
+                    }
+                    build_clean(&engine.core.chunks, g as u128 + 1, start..start + 30)
+                })
+                .collect();
+            bottom_runs = runs.clone();
+            let layout: Vec<_> = runs.iter().map(|r| (1, 0, Arc::clone(r))).collect();
+            space.runs = runs.into();
+            space.levels = Levels::recovered(&layout, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+            state.split_flushes = false;
+        }
+        for &k in &[15u64, 360, 720] {
+            engine.ks().put(&key(k), b"updated").unwrap();
+            model.insert(key(k), b"updated".to_vec());
+        }
+        engine.flush().unwrap();
+        let eager = CompactionPolicy {
+            max_overlap: 1,
+            ..CompactionPolicy::default()
+        };
+        let mut ws = MergeWorkspace::new();
+        let report = engine.core.compact(eager, &mut ws).unwrap().unwrap();
+        assert_eq!(report.kind, CompactionKind::Merge);
+        // Only the 1 L0 source + 2 touched bottom runs (B0 and B7) enter the job.
+        assert_eq!(report.inputs, 3, "threads={threads}: {report:?}");
+        let after_levels = level_ids(&engine);
+        assert_eq!(after_levels[0].len(), 0);
+        let after_bottom: BTreeSet<usize> = after_levels[1].iter().copied().collect();
+        for untouched in &bottom_runs[1..7] {
+            assert!(
+                after_bottom.contains(&(Arc::as_ptr(untouched) as usize)),
+                "untouched bottom run must stay shared (threads={threads})"
+            );
+        }
+        assert!(!after_bottom.contains(&(Arc::as_ptr(&bottom_runs[0]) as usize)));
+        assert!(!after_bottom.contains(&(Arc::as_ptr(&bottom_runs[7]) as usize)));
+        drop(bottom_runs);
+        assert_eq!(scan(&engine.snapshot()), model);
+        assert_bottom_normalised(&engine, "untouched-with-gap");
+
+        // Subcase 2: L0 keys land strictly outside every bottom run (before B0,
+        // in the gap between B2 and B3, and after B7), so every bottom run is
+        // skipped and outputs must be cut around all of them.
+        let engine = Engine::in_memory(Options {
+            memtable_size: 1 << 20,
+            target_run_len: 4 << 20,
+            background_threads: threads,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.ks();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let bottom_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            let runs: Vec<_> = (0..6u64)
+                .map(|g| {
+                    let start = g * 100 + 20;
+                    for i in start..start + 30 {
+                        model.insert(key(i), vec![b'b'; 80]);
+                    }
+                    build_clean(&engine.core.chunks, g as u128 + 1, start..start + 30)
+                })
+                .collect();
+            bottom_runs = runs.clone();
+            let layout: Vec<_> = runs.iter().map(|r| (1, 0, Arc::clone(r))).collect();
+            space.runs = runs.into();
+            space.levels = Levels::recovered(&layout, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+            state.split_flushes = false;
+        }
+        for &k in &[5u64, 275, 900] {
+            engine.ks().put(&key(k), b"gap-only").unwrap();
+            model.insert(key(k), b"gap-only".to_vec());
+        }
+        engine.flush().unwrap();
+        let mut ws = MergeWorkspace::new();
+        let report = engine.core.compact(eager, &mut ws).unwrap().unwrap();
+        assert_eq!(
+            report.inputs, 1,
+            "no bottom run should be read (threads={threads})"
+        );
+        let after_levels = level_ids(&engine);
+        let after_bottom: BTreeSet<usize> = after_levels[1].iter().copied().collect();
+        for untouched in &bottom_runs {
+            assert!(
+                after_bottom.contains(&(Arc::as_ptr(untouched) as usize)),
+                "all untouched bottom runs must stay shared (threads={threads})"
+            );
+        }
+        drop(bottom_runs);
+        assert_eq!(scan(&engine.snapshot()), model);
+        assert_bottom_normalised(&engine, "all-bottom-skipped");
+    }
+}

@@ -10,7 +10,7 @@
 
 use super::*;
 
-fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[u8]> {
+pub(crate) fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[u8]> {
     if count == 0 {
         return None;
     }
@@ -199,30 +199,50 @@ pub enum PrefixFilter {
         /// How many leading segments form the prefix (at least 1).
         count: usize,
     },
+    /// Every leading segment prefix from 1 through `count` occurrences of
+    /// `delim` (`count >= 1`; levels past 64 are not indexed), indexed
+    /// together in one filter per run.
+    ///
+    /// A scan at any indexed level skips runs that cannot hold its prefix. On
+    /// bottom runs each level faces the 16-record density gate on its own, so
+    /// a run keeps whichever levels are dense enough and a finer scan falls
+    /// back to the deepest kept coarser level.
+    SegmentsUpTo {
+        /// The delimiter byte separating segments.
+        delim: u8,
+        /// Deepest leading segment level to index (at least 1).
+        count: usize,
+    },
 }
 
 impl PrefixFilter {
     pub(super) fn validate(self) -> Result<(), Error> {
-        if let Self::Segments { count: 0, .. } = self {
-            return Err(Error::new(
+        match self {
+            Self::Segments { count: 0, .. } => Err(Error::new(
                 ErrorKind::InvalidInput,
                 "PrefixFilter::Segments count must be at least 1",
-            ));
+            )),
+            Self::SegmentsUpTo { count: 0, .. } => Err(Error::new(
+                ErrorKind::InvalidInput,
+                "PrefixFilter::SegmentsUpTo count must be at least 1",
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    /// The prefix bytes the rule finds in `bytes`, or `None` if it finds none.
+    /// The prefix bytes a single-level rule finds in `bytes`, or `None` if it
+    /// finds none (or for [`SegmentsUpTo`](Self::SegmentsUpTo), which indexes
+    /// multiple levels).
     pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
         match self {
-            Self::None => None,
+            Self::None | Self::SegmentsUpTo { .. } => None,
             Self::Prefix(n) => bytes.get(..n),
             Self::Segments { delim, count } => segments_slice(bytes, delim, count),
         }
     }
 
-    /// The hash of the prefix the rule finds in `bytes`, as a run's prefix
-    /// filter holds it, or `None` if it finds none.
+    /// The hash of the prefix a single-level rule finds in `bytes`, as a run's
+    /// prefix filter holds it, or `None` if it finds none.
     pub(crate) fn hash_of(self, bytes: &[u8]) -> Option<u64> {
         self.slice(bytes).map(crate::run::key_hash)
     }
@@ -234,8 +254,15 @@ impl PrefixFilter {
         if tag == 0 {
             return None;
         }
-        let hash = self.hash_of(bytes)?;
-        Some(crate::run::PrefixProbe { tag, hash })
+        match self {
+            Self::None => None,
+            Self::Prefix(_) | Self::Segments { .. } => {
+                Some(crate::run::PrefixProbe::single(tag, self.hash_of(bytes)?))
+            }
+            Self::SegmentsUpTo { delim, count } => {
+                crate::run::PrefixProbe::segments_up_to(tag, bytes, delim, count)
+            }
+        }
     }
 
     /// Canonical tag persisted in manifests and beside each run's prefix
@@ -249,7 +276,10 @@ impl PrefixFilter {
             Self::Segments { delim, count } if count > 0 => {
                 2 | (u64::from(delim) << 8) | ((count.min(u32::MAX as usize) as u64) << 16)
             }
-            Self::Segments { .. } => 0,
+            Self::SegmentsUpTo { delim, count } if count > 0 => {
+                3 | (u64::from(delim) << 8) | ((count.min(u32::MAX as usize) as u64) << 16)
+            }
+            Self::Segments { .. } | Self::SegmentsUpTo { .. } => 0,
         }
     }
 
@@ -263,6 +293,11 @@ impl PrefixFilter {
                 let delim = ((tag >> 8) & 0xff) as u8;
                 let count = ((tag >> 16) & 0xffff_ffff) as usize;
                 (count > 0).then_some(Self::Segments { delim, count })
+            }
+            3 if tag >> 48 == 0 => {
+                let delim = ((tag >> 8) & 0xff) as u8;
+                let count = ((tag >> 16) & 0xffff_ffff) as usize;
+                (count > 0).then_some(Self::SegmentsUpTo { delim, count })
             }
             _ => None,
         }
@@ -549,11 +584,11 @@ impl SharedState {
                 continue;
             }
             input.run.retire();
-            self.retire(
-                input.run.retirement(),
-                input.run.stored_len(),
-                Some(input.run.held_bytes()),
-            );
+            self.retire(super::Retired::Run {
+                source: input.run.retirement(),
+                bytes: input.run.stored_len(),
+                held_bytes: input.run.held_bytes(),
+            });
         }
     }
 

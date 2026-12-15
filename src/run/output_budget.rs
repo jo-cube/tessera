@@ -35,13 +35,14 @@ impl OutputBudget {
         self.limit
     }
     pub(super) fn reserve(&self, bytes: usize) -> bool {
-        // One builder owns a piece, so a load/store suffices for its local sum.
-        let next = self.used.load(Relaxed).saturating_add(bytes);
-        self.attempted.store(next, Relaxed);
-        if next > self.limit {
+        // All parallel parts of one publication share this reservation.
+        if let Err(used) = self.used.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(bytes).filter(|&next| next <= self.limit)
+        }) {
+            self.attempted
+                .fetch_max(used.saturating_add(bytes), Relaxed);
             return false;
         }
-        self.used.store(next, Relaxed);
         let current = self
             .counters
             .current

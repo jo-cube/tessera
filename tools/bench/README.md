@@ -254,6 +254,10 @@ Additional selectable cases:
   records, on both disjoint per-thread key ranges and an overlapping 4,096-key
   pool, with post-drain oracle checks. On Tessera it also reports the flush
   and compaction workers' busy time (`flush_busy_s`, `merge_busy_s`).
+  `TESSERA_BENCH_WRITE_EACH` writes through `Engine::write_each` instead of
+  `Engine::write`; `TESSERA_BENCH_WRITER_THREADS` (such as `1,2,3,4`) sets the
+  writer counts; `TESSERA_BENCH_WRITER_RECORDS` (one count, or `case=count`
+  entries) stops each case at a fixed record count instead of after 1.5 s.
 - `scan_write` (`--engine tessera` only): 1 and 4 writer threads with as
   many prefix-scan threads, for 1.5 s on a fresh store holding the scan
   groups, whose keyspace is hashed by whole key so every scan covers every

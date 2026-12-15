@@ -24,19 +24,67 @@ pub(crate) const MAX_FILTER_KEYS: usize = 1 << 24;
 pub(crate) const MAX_FILTER_BYTES: usize =
     (MAX_FILTER_KEYS * BITS_PER_KEY).div_ceil(BLOCK_BITS) * 64;
 
+/// Maximum encoded size of a persisted prefix filter: a [`KeyFilter`] plus the
+/// 8-byte kept-levels header carried by [`PrefixFilter::SegmentsUpTo`].
+pub(crate) const MAX_PREFIX_FILTER_BYTES: usize = MAX_FILTER_BYTES + size_of::<u64>();
+
+/// Deepest segment level tracked in a run's kept-levels mask (`1..=64`).
+pub(crate) const MAX_SEGMENT_LEVELS: usize = 64;
+
+/// Bitmask of every valid level bit `0..min(count, 64)` for `SegmentsUpTo`.
+pub(crate) fn allowed_levels_mask(count: usize) -> u64 {
+    let capped = count.min(MAX_SEGMENT_LEVELS);
+    if capped == 0 {
+        0
+    } else {
+        u64::MAX >> (MAX_SEGMENT_LEVELS - capped)
+    }
+}
+
 /// Hashes first reserved, after which the buffer doubles up to its limit.
 const FIRST_RESERVE: usize = 1024;
+/// Smaller initial reserve per level in multi-level prefix builders.
+const MULTI_FIRST_RESERVE: usize = 64;
+/// Number of segment-level probe hashes stored inline without heap allocation.
+const INLINE_PROBE_LEVELS: usize = 8;
 
-pub(crate) fn hash(key: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in key {
-        h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-    }
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+#[inline]
+fn fnv_byte(h: u64, byte: u8) -> u64 {
+    (h ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn finalize(mut h: u64) -> u64 {
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
     h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     h ^ (h >> 33)
+}
+
+pub(crate) fn hash(key: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for &byte in key {
+        h = fnv_byte(h, byte);
+    }
+    finalize(h)
+}
+
+#[cfg(feature = "diagnostics")]
+static PREFIX_HASHES_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static PREFIX_RECORDS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns and resets `(prefix_hashes, records_visited)` computed while
+/// building runs (excluding checkpoint validation).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_prefix_hashes_built() -> (u64, u64) {
+    let hashes = PREFIX_HASHES_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let records = PREFIX_RECORDS_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
+    (hashes, records)
 }
 
 /// Block selection and local probes use separate halves of the mixed hash.
@@ -105,6 +153,29 @@ impl KeyFilter {
 
     pub(crate) fn build_bytes(&self) -> usize {
         self.build_bytes
+    }
+
+    fn from_hashes(
+        hashes: impl Iterator<Item = u64>,
+        count: usize,
+        build_bytes: usize,
+    ) -> Option<Self> {
+        if count == 0 {
+            return None;
+        }
+        // The limit keeps this far from overflow; checked regardless.
+        let bits = count.checked_mul(BITS_PER_KEY)?;
+        let mut blocks = vec![FilterBlock([0; 8]); bits.div_ceil(BLOCK_BITS)].into_boxed_slice();
+        for hash in hashes {
+            let words = &mut blocks[block(hash, blocks.len())].0;
+            for bit in probes(hash) {
+                words[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+        Some(Self {
+            blocks,
+            build_bytes,
+        })
     }
 }
 
@@ -197,22 +268,12 @@ impl KeyHashes {
 
     /// The filter, or `None` for no keys or too many.
     pub(crate) fn finish(self) -> Option<KeyFilter> {
-        if self.over || self.hashes.is_empty() {
+        if self.over {
             return None;
         }
-        // The limit keeps this far from overflow; checked regardless.
-        let bits = self.hashes.len().checked_mul(BITS_PER_KEY)?;
-        let mut blocks = vec![FilterBlock([0; 8]); bits.div_ceil(BLOCK_BITS)].into_boxed_slice();
-        for &hash in &self.hashes {
-            let words = &mut blocks[block(hash, blocks.len())].0;
-            for bit in probes(hash) {
-                words[bit / 64] |= 1 << (bit % 64);
-            }
-        }
-        Some(KeyFilter {
-            blocks,
-            build_bytes: self.held_bytes(),
-        })
+        let build_bytes = self.held_bytes();
+        let count = self.hashes.len();
+        KeyFilter::from_hashes(self.hashes.into_iter(), count, build_bytes)
     }
 }
 
@@ -221,11 +282,130 @@ impl KeyHashes {
 /// per record on bottom runs.
 const BOTTOM_RECORDS_PER_PREFIX: usize = 16;
 
-/// A tagged prefix hash probed against a run's [`RunPrefixFilter`].
+/// One prefix hash emitted by [`PrefixChanges`], tagged with its 0-based level
+/// (`0` for single-level rules, `0..64` for [`PrefixFilter::SegmentsUpTo`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixEntry {
+    level: u8,
+    hash: u64,
+}
+
+impl PrefixEntry {
+    pub(crate) fn level(self) -> usize {
+        usize::from(self.level)
+    }
+
+    pub(crate) fn hash(self) -> u64 {
+        self.hash
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeHashes {
+    /// Single-level rule (`Prefix`, `Segments`), or `SegmentsUpTo` with 1 complete level.
+    One(u64),
+    /// `SegmentsUpTo` with 2..=8 complete levels (no heap allocation).
+    Inline {
+        len: u8,
+        hashes: [u64; INLINE_PROBE_LEVELS],
+    },
+    /// `SegmentsUpTo` with 9..=64 complete levels.
+    Many(Box<[u64]>),
+}
+
+/// A tagged prefix probe tested against a run's [`RunPrefixFilter`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PrefixProbe {
     pub(crate) tag: u64,
-    pub(crate) hash: u64,
+    hashes: ProbeHashes,
+}
+
+impl PrefixProbe {
+    pub(crate) fn single(tag: u64, hash: u64) -> Self {
+        Self {
+            tag,
+            hashes: ProbeHashes::One(hash),
+        }
+    }
+
+    /// Computes hashes for every complete segment level `1..=min(count, 64)`
+    /// present in `bytes` in a single incremental pass, or `None` if `bytes`
+    /// has no occurrence of `delim` (or `tag == 0`).
+    pub(crate) fn segments_up_to(tag: u64, bytes: &[u8], delim: u8, count: usize) -> Option<Self> {
+        let max_levels = count.min(MAX_SEGMENT_LEVELS);
+        if tag == 0 || max_levels == 0 {
+            return None;
+        }
+        let mut inline = [0u64; INLINE_PROBE_LEVELS];
+        let mut many = Vec::new();
+        let mut len = 0usize;
+        let mut h = FNV_OFFSET;
+        for &byte in bytes {
+            if byte == delim {
+                let digest = finalize(h);
+                if len < INLINE_PROBE_LEVELS {
+                    inline[len] = digest;
+                } else {
+                    if len == INLINE_PROBE_LEVELS {
+                        many.reserve(max_levels.min(bytes.len()));
+                        many.extend_from_slice(&inline);
+                    }
+                    many.push(digest);
+                }
+                len += 1;
+                if len == max_levels {
+                    break;
+                }
+            }
+            h = fnv_byte(h, byte);
+        }
+        let hashes = match len {
+            0 => return None,
+            1 => ProbeHashes::One(inline[0]),
+            2..=INLINE_PROBE_LEVELS => ProbeHashes::Inline {
+                len: len as u8,
+                hashes: inline,
+            },
+            _ => ProbeHashes::Many(many.into_boxed_slice()),
+        };
+        Some(Self { tag, hashes })
+    }
+
+    fn len(&self) -> usize {
+        match &self.hashes {
+            ProbeHashes::One(_) => 1,
+            ProbeHashes::Inline { len, .. } => usize::from(*len),
+            ProbeHashes::Many(hashes) => hashes.len(),
+        }
+    }
+
+    fn hash_at(&self, index: usize) -> u64 {
+        match &self.hashes {
+            ProbeHashes::One(h) => {
+                debug_assert_eq!(index, 0);
+                *h
+            }
+            ProbeHashes::Inline { hashes, .. } => hashes[index],
+            ProbeHashes::Many(hashes) => hashes[index],
+        }
+    }
+
+    /// Selects the hash to probe against a run carrying `levels` (`0` for a
+    /// single-level filter, or a non-zero kept-level bitmask for `SegmentsUpTo`).
+    fn hash_for(&self, levels: u64) -> Option<u64> {
+        if levels == 0 {
+            return Some(self.hash_at(0));
+        }
+        let avail = self.len();
+        debug_assert!((1..=MAX_SEGMENT_LEVELS).contains(&avail));
+        let avail_mask = u64::MAX >> (MAX_SEGMENT_LEVELS - avail);
+        let usable = levels & avail_mask;
+        if usable == 0 {
+            return None;
+        }
+        let deepest = (63 - usable.leading_zeros()) as usize;
+        Some(self.hash_at(deepest))
+    }
 }
 
 /// A run's Bloom filter over the prefixes of its records found by the
@@ -236,17 +416,40 @@ pub(crate) struct RunPrefixFilter {
     filter: KeyFilter,
     /// [`PrefixFilter::tag`] of the rule that built the filter.
     tag: u64,
+    /// For [`PrefixFilter::SegmentsUpTo`], bit `j - 1` (`0..64`) is set iff
+    /// segment level `j` is indexed in `filter`. Zero for single-level rules.
+    levels: u64,
 }
 
 impl RunPrefixFilter {
     pub(crate) fn new(filter: KeyFilter, tag: u64) -> Self {
-        Self { filter, tag }
+        Self {
+            filter,
+            tag,
+            levels: 0,
+        }
     }
 
-    /// Whether this filter was built under `probe.tag` and rules `probe.hash`
-    /// out. Never consults a filter under a rule other than the one that built it.
-    pub(crate) fn excludes(&self, probe: PrefixProbe) -> bool {
-        self.tag == probe.tag && !self.filter.may_contain(probe.hash)
+    pub(crate) fn with_levels(filter: KeyFilter, tag: u64, levels: u64) -> Self {
+        debug_assert_ne!(levels, 0);
+        Self {
+            filter,
+            tag,
+            levels,
+        }
+    }
+
+    /// Whether this filter was built under `probe.tag` and rules out the
+    /// probe's deepest kept level. Never consults a filter under a rule other
+    /// than the one that built it.
+    pub(crate) fn excludes(&self, probe: &PrefixProbe) -> bool {
+        if self.tag != probe.tag {
+            return false;
+        }
+        let Some(hash) = probe.hash_for(self.levels) else {
+            return false;
+        };
+        !self.filter.may_contain(hash)
     }
 
     pub(crate) fn filter(&self) -> &KeyFilter {
@@ -256,6 +459,158 @@ impl RunPrefixFilter {
     pub(crate) fn tag(&self) -> u64 {
         self.tag
     }
+
+    pub(crate) fn levels(&self) -> u64 {
+        self.levels
+    }
+
+    /// Words persisted in a checkpoint run file: for `SegmentsUpTo`, the
+    /// little-endian kept-levels mask followed by the filter's words; for
+    /// single-level rules, the filter's words alone.
+    pub(crate) fn encoded(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
+        let header = (self.levels != 0).then(|| self.levels.to_le_bytes());
+        header.into_iter().chain(self.filter.encoded())
+    }
+
+    /// Exact byte length emitted by [`encoded`](Self::encoded).
+    pub(crate) fn encoded_bytes(&self) -> usize {
+        self.filter.bytes()
+            + if self.levels != 0 {
+                size_of::<u64>()
+            } else {
+                0
+            }
+    }
+}
+
+/// Per-level prefix hashes collected while building a run under
+/// [`PrefixFilter::SegmentsUpTo`].
+#[derive(Debug)]
+struct MultiPrefixHashes {
+    max_levels: usize,
+    levels: Vec<Vec<u64>>,
+    /// Bit `j` set once level `j` was dropped for exceeding `limit`.
+    over: u64,
+    total: usize,
+    limit: usize,
+    peak_bytes: usize,
+}
+
+impl MultiPrefixHashes {
+    fn new(count: usize) -> Self {
+        Self {
+            max_levels: count.min(MAX_SEGMENT_LEVELS),
+            levels: Vec::new(),
+            over: 0,
+            total: 0,
+            limit: MAX_FILTER_KEYS,
+            peak_bytes: 0,
+        }
+    }
+
+    fn all_over(&self) -> bool {
+        let allowed = allowed_levels_mask(self.max_levels);
+        self.limit == 0 || (self.over & allowed) == allowed
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|hashes| hashes.capacity() * size_of::<u64>())
+            .sum()
+    }
+
+    fn drop_largest(&mut self) {
+        let mut pick: Option<(usize, usize)> = None;
+        for (idx, hashes) in self.levels.iter().enumerate() {
+            if self.over & (1u64 << idx) != 0 || hashes.is_empty() {
+                continue;
+            }
+            if pick.is_none_or(|(_, best_len)| hashes.len() >= best_len) {
+                pick = Some((idx, hashes.len()));
+            }
+        }
+        if let Some((idx, len)) = pick {
+            self.over |= 1u64 << idx;
+            self.total -= len;
+            self.levels[idx] = Vec::new();
+        }
+    }
+
+    fn limit_to(&mut self, limit: usize) {
+        self.limit = self.limit.min(limit);
+        if self.limit == 0 {
+            self.over = allowed_levels_mask(self.max_levels);
+            self.levels.clear();
+            self.total = 0;
+            return;
+        }
+        while self.total > self.limit {
+            self.drop_largest();
+        }
+    }
+
+    fn add_entry(&mut self, entry: PrefixEntry) {
+        let idx = entry.level();
+        if idx >= self.max_levels || self.limit == 0 || (self.over & (1u64 << idx)) != 0 {
+            return;
+        }
+        if idx < self.levels.len() && self.levels[idx].last() == Some(&entry.hash) {
+            return;
+        }
+        while self.total >= self.limit {
+            self.drop_largest();
+            if (self.over & (1u64 << idx)) != 0 {
+                return;
+            }
+        }
+        if self.levels.len() <= idx {
+            self.levels.resize_with(idx + 1, Vec::new);
+        }
+        let hashes = &mut self.levels[idx];
+        let len = hashes.len();
+        if len == hashes.capacity() {
+            let remaining = self.limit - self.total;
+            let grown = (len * 2).max(MULTI_FIRST_RESERVE).min(len + remaining);
+            hashes.reserve_exact(grown - len);
+        }
+        hashes.push(entry.hash);
+        self.total += 1;
+        self.peak_bytes = self.peak_bytes.max(self.held_bytes());
+    }
+
+    fn finish(self, records: usize, bottom: bool, tag: u64) -> Option<RunPrefixFilter> {
+        let mut kept = 0u64;
+        let mut total_kept = 0usize;
+        for idx in 0..self.max_levels {
+            if (self.over & (1u64 << idx)) != 0 {
+                continue;
+            }
+            let distinct = self.levels.get(idx).map_or(0, Vec::len);
+            if !bottom || distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) <= records {
+                kept |= 1u64 << idx;
+                total_kept += distinct;
+            }
+        }
+        if total_kept == 0 {
+            return None;
+        }
+        let build_bytes = self.peak_bytes;
+        let all = self
+            .levels
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| (kept & (1u64 << idx)) != 0)
+            .flat_map(|(_, hashes)| hashes);
+        let filter = KeyFilter::from_hashes(all, total_kept, build_bytes)?;
+        Some(RunPrefixFilter::with_levels(filter, tag, kept))
+    }
+}
+
+#[derive(Debug)]
+enum PrefixHashesKind {
+    Single(KeyHashes),
+    Multi(MultiPrefixHashes),
 }
 
 /// The hashes of a run's distinct prefixes under `rule`, collected while it
@@ -264,47 +619,93 @@ impl RunPrefixFilter {
 #[derive(Debug)]
 pub(crate) struct PrefixHashes {
     changes: PrefixChanges,
-    hashes: KeyHashes,
+    kind: PrefixHashesKind,
     bottom: bool,
 }
 
 impl PrefixHashes {
     /// Hashes for `rule`, or `None` for [`PrefixFilter::None`] (or an invalid rule).
     pub(crate) fn new(rule: PrefixFilter, bottom: bool) -> Option<Self> {
+        let changes = PrefixChanges::new(rule)?;
+        let kind = match rule {
+            PrefixFilter::SegmentsUpTo { count, .. } => {
+                PrefixHashesKind::Multi(MultiPrefixHashes::new(count))
+            }
+            _ => PrefixHashesKind::Single(KeyHashes::new()),
+        };
         Some(Self {
-            changes: PrefixChanges::new(rule)?,
-            hashes: KeyHashes::new(),
+            changes,
+            kind,
             bottom,
         })
     }
 
     pub(crate) fn add(&mut self, key: &[u8]) {
-        if !self.hashes.over
-            && let Some(hash) = self.changes.hash_if_new(key)
-        {
-            self.hashes.add_hash(hash);
+        match &mut self.kind {
+            PrefixHashesKind::Single(hashes) => {
+                if !hashes.over {
+                    self.changes
+                        .for_each_new(key, |entry| hashes.add_hash(entry.hash));
+                }
+            }
+            PrefixHashesKind::Multi(multi) => {
+                if !multi.all_over() {
+                    self.changes
+                        .for_each_new(key, |entry| multi.add_entry(entry));
+                }
+            }
         }
     }
 
-    pub(crate) fn add_hash(&mut self, hash: u64) {
-        self.hashes.add_hash(hash);
+    pub(crate) fn add_entry(&mut self, entry: PrefixEntry) {
+        match &mut self.kind {
+            PrefixHashesKind::Single(hashes) => hashes.add_hash(entry.hash),
+            PrefixHashesKind::Multi(multi) => multi.add_entry(entry),
+        }
     }
 
     pub(crate) fn limit_to(&mut self, limit: usize) {
-        self.hashes.limit_to(limit);
+        match &mut self.kind {
+            PrefixHashesKind::Single(hashes) => hashes.limit_to(limit),
+            PrefixHashesKind::Multi(multi) => multi.limit_to(limit),
+        }
     }
 
     /// The filter for a run of `records` records, or `None` if no record fits
-    /// the rule, too many distinct prefixes were seen, or (on a bottom run)
-    /// fewer than [`BOTTOM_RECORDS_PER_PREFIX`] records share each prefix.
+    /// any kept level, too many distinct prefixes were seen, or (on a bottom
+    /// run) fewer than [`BOTTOM_RECORDS_PER_PREFIX`] records share each prefix.
     pub(crate) fn finish(self, records: usize) -> Option<RunPrefixFilter> {
-        let distinct = self.hashes.hashes.len();
-        if self.bottom && distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) > records {
-            return None;
+        let tag = self.changes.rule.tag();
+        match self.kind {
+            PrefixHashesKind::Single(hashes) => {
+                let distinct = hashes.hashes.len();
+                if self.bottom && distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) > records {
+                    return None;
+                }
+                let filter = hashes.finish()?;
+                Some(RunPrefixFilter::new(filter, tag))
+            }
+            PrefixHashesKind::Multi(multi) => multi.finish(records, self.bottom, tag),
         }
-        let filter = self.hashes.finish()?;
-        Some(RunPrefixFilter::new(filter, self.changes.rule.tag()))
     }
+}
+
+#[derive(Debug)]
+enum ChangesState {
+    Single {
+        last: Vec<u8>,
+        seen: bool,
+    },
+    Multi {
+        delim: u8,
+        max_levels: usize,
+        /// Bytes of the previous key through its deepest matched `delim`.
+        last: Vec<u8>,
+        /// Byte offset of each matched `delim` in `last` (strictly increasing).
+        last_ends: Vec<usize>,
+        /// FNV-1a running state right after each matched `delim`.
+        last_fnv: Vec<u64>,
+    },
 }
 
 /// The prefixes `rule` finds in keys seen in order, hashed only where one
@@ -313,36 +714,175 @@ impl PrefixHashes {
 #[derive(Debug)]
 pub(crate) struct PrefixChanges {
     rule: PrefixFilter,
-    last: Vec<u8>,
-    seen: bool,
+    state: ChangesState,
+    #[cfg(feature = "diagnostics")]
+    count_built: bool,
+    #[cfg(feature = "diagnostics")]
+    hashes_built: u64,
+    #[cfg(feature = "diagnostics")]
+    records_built: u64,
 }
 
 impl PrefixChanges {
     /// Changes under `rule`, or `None` for a rule that builds no filter.
     pub(crate) fn new(rule: PrefixFilter) -> Option<Self> {
-        (rule.tag() != 0).then(|| Self {
+        Self::with_counting(rule, true)
+    }
+
+    /// Like [`new`](Self::new), for checkpoint validation (excluded from
+    /// build-path hash counters).
+    pub(crate) fn for_validation(rule: PrefixFilter) -> Option<Self> {
+        Self::with_counting(rule, false)
+    }
+
+    fn with_counting(rule: PrefixFilter, _count_built: bool) -> Option<Self> {
+        if rule.tag() == 0 {
+            return None;
+        }
+        let state = match rule {
+            PrefixFilter::SegmentsUpTo { delim, count } => ChangesState::Multi {
+                delim,
+                max_levels: count.min(MAX_SEGMENT_LEVELS),
+                last: Vec::new(),
+                last_ends: Vec::new(),
+                last_fnv: Vec::new(),
+            },
+            _ => ChangesState::Single {
+                last: Vec::new(),
+                seen: false,
+            },
+        };
+        Some(Self {
             rule,
-            last: Vec::new(),
-            seen: false,
+            state,
+            #[cfg(feature = "diagnostics")]
+            count_built: _count_built,
+            #[cfg(feature = "diagnostics")]
+            hashes_built: 0,
+            #[cfg(feature = "diagnostics")]
+            records_built: 0,
         })
     }
 
-    /// Forgets the previous prefix so the next key is always hashed.
+    /// Forgets the previous prefixes so the next key is always hashed.
     pub(crate) fn reset(&mut self) {
-        self.seen = false;
+        match &mut self.state {
+            ChangesState::Single { seen, .. } => *seen = false,
+            ChangesState::Multi {
+                last,
+                last_ends,
+                last_fnv,
+                ..
+            } => {
+                last.clear();
+                last_ends.clear();
+                last_fnv.clear();
+            }
+        }
     }
 
-    /// The hash of `key`'s prefix, unless the rule finds none or it is the
-    /// previous key's.
-    pub(crate) fn hash_if_new(&mut self, key: &[u8]) -> Option<u64> {
-        let slice = self.rule.slice(key)?;
-        if self.seen && self.last == slice {
-            return None;
+    /// Calls `emit` for every prefix of `key` under this rule that differs
+    /// from the previous key's.
+    pub(crate) fn for_each_new(&mut self, key: &[u8], mut emit: impl FnMut(PrefixEntry)) {
+        #[cfg(feature = "diagnostics")]
+        if self.count_built {
+            self.records_built += 1;
         }
-        self.seen = true;
-        self.last.clear();
-        self.last.extend_from_slice(slice);
-        Some(hash(slice))
+        match &mut self.state {
+            ChangesState::Single { last, seen } => {
+                let Some(slice) = self.rule.slice(key) else {
+                    return;
+                };
+                if *seen && last.as_slice() == slice {
+                    return;
+                }
+                *seen = true;
+                last.clear();
+                last.extend_from_slice(slice);
+                #[cfg(feature = "diagnostics")]
+                if self.count_built {
+                    self.hashes_built += 1;
+                }
+                emit(PrefixEntry {
+                    level: 0,
+                    hash: hash(slice),
+                });
+            }
+            ChangesState::Multi {
+                delim,
+                max_levels,
+                last,
+                last_ends,
+                last_fnv,
+            } => {
+                if last_ends.len() == *max_levels && key.starts_with(last) {
+                    return;
+                }
+                let matched = if last_ends.is_empty() {
+                    0
+                } else {
+                    let shared = crate::block::common_prefix_len(last, key);
+                    last_ends.partition_point(|&end| end < shared)
+                };
+                last_ends.truncate(matched);
+                last_fnv.truncate(matched);
+                let (start, mut h) = if matched == 0 {
+                    (0, FNV_OFFSET)
+                } else {
+                    (last_ends[matched - 1] + 1, last_fnv[matched - 1])
+                };
+                let delim = *delim;
+                let max_levels = *max_levels;
+                for (offset, &byte) in key[start..].iter().enumerate() {
+                    if byte == delim {
+                        let level = last_ends.len() as u8;
+                        let digest = finalize(h);
+                        #[cfg(feature = "diagnostics")]
+                        if self.count_built {
+                            self.hashes_built += 1;
+                        }
+                        emit(PrefixEntry {
+                            level,
+                            hash: digest,
+                        });
+                        h = fnv_byte(h, byte);
+                        last_ends.push(start + offset);
+                        last_fnv.push(h);
+                        if last_ends.len() == max_levels {
+                            break;
+                        }
+                    } else {
+                        h = fnv_byte(h, byte);
+                    }
+                }
+                if let Some(&end) = last_ends.last() {
+                    if last_ends.len() == matched {
+                        last.truncate(end + 1);
+                    } else {
+                        last.truncate(start);
+                        last.extend_from_slice(&key[start..=end]);
+                    }
+                } else {
+                    last.clear();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PrefixChanges {
+    fn drop(&mut self) {
+        if self.count_built {
+            if self.hashes_built != 0 {
+                PREFIX_HASHES_BUILT
+                    .fetch_add(self.hashes_built, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.records_built != 0 {
+                PREFIX_RECORDS_BUILT
+                    .fetch_add(self.records_built, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -438,16 +978,47 @@ mod tests {
                 delim: b'/',
                 count: 2,
             },
+            PrefixFilter::SegmentsUpTo {
+                delim: 0xff,
+                count: 2,
+            },
+            PrefixFilter::SegmentsUpTo {
+                delim: b'/',
+                count: 2,
+            },
+            PrefixFilter::SegmentsUpTo {
+                delim: b'/',
+                count: 4,
+            },
         ];
-        let mut reach = [0; 4];
-        for case in 0..240 {
+        let mut reach = [0; 6];
+        for case in 0..360 {
             let max_len = [12, 96, 600][rng.below(3)];
             let count = rng.below(400);
-            let keys = match count {
+            let mut keys = match count {
                 0 => Vec::new(),
                 _ => crate::test_support::edge_keys(&mut rng, count, max_len),
             };
-            let limit = [count / 2, count, MAX_FILTER_KEYS][rng.below(3)];
+            // Mix in keys with empty segments, trailing delimiters, and mixed depth.
+            if count > 0 && case % 3 == 0 {
+                for extra in [
+                    &b"/"[..],
+                    b"//",
+                    b"/a/",
+                    b"a/",
+                    b"a//b",
+                    b"a/b/",
+                    b"a/b/c/",
+                    b"a/b0",
+                    b"a/c/d/e/f",
+                ] {
+                    keys.push(extra.to_vec());
+                }
+                keys.sort();
+                keys.dedup();
+            }
+            let distinct_keys = keys.len();
+            let limit = [distinct_keys / 2, distinct_keys, MAX_FILTER_KEYS][rng.below(3)];
             let rule = rules[rng.below(rules.len())];
             let bottom = rng.below(2) == 0;
             let max_versions = [3, 40][rng.below(2)];
@@ -464,7 +1035,11 @@ mod tests {
             let context = format!("case {case} {rule:?} bottom={bottom} limit {limit}");
 
             let filter = hashes.finish();
-            assert_eq!(filter.is_some(), count > 0 && count <= limit, "{context}");
+            assert_eq!(
+                filter.is_some(),
+                distinct_keys > 0 && distinct_keys <= limit,
+                "{context}"
+            );
             if let Some(filter) = filter {
                 let words: Vec<u8> = filter.encoded().flatten().collect();
                 let decoded = KeyFilter::decode(&words).unwrap();
@@ -476,32 +1051,98 @@ mod tests {
                 reach[0] += 1;
             }
 
-            let mut slices: Vec<&[u8]> = keys.iter().filter_map(|key| rule.slice(key)).collect();
-            slices.dedup();
             let prefix = prefixes.finish(records);
-            let expected = !slices.is_empty()
-                && (!bottom || slices.len() * BOTTOM_RECORDS_PER_PREFIX <= records);
-            assert_eq!(prefix.is_some(), expected, "{context}");
-            if bottom {
-                reach[1 + usize::from(expected)] += 1;
-            } else if expected {
-                reach[3] += 1;
-            }
-            if let Some(prefix) = prefix {
-                assert_eq!(prefix.tag(), rule.tag(), "{context}");
-                let filter = prefix.filter();
-                let words: Vec<u8> = filter.encoded().flatten().collect();
-                let decoded = KeyFilter::decode(&words).unwrap();
-                for slice in slices {
-                    let hash = hash(slice);
-                    assert!(
-                        !prefix.excludes(PrefixProbe {
-                            tag: rule.tag(),
-                            hash,
-                        }),
-                        "{context} {slice:02x?}"
-                    );
-                    assert!(decoded.may_contain(hash), "{context} {slice:02x?}");
+            match rule {
+                PrefixFilter::SegmentsUpTo { delim, count } => {
+                    let capped = count.min(MAX_SEGMENT_LEVELS);
+                    let mut expected_levels = 0u64;
+                    let mut total_kept = 0usize;
+                    let mut per_level: Vec<Vec<&[u8]>> = Vec::with_capacity(capped);
+                    for level in 1..=capped {
+                        let mut slices: Vec<&[u8]> = keys
+                            .iter()
+                            .filter_map(|key| crate::engine::segments_slice(key, delim, level))
+                            .collect();
+                        slices.dedup();
+                        if !bottom || slices.len() * BOTTOM_RECORDS_PER_PREFIX <= records {
+                            expected_levels |= 1u64 << (level - 1);
+                            total_kept += slices.len();
+                        }
+                        per_level.push(slices);
+                    }
+                    let expected = total_kept > 0;
+                    assert_eq!(prefix.is_some(), expected, "{context}");
+                    if let Some(prefix) = prefix {
+                        assert_eq!(prefix.tag(), rule.tag(), "{context}");
+                        assert_eq!(prefix.levels(), expected_levels, "{context}");
+                        if bottom && expected_levels != allowed_levels_mask(count) {
+                            reach[4] += 1;
+                        }
+                        reach[5] += 1;
+                        let filter = prefix.filter();
+                        let words: Vec<u8> = filter.encoded().flatten().collect();
+                        let decoded = KeyFilter::decode(&words).unwrap();
+                        for (idx, slices) in per_level.iter().enumerate() {
+                            if expected_levels & (1u64 << idx) == 0 {
+                                continue;
+                            }
+                            for &slice in slices {
+                                let h = hash(slice);
+                                assert!(
+                                    decoded.may_contain(h),
+                                    "{context} L{} {slice:02x?}",
+                                    idx + 1
+                                );
+                            }
+                        }
+                        // Every present key (and every coarse prefix of it) is never excluded.
+                        for key in &keys {
+                            if let Some(p) = rule.probe(key) {
+                                assert!(!prefix.excludes(&p), "{context} full {key:02x?}");
+                            }
+                            for level in 1..=capped {
+                                if let Some(slice) =
+                                    crate::engine::segments_slice(key, delim, level)
+                                {
+                                    let mut with_delim = slice.to_vec();
+                                    with_delim.push(delim);
+                                    let p = rule.probe(&with_delim).unwrap();
+                                    assert!(
+                                        !prefix.excludes(&p),
+                                        "{context} L{level} {with_delim:02x?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let mut slices: Vec<&[u8]> =
+                        keys.iter().filter_map(|key| rule.slice(key)).collect();
+                    slices.dedup();
+                    let expected = !slices.is_empty()
+                        && (!bottom || slices.len() * BOTTOM_RECORDS_PER_PREFIX <= records);
+                    assert_eq!(prefix.is_some(), expected, "{context}");
+                    if bottom {
+                        reach[1 + usize::from(expected)] += 1;
+                    } else if expected {
+                        reach[3] += 1;
+                    }
+                    if let Some(prefix) = prefix {
+                        assert_eq!(prefix.tag(), rule.tag(), "{context}");
+                        assert_eq!(prefix.levels(), 0, "{context}");
+                        let filter = prefix.filter();
+                        let words: Vec<u8> = filter.encoded().flatten().collect();
+                        let decoded = KeyFilter::decode(&words).unwrap();
+                        for slice in slices {
+                            let hash = hash(slice);
+                            assert!(
+                                !prefix.excludes(&PrefixProbe::single(rule.tag(), hash)),
+                                "{context} {slice:02x?}"
+                            );
+                            assert!(decoded.may_contain(hash), "{context} {slice:02x?}");
+                        }
+                    }
                 }
             }
         }
@@ -528,10 +1169,10 @@ mod tests {
         };
         let bottom_ok = build(10, 16, true).unwrap();
         assert!((0..10).all(|key| {
-            !bottom_ok.excludes(PrefixProbe {
-                tag: rule.tag(),
-                hash: hash(format!("item/{key}").as_bytes()),
-            })
+            !bottom_ok.excludes(&PrefixProbe::single(
+                rule.tag(),
+                hash(format!("item/{key}").as_bytes()),
+            ))
         }));
         assert_eq!(bottom_ok.tag(), rule.tag());
         assert_eq!(bottom_ok.filter().bytes(), 64);
@@ -539,17 +1180,83 @@ mod tests {
         // Upper runs build even with 1 record per prefix.
         let upper_ok = build(10, 1, false).unwrap();
         assert!((0..10).all(|key| {
-            !upper_ok.excludes(PrefixProbe {
-                tag: rule.tag(),
-                hash: hash(format!("item/{key}").as_bytes()),
-            })
+            !upper_ok.excludes(&PrefixProbe::single(
+                rule.tag(),
+                hash(format!("item/{key}").as_bytes()),
+            ))
         }));
         // A probe under a different tag is never excluded.
-        assert!(!upper_ok.excludes(PrefixProbe {
-            tag: PrefixFilter::Prefix(4).tag(),
-            hash: hash(b"absent"),
-        }));
+        assert!(!upper_ok.excludes(&PrefixProbe::single(
+            PrefixFilter::Prefix(4).tag(),
+            hash(b"absent"),
+        )));
         assert!(PrefixHashes::new(PrefixFilter::None, false).is_none());
+
+        // SegmentsUpTo: bottom runs gate each level independently.
+        let multi = PrefixFilter::SegmentsUpTo {
+            delim: b'/',
+            count: 2,
+        };
+        // 10 items x 4 locations x 5 dates = 200 records:
+        // L1 has 10 distinct (20 rec/prefix >= 16 -> kept),
+        // L2 has 40 distinct (5 rec/prefix < 16 -> dropped).
+        let mut hashes = PrefixHashes::new(multi, true).unwrap();
+        for item in 0..10 {
+            for loc in 0..4 {
+                for day in 0..5 {
+                    hashes.add(format!("i{item:02}/l{loc:02}/d{day:02}").as_bytes());
+                }
+            }
+        }
+        let partial = hashes.finish(200).unwrap();
+        assert_eq!(partial.levels(), 0b01);
+        // Level-1 scan for an absent item is excluded, and a level-2 scan for
+        // that absent item falls back to level 1 and is also excluded.
+        let absent_l1 = (100..200)
+            .filter(|i| partial.excludes(&multi.probe(format!("i{i:03}/").as_bytes()).unwrap()))
+            .count();
+        let absent_l2_item = (100..200)
+            .filter(|i| partial.excludes(&multi.probe(format!("i{i:03}/l00/").as_bytes()).unwrap()))
+            .count();
+        assert!(absent_l1 >= 95, "{absent_l1}/100");
+        assert!(absent_l2_item >= 95, "{absent_l2_item}/100");
+        // Present item with absent location cannot be ruled out because L2 was dropped.
+        assert!(!partial.excludes(&multi.probe(b"i00/l99/").unwrap()));
+
+        // Mixed-depth bottom run: 200 shallow 1-slash keys (200 distinct L1, fails)
+        // plus 20 deep 2-slash keys sharing one L2 prefix (1 distinct L2, passes).
+        let mut mixed = PrefixHashes::new(multi, true).unwrap();
+        for i in 0..20 {
+            mixed.add(format!("deep/loc/{i:02}").as_bytes());
+        }
+        for i in 0..200 {
+            mixed.add(format!("u{i:03}/x").as_bytes());
+        }
+        let mixed_filter = mixed.finish(220).unwrap();
+        assert_eq!(mixed_filter.levels(), 0b10);
+        // Level-1 scan cannot use L2-only filter; level-2 scan excludes absent L2.
+        assert!(!mixed_filter.excludes(&multi.probe(b"missing/").unwrap()));
+        assert!(!mixed_filter.excludes(&multi.probe(b"deep/loc/").unwrap()));
+        let absent_l2 = (0..100)
+            .filter(|i| {
+                mixed_filter.excludes(&multi.probe(format!("deep/miss{i}/").as_bytes()).unwrap())
+            })
+            .count();
+        assert!(absent_l2 >= 95, "{absent_l2}/100");
+
+        // Tight hash limit drops the largest level while keeping denser levels.
+        let mut bounded = PrefixHashes::new(multi, false).unwrap();
+        bounded.limit_to(50);
+        for item in 0..5 {
+            for loc in 0..20 {
+                bounded.add(format!("i{item:02}/l{loc:02}/d0").as_bytes());
+            }
+        }
+        let kept = bounded.finish(100).unwrap();
+        assert_eq!(kept.levels(), 0b01);
+        for item in 0..5 {
+            assert!(!kept.excludes(&multi.probe(format!("i{item:02}/").as_bytes()).unwrap()));
+        }
     }
 
     #[test]
@@ -570,6 +1277,18 @@ mod tests {
                 delim: b':',
                 count: 2,
             },
+            PrefixFilter::SegmentsUpTo {
+                delim: b'/',
+                count: 1,
+            },
+            PrefixFilter::SegmentsUpTo {
+                delim: b'/',
+                count: 2,
+            },
+            PrefixFilter::SegmentsUpTo {
+                delim: b':',
+                count: 5,
+            },
         ];
         let tags: Vec<u64> = rules.iter().map(|r| r.tag()).collect();
         assert!(tags.iter().all(|&tag| tag != 0));
@@ -581,11 +1300,16 @@ mod tests {
         assert_eq!(PrefixFilter::from_tag(0), Some(PrefixFilter::None));
         // Unknown kind, non-zero upper bits, zero segment count.
         assert_eq!(PrefixFilter::from_tag(1 << 8), None);
-        assert_eq!(PrefixFilter::from_tag(3), None);
+        assert_eq!(PrefixFilter::from_tag(4), None);
         assert_eq!(PrefixFilter::from_tag(1 | (1u64 << 40)), None);
         assert_eq!(PrefixFilter::from_tag(2 | (u64::from(b'/') << 8)), None);
+        assert_eq!(PrefixFilter::from_tag(3 | (u64::from(b'/') << 8)), None);
         assert_eq!(
             PrefixFilter::from_tag(2 | (u64::from(b'/') << 8) | (1 << 16) | (1u64 << 48)),
+            None
+        );
+        assert_eq!(
+            PrefixFilter::from_tag(3 | (u64::from(b'/') << 8) | (1 << 16) | (1u64 << 48)),
             None
         );
     }

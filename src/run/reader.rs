@@ -16,7 +16,9 @@ use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 #[cfg(test)]
 use super::filter::KeyHashes;
-use super::filter::{self as key_filter, KeyFilter, PrefixProbe, RunPrefixFilter};
+use super::filter::{
+    self as key_filter, KeyFilter, PrefixChanges, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
+};
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
@@ -523,9 +525,16 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.prefix_filter().map_or(0, |pf| pf.filter().bytes())
     }
 
+    /// Exact byte length of [`prefix_filter_words`](Self::prefix_filter_words),
+    /// including any persisted levels header for `SegmentsUpTo`.
+    pub(crate) fn prefix_filter_encoded_bytes(&self) -> usize {
+        self.prefix_filter()
+            .map_or(0, RunPrefixFilter::encoded_bytes)
+    }
+
     /// Whether the run provably holds no key matching `probe` under the rule
     /// that built its prefix filter. Opens nothing.
-    pub(crate) fn excludes_prefix(&self, probe: PrefixProbe) -> bool {
+    pub(crate) fn excludes_prefix(&self, probe: &PrefixProbe) -> bool {
         self.prefix_filter()
             .is_some_and(|filter| filter.excludes(probe))
     }
@@ -841,6 +850,36 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// Visits each visible block's index fence key (clipped to this run's
+    /// view) and compressed frame bytes without allocating per block.
+    pub(crate) fn visit_block_weights(&self, mut visit: impl FnMut(&[u8], usize)) {
+        let Some(range) = self.key_range() else {
+            return;
+        };
+        let view = self.view();
+        let mut key = IndexKey::new();
+        let mut scratch = Vec::new();
+        let mut prev_le_max = true;
+        for block in 0..view.block_count() {
+            view.append_index_key(block, &mut key).expect(VALIDATED);
+            let cur_le_max = key.cmp(range.max).is_le();
+            if prev_le_max && key.cmp(range.min).is_ge() {
+                let bytes = view.block_bytes(block);
+                if cur_le_max {
+                    scratch.clear();
+                    key.extend_into(&mut scratch);
+                    visit(&scratch, bytes);
+                } else {
+                    visit(range.max, bytes);
+                }
+            }
+            if !cur_le_max {
+                break;
+            }
+            prev_le_max = true;
+        }
+    }
+
     /// The ledger that owns this run backing.
     pub(crate) fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
         self.backing
@@ -900,7 +939,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     pub(crate) fn prefix_filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
         self.prefix_filter()
             .into_iter()
-            .flat_map(|pf| pf.filter().encoded())
+            .flat_map(RunPrefixFilter::encoded)
     }
 
     /// Contiguous serialization only for tests of the on-disk format.
@@ -994,13 +1033,31 @@ impl Run<Vec<u8>> {
             else {
                 return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
             };
-            let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
-            (Some(RunPrefixFilter::new(decoded, filters.tag)), Some(rule))
+            let pf = match rule {
+                crate::PrefixFilter::SegmentsUpTo { count, .. } => {
+                    let Some((head, body)) = filters.prefix.split_first_chunk::<8>() else {
+                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+                    };
+                    let levels = u64::from_le_bytes(*head);
+                    if levels == 0 || (levels & !allowed_levels_mask(count)) != 0 {
+                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+                    }
+                    let Some(decoded) = decode(body)? else {
+                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
+                    };
+                    RunPrefixFilter::with_levels(decoded, filters.tag, levels)
+                }
+                _ => {
+                    let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
+                    RunPrefixFilter::new(decoded, filters.tag)
+                }
+            };
+            (Some(pf), Some(rule))
         };
         let checked = prefix_filter
             .as_ref()
             .zip(rule)
-            .map(|(pf, rule)| (pf.filter(), rule));
+            .map(|(pf, rule)| (pf.filter(), rule, pf.levels()));
         let (seqs, reclaimable, sizes) =
             validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
         let filters = (filter, prefix_filter);
@@ -1707,6 +1764,13 @@ impl<'a> RunCursor<'a> {
     pub(super) fn head_key(&self) -> Option<(&[u8], u64)> {
         self.head
             .map(|head| (self.workspace.position.key(), head.seq))
+    }
+
+    /// Returns the next record's user key without advancing, decoding at most
+    /// one block if no head is held.
+    pub(crate) fn peek_key(&mut self) -> Result<Option<&[u8]>, CorruptRun> {
+        self.fill_head()?;
+        Ok(self.head.map(|_| self.workspace.position.key()))
     }
 
     /// Returns the run's first key if nothing has been decoded since the
@@ -2527,7 +2591,7 @@ fn key_end(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
 fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
-    prefix_filter: Option<(&KeyFilter, crate::PrefixFilter)>,
+    prefix_filter: Option<(&KeyFilter, crate::PrefixFilter, u64)>,
     dictionary: Option<&SharedDictionary>,
 ) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
     let view = RunView {
@@ -2554,6 +2618,8 @@ fn validate(
     let mut settled = Vec::with_capacity(view.table.len());
     let mut index_key = IndexKey::new();
     let mut previous_last = Vec::new();
+    let mut prefix_changes =
+        prefix_filter.and_then(|(_, rule, _)| PrefixChanges::for_validation(rule));
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);
@@ -2571,7 +2637,9 @@ fn validate(
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
-        let mut last_prefix: Option<u64> = None;
+        if let Some(changes) = &mut prefix_changes {
+            changes.reset();
+        }
         previous_last.clone_from(&walk.key);
         let mut first_in_block = true;
         let mut separator_mismatch = false;
@@ -2596,12 +2664,17 @@ fn validate(
                 }
             }
             if !filter_mismatch
-                && let Some((filter, rule)) = prefix_filter
-                && let Some(hash) = rule.hash_of(key)
-                && last_prefix != Some(hash)
+                && let Some((filter, _, levels)) = prefix_filter
+                && let Some(changes) = &mut prefix_changes
             {
-                filter_mismatch = !filter.may_contain(hash);
-                last_prefix = Some(hash);
+                changes.for_each_new(key, |entry| {
+                    if !filter_mismatch
+                        && (levels == 0 || (levels & (1u64 << entry.level())) != 0)
+                        && !filter.may_contain(entry.hash())
+                    {
+                        filter_mismatch = true;
+                    }
+                });
             }
         })
         .map_err(|error| frame.block_error(error))?;

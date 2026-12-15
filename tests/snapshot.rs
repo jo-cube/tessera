@@ -198,6 +198,8 @@ fn released_sources_are_freed_after_the_last_snapshot_holding_them() {
     assert_eq!((stats.snapshots, stats.frozen_tables), (2, 0));
     assert_eq!((stats.retained_sources, stats.retained_bytes), (0, 0));
 
+    let view_bytes = stats.active.charged;
+
     // The overwrite copies the leaf the snapshots share and keeps the value
     // they see, both pinned in the active table.
     engine.ks().put(b"a", b"3").unwrap();
@@ -209,13 +211,14 @@ fn released_sources_are_freed_after_the_last_snapshot_holding_them() {
     assert!(compact_all(&engine) > 0);
     wait_until(|| engine.engine_stats().retained_sources == 2);
     let held = engine.engine_stats();
-    // The flushed table, charged as the snapshots' view with what it
-    // pinned, and the run it shadowed, since merged away. The compaction
-    // freed the run flushed after the snapshots.
+    // The snapshots' view and the run it shadowed, since merged away.
+    // The compaction freed the run flushed after the snapshots.
     assert_eq!(held.retained_sources, 2);
-    assert!(held.retained_bytes > pinned);
     assert!(held.retained_run_bytes > 0);
-    assert!(held.retained_run_bytes < held.retained_bytes - pinned);
+    assert_eq!(
+        held.retained_bytes,
+        view_bytes + held.retained_run_bytes + held.retained_held_bytes
+    );
 
     drop(first);
     let stats = engine.engine_stats();
@@ -250,13 +253,12 @@ fn a_released_table_is_charged_only_what_its_snapshots_can_hold() {
         key += 1;
     }
     let full = engine.engine_stats().active.charged;
-    let pinned = engine.engine_stats().active.pinned;
+    assert!(engine.engine_stats().active.pinned > 0);
     engine.flush().unwrap();
-    // Only the small view and the leaves the inserts copied away from it
-    // remain once the table is freed; the table's own charge is not kept.
-    wait_until(|| engine.engine_stats().retained_bytes == seen + pinned);
+    // Only the small view remains once the table is freed.
+    wait_until(|| engine.engine_stats().retained_sources == 1);
     let retained = engine.engine_stats().retained_bytes;
-    assert_eq!(retained, seen + pinned);
+    assert_eq!(retained, seen);
     assert!(retained * 20 < full, "{retained} of {full}");
 
     // Holding a frozen table retains all of it through publication.

@@ -1,7 +1,7 @@
 //! Owned credit for a writable tree and the snapshot views sharing its family.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::ledger::{Account, Charge, Ledger};
 
@@ -27,13 +27,16 @@ struct Family {
 
 impl Family {
     fn used(&self) -> usize {
-        let pinned = self.views.front().map_or(0, |v| self.detached - v.mark);
-        let base = if self.owner {
-            self.base
+        if self.owner {
+            self.base + self.views.front().map_or(0, |v| self.detached - v.mark)
         } else {
-            self.views.back().map_or(0, |v| v.live)
-        };
-        base + pinned
+            self.views
+                .front()
+                .zip(self.views.back())
+                .map_or(0, |(oldest, newest)| {
+                    newest.live + (newest.mark - oldest.mark)
+                })
+        }
     }
 
     fn resize(&mut self, used: usize) {
@@ -46,11 +49,32 @@ impl Family {
     }
 }
 
+/// Observes a retired family's charge without keeping its allocations alive.
+pub(crate) struct RetainedCredit(Weak<Mutex<Family>>);
+
+impl RetainedCredit {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.upgrade().map_or(0, |family| {
+            family
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .charge
+                .bytes()
+        })
+    }
+}
+
 /// The primary table or one snapshot view. Kept after the tree and arena so
 /// its teardown returns credit only after those allocations are released.
 pub(super) struct Credit {
     family: Arc<Mutex<Family>>,
     view: Option<usize>,
+    #[cfg(test)]
+    pub(super) after_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Credit {
@@ -66,6 +90,8 @@ impl Credit {
                 views: VecDeque::new(),
             })),
             view: None,
+            #[cfg(test)]
+            after_drop: None,
         }
     }
 
@@ -109,6 +135,8 @@ impl Credit {
         Self {
             family: Arc::clone(&self.family),
             view: Some(id),
+            #[cfg(test)]
+            after_drop: None,
         }
     }
 
@@ -117,6 +145,10 @@ impl Credit {
             family.frozen = true;
             family.resize(family.used());
         });
+    }
+
+    pub(super) fn retained(&self) -> RetainedCredit {
+        RetainedCredit(Arc::downgrade(&self.family))
     }
 
     pub(super) fn retire(&self) {
@@ -140,5 +172,9 @@ impl Drop for Credit {
             }
             family.resize(family.used());
         });
+        #[cfg(test)]
+        if let Some(after_drop) = self.after_drop.take() {
+            after_drop();
+        }
     }
 }

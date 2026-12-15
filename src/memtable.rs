@@ -67,7 +67,11 @@ use crate::chunk::ChunkPool;
 use crate::run::TARGET_BLOCK_COMPRESSED;
 use crate::run::{Encoding, RECORD_INPUT_OVERHEAD, Run, RunBuilder};
 mod arena;
+#[cfg(feature = "diagnostics")]
+mod work;
 use arena::{Arena, Location};
+#[cfg(feature = "diagnostics")]
+pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
 use credit::Credit;
 
@@ -76,9 +80,8 @@ mod tests;
 
 /// Bytes charged per entry beyond its key and value.
 ///
-/// On 64-bit targets a 24-byte slot in a half-full leaf takes about 53.5 bytes
-/// (about 39 bytes under random keys) plus branch nodes; 80 bytes bounds
-/// typical keys with allocator rounding, while large branch separators are uncharged.
+/// On 64-bit targets a half-full leaf costs about 54 bytes per key.
+/// The remaining allowance covers branches and typical allocator rounding.
 pub const ENTRY_OVERHEAD: usize = 80;
 
 /// Input per output run suggested for [`FrozenMemtable::flush_with`].
@@ -88,8 +91,7 @@ pub use crate::run::MAX_TARGET_RUN_LEN;
 
 const FLUSHABLE: &str = "records are ordered, within the limits, and fit in one run";
 
-/// The most entries in a leaf and children in a branch. Nodes hold one more
-/// while they split.
+/// The most entries in a leaf or children in a branch.
 const NODE_CAPACITY: usize = 32;
 
 /// Every node off the right edge holds at least half of [`NODE_CAPACITY`],
@@ -99,11 +101,8 @@ const MAX_DEPTH: usize = 16;
 /// The bytes of a reference-counted allocation's counts.
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 
-/// What a copied leaf or branch allocates: its node and its buffers.
-const LEAF_BYTES: usize = ARC_HEADER + size_of::<Node>() + (NODE_CAPACITY + 1) * size_of::<Slot>();
-const BRANCH_BYTES: usize = ARC_HEADER
-    + size_of::<Node>()
-    + (NODE_CAPACITY + 1) * (size_of::<Arc<[u8]>>() + size_of::<Arc<Node>>());
+/// Each node occupies one allocation, including its arrays.
+const NODE_BYTES: usize = ARC_HEADER + size_of::<Node>();
 
 /// A key as a table stores it: a prefix, such as a keyspace's, followed
 /// by the caller's key. Comparisons treat it as the two concatenated,
@@ -122,6 +121,28 @@ impl<'a> Key<'a> {
 
     fn len(&self) -> usize {
         self.prefix.len() + self.key.len()
+    }
+
+    /// First N bytes after a known common prefix, possibly crossing the
+    /// boundary between the keyspace and user key.
+    #[inline]
+    fn head<const N: usize>(self, skip: u32) -> [u8; N] {
+        let skip = skip as usize;
+        let mut bytes = [0; N];
+        if skip >= self.prefix.len() {
+            let suffix = &self.key[skip - self.prefix.len()..];
+            if let Some(head) = suffix.first_chunk() {
+                return *head;
+            }
+            bytes[..suffix.len()].copy_from_slice(suffix);
+        } else {
+            let prefix = &self.prefix[skip..];
+            let n = N.min(prefix.len());
+            bytes[..n].copy_from_slice(&prefix[..n]);
+            let m = (N - n).min(self.key.len());
+            bytes[n..n + m].copy_from_slice(&self.key[..m]);
+        }
+        bytes
     }
 
     /// How a stored key compares with this one.
@@ -147,7 +168,7 @@ const TOMBSTONE_BIT: u32 = 1 << 31;
 
 /// The latest update of one key in one tree. The arena also keeps overwritten
 /// payloads until its last table or snapshot is dropped.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Slot {
     seq: u64,
     data: Location,
@@ -171,6 +192,9 @@ impl Slot {
     fn key_len(&self) -> usize {
         (self.key_len_and_flag & !TOMBSTONE_BIT) as usize
     }
+    fn key_location(&self) -> Location {
+        self.data.prefix(self.key_len())
+    }
     fn is_tombstone(&self) -> bool {
         self.key_len_and_flag & TOMBSTONE_BIT != 0
     }
@@ -189,102 +213,258 @@ impl Slot {
     }
 }
 
+/// Every search reaching a node lies between its two split keys. It
+/// therefore shares their common prefix, even on a miss. An open end
+/// uses the empty key (a separator always has a smaller key to its left).
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    low: Location,
+    high: Location,
+}
+
+impl Bounds {
+    fn skip(self, arena: &Arena) -> u32 {
+        arena
+            .get(self.low)
+            .iter()
+            .zip(arena.get(self.high))
+            .take_while(|(a, b)| a == b)
+            .count() as u32
+    }
+}
+
 enum Node {
     Leaf(Leaf),
     Branch(Branch),
 }
 
-/// Updates in ascending key order.
+/// The occupied prefix of each array has the same order.
+#[derive(Clone, Default)]
 struct Leaf {
-    slots: Vec<Slot>,
+    skip: u32,
+    count: u8,
+    heads: [u16; NODE_CAPACITY],
+    slots: [Slot; NODE_CAPACITY],
 }
 
-/// Child `i` holds the keys from `separators[i - 1]` up to, but excluding,
-/// `separators[i]`. A separator is a copy of the first key of the child to
-/// its right when it split, so it shares no update.
+/// Children are separated by full keys in the arena. The separator stays
+/// valid on overwrite because the arena is append-only. One extra child
+/// fits during a split.
+#[derive(Clone)]
 struct Branch {
-    separators: Vec<Arc<[u8]>>,
-    children: Vec<Arc<Node>>,
-}
-
-/// Copies `items` into a buffer that will not grow while the node splits.
-fn node_buffer<T: Clone>(items: &[T]) -> Vec<T> {
-    let mut buffer = Vec::with_capacity(NODE_CAPACITY + 1);
-    buffer.extend_from_slice(items);
-    buffer
+    skip: u32,
+    count: u8,
+    heads: [u32; NODE_CAPACITY],
+    separators: [Location; NODE_CAPACITY],
+    children: [Option<Arc<Node>>; NODE_CAPACITY + 1],
 }
 
 impl Clone for Node {
-    /// Copies the node, sharing its updates and children.
     fn clone(&self) -> Self {
+        #[cfg(feature = "diagnostics")]
+        work::copied(NODE_BYTES);
         match self {
-            Self::Leaf(leaf) => Self::Leaf(Leaf {
-                slots: node_buffer(&leaf.slots),
-            }),
-            Self::Branch(branch) => Self::Branch(Branch {
-                separators: node_buffer(&branch.separators),
-                children: node_buffer(&branch.children),
-            }),
+            Self::Leaf(leaf) => Self::Leaf(leaf.clone()),
+            Self::Branch(branch) => Self::Branch(branch.clone()),
         }
     }
 }
 
-impl Node {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Leaf(_) => LEAF_BYTES,
-            Self::Branch(_) => BRANCH_BYTES,
+/// Zero padding preserves order for unequal heads. Equal heads, including
+/// a short key and its zero extension, require the full comparison.
+#[inline]
+fn search<H: Ord>(
+    heads: &[H],
+    head: H,
+    compare: impl Fn(usize) -> Ordering,
+) -> Result<usize, usize> {
+    #[cfg(feature = "diagnostics")]
+    work::visit();
+    let (mut low, mut high) = (0, heads.len());
+    while low < high {
+        let mid = (low + high) / 2;
+        let order = heads[mid].cmp(&head);
+        #[cfg(feature = "diagnostics")]
+        work::compare(order.is_eq());
+        match order.then_with(|| compare(mid)) {
+            Ordering::Less => low = mid + 1,
+            Ordering::Greater => high = mid,
+            Ordering::Equal => return Ok(mid),
         }
     }
+    Err(low)
 }
 
 impl Leaf {
-    fn search(&self, key: Key<'_>, arena: &Arena) -> Result<usize, usize> {
-        self.slots
-            .binary_search_by(|slot| key.order(slot.key(arena)))
+    fn len(&self) -> usize {
+        self.count as usize
     }
 
-    /// Splits an overfull leaf. Appending at the right edge leaves the left
-    /// leaf full, so ascending inserts fill their leaves.
-    fn split(&mut self, append: bool, arena: &Arena) -> (Arc<[u8]>, Arc<Node>) {
-        let at = if append {
+    fn search(&self, key: Key<'_>, arena: &Arena) -> Result<usize, usize> {
+        search(
+            &self.heads[..self.len()],
+            u16::from_be_bytes(key.head(self.skip)),
+            |i| key.order(self.slots[i].key(arena)),
+        )
+    }
+
+    fn add(&mut self, at: usize, key: Key<'_>, slot: Slot) {
+        let n = self.len();
+        self.slots.copy_within(at..n, at + 1);
+        self.heads.copy_within(at..n, at + 1);
+        self.slots[at] = slot;
+        self.heads[at] = u16::from_be_bytes(key.head(self.skip));
+        self.count += 1;
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
+        let skip = bounds.skip(arena);
+        if self.skip != skip {
+            self.skip = skip;
+            for i in 0..self.len() {
+                let key = Key::plain(self.slots[i].key(arena));
+                self.heads[i] = u16::from_be_bytes(key.head(skip));
+            }
+        }
+    }
+
+    /// Make room before inserting so a leaf needs no overflow slot.
+    fn split(
+        &mut self,
+        at: usize,
+        key: Key<'_>,
+        slot: Slot,
+        bounds: Bounds,
+        arena: &Arena,
+    ) -> Split {
+        let mid = if bounds.high.is_empty() && at == NODE_CAPACITY {
             NODE_CAPACITY
         } else {
-            self.slots.len() / 2
+            NODE_CAPACITY / 2
         };
-        let right = Leaf {
-            slots: node_buffer(&self.slots[at..]),
+        let cut = mid - usize::from(at < mid);
+        let mut right = Leaf {
+            skip: self.skip,
+            count: (NODE_CAPACITY - cut) as u8,
+            ..Leaf::default()
         };
-        self.slots.truncate(at);
-        (
-            Arc::from(right.slots[0].key(arena)),
-            Arc::new(Node::Leaf(right)),
-        )
+        let n = right.len();
+        right.slots[..n].copy_from_slice(&self.slots[cut..]);
+        right.heads[..n].copy_from_slice(&self.heads[cut..]);
+        self.count = cut as u8;
+        if at < mid {
+            self.add(at, key, slot);
+        } else {
+            right.add(at - mid, key, slot);
+        }
+        let sep = right.slots[0].key_location();
+        self.set_bounds(
+            Bounds {
+                high: sep,
+                ..bounds
+            },
+            arena,
+        );
+        right.set_bounds(Bounds { low: sep, ..bounds }, arena);
+        (sep, Arc::new(Node::Leaf(right)))
     }
 }
 
 impl Branch {
-    /// The child whose range holds `key`.
-    fn route(&self, key: Key<'_>) -> usize {
-        self.separators
-            .partition_point(|separator| key.order(separator) != Ordering::Greater)
+    fn new(first: Arc<Node>) -> Self {
+        let mut children = [const { None }; NODE_CAPACITY + 1];
+        children[0] = Some(first);
+        Self {
+            skip: 0,
+            count: 1,
+            heads: [0; NODE_CAPACITY],
+            separators: [Location::default(); NODE_CAPACITY],
+            children,
+        }
     }
 
-    /// Splits an overfull branch, like [`Leaf::split`].
-    fn split(&mut self, append: bool) -> (Arc<[u8]>, Arc<Node>) {
-        let at = if append {
+    fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    fn child(&self, at: usize) -> &Arc<Node> {
+        self.children[at].as_ref().expect("occupied child")
+    }
+
+    fn route(&self, key: Key<'_>, arena: &Arena) -> usize {
+        match search(
+            &self.heads[..self.len() - 1],
+            u32::from_be_bytes(key.head(self.skip)),
+            |i| key.order(arena.get(self.separators[i])),
+        ) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+
+    fn bounds(&self, at: usize, parent: Bounds) -> Bounds {
+        Bounds {
+            low: if at == 0 {
+                parent.low
+            } else {
+                self.separators[at - 1]
+            },
+            high: if at + 1 == self.len() {
+                parent.high
+            } else {
+                self.separators[at]
+            },
+        }
+    }
+
+    fn add(&mut self, at: usize, sep: Location, right: Arc<Node>, arena: &Arena) {
+        let n = self.len();
+        self.heads.copy_within(at..n - 1, at + 1);
+        self.separators.copy_within(at..n - 1, at + 1);
+        self.children[at + 1..=n].rotate_right(1);
+        self.children[at + 1] = Some(right);
+        self.separators[at] = sep;
+        self.heads[at] = u32::from_be_bytes(Key::plain(arena.get(sep)).head(self.skip));
+        self.count += 1;
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
+        let skip = bounds.skip(arena);
+        if self.skip != skip {
+            self.skip = skip;
+            for i in 0..self.len() - 1 {
+                let key = Key::plain(arena.get(self.separators[i]));
+                self.heads[i] = u32::from_be_bytes(key.head(skip));
+            }
+        }
+    }
+
+    fn split(&mut self, at: usize, bounds: Bounds, arena: &Arena) -> Split {
+        let mid = if bounds.high.is_empty() && at + 1 == NODE_CAPACITY {
             NODE_CAPACITY
         } else {
-            self.children.len() / 2
+            self.len() / 2
         };
-        let right = Branch {
-            separators: node_buffer(&self.separators[at..]),
-            children: node_buffer(&self.children[at..]),
-        };
-        self.children.truncate(at);
-        self.separators.truncate(at);
-        let promoted = self.separators.pop().expect("a split branch keeps a child");
-        (promoted, Arc::new(Node::Branch(right)))
+        let sep = self.separators[mid - 1];
+        let mut right = Self::new(self.children[mid].take().unwrap());
+        right.set_bounds(Bounds { low: sep, ..bounds }, arena);
+        for i in mid..NODE_CAPACITY {
+            right.add(
+                i - mid,
+                self.separators[i],
+                self.children[i + 1].take().unwrap(),
+                arena,
+            );
+        }
+        self.count = mid as u8;
+        self.set_bounds(
+            Bounds {
+                high: sep,
+                ..bounds
+            },
+            arena,
+        );
+        (sep, Arc::new(Node::Branch(right)))
     }
 }
 
@@ -316,71 +496,68 @@ pub(crate) fn descents() -> usize {
 /// plan does.
 fn unshare<'n>(node: &'n mut Arc<Node>, detached: &mut usize) -> &'n mut Node {
     if Arc::strong_count(node) > 1 {
-        *detached += node.bytes();
+        *detached += NODE_BYTES;
     }
     Arc::make_mut(node)
 }
 
-type Split = (Arc<[u8]>, Arc<Node>);
+type Split = (Location, Arc<Node>);
 
-/// Writes the update of `key` below `node` in one descent, copying every
-/// shared node on its path and adding what the copies leave to the sharers,
-/// the partial arena chunk's included, to `detached`. Returns the overwritten
-/// value's byte length if the key existed, and the right half and its
-/// separator if `node` split. `edge` says whether `node` is on the right edge.
+/// Copy shared nodes on the path to the update. Return the old value
+/// length on replacement and the new right sibling on a split.
 fn insert(
     node: &mut Arc<Node>,
     key: Key<'_>,
-    seq: u64,
-    value: Option<&[u8]>,
-    edge: bool,
+    slot: Slot,
+    append: bool,
+    bounds: Bounds,
     detached: &mut usize,
-    arena: &mut Arena,
+    arena: &Arena,
 ) -> (Option<usize>, Option<Split>) {
     match unshare(node, detached) {
         Node::Leaf(leaf) => {
-            let found = leaf.search(key, arena);
-            let released = found.ok().map(|at| leaf.slots[at].value_len(arena));
-            let (slot, copied) = Slot::new(key, seq, value, arena);
-            *detached += copied;
+            let found = if append {
+                Err(leaf.len())
+            } else {
+                leaf.search(key, arena)
+            };
             match found {
                 Ok(at) => {
-                    leaf.slots[at] = slot;
-                    (released, None)
+                    let old = std::mem::replace(&mut leaf.slots[at], slot);
+                    (Some(old.value_len(arena)), None)
+                }
+                Err(at) if leaf.len() == NODE_CAPACITY => {
+                    (None, Some(leaf.split(at, key, slot, bounds, arena)))
                 }
                 Err(at) => {
-                    if leaf.slots.capacity() <= NODE_CAPACITY {
-                        leaf.slots
-                            .reserve_exact(NODE_CAPACITY + 1 - leaf.slots.len());
-                    }
-                    leaf.slots.insert(at, slot);
-                    let split = (leaf.slots.len() > NODE_CAPACITY)
-                        .then(|| leaf.split(edge && at == NODE_CAPACITY, arena));
-                    (None, split)
+                    leaf.add(at, key, slot);
+                    (None, None)
                 }
             }
         }
         Node::Branch(branch) => {
-            let at = branch.route(key);
-            let last = at + 1 == branch.children.len();
+            let at = if append {
+                branch.len() - 1
+            } else {
+                branch.route(key, arena)
+            };
+            let child_bounds = branch.bounds(at, bounds);
             let (released, split) = insert(
-                &mut branch.children[at],
+                branch.children[at].as_mut().expect("occupied child"),
                 key,
-                seq,
-                value,
-                edge && last,
+                slot,
+                append,
+                child_bounds,
                 detached,
                 arena,
             );
             let Some((separator, right)) = split else {
                 return (released, None);
             };
-            branch.separators.insert(at, separator);
-            branch.children.insert(at + 1, right);
-            let full = branch.children.len() > NODE_CAPACITY;
+            branch.add(at, separator, right, arena);
             (
                 released,
-                full.then(|| branch.split(edge && at + 1 == NODE_CAPACITY)),
+                (branch.len() > NODE_CAPACITY).then(|| branch.split(at, bounds, arena)),
             )
         }
     }
@@ -392,8 +569,6 @@ struct View {
     pin: Weak<()>,
     /// The table's `detached` when it was taken.
     mark: usize,
-    /// The table's `live` when it was taken: the charge of the tree it holds.
-    live: usize,
 }
 
 impl View {
@@ -415,6 +590,10 @@ struct Recent {
 struct Table {
     arena: Arena,
     root: Arc<Node>,
+    /// Highest key written, still valid after an overwrite.
+    maximum: Option<Location>,
+    /// A snapshot releases its view after its allocations, before its credit.
+    _pin: Option<Arc<()>>,
     depth: usize,
     len: usize,
     /// Charged for the entries of this tree.
@@ -445,7 +624,9 @@ impl Table {
     fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
         Self {
             arena: Arena::with_slot(pool, slot),
-            root: Arc::new(Node::Leaf(Leaf { slots: Vec::new() })),
+            root: Arc::new(Node::Leaf(Leaf::default())),
+            maximum: None,
+            _pin: None,
             depth: 1,
             len: 0,
             live: 0,
@@ -480,18 +661,6 @@ impl Table {
             .map_or(0, |view| self.detached - view.mark)
     }
 
-    /// What this table's live snapshots hold without the table: the newest
-    /// one's tree and the history pinned since the oldest. A node an older
-    /// snapshot holds that the newest does not was detached between them,
-    /// so the two cover every snapshot.
-    fn held_by_views(&self) -> usize {
-        self.views
-            .iter()
-            .rev()
-            .find(|view| view.is_alive())
-            .map_or(0, |view| view.live + self.pinned())
-    }
-
     /// Whether `key` has a slot, and what writing it would detach: every
     /// node from the first shared one down. Others can only drop references,
     /// so the write itself detaches no more than this.
@@ -501,10 +670,10 @@ impl Table {
         loop {
             shared |= Arc::strong_count(node) > 1;
             if shared {
-                detach += node.bytes();
+                detach += NODE_BYTES;
             }
             match &**node {
-                Node::Branch(branch) => node = &branch.children[branch.route(key)],
+                Node::Branch(branch) => node = branch.child(branch.route(key, &self.arena)),
                 Node::Leaf(leaf) => return (leaf.search(key, &self.arena).is_ok(), detach),
             }
         }
@@ -514,20 +683,10 @@ impl Table {
     /// write creates are its own, so a path holds no more shared nodes than
     /// the tree had levels before the write.
     fn detach_bound(&self) -> usize {
-        (self.depth - 1) * BRANCH_BYTES + LEAF_BYTES
+        self.depth * NODE_BYTES
     }
 
     fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
-        self.write_with(key, value, Some(seq), || seq).map(|_| ())
-    }
-
-    fn write_with(
-        &mut self,
-        key: Key<'_>,
-        value: Value<'_>,
-        check_seq: Option<u64>,
-        alloc_seq: impl FnOnce() -> u64,
-    ) -> Result<u64, TableError> {
         let bytes = match value {
             Value::Bytes(bytes) => Some(bytes),
             Value::Tombstone => None,
@@ -540,9 +699,7 @@ impl Table {
         if value_len > MAX_VALUE_LEN {
             return Err(TableError::ValueTooLong { len: value_len });
         }
-        if let Some(seq) = check_seq
-            && let Some(last) = self.last_seq.filter(|&last| seq <= last)
-        {
+        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
         // Both lengths are within the limits above, so this cannot overflow.
@@ -583,26 +740,32 @@ impl Table {
             needed
         };
         self.credit.reserve(reserve);
-        let seq = alloc_seq();
-        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
-            return Err(TableError::SequenceNotIncreasing { seq, last });
-        }
         note_descent();
+        // One comparison bypasses every search on an ascending write,
+        // including nodes with no upper bound to shorten their heads.
+        let append = self.maximum.is_none_or(|last| {
+            #[cfg(feature = "diagnostics")]
+            work::compare(true);
+            key.order(self.arena.get(last)).is_lt()
+        });
+        let (slot, copied) = Slot::new(key, seq, bytes, &mut self.arena);
+        self.detached += copied;
+        if append {
+            self.maximum = Some(slot.key_location());
+        }
         let (released, split) = insert(
             &mut self.root,
             key,
-            seq,
-            bytes,
-            true,
+            slot,
+            append,
+            Bounds::default(),
             &mut self.detached,
-            &mut self.arena,
+            &self.arena,
         );
         if let Some((separator, right)) = split {
-            let left = Arc::clone(&self.root);
-            self.root = Arc::new(Node::Branch(Branch {
-                separators: node_buffer(&[separator]),
-                children: node_buffer(&[left, right]),
-            }));
+            let mut root = Branch::new(Arc::clone(&self.root));
+            root.add(0, separator, right, &self.arena);
+            self.root = Arc::new(Node::Branch(root));
             self.depth += 1;
             assert!(self.depth < MAX_DEPTH, "a budget cannot fill a deeper tree");
         }
@@ -616,14 +779,14 @@ impl Table {
         self.last_seq = Some(seq);
         self.credit
             .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
-        Ok(seq)
+        Ok(())
     }
 
     fn get(&self, key: Key<'_>) -> Option<Version<'_>> {
         let mut node = &*self.root;
         loop {
             match node {
-                Node::Branch(branch) => node = &branch.children[branch.route(key)],
+                Node::Branch(branch) => node = branch.child(branch.route(key, &self.arena)),
                 Node::Leaf(leaf) => {
                     let slot = &leaf.slots[leaf.search(key, &self.arena).ok()?];
                     return Some(Version {
@@ -642,15 +805,13 @@ impl Table {
         loop {
             match node {
                 Node::Branch(branch) => {
-                    let at = branch.route(start);
+                    let at = branch.route(start, &self.arena);
                     path[depth] = Some((branch, at));
                     depth += 1;
-                    node = &branch.children[at];
+                    node = branch.child(at);
                 }
                 Node::Leaf(leaf) => {
-                    let at = leaf
-                        .slots
-                        .partition_point(|slot| start.order(slot.key(&self.arena)).is_lt());
+                    let at = leaf.search(start, &self.arena).unwrap_or_else(|at| at);
                     return Records {
                         arena: &self.arena,
                         path,
@@ -665,10 +826,12 @@ impl Table {
 
     /// A tree sharing every node with this one, which this table's later
     /// writes do not change.
-    fn share(&self, credit: Credit) -> Self {
+    fn share(&self, credit: Credit, pin: Arc<()>) -> Self {
         Self {
             arena: self.arena.clone(),
             root: Arc::clone(&self.root),
+            maximum: self.maximum,
+            _pin: Some(pin),
             depth: self.depth,
             len: self.len,
             live: self.live,
@@ -945,12 +1108,10 @@ impl Memtable {
         recent.views.push(View {
             pin: Arc::downgrade(&pin),
             mark: table.detached,
-            live,
         });
         let credit = table.credit.view(table.detached, live);
         let snapshot = Arc::new(FrozenMemtable {
-            table: table.share(credit),
-            _pin: Some(pin),
+            table: table.share(credit, pin),
         });
         recent.latest = Arc::downgrade(&snapshot);
         snapshot
@@ -960,10 +1121,7 @@ impl Memtable {
     pub fn freeze(mut self) -> FrozenMemtable {
         self.0.settle_views();
         self.0.credit.freeze();
-        FrozenMemtable {
-            table: self.0,
-            _pin: None,
-        }
+        FrozenMemtable { table: self.0 }
     }
 }
 
@@ -972,8 +1130,6 @@ impl Memtable {
 #[derive(Debug)]
 pub struct FrozenMemtable {
     table: Table,
-    /// Held by a snapshot, so that its table knows when it is dropped.
-    _pin: Option<Arc<()>>,
 }
 
 impl FrozenMemtable {
@@ -990,8 +1146,9 @@ impl FrozenMemtable {
         // One tree level at a time: its nodes and the first key of each but
         // the first.
         let mut level = Vec::new();
-        let mut separators: Vec<Arc<[u8]>> = Vec::new();
-        let mut leaf = Vec::with_capacity(NODE_CAPACITY + 1);
+        let mut separators = Vec::new();
+        let mut leaf = Leaf::default();
+        let mut low = Location::default();
         let mut previous: Option<&[u8]> = None;
         for record in records {
             assert!(
@@ -999,38 +1156,46 @@ impl FrozenMemtable {
                 "keys ascend strictly"
             );
             previous = Some(record.key);
-            if leaf.len() == NODE_CAPACITY {
-                let full = std::mem::replace(&mut leaf, Vec::with_capacity(NODE_CAPACITY + 1));
-                level.push(Arc::new(Node::Leaf(Leaf { slots: full })));
-                separators.push(Arc::from(record.key));
-            }
             let value = match record.value {
                 Value::Bytes(bytes) => Some(bytes),
                 Value::Tombstone => None,
             };
             let key = Key::plain(record.key);
-            leaf.push(Slot::new(key, record.seq, value, &mut table.arena).0);
+            let slot = Slot::new(key, record.seq, value, &mut table.arena).0;
+            if leaf.len() == NODE_CAPACITY {
+                let high = slot.key_location();
+                leaf.set_bounds(Bounds { low, high }, &table.arena);
+                level.push(Arc::new(Node::Leaf(std::mem::take(&mut leaf))));
+                separators.push(high);
+                low = high;
+            }
+            leaf.add(leaf.len(), key, slot);
+            table.maximum = Some(slot.key_location());
             table.len += 1;
             table.live += key.len() + value.map_or(0, <[u8]>::len) + ENTRY_OVERHEAD;
             table.last_seq = table.last_seq.max(Some(record.seq));
         }
-        level.push(Arc::new(Node::Leaf(Leaf { slots: leaf })));
+        level.push(Arc::new(Node::Leaf(leaf)));
         while level.len() > 1 {
             let (mut children, mut keys) = (level.into_iter(), separators.into_iter());
             (level, separators) = (Vec::new(), Vec::new());
-            loop {
-                let mut group = Vec::with_capacity(NODE_CAPACITY + 1);
-                group.extend(children.by_ref().take(NODE_CAPACITY));
-                if group.is_empty() {
-                    break;
+            let mut low = Location::default();
+            while let Some(first) = children.next() {
+                let mut branch = Branch::new(first);
+                for child in children.by_ref().take(NODE_CAPACITY - 1) {
+                    branch.add(
+                        branch.len() - 1,
+                        keys.next().expect("separator"),
+                        child,
+                        &table.arena,
+                    );
                 }
-                let mut inner = Vec::with_capacity(NODE_CAPACITY + 1);
-                inner.extend(keys.by_ref().take(group.len() - 1));
-                level.push(Arc::new(Node::Branch(Branch {
-                    separators: inner,
-                    children: group,
-                })));
-                separators.extend(keys.next());
+                if let Some(high) = keys.next() {
+                    branch.set_bounds(Bounds { low, high }, &table.arena);
+                    separators.push(high);
+                    low = high;
+                }
+                level.push(Arc::new(Node::Branch(branch)));
             }
             table.depth += 1;
         }
@@ -1091,10 +1256,14 @@ impl FrozenMemtable {
                 Node::Leaf(_) => unreachable!("every leaf is at one depth"),
             });
             keys = (branches.clone())
-                .flat_map(|b| b.separators.iter().map(|k| &k[..]))
+                .flat_map(|b| {
+                    b.separators[..b.len() - 1]
+                        .iter()
+                        .map(|&k| self.table.arena.get(k))
+                })
                 .collect();
             level = branches
-                .flat_map(|b| b.children.iter().map(|c| &**c))
+                .flat_map(|b| (0..b.len()).map(move |i| &**b.child(i)))
                 .collect();
         }
         keys
@@ -1122,17 +1291,9 @@ impl FrozenMemtable {
         self.table.memory()
     }
 
-    /// A reference that lives while this table, the table it came from, or
-    /// any snapshot of that table does.
-    pub(crate) fn family(&self) -> Weak<()> {
-        Arc::downgrade(&self.table.family)
-    }
-
-    /// An upper estimate of what the live snapshots of this table hold once
-    /// this table is dropped, in the terms of its charge: at most
-    /// [`MemoryUsage::charged`], and zero without live snapshots.
-    pub(crate) fn held_by_snapshots(&self) -> usize {
-        self.table.held_by_views()
+    /// Observes this family's charge after publication, until its last view drops.
+    pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
+        self.table.credit.retained()
     }
 
     /// Returns an iterator that builds this table's runs one at a time, with
@@ -1410,18 +1571,18 @@ impl<'a> Iterator for Records<'a> {
     type Item = Record<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.at == self.leaf.slots.len() {
+        while self.at == self.leaf.len() {
             // Climb to the nearest branch with a child to the right, then
             // descend to that child's first leaf.
             loop {
                 let (branch, child) = self.path[self.depth.checked_sub(1)?]?;
-                if child + 1 < branch.children.len() {
+                if child + 1 < branch.len() {
                     self.path[self.depth - 1] = Some((branch, child + 1));
-                    let mut node = &*branch.children[child + 1];
+                    let mut node = &**branch.child(child + 1);
                     while let Node::Branch(branch) = node {
                         self.path[self.depth] = Some((branch, 0));
                         self.depth += 1;
-                        node = &branch.children[0];
+                        node = branch.child(0);
                     }
                     let Node::Leaf(leaf) = node else {
                         unreachable!("the loop above stops at a leaf")

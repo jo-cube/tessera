@@ -12,7 +12,11 @@ fn retirement_sweeps_are_bounded_and_retained_totals_filter_dead_sources() {
         .collect();
     let mut state = engine.core.write_shared();
     for source in &sources {
-        state.retire(Arc::downgrade(source), 7, Some(3));
+        state.retire(Retired::Run {
+            source: Arc::downgrade(source),
+            bytes: 7,
+            held_bytes: 3,
+        });
     }
     assert_eq!(state.retained().sources, 96);
     sources.drain(..64);
@@ -23,10 +27,18 @@ fn retirement_sweeps_are_bounded_and_retained_totals_filter_dead_sources() {
         Arc::downgrade(&source)
     };
     let before = state.retired.len();
-    state.retire(dead.clone(), 0, None);
+    state.retire(Retired::Run {
+        source: dead.clone(),
+        bytes: 0,
+        held_bytes: 0,
+    });
     assert!(before - state.retired.len() <= 8);
     for _ in 0..24 {
-        state.retire(dead.clone(), 0, None);
+        state.retire(Retired::Run {
+            source: dead.clone(),
+            bytes: 0,
+            held_bytes: 0,
+        });
     }
     assert_eq!(state.retired.len(), 32);
     assert_eq!(state.retained().sources, 32);

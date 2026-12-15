@@ -5,6 +5,9 @@
 use super::*;
 use std::ops::Range;
 
+pub(super) mod each;
+pub(super) mod wide;
+
 #[derive(Clone, Debug)]
 struct Operation {
     keyspace: u32,
@@ -15,8 +18,9 @@ struct Operation {
 
 /// A reusable list of puts and deletes in the keyspaces of one engine,
 /// applied atomically and in insertion order by [`Engine::write`]: later
-/// operations on a key win. Key and value bytes are copied into one
-/// reusable buffer when appended; limits are checked when it is written.
+/// operations on a key win. For independent operations, see
+/// [`Engine::write_each`]. Key and value bytes are copied into one reusable
+/// buffer when appended; limits are checked when it is written.
 ///
 /// ```
 /// use tessera::{Engine, Options, WriteBatch};
@@ -93,6 +97,37 @@ impl WriteBatch {
     /// Returns whether the batch has no operations.
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty()
+    }
+
+    /// Copies this validated batch into `dst`, reusing `dst`'s buffers and
+    /// omitting engine-check metadata that queued execution no longer reads.
+    pub(super) fn copy_for_queue(&self, dst: &mut Self) {
+        dst.bytes.clear();
+        dst.bytes.extend_from_slice(&self.bytes);
+        dst.operations.clear();
+        dst.operations.extend_from_slice(&self.operations);
+        dst.engine = None;
+        dst.foreign = None;
+        let same_live = dst.live.len() == self.live.len()
+            && dst
+                .live
+                .iter()
+                .zip(&self.live)
+                .all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1));
+        if !same_live {
+            dst.live.clear();
+            dst.live.extend(self.live.iter().cloned());
+        }
+        dst.mixed = self.mixed;
+        dst.first_partition = self.first_partition;
+        dst.multi_partition = self.multi_partition;
+        dst.has_put = self.has_put;
+    }
+
+    /// Whether this batch's buffers are small enough to retain in a per-thread
+    /// queue-copy cache without holding onto oversized payloads.
+    pub(super) fn cacheable_for_queue(&self) -> bool {
+        self.bytes.capacity() <= 64 * 1024 && self.operations.capacity() <= 512
     }
 
     /// Removes all operations while keeping both buffers' capacity.
@@ -244,6 +279,9 @@ impl WriteBatch {
         })
     }
 
+    /// Checks every record against `budget` and sums the batch's charge.
+    /// Inlined, so that `Engine::write` stays one function on its path.
+    #[inline(always)]
     pub(super) fn validate(&self, budget: usize) -> Result<BatchSize, UpdateError> {
         let mut charge = 0usize;
         let mut key_bytes = 0;
@@ -315,28 +353,41 @@ impl Core {
         base_charge: usize,
         room: usize,
     ) -> usize {
+        match filter {
+            None => Self::ops_needed(part, batch, batch.operations.iter(), base_charge, room),
+            Some(p) => Self::ops_needed(
+                part,
+                batch,
+                batch
+                    .operations
+                    .iter()
+                    .filter(|op| usize::from(op.partition) == p),
+                base_charge,
+                room,
+            ),
+        }
+    }
+
+    /// [`Self::batch_needed_for`] for the operations `ops` of `batch`.
+    fn ops_needed<'b>(
+        part: &mut PartState,
+        batch: &'b WriteBatch,
+        ops: impl Iterator<Item = &'b Operation> + Clone,
+        base_charge: usize,
+        room: usize,
+    ) -> usize {
         if !part.active.has_shared_storage() {
             return base_charge;
         }
-        let in_part = |op: &&Operation| filter.is_none_or(|p| usize::from(op.partition) == p);
-        let ops = match filter {
-            None => batch.operations.len(),
-            Some(_) => batch.operations.iter().filter(in_part).count(),
-        };
-        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops));
+        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops.clone().count()));
         if bound <= room {
             return bound;
         }
-        let (ops, copy) =
-            batch
-                .operations
-                .iter()
-                .filter(in_part)
-                .fold((0usize, 0usize), |(ops, copy), op| {
-                    let (ks, key, val) = batch.operation_record(op);
-                    let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-                    (ops.saturating_add(op_c), copy.max(chunk))
-                });
+        let (ops, copy) = ops.fold((0usize, 0usize), |(ops, copy), op| {
+            let (ks, key, val) = batch.operation_record(op);
+            let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
+            (ops.saturating_add(op_c), copy.max(chunk))
+        });
         ops.saturating_add(copy)
     }
 
@@ -348,6 +399,28 @@ impl Core {
         batch: &WriteBatch,
         start: u64,
     ) -> u64 {
+        self.write_ops_into(
+            p,
+            part,
+            batch,
+            batch.operations.iter(),
+            batch.bytes.len(),
+            start,
+        )
+    }
+
+    /// Writes the operations `ops` of `batch`, holding `payload` key and value
+    /// bytes, into `part` with consecutive sequences from `start`; returns the
+    /// last.
+    fn write_ops_into<'b>(
+        &self,
+        p: usize,
+        part: &mut PartState,
+        batch: &'b WriteBatch,
+        ops: impl Iterator<Item = &'b Operation>,
+        payload: usize,
+        start: u64,
+    ) -> u64 {
         let single_prefix = (!batch.mixed)
             .then(|| {
                 batch
@@ -357,7 +430,8 @@ impl Core {
             })
             .flatten();
         let mut seq = start;
-        for (keyspace, key, value) in batch.records() {
+        for op in ops {
+            let (keyspace, key, value) = batch.operation_record(op);
             let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
             part.active
                 .write(prefix.key(key), seq, value)
@@ -366,124 +440,9 @@ impl Core {
             part.last_seq = seq;
             seq += 1;
         }
-        self.chunks.ingested_in(p, batch.bytes.len());
+        self.chunks.ingested_in(p, payload);
         shared_writes::note(Scope::Partition, 1);
         seq - 1
-    }
-
-    /// Applies a batch spanning multiple partitions under ascending write locks,
-    /// running every room check before allocating sequence numbers.
-    fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
-        let parts = batch.partitions();
-        let mut base_charges = vec![0usize; parts.len()];
-        let mut payload_bytes = vec![0usize; parts.len()];
-        for op in &batch.operations {
-            let idx = parts.binary_search(&usize::from(op.partition)).unwrap();
-            let key_len = KeyPrefix::new(op.keyspace).as_bytes().len() + op.key.len();
-            let val_len = op.value.as_ref().map_or(0, Range::len);
-            base_charges[idx] =
-                base_charges[idx].saturating_add(key_len + val_len + ENTRY_OVERHEAD);
-            payload_bytes[idx] += op.key.len() + val_len;
-        }
-        let kind = resources::WriteKind::for_batch(batch);
-        // The admission of `admit_at`, over every partition the batch
-        // touches.
-        let mut ceiling = None;
-        loop {
-            self.check_writing()?;
-            let mut guards = self.write_partitions(&parts);
-            let hold = if self.level0_full() {
-                Some(Hold::Stop)
-            } else {
-                guards
-                    .iter_mut()
-                    .find_map(|part| self.pacing_due(part))
-                    .map(Hold::Credit)
-            };
-            if let Some(hold) = hold {
-                drop(guards);
-                self.wait_for_progress(hold)?;
-                continue;
-            }
-            if !self.memory_admits(&guards, kind, ceiling) {
-                drop(guards);
-                ceiling = Some(self.admit_unlocked(kind)?);
-                continue;
-            }
-            if guards.iter().any(|part| !part.ingest_gates.is_empty())
-                && batch.operations.iter().any(|op| {
-                    let idx = parts.binary_search(&usize::from(op.partition)).unwrap();
-                    let (keyspace, key, _) = batch.operation_record(op);
-                    guards[idx].gated(keyspace, key)
-                })
-            {
-                self.wait_for_ingest_gate(guards)?;
-                continue;
-            }
-            batch.check_live()?;
-            let est = self.est_active_charged_multi(&guards);
-            let (mut local_full, mut global_full, mut total_needed) = (false, false, 0usize);
-            // Bounds first; exact charges if their sum does not fit.
-            for exact in [false, true] {
-                (local_full, total_needed) = (false, 0);
-                for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
-                    let mem = guard.active.memory();
-                    let local_room = mem.budget.saturating_sub(mem.charged);
-                    let room = if exact { 0 } else { local_room };
-                    let needed =
-                        Self::batch_needed_for(guard, batch, Some(p), base_charges[idx], room);
-                    local_full |= needed > local_room;
-                    total_needed = total_needed.saturating_add(needed);
-                }
-                global_full = est > 0 && est.saturating_add(total_needed) > self.memtable_budget;
-                if !global_full {
-                    break;
-                }
-            }
-            if local_full || global_full {
-                let seen = self.cohorts.current_epoch();
-                let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
-                drop(guards);
-                self.rotate_all(Some(seen), total_needed, local_full, timing);
-                continue;
-            }
-            let start = self.alloc_seqs(batch.len() as u64);
-            let mut seq = start;
-            #[cfg(test)]
-            let mut first_written: Option<usize> = None;
-            #[cfg(test)]
-            let mut hooked = false;
-            for op in &batch.operations {
-                let target_part = usize::from(op.partition);
-                #[cfg(test)]
-                if !hooked && first_written.is_some_and(|first| first != target_part) {
-                    hooked = true;
-                    let hook = self.after_multi_batch_partition.lock().unwrap().clone();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                let idx = parts.binary_search(&target_part).unwrap();
-                let (ks, key, value) = batch.operation_record(op);
-                let prefix = KeyPrefix::new(ks);
-                guards[idx]
-                    .active
-                    .write(prefix.key(key), seq, value)
-                    .expect("preflight admitted every batch operation");
-                guards[idx].accept(ks, key, value);
-                guards[idx].last_seq = seq;
-                #[cfg(test)]
-                first_written.get_or_insert(target_part);
-                seq += 1;
-            }
-            for (idx, (&p, guard)) in parts.iter().zip(&mut guards).enumerate() {
-                self.note_active_charged(guard);
-                self.chunks.ingested_in(p, payload_bytes[idx]);
-                shared_writes::note(Scope::Partition, 1);
-            }
-            self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
-            return Ok(seq - 1);
-        }
     }
 }
 

@@ -568,65 +568,80 @@ fn recover_with_prefix_filter(run: &Run<Vec<u8>>) -> Run<Vec<u8>> {
 
 #[test]
 fn copied_prefix_spanning_run_boundary_stays_in_prefix_filter() {
-    let old_rule = crate::PrefixFilter::Prefix(2);
-    let rule = crate::PrefixFilter::Prefix(3);
-    let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
-        let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 200);
-        // Build input runs under a different rule to prove copied frames
-        // re-hash keys under the output run's rule.
-        builder.prefix_filter(old_rule, true);
-        for &(part, start, end) in entries {
-            for i in start..end {
-                let k = format!("{part}/k{i:04}");
-                builder
-                    .add(k.as_bytes(), 0, Value::Bytes(b"value-payload-0123456789"))
-                    .unwrap();
+    for (old_rule, rule) in [
+        (
+            crate::PrefixFilter::Prefix(2),
+            crate::PrefixFilter::Prefix(3),
+        ),
+        (
+            crate::PrefixFilter::Segments {
+                delim: b'/',
+                count: 1,
+            },
+            crate::PrefixFilter::SegmentsUpTo {
+                delim: b'/',
+                count: 2,
+            },
+        ),
+    ] {
+        let make_run = |entries: &[(&str, usize, usize)]| -> Run<Vec<u8>> {
+            let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 200);
+            // Build input runs under a different rule to prove copied frames
+            // re-hash keys under the output run's rule.
+            builder.prefix_filter(old_rule, true);
+            for &(part, start, end) in entries {
+                for i in start..end {
+                    let k = format!("{part}/loc{}/k{i:04}", i / 20);
+                    builder
+                        .add(k.as_bytes(), 0, Value::Bytes(b"value-payload-0123456789"))
+                        .unwrap();
+                }
             }
+            builder.finish()
+        };
+        let run_a = make_run(&[("p0", 0, 20), ("p1", 0, 20)]);
+        let run_b = make_run(&[("p1", 20, 40), ("p2", 0, 40)]);
+        let views = [run_a.view(), run_b.view()];
+        let cuts = OutputCuts {
+            omit_filter: true,
+            prefix_filter: rule,
+            ..OutputCuts::default()
+        };
+        let on = compact_erasing(
+            &views,
+            |_| true,
+            CompactLimits {
+                target_run_len: run_a.logical_len(),
+                ..limits(Codec::Zstd.into(), true)
+            },
+            &cuts,
+            &[],
+            &mut MergeWorkspace::new(),
+        )
+        .unwrap();
+        assert!(on.copied.blocks > 0);
+        assert!(on.runs.len() >= 2);
+        // Confirm the second output run starts inside prefix "p1/".
+        let second_min = on.runs[1].key_range().unwrap().min;
+        assert!(
+            second_min.starts_with(b"p1/"),
+            "expected boundary run to start in p1/, got {:?}",
+            String::from_utf8_lossy(second_min)
+        );
+        let p1_probe = rule.probe(b"p1/loc1/k0020").unwrap();
+        assert!(
+            !on.runs[1].excludes_prefix(&p1_probe),
+            "prefix filter on boundary run must admit p1/"
+        );
+        for run in &on.runs {
+            assert_eq!(run.prefix_filter().unwrap().tag(), rule.tag());
+            let rebuilt = rebuilt_from(run, rule);
+            let on_words: Vec<_> = run.prefix_filter_words().collect();
+            let rebuilt_words: Vec<_> = rebuilt.prefix_filter_words().collect();
+            assert!(!on_words.is_empty());
+            assert_eq!(on_words, rebuilt_words);
+            let _ = recover_with_prefix_filter(run);
         }
-        builder.finish()
-    };
-    let run_a = make_run(&[("p0", 0, 20), ("p1", 0, 20)]);
-    let run_b = make_run(&[("p1", 20, 40), ("p2", 0, 40)]);
-    let views = [run_a.view(), run_b.view()];
-    let cuts = OutputCuts {
-        omit_filter: true,
-        prefix_filter: rule,
-        ..OutputCuts::default()
-    };
-    let on = compact_erasing(
-        &views,
-        |_| true,
-        CompactLimits {
-            target_run_len: run_a.logical_len(),
-            ..limits(Codec::Zstd.into(), true)
-        },
-        &cuts,
-        &[],
-        &mut MergeWorkspace::new(),
-    )
-    .unwrap();
-    assert!(on.copied.blocks > 0);
-    assert!(on.runs.len() >= 2);
-    // Confirm the second output run starts inside prefix "p1/".
-    let second_min = on.runs[1].key_range().unwrap().min;
-    assert!(
-        second_min.starts_with(b"p1/"),
-        "expected boundary run to start in p1/, got {:?}",
-        String::from_utf8_lossy(second_min)
-    );
-    let p1_probe = rule.probe(b"p1/k0020").unwrap();
-    assert!(
-        !on.runs[1].excludes_prefix(p1_probe),
-        "prefix filter on boundary run must admit p1/"
-    );
-    for run in &on.runs {
-        assert_eq!(run.prefix_filter().unwrap().tag(), rule.tag());
-        let rebuilt = rebuilt_from(run, rule);
-        let on_words: Vec<_> = run.prefix_filter_words().collect();
-        let rebuilt_words: Vec<_> = rebuilt.prefix_filter_words().collect();
-        assert!(!on_words.is_empty());
-        assert_eq!(on_words, rebuilt_words);
-        let _ = recover_with_prefix_filter(run);
     }
 }
 

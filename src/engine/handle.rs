@@ -19,7 +19,7 @@ static ENGINE_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Number of cache-line-isolated open-state stripes so concurrent operations do
 /// not bounce a single `RwLock<bool>` cache line across CPU clusters.
-const OPEN_STRIPES: usize = 16;
+pub(super) const OPEN_STRIPES: usize = 16;
 
 static NEXT_OPEN_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -28,7 +28,8 @@ thread_local! {
         NEXT_OPEN_STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OPEN_STRIPES;
 }
 
-fn open_stripe() -> usize {
+/// The calling thread's stripe, fixed for its lifetime.
+pub(super) fn open_stripe() -> usize {
     THREAD_OPEN_STRIPE.with(|&stripe| stripe)
 }
 
@@ -285,7 +286,8 @@ impl Engine {
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for an invalid name, invalid options (such
-    /// as [`PrefixFilter::Segments`] with `count == 0`), or when creating the
+    /// as [`PrefixFilter::Segments`] or [`PrefixFilter::SegmentsUpTo`] with
+    /// `count == 0`), or when creating the
     /// keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace_with(&self, name: &str, options: KeyspaceOptions) -> Result<Keyspace> {
@@ -421,6 +423,67 @@ impl Engine {
         batch.check_engine(self.shared.id)?;
         self.core.write_batch(batch)?;
         Ok(())
+    }
+
+    /// Applies every operation of `batch`, but only part by part: for
+    /// callers whose operations are independent, such as a replay, this
+    /// lets concurrent callers proceed in parallel where [`Engine::write`]
+    /// would serialize them. Operations on one key apply in batch order, and
+    /// after success every operation is applied, as by [`Engine::write`].
+    ///
+    /// Each part, some operations of the batch that share a partition, is
+    /// atomic and admitted like a write of its own. Other writes may apply
+    /// between parts, and a read, [`Snapshot`] or checkpoint taken during
+    /// the call may hold any parts applied so far: a later operation without
+    /// an earlier one. A call takes [`Engine::write`]'s path when it meets
+    /// no other `write_each` call in flight, or when its batch has 32
+    /// operations or more, or is large enough that [`Engine::write`] may
+    /// build it into runs. An empty batch changes nothing.
+    ///
+    /// Where updates can be grouped, larger [`Engine::write`] batches are
+    /// usually faster, and with only two concurrent callers `write_each` may
+    /// gain nothing or lose a little.
+    ///
+    /// # Errors
+    /// As [`Engine::write`]. The call stops at the first part that fails;
+    /// [`Error::unapplied_indices`] gives the positions in `batch` it did
+    /// not apply, every one if the batch failed its checks of keys, values,
+    /// records and keyspaces, which precede any write.
+    ///
+    /// # Panics
+    /// As [`Engine::write`].
+    ///
+    /// ```
+    /// use tessera::{Engine, Options, WriteBatch};
+    ///
+    /// let engine = Engine::in_memory(Options::default())?;
+    /// let events = engine.keyspace("events")?;
+    /// let mut batch = WriteBatch::new();
+    /// let mut retry = Vec::new();
+    /// for i in 0..16u32 {
+    ///     batch.put(&events, &i.to_be_bytes(), b"seen");
+    /// }
+    /// if let Err(error) = engine.write_each(&batch) {
+    ///     retry.extend(error.unapplied_indices());
+    /// }
+    /// assert!(retry.is_empty());
+    /// # Ok::<(), tessera::Error>(())
+    /// ```
+    pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
+        let all = |error: Error| error.with_unapplied(error::Unapplied::all(batch.len()));
+        let _entered = match self.core.each_route(batch) {
+            each::Route::Atomic(_entered) => return self.write(batch).map_err(all),
+            each::Route::Sliced(entered) => entered,
+        };
+        {
+            let _open = self.shared.enter().map_err(all)?;
+            batch.check_engine(self.shared.id).map_err(all)?;
+            if let Some(result) = self.core.write_each(batch) {
+                return result
+                    .map_err(|(error, unapplied)| Error::from(error).with_unapplied(unapplied));
+            }
+        }
+        self.write(batch).map_err(all)
     }
 
     /// A reader of the latest state: each call sees the state of its moment.

@@ -9,7 +9,7 @@ pub use super::stats::{EngineStats, FlushReport, KeyspaceDetail};
 pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
 pub use crate::chunk::{BuildCounters, Erasure};
-pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
+pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage, TreeWork, take_tree_work};
 pub use crate::run::{
     BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
 };
@@ -18,6 +18,11 @@ pub use crate::run::{
 /// threads also use; see [`SharedWrites`].
 pub fn shared_writes() -> SharedWrites {
     super::shared_writes::this_thread()
+}
+
+/// OS unparks this thread has issued while leading wide-batch groups.
+pub fn wide_leader_wakes() -> u64 {
+    super::batch::wide::leader_wakes_this_thread()
 }
 
 /// Engine operations for tools and tests.
@@ -399,18 +404,63 @@ pub(super) fn bottom_job(
     }
 }
 
+/// Activity within a single publication, including budgeted parts.
+#[derive(Default)]
+pub(super) struct BuildActivity {
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    parts: std::sync::atomic::AtomicUsize,
+    busy: std::sync::atomic::AtomicU64,
+    limited: std::sync::atomic::AtomicBool,
+}
+
+impl BuildActivity {
+    pub(super) fn measure<T>(&self, build: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        let active = self.active.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(active, Relaxed);
+        let started = std::time::Instant::now();
+        let result = build();
+        self.active.fetch_sub(1, Relaxed);
+        self.busy
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        result
+    }
+
+    pub(super) fn planned(&self, parts: usize, limited: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.parts.store(parts, Relaxed);
+        self.limited.store(limited, Relaxed);
+    }
+
+    pub(super) fn record(&self, job: &mut PieceJob) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.limited.load(Relaxed) {
+            job.mode = "workspace";
+        }
+        let parts = self.parts.load(Relaxed);
+        if parts > 1 {
+            job.pieces = parts;
+            job.max_active = self.peak.load(Relaxed);
+            job.piece_build_ns = self.busy.load(Relaxed);
+        }
+    }
+}
+
 /// Per-job piece concurrency and admission statistics.
 #[derive(Clone, Debug)]
 pub struct PieceJob {
-    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`.
+    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`. A build
+    /// forced to one worker by partition scratch or workspace reports `"workspace"`.
     pub mode: &'static str,
     /// Destination level index, or `usize::MAX` if not a level.
     pub dest_level: usize,
     /// Whether the destination is the bottom level.
     pub bottom: bool,
-    /// Number of pieces in this merge.
+    /// Number of build pieces, including parts of a single publication.
     pub pieces: usize,
-    /// Peak pieces building simultaneously during this merge.
+    /// Peak simultaneous builders for one publication, or peak admitted
+    /// pieces when the merge publishes several ranges.
     pub max_active: usize,
     /// Total job wall time in nanoseconds.
     pub wall_ns: u64,
@@ -487,8 +537,9 @@ pub struct Maintenance {
     pub read_locks: u64,
     /// Catalog read-lock acquisitions, including writer admission and readers.
     pub catalog_read_locks: u64,
-    /// Nanoseconds shared acquisitions spent from entry until they held the
-    /// state lock, the writer-priority gate included.
+    /// Nanoseconds shared acquisitions spent waiting for the state lock, the
+    /// writer-priority gate included. A lock that was free at once adds
+    /// nothing and reads no clock.
     pub read_lock_wait_ns: u64,
     /// Write groups executed through a partition's write queue.
     pub write_groups: u64,
@@ -538,7 +589,7 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         gate_waits: p.gate_waits.load(Relaxed),
         write_locks: p.write_locks.load(Relaxed),
         write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
-        read_locks: p.read_locks.load(Relaxed),
+        read_locks: p.read_locks(),
         catalog_read_locks: p.catalog_read_locks.load(Relaxed),
         read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
@@ -798,6 +849,12 @@ pub fn clear_block_cache(engine: &Engine) {
     if let Some(blocks) = &engine.core.blocks {
         blocks.shed(usize::MAX);
     }
+}
+
+/// Returns and resets `(prefix_hashes, records_visited)` computed while
+/// building runs (excluding checkpoint validation).
+pub fn take_prefix_hashes_built() -> (u64, u64) {
+    crate::run::take_prefix_hashes_built()
 }
 
 #[cfg(test)]

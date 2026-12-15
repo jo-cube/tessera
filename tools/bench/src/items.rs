@@ -763,3 +763,300 @@ fn writer_phase(
     }
     store.drain();
 }
+
+/// Two-level `<item>/<location>/<date>` keys scanned at both levels, absent and
+/// present, plus point reads, shuffled load and sorted bulk ingest.
+pub fn run_levels(out: &Out) {
+    let scale: usize = std::env::var("TESSERA_BENCH_SCALE").map_or(1, |s| s.parse().unwrap());
+    let items: u32 = std::env::var("TESSERA_BENCH_ITEMS").map_or(8192, |s| s.parse().unwrap());
+    let items = (items as usize / scale).max(64) as u32;
+    let locs: u32 = 8;
+    let dates: u32 = 24;
+    let rule = std::env::var("TESSERA_BENCH_ITEM_RULE").unwrap_or_else(|_| "segments2".into());
+    let filter = match rule.as_str() {
+        "none" => tessera::PrefixFilter::None,
+        "segments1" => tessera::PrefixFilter::Segments {
+            delim: b'/',
+            count: 1,
+        },
+        "segments2" => tessera::PrefixFilter::Segments {
+            delim: b'/',
+            count: 2,
+        },
+        "upto2" => tessera::PrefixFilter::SegmentsUpTo {
+            delim: b'/',
+            count: 2,
+        },
+        other => panic!("TESSERA_BENCH_ITEM_RULE=none|segments1|segments2|upto2, not {other}"),
+    };
+    let n = (items * locs * dates) as usize;
+    let raw = n * (18 + 19);
+    let case = "items_levels";
+    out.emit(case, "rule", &rule);
+    out.emit(case, "items", items);
+    out.emit(case, "locs", locs);
+    out.emit(case, "dates", dates);
+    out.emit(case, "records", n);
+    out.emit(case, "raw_mib", format!("{:.0}", raw as f64 / MIB as f64));
+
+    let make_store = || {
+        let e = tessera::Engine::in_memory(Store::tessera_options()).unwrap();
+        let ks = match filter {
+            tessera::PrefixFilter::None => e.keyspace("bench").unwrap(),
+            f => e
+                .keyspace_with(
+                    "bench",
+                    tessera::KeyspaceOptions::default().prefix_filter(f),
+                )
+                .unwrap(),
+        };
+        Store::T(e, ks)
+    };
+    let make_key = |item_id: u32, loc_id: u32, date: u32| -> [u8; 18] {
+        let mut k = [0u8; 18];
+        k[..18].copy_from_slice(format!("{item_id:08x}/{loc_id:04x}/{date:04x}").as_bytes());
+        k
+    };
+    let make_val = |item: u32, loc: u32, date: u32| -> [u8; 19] {
+        let h = mix((u64::from(item) << 32) ^ (u64::from(loc) << 16) ^ u64::from(date));
+        let mut v = [0u8; 19];
+        v[..19].copy_from_slice(
+            format!(
+                "q={:04};t={:010}",
+                h % 10_000,
+                1_700_000_000 + (h >> 20) % 100_000_000
+            )
+            .as_bytes(),
+        );
+        v
+    };
+
+    let mut order: Vec<u32> = (0..items).collect();
+    Rng(0x6c76_6c73 ^ u64::from(items)).shuffle(&mut order);
+
+    let mem = crate::MemoryReference::capture();
+    let peak_stop = std::sync::Arc::new(AtomicBool::new(false));
+    let sample_stop = std::sync::Arc::clone(&peak_stop);
+    let peak_sampler = thread::spawn(move || {
+        let mut peak = crate::live_heap();
+        while !sample_stop.load(Ordering::Relaxed) {
+            peak = peak.max(crate::live_heap());
+            thread::sleep(Duration::from_millis(10));
+        }
+        peak.max(crate::live_heap())
+    });
+
+    // 1. Shuffled load in 256-record batches, drained and settled.
+    let store = make_store();
+    let span = Span::new();
+    let mut b = store.batch();
+    let mut in_batch = 0usize;
+    for &item in &order {
+        let item_id = item * 2;
+        for loc in 0..locs {
+            let loc_id = loc * 2;
+            for date in 0..dates {
+                let k = make_key(item_id, loc_id, date);
+                let v = make_val(item, loc, date);
+                b.push(&k, Some(&v));
+                in_batch += 1;
+                if in_batch == 256 {
+                    store.write(&mut b);
+                    in_batch = 0;
+                }
+            }
+        }
+    }
+    if in_batch > 0 {
+        store.write(&mut b);
+    }
+    store.drain();
+    span.finish(out, "items_levels_load", n, raw);
+    if let Some(e) = store.engine() {
+        let mut ws = tessera::diagnostics::MergeWorkspace::new();
+        while tessera::diagnostics::compact_step(e, &mut ws).unwrap() {}
+        e.wait_for_compaction().unwrap();
+    }
+    peak_stop.store(true, Ordering::Relaxed);
+    let peak = peak_sampler.join().unwrap().saturating_sub(mem.heap);
+    out.emit("items_levels_load", "peak_heap_bytes", peak);
+    out.emit(
+        "items_levels_load",
+        "peak_heap_mib",
+        format!("{:.2}", peak as f64 / MIB as f64),
+    );
+    mem.report(&store, out, "items_levels_settled", raw);
+    if let Some(e) = store.engine() {
+        let levels = tessera::diagnostics::levels(e);
+        let pf_bytes: usize = levels.iter().map(|m| m.prefix_filters).sum();
+        let stored_recs: usize = levels.iter().map(|m| m.records).sum();
+        let stored_ex: usize = levels
+            .iter()
+            .map(|m| m.frames + m.dictionaries + m.segment_table + m.index + m.footer)
+            .sum();
+        out.emit(case, "prefix_filter_bytes", pf_bytes);
+        out.emit(
+            case,
+            "filter_bits_per_rec",
+            format!("{:.4}", (pf_bytes * 8) as f64 / stored_recs.max(1) as f64),
+        );
+        out.emit(case, "stored_ex_filters", stored_ex);
+    }
+
+    // 2. Settled scans at both levels, absent and present (8,000 scans each).
+    const LEVEL_SCANS: usize = 8_000;
+    let mut r = store.reader();
+    let mut rng = Rng(0x7365_6773 ^ u64::from(items));
+    let bench_scans =
+        |row: &str, r: &mut Reader, prefixes: &[[u8; 14]], len: usize, want: usize| {
+            let (c0, b0, _) = r.read_counters();
+            let mut h = hist();
+            let mut bad = 0usize;
+            for p in prefixes {
+                let t = Instant::now();
+                let mut got = 0usize;
+                store.scan(&p[..len], r, |_k, v| {
+                    std::hint::black_box(v);
+                    got += 1;
+                });
+                rec(&mut h, t);
+                bad += usize::from(got != want);
+            }
+            let (c1, b1, _) = r.read_counters();
+            assert_eq!(bad, 0, "scan count mismatch in {row}");
+            out.lat(row, &h);
+            out.emit(row, "mean_us", format!("{:.2}", h.mean() / 1e3));
+            out.emit(
+                row,
+                "blocks_per_scan",
+                format!("{:.4}", (b1 - b0) as f64 / prefixes.len() as f64),
+            );
+            out.emit(
+                row,
+                "decoded_kib_per_scan",
+                format!("{:.2}", (c1 - c0) as f64 / prefixes.len() as f64 / 1024.0),
+            );
+        };
+
+    let l1_abs: Vec<[u8; 14]> = (0..LEVEL_SCANS)
+        .map(|_| {
+            let item_id = rng.n((items - 1) as usize) as u32 * 2 + 1;
+            let mut p = [0u8; 14];
+            p[..9].copy_from_slice(format!("{item_id:08x}/").as_bytes());
+            p
+        })
+        .collect();
+    bench_scans("items_levels_l1_absent", &mut r, &l1_abs, 9, 0);
+
+    let l2_abs_item: Vec<[u8; 14]> = (0..LEVEL_SCANS)
+        .map(|_| {
+            let item_id = rng.n((items - 1) as usize) as u32 * 2 + 1;
+            let loc_id = rng.n(locs as usize) as u32 * 2;
+            let mut p = [0u8; 14];
+            p[..14].copy_from_slice(format!("{item_id:08x}/{loc_id:04x}/").as_bytes());
+            p
+        })
+        .collect();
+    bench_scans("items_levels_l2_absent_item", &mut r, &l2_abs_item, 14, 0);
+
+    let l2_abs_loc: Vec<[u8; 14]> = (0..LEVEL_SCANS)
+        .map(|_| {
+            let item_id = rng.n(items as usize) as u32 * 2;
+            let loc_id = rng.n(locs as usize) as u32 * 2 + 1;
+            let mut p = [0u8; 14];
+            p[..14].copy_from_slice(format!("{item_id:08x}/{loc_id:04x}/").as_bytes());
+            p
+        })
+        .collect();
+    bench_scans("items_levels_l2_absent_loc", &mut r, &l2_abs_loc, 14, 0);
+
+    let l1_pres: Vec<[u8; 14]> = (0..LEVEL_SCANS)
+        .map(|_| {
+            let item_id = rng.n(items as usize) as u32 * 2;
+            let mut p = [0u8; 14];
+            p[..9].copy_from_slice(format!("{item_id:08x}/").as_bytes());
+            p
+        })
+        .collect();
+    bench_scans(
+        "items_levels_l1_present",
+        &mut r,
+        &l1_pres,
+        9,
+        (locs * dates) as usize,
+    );
+
+    let l2_pres: Vec<[u8; 14]> = (0..LEVEL_SCANS)
+        .map(|_| {
+            let item_id = rng.n(items as usize) as u32 * 2;
+            let loc_id = rng.n(locs as usize) as u32 * 2;
+            let mut p = [0u8; 14];
+            p[..14].copy_from_slice(format!("{item_id:08x}/{loc_id:04x}/").as_bytes());
+            p
+        })
+        .collect();
+    bench_scans(
+        "items_levels_l2_present",
+        &mut r,
+        &l2_pres,
+        14,
+        dates as usize,
+    );
+
+    // 3. Settled point reads (50,000 gets).
+    const GETS: usize = 50_000;
+    let get_keys: Vec<[u8; 18]> = (0..GETS)
+        .map(|_| {
+            let item = rng.n(items as usize) as u32 * 2;
+            let loc = rng.n(locs as usize) as u32 * 2;
+            let date = rng.n(dates as usize) as u32;
+            make_key(item, loc, date)
+        })
+        .collect();
+    let (_, b0, _) = r.read_counters();
+    let mut h = hist();
+    let mut bad = 0usize;
+    for k in &get_keys {
+        let t = Instant::now();
+        bad += usize::from(!store.get(k, &mut r, |v| v.is_some()));
+        rec(&mut h, t);
+    }
+    let (_, b1, _) = r.read_counters();
+    assert_eq!(bad, 0, "point read miss in items_levels_get");
+    out.lat("items_levels_get", &h);
+    out.emit(
+        "items_levels_get",
+        "blocks_per_op",
+        format!("{:.4}", (b1 - b0) as f64 / GETS as f64),
+    );
+    drop(r);
+    drop(store);
+
+    // 4. Sorted bulk ingest into a fresh engine.
+    let bulk_store = make_store();
+    let span = Span::new();
+    let mut b = bulk_store.batch();
+    let mut in_batch = 0usize;
+    for item in 0..items {
+        let item_id = item * 2;
+        for loc in 0..locs {
+            let loc_id = loc * 2;
+            for date in 0..dates {
+                let k = make_key(item_id, loc_id, date);
+                let v = make_val(item, loc, date);
+                b.push(&k, Some(&v));
+                in_batch += 1;
+                if in_batch == 4096 {
+                    bulk_store.write(&mut b);
+                    in_batch = 0;
+                }
+            }
+        }
+    }
+    if in_batch > 0 {
+        bulk_store.write(&mut b);
+    }
+    bulk_store.drain();
+    span.finish(out, "items_levels_bulk", n, raw);
+    drop(bulk_store);
+}
