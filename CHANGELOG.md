@@ -4,6 +4,53 @@
 
 ## 0.6.0 - 2026-12-15
 
+Tessera 0.6.0 makes writing from several threads faster and adds a batch mode
+for independent operations. Prefix filters can index several key levels, and
+compaction does less work and spreads it over more threads.
+
+### Highlights
+
+- Atomic `Engine::write` batches that span partitions are combined when
+  several threads write at once, and waiting callers help insert them.
+  Batches stay all-or-nothing and become visible at once.
+- `Engine::write_each` applies a `WriteBatch` of independent operations part
+  by part, so small batches from several threads proceed in parallel.
+  Operations on one key keep their order. If a call fails,
+  `Error::unapplied_indices` lists the positions it did not apply.
+- `PrefixFilter::SegmentsUpTo { delim, count }` indexes every leading segment
+  level up to `count` in one filter per run, for keyspaces scanned at more
+  than one depth.
+- The memtable tree reads fewer cold cache lines for each insert and lookup.
+- Level-0 merges into the bottom level split into balanced pieces and leave
+  out bottom runs they do not touch. Other large merges also build in
+  parallel.
+- Point reads wait less beside multi-partition batches.
+- A queued write whose application panics now returns an error. Before, its
+  caller could wait forever.
+- Memory accounting no longer counts part of a memtable twice when a snapshot
+  outlives it.
+
+### Compatibility
+
+- No public API was removed or changed, and the manifest and run formats are
+  the same as in 0.5.0. Tessera 0.5.0 rejects a checkpoint with a keyspace
+  that uses `SegmentsUpTo`.
+- The minimum Rust version stays 1.89.
+
+### Known costs
+
+- A fast writer reaches the flusher's limit sooner. In a short burst, a few
+  writes can wait longer for a memtable to flush, while typical writes are
+  faster.
+- Merges use more threads at once, so the process can hold more working memory
+  after a burst of updates.
+- With two writing threads, `write_each` can be a little slower than `write`.
+  See [when it pays](docs/guide.md#bulk-loading-and-write-heavy-tuning).
+- `SegmentsUpTo` hashes each indexed level of a key while building runs and
+  stores the extra prefixes.
+- Write throughput still falls as a store grows, because deeper levels rewrite
+  records more often.
+
 ### Features
 
 - bench: support fixed-record writer_scale runs (b355e1a)
