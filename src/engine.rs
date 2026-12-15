@@ -120,6 +120,7 @@ use crate::run::{ConflictingCopies, LiveRecord, LiveValue, ReadError};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -1481,12 +1482,16 @@ impl Core {
             }
             Value::Tombstone => false,
         };
-        let in_memory = {
-            let part = self.read_partition_at(partition);
-            if !live.load(Ordering::Acquire) {
-                return Err(UpdateError::KeyspaceDropped.into());
+        let in_memory = match self.read_partition_or(partition, || {
+            self.wide.try_get(partition, live, stored, &mut copy)
+        }) {
+            ControlFlow::Break(present) => Some(present),
+            ControlFlow::Continue(part) => {
+                if !live.load(Ordering::Acquire) {
+                    return Err(UpdateError::KeyspaceDropped.into());
+                }
+                part.active.get_in(stored).map(&mut copy)
             }
-            part.active.get_in(stored).map(&mut copy)
         }
         .or_else(|| {
             self.cohorts.has_frozen().then(|| {
@@ -2299,7 +2304,17 @@ impl Core {
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {
-        self.lock(lock_partition_level(slot), || {
+        self.read_partition_or(slot, || None::<()>)
+            .continue_value()
+            .unwrap()
+    }
+
+    fn read_partition_or<T>(
+        &self,
+        slot: usize,
+        alternate: impl FnOnce() -> Option<T>,
+    ) -> ControlFlow<T, PartReadGuard<'_>> {
+        let locked = self.lock(lock_partition_level(slot), || {
             let part = self.partition_at(slot);
             #[cfg(any(test, feature = "diagnostics"))]
             let start = std::time::Instant::now();
@@ -2309,15 +2324,28 @@ impl Core {
                 drop(part.pass_gate());
             }
             let guard = match part.state.try_read() {
-                Err(std::sync::TryLockError::WouldBlock) => self
-                    .wide
-                    .with_waiting_reader(|| part.state.read())
-                    .expect(LOCK),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if let Some(answer) = alternate() {
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        self.resources.note_lock(false, start);
+                        return ControlFlow::Break(answer);
+                    }
+                    #[cfg(test)]
+                    self.wide.notify(wide::Event::ReadBlocked);
+                    self.wide
+                        .with_waiting_reader(|| part.state.read())
+                        .expect(LOCK)
+                }
                 result => result.expect(LOCK),
             };
             #[cfg(any(test, feature = "diagnostics"))]
             self.resources.note_lock(false, start);
-            LockedPart(guard)
+            ControlFlow::Continue(LockedPart(guard))
+        });
+        ControlFlow::Continue(LockGuard {
+            guard: locked.guard?,
+            #[cfg(any(test, debug_assertions))]
+            _order: locked._order,
         })
     }
 

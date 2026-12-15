@@ -363,8 +363,13 @@ from sorted records with bounded raw buffering.
   Eviction clears that flag; an idle set may pin up to two blocks evicted
   after it went idle, uncharged, until its next read or thread exit. Scan and multi-get
   workspaces include their retained Rust capacity in the same idle charge.
-- **Point lookups and multi-get.** A latest-state lookup takes only its key's
-  partition read lock to probe the active memtable, releases the lock, checks
+- **Point lookups and multi-get.** A latest-state get probes the active memtable
+  under its key's partition read lock. If the lock is busy during a
+  [multi-partition batch](#concurrency), the get can instead try the
+  partition's job mutex once and copy a live keyspace's active record
+  (including a tombstone) whose sequence precedes the group's reservation.
+  Any other result requires the ordinary lock. After an active miss the get
+  releases the lock, checks
   any visible frozen cohorts in `CohortQueue` (skipped with one atomic load when
   none are frozen), and searches the keyspace's `RunDirectory` (at most one
   candidate per group by binary search, pruned by key range, Bloom filter and
@@ -626,8 +631,10 @@ or sequence order disagree as `ErrorKind::Corruption`.
   claim partitions while the leader retains every exclusive guard; the leader
   finishes unclaimed or abandoned work and restores every partition before
   unlocking. Waiting callers and helpers poll briefly off-lock before
-  parking on a condition variable. A reader that finds a partition lock
-  busy signals the wide queue. If a wide group starts while the hint is
+  parking on a condition variable. Restoring a partition empties its
+  job slot under the same mutex used by point lookups, so no lookup can
+  still access the old state after publication. A reader that must wait
+  for a partition lock signals the wide queue. If a wide group starts while the hint is
   set, callers starting a ticket wait skip polling. A contended reader
   acquiring its lock clears the hint even if others still wait. Helpers
   keep their bounded poll for commit. Each queued caller

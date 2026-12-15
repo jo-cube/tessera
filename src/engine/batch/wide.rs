@@ -257,6 +257,32 @@ pub(in crate::engine) struct Queue {
 }
 
 impl Queue {
+    // A lent partition stays exclusively locked until the leader empties
+    // its job slot. Under that slot's mutex an older record is still the
+    // pre-group value, even if a later job will overwrite it. Never return
+    // a group record (including a delete) or wait here for a busy job.
+    pub(in crate::engine) fn try_get(
+        &self,
+        partition: usize,
+        live: &AtomicBool,
+        key: Key<'_>,
+        copy: &mut impl FnMut(Version<'_>) -> bool,
+    ) -> Option<bool> {
+        let (group, start) = {
+            shared_writes::note(Scope::Global, 1);
+            let state = self.state.try_lock().ok()?;
+            let (group, start) = state.current.as_ref()?;
+            (group.upgrade()?, *start)
+        };
+        let i = group.order.parts.binary_search(&partition).ok()?;
+        let slot = group.jobs[i].try_lock().ok()?;
+        if !live.load(Ordering::Acquire) {
+            return None;
+        }
+        let version = slot.as_ref()?.active.get_in(key)?;
+        (version.seq < start).then(|| copy(version))
+    }
+
     pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
         self.reader.store(READER_WAITING, Ordering::Relaxed);
         let result = acquire();
@@ -295,7 +321,7 @@ impl Queue {
     }
 
     #[cfg(test)]
-    fn notify(&self, event: Event) {
+    pub(in crate::engine) fn notify(&self, event: Event) {
         let hook = self.hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(event);
@@ -955,6 +981,11 @@ impl Group {
             while let Some(i) = self.next_job() {
                 let mut slot = self.jobs[i].lock().unwrap();
                 self.insert(i, slot.as_mut().unwrap(), start);
+                #[cfg(test)]
+                {
+                    drop(slot);
+                    core.wide.notify(Event::Between);
+                }
             }
         }));
         core.wide.lock().current = None;
@@ -972,7 +1003,9 @@ impl Group {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Event {
+pub(in crate::engine) enum Event {
+    ReadBlocked,
+    Between,
     Leading,
     Queued,
     Published,
