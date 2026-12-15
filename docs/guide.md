@@ -137,20 +137,27 @@ engine.checkpoint()?;
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
   trade-offs.
-- **Many writers of independent updates:** when several threads replay or
-  apply updates with no invariant across keys, `Engine::write_each` lets
-  their batches proceed in parallel on different partitions, where
-  `Engine::write` makes overlapping batches spanning partitions take turns;
-  see [its guarantees](#operations-and-consistency). It pays on small
-  batches: one of 32 operations or more, or a call meeting no other
-  `write_each` call, takes `write`'s path, so one writer loses nothing. Keep
-  `write` for anything that must apply whole: rows with their indexes, state
-  with its source offsets. A checkpoint taken during a `write_each` call may
-  hold part of it, so never advance a durable source offset on the
-  assumption that such a checkpoint holds a whole call: write offsets with
-  `write`, after the call returns. Retry the unapplied positions only when
-  that is safe against writes in between, as in an idempotent replay where
-  each key has one writer:
+- **Many writers of independent updates:** first group updates into larger
+  `Engine::write` batches if you can. Batches of hundreds of operations are
+  faster than small `write_each` ones and stay atomic. If batches must stay
+  small and their records are independent, `Engine::write_each` lets them
+  proceed in parallel on different partitions, where `write` makes
+  overlapping batches spanning partitions take turns; see
+  [its guarantees](#operations-and-consistency).
+  - **When it pays:** three or more threads writing at full speed. Point
+    reads beside them also wait much less than beside small `write` batches.
+  - **When it does not:** two writers can be somewhat slower than with
+    `write`, for example on separate, interleaved keys: they no longer move
+    in step, so each memtable covers more scattered keys and flushing costs
+    more. A lone writer, or a batch of 32 operations or more, takes `write`'s
+    path and performs the same. Measure with your own workload.
+  - **What must stay on `write`:** anything that must apply whole, such as
+    rows with their indexes or state with its source offsets. A checkpoint
+    taken during a `write_each` call may hold only part of it, so write a
+    durable source offset with `write`, after the call returns.
+
+  Retry the unapplied positions only when that is safe against writes in
+  between, as in an idempotent replay where each key has one writer:
 
   ```rust,ignore
   if let Err(e) = engine.write_each(&batch) {

@@ -440,6 +440,10 @@ impl Engine {
     /// operations or more, or is large enough that [`Engine::write`] may
     /// build it into runs. An empty batch changes nothing.
     ///
+    /// Where updates can be grouped, larger [`Engine::write`] batches are
+    /// usually faster, and with only two concurrent callers `write_each` may
+    /// gain nothing or lose a little.
+    ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
     /// [`Error::unapplied_indices`] gives the positions in `batch` it did
