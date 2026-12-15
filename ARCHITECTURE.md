@@ -149,7 +149,11 @@ large write ─▶ private runs ────────────────
   the same bottom-level normalisation rules.
   Level-0 → bottom merges split into key-range pieces (~1 target bottom run)
   built concurrently on the builder pool by up to `background_threads` within a
-  shared output allowance. Piece planning, the same for any thread count,
+  shared output allowance. Before piece planning, a level-0 → bottom merge
+  omits any bottom run strictly inside the sources' key span that holds no
+  level-0 key, is already normalised, uses the keyspace's active dictionary
+  and carries no obsolete prefix filter; mandatory piece boundaries around the
+  omitted runs keep every published window ordered and non-overlapping. Piece planning, the same for any thread count,
   weights each indivisible bottom run by its stored bytes plus overlapping
   level-0 block bytes and cuts level-0 ranges outside bottom runs into balanced
   ~1-run pieces at index fence keys, so both bottom-heavy and level-0-heavy

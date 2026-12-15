@@ -245,7 +245,7 @@ fn bytes_of(run: &SharedRun) -> usize {
 
 /// Whether `run` carries state that the bottom level must not retain:
 /// non-zero sequence numbers, a key filter, tombstones or dead versions.
-fn unnormalised_bottom(run: &SharedRun) -> bool {
+pub(super) fn unnormalised_bottom(run: &SharedRun) -> bool {
     run.run.max_seq() != 0 || run.run.filter_bytes() != 0 || run.run.reclaimable()
 }
 

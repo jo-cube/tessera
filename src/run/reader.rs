@@ -1766,6 +1766,13 @@ impl<'a> RunCursor<'a> {
             .map(|head| (self.workspace.position.key(), head.seq))
     }
 
+    /// Returns the next record's user key without advancing, decoding at most
+    /// one block if no head is held.
+    pub(crate) fn peek_key(&mut self) -> Result<Option<&[u8]>, CorruptRun> {
+        self.fill_head()?;
+        Ok(self.head.map(|_| self.workspace.position.key()))
+    }
+
     /// Returns the run's first key if nothing has been decoded since the
     /// cursor stood before its first record, so that decoding can wait until
     /// the merge reaches that key.

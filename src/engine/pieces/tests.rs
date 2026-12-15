@@ -1496,3 +1496,271 @@ fn pacing_credit_returns_before_the_last_source_slice() {
         usize::from(KEYS) * (2 + 128 + crate::run::RECORD_INPUT_OVERHEAD)
     );
 }
+
+#[test]
+fn untouched_bottom_runs_with_older_or_no_dictionary_are_rewritten() {
+    let train_dict = |ledger: Arc<crate::ledger::Ledger>, tag: &str| {
+        let mut samples = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..300u32 {
+            let s = format!(
+                "{{\"tag\":\"{tag}\",\"id\":{i},\"payload\":\"repeated-{tag}-vocabulary-{}\"}}",
+                i % 16
+            );
+            samples.extend_from_slice(s.as_bytes());
+            sizes.push(s.len());
+        }
+        crate::run::SharedDictionary::train(&samples, &sizes, crate::run::MIN_DICTIONARY, ledger)
+            .expect("trained dictionary")
+    };
+    let build_with_dict = |pool: &crate::chunk::ChunkPool,
+                           dict: Option<Arc<crate::run::SharedDictionary>>,
+                           start: u16| {
+        let mut builder = crate::run::RunBuilder::in_pool(Codec::Zstd, 128, pool);
+        builder.limit_filter_build_bytes(0);
+        builder.set_dictionary(dict);
+        for key in start..start + 32 {
+            builder
+                .add(&key.to_be_bytes(), 0, Value::Bytes(&[b'x'; 96]))
+                .unwrap();
+        }
+        builder.finish()
+    };
+
+    for threads in [1usize, 3] {
+        let engine = Engine::in_memory(Options {
+            memtable_size: 1 << 20,
+            target_run_len: 4 << 20,
+            background_threads: threads,
+            background_compaction: None,
+            ..Options::default()
+        })
+        .unwrap();
+        let ledger = Arc::clone(engine.core.chunks.ledger());
+        let old_dict = train_dict(Arc::clone(&ledger), "old");
+        let cur_dict = train_dict(ledger, "cur");
+        engine.ks();
+        let runs = vec![
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 0),
+            build_with_dict(&engine.core.chunks, None, 100),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&old_dict)), 200),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 300),
+            build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 400),
+        ];
+        let original_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            space.dictionaries.state.lock().unwrap().active = Some(Arc::clone(&cur_dict));
+            space.runs = published(runs).collect();
+            original_runs = space.runs.iter().cloned().collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+            state.split_flushes = false;
+        }
+        // Single flush touching only B0 (key 5) and B4 (key 405).
+        engine.ks().put(&5u16.to_be_bytes(), b"new0").unwrap();
+        engine.ks().put(&405u16.to_be_bytes(), b"new4").unwrap();
+        engine.flush().unwrap();
+        let eager = CompactionPolicy {
+            max_overlap: 1,
+            ..CompactionPolicy::default()
+        };
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        // 1 L0 source + 4 bottom runs (B0 touched, B1 dict=None, B2 dict=old, B4 touched);
+        // only B3 (untouched + cur_dict) is skipped.
+        assert_eq!(report.inputs, 5, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        let has = |orig: &SharedRun| bottom.iter().any(|r| Arc::ptr_eq(r, orig));
+        assert!(
+            has(&original_runs[3]),
+            "untouched run on active dictionary must stay shared"
+        );
+        assert!(
+            !has(&original_runs[1]),
+            "untouched run with no dictionary must be upgraded"
+        );
+        assert!(
+            !has(&original_runs[2]),
+            "untouched run with older dictionary must be upgraded"
+        );
+        for run in bottom {
+            assert_eq!(
+                run.run.dictionary().map(|d| d.id),
+                Some(cur_dict.id),
+                "every bottom run must use the active dictionary"
+            );
+        }
+        drop(state);
+        drop(original_runs);
+
+        // Retiring the active dictionary to None rewrites untouched runs holding
+        // the retired dictionary while leaving untouched dict-None runs shared.
+        let retired_runs: Vec<SharedRun>;
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            space.dictionaries.state.lock().unwrap().active = None;
+            let r0 = build_with_dict(&engine.core.chunks, None, 0);
+            let r1 = build_with_dict(&engine.core.chunks, Some(Arc::clone(&cur_dict)), 100);
+            let r2 = build_with_dict(&engine.core.chunks, None, 200);
+            let r3 = build_with_dict(&engine.core.chunks, None, 300);
+            space.runs = published(vec![r0, r1, r2, r3]).collect();
+            retired_runs = space.runs.iter().cloned().collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+        }
+        engine.ks().put(&5u16.to_be_bytes(), b"ret0").unwrap();
+        engine.ks().put(&305u16.to_be_bytes(), b"ret3").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        // L0 + r0 (touched) + r1 (retired dict) + r3 (touched); r2 (None) skipped.
+        assert_eq!(report.inputs, 4, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        let has = |orig: &SharedRun| bottom.iter().any(|r| Arc::ptr_eq(r, orig));
+        assert!(has(&retired_runs[2]));
+        assert!(!has(&retired_runs[1]));
+        for run in bottom {
+            assert!(run.run.dictionary().is_none());
+        }
+        drop(state);
+        drop(retired_runs);
+    }
+}
+
+#[test]
+fn piece_failure_across_skipped_bottom_runs_keeps_published_windows_and_recovers() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 1 << 20,
+        target_run_len: 4 << 20,
+        background_threads: 1,
+        background_compaction: None,
+        ..Options::default()
+    })
+    .unwrap();
+    let runs: Vec<_> = (0..6u16)
+        .map(|g| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(Codec::Zstd, 128, &engine.core.chunks);
+            builder.limit_filter_build_bytes(0);
+            for k in g * 100..g * 100 + 32 {
+                builder
+                    .add(&k.to_be_bytes(), 0, Value::Bytes(&[b'v'; 96]))
+                    .unwrap();
+            }
+            builder.finish()
+        })
+        .collect();
+    engine.ks();
+    let skipped_runs: Vec<SharedRun>;
+    let last_run: SharedRun;
+    {
+        let mut state = engine.core.write_state();
+        let id = state.only_id();
+        let space = state.only_mut();
+        space.runs = published(runs).collect();
+        skipped_runs = space.runs.iter().skip(1).take(4).cloned().collect();
+        last_run = Arc::clone(&space.runs[5]);
+        let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+        space.levels = Levels::recovered(&recovered, 1, 10);
+        state.published(
+            [id],
+            &engine.core.gates.level0_flushes,
+            &engine.core.gates.dir_version,
+        );
+        state.split_flushes = false;
+    }
+    engine.ks().put(&5u16.to_be_bytes(), b"first").unwrap();
+    engine.ks().put(&505u16.to_be_bytes(), b"last").unwrap();
+    engine.flush().unwrap();
+
+    // Fail the second window after the first window publishes.
+    let eager = CompactionPolicy {
+        max_overlap: 1,
+        ..CompactionPolicy::default()
+    };
+    engine.core.fail_piece.store(2, Ordering::Relaxed);
+    assert_eq!(
+        engine.core.compact(eager, &mut MergeWorkspace::new()),
+        Err(CompactionError::Stale)
+    );
+    {
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        for orig in &skipped_runs {
+            assert!(bottom.iter().any(|r| Arc::ptr_eq(r, orig)));
+        }
+        assert!(bottom.iter().any(|r| Arc::ptr_eq(r, &last_run)));
+    }
+    assert_eq!(engine.engine_stats().build_output_bytes, 0);
+    assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+    let scratch = Scratch::new("skipped-piece-refused");
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let recovered = Engine::open(&scratch.0, options()).unwrap();
+    assert_eq!(
+        recovered.ks().get(&5u16.to_be_bytes()).unwrap().as_deref(),
+        Some(&b"first"[..])
+    );
+    assert_eq!(
+        recovered
+            .ks()
+            .get(&505u16.to_be_bytes())
+            .unwrap()
+            .as_deref(),
+        Some(&b"last"[..])
+    );
+    assert_eq!(
+        recovered
+            .ks()
+            .get(&210u16.to_be_bytes())
+            .unwrap()
+            .as_deref(),
+        Some(&[b'v'; 96][..])
+    );
+    recovered.close().unwrap();
+
+    engine.core.fail_piece.store(0, Ordering::Relaxed);
+    let report = engine
+        .core
+        .compact(eager, &mut MergeWorkspace::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.kind, CompactionKind::Merge);
+    assert_eq!(report.inputs, 2);
+    let state = engine.core.read_state();
+    state.only().levels.check(&state.only().runs);
+    assert!(state.only().levels.runs()[0].is_empty());
+    let bottom = &state.only().levels.runs()[1];
+    for orig in &skipped_runs {
+        assert!(
+            bottom.iter().any(|r| Arc::ptr_eq(r, orig)),
+            "skipped bottom runs remain shared after recovery"
+        );
+    }
+    assert!(!bottom.iter().any(|r| Arc::ptr_eq(r, &last_run)));
+}

@@ -512,13 +512,17 @@ impl PlanItem {
 /// level-0 `sources`. No cut falls inside any bottom run's `[min, max]`, so
 /// every bottom run belongs wholly to one piece, while level-0 ranges below,
 /// between, or above bottom runs are split into balanced pieces near
-/// `l0_budget`.
+/// `l0_budget`. Every key in `mandatory` (separating active windows across
+/// skipped bottom runs) is always emitted, and index fence keys inside
+/// `skipped` ranges are not used as split keys.
 pub(super) fn plan_cuts(
     sources: &[SharedRun],
     bottom: &[SharedRun],
     bottom_budget: usize,
     l0_budget: usize,
     max_metadata: usize,
+    mandatory: &[Vec<u8>],
+    skipped: &[(Vec<u8>, Vec<u8>)],
 ) -> Vec<Vec<u8>> {
     let bottom_ranges: Vec<_> = bottom
         .iter()
@@ -534,16 +538,16 @@ pub(super) fn plan_cuts(
     let mut pending_key = Vec::new();
 
     for source in sources {
-        let mut pending_gap: Option<usize> = None;
+        let mut pending_gap: Option<(usize, usize)> = None;
         let mut pending_bytes = 0usize;
 
-        let flush = |pending_gap: &mut Option<usize>,
+        let flush = |pending_gap: &mut Option<(usize, usize)>,
                      pending_key: &Vec<u8>,
                      pending_bytes: &mut usize,
                      key_buf: &mut Vec<u8>,
                      outside: &mut Vec<(usize, std::ops::Range<usize>, usize)>,
                      meta_bytes: &mut usize| {
-            let Some(gap) = pending_gap.take() else {
+            let Some((gap, _)) = pending_gap.take() else {
                 return;
             };
             let bytes = std::mem::take(pending_bytes);
@@ -562,6 +566,15 @@ pub(super) fn plan_cuts(
         };
 
         source.run.visit_block_weights(|key, weight| {
+            if !skipped.is_empty() {
+                let skip_pos = skipped.partition_point(|(_, hi)| hi.as_slice() < key);
+                if skip_pos < skipped.len() && skipped[skip_pos].0.as_slice() <= key {
+                    if pending_gap.is_some() {
+                        pending_bytes = pending_bytes.saturating_add(weight);
+                    }
+                    return;
+                }
+            }
             let pos = bottom_ranges.partition_point(|r| r.max < key);
             if pos < bottom_ranges.len() && bottom_ranges[pos].min <= key {
                 flush(
@@ -574,7 +587,8 @@ pub(super) fn plan_cuts(
                 );
                 bottom_weights[pos] = bottom_weights[pos].saturating_add(weight);
             } else {
-                if pending_gap != Some(pos) {
+                let window = mandatory.partition_point(|m| m.as_slice() <= key);
+                if pending_gap != Some((pos, window)) {
                     flush(
                         &mut pending_gap,
                         &pending_key,
@@ -583,7 +597,7 @@ pub(super) fn plan_cuts(
                         &mut outside,
                         &mut meta_bytes,
                     );
-                    pending_gap = Some(pos);
+                    pending_gap = Some((pos, window));
                 }
                 pending_key.clear();
                 pending_key.extend_from_slice(key);
@@ -638,65 +652,87 @@ pub(super) fn plan_cuts(
     }
     push_gap(bottom.len(), &mut items);
 
-    let total: usize = items
-        .iter()
-        .map(PlanItem::weight)
-        .fold(0usize, usize::saturating_add);
+    let item_key = |item: &PlanItem| -> &[u8] {
+        match item {
+            PlanItem::Bottom { index, .. } => bottom_ranges[*index].min,
+            PlanItem::L0 { key, .. } => &key_buf[key.clone()],
+        }
+    };
     let mut starts: Vec<Vec<u8>> = Vec::new();
-    let mut cur_weight = 0usize;
-    let mut cur_has_bottom = false;
-    let mut cur_has_l0 = false;
-    let mut seen = 0usize;
-
-    for item in &items {
-        let weight = item.weight();
-        let rem = total.saturating_sub(seen);
-        if cur_weight > 0 {
-            let cut = match item {
-                PlanItem::Bottom { .. } => {
-                    cur_weight >= bottom_budget
-                        || (cur_weight >= bottom_budget / 2
-                            && cur_weight.saturating_add(weight) > bottom_budget
-                            && rem >= bottom_budget / 2)
-                }
-                PlanItem::L0 { .. } => {
-                    if cur_has_bottom && !cur_has_l0 && cur_weight >= bottom_budget {
-                        rem >= l0_budget
-                    } else {
-                        let span = cur_weight.saturating_add(rem);
-                        let min_split = l0_budget.saturating_add(l0_budget / 2);
-                        if span >= min_split {
-                            let pieces_left = span.div_ceil(l0_budget).max(2);
-                            let target = span / pieces_left;
-                            cur_weight >= target && rem >= l0_budget / 2
-                        } else {
-                            false
-                        }
-                    }
-                }
-            };
-            if cut {
-                let key = match item {
-                    PlanItem::Bottom { index, .. } => bottom_ranges[*index].min.to_vec(),
-                    PlanItem::L0 { key, .. } => key_buf[key.clone()].to_vec(),
-                };
-                if starts
-                    .last()
-                    .is_none_or(|prev| prev.as_slice() < key.as_slice())
-                {
-                    starts.push(key);
-                    cur_weight = 0;
-                    cur_has_bottom = false;
-                    cur_has_l0 = false;
-                }
+    let mut item_at = 0usize;
+    for win in 0..=mandatory.len() {
+        if win > 0 {
+            let barrier = &mandatory[win - 1];
+            if starts
+                .last()
+                .is_none_or(|prev| prev.as_slice() < barrier.as_slice())
+            {
+                starts.push(barrier.clone());
             }
         }
-        cur_weight = cur_weight.saturating_add(weight);
-        match item {
-            PlanItem::Bottom { .. } => cur_has_bottom = true,
-            PlanItem::L0 { .. } => cur_has_l0 = true,
+        let win_start = item_at;
+        while item_at < items.len()
+            && (win == mandatory.len() || item_key(&items[item_at]) < mandatory[win].as_slice())
+        {
+            item_at += 1;
         }
-        seen = seen.saturating_add(weight);
+        let window_items = &items[win_start..item_at];
+        let total: usize = window_items
+            .iter()
+            .map(PlanItem::weight)
+            .fold(0usize, usize::saturating_add);
+        let mut cur_weight = 0usize;
+        let mut cur_has_bottom = false;
+        let mut cur_has_l0 = false;
+        let mut seen = 0usize;
+
+        for item in window_items {
+            let weight = item.weight();
+            let rem = total.saturating_sub(seen);
+            if cur_weight > 0 {
+                let cut = match item {
+                    PlanItem::Bottom { .. } => {
+                        cur_weight >= bottom_budget
+                            || (cur_weight >= bottom_budget / 2
+                                && cur_weight.saturating_add(weight) > bottom_budget
+                                && rem >= bottom_budget / 2)
+                    }
+                    PlanItem::L0 { .. } => {
+                        if cur_has_bottom && !cur_has_l0 && cur_weight >= bottom_budget {
+                            rem >= l0_budget
+                        } else {
+                            let span = cur_weight.saturating_add(rem);
+                            let min_split = l0_budget.saturating_add(l0_budget / 2);
+                            if span >= min_split {
+                                let pieces_left = span.div_ceil(l0_budget).max(2);
+                                let target = span / pieces_left;
+                                cur_weight >= target && rem >= l0_budget / 2
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                };
+                if cut {
+                    let key = item_key(item).to_vec();
+                    if starts
+                        .last()
+                        .is_none_or(|prev| prev.as_slice() < key.as_slice())
+                    {
+                        starts.push(key);
+                        cur_weight = 0;
+                        cur_has_bottom = false;
+                        cur_has_l0 = false;
+                    }
+                }
+            }
+            cur_weight = cur_weight.saturating_add(weight);
+            match item {
+                PlanItem::Bottom { .. } => cur_has_bottom = true,
+                PlanItem::L0 { .. } => cur_has_l0 = true,
+            }
+            seen = seen.saturating_add(weight);
+        }
     }
 
     starts
