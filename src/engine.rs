@@ -751,6 +751,10 @@ struct Core {
     before_queue_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_queue_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs before each write-queue request is written, under its partition's
+    /// lock.
+    #[cfg(test)]
+    before_queue_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_queue_enqueue: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -957,6 +961,8 @@ impl Core {
             before_queue_drain: Mutex::new(None),
             #[cfg(test)]
             before_queue_apply: Mutex::new(None),
+            #[cfg(test)]
+            before_queue_write: Mutex::new(None),
             #[cfg(test)]
             after_queue_enqueue: Mutex::new(None),
             #[cfg(test)]
