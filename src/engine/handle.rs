@@ -19,7 +19,7 @@ static ENGINE_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Number of cache-line-isolated open-state stripes so concurrent operations do
 /// not bounce a single `RwLock<bool>` cache line across CPU clusters.
-const OPEN_STRIPES: usize = 16;
+pub(super) const OPEN_STRIPES: usize = 16;
 
 static NEXT_OPEN_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -28,7 +28,8 @@ thread_local! {
         NEXT_OPEN_STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OPEN_STRIPES;
 }
 
-fn open_stripe() -> usize {
+/// The calling thread's stripe, fixed for its lifetime.
+pub(super) fn open_stripe() -> usize {
     THREAD_OPEN_STRIPE.with(|&stripe| stripe)
 }
 

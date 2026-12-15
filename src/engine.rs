@@ -2316,18 +2316,27 @@ impl Core {
     ) -> ControlFlow<T, PartReadGuard<'_>> {
         let locked = self.lock(lock_partition_level(slot), || {
             let part = self.partition_at(slot);
+            // A free lock costs one addition to the thread's own stripe; the
+            // clock and the shared wait total are for acquisitions that wait.
             #[cfg(any(test, feature = "diagnostics"))]
-            let start = std::time::Instant::now();
+            self.resources.note_read_lock();
+            #[cfg(any(test, feature = "diagnostics"))]
+            let mut waiting = None;
             if part.waiting_writers.load(Ordering::Acquire) != 0 {
                 #[cfg(any(test, feature = "diagnostics"))]
-                self.resources.gate_waits.fetch_add(1, Ordering::Release);
+                {
+                    waiting = Some(std::time::Instant::now());
+                    self.resources.gate_waits.fetch_add(1, Ordering::Release);
+                }
                 drop(part.pass_gate());
             }
             let guard = match part.state.try_read() {
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    waiting.get_or_insert_with(std::time::Instant::now);
                     if let Some(answer) = alternate() {
                         #[cfg(any(test, feature = "diagnostics"))]
-                        self.resources.note_lock(false, start);
+                        self.resources.note_read_wait(waiting);
                         return ControlFlow::Break(answer);
                     }
                     #[cfg(test)]
@@ -2339,7 +2348,7 @@ impl Core {
                 result => result.expect(LOCK),
             };
             #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_lock(false, start);
+            self.resources.note_read_wait(waiting);
             ControlFlow::Continue(LockedPart(guard))
         });
         ControlFlow::Continue(LockGuard {
@@ -2366,7 +2375,7 @@ impl Core {
             let _gate = part.pass_gate();
             let guard = part.state.write().expect(LOCK);
             #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_lock(true, start);
+            self.resources.note_write_lock(start);
             LockedPart(guard)
         })
     }
@@ -2700,25 +2709,21 @@ mod tests {
         assert_eq!(ks.get(b"k").unwrap().unwrap(), b"new");
     }
 
-    /// Each acquisition's wait runs from entry, before the gate, until it
-    /// holds the lock: a writer kept out by a read guard and a reader kept
-    /// at the gate behind it both wait at least as long as the guard is held
-    /// after both are known to be waiting.
+    /// A wait starts before the gate and ends when the lock is held: a writer
+    /// kept out by a read guard and a reader kept at the gate behind it both
+    /// wait at least as long as the guard is held after both are known to be
+    /// waiting. A shared lock that is free at once adds no wait.
     #[test]
-    fn lock_waits_are_timed_from_entry_until_the_lock_is_held() {
+    fn lock_waits_are_timed_from_the_gate_until_the_lock_is_held() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"old").unwrap();
         let p = &engine.core.resources;
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Acquire);
-        let before = [
-            &p.write_locks,
-            &p.write_lock_wait_ns,
-            &p.read_locks,
-            &p.read_lock_wait_ns,
-        ]
-        .map(load);
+        let before = [&p.write_locks, &p.write_lock_wait_ns, &p.read_lock_wait_ns].map(load);
+        let read_locks = p.read_locks();
         let held = engine.core.read_partition();
+        assert_eq!(load(&p.read_lock_wait_ns), before[2]);
         let part = engine.core.partition();
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| ks.put(b"k", b"new").unwrap());
@@ -2737,11 +2742,11 @@ mod tests {
             assert_eq!(reader.join().unwrap().as_deref(), Some(&b"new"[..]));
             let at_least = u64::try_from(held_for.as_nanos()).unwrap();
             assert!(load(&p.write_lock_wait_ns) - before[1] >= at_least);
-            assert!(load(&p.read_lock_wait_ns) - before[3] >= at_least);
+            assert!(load(&p.read_lock_wait_ns) - before[2] >= at_least);
         });
         assert!(load(&p.write_locks) > before[0]);
         // The guard held here is one shared acquisition, the reader another.
-        assert!(load(&p.read_locks) >= before[2] + 2);
+        assert!(p.read_locks() >= read_locks + 2);
     }
 
     #[test]
