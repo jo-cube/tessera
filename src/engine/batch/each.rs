@@ -308,3 +308,13 @@ impl Core {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl Core {
+    /// Counts a `write_each` call in flight until the guard drops, so that
+    /// calls meanwhile split their batches.
+    pub(in crate::engine) fn each_caller(&self) -> impl Sized + '_ {
+        self.writes.each_callers.fetch_add(1, Ordering::Relaxed);
+        Entered(&self.writes.each_callers)
+    }
+}
