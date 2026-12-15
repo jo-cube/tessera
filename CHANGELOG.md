@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-15
+
+### Features
+
+- bench: support fixed-record writer_scale runs (b355e1a)
+- bench: add shards, stagger and backfill disjoint layouts (e32a7b5)
+- bench: filter writer cases and emit bottom merge work (03d6002)
+- bench: write writer_scale batches through write_each on request (5a35d00)
+
+### Fixes
+
+- memtable: charge surviving snapshots for their history (77138a3)
+- memtable: release snapshot pins before returning credit (073f529)
+- memory: follow family credit in retired memtable totals (91f7fa4)
+- engine: commit a wide group once its writes are applied (712c984)
+- bench: stop disjoint writers before wrap and emit drift metrics (eb01e81)
+- compaction: share piece cuts between serial and concurrent merges (2a11d59)
+- compaction: build one sub-budget piece without a cut in parallel (3ce859b)
+- compaction: keep admitting pieces while earlier pieces build (6932cc4)
+- compaction: rewrite bottom runs lacking the current prefix filter (b514a6c)
+- engine: fail a queued write whose application panics (c934759)
+- tools: run counters reads at scales below 20,000 records (aa50a3f)
+- tools: bump the replay and entropy lockfiles on release (f70120f)
+
+### Performance
+
+- memtable: compare inline key heads and follow appends directly (c112413)
+- engine: combine atomic batches and share partition inserts (b39b809)
+- engine: publish the leader's own wide batch as a helpable group (ea7a137)
+- engine: drain queued wide batches into the leader's first group (882f0b2)
+- engine: bound-spin before parking wide-batch waiters and helpers (fb1f8b4)
+- engine: finish wide helpers on the group commit state (d990ff5)
+- engine: lower wide helper threshold to 32 operations (b873956)
+- engine: drain a warm follow-up after a small wide singleton (fbffc9e)
+- engine: reuse wait slots and queued wide batch buffers (4fc0617)
+- compaction: weight concurrent pieces by bottom and level-0 input (ac5f06d)
+- compaction: parallelize large single-publication builds (f5d6160)
+- engine: park queued wide writers when readers fall behind (2ebad6c)
+- read: probe lent partitions for pre-group point hits (c7ed46f)
+- engine: count read locks without a shared cache line (3f01bac)
+- compaction: skip untouched bottom runs in level-0 merges (c8b4d62)
+
+### API
+
+- api: add PrefixFilter::SegmentsUpTo for multi-level filters (4ee08df)
+- api: add Engine::write_each for batches without atomicity (6cb2696)
+- api: clarify prefix filter levels and link write_each (bff6777)
+
+### Other
+
+- memtable: validate sequences before reserving credit (0bf706e)
+- engine: clear the wide helper group only in run (54e2f90)
+- compaction: iterate serial piece cuts without indexing (28e6843)
+- engine: share batch charge and apply over operation subsets (035871d)
+
 ## 0.5.0 - 2026-12-13
 
 Tessera 0.5.0 lets each keyspace declare a prefix filter, so prefix and range
