@@ -137,6 +137,29 @@ engine.checkpoint()?;
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
   trade-offs.
+- **Many writers of independent updates:** when several threads replay or
+  apply updates with no invariant across keys, `Engine::write_each` lets
+  their batches proceed in parallel on different partitions, where
+  `Engine::write` makes overlapping batches spanning partitions take turns;
+  see [its guarantees](#operations-and-consistency). It pays on small
+  batches: one of 32 operations or more, or a call meeting no other
+  `write_each` call, takes `write`'s path, so one writer loses nothing. Keep
+  `write` for anything that must apply whole: rows with their indexes, state
+  with its source offsets. A checkpoint taken during a `write_each` call may
+  hold part of it, so never advance a durable source offset on the
+  assumption that such a checkpoint holds a whole call: write offsets with
+  `write`, after the call returns. Retry the unapplied positions only when
+  that is safe against writes in between, as in an idempotent replay where
+  each key has one writer:
+
+  ```rust,ignore
+  if let Err(e) = engine.write_each(&batch) {
+      for i in e.unapplied_indices() {
+          retry.push(events[i].clone());
+      }
+      return Err(e);
+  }
+  ```
 - **Level-0 peak:** heavy updates consume compaction credits before the
   [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
   pending frozen cohorts finishing their flush.
@@ -152,7 +175,15 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   `Engine::write` applies a `WriteBatch` atomically across any number of
   keyspaces of the same engine; later operations on a key win, and a failed
   batch applies nothing. A batch referencing a dropped keyspace fails whole
-  with `ErrorKind::KeyspaceDropped`.
+  with `ErrorKind::KeyspaceDropped`. `Engine::write_each` applies a batch in
+  parts, each the operations that share a partition.
+  Each part is atomic and admitted like a write of its own; operations on one
+  key apply in batch order; other writes may apply between parts; reads,
+  snapshots and checkpoints taken during the call may hold any parts applied
+  so far, a later operation without an earlier one. After success every
+  operation is applied. A failed key, value, record or keyspace check
+  applies nothing; otherwise the call stops at the first part that fails,
+  and `Error::unapplied_indices` lists the positions it did not apply.
 - **Latest-state reads:** `Keyspace::get` copies the latest value. `Engine::reader`
   returns a `Reader` whose `get` and `multi_get` each see the state of their
   moment (`multi_get` is consistent across its keys; separate calls may see

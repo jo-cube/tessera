@@ -649,6 +649,26 @@ or sequence order disagree as `ErrorKind::Corruption`.
   participant hangs.
   Per-thread caches recycle wait slots and small queued batch buffers.
   Single-partition batches stay on their partition's write queue.
+- **Batches without atomicity.** `Engine::write_each` calls `write` for a
+  batch on one partition, one of 32 operations or more, or a call meeting
+  no other `write_each` call. The test is a counter of calls in flight,
+  raised and lowered once per call whose batch spans partitions and is small
+  enough to slice; it shares the line of the sequence counter, which every
+  slice moves anyway. A larger batch gains little from
+  slicing: the atomic path already spreads it over partitions with helpers
+  and commits concurrent callers together, while callers left to run apart
+  drift, so that each memtable holds more scattered keys and flushes and
+  merges cost more. A batch to slice is first checked as `write` checks it
+  (engine, sizes, live keyspaces); one charged at least the bulk-ingest
+  minimum goes to `write` instead. It is then split by partition with a
+  stable counting sort, so operations on one key keep their order, and each
+  partition's slice goes through that partition's write queue: admitted,
+  checked for its own keyspaces' liveness and ingest gates, and sequenced
+  like any single-partition batch. A slice borrows the caller's batch and is
+  copied only if it queues. The partition order is drawn per call, since
+  callers visiting partitions in one fixed order convoy behind each other.
+  The call stops at the first failed slice; the error records applied
+  positions in a 32-bit mask.
 - **Shutdown.** Sixteen cache-line-aligned open-state stripes let
   operations check openness without bouncing one line. Point operations
   resolve routing before taking a stripe, so a custom `PartitionKey` rule
