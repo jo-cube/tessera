@@ -80,7 +80,7 @@ Other Unix platforms are untested.
 
 1. On a clean, CI-green `dev`, run `just release-prep X.Y.Z`. It rejects older
    versions or existing tags/sections, updates `Cargo.toml`, `Cargo.lock` and
-   `tools/bench/Cargo.lock`, prepends a `CHANGELOG.md` section from
+   the lockfiles under `tools/`, prepends a `CHANGELOG.md` section from
    conventional commits since the previous tag (folding `## Unreleased`), and
    commits `chore: release X.Y.Z`. Review the generated list and update the
    [installation tag](../README.md#install) in the release commit. The script

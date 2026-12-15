@@ -20,6 +20,7 @@ LOCK = ('version = 4\n\n[[package]]\nname = "crc32fast"\nversion = "1.5.0"\n'
         '[[package]]\nname = "tessera"\nversion = "0.1.0"\ndependencies = [\n "crc32fast",\n]\n')
 BENCH_LOCK = ('version = 4\n\n[[package]]\nname = "tessera"\nversion = "0.1.0"\n\n'
               '[[package]]\nname = "tessera-bench"\nversion = "0.1.0"\n')
+TOOL_LOCKS = ('tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock', 'tools/entropy/Cargo.lock')
 
 
 class Repository(unittest.TestCase):
@@ -31,7 +32,8 @@ class Repository(unittest.TestCase):
         self.root = Path(temporary.name)
         self.write('Cargo.toml', MANIFEST)
         self.write('Cargo.lock', LOCK)
-        self.write('tools/bench/Cargo.lock', BENCH_LOCK)
+        for name in TOOL_LOCKS:
+            self.write(name, BENCH_LOCK)
         self.write('CHANGELOG.md', '# Changelog\n\n## Unreleased\n')
         self.git('init', '--quiet', '-b', 'main')
         self.git('config', 'user.name', 'Test')
@@ -60,12 +62,21 @@ class Repository(unittest.TestCase):
 
 
 class Versions(Repository):
-    def test_tag_must_match_the_manifest_and_both_lockfiles(self):
+    def test_this_tree_lists_every_lockfile_at_the_manifest_version(self):
+        tools = [path.relative_to(REPO) for path in (REPO / 'tools').rglob('Cargo.lock')]
+        names = {'Cargo.lock', *(str(path) for path in tools if 'target' not in path.parts)}
+        self.assertEqual(names, set(release.LOCKFILES))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(release.lock_versions(REPO / name), [release.manifest_version(REPO)])
+
+    def test_tag_must_match_the_manifest_and_every_lockfile(self):
         self.assertEqual(release.validate_version(self.root, 'v0.1.0'), '0.1.0')
         for name, old, new in [
             ('Cargo.toml', 'version = "0.1.0"', 'version = "0.2.0"'),
             ('Cargo.lock', 'name = "tessera"\nversion = "0.1.0"', 'name = "tessera"\nversion = "0.0.9"'),
-            ('tools/bench/Cargo.lock', 'name = "tessera"\nversion = "0.1.0"', 'name = "tessera"\nversion = "0.0.9"'),
+            *((name, 'name = "tessera"\nversion = "0.1.0"', 'name = "tessera"\nversion = "0.0.9"')
+              for name in TOOL_LOCKS),
         ]:
             with self.subTest(name=name):
                 path = self.root / name
@@ -218,7 +229,8 @@ class Preparation(Repository):
         self.assertEqual(section, f'## 0.2.0 - 2026-11-20\n\n### Features\n\n- engine: add a thing ({feature})\n')
         self.assertEqual(release.validate_version(self.root, 'v0.2.0'), '0.2.0')
         self.assertIn('crc32fast"\nversion = "1.5.0"', (self.root / 'Cargo.lock').read_text())
-        self.assertIn('tessera-bench"\nversion = "0.1.0"', (self.root / 'tools/bench/Cargo.lock').read_text())
+        for name in TOOL_LOCKS:
+            self.assertIn('tessera-bench"\nversion = "0.1.0"', (self.root / name).read_text())
         self.assertTrue((self.root / 'CHANGELOG.md').read_text().startswith(
             '# Changelog\n\n## Unreleased\n\n## 0.2.0 - 2026-11-20\n'))
         self.assertEqual(self.git('log', '-1', '--format=%s'), 'chore: release 0.2.0')
