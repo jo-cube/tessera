@@ -294,6 +294,16 @@ impl Store {
         }
         b.clear();
     }
+    /// Writes and clears `b`, on Tessera through `Engine::write_each`.
+    pub fn write_each(&self, b: &mut Batch) {
+        match self {
+            Self::T(e, _) => {
+                e.write_each(&b.t).unwrap();
+            }
+            Self::R(p) => unsafe { tb_write(*p, b.r.as_ptr(), b.r.len()) },
+        }
+        b.clear();
+    }
     /// Ingests sorted unique records, through `file` for RocksDB. Tessera
     /// builds a large batch of ascending keys into runs directly.
     pub fn ingest(&self, b: &mut Batch, file: &str) {

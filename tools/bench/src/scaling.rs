@@ -468,6 +468,7 @@ impl DisjointLayout {
 pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
     let n = data.recs.len();
     let pool = 4_096usize.min(n);
+    let each = std::env::var_os("TESSERA_BENCH_WRITE_EACH").is_some();
     let disjoint_layout = DisjointLayout::from_env();
     let only_cases = env_list("TESSERA_BENCH_WRITER_CASES");
     let only_threads: Option<Vec<usize>> = env_list("TESSERA_BENCH_WRITER_THREADS").map(|v| {
@@ -560,7 +561,11 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                                     step += 1;
                                 }
                                 let t = Instant::now();
-                                store.write(&mut b);
+                                if each {
+                                    store.write_each(&mut b);
+                                } else {
+                                    store.write(&mut b);
+                                }
                                 rec(&mut h, t);
                                 written += batch_size;
                             }
@@ -594,6 +599,7 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 per_thread.iter().for_each(|r| h.add(&r.0).unwrap());
 
                 out.emit(&case, "threads", threads);
+                out.emit(&case, "call", if each { "write_each" } else { "write" });
                 out.emit(&case, "batch", batch_size);
                 out.emit(&case, "written_records", total_records);
                 if key_mode == "disjoint" {
