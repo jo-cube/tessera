@@ -318,8 +318,9 @@ fn probe_reads(
     let (mut seek_blocks, mut scan_blocks) = (0, 0);
     let mut ws = engine.reader();
     for at in 0..SEEKS {
-        // Prefixes of 256 entities (16,384 keys); start well before the end.
-        let i = (at * 104_729) % (records - 20_000);
+        // Prefixes of 256 entities (16,384 keys); start well before the end,
+        // or at the first prefix when there are too few records for that.
+        let i = (at * 104_729) % records.saturating_sub(20_000).max(1);
         let k = key_bytes(i, kind);
         let prefix = &k[..7];
         // One seek alone, then a fresh scan of 100 records from it.
