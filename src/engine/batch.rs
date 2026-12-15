@@ -277,6 +277,7 @@ impl WriteBatch {
         })
     }
 
+    /// Checks every record against `budget` and sums the batch's charge.
     pub(super) fn validate(&self, budget: usize) -> Result<BatchSize, UpdateError> {
         let mut charge = 0usize;
         let mut key_bytes = 0;
@@ -348,28 +349,41 @@ impl Core {
         base_charge: usize,
         room: usize,
     ) -> usize {
+        match filter {
+            None => Self::ops_needed(part, batch, batch.operations.iter(), base_charge, room),
+            Some(p) => Self::ops_needed(
+                part,
+                batch,
+                batch
+                    .operations
+                    .iter()
+                    .filter(|op| usize::from(op.partition) == p),
+                base_charge,
+                room,
+            ),
+        }
+    }
+
+    /// [`Self::batch_needed_for`] for the operations `ops` of `batch`.
+    fn ops_needed<'b>(
+        part: &mut PartState,
+        batch: &'b WriteBatch,
+        ops: impl Iterator<Item = &'b Operation> + Clone,
+        base_charge: usize,
+        room: usize,
+    ) -> usize {
         if !part.active.has_shared_storage() {
             return base_charge;
         }
-        let in_part = |op: &&Operation| filter.is_none_or(|p| usize::from(op.partition) == p);
-        let ops = match filter {
-            None => batch.operations.len(),
-            Some(_) => batch.operations.iter().filter(in_part).count(),
-        };
-        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops));
+        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops.clone().count()));
         if bound <= room {
             return bound;
         }
-        let (ops, copy) =
-            batch
-                .operations
-                .iter()
-                .filter(in_part)
-                .fold((0usize, 0usize), |(ops, copy), op| {
-                    let (ks, key, val) = batch.operation_record(op);
-                    let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-                    (ops.saturating_add(op_c), copy.max(chunk))
-                });
+        let (ops, copy) = ops.fold((0usize, 0usize), |(ops, copy), op| {
+            let (ks, key, val) = batch.operation_record(op);
+            let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
+            (ops.saturating_add(op_c), copy.max(chunk))
+        });
         ops.saturating_add(copy)
     }
 
@@ -381,6 +395,28 @@ impl Core {
         batch: &WriteBatch,
         start: u64,
     ) -> u64 {
+        self.write_ops_into(
+            p,
+            part,
+            batch,
+            batch.operations.iter(),
+            batch.bytes.len(),
+            start,
+        )
+    }
+
+    /// Writes the operations `ops` of `batch`, holding `payload` key and value
+    /// bytes, into `part` with consecutive sequences from `start`; returns the
+    /// last.
+    fn write_ops_into<'b>(
+        &self,
+        p: usize,
+        part: &mut PartState,
+        batch: &'b WriteBatch,
+        ops: impl Iterator<Item = &'b Operation>,
+        payload: usize,
+        start: u64,
+    ) -> u64 {
         let single_prefix = (!batch.mixed)
             .then(|| {
                 batch
@@ -390,7 +426,8 @@ impl Core {
             })
             .flatten();
         let mut seq = start;
-        for (keyspace, key, value) in batch.records() {
+        for op in ops {
+            let (keyspace, key, value) = batch.operation_record(op);
             let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
             part.active
                 .write(prefix.key(key), seq, value)
@@ -399,7 +436,7 @@ impl Core {
             part.last_seq = seq;
             seq += 1;
         }
-        self.chunks.ingested_in(p, batch.bytes.len());
+        self.chunks.ingested_in(p, payload);
         shared_writes::note(Scope::Partition, 1);
         seq - 1
     }
