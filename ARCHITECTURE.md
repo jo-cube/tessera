@@ -152,7 +152,8 @@ large write ─▶ private runs ────────────────
   shared output allowance. Before piece planning, a level-0 → bottom merge
   omits any bottom run strictly inside the sources' key span that holds no
   level-0 key, is already normalised, uses the keyspace's active dictionary
-  and carries no obsolete prefix filter; mandatory piece boundaries around the
+  and carries a prefix filter of its current rule (or none if the rule is
+  `PrefixFilter::None`); mandatory piece boundaries around the
   omitted runs keep every published window ordered and non-overlapping. Piece planning, the same for any thread count,
   weights each indivisible bottom run by its stored bytes plus overlapping
   level-0 block bytes and cuts level-0 ranges outside bottom runs into balanced

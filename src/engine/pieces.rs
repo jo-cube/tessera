@@ -36,8 +36,10 @@ impl<'e> CompactionJob<'e> {
     /// Removes bottom runs that hold no level-0 key and need no rewrite
     /// (normalised, matching the keyspace's current dictionary and prefix
     /// filter rule, and strictly inside the sources' key span so adjacent
-    /// disjoint-merge absorption stays intact). Returns mandatory cut keys
-    /// separating active windows across any skipped runs.
+    /// disjoint-merge absorption stays intact). Under a rule that builds
+    /// filters, a run without one is rewritten, even if its prefixes are too
+    /// sparse to earn one. Returns mandatory cut keys separating active
+    /// windows across any skipped runs.
     fn prune_untouched_bottom(&mut self) -> Result<PrunedBottom, CompactionError> {
         if self.source_count == 0 || !self.zero_seq || self.inputs.len() <= self.source_count {
             return Ok(PrunedBottom::default());
@@ -74,10 +76,7 @@ impl<'e> CompactionJob<'e> {
                 !(lo < range.min && range.max < hi)
                     || levels::unnormalised_bottom(run)
                     || run.run.dictionary().map(|d| d.id) != active_dict
-                    || run
-                        .run
-                        .prefix_filter()
-                        .is_some_and(|pf| pf.tag() != prefix_tag)
+                    || run.run.prefix_filter().map_or(0, |pf| pf.tag()) != prefix_tag
             })
             .collect();
         if keep.iter().all(|&k| k) {

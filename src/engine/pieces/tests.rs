@@ -1498,7 +1498,7 @@ fn pacing_credit_returns_before_the_last_source_slice() {
 }
 
 #[test]
-fn untouched_bottom_runs_with_older_or_no_dictionary_are_rewritten() {
+fn untouched_bottom_runs_with_an_outdated_dictionary_or_prefix_filter_are_rewritten() {
     let train_dict = |ledger: Arc<crate::ledger::Ledger>, tag: &str| {
         let mut samples = Vec::new();
         let mut sizes = Vec::new();
@@ -1649,6 +1649,71 @@ fn untouched_bottom_runs_with_older_or_no_dictionary_are_rewritten() {
         }
         drop(state);
         drop(retired_runs);
+
+        // Turning on a prefix filter rule rewrites untouched runs that have no
+        // filter. Each run holds one prefix of 32 records.
+        let rule = crate::PrefixFilter::Prefix(1);
+        let items = engine
+            .keyspace_with(
+                engine.ks().name(),
+                crate::KeyspaceOptions::default().prefix_filter(rule),
+            )
+            .unwrap();
+        {
+            let mut state = engine.core.write_state();
+            let id = state.only_id();
+            let space = state.only_mut();
+            let runs = (1..5u16)
+                .map(|prefix| build_with_dict(&engine.core.chunks, None, prefix << 8))
+                .collect();
+            space.runs = published(runs).collect();
+            let recovered: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+            space.levels = Levels::recovered(&recovered, 1, 10);
+            state.published(
+                [id],
+                &engine.core.gates.level0_flushes,
+                &engine.core.gates.dir_version,
+            );
+        }
+        items.put(&0x0105u16.to_be_bytes(), b"first").unwrap();
+        items.put(&0x0405u16.to_be_bytes(), b"last").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.inputs, 5, "threads={threads}: {report:?}");
+        let filtered: Vec<SharedRun>;
+        {
+            let state = engine.core.read_state();
+            state.only().levels.check(&state.only().runs);
+            filtered = state.only().levels.runs()[1].iter().cloned().collect();
+        }
+        for run in &filtered {
+            assert_eq!(
+                run.run.prefix_filter().map(|pf| pf.tag()),
+                Some(rule.tag()),
+                "every bottom run must carry the current rule's filter"
+            );
+        }
+
+        // The next merge spanning those runs leaves them shared.
+        items.put(&0u16.to_be_bytes(), b"below").unwrap();
+        items.put(&u16::MAX.to_be_bytes(), b"above").unwrap();
+        engine.flush().unwrap();
+        let report = engine
+            .core
+            .compact(eager, &mut MergeWorkspace::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.inputs, 1, "threads={threads}: {report:?}");
+        let state = engine.core.read_state();
+        state.only().levels.check(&state.only().runs);
+        let bottom = &state.only().levels.runs()[1];
+        for run in &filtered {
+            assert!(bottom.iter().any(|r| Arc::ptr_eq(r, run)));
+        }
     }
 }
 
