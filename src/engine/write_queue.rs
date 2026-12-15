@@ -327,6 +327,7 @@ enum OpRef<'a> {
         batch: &'a WriteBatch,
         charge: usize,
     },
+    Slice(each::Slice<'a>),
 }
 
 impl<'a> OpRef<'a> {
@@ -336,6 +337,7 @@ impl<'a> OpRef<'a> {
                 keyspace, value, ..
             } => resources::WriteKind::for_single(keyspace, value),
             Self::Batch { batch, .. } => resources::WriteKind::for_batch(batch),
+            Self::Slice(slice) => slice.write_kind(),
         }
     }
 
@@ -348,6 +350,13 @@ impl<'a> OpRef<'a> {
             }
             Self::Batch { batch, .. } => {
                 for ks in batch.keyspace_ids() {
+                    if !out.contains(&ks) {
+                        out.push(ks);
+                    }
+                }
+            }
+            Self::Slice(slice) => {
+                for &ks in slice.keyspaces() {
                     if !out.contains(&ks) {
                         out.push(ks);
                     }
@@ -366,6 +375,7 @@ impl<'a> OpRef<'a> {
                     }
             }
             Self::Batch { batch, .. } => batch.payload_bytes(),
+            Self::Slice(slice) => slice.payload_bytes(),
         }
     }
 
@@ -375,6 +385,7 @@ impl<'a> OpRef<'a> {
                 KeyPrefix::new(keyspace).as_bytes().len() + self.payload_bytes() + ENTRY_OVERHEAD
             }
             Self::Batch { charge, .. } => charge,
+            Self::Slice(slice) => slice.charge(),
         }
     }
 
@@ -382,6 +393,7 @@ impl<'a> OpRef<'a> {
         match self {
             Self::Single { .. } => 1,
             Self::Batch { batch, .. } => batch.len() as u64,
+            Self::Slice(slice) => slice.len() as u64,
         }
     }
 
@@ -395,6 +407,7 @@ impl<'a> OpRef<'a> {
                 }
             }
             Self::Batch { batch, .. } => batch.check_live(),
+            Self::Slice(slice) => slice.check_live(),
         }
     }
 
@@ -402,6 +415,7 @@ impl<'a> OpRef<'a> {
         match self {
             Self::Single { keyspace, key, .. } => part.gated(keyspace, key),
             Self::Batch { batch, .. } => part.gated_batch(batch),
+            Self::Slice(slice) => slice.gated(part),
         }
     }
 }
@@ -699,6 +713,17 @@ impl Core {
         self.submit_single_partition(p, op, can_group, || Request::Batch {
             batch: batch.clone(),
             charge,
+        })
+    }
+
+    /// Writes one slice of a batch to partition `p` as a single-partition
+    /// batch, copying it only if it queues.
+    pub(super) fn write_slice(&self, p: usize, slice: each::Slice<'_>) -> Result<u64, UpdateError> {
+        let can_group =
+            slice.charge() < self.bulk_ingest_min && slice.payload_bytes() <= GROUP_MAX_BYTES;
+        self.submit_single_partition(p, OpRef::Slice(slice), can_group, || Request::Batch {
+            batch: slice.to_batch(),
+            charge: slice.charge(),
         })
     }
 
@@ -1097,6 +1122,7 @@ impl Core {
             OpRef::Batch { batch, charge } => {
                 Self::batch_needed_for(part, batch, None, charge, room)
             }
+            OpRef::Slice(slice) => slice.needed(part, room),
         }
     }
 
@@ -1129,6 +1155,11 @@ impl Core {
                 let start = *next_seq;
                 *next_seq = next_seq.wrapping_add(batch.len() as u64);
                 self.write_batch_into(p, part, batch, start)
+            }
+            OpRef::Slice(slice) => {
+                let start = *next_seq;
+                *next_seq = next_seq.wrapping_add(slice.len() as u64);
+                slice.write_into(self, p, part, start)
             }
         }
     }

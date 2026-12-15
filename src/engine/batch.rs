@@ -5,6 +5,7 @@
 use super::*;
 use std::ops::Range;
 
+pub(super) mod each;
 pub(super) mod wide;
 
 #[derive(Clone, Debug)]
@@ -278,6 +279,8 @@ impl WriteBatch {
     }
 
     /// Checks every record against `budget` and sums the batch's charge.
+    /// Inlined, so that `Engine::write` stays one function on its path.
+    #[inline(always)]
     pub(super) fn validate(&self, budget: usize) -> Result<BatchSize, UpdateError> {
         let mut charge = 0usize;
         let mut key_bytes = 0;

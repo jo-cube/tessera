@@ -43,7 +43,7 @@ mod multi;
 mod options;
 mod pacing;
 mod write_queue;
-use batch::wide;
+use batch::{each, wide};
 use pacing::Hold;
 mod pages;
 mod pieces;
@@ -603,6 +603,9 @@ struct WriteCounters {
     /// Coarse sum of active memtable charges across partitions, folded in
     /// once a partition's charge moves by `active_charge_step`.
     active_charged: AtomicUsize,
+    /// The `write_each` calls in flight on batches small enough to slice.
+    /// Each slice allocates sequences on this line anyway.
+    each_callers: AtomicUsize,
 }
 
 /// What every write checks before it proceeds (level-0 limits) and every
@@ -853,6 +856,7 @@ impl Core {
             writes: WriteCounters {
                 last_seq: AtomicU64::new(last_seq),
                 active_charged: AtomicUsize::new(0),
+                each_callers: AtomicUsize::new(0),
             },
             gates: Gates {
                 level0_flushes: AtomicUsize::new(0),

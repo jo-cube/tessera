@@ -106,7 +106,7 @@ impl Default for Options {
 }
 
 /// Upper bound on automatic memtable partitions.
-const MAX_PARTITIONS: usize = 32;
+pub(super) const MAX_PARTITIONS: usize = 32;
 /// `memtable_size` per partition: each active partition may hold a partly
 /// filled 1 MiB chunk, so chunk slack stays within half the memtable.
 const MEMTABLE_BYTES_PER_PARTITION: usize = 2 * crate::chunk::CHUNK_BYTES;

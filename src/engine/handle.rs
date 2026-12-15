@@ -425,6 +425,63 @@ impl Engine {
         Ok(())
     }
 
+    /// Applies every operation of `batch`, but only part by part: for
+    /// callers whose operations are independent, such as a replay, this
+    /// lets concurrent callers proceed in parallel where [`Engine::write`]
+    /// would serialize them. Operations on one key apply in batch order, and
+    /// after success every operation is applied, as by [`Engine::write`].
+    ///
+    /// Each part, some operations of the batch that share a partition, is
+    /// atomic and admitted like a write of its own. Other writes may apply
+    /// between parts, and a read, [`Snapshot`] or checkpoint taken during
+    /// the call may hold any parts applied so far: a later operation without
+    /// an earlier one. A call takes [`Engine::write`]'s path when it meets
+    /// no other `write_each` call in flight, or when its batch has 32
+    /// operations or more, or is large enough that [`Engine::write`] may
+    /// build it into runs. An empty batch changes nothing.
+    ///
+    /// # Errors
+    /// As [`Engine::write`]. The call stops at the first part that fails;
+    /// [`Error::unapplied_indices`] gives the positions in `batch` it did
+    /// not apply, every one if the batch failed its checks of keys, values,
+    /// records and keyspaces, which precede any write.
+    ///
+    /// # Panics
+    /// As [`Engine::write`].
+    ///
+    /// ```
+    /// use tessera::{Engine, Options, WriteBatch};
+    ///
+    /// let engine = Engine::in_memory(Options::default())?;
+    /// let events = engine.keyspace("events")?;
+    /// let mut batch = WriteBatch::new();
+    /// let mut retry = Vec::new();
+    /// for i in 0..16u32 {
+    ///     batch.put(&events, &i.to_be_bytes(), b"seen");
+    /// }
+    /// if let Err(error) = engine.write_each(&batch) {
+    ///     retry.extend(error.unapplied_indices());
+    /// }
+    /// assert!(retry.is_empty());
+    /// # Ok::<(), tessera::Error>(())
+    /// ```
+    pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
+        let all = |error: Error| error.with_unapplied(error::Unapplied::all(batch.len()));
+        let _entered = match self.core.each_route(batch) {
+            each::Route::Atomic(_entered) => return self.write(batch).map_err(all),
+            each::Route::Sliced(entered) => entered,
+        };
+        {
+            let _open = self.shared.enter().map_err(all)?;
+            batch.check_engine(self.shared.id).map_err(all)?;
+            if let Some(result) = self.core.write_each(batch) {
+                return result
+                    .map_err(|(error, unapplied)| Error::from(error).with_unapplied(unapplied));
+            }
+        }
+        self.write(batch).map_err(all)
+    }
+
     /// A reader of the latest state: each call sees the state of its moment.
     /// Use a [`Snapshot`] when several calls must agree. Take one per thread.
     pub fn reader(&self) -> Reader<'_> {
