@@ -200,12 +200,13 @@ pub enum PrefixFilter {
         count: usize,
     },
     /// Every leading segment prefix from 1 through `count` occurrences of
-    /// `delim` (`count >= 1`), indexed together in one filter per run.
+    /// `delim` (`count >= 1`; levels past 64 are not indexed), indexed
+    /// together in one filter per run.
     ///
-    /// A scan at any level from `1` to `count` skips runs that cannot hold
-    /// its prefix. On bottom runs each level faces the 16-record density gate
-    /// on its own, so a run keeps whichever levels are dense enough and a
-    /// finer scan falls back to the deepest kept coarser level.
+    /// A scan at any indexed level skips runs that cannot hold its prefix. On
+    /// bottom runs each level faces the 16-record density gate on its own, so
+    /// a run keeps whichever levels are dense enough and a finer scan falls
+    /// back to the deepest kept coarser level.
     SegmentsUpTo {
         /// The delimiter byte separating segments.
         delim: u8,

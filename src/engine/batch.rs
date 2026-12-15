@@ -18,8 +18,9 @@ struct Operation {
 
 /// A reusable list of puts and deletes in the keyspaces of one engine,
 /// applied atomically and in insertion order by [`Engine::write`]: later
-/// operations on a key win. Key and value bytes are copied into one
-/// reusable buffer when appended; limits are checked when it is written.
+/// operations on a key win. For independent operations, see
+/// [`Engine::write_each`]. Key and value bytes are copied into one reusable
+/// buffer when appended; limits are checked when it is written.
 ///
 /// ```
 /// use tessera::{Engine, Options, WriteBatch};
