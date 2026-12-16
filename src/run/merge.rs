@@ -44,6 +44,12 @@ impl MergeWorkspace {
         self.runs.iter().map(ReadWorkspace::capacity).sum()
     }
 
+    /// Returns how many of those blocks had their values decoded too.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub fn values_loaded(&self) -> u64 {
+        self.runs.iter().map(ReadWorkspace::values_loaded).sum()
+    }
+
     /// Returns how many blocks reads through this workspace have loaded.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn blocks_loaded(&self) -> u64 {
@@ -381,10 +387,16 @@ impl<'a> MergeCursor<'a> {
         self.yielded = false;
         self.positioned = true;
         self.boundary = None;
+        // One input gives every record, so its values are wanted. Of several,
+        // most are opened only to learn their next key.
+        let sole = self.cursors.len() == 1;
         let result = self
             .cursors
             .iter_mut()
-            .try_for_each(&mut seek)
+            .try_for_each(|cursor| {
+                cursor.expect_values(sole);
+                seek(cursor)
+            })
             .and_then(|()| self.build_heap());
         if let Err(error) = result {
             self.failure = Some(error);
@@ -395,10 +407,17 @@ impl<'a> MergeCursor<'a> {
     /// Advances to the next record of the merged stream, or returns `None`
     /// when no input has one left. After `None`, it keeps returning `None`
     /// until a seek.
-    ///
-    /// A failure in any input is returned here and repeated until a later seek
-    /// succeeds, because the merge cannot order what it cannot read.
+    #[cfg(test)]
     pub fn next_record(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
+        self.advance()?;
+        self.current()
+    }
+
+    /// Advances to the next record of the merged stream and returns whether
+    /// there is one, without decoding its value for that. A failure in any
+    /// input is returned here and repeated until a later seek succeeds,
+    /// because the merge cannot order what it cannot read.
+    pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -406,13 +425,31 @@ impl<'a> MergeCursor<'a> {
             self.failure = Some(error);
             return Err(error);
         }
-        Ok(self.current())
+        Ok(!self.heap.is_empty())
     }
 
-    /// Returns the record most recently returned by `next_record`.
-    pub(super) fn current(&self) -> Option<Record<'_>> {
-        let input = *self.heap.first()?;
-        self.cursors[input].head_record()
+    /// Returns the record the last step stopped on, decoding its value if
+    /// only the keys of its block have been decoded.
+    pub(super) fn current(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
+        let Some(&input) = self.heap.first() else {
+            return Ok(None);
+        };
+        self.load_value(input)?;
+        Ok(self.cursors[input].head_record())
+    }
+
+    /// The user key and sequence number of that record and whether it is a
+    /// tombstone, without its value.
+    pub(super) fn current_key(&self) -> Option<(&[u8], u64, bool)> {
+        let cursor = &self.cursors[*self.heap.first()?];
+        let (key, seq) = cursor.head_key()?;
+        Some((key, seq, cursor.head_is_tombstone()))
+    }
+
+    fn load_value(&mut self, input: usize) -> Result<(), CorruptRun> {
+        self.cursors[input].load_value().inspect_err(|&error| {
+            self.failure = Some(error);
+        })
     }
 
     /// The input position holding the current record.
@@ -437,12 +474,19 @@ impl<'a> MergeCursor<'a> {
 
     /// Returns the current record and the copy at heap position `at`, each
     /// with the position of the run holding it.
-    pub(super) fn copies(&self, at: usize) -> Option<[(usize, Record<'_>); 2]> {
-        let [first, other] = [&self.cursors[self.heap[0]], &self.cursors[self.heap[at]]];
-        Some([
-            (first.position(), first.head_record()?),
-            (other.position(), other.head_record()?),
-        ])
+    pub(super) fn copies(
+        &mut self,
+        at: usize,
+    ) -> Result<Option<[(usize, Record<'_>); 2]>, CorruptRun> {
+        let inputs = [self.heap[0], self.heap[at]];
+        for input in inputs {
+            self.load_value(input)?;
+        }
+        let [first, other] = inputs.map(|input| &self.cursors[input]);
+        Ok(first
+            .head_record()
+            .zip(other.head_record())
+            .map(|(record, copy)| [(first.position(), record), (other.position(), copy)]))
     }
 
     /// Removes the copy at heap position `at` from the stream.
@@ -463,7 +507,7 @@ impl<'a> MergeCursor<'a> {
     ) -> Result<usize, ReadError> {
         let mut count = 0;
         while let Some(at) = self.next_copy() {
-            if let Some([(first, record), (other, copy)]) = self.copies(at) {
+            if let Some([(first, record), (other, copy)]) = self.copies(at)? {
                 if record.value != copy.value {
                     return Err(conflict(record.key, record.seq, first, other));
                 }

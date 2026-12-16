@@ -795,7 +795,7 @@ fn compact_range_checked<'a>(
         let mut builder = None::<RunBuilder<'_>>;
         loop {
             if let Some(seq) = pending_record.take() {
-                let record = merge.current().expect("the merge stands on a record");
+                let record = merge.current()?.expect("the merge stands on a record");
                 let finished = output
                     .append(&mut builder, captured.as_ref(), Record { seq, ..record })
                     .map_err(|()| refused())?;
@@ -862,16 +862,16 @@ fn compact_range_checked<'a>(
                     continue;
                 }
             }
-            let record = merge.current().expect("the merge stands on a record");
+            let progress = merge
+                .current_input()
+                .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false));
+            let record = merge.current()?.expect("the merge stands on a record");
             if range.end.is_some_and(|end| record.key >= end) {
                 output.finish_run(&mut builder).map_err(|()| refused())?;
                 break 'runs;
             }
             stats.records_read += 1;
-            if merge
-                .current_input()
-                .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false))
-            {
+            if progress {
                 stats.source_input_bytes += super::input_len(record.key, record.value);
             }
             let newest = !has_key || record.key != key.as_slice();
@@ -889,7 +889,7 @@ fn compact_range_checked<'a>(
             stats.copies_collapsed += copies;
             #[cfg(feature = "diagnostics")]
             if let Some(audit) = audit.as_mut()
-                && let (Some(input), Some(record)) = (merge.current_input(), merge.current())
+                && let (Some(input), Some(record)) = (merge.current_input(), merge.current()?)
             {
                 audit.record(
                     input,
@@ -903,7 +903,7 @@ fn compact_range_checked<'a>(
                 continue;
             }
             let record = merge
-                .current()
+                .current()?
                 .expect("the merge stands on the record just read");
             if record.value == Value::Tombstone && !keep_tombstone(record.key) {
                 stats.tombstones_dropped += 1;

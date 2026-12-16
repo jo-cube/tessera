@@ -4,7 +4,7 @@
 //! settled input frames can be copied with their checksums unchanged.
 
 use super::OutputBudget;
-use super::codec::{Codec, Compressor, Encoding};
+use super::codec::{Codec, Compressor, Encoding, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
 use super::filter::{KeyHashes, PrefixEntry, PrefixHashes};
 use super::frame::Frame;
@@ -22,7 +22,6 @@ use crate::block::{
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 
 /// Held metadata reserved beside each block's stored bytes: its share of
@@ -130,6 +129,8 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn in_pool(encoding: impl Into<Encoding>, target: usize, pool: &ChunkPool) -> Self {
         let encoding = encoding.into();
         let target = target.clamp(1, MAX_BLOCK_SIZE);
+        let mut compressor = Compressor::new(encoding);
+        compressor.keys_limit = target / SPLIT_SHARE;
         Self {
             target,
             raw_cap: raw_block_cap(target),
@@ -141,7 +142,7 @@ impl<'d> RunBuilder<'d> {
             },
             calibrated: encoding.codec != Codec::Zstd,
             hint_len: 0,
-            compressor: Compressor::new(encoding),
+            compressor,
             block: BlockBuilder::new(),
             last_seq: 0,
             pending_key_bytes: 0,
@@ -618,9 +619,11 @@ impl<'d> RunBuilder<'d> {
         self.pending_key_bytes = 0;
         self.block.seal();
         let raw_len = self.block.sealed().len();
-        let single = self
-            .compressor
-            .encode(self.block.sealed(), &mut self.frames);
+        let layout = self.compressor.encode(
+            self.block.sealed(),
+            self.block.sealed_keys_len(),
+            &mut self.frames,
+        );
         let stored_len = frame::HEADER_LEN + self.frames.len();
         self.block_target = self.target_for(raw_len, stored_len);
         self.calibrated = true;
@@ -641,7 +644,7 @@ impl<'d> RunBuilder<'d> {
                 0,
             );
             self.settled.push(settled);
-            let _ = self.emit_zstd_frame(number, raw_len, single, true);
+            let _ = self.emit_zstd_frame(number, raw_len, layout, true);
             self.block.clear_sealed();
             self.block.trim_empty(2 * self.raw_cap);
             return;
@@ -770,17 +773,17 @@ impl<'d> RunBuilder<'d> {
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
         self.block.seal();
-        let len = self.block.sealed().len();
-        let _ = self.compress_block(number, 0..len, adapt);
+        let _ = self.compress_block(number, adapt);
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
         self.oversized = None;
     }
-    /// Compresses the pending bytes of block `number` into its frame and
+    /// Compresses the sealed block, number `number`, into its frame and
     /// records the frame's offset in the index. Returns the stored frame
     /// length, or `None` if the output budget refused the frame.
-    fn compress_block(&mut self, number: usize, bytes: Range<usize>, adapt: bool) -> Option<usize> {
-        let len = bytes.len();
+    fn compress_block(&mut self, number: usize, adapt: bool) -> Option<usize> {
+        let block = self.block.sealed();
+        let len = block.len();
         let codec = self.compressor.codec();
         if codec == Codec::None {
             let offset = self.storage.frames_len;
@@ -788,15 +791,15 @@ impl<'d> RunBuilder<'d> {
             if !self.reserve_output(frame_len) {
                 return None;
             }
-            let block = &self.block.sealed()[bytes];
-            let header = frame::header(codec, false, len, block);
+            let block = self.block.sealed();
+            let header = frame::header(codec, Layout::default(), len, block);
             self.storage.frame_parts(&header, block);
             self.record_emitted_block(number, offset, len, frame_len, false);
             Some(frame_len)
         } else {
-            let block = &self.block.sealed()[bytes];
-            let single = self.compressor.encode(block, &mut self.frames);
-            self.emit_zstd_frame(number, len, single, adapt)
+            let keys_len = self.block.sealed_keys_len();
+            let layout = self.compressor.encode(block, keys_len, &mut self.frames);
+            self.emit_zstd_frame(number, len, layout, adapt)
         }
     }
     /// Observes and writes an already-encoded Zstd payload in `self.frames`.
@@ -804,11 +807,11 @@ impl<'d> RunBuilder<'d> {
         &mut self,
         number: usize,
         len: usize,
-        single: bool,
+        layout: Layout,
         adapt: bool,
     ) -> Option<usize> {
         let offset = self.storage.frames_len;
-        let header = frame::header(Codec::Zstd, single, len, &self.frames);
+        let header = frame::header(Codec::Zstd, layout, len, &self.frames);
         let frame_len = frame::HEADER_LEN + self.frames.len();
         if !self.reserve_output(frame_len) {
             retain_scratch(&mut self.frames, 2 * self.raw_cap);
@@ -1101,29 +1104,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274793, 1558019088),
-        (105257, 3579354285),
-        (116, 228009423),
-        (33863, 1284768580),
-        (1343413, 313564872),
-        (1643154, 2979749697),
-        (123, 999562337),
-        (18047657, 3329823054),
-        (2104692, 1033567384),
-        (507345, 1337027343),
-        (116, 228009423),
-        (34160, 1742920635),
-        (211575, 3285886777),
-        (52291, 401251810),
-        (116, 228009423),
-        (32001, 3734155376),
-        (929783, 2550377343),
-        (507840, 3852235249),
-        (116, 228009423),
-        (33905, 744357463),
-        (273857, 2288937111),
-        (110375, 2675753124),
-        (116, 228009423),
-        (34119, 380703471),
+        (274793, 150125363),
+        (105257, 1915850425),
+        (116, 898146023),
+        (33863, 3977343395),
+        (1343413, 896989286),
+        (1643154, 4168800251),
+        (123, 1531426909),
+        (18047657, 1680087253),
+        (2104692, 1699800177),
+        (507345, 2870960654),
+        (116, 898146023),
+        (34160, 3400638522),
+        (211575, 2172928232),
+        (52291, 2134125640),
+        (116, 898146023),
+        (32001, 2693679487),
+        (929783, 3579051566),
+        (507840, 2116854786),
+        (116, 898146023),
+        (33905, 4062348075),
+        (273857, 1679352428),
+        (110375, 1582384372),
+        (116, 898146023),
+        (34119, 3328596540),
     ];
 }

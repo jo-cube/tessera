@@ -606,9 +606,8 @@ fn validate_copy_range(
         .seek_range(lo, hi, None)
         .map_err(|error| corrupt(path, Damage::Run(error)))?;
     while cursor
-        .next_record()
+        .advance()
         .map_err(|error| corrupt(path, Damage::Run(error)))?
-        .is_some()
     {
         cursor.collapse_copies().map_err(|error| {
             let damage = match error {

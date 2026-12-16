@@ -194,6 +194,12 @@ impl BlockPosition {
         &'p mut self,
         block: BlockView<'p>,
     ) -> Result<Option<&'p [u8]>, CorruptBlock> {
+        Ok(self.next_head(block)?.map(|_| self.key.as_slice()))
+    }
+    /// Moves past the next record and rebuilds its key, reading nothing of
+    /// its value. [`fetch_value`](Self::fetch_value) must run before
+    /// [`value_bytes`](Self::value_bytes).
+    pub(crate) fn next_head(&mut self, block: BlockView<'_>) -> Result<Option<Head>, CorruptBlock> {
         if self.state.index == block.count {
             return Ok(None);
         }
@@ -204,48 +210,55 @@ impl BlockPosition {
             .map_err(|kind| block.error(self.state.meta, kind))?;
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
-        self.value = 0..0;
+        let tombstone = record.tag == 0;
+        self.value = if tombstone || block.is_byte_planed() {
+            0..0
+        } else {
+            block.values_start + self.state.value..block.values_start + next.value
+        };
         self.gathered_len = 0;
         self.state = next;
-        Ok(Some(&self.key))
+        Ok(Some(Head {
+            seq: record.seq,
+            tombstone,
+        }))
+    }
+    /// Gathers the value of the record last passed if `block` stores byte
+    /// planes. Other values are read in place.
+    pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) {
+        if block.is_byte_planed() && self.state.index > 0 {
+            self.gathered_len = block.gather_plane(self.state.index - 1, &mut self.value_buf) as u8;
+        }
     }
     pub fn next_record<'p>(
         &'p mut self,
         block: BlockView<'p>,
     ) -> Result<Option<Record<'p>>, CorruptBlock> {
-        if self.state.index == block.count {
+        let Some(head) = self.next_head(block)? else {
             return Ok(None);
-        }
-        let index = self.state.index;
-        let value_start = self.state.value;
-        let mut next = self.state;
-        let record = block.decode_meta(&mut next)?;
-        record
-            .check_key_len(self.key.len())
-            .map_err(|kind| block.error(self.state.meta, kind))?;
-        self.key.truncate(record.shared);
-        self.key.extend_from_slice(record.suffix);
-        let value = if record.tag == 0 {
-            self.value = 0..0;
-            self.gathered_len = 0;
-            Value::Tombstone
-        } else if block.is_byte_planed() {
-            let len = block.gather_plane(index, &mut self.value_buf);
-            self.value = 0..0;
-            self.gathered_len = len as u8;
-            Value::Bytes(self.value_buf.as_slice(len))
-        } else {
-            self.value = block.values_start + value_start..block.values_start + next.value;
-            self.gathered_len = 0;
-            Value::Bytes(&block.values[value_start..next.value])
         };
-        self.state = next;
+        self.fetch_value(block);
+        let value = if head.tombstone {
+            Value::Tombstone
+        } else if self.gathered_len != 0 {
+            Value::Bytes(self.value_buf.as_slice(usize::from(self.gathered_len)))
+        } else {
+            let start = block.values_start;
+            Value::Bytes(&block.values[self.value.start - start..self.value.end - start])
+        };
         Ok(Some(Record {
             key: &self.key,
-            seq: record.seq,
+            seq: head.seq,
             value,
         }))
     }
+}
+
+/// What a record says besides its key and value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) seq: u64,
+    pub(crate) tombstone: bool,
 }
 
 #[cfg(test)]
@@ -399,6 +412,10 @@ impl<'a> BlockView<'a> {
             common_tag: self.common_tag,
             stride: self.stride,
         }
+    }
+    /// Where the values start in the bytes the view was opened from.
+    pub(crate) fn values_start(self) -> usize {
+        self.values_start
     }
     /// Number of records; cursor offsets use record ordinals.
     pub(crate) fn entries_len(self) -> usize {

@@ -284,7 +284,7 @@ fn payloads(runs: &[Run<Vec<u8>>]) -> Vec<Vec<u8>> {
         .flat_map(|view| {
             (0..view.block_count()).map(move |b| {
                 let frame = view.frame(b).unwrap();
-                super::zstd_frame(frame.single, frame.decoded_len, frame.stored)
+                super::zstd_frame(frame.flags(), frame.decoded_len, frame.stored)
             })
         })
         .collect()

@@ -408,7 +408,7 @@ fn run_versions(dir: &Path) -> Vec<u32> {
 
 /// Dictionary runs through the engine: compaction builds them on
 /// structured values and reads equal the model; a checkpoint writes them
-/// (version 5) and they recover under every compression setting, beside
+/// (version 6) and they recover under every compression setting, beside
 /// newer plain runs; a snapshot keeps reading dictionary runs that a later
 /// compaction replaced.
 #[test]
@@ -476,12 +476,12 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     drop(snapshot);
     assert_eq!(contents(&engine, b""), model);
 
-    // A checkpoint writes the existing version-5 runs unchanged.
+    // A checkpoint writes the existing version-6 runs unchanged.
     let scratch = Scratch::new("dictionary-runs");
     engine.checkpoint_to(&scratch.0).unwrap();
     let versions = run_versions(&scratch.0);
     assert!(
-        !versions.is_empty() && versions.iter().all(|&v| v == 5),
+        !versions.is_empty() && versions.iter().all(|&v| v == 6),
         "{versions:?}"
     );
 
@@ -850,7 +850,7 @@ fn a_run_spanning_many_chunks_checkpoints_and_recovers() {
         engine.flush().unwrap();
         let report = engine.checkpoint_to(&scratch.0).unwrap();
         assert_eq!((report.runs, report.records), (1, 9_000));
-        assert_eq!(run_versions(&scratch.0), vec![5]);
+        assert_eq!(run_versions(&scratch.0), vec![6]);
         let recovered = Engine::open(&scratch.0, options).unwrap();
         let stats = recovered.engine_stats();
         assert_eq!(stats.runs, 1);

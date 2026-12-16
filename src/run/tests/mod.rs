@@ -2,7 +2,7 @@
 //! ranged reads.
 
 mod compact;
-mod dictionary;
+pub(super) mod dictionary;
 mod format;
 mod forward;
 mod logical;
@@ -107,6 +107,7 @@ fn edge_records(
 /// Zstandard with compressed or raw literals, or with a shared trained
 /// dictionary, each at a fixed raw block target (1 cuts before every
 /// record), and Zstandard with adaptive blocks aimed at a compressed size.
+/// Half the dictionary targets are long enough for split blocks.
 /// Returns the builder and a description for failure messages.
 fn edge_builder<'d>(
     rng: &mut Rng,
@@ -135,7 +136,7 @@ fn edge_builder<'d>(
             "adaptive",
         ),
         _ => (
-            RunBuilder::with_raw_block_target(Codec::Zstd, target),
+            RunBuilder::with_raw_block_target(Codec::Zstd, [target, 32 << 10][rng.below(2)]),
             "dictionary",
         ),
     };
@@ -157,16 +158,24 @@ fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run<Vec<u8>> {
 
 /// The magicless Zstandard frame a stored payload abbreviates, rebuilt
 /// independently of the codec: a zero descriptor, a window of the decoded
-/// length rounded up to a power of two (at least 1 KiB), and for a single
-/// compressed block its header.
-fn zstd_frame(single: bool, decoded_len: usize, stored: &[u8]) -> Vec<u8> {
+/// length rounded up to a power of two (at least 1 KiB), the first block's
+/// header if the payload is split, and the last block's if it is implied.
+/// `flags` is the frame header's first word.
+fn zstd_frame(flags: u32, decoded_len: usize, mut stored: &[u8]) -> Vec<u8> {
     let log = decoded_len.max(1024).next_power_of_two().ilog2();
-    let mut frame = vec![0, ((log - 10) << 3) as u8];
-    if single {
-        frame.extend_from_slice(&(((stored.len() as u32) << 3) | 5).to_le_bytes()[..3]);
+    let mut rebuilt = vec![0, ((log - 10) << 3) as u8];
+    if flags & 4 != 0 {
+        let (compressed, len) = ((flags >> 21) & 1, flags >> 22);
+        rebuilt.extend_from_slice(&((len << 3) | (compressed << 2)).to_le_bytes()[..3]);
+        let (keys, values) = stored.split_at(len as usize);
+        rebuilt.extend_from_slice(keys);
+        stored = values;
     }
-    frame.extend_from_slice(stored);
-    frame
+    if flags & 3 == 2 {
+        rebuilt.extend_from_slice(&(((stored.len() as u32) << 3) | 5).to_le_bytes()[..3]);
+    }
+    rebuilt.extend_from_slice(stored);
+    rebuilt
 }
 
 /// The literal section types of a magicless Zstandard frame's compressed
@@ -198,7 +207,7 @@ fn literal_counts(run: &Run<Vec<u8>>) -> [usize; 4] {
     for block in 0..view.block_count() {
         let frame = view.frame(block).unwrap();
         assert_eq!(frame.codec, Codec::Zstd);
-        for kind in literal_types(&zstd_frame(frame.single, frame.decoded_len, frame.stored)) {
+        for kind in literal_types(&zstd_frame(frame.flags(), frame.decoded_len, frame.stored)) {
             counts[kind as usize] += 1;
         }
     }

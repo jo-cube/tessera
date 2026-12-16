@@ -825,6 +825,7 @@ impl<'a> Reader<'a> {
         let total = self.cumulative();
         ReaderCounters {
             blocks_loaded: total.blocks_loaded - self.initial.blocks_loaded,
+            values_loaded: total.values_loaded - self.initial.values_loaded,
             decoded_bytes: total.decoded_bytes - self.initial.decoded_bytes,
             filter_probes: total.filter_probes - self.initial.filter_probes,
             filter_false_positives: total.filter_false_positives
@@ -840,6 +841,7 @@ impl<'a> Reader<'a> {
         let Buffers { logical, multi, .. } = &self.buffers;
         ReaderCounters {
             blocks_loaded: logical.blocks_loaded() + multi.blocks_loaded(),
+            values_loaded: logical.values_loaded() + multi.values_loaded(),
             decoded_bytes: logical.decoded_bytes() + multi.decoded_bytes(),
             #[cfg(feature = "diagnostics")]
             filter_probes: logical.filter_probes(),
@@ -965,7 +967,9 @@ pub struct ReaderCounters {
     /// Run blocks loaded, each a decompression for a compressed run. Memo and
     /// block-cache hits do not load a block.
     pub blocks_loaded: u64,
-    /// Raw bytes in the blocks loaded, excluding memo and block-cache hits.
+    /// Blocks loaded or completed with their values, not their keys alone.
+    pub values_loaded: u64,
+    /// Raw bytes decoded by those loads, excluding memo and block-cache hits.
     pub decoded_bytes: u64,
     /// Bloom-filter probes by point reads, including probes that rule a run
     /// out. Scans and multi-gets are excluded.
@@ -1318,15 +1322,15 @@ impl<'r> Scan<'r> {
     pub(super) fn next_record(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
         loop {
             if self.runs_stale {
-                self.runs.next_record()?;
+                self.runs.advance()?;
                 if let Some(skip) = self.skip.take()
-                    && self.runs.live().is_some_and(|record| record.key == skip)
+                    && self.runs.live_key() == Some(skip)
                 {
-                    self.runs.next_record()?;
+                    self.runs.advance()?;
                 }
                 self.runs_stale = false;
             }
-            let run_key = self.runs.live().map(|record| record.key);
+            let run_key = self.runs.live_key();
             let smallest = self
                 .tables
                 .iter()
@@ -1363,7 +1367,7 @@ impl<'r> Scan<'r> {
                     value: Value::Bytes(value),
                 }) => return Ok(Some(LiveRecord { key, seq, value })),
                 Some(_) => {}
-                None => return Ok(self.runs.live()),
+                None => return self.runs.live(),
             }
         }
     }

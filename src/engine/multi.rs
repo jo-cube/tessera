@@ -52,6 +52,11 @@ impl Workspace {
         self.read.blocks_loaded()
     }
 
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn values_loaded(&self) -> u64 {
+        self.read.values_loaded()
+    }
+
     /// Raw bytes in blocks loaded through this workspace.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn decoded_bytes(&self) -> u64 {

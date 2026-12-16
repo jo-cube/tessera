@@ -156,6 +156,12 @@ impl LogicalWorkspace {
         self.merge.blocks_loaded() + self.lookup.blocks_loaded()
     }
 
+    /// Returns how many times they decoded a block's values.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub fn values_loaded(&self) -> u64 {
+        self.merge.values_loaded() + self.lookup.values_loaded()
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn filter_probes(&self) -> u64 {
         self.filter_probes
@@ -451,8 +457,9 @@ impl<'a, B: AsRef<[u8]>> LookupInput<'a> for &'a Run<B> {
 /// Iterates live keys in ascending order, each once with its latest value.
 ///
 /// This is a filter over a [`MergeCursor`]. Each physical record costs one key
-/// comparison against the key just decided, and values are neither compared
-/// nor copied unless two runs hold the same internal key. One key is copied per
+/// comparison against the key just decided, and values are neither decoded for
+/// records passed over, nor compared unless two runs hold the same internal
+/// key. One key is copied per
 /// distinct user key, into a buffer in the workspace, because moving past a
 /// record overwrites the buffer holding its key.
 ///
@@ -543,47 +550,58 @@ impl<'r> LogicalCursor<'r> {
 
     /// Advances to the next live key, or returns `None` when none is left.
     /// After `None`, it keeps returning `None` until a seek.
+    #[cfg(test)]
     pub fn next_record(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        self.advance()?;
+        self.live()
+    }
+
+    /// Advances to the next live key, if any is left, without its value.
+    pub(crate) fn advance(&mut self) -> Result<(), ReadError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        match self.find_live() {
-            Ok(found) => Ok(found.then(|| self.live()).flatten()),
-            Err(error) => {
-                self.failure = Some(error.clone());
-                Err(error)
-            }
-        }
+        self.find_live().inspect_err(|error| {
+            self.failure = Some(error.clone());
+        })
     }
 
     /// Moves the merge to the next record that decides a live key.
-    fn find_live(&mut self) -> Result<bool, ReadError> {
-        while let Some(record) = self.merge.next_record()? {
-            if self.has_key && record.key == self.key.as_slice() {
+    fn find_live(&mut self) -> Result<(), ReadError> {
+        while self.merge.advance()? {
+            let (key, _, tombstone) = self.merge.current_key().expect("a record was found");
+            if self.has_key && key == self.key.as_slice() {
                 continue;
             }
             self.key.clear();
-            self.key.extend_from_slice(record.key);
+            self.key.extend_from_slice(key);
             self.has_key = true;
-            let tombstone = record.value == Value::Tombstone;
             self.merge.collapse_copies()?;
             if !tombstone {
-                return Ok(true);
+                break;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    /// Returns the record the last read stopped on, if it found one.
-    pub(crate) fn live(&self) -> Option<LiveRecord<'_>> {
-        let record = self.merge.current()?;
-        match record.value {
+    /// The key of the record the last read stopped on, if it found one.
+    pub(crate) fn live_key(&self) -> Option<&[u8]> {
+        self.merge.current_key().map(|(key, ..)| key)
+    }
+
+    /// Returns that record, decoding its value if that has not been done.
+    pub(crate) fn live(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        let failure = &mut self.failure;
+        let record = self.merge.current().inspect_err(|&error| {
+            *failure = Some(error.into());
+        })?;
+        Ok(record.and_then(|record| match record.value {
             Value::Bytes(value) => Some(LiveRecord {
                 key: record.key,
                 seq: record.seq,
                 value,
             }),
             Value::Tombstone => None,
-        }
+        }))
     }
 }

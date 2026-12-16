@@ -289,6 +289,20 @@ fn measured_codec_contexts_fit_their_allowance() {
         );
         let _ = builder.finish();
     }
+
+    // Split blocks are streamed, which buffers their input, so the longest
+    // ones hold the most.
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 126 << 10);
+    builder.set_dictionary(Some(&dict));
+    for i in 0..1_600u32 {
+        let val = [&vocab[i as usize % vocab.len()][..], &[b' '; 600]].concat();
+        builder
+            .add(&i.to_be_bytes(), 1, Value::Bytes(&val))
+            .unwrap();
+    }
+    let held = builder.context_bytes();
+    assert!(held <= CONTEXT_ALLOWANCE, "{held}");
+    assert!(builder.finish().view().frame(0).unwrap().layout.is_split());
 }
 
 /// Output runs end before the record that would take them past the target,

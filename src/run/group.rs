@@ -204,6 +204,20 @@ impl<'a> GroupCursor<'a> {
         self.cursor.head_key()
     }
 
+    pub(super) fn head_is_tombstone(&self) -> bool {
+        self.cursor.head_is_tombstone()
+    }
+
+    pub(super) fn expect_values(&mut self, expected: bool) {
+        self.cursor.expect_values(expected);
+    }
+
+    /// Decodes the head's value, which must precede
+    /// [`head_record`](Self::head_record).
+    pub(super) fn load_value(&mut self) -> Result<(), CorruptRun> {
+        self.cursor.load_value()
+    }
+
     /// The cursor of a run given alone, for copying its blocks forward.
     pub(super) fn single(&mut self) -> Option<&mut RunCursor<'a>> {
         self.runs.is_none().then_some(&mut self.cursor)

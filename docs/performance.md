@@ -54,8 +54,9 @@ For what `Stats::memory_used` counts and what sits outside it, see
   broadly updates scatter across keys.
 - **Bottom-level erasure and copy-forward:** once no older run can hold a key,
   its sequence is erased. During bottom merges, compaction can reuse the
-  compressed frames of untouched, settled blocks with a matching dictionary. It decodes them to
-  recover index keys and filter prefixes but skips recompression.
+  compressed frames of untouched, settled blocks with a matching dictionary. It decodes them
+  (only their keys, where blocks are [split](../ARCHITECTURE.md#reads-and-caches)) to recover index keys
+  and filter prefixes but skips recompression.
   Clustered updates leave untouched bottom ranges alone; uniform random updates
   recompress most blocks.
 - **Large sorted writes:** large batches build runs directly outside partition
@@ -71,6 +72,10 @@ For what `Stats::memory_used` counts and what sits outside it, see
   memtables with one cursor per disjoint group, skipping runs whose
   prefix filter rules out the scan's prefix. As flushes accumulate, scans can
   merge multiple generations before the [writer stop](guide.md#waits).
+  With [split blocks](../ARCHITECTURE.md#reads-and-caches), each further generation costs a
+  scan one decode of a block's keys, not of its values, and so does each of a
+  series of absent keys in the bottom level. Long values and short keys gain most;
+  records shorter than a few times their key gain nothing.
 
 ## Tuning trade-offs
 

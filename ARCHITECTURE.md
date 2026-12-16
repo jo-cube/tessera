@@ -282,11 +282,11 @@ from sorted records with bounded raw buffering.
   `2 * sample + largest_block + 13 MiB` workspace under the
   [build admission rules](#data-flow). If admission fails, the worker skips
   the attempt and keeps the observation window open.
-- **Frames, index and filters.** A frame carries an 8-byte header: two
-  layout bits and 30 decoded-length bits, then CRC-32. Zstd payloads store
-  no header byte the frame header or index determines: the frame header is
-  always omitted, and a single compressed block also drops its block header;
-  decoding rebuilds them in a reused buffer (see `src/run/mod.rs`). The run
+- **Frames, index and filters.** A frame carries an 8-byte header: the layout
+  and decoded length, then CRC-32. Zstd payloads store no header byte the
+  frame header or index determines: the frame header and the header of a last
+  compressed block are omitted; decoding rebuilds them in a reused buffer (see
+  `src/run/mod.rs`). The run
   footer records its dictionary ID, bound by the index checksum. CRC-32 is
   verified on every compressed decode. A
   sparse prefix-compressed index stores upper separators between blocks, with
@@ -344,6 +344,29 @@ from sorted records with bounded raw buffering.
   by named acquisitions and releases; aliases count once in each owner's
   totals. Retirement pruning advances a bounded cursor. Recovery stages these
   owners before taking the shared lock.
+- **Split blocks.** A block stores its lengths and keys before its values. With
+  a dictionary, the Zstd frame of a block with at least 8 KiB of values is
+  flushed between the two, so the lengths and keys decode alone; values may
+  still refer back to the keys and decode with them. A block stays whole if its
+  compressed keys exceed a quarter of the target stored length, where the
+  flush costs more bytes and saves less, or if it is longer than 128 KiB,
+  which bounds the encoder's copy of its input (`src/run/codec.rs`). Readers
+  decode the keys first where a value may not be needed, and both parts at
+  once where it probably is:
+  - A scan over several runs starts with keys in every block it seeks to, and
+    decodes values once the merge stops on one of the block's records. The
+    run's next block is then decoded whole. A scan over one run and a merge
+    decode whole blocks.
+  - A point read decodes whole blocks of runs whose key filter let the key
+    through. Bottom runs have no such filter: there it starts with the keys if
+    the reader's previous key was absent from one, and otherwise decodes whole
+    blocks, which is cheaper for a key that is there.
+  - Merges that copy a block decode only its keys to find its last one.
+
+  The CRC covers both parts and is checked before either is decoded, so
+  changed bytes are always reported. A read that needs no value does not notice
+  values that were written wrongly under a valid CRC; recovery decodes and
+  checks both parts.
 - **Reader buffers.** One idle set per thread and engine reuses decoding
   storage, contexts, directory registration and result vectors. Its retained
   Rust capacity is charged on return, and released on checkout, clearing or
@@ -354,7 +377,9 @@ from sorted records with bounded raw buffering.
   lifetime tokens distinguish engines without keeping their state alive.
   The two point-lookup buffers also memoize decoded blocks by a never-reused
   process-wide backing identity and block index. Hits skip decompression and
-  checksum work while preserving run search order and sequence overrides.
+  checksum work while preserving run search order and sequence overrides. A
+  memo of a block's keys alone answers absent keys; finding a key there decodes
+  the values.
   They own bytes, never runs. Memoization admits any decoded block up to the
   buffer trim bound (1 MiB per buffer, at most 2 MiB across both point-lookup
   buffers per idle thread/engine set), retaining no bytes beyond the scratch
@@ -404,7 +429,7 @@ from sorted records with bounded raw buffering.
   multi-record blocks). A hit clones the block's `Arc` into the memo slot
   under the lock. On a miss the shard records the hash in its
   [first-request filter](docs/guide.md#block-cache) if space permits.
-  A second miss decodes outside the lock, copies the block into an `Arc`
+  A second miss decodes the whole block outside the lock, copies it into an `Arc`
   and inserts it, evicting by CLOCK, if the ledger has room below the writer
   ceiling. Each shard charges the `Cache` ledger
   account in steps of a sixteenth of the shard, so steady traffic writes no
@@ -536,7 +561,7 @@ ID (`u128`), range `from` and `to` (`u64`); records of stored-key length `u32`
 prefix and key) and value, each with a sequence in `(from, to]`; record count
 `u64` and a CRC-32 of everything before it.
 
-Run format 5, manifest format 4, table file format 1, dictionary file format 1
+Run format 6, manifest format 4, table file format 1, dictionary file format 1
 and CURRENT format 1 are accepted; older run and manifest formats are
 rejected. Dictionary files
 contain magic `TSRDICT1`, ID `u64`, content length `u32`, trained bytes and a

@@ -43,8 +43,8 @@
 //! block length and dictionary always encode to the same bytes. A run
 //! contains no process pointers.
 //!
-//! Version 4 stores independently decodable split blocks, the sparse block
-//! index, keys and footer. A run holds one external immutable dictionary.
+//! A run stores independently decodable blocks, the sparse block index, keys
+//! and footer. It refers to at most one external immutable dictionary.
 //!
 //! ```text
 //! frame := decoded_len_and_layout:u32 checksum:u32 stored
@@ -54,16 +54,33 @@
 //!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
-//! The frame's low two bits are its layout and its upper 30 bits the decoded
-//! length. Layout 0 stores the block uncompressed. Layout 1 stores the blocks
-//! of a Zstandard frame without its frame header; layout 2 stores one
-//! compressed Zstandard block without its block header. A store holds no byte
-//! the frame header or the index determines: the omitted frame header is a
-//! zero descriptor and a window of the decoded length rounded up to a power of
-//! two, at least 1 KiB; the omitted block header marks the last, compressed
-//! block of the stored length. Frames carry no content size, checksum or
-//! dictionary ID. Dictionary ID zero means no dictionary. The frame CRC covers its first four bytes and stored
-//! payload. The index CRC covers the dictionary ID followed by table and keys.
+//! The frame's low two bits are its layout, the third marks a split payload
+//! and the upper 29 bits are the decoded length. Layout 0 stores the block
+//! uncompressed. Layout 1 stores the blocks of a Zstandard frame without its
+//! frame header; layout 2 also omits the header of the last, compressed
+//! Zstandard block. A store holds no byte the frame header or the index
+//! determines: the omitted frame header is a zero descriptor and a window of
+//! the decoded length rounded up to a power of two, at least 1 KiB; the
+//! omitted block header marks the last block, which fills the rest of the
+//! payload. Frames carry no content size, checksum or dictionary ID.
+//! Dictionary ID zero means no dictionary. The frame CRC covers its first four
+//! bytes and stored payload. The index CRC covers the dictionary ID followed by
+//! table and keys.
+//!
+//! A split payload's first Zstandard block decodes to exactly the block's
+//! lengths and keys, everything before its values, and is readable alone as a
+//! frame of one block. The values follow in the same Zstandard frame and may
+//! refer back to the keys, so reading them decodes the whole frame. The first
+//! block's header is omitted too: a split frame keeps its decoded length, at
+//! most 128 KiB, in 18 bits, whether that block is compressed or raw in the
+//! next bit, and its stored length in the upper 10. `codec.rs` decides which
+//! blocks are split.
+//!
+//! The CRC is checked before either part is decoded, so changed bytes are
+//! reported whichever part they lie in. A reader that decodes only the keys
+//! does not notice values that were written wrongly under a valid CRC.
+//! Recovery decodes both parts.
+//!
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
@@ -217,7 +234,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 48;
 

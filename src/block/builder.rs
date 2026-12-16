@@ -91,6 +91,8 @@ pub struct BlockBuilder {
     suffixes: Vec<u8>,
     values: Vec<u8>,
     sealed: Vec<u8>,
+    /// Bytes of `sealed` before its values.
+    sealed_keys_len: usize,
     last_key: Vec<u8>,
     last_seq: u64,
     shape: Shape,
@@ -279,6 +281,7 @@ impl BlockBuilder {
             value += e.tag.saturating_sub(1) as usize;
         }
         out.extend_from_slice(&self.suffixes);
+        self.sealed_keys_len = out.len();
         if let Some(width) = s.plane_width() {
             debug_assert_eq!(self.values.len(), s.count * width);
             let base = out.len();
@@ -299,6 +302,11 @@ impl BlockBuilder {
     }
     pub(crate) fn sealed(&self) -> &[u8] {
         &self.sealed
+    }
+    /// The length of the sealed block's lengths and keys, which its values
+    /// follow.
+    pub(crate) fn sealed_keys_len(&self) -> usize {
+        self.sealed_keys_len
     }
     pub(crate) fn clear_sealed(&mut self) {
         debug_assert!(self.is_empty());
