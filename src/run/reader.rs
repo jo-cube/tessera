@@ -2751,7 +2751,7 @@ fn segment_observation(blocks: &[Vec<u8>], frames: &[Vec<u8>]) -> (usize, Vec<u8
     let hint = super::TARGET_BLOCK_COMPRESSED.saturating_mul(raw.len())
         / (frames[0].len() + frame::HEADER_LEN);
     let mut encoder = super::codec::Compressor::new(Codec::Zstd);
-    encoder.begin_segment(&[], raw.len());
+    encoder.begin_segment(raw.len());
     let mut comparison = Vec::new();
     encoder.compress(raw, &mut comparison);
     (hint.clamp(1, super::RAW_BLOCK_CAP), comparison)

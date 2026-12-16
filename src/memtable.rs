@@ -1489,7 +1489,7 @@ pub(crate) fn flush_merged(
     // begun in this target length.
     let mut space = None::<usize>;
     let (mut next_cut, mut input, mut piece, mut rest, mut pieces) = (0, 0, 0, 0, 1);
-    let mut builder = None::<RunBuilder>;
+    let mut builder = None::<RunBuilder<'_>>;
     while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
         let stored = record.key;
         if end.is_some_and(|end| stored >= end) {

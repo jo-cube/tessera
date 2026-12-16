@@ -222,6 +222,73 @@ fn measured_codec_contexts_fit_their_allowance() {
         assert!(workspace.context_bytes() > 0);
         assert!(workspace.context_bytes() <= CONTEXT_ALLOWANCE);
     }
+
+    // With a large shared dictionary and blocks above Zstd's default attach
+    // cutoff, the encoder attaches the shared tables instead of copying them
+    // or building private ones, in both normal and raw-literal modes.
+    let mut state = 0x55aa_1234_9876_fedcu64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let vocab: Vec<Vec<u8>> = (0..1_200)
+        .map(|i| {
+            let mut s = format!("tok-{i:04}-").into_bytes();
+            for _ in 0..180 {
+                s.push(b'a' + (next() % 26) as u8);
+            }
+            s
+        })
+        .collect();
+    let mut samples = Vec::new();
+    let mut sizes = Vec::new();
+    for s in 0..800 {
+        let start = samples.len();
+        for j in 0..14 {
+            samples.extend_from_slice(&vocab[(s * 7 + j * 19) % vocab.len()]);
+            samples.push(b'|');
+        }
+        sizes.push(samples.len() - start);
+    }
+    let dict = crate::run::SharedDictionary::train(
+        &samples,
+        &sizes,
+        crate::run::MAX_DICTIONARY,
+        std::sync::Arc::default(),
+    )
+    .expect("trained dictionary");
+    assert_eq!(dict.bytes.len(), crate::run::MAX_DICTIONARY);
+
+    let block_target = 32 << 10;
+    let mut plain = RunBuilder::with_raw_block_target(Codec::Zstd, block_target);
+    for i in 0..600u32 {
+        let val = &vocab[i as usize % vocab.len()];
+        plain.add(&i.to_be_bytes(), 1, Value::Bytes(val)).unwrap();
+    }
+    let plain_bytes = plain.context_bytes();
+    assert!(plain_bytes > 0 && plain_bytes <= CONTEXT_ALLOWANCE);
+    let _ = plain.finish();
+
+    for raw_literals in [false, true] {
+        let encoding = Encoding {
+            codec: Codec::Zstd,
+            raw_literals,
+        };
+        let mut builder = RunBuilder::with_raw_block_target(encoding, block_target);
+        builder.set_dictionary(Some(&dict));
+        for i in 0..600u32 {
+            let val = &vocab[i as usize % vocab.len()];
+            builder.add(&i.to_be_bytes(), 1, Value::Bytes(val)).unwrap();
+        }
+        let ctx_bytes = builder.context_bytes();
+        assert!(
+            ctx_bytes <= plain_bytes + (64 << 10),
+            "raw_literals={raw_literals}: context {ctx_bytes} exceeds dictionary-free {plain_bytes}"
+        );
+        let _ = builder.finish();
+    }
 }
 
 /// Output runs end before the record that would take them past the target,

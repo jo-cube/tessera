@@ -788,86 +788,143 @@ fn compact_range_checked<'a>(
         merge.copy_blocks(copies);
     }
 
-    loop {
-        match merge.next_step()? {
-            None => break,
-            Some(Step::Record) => {}
-            Some(Step::Block {
-                input,
-                block,
-                clear,
-            }) => {
-                let records = forward
-                    .offer(inputs, input, block, clear, &mut output, &mut merge)
-                    .map_err(|halt| match halt {
-                        Halt::Refused => refused(),
-                        Halt::Corrupt(error) => error.into(),
-                    })?;
-                if records > 0 {
-                    merge.take_block();
-                    stats.records_read += records;
-                    stats.records_written += records;
-                } else {
-                    merge.keep_block()?;
+    let mut pending_record: Option<u64> = None;
+    let mut pending_block: Option<(usize, usize, bool)> = None;
+    'runs: loop {
+        let captured = cuts.dictionaries.as_ref().map(|ctx| ctx.capture());
+        let mut builder = None::<RunBuilder<'_>>;
+        loop {
+            if let Some(seq) = pending_record.take() {
+                let record = merge.current().expect("the merge stands on a record");
+                let finished = output
+                    .append(&mut builder, captured.as_ref(), Record { seq, ..record })
+                    .map_err(|()| refused())?;
+                stats.records_written += 1;
+                if finished {
+                    continue 'runs;
                 }
                 continue;
             }
-        }
-        let record = merge.current().expect("the merge stands on a record");
-        if range.end.is_some_and(|end| record.key >= end) {
-            break;
-        }
-        stats.records_read += 1;
-        if merge
-            .current_input()
-            .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false))
-        {
-            stats.source_input_bytes += super::input_len(record.key, record.value);
-        }
-        let newest = !has_key || record.key != key.as_slice();
-        if newest {
-            key.clear();
-            key.extend_from_slice(record.key);
-            has_key = true;
-        }
-        let copies = merge.collapse_copies_with(|input, record| {
-            if cuts.progress_inputs.get(input).copied().unwrap_or(false) {
+            let step = if let Some((input, block, clear)) = pending_block.take() {
+                Some(Step::Block {
+                    input,
+                    block,
+                    clear,
+                })
+            } else {
+                merge.next_step()?
+            };
+            match step {
+                None => {
+                    output.finish_run(&mut builder).map_err(|()| refused())?;
+                    break 'runs;
+                }
+                Some(Step::Record) => {}
+                Some(Step::Block {
+                    input,
+                    block,
+                    clear,
+                }) => {
+                    match forward
+                        .offer(
+                            inputs,
+                            input,
+                            block,
+                            clear,
+                            &mut output,
+                            &mut builder,
+                            captured.as_ref(),
+                            &mut merge,
+                        )
+                        .map_err(|halt| match halt {
+                            Halt::Refused => refused(),
+                            Halt::Corrupt(error) => error.into(),
+                        })? {
+                        Offer::Copied {
+                            records,
+                            finished_run,
+                        } => {
+                            merge.take_block();
+                            stats.records_read += records;
+                            stats.records_written += records;
+                            if finished_run {
+                                continue 'runs;
+                            }
+                        }
+                        Offer::Decode => {
+                            merge.keep_block()?;
+                        }
+                        Offer::SplitRun => {
+                            pending_block = Some((input, block, clear));
+                            continue 'runs;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let record = merge.current().expect("the merge stands on a record");
+            if range.end.is_some_and(|end| record.key >= end) {
+                output.finish_run(&mut builder).map_err(|()| refused())?;
+                break 'runs;
+            }
+            stats.records_read += 1;
+            if merge
+                .current_input()
+                .is_some_and(|input| cuts.progress_inputs.get(input).copied().unwrap_or(false))
+            {
                 stats.source_input_bytes += super::input_len(record.key, record.value);
             }
-        })?;
-        stats.records_read += copies;
-        stats.copies_collapsed += copies;
-        #[cfg(feature = "diagnostics")]
-        if let Some(audit) = audit.as_mut()
-            && let (Some(input), Some(record)) = (merge.current_input(), merge.current())
-        {
-            audit.record(
-                input,
-                record.key,
-                record.seq,
-                record.value == Value::Tombstone,
-            );
+            let newest = !has_key || record.key != key.as_slice();
+            if newest {
+                key.clear();
+                key.extend_from_slice(record.key);
+                has_key = true;
+            }
+            let copies = merge.collapse_copies_with(|input, record| {
+                if cuts.progress_inputs.get(input).copied().unwrap_or(false) {
+                    stats.source_input_bytes += super::input_len(record.key, record.value);
+                }
+            })?;
+            stats.records_read += copies;
+            stats.copies_collapsed += copies;
+            #[cfg(feature = "diagnostics")]
+            if let Some(audit) = audit.as_mut()
+                && let (Some(input), Some(record)) = (merge.current_input(), merge.current())
+            {
+                audit.record(
+                    input,
+                    record.key,
+                    record.seq,
+                    record.value == Value::Tombstone,
+                );
+            }
+            if !newest {
+                stats.versions_dropped += 1;
+                continue;
+            }
+            let record = merge
+                .current()
+                .expect("the merge stands on the record just read");
+            if record.value == Value::Tombstone && !keep_tombstone(record.key) {
+                stats.tombstones_dropped += 1;
+                continue;
+            }
+            let seq = eraser.seq(record.key, record.seq);
+            let len = super::input_len(record.key, record.value);
+            if output.should_split_before(builder.is_some(), record.key, len) {
+                output.finish_run(&mut builder).map_err(|()| refused())?;
+                pending_record = Some(seq);
+                continue 'runs;
+            }
+            let finished = output
+                .append(&mut builder, captured.as_ref(), Record { seq, ..record })
+                .map_err(|()| refused())?;
+            stats.records_written += 1;
+            if finished {
+                continue 'runs;
+            }
         }
-        if !newest {
-            stats.versions_dropped += 1;
-            continue;
-        }
-        let record = merge
-            .current()
-            .expect("the merge stands on the record just read");
-        if record.value == Value::Tombstone && !keep_tombstone(record.key) {
-            stats.tombstones_dropped += 1;
-            continue;
-        }
-        output
-            .add(Record {
-                seq: eraser.seq(record.key, record.seq),
-                ..record
-            })
-            .map_err(|()| refused())?;
-        stats.records_written += 1;
     }
-    output.finish_run().map_err(|()| refused())?;
     eraser.finish(range.pool);
     #[cfg(feature = "diagnostics")]
     range.pool.copied(forward.stats);
@@ -900,6 +957,12 @@ impl From<CorruptRun> for Halt {
     }
 }
 
+enum Offer {
+    Copied { records: usize, finished_run: bool },
+    Decode,
+    SplitRun,
+}
+
 /// Copies settled, untouched blocks with the output dictionary's identity.
 struct Forward<'e> {
     end: Option<&'e [u8]>,
@@ -916,24 +979,26 @@ struct Forward<'e> {
 
 impl Forward<'_> {
     /// Offers block `block` of input `input`, which the merge reports before
-    /// decoding it, to the output. Returns its record count if it was
-    /// copied, or 0 if it must be decoded.
+    /// decoding it, to the output.
     ///
     /// Compatibility is checked for every output builder, so a new run may
     /// capture a newly active dictionary while older input runs remain valid.
-    fn offer(
+    #[allow(clippy::too_many_arguments)]
+    fn offer<'d>(
         &mut self,
         inputs: &[RunView<'_>],
         input: usize,
         block: usize,
         clear: bool,
         output: &mut Output<'_>,
+        builder: &mut Option<RunBuilder<'d>>,
+        captured: Option<&'d super::CapturedDictionary>,
         merge: &mut MergeCursor<'_>,
-    ) -> Result<usize, Halt> {
+    ) -> Result<Offer, Halt> {
         let view = inputs[input];
         let frame = view.frame(block)?;
         if frame.codec != Codec::Zstd {
-            return Ok(0);
+            return Ok(Offer::Decode);
         }
         if self.judged != Some(input) {
             self.judged = Some(input);
@@ -941,18 +1006,26 @@ impl Forward<'_> {
             self.stats.segments += 1;
         }
         let Some((records, payload_bytes)) = view.settled_block(block) else {
-            return Ok(0);
+            return Ok(Offer::Decode);
         };
         if !clear {
-            return Ok(0);
+            return Ok(Offer::Decode);
         }
         let last = view.last_key(block)?;
         if self.end.is_some_and(|end| last.cmp(end).is_ge()) {
-            return Ok(0);
+            return Ok(Offer::Decode);
         }
         let first = (block == 0).then(|| view.min_key());
-        if !output.copy_compatible(&frame) {
-            return Ok(0);
+        if !output.copy_compatible(builder, captured, &frame) {
+            return Ok(Offer::Decode);
+        }
+        let block_input =
+            payload_bytes.saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
+        if output.input != 0
+            && output.input.saturating_add(block_input) > output.limits.target_run_len
+        {
+            output.finish_run(builder).map_err(|()| Halt::Refused)?;
+            return Ok(Offer::SplitRun);
         }
         // The block is decoded for its last key; its prefixes are read from it
         // too under the output's rule, so a copy keeps the output's prefix
@@ -965,22 +1038,28 @@ impl Forward<'_> {
         });
         let keys = note.as_mut().map(|note| note as &mut dyn FnMut(&[u8]));
         merge.block_max(&mut self.last_key, keys)?;
-        if !output.copy(
+        let Some(finished_run) = output.copy(
+            builder,
+            captured,
             &frame,
             &self.last_key,
             records,
             payload_bytes,
             first,
             &self.prefixes,
-        )? {
-            return Ok(0);
-        }
+        )?
+        else {
+            return Ok(Offer::Decode);
+        };
         self.stats.inherited += u64::from(!self.copied_scope);
         self.copied_scope = true;
         self.stats.blocks += 1;
         self.stats.raw += frame.decoded_len as u64;
         self.stats.stored += view.block_bytes(block) as u64;
-        Ok(records)
+        Ok(Offer::Copied {
+            records,
+            finished_run,
+        })
     }
 }
 
@@ -996,7 +1075,6 @@ struct Output<'c> {
     overlapped: usize,
     /// The most bytes the open builder may hold for key hashes.
     hash_bytes: usize,
-    builder: Option<RunBuilder>,
     input: usize,
     /// Logical bytes of the finished runs.
     logical: usize,
@@ -1030,7 +1108,6 @@ impl<'c> Output<'c> {
             next_overlapped: 0,
             overlapped: 0,
             hash_bytes: limits.max_workspace_bytes - range.needed,
-            builder: None,
             input: 0,
             logical: 0,
             runs: Vec::new(),
@@ -1040,22 +1117,18 @@ impl<'c> Output<'c> {
         }
     }
 
-    /// Adds `record`, first ending the run being built if `record` would
-    /// take it past the target length, past a cut or over too many runs
-    /// below. A run with no record yet takes any record, however long, so
-    /// that a record longer than the target is a run of its own and every
-    /// run has a record.
-    fn add(&mut self, record: Record<'_>) -> Result<(), ()> {
-        let len = super::input_len(record.key, record.value);
+    /// Advances cut and overlap tracking for `key` and reports whether an open
+    /// run must end before a record of length `len`.
+    fn should_split_before(&mut self, has_builder: bool, key: &[u8], len: usize) -> bool {
         let mut cut = false;
         while let Some(at) = self.cuts.at.get(self.next_cut)
-            && at.as_slice() <= record.key
+            && at.as_slice() <= key
         {
             self.next_cut += 1;
             cut = true;
         }
         while let Some(start) = self.cuts.overlapped.get(self.next_overlapped)
-            && start.as_slice() <= record.key
+            && start.as_slice() <= key
         {
             self.next_overlapped += 1;
             self.overlapped += 1;
@@ -1063,38 +1136,51 @@ impl<'c> Output<'c> {
         let over = !self.cuts.single
             && ((!self.cuts.overlapped.is_empty() && self.overlapped > self.cuts.max_overlapped)
                 || self.input + len > self.limits.target_run_len);
-        if self.builder.is_some() && !self.cuts.single && (cut || over) {
-            self.finish_run()?;
-        }
-        if self.builder.is_none() {
+        has_builder && !self.cuts.single && (cut || over)
+    }
+
+    /// Appends `record` to the current run, ending it once it reaches the
+    /// target length. Returns whether the run was finished.
+    fn append<'d>(
+        &mut self,
+        builder: &mut Option<RunBuilder<'d>>,
+        captured: Option<&'d super::CapturedDictionary>,
+        record: Record<'_>,
+    ) -> Result<bool, ()> {
+        let len = super::input_len(record.key, record.value);
+        if builder.is_none() {
             // The run starts here: only the runs below it from this key on
             // count against it.
             self.overlapped = 0;
         }
-        let builder = self.builder();
-        builder
-            .add(record.key, record.seq, record.value)
+        let open = self.open_builder(builder, captured);
+        open.add(record.key, record.seq, record.value)
             .expect(BUILDABLE);
-        if builder.output_refused() {
+        if open.output_refused() {
             return Err(());
         }
         self.input += len;
         if self.input >= self.limits.target_run_len {
-            self.finish_run()?;
+            self.finish_run(builder)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The open builder, created for a new run if there is none.
-    fn builder(&mut self) -> &mut RunBuilder {
-        self.builder.get_or_insert_with(|| {
+    fn open_builder<'b, 'd>(
+        &self,
+        builder: &'b mut Option<RunBuilder<'d>>,
+        captured: Option<&'d super::CapturedDictionary>,
+    ) -> &'b mut RunBuilder<'d> {
+        builder.get_or_insert_with(|| {
             let mut builder = RunBuilder::in_pool(
                 self.limits.encoding,
                 self.limits.target_block_compressed,
                 &self.pool,
             );
-            if let Some(context) = &self.cuts.dictionaries {
-                builder.set_context(context);
+            if let Some(captured) = captured {
+                builder.set_captured(captured);
             }
             if let Some(budget) = &self.budget {
                 builder.limit_output(budget.clone());
@@ -1120,46 +1206,49 @@ impl<'c> Output<'c> {
         })
     }
 
-    fn copy_compatible(&mut self, frame: &Frame<'_>) -> bool {
-        self.builder().copy_compatible(frame)
+    fn copy_compatible<'d>(
+        &self,
+        builder: &mut Option<RunBuilder<'d>>,
+        captured: Option<&'d super::CapturedDictionary>,
+        frame: &Frame<'_>,
+    ) -> bool {
+        self.open_builder(builder, captured).copy_compatible(frame)
     }
 
-    /// Copies a compatible frame without extending a run beyond its target
-    /// by more than a single frame. Returns whether the frame was copied.
-    /// `prefixes` are the hashes of its records' prefixes.
-    fn copy(
+    /// Copies a compatible frame. Returns `Some(finished_run)` if copied, or
+    /// `None` if it must be decoded.
+    #[allow(clippy::too_many_arguments)]
+    fn copy<'d>(
         &mut self,
+        builder: &mut Option<RunBuilder<'d>>,
+        captured: Option<&'d super::CapturedDictionary>,
         frame: &Frame<'_>,
         last: &[u8],
         records: usize,
         payload_bytes: usize,
         first: Option<&[u8]>,
         prefixes: &[PrefixEntry],
-    ) -> Result<bool, Halt> {
-        if !self.builder().copy_compatible(frame) {
-            return Ok(false);
-        }
+    ) -> Result<Option<bool>, Halt> {
         let input = payload_bytes.saturating_add(records.saturating_mul(RECORD_INPUT_OVERHEAD));
-        if self.input != 0 && self.input.saturating_add(input) > self.limits.target_run_len {
-            self.finish_run().map_err(|()| Halt::Refused)?;
-        }
-        let builder = self.builder();
-        let copied = builder.copy_frame(frame, last, records, payload_bytes, first, prefixes)?;
-        if builder.output_refused() {
+        let open = self.open_builder(builder, captured);
+        let copied = open.copy_frame(frame, last, records, payload_bytes, first, prefixes)?;
+        if open.output_refused() {
             return Err(Halt::Refused);
         }
-        if copied {
-            self.input = self.input.saturating_add(input);
-            if self.input >= self.limits.target_run_len {
-                self.finish_run().map_err(|()| Halt::Refused)?;
-            }
+        if !copied {
+            return Ok(None);
         }
-        Ok(copied)
+        self.input = self.input.saturating_add(input);
+        if self.input >= self.limits.target_run_len {
+            self.finish_run(builder).map_err(|()| Halt::Refused)?;
+            return Ok(Some(true));
+        }
+        Ok(Some(false))
     }
 
-    fn finish_run(&mut self) -> Result<(), ()> {
+    fn finish_run(&mut self, builder: &mut Option<RunBuilder<'_>>) -> Result<(), ()> {
         // A declined copy may have opened a builder without adding a record.
-        let Some(builder) = self.builder.take().filter(RunBuilder::has_records) else {
+        let Some(builder) = builder.take().filter(RunBuilder::has_records) else {
             return Ok(());
         };
         let run = builder.finish_checked()?;

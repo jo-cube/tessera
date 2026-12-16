@@ -1,12 +1,12 @@
 //! Zstandard contexts and raw block encoding. Stored Zstandard payloads omit
 //! every header byte the run's frame header and index determine; size checks
-//! bound decode allocations. Contexts are reused; each decode borrows the
-//! run's shared prepared tables.
+//! bound decode allocations. Contexts are reused; encoding and decoding borrow
+//! the shared prepared tables.
 
 use super::dictionary::SharedDictionary;
 use std::sync::Arc;
 
-use zstd_safe::{CCtx, CParameter, DCtx, DParameter, FrameFormat, ParamSwitch};
+use zstd_safe::{CCtx, CParameter, DCtx, DParameter, DictAttachPref, FrameFormat, ParamSwitch};
 
 /// Block compression used by a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +39,7 @@ impl From<Codec> for Encoding {
 
 pub(super) const ZSTD_LEVEL: i32 = 3;
 
-/// Conservative allowance for private literal-mode tables and probe scratch.
+/// Conservative allowance for dictionary and probe scratch.
 pub(super) const CDICT_ALLOWANCE: usize = 2 << 20;
 
 impl Codec {
@@ -58,22 +58,17 @@ impl Codec {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static DICT_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(super) struct Compressor {
+pub(super) struct Compressor<'d> {
     codec: Codec,
     literals: ParamSwitch,
     pub(super) context: Option<Arc<super::dictionary::DictionaryContext>>,
-    probe: Option<Box<Compressor>>,
+    probe: Option<Box<Compressor<'static>>>,
     probe_buf: Vec<u8>,
-    pub(super) dictionary: Option<Arc<SharedDictionary>>,
-    zstd: Option<CCtx<'static>>,
+    pub(super) dictionary: Option<&'d Arc<SharedDictionary>>,
+    zstd: Option<CCtx<'d>>,
 }
 
-impl Compressor {
+impl<'d> Compressor<'d> {
     pub(super) fn new(encoding: impl Into<Encoding>) -> Self {
         let Encoding {
             codec,
@@ -97,6 +92,7 @@ impl Compressor {
                     CParameter::ContentSizeFlag(false),
                     CParameter::ChecksumFlag(false),
                     CParameter::DictIdFlag(false),
+                    CParameter::ForceAttachDict(DictAttachPref::ForceAttach),
                 ] {
                     ctx.set_parameter(parameter)
                         .expect("supported frame parameter");
@@ -112,24 +108,17 @@ impl Compressor {
     pub(super) fn context_bytes(&self) -> usize {
         self.zstd.as_ref().map_or(0, CCtx::sizeof)
     }
-    /// Configures bounded-buffer compression. Normal encoding borrows a
-    /// shared CDict at each call; literal mode prepares a private context.
-    pub(super) fn begin_segment(&mut self, dictionary: &[u8], block_len: usize) {
+    /// Configures bounded-buffer compression and attaches the shared prepared
+    /// dictionary, if any.
+    pub(super) fn begin_segment(&mut self, block_len: usize) {
         if let Some(ctx) = &mut self.zstd {
             set_level(ctx, self.literals, block_len);
-            let dictionary = if matches!(self.literals, ParamSwitch::Disable) {
-                self.dictionary
-                    .as_ref()
-                    .map_or(dictionary, |d| d.bytes.as_ref())
+            if let Some(dict) = self.dictionary {
+                ctx.ref_cdict(&dict.cdict)
+                    .expect("shared prepared dictionary");
             } else {
-                dictionary
-            };
-            #[cfg(test)]
-            if !dictionary.is_empty() {
-                DICT_LOADS.with(|n| n.set(n.get() + 1));
+                ctx.load_dictionary(&[]).expect("clear dictionary");
             }
-            ctx.load_dictionary(dictionary)
-                .expect("raw segment dictionary");
         }
     }
 
@@ -147,18 +136,9 @@ impl Compressor {
         match &mut self.zstd {
             Some(ctx) => {
                 out.reserve(zstd_safe::compress_bound(block.len()));
-                if let Some(dict) = &self.dictionary
-                    && !matches!(self.literals, ParamSwitch::Disable)
-                {
-                    ctx.compress_using_cdict(out, block, &dict.cdict)
-                        .expect("codec worst-case output bound");
-                    let start = standard_header_len(out);
-                    strip_implied(out, start)
-                } else {
-                    ctx.compress2(out, block)
-                        .expect("codec worst-case output bound");
-                    strip_implied(out, 2)
-                }
+                ctx.compress2(out, block)
+                    .expect("codec worst-case output bound");
+                strip_implied(out, 2)
             }
             None => {
                 out.extend_from_slice(block);
@@ -184,8 +164,8 @@ impl Compressor {
                 };
                 let probe = self
                     .probe
-                    .get_or_insert_with(|| Box::new(Self::new(encoding)));
-                probe.begin_segment(&[], block.len());
+                    .get_or_insert_with(|| Box::new(Compressor::new(encoding)));
+                probe.begin_segment(block.len());
                 probe.encode(block, &mut self.probe_buf);
                 let len = self.probe_buf.len();
                 if self.probe_buf.capacity() > 2 * BLOCK_SIZE_MAX {
@@ -238,22 +218,8 @@ pub(super) fn rebuild_frame(single: bool, decoded_len: usize, stored: &[u8], out
     out.extend_from_slice(stored);
 }
 
-/// Header length of the standard frame the safe one-shot CDict API emits.
-fn standard_header_len(out: &[u8]) -> usize {
-    let descriptor = out[4];
-    let single = descriptor & 32 != 0;
-    let dictionary_len = [0, 1, 2, 4][(descriptor & 3) as usize];
-    let size_len = match descriptor >> 6 {
-        0 => usize::from(single),
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    5 + usize::from(!single) + dictionary_len + size_len
-}
-
 /// Level 3 with `literals`, its tables sized for `len` input bytes.
-fn set_level(ctx: &mut CCtx<'static>, literals: ParamSwitch, len: usize) {
+fn set_level(ctx: &mut CCtx<'_>, literals: ParamSwitch, len: usize) {
     for parameter in [
         CParameter::CompressionLevel(ZSTD_LEVEL),
         CParameter::LiteralCompressionMode(literals),

@@ -1518,7 +1518,7 @@ fn untouched_bottom_runs_with_an_outdated_dictionary_or_prefix_filter_are_rewrit
                            start: u16| {
         let mut builder = crate::run::RunBuilder::in_pool(Codec::Zstd, 128, pool);
         builder.limit_filter_build_bytes(0);
-        builder.set_dictionary(dict);
+        builder.set_dictionary(dict.as_ref());
         for key in start..start + 32 {
             builder
                 .add(&key.to_be_bytes(), 0, Value::Bytes(&[b'x'; 96]))

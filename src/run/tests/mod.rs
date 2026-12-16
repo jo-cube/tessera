@@ -108,7 +108,10 @@ fn edge_records(
 /// dictionary, each at a fixed raw block target (1 cuts before every
 /// record), and Zstandard with adaptive blocks aimed at a compressed size.
 /// Returns the builder and a description for failure messages.
-fn edge_builder(rng: &mut Rng, dictionary: &Arc<SharedDictionary>) -> (RunBuilder, String) {
+fn edge_builder<'d>(
+    rng: &mut Rng,
+    dictionary: &'d Arc<SharedDictionary>,
+) -> (RunBuilder<'d>, String) {
     let target = [1, 48, 256, 1024, 4096, 16 << 10][rng.below(6)];
     let raw_literals = Encoding {
         codec: Codec::Zstd,
@@ -137,13 +140,13 @@ fn edge_builder(rng: &mut Rng, dictionary: &Arc<SharedDictionary>) -> (RunBuilde
         ),
     };
     if name == "dictionary" {
-        builder.set_dictionary(Some(Arc::clone(dictionary)));
+        builder.set_dictionary(Some(dictionary));
     }
     (builder, format!("{name} {target}"))
 }
 
 /// Builds `records`, which must be in internal order.
-fn build_with(mut builder: RunBuilder, records: &[Owned]) -> Run<Vec<u8>> {
+fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run<Vec<u8>> {
     for (key, seq, value) in records {
         let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
         builder.add(key, *seq, value).unwrap();

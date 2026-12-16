@@ -157,8 +157,9 @@ fn copying_shared_dictionary_frames_respects_output_run_targets() {
     let dictionary = super::dictionary::trained(3, std::sync::Arc::default());
     let context = std::sync::Arc::new(crate::run::DictionaryContext::default());
     context.state.lock().unwrap().active = Some(dictionary.clone());
+    let captured = context.capture();
     let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 1);
-    builder.set_context(&context);
+    builder.set_captured(&captured);
     for i in 0..400 {
         builder.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
     }
@@ -229,6 +230,52 @@ fn copying_shared_dictionary_frames_respects_output_run_targets() {
     .unwrap();
     assert_eq!(rewritten.copied.blocks, 0);
     assert_eq!(records(&rewritten.runs), records(&[run]));
+}
+
+#[test]
+fn compaction_captures_a_dictionary_adopted_between_output_runs() {
+    let dictionary = super::dictionary::trained(11, std::sync::Arc::default());
+    let context = std::sync::Arc::new(crate::run::DictionaryContext::default());
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 512);
+    for i in 0..400 {
+        let bytes = value(i);
+        let value = if i == 1 {
+            Value::Tombstone
+        } else {
+            Value::Bytes(&bytes)
+        };
+        builder.add(&key(i), 1, value).unwrap();
+    }
+    let run = builder.finish();
+    let views = [run.view()];
+    let cuts = OutputCuts {
+        omit_filter: true,
+        dictionaries: Some(context.clone()),
+        ..OutputCuts::default()
+    };
+    let output = compact_erasing(
+        &views,
+        |_| {
+            // Adopt the dictionary while the first output run is already open.
+            context.state.lock().unwrap().active = Some(dictionary.clone());
+            false
+        },
+        CompactLimits {
+            target_run_len: 8 << 10,
+            ..limits(Codec::Zstd.into(), false)
+        },
+        &cuts,
+        &[],
+        &mut MergeWorkspace::new(),
+    )
+    .unwrap();
+    assert!(output.runs.len() > 1);
+    assert!(output.runs[0].dictionary().is_none());
+    assert!(
+        output.runs[1..]
+            .iter()
+            .all(|r| r.dictionary().map(|d| d.id) == Some(dictionary.id))
+    );
 }
 
 fn payloads(runs: &[Run<Vec<u8>>]) -> Vec<Vec<u8>> {

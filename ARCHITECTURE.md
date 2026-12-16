@@ -276,9 +276,9 @@ from sorted records with bounded raw buffering.
   count toward the next window. Recovery establishes a fresh observation baseline.
   Bytes and owned prepared compression/decompression tables are charged once
   through a shared ledger, including retired dictionaries held by snapshots.
-  Safe owned Zstd constructors retain internal content copies. Raw-literal
-  encoding uses a private prepared compression context; normal encoding and
-  all decoding share the immutable prepared tables. Training reserves
+  Safe owned Zstd constructors retain internal content copies. All
+  encoding and decoding share the immutable prepared tables, which encoders
+  attach instead of copying them for each block. Training reserves
   `2 * sample + largest_block + 13 MiB` workspace under the
   [build admission rules](#data-flow). If admission fails, the worker skips
   the attempt and keeps the observation window open.

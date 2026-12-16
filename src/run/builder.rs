@@ -63,7 +63,7 @@ pub(crate) fn reservation_bound(
 /// captured dictionary, bounded by the raw cap. The first multi-record Zstd
 /// block calibrates the raw length and is re-cut if it exceeds the target;
 /// subsequent blocks stream directly and update the ratio.
-pub struct RunBuilder {
+pub struct RunBuilder<'d> {
     target: usize,
     /// Raw block cap derived from the stored target.
     raw_cap: usize,
@@ -74,7 +74,7 @@ pub struct RunBuilder {
     calibrated: bool,
     /// Source-size hint last passed to the compressor (0 before init).
     hint_len: usize,
-    compressor: Compressor,
+    compressor: Compressor<'d>,
     /// The open block, sealed one block at a time into its scratch buffer.
     block: BlockBuilder,
     last_seq: u64,
@@ -115,12 +115,12 @@ pub struct RunBuilder {
     oversized: Option<Charge>,
 }
 
-impl Default for RunBuilder {
+impl Default for RunBuilder<'_> {
     fn default() -> Self {
         Self::new(Codec::default())
     }
 }
-impl RunBuilder {
+impl<'d> RunBuilder<'d> {
     pub fn new(encoding: impl Into<Encoding>) -> Self {
         Self::with_target_block_compressed(encoding, TARGET_BLOCK_COMPRESSED)
     }
@@ -334,7 +334,7 @@ impl RunBuilder {
     pub(super) fn has_records(&self) -> bool {
         self.record_count > 0
     }
-    pub(crate) fn set_dictionary(&mut self, dictionary: Option<Arc<SharedDictionary>>) {
+    pub(crate) fn set_dictionary(&mut self, dictionary: Option<&'d Arc<SharedDictionary>>) {
         assert!(
             !self.has_records(),
             "dictionary fixed before the first record"
@@ -345,18 +345,14 @@ impl RunBuilder {
             None
         };
     }
-    pub(crate) fn set_context(&mut self, context: &Arc<super::dictionary::DictionaryContext>) {
-        self.set_dictionary(context.active());
-        self.compressor.context = Some(context.clone());
-    }
-    pub(crate) fn set_captured(&mut self, captured: &super::CapturedDictionary) {
-        self.set_dictionary(captured.active.clone());
+    pub(crate) fn set_captured(&mut self, captured: &'d super::CapturedDictionary) {
+        self.set_dictionary(captured.active.as_ref());
         self.compressor.context = Some(captured.context.clone());
     }
     pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
         self.compressor.codec() == Codec::Zstd
             && self.key_hashes.disabled()
-            && self.compressor.dictionary.as_ref().map(|d| d.id) == frame.dictionary.map(|d| d.id)
+            && self.compressor.dictionary.map(|d| d.id) == frame.dictionary.map(|d| d.id)
     }
 
     /// Builds a prefix filter over the key prefixes `rule` finds, as
@@ -552,7 +548,7 @@ impl RunBuilder {
             self.table[at..].copy_from_slice(&end.to_le_bytes());
         }
         let index_offset = self.storage.frames_len;
-        let dictionary_id = self.compressor.dictionary.as_ref().map_or(0, |d| d.id);
+        let dictionary_id = self.compressor.dictionary.map_or(0, |d| d.id);
         let total = index_offset + self.table.len() + self.keys.len() + FOOTER_LEN;
         assert!(u32::try_from(total).is_ok(), "bounded run size");
         let mut checksum = crc32fast::Hasher::new();
@@ -576,7 +572,7 @@ impl RunBuilder {
         Ok(Run::from_builder(
             RunData::Segmented(data),
             charge,
-            self.compressor.dictionary.clone(),
+            self.compressor.dictionary.cloned(),
             (
                 self.key_hashes.finish(),
                 (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
@@ -607,7 +603,7 @@ impl RunBuilder {
             self.emit_open_block(false);
             return;
         }
-        self.compressor.begin_segment(&[], self.raw_cap);
+        self.compressor.begin_segment(self.raw_cap);
         self.hint_len = self.raw_cap;
         let settled = if self.open_settled {
             (
@@ -740,7 +736,7 @@ impl RunBuilder {
         }
         if self.compressor.codec() == Codec::Zstd {
             if self.hint_len == 0 {
-                self.compressor.begin_segment(&[], self.block_target);
+                self.compressor.begin_segment(self.block_target);
                 self.hint_len = self.block_target;
             } else if self.block_target > self.hint_len.saturating_mul(2)
                 || self.block_target.saturating_mul(2) < self.hint_len
@@ -930,7 +926,7 @@ fn run_has_room(stored: usize, raw: usize, records: usize, keys: usize) -> bool 
     bound <= u32::MAX as usize
 }
 
-impl fmt::Debug for RunBuilder {
+impl fmt::Debug for RunBuilder<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunBuilder")
             .field("codec", &self.compressor.codec())
@@ -1013,8 +1009,9 @@ mod tests {
     #[test]
     fn calibration_and_oversized_singletons_observe_each_block_once() {
         let context = Arc::new(crate::run::DictionaryContext::default());
+        let captured = context.capture();
         let mut builder = RunBuilder::new(Codec::Zstd);
-        builder.set_context(&context);
+        builder.set_captured(&captured);
         let mut state = 0x1234_5678_9abc_def0u64;
         for i in 0..400u32 {
             let mut value = vec![0u8; 300];
@@ -1032,8 +1029,9 @@ mod tests {
         assert_eq!(context.observation().raw, run.raw_block_bytes());
 
         let singleton_ctx = Arc::new(crate::run::DictionaryContext::default());
+        let singleton_captured = singleton_ctx.capture();
         let mut single = RunBuilder::new(Codec::Zstd);
-        single.set_context(&singleton_ctx);
+        single.set_captured(&singleton_captured);
         let big = vec![b'z'; 200 << 10];
         single.add(b"big", 0, Value::Bytes(&big)).unwrap();
         let single_run = single.finish();
@@ -1055,7 +1053,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let builders: [fn() -> RunBuilder; 6] = [
+        let builders: [fn() -> RunBuilder<'static>; 6] = [
             || RunBuilder::new(Codec::Zstd),
             || RunBuilder::new(Codec::None),
             || RunBuilder::with_target_block_compressed(Codec::Zstd, 1),

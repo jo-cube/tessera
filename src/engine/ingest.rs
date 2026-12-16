@@ -186,44 +186,40 @@ impl Core {
         records: impl Iterator<Item = (u32, &'a [u8], Value<'a>)>,
     ) -> Vec<Ingested> {
         let mut built: Vec<Ingested> = Vec::new();
-        let mut builder = None::<RunBuilder>;
-        let mut bytes = 0;
-        for (keyspace, key, value) in records {
-            if built.last().is_none_or(|last| last.keyspace != keyspace) {
-                if let Some(last) = built.last_mut() {
-                    last.runs.extend(builder.take().map(RunBuilder::finish));
+        let mut records = records.peekable();
+        // Each pass builds one run, with the dictionary and prefix filter in
+        // force when it begins.
+        while let Some(&(keyspace, ..)) = records.peek() {
+            let context = self
+                .read_shared()
+                .keyspace(keyspace)
+                .ok()
+                .map(|space| (space.dictionaries.capture(), space.prefix_filter()));
+            let mut builder =
+                RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.chunks);
+            if let Some((dictionary, prefix_filter)) = &context {
+                builder.set_captured(dictionary);
+                builder.prefix_filter(*prefix_filter, false);
+            }
+            let mut bytes = 0;
+            while let Some((_, key, value)) = records.next_if(|record| record.0 == keyspace) {
+                builder
+                    .add(key, 0, value)
+                    .expect("validated unique sorted records");
+                bytes += crate::run::input_len(key, value);
+                if bytes >= self.target_run_len {
+                    break;
                 }
+            }
+            if built.last().is_none_or(|last| last.keyspace != keyspace) {
                 built.push(Ingested {
                     keyspace,
                     runs: Vec::new(),
                     logical: 0,
                 });
-                bytes = 0;
             }
             let space = built.last_mut().expect("a keyspace was begun");
-            builder
-                .get_or_insert_with(|| {
-                    let mut builder = RunBuilder::in_pool(
-                        self.encoding,
-                        self.target_block_compressed,
-                        &self.chunks,
-                    );
-                    if let Ok(space) = self.read_shared().keyspace(keyspace) {
-                        builder.set_context(&space.dictionaries);
-                        builder.prefix_filter(space.prefix_filter(), false);
-                    }
-                    builder
-                })
-                .add(key, 0, value)
-                .expect("validated unique sorted records");
-            bytes += crate::run::input_len(key, value);
-            if bytes >= self.target_run_len {
-                space.runs.push(builder.take().unwrap().finish());
-                bytes = 0;
-            }
-        }
-        if let Some(last) = built.last_mut() {
-            last.runs.extend(builder.map(RunBuilder::finish));
+            space.runs.push(builder.finish());
         }
         built
     }
