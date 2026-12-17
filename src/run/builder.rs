@@ -4,7 +4,7 @@
 //! settled input frames can be copied with their checksums unchanged.
 
 use super::OutputBudget;
-use super::codec::{Codec, Compressor, Encoding, Layout, SPLIT_SHARE};
+use super::codec::{Codec, Compressor, Encoding, KeysPart, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
 use super::filter::{KeyHashes, PrefixEntry, PrefixHashes};
 use super::frame::Frame;
@@ -172,6 +172,13 @@ impl<'d> RunBuilder<'d> {
             ledger: Arc::clone(pool.ledger()),
             oversized: None,
         }
+    }
+    /// Allows split blocks whose compressed keys exceed the share limit, up to
+    /// what a frame header can describe. Used for fresh flushes, which are
+    /// rewritten soon and benefit more from keys-only scans than from a small
+    /// stored-size bound.
+    pub(crate) fn split_any_keys(&mut self) {
+        self.compressor.keys_limit = KeysPart::MAX_LEN;
     }
     /// Fixed targets used by physical reader tests, including tiny blocks.
     #[cfg(test)]

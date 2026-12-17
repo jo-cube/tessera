@@ -107,6 +107,35 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
             .collect::<Vec<_>>()
     };
     assert!(!split(with_keys(&|i| [&key(i)[..], &digits(i)].concat())));
+    // Fresh flushes ignore the compressed-keys share limit so scans over
+    // unmerged runs still decode keys alone.
+    let mut table = crate::memtable::Memtable::new(usize::MAX, None);
+    let text = "dictionary vocabulary and reusable metadata ".repeat(12);
+    for i in 0..500 {
+        let key = [&key(i)[..], &digits(i)].concat();
+        table.put(&key, u64::from(i) + 1, text.as_bytes()).unwrap();
+    }
+    let frozen = table.freeze();
+    let context = Arc::new(crate::run::DictionaryContext::default());
+    context.state.lock().unwrap().active = Some(Arc::clone(&dictionary));
+    let captured = context.capture();
+    let cuts = crate::memtable::FlushCuts::default();
+    let space = crate::memtable::FlushSpace {
+        dictionaries: Some(&captured),
+        prefix: &[],
+        cuts: &cuts,
+        prefix_filter: crate::PrefixFilter::None,
+    };
+    let flushed = crate::memtable::flush_merged(
+        &[&frozen],
+        usize::MAX,
+        Codec::Zstd.into(),
+        1 << 10,
+        &[space],
+        (&[], None),
+        &ChunkPool::new(0),
+    );
+    assert!(flushed[0].runs.iter().cloned().any(split));
     // No dictionary.
     let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 32 << 10);
     for i in 0..500 {

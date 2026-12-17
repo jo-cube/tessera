@@ -1535,6 +1535,7 @@ pub(crate) fn flush_merged(
         builder
             .get_or_insert_with(|| {
                 let mut builder = RunBuilder::in_pool(encoding, target_block_compressed, pool);
+                builder.split_any_keys();
                 if let Some(context) = spaces[at].dictionaries {
                     builder.set_captured(context);
                 }

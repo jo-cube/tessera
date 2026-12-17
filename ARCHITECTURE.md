@@ -347,10 +347,12 @@ from sorted records with bounded raw buffering.
 - **Split blocks.** A block stores its lengths and keys before its values. With
   a dictionary, the Zstd frame of a block with at least 8 KiB of values is
   flushed between the two, so the lengths and keys decode alone; values may
-  still refer back to the keys and decode with them. A block stays whole if its
-  compressed keys exceed a quarter of the target stored length, where the
-  flush costs more bytes and saves less, or if it is longer than 128 KiB,
-  which bounds the encoder's copy of its input (`src/run/codec.rs`). Readers
+  still refer back to the keys and decode with them. In compacted runs, a block
+  stays whole if its compressed keys exceed a quarter of the target stored
+  length, where the flush costs more bytes and saves less; fresh flushes lift
+  that share limit up to the frame header's 1023-byte bound. Any block longer
+  than 128 KiB stays whole, which bounds the encoder's copy of its input
+  (`src/run/codec.rs`). Readers
   decode the keys first where a value may not be needed, and both parts at
   once where it probably is:
   - A scan over several runs starts with keys in every filtered run's block it
