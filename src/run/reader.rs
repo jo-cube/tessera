@@ -1378,6 +1378,11 @@ impl fmt::Debug for ReadWorkspace {
     }
 }
 
+/// Consecutive misses in unfiltered runs before a reader starts decoding split
+/// blocks' keys alone. One or two stray misses in a hit-mostly workload keep
+/// whole-block reads instead of paying double decodes.
+const ABSENT_STREAK: u8 = 3;
+
 /// Reusable storage for point lookups across any number of runs, created
 /// once per reader: two decoded-block buffers and one decompression context.
 ///
@@ -1385,11 +1390,6 @@ impl fmt::Debug for ReadWorkspace {
 /// the next run it reads into the other, so two suffice however many runs
 /// there are. The context serves both buffers and every codec and
 /// dictionary, since each call names its dictionary.
-/// Consecutive misses in unfiltered runs before a reader starts decoding split
-/// blocks' keys alone. One or two stray misses in a hit-mostly workload keep
-/// whole-block reads instead of paying double decodes.
-const ABSENT_STREAK: u8 = 3;
-
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
