@@ -353,10 +353,10 @@ from sorted records with bounded raw buffering.
   which bounds the encoder's copy of its input (`src/run/codec.rs`). Readers
   decode the keys first where a value may not be needed, and both parts at
   once where it probably is:
-  - A scan over several runs starts with keys in every block it seeks to, and
-    decodes values once the merge stops on one of the block's records. The
-    run's next block is then decoded whole. A scan over one run and a merge
-    decode whole blocks.
+  - A scan over several runs starts with keys in every filtered run's block it
+    seeks to, and decodes values once the merge stops on one of the block's
+    records; the run's next block is then decoded whole. Unfiltered bottom
+    runs, a scan over one run, and a merge decode whole blocks from the start.
   - A point read decodes whole blocks of runs whose key filter let the key
     through. Bottom runs have no such filter: there it starts with the keys
     after three consecutive absent lookups, and otherwise decodes whole blocks,

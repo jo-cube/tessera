@@ -149,6 +149,35 @@ fn a_merge_decodes_values_only_in_blocks_that_give_a_record() {
         .map(|block| runs[0].view().frame(block).unwrap().decoded_len)
         .sum();
     assert_eq!(workspace.decoded_bytes(), raw as u64);
+
+    // An unfiltered bottom run decodes whole from its first block instead of
+    // decoding its keys twice when it yields a record, while filtered upper
+    // runs still decode only their keys.
+    let mut views: Vec<_> = runs.iter().map(Run::view).collect();
+    views[0].filtered = false;
+    let bottom = views[0];
+    let mut workspace = MergeWorkspace::new();
+    let mut merge = MergeCursor::new(views, &mut workspace);
+    merge.seek(&key(100 * RUNS)).unwrap();
+    let record = merge.next_record().unwrap().unwrap();
+    assert_eq!(record.key, key(100 * RUNS));
+    assert_eq!(record.value, Value::Bytes(&value(100 * RUNS)));
+    drop(merge);
+    assert_eq!(workspace.blocks_loaded(), u64::from(RUNS));
+    assert_eq!(workspace.values_loaded(), 1);
+    let mut expected = bottom
+        .frame(bottom.locate(&key(100 * RUNS)).unwrap().unwrap())
+        .unwrap()
+        .decoded_len as u64;
+    for run in &runs[1..] {
+        let view = run.view();
+        let frame = view
+            .frame(view.locate(&key(100 * RUNS)).unwrap().unwrap())
+            .unwrap();
+        let mut probe = ReadWorkspace::new();
+        expected += probe.open(&frame, true).unwrap().values_start() as u64;
+    }
+    assert_eq!(workspace.decoded_bytes(), expected);
 }
 
 #[test]
@@ -354,8 +383,12 @@ fn damage_is_reported_before_anything_derived_from_it() {
         }
         // A merge reports it once the record is wanted, and from then on.
         let other = build(&dictionary, [1], 0, value);
+        let filtered = RunView {
+            filtered: true,
+            ..view
+        };
         let mut workspace = MergeWorkspace::new();
-        let mut merge = MergeCursor::new([view, other.view()], &mut workspace);
+        let mut merge = MergeCursor::new([filtered, other.view()], &mut workspace);
         assert_eq!(merge.seek(&key(1)).is_ok(), keys_read);
         assert_eq!(merge.next_record().is_ok(), keys_read);
         for _ in 0..2 {

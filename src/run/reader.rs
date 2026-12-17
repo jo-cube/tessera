@@ -2007,9 +2007,9 @@ impl<'a> RunCursor<'a> {
         }
     }
 
-    /// Decodes block `index`, or its keys alone unless a value is expected of
-    /// it, and makes it the one being walked. The previous block is forgotten
-    /// first, because decoding overwrites it.
+    /// Decodes block `index`, or its keys alone for a filtered run unless a
+    /// value is expected of it, and makes it the one being walked. The
+    /// previous block is forgotten first, because decoding overwrites it.
     fn load_block(&mut self, index: usize) -> Result<LoadedBlock<'a>, CorruptRun> {
         self.loaded = None;
         let frame = self.view.frame(index)?;
@@ -2021,7 +2021,7 @@ impl<'a> RunCursor<'a> {
             frame.stored.len(),
             frame.codec != Codec::None,
         );
-        let keys_only = frame.layout.is_split() && !self.expects_values;
+        let keys_only = frame.layout.is_split() && !self.expects_values && self.view.filtered;
         let view = self.workspace.open(&frame, keys_only)?;
         let block = LoadedBlock {
             frame,
