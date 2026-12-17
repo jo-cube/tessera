@@ -358,9 +358,9 @@ from sorted records with bounded raw buffering.
     run's next block is then decoded whole. A scan over one run and a merge
     decode whole blocks.
   - A point read decodes whole blocks of runs whose key filter let the key
-    through. Bottom runs have no such filter: there it starts with the keys if
-    the reader's previous key was absent from one, and otherwise decodes whole
-    blocks, which is cheaper for a key that is there.
+    through. Bottom runs have no such filter: there it starts with the keys
+    after three consecutive absent lookups, and otherwise decodes whole blocks,
+    which is cheaper for a key that is there.
   - Merges that copy a block decode only its keys to find its last one.
 
   The CRC covers both parts and is checked before either is decoded, so

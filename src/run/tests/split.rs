@@ -202,14 +202,25 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         // Nothing is known yet, so the first block is decoded whole.
         absent(&mut workspace, 5001);
         assert_eq!(work(&workspace), (1, 1));
+        // A single stray miss does not switch to keys-only: the next present
+        // key decodes its block whole once instead of decoding keys twice.
+        let decoded = workspace.decoded_bytes();
+        present(&mut workspace, 2);
+        let first = view.frame(0).unwrap().decoded_len as u64;
+        assert_eq!(workspace.decoded_bytes() - decoded, first);
+        // After three consecutive misses, further misses decode keys alone.
+        absent(&mut workspace, 5001);
+        absent(&mut workspace, 3001);
+        absent(&mut workspace, 1001);
+        let before = work(&workspace);
         absent(&mut workspace, 1);
         absent(&mut workspace, 3);
-        assert_eq!(work(&workspace), (2, 1));
+        assert_eq!(work(&workspace), (before.0 + 1, before.1));
         // The same block's values follow its keys when they are wanted.
         present(&mut workspace, 2);
         present(&mut workspace, 4);
         absent(&mut workspace, 5);
-        assert_eq!(work(&workspace), (2, 2));
+        assert_eq!(work(&workspace), (before.0 + 1, before.1 + 1));
         // After a present key, blocks are decoded whole at once.
         present(&mut workspace, 2);
         let decoded = workspace.decoded_bytes();
@@ -220,7 +231,9 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
 
         // A filter that let the key through makes it all but certainly there.
         workspace = LookupWorkspace::default();
-        absent(&mut workspace, 5001);
+        for miss in [5001, 3001, 1001] {
+            absent(&mut workspace, miss);
+        }
         let likely = RunView {
             filtered: true,
             ..view
@@ -230,18 +243,27 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         let first = view.frame(0).unwrap().decoded_len as u64;
         assert_eq!(workspace.decoded_bytes() - decoded, first);
 
-        // The keys of one call that share a block are found in one load.
-        let keys = [key(1), key(2), key(3), key(4), key(5001)];
+        // The keys of one call that share a block are found in one load, and
+        // keys-only mode starts after three consecutive empty blocks.
+        let keys = [
+            key(1),
+            key(2),
+            key(3),
+            key(4),
+            key(1001),
+            key(3001),
+            key(5001),
+        ];
         let mut workspace = ReadWorkspace::new();
         for (probes, expected) in [
-            (&[4][..], (1, 1)),
-            (&[0, 2], (2, 1)),
-            (&[0, 1, 2, 3], (3, 2)),
+            (&[4, 5, 6][..], (3, 3)),
+            (&[0, 2], (4, 3)),
+            (&[0, 1, 2, 3], (5, 4)),
         ] {
             let mut seen = Vec::new();
             view.get_many(&keys, probes, &mut workspace, |at, version| {
                 let wanted = value(at as u32 + 1);
-                let wanted = (at % 2 == 1).then_some(Value::Bytes(&wanted));
+                let wanted = (at < 4 && at % 2 == 1).then_some(Value::Bytes(&wanted));
                 assert_eq!(version.map(|version| version.value), wanted);
                 seen.push(at);
             })
@@ -320,7 +342,7 @@ fn damage_is_reported_before_anything_derived_from_it() {
             ..RunView::open(&bytes).unwrap()
         };
         let mut workspace = LookupWorkspace {
-            expects_absent: true,
+            absent_streak: ABSENT_STREAK,
             ..Default::default()
         };
         for _ in 0..2 {

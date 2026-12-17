@@ -232,18 +232,22 @@ pub(super) struct KeysPart {
     /// Whether the part is compressed rather than raw.
     pub(super) compressed: bool,
     /// Its stored length, at least 1 and at most [`MAX_LEN`](Self::MAX_LEN).
-    pub(super) len: usize,
+    pub(super) len: u16,
 }
 
 impl KeysPart {
     /// What a frame header has room for.
     pub(super) const MAX_LEN: usize = (1 << 10) - 1;
 
+    pub(super) fn len(self) -> usize {
+        usize::from(self.len)
+    }
+
     fn header(self, last: bool) -> BlockHeader {
         BlockHeader {
             last,
             kind: if self.compressed { COMPRESSED } else { RAW },
-            size: self.len,
+            size: self.len(),
         }
     }
 }
@@ -302,7 +306,7 @@ fn compress_split(
     add(&mut output, values, ZSTD_e_end);
     let keys = KeysPart {
         compressed: first.kind == COMPRESSED,
-        len: first.size,
+        len: first.size as u16,
     };
     Some((keys, boundary))
 }
@@ -389,7 +393,7 @@ pub(super) fn rebuild_frame(
     write_frame_header(decoded_len, out);
     let mut last = stored;
     if let Some(keys) = layout.keys {
-        let (first, rest) = stored.split_at_checked(keys.len)?;
+        let (first, rest) = stored.split_at_checked(keys.len())?;
         keys.header(false).write(out);
         out.extend_from_slice(first);
         last = rest;
@@ -415,7 +419,7 @@ fn rebuild_keys(
 ) -> Option<()> {
     write_frame_header(decoded_len, out);
     keys.header(true).write(out);
-    out.extend_from_slice(stored.get(..keys.len)?);
+    out.extend_from_slice(stored.get(..keys.len())?);
     Some(())
 }
 
@@ -439,6 +443,10 @@ pub(super) fn plausible_decoded_len(
 ) -> bool {
     match codec {
         Codec::None => stored.len() == decoded_len,
+        // One compressed block is smaller than its input, at most 128 KiB.
+        Codec::Zstd if layout.single && layout.keys.is_none() => {
+            decoded_len <= BLOCK_SIZE_MAX && (2..=BLOCK_SIZE_MAX).contains(&stored.len())
+        }
         Codec::Zstd => block_decoded_bounds(layout, stored)
             .is_some_and(|(min, max)| (min..=max).contains(&decoded_len)),
     }
@@ -452,7 +460,7 @@ fn block_decoded_bounds(layout: Layout, stored: &[u8]) -> Option<(usize, usize)>
     let (mut min, mut max) = (0usize, 0usize);
     if let Some(keys) = layout.keys {
         (_, min, max) = keys.header(false).bounds()?;
-        rest = stored.get(keys.len..)?;
+        rest = stored.get(keys.len()..)?;
     }
     if layout.single {
         // One compressed block is smaller than its input.

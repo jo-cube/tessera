@@ -1145,8 +1145,8 @@ pub struct ReadWorkspace {
     /// The key a cursor's range ends at, and whether that key is included.
     end: Vec<u8>,
     end_bound: EndBound,
-    /// As [`LookupWorkspace::expects_absent`], for blocks of many keys.
-    expects_absent: bool,
+    /// Consecutive empty blocks in unfiltered runs; see [`ABSENT_STREAK`].
+    absent_streak: u8,
     blocks_loaded: u64,
     values_loaded: u64,
     decoded_bytes: u64,
@@ -1223,7 +1223,7 @@ impl ReadWorkspace {
     /// Returns a frame's block, decoding and verifying it if it is compressed.
     pub(super) fn load<'r>(&'r mut self, frame: &Frame<'r>) -> Result<&'r [u8], CorruptRun> {
         self.blocks_loaded += 1;
-        self.decode(frame, false)?;
+        self.decode(frame, false, false)?;
         Ok(loaded_bytes(&self.scratch, frame))
     }
 
@@ -1236,18 +1236,25 @@ impl ReadWorkspace {
         keys_only: bool,
     ) -> Result<BlockView<'r>, CorruptRun> {
         self.blocks_loaded += 1;
-        let decoded = self.decode(frame, keys_only)?;
+        let decoded = self.decode(frame, keys_only, false)?;
         open_decoded(frame, loaded_bytes(&self.scratch, frame), decoded)
     }
 
-    /// Decodes the whole of a block [`open`](Self::open) decoded the keys of.
+    /// Decodes the whole of a block [`open`](Self::open) decoded the keys of,
+    /// whose checksum has already been verified.
     fn load_values(&mut self, frame: &Frame<'_>) -> Result<(), CorruptRun> {
-        self.decode(frame, false).map(|_| ())
+        self.decode(frame, false, true).map(|_| ())
     }
 
-    /// Verifies and decodes a frame, returning the bytes decoded.
-    fn decode(&mut self, frame: &Frame<'_>, keys_only: bool) -> Result<usize, CorruptRun> {
-        if frame.codec != Codec::None {
+    /// Verifies (unless `verified`) and decodes a frame, returning the bytes
+    /// decoded.
+    fn decode(
+        &mut self,
+        frame: &Frame<'_>,
+        keys_only: bool,
+        verified: bool,
+    ) -> Result<usize, CorruptRun> {
+        if frame.codec != Codec::None && !verified {
             #[cfg(feature = "diagnostics")]
             {
                 self.crc_bytes += 8 + frame.stored.len() as u64;
@@ -1378,6 +1385,11 @@ impl fmt::Debug for ReadWorkspace {
 /// the next run it reads into the other, so two suffice however many runs
 /// there are. The context serves both buffers and every codec and
 /// dictionary, since each call names its dictionary.
+/// Consecutive misses in unfiltered runs before a reader starts decoding split
+/// blocks' keys alone. One or two stray misses in a hit-mostly workload keep
+/// whole-block reads instead of paying double decodes.
+const ABSENT_STREAK: u8 = 3;
+
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
@@ -1387,10 +1399,10 @@ pub(crate) struct LookupWorkspace {
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
     memo: [Option<Memo>; 2],
-    /// Whether the last key looked up in a run without a filter was absent.
-    /// The next one starts with its block's keys then, as it may be too. A
-    /// present key costs less in a block decoded whole at once.
-    expects_absent: bool,
+    /// Consecutive keys absent from unfiltered runs. Once this reaches
+    /// [`ABSENT_STREAK`], the next lookup starts with a split block's keys
+    /// alone; a present key resets it, as whole-block decode is cheaper then.
+    absent_streak: u8,
     decompressor: Decompressor,
     blocks_loaded: u64,
     values_loaded: u64,
@@ -1535,7 +1547,7 @@ impl LookupWorkspace {
             scratch,
             gathered,
             &mut self.memo[buffer],
-            self.expects_absent,
+            self.absent_streak >= ABSENT_STREAK,
             cache,
             &mut self.decompressor,
             &mut self.blocks_loaded,
@@ -1547,7 +1559,11 @@ impl LookupWorkspace {
             &mut self.crc_bytes,
         )?;
         if !view.filtered {
-            self.expects_absent = found.is_none();
+            if found.is_none() {
+                self.absent_streak = self.absent_streak.saturating_add(1);
+            } else {
+                self.absent_streak = 0;
+            }
         }
         Ok(found.map(|(seq, value)| (seq, Found { buffer, value })))
     }
@@ -2435,35 +2451,97 @@ impl<'a> RunView<'a> {
                 frame.stored.len(),
                 frame.codec != Codec::None,
             );
-            let mut keys_only =
-                workspace.expects_absent && !self.filtered && frame.layout.is_split();
-            let layout = workspace.open(&frame, keys_only)?.layout();
+            let keys_only = workspace.absent_streak >= ABSENT_STREAK
+                && !self.filtered
+                && frame.layout.is_split();
             let mut gathered = PlaneBuffer::default();
             let mut absent = true;
-            for &index in &indices[start..next] {
-                let key = keys[index].as_ref();
-                if self.slice.is_some_and(|r| key < r.min || key > r.max) {
-                    found(index, None);
-                    continue;
+            if !keys_only {
+                let view = workspace.open(&frame, false)?;
+                for &index in &indices[start..next] {
+                    let key = keys[index].as_ref();
+                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                        found(index, None);
+                        continue;
+                    }
+                    let version = view
+                        .get(key, &mut gathered)
+                        .map_err(|error| frame.block_error(error))?;
+                    absent &= version.is_none();
+                    found(index, version.map(|version| self.effective(version)));
                 }
-                let mut view = layout.view(loaded_bytes(&workspace.scratch, &frame));
-                if keys_only
-                    && view
-                        .locate(key)
-                        .map_err(|error| frame.block_error(error))?
-                        .is_some()
-                {
+            } else {
+                let layout = workspace.open(&frame, true)?.layout();
+                let bytes = loaded_bytes(&workspace.scratch, &frame);
+                let view = layout.view(bytes);
+                let probes = &indices[start..next];
+                let mut upgrade = None;
+                for (offset, &index) in probes.iter().enumerate() {
+                    let key = keys[index].as_ref();
+                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                        found(index, None);
+                        continue;
+                    }
+                    match view.locate(key).map_err(|error| frame.block_error(error))? {
+                        None => found(index, None),
+                        Some((seq, LocatedValue::Tombstone)) => {
+                            absent = false;
+                            found(
+                                index,
+                                Some(self.effective(Version {
+                                    seq,
+                                    value: Value::Tombstone,
+                                })),
+                            );
+                        }
+                        Some((seq, value)) => {
+                            absent = false;
+                            let located = match value {
+                                LocatedValue::Bytes(value) => {
+                                    let range =
+                                        subslice(bytes, value).expect("a value lies in its block");
+                                    Ok(range)
+                                }
+                                LocatedValue::Planed(at) => Err(at),
+                                LocatedValue::Tombstone => unreachable!(),
+                            };
+                            upgrade = Some((offset, index, seq, located));
+                            break;
+                        }
+                    }
+                }
+                if let Some((offset, index, seq, located)) = upgrade {
                     workspace.load_values(&frame)?;
-                    keys_only = false;
-                    view = layout.view(loaded_bytes(&workspace.scratch, &frame));
+                    let bytes = loaded_bytes(&workspace.scratch, &frame);
+                    let view = layout.view(bytes);
+                    let value = match located {
+                        Ok(range) => Value::Bytes(&bytes[range]),
+                        Err(at) => {
+                            let len = view.gather_plane(at, &mut gathered);
+                            Value::Bytes(gathered.as_slice(len))
+                        }
+                    };
+                    found(index, Some(self.effective(Version { seq, value })));
+                    for &index in &probes[offset + 1..] {
+                        let key = keys[index].as_ref();
+                        if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                            found(index, None);
+                            continue;
+                        }
+                        let version = view
+                            .get(key, &mut gathered)
+                            .map_err(|error| frame.block_error(error))?;
+                        found(index, version.map(|version| self.effective(version)));
+                    }
                 }
-                let version = view
-                    .get(key, &mut gathered)
-                    .map_err(|error| frame.block_error(error))?;
-                absent &= version.is_none();
-                found(index, version.map(|version| self.effective(version)));
             }
-            workspace.expects_absent = absent && !self.filtered;
+            if !self.filtered {
+                if absent {
+                    workspace.absent_streak = workspace.absent_streak.saturating_add(1);
+                } else {
+                    workspace.absent_streak = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -2615,6 +2693,20 @@ impl<'a> RunView<'a> {
             return Ok(None);
         };
         let seq = self.seq_override.unwrap_or(seq);
+        if !keys_only {
+            let located = match value {
+                LocatedValue::Tombstone => Located::Tombstone,
+                LocatedValue::Bytes(value) => {
+                    let range = subslice(bytes, value).expect("a value lies in its block");
+                    Located::Decoded(range.start, range.end)
+                }
+                LocatedValue::Planed(index) => {
+                    let len = view.gather_plane(index, gathered);
+                    Located::Gathered(len as u8)
+                }
+            };
+            return Ok(Some((seq, located)));
+        }
         // Where the value lies does not depend on its bytes being there yet.
         let layout = view.layout();
         let located = match value {
@@ -2625,11 +2717,9 @@ impl<'a> RunView<'a> {
             }
             LocatedValue::Planed(index) => Err(index),
         };
-        if keys_only {
-            *memo = None;
-            load(scratch, false, held.is_none())?;
-            *memo = retained.then_some(whole);
-        }
+        *memo = None;
+        load(scratch, false, held.is_none())?;
+        *memo = retained.then_some(whole);
         let located = located.unwrap_or_else(|index| {
             let view = layout.view(&scratch.bytes()[..frame.decoded_len]);
             Located::Gathered(view.gather_plane(index, gathered) as u8)

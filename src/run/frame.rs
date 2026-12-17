@@ -43,10 +43,10 @@ pub(super) fn header(
     };
     let mut flags = ((decoded_len as u32) << LEN_SHIFT) | u32::from(bits);
     if let Some(keys) = layout.keys {
-        debug_assert!(decoded_len <= BLOCK_SIZE_MAX && keys.len <= KeysPart::MAX_LEN);
+        debug_assert!(decoded_len <= BLOCK_SIZE_MAX && keys.len() <= KeysPart::MAX_LEN);
         flags |= u32::from(SPLIT)
             | (u32::from(keys.compressed) << KEYS_COMPRESSED_SHIFT)
-            | ((keys.len as u32) << KEYS_LEN_SHIFT);
+            | (u32::from(keys.len) << KEYS_LEN_SHIFT);
     }
     header[..4].copy_from_slice(&flags.to_le_bytes());
     let checksum = checksum(&header[..CHECKSUMMED_LEN], stored);
@@ -89,7 +89,7 @@ impl<'a> Frame<'a> {
             decoded_len &= SPLIT_LEN_MASK;
             KeysPart {
                 compressed: (flags >> KEYS_COMPRESSED_SHIFT) & 1 != 0,
-                len: (flags >> KEYS_LEN_SHIFT) as usize,
+                len: (flags >> KEYS_LEN_SHIFT) as u16,
             }
         });
         let decoded_len = decoded_len as usize;
@@ -104,7 +104,7 @@ impl<'a> Frame<'a> {
         };
         let invalid = match codec {
             Codec::None => decoded_len != stored.len() || keys.is_some(),
-            Codec::Zstd => keys.is_some_and(|keys| keys.len == 0 || keys.len >= stored.len()),
+            Codec::Zstd => keys.is_some_and(|keys| keys.len() == 0 || keys.len() >= stored.len()),
         };
         if decoded_len > MAX_BLOCK_LEN || invalid {
             return Err(error(RunCorruption::InvalidFrame));
