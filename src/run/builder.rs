@@ -120,6 +120,10 @@ impl Default for RunBuilder<'_> {
     }
 }
 impl<'d> RunBuilder<'d> {
+    pub(super) fn batch_accounting(&mut self) {
+        self.storage.batch_accounting();
+    }
+
     pub fn new(encoding: impl Into<Encoding>) -> Self {
         Self::with_target_block_compressed(encoding, TARGET_BLOCK_COMPRESSED)
     }

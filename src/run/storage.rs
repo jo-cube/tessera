@@ -18,10 +18,27 @@ pub(super) struct Piece {
     pub range: Range<usize>,
 }
 
+/// Gather builders publish work in batches. Pool slack pays for the
+/// entire open chunk until its payload moves to the output charge.
+#[derive(Debug)]
+struct Batch {
+    pool: ChunkPool,
+    blocks: u64,
+    raw: usize,
+    stored: usize,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.pool
+            .compressed_many(self.blocks, self.raw, self.stored);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Packing {
     pool: ChunkPool,
     metadata: usize,
+    batch: Option<Batch>,
     allocations: Vec<Chunk>,
     active: Option<(usize, usize)>,
     frames: Vec<Piece>,
@@ -36,11 +53,21 @@ impl Packing {
             pool: pool.clone(),
             output: pool.ledger().charge(Account::BuildOutput, 0),
             metadata: 0,
+            batch: None,
             allocations: Vec::new(),
             active: None,
             frames: Vec::new(),
             frames_len: 0,
         }
+    }
+
+    pub fn batch_accounting(&mut self) {
+        self.batch = Some(Batch {
+            pool: self.pool.clone(),
+            blocks: 0,
+            raw: 0,
+            stored: 0,
+        });
     }
 
     fn append_parts(&mut self, parts: &[&[u8]]) {
@@ -56,6 +83,12 @@ impl Packing {
             let (at, used) = match self.active {
                 Some((at, used)) if used + total <= CHUNK_BYTES => (at, used),
                 _ => {
+                    if self.batch.is_some() {
+                        if let Some((at, used)) = self.active {
+                            self.allocations[at].set_used_in(&self.pool, used);
+                        }
+                        self.charge_output();
+                    }
                     let at = self.allocations.len();
                     self.allocations.push(self.pool.take());
                     (at, 0)
@@ -68,7 +101,9 @@ impl Packing {
                 dst[cursor..cursor + part.len()].copy_from_slice(part);
                 cursor += part.len();
             }
-            self.allocations[at].set_used_in(&self.pool, range.end);
+            if self.batch.is_none() {
+                self.allocations[at].set_used_in(&self.pool, range.end);
+            }
             self.active = Some((at, range.end));
             (at, range)
         };
@@ -86,14 +121,20 @@ impl Packing {
             });
         }
         *len += total;
-        self.charge_output();
+        if self.batch.is_none() {
+            self.charge_output();
+        } else if total > CHUNK_BYTES {
+            self.output.resize(self.output.bytes() + total);
+        }
     }
 
     /// Metadata already allocated beside the frame payload. Scratch belongs
     /// to the build's separately admitted workspace.
     pub fn metadata(&mut self, bytes: usize) {
         self.metadata = bytes;
-        self.charge_output();
+        if self.batch.is_none() {
+            self.charge_output();
+        }
     }
 
     fn charge_output(&mut self) {
@@ -105,8 +146,16 @@ impl Packing {
         );
     }
 
-    pub fn compressed(&self, raw: usize, stored: usize, compressed: bool) {
-        self.pool.compressed(raw, stored, compressed);
+    pub fn compressed(&mut self, raw: usize, stored: usize, compressed: bool) {
+        if let Some(batch) = &mut self.batch {
+            batch.blocks += 1;
+            batch.stored += stored;
+            if compressed {
+                batch.raw += raw;
+            }
+        } else {
+            self.pool.compressed(raw, stored, compressed);
+        }
     }
     pub fn reused(&self, stored: usize) {
         self.pool.reused(stored);
@@ -124,6 +173,11 @@ impl Packing {
             && used < CHUNK_BYTES
         {
             self.allocations[at] = Chunk::exact(&self.allocations[at].bytes()[..used]);
+        }
+        if let Some((at, CHUNK_BYTES)) = self.active
+            && self.batch.is_some()
+        {
+            self.allocations[at].set_used_in(&self.pool, CHUNK_BYTES);
         }
         let data = Segmented {
             allocations: self.allocations.into_boxed_slice(),

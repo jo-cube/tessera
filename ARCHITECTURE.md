@@ -324,6 +324,21 @@ from sorted records with bounded raw buffering.
   sequence bounds and per-block settled record counts (all sequence 0, no
   tombstones).
 
+### Waiting runs
+
+The internal `run::waiting` jobs operate independently of the write path.
+A flush produces a prefix-compressed key stream with a filter and checksummed
+restart groups. Each nonempty value has a local source, frame and slot.
+Empty values and deletions need no page. Each source retains its dictionary.
+A key merge renumbers surviving sources and can copy compressed slices into
+a shared pool chunk. An incomplete group can stay in exact allocations.
+The charge follows the backing through its last reference, including snapshots.
+
+A gather groups references by source within a bounded tile, decodes values
+and streams them in key order to the ordinary run builder. Callers keep
+old roots for snapshots and supply the coverage decisions for deletion
+and sequence erasure. Waiting runs have no checkpoint representation.
+
 ## Reads and caches
 
 - **Run directory.** Immutable versions share B+ pages with the scheduling

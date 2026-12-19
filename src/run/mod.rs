@@ -113,6 +113,11 @@ mod output_budget;
 mod reader;
 mod settled;
 mod storage;
+#[expect(
+    dead_code,
+    reason = "waiting runs are built independently of the directory"
+)]
+pub(crate) mod waiting;
 
 #[cfg(test)]
 mod tests;

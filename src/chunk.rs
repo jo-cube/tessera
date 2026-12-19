@@ -232,17 +232,19 @@ impl ChunkPool {
             .fetch_add(stored as u64, Ordering::Relaxed);
     }
     pub(crate) fn compressed(&self, raw: usize, stored: usize, compressed: bool) {
-        self.0
-            .counters
+        self.compressed_many(1, if compressed { raw } else { 0 }, stored);
+    }
+
+    pub(crate) fn compressed_many(&self, blocks: u64, raw: usize, stored: usize) {
+        let counters = &self.0.counters;
+        counters
             .blocks_compressed
-            .fetch_add(1, Ordering::Relaxed);
-        self.0
-            .counters
+            .fetch_add(blocks, Ordering::Relaxed);
+        counters
             .bytes_compressed
             .fetch_add(stored as u64, Ordering::Relaxed);
-        if compressed {
-            self.0
-                .counters
+        if raw != 0 {
+            counters
                 .raw_bytes_compressed
                 .fetch_add(raw as u64, Ordering::Relaxed);
         }
