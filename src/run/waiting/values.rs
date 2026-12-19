@@ -340,6 +340,14 @@ impl Decoder {
             .as_ref()
             .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
     }
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.raw.capacity()
+            + self.decoder.context_bytes()
+            + self
+                .cache
+                .as_ref()
+                .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
+    }
     pub(super) fn reset(&mut self) {
         self.last = None;
     }

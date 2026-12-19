@@ -548,6 +548,9 @@ type StepHook = Arc<dyn Fn(CompactionStepTrace) + Send + Sync>;
 #[repr(align(128))]
 pub(super) struct ReaderCache {
     cached: Mutex<Option<(u64, Directories)>>,
+    pictures: Mutex<Option<read::Pictures>>,
+    /// Private admission stripe for catalog reads. Only close waits on it.
+    reading: Mutex<()>,
 }
 
 impl ReaderCache {
@@ -1142,6 +1145,8 @@ impl Core {
         slot.get_or_insert_with(|| {
             let cache = Arc::new(ReaderCache {
                 cached: Mutex::new(None),
+                pictures: Mutex::new(None),
+                reading: Mutex::new(()),
             });
             shared_writes::note(Scope::Global, 1);
             let mut caches = self
@@ -1159,22 +1164,18 @@ impl Core {
     /// called outside engine state locks.
     pub(super) fn evict_reader_caches(&self) {
         let current = self.dir_version();
-        let live: Vec<Arc<ReaderCache>> = {
-            let mut caches = self
-                .reader_caches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut live = Vec::with_capacity(caches.len());
-            caches.retain(|weak| match weak.upgrade() {
-                Some(cache) => {
-                    live.push(cache);
-                    true
+        for cache in self.live_readers() {
+            if self.waves.is_some() {
+                let mut slot = cache
+                    .pictures
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.as_ref().is_some_and(|p| p.version != current) {
+                    let retired = slot.take();
+                    drop(slot);
+                    drop(retired);
                 }
-                None => false,
-            });
-            live
-        };
-        for cache in live {
+            }
             let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
             if guard
                 .as_ref()
@@ -1183,6 +1184,22 @@ impl Core {
                 *guard = None;
             }
         }
+    }
+
+    fn live_readers(&self) -> Vec<Arc<ReaderCache>> {
+        let mut caches = self
+            .reader_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(caches.len());
+        caches.retain(|weak| match weak.upgrade() {
+            Some(cache) => {
+                live.push(cache);
+                true
+            }
+            None => false,
+        });
+        live
     }
 
     /// The current directories, taken out of `cache` for one read.
@@ -1485,17 +1502,34 @@ impl Core {
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
-    #[allow(clippy::too_many_arguments)]
     fn get<'w>(
         &self,
+        shared: &handle::Shared,
         partition: usize,
-        keyspace: u32,
-        live: &AtomicBool,
+        space: &Keyspace,
         key: &[u8],
-        cache_slot: &mut Option<Arc<ReaderCache>>,
-        logical: &'w mut LogicalWorkspace,
-        value: &'w mut Vec<u8>,
+        buffers: &'w mut read::Buffers,
     ) -> Result<Option<&'w [u8]>> {
+        let keyspace = space.id();
+        let live = space.live();
+        let read::Buffers {
+            logical,
+            value,
+            dir_cache: cache_slot,
+            point,
+            ..
+        } = buffers;
+        let _stripe;
+        let private;
+        let waves = if let Some(pool) = &self.waves {
+            let cache = self.reader_cache(cache_slot);
+            private = Some(cache.enter(shared)?);
+            Some((pool, cache))
+        } else {
+            private = None;
+            _stripe = shared.enter()?;
+            None
+        };
         let stored = KeyPrefix::new(keyspace);
         let stored = stored.key(key);
         let mut copy = |v: Version<'_>| match v.value {
@@ -1506,43 +1540,49 @@ impl Core {
             }
             Value::Tombstone => false,
         };
-        let in_memory = match self.read_partition_or(partition, || {
-            self.wide.try_get(partition, live, stored, &mut copy)
-        }) {
-            ControlFlow::Break(present) => Some(present),
-            ControlFlow::Continue(part) => {
-                if !live.load(Ordering::Acquire) {
-                    return Err(UpdateError::KeyspaceDropped.into());
+        if !waves.is_some_and(|(pool, _)| pool.covers_tables(self)) {
+            let in_memory = match self.read_partition_or(partition, || {
+                self.wide.try_get(partition, live, stored, &mut copy)
+            }) {
+                ControlFlow::Break(present) => Some(present),
+                ControlFlow::Continue(part) => {
+                    if !live.load(Ordering::Acquire) {
+                        return Err(UpdateError::KeyspaceDropped.into());
+                    }
+                    part.active.get_in(stored).map(&mut copy)
                 }
-                part.active.get_in(stored).map(&mut copy)
+            }
+            .or_else(|| {
+                self.cohorts.has_frozen().then(|| {
+                    self.cohorts
+                        .visible()
+                        .iter()
+                        .rev()
+                        .filter_map(|c| c.table(partition))
+                        .find_map(|t| t.get_in(stored))
+                        .map(&mut copy)
+                })?
+            });
+            if let Some(present) = in_memory {
+                return Ok(present.then_some(&value[..]));
             }
         }
-        .or_else(|| {
-            self.cohorts.has_frozen().then(|| {
-                self.cohorts
-                    .visible()
-                    .iter()
-                    .rev()
-                    .filter_map(|c| c.table(partition))
-                    .find_map(|t| t.get_in(stored))
-                    .map(&mut copy)
-            })?
-        });
-        if let Some(present) = in_memory {
-            return Ok(present.then_some(&value[..]));
-        }
-        if let Some(pool) = &self.waves {
-            let picture = pool.picture(keyspace);
+        if let Some((pool, cache)) = waves {
+            let pins = read::Pictures::take(self, pool, cache, keyspace);
             if !live.load(Ordering::Acquire) {
                 return Err(UpdateError::KeyspaceDropped.into());
             }
-            let Some(picture) = picture else {
-                return Ok(None);
+            let result = match pins.picture(keyspace) {
+                Some(picture) => point
+                    .get_or_insert_default()
+                    .get(picture, key)
+                    .map(|found| found.is_some_and(copy)),
+                None => Ok(false),
             };
-            let mut point = catalog::read::Point::default();
-            let found = point.get(&picture, key).map_err(ReadError::from)?;
-            return Ok(found.is_some_and(copy).then_some(&value[..]));
+            pins.put(self, cache);
+            return Ok(result.map_err(ReadError::from)?.then_some(&value[..]));
         }
+        drop(private);
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
         // lookup, not for decoding.

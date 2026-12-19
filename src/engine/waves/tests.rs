@@ -286,3 +286,63 @@ fn deleted_high_keys_prevent_an_ordered_extension() {
     assert_eq!(ks.get(b"z").unwrap(), None);
     e.close().unwrap();
 }
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn settled_reads_share_no_writes_after_warmup() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    a.put(b"k", b"value").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let mut reader = e.reader();
+    let mut probe = || {
+        assert_eq!(reader.get(&a, b"k").unwrap(), Some(&b"value"[..]));
+        assert!(reader.get(&b, b"k").unwrap().is_none());
+        assert!(reader.range(&a, ..).next().unwrap().is_some());
+        assert!(reader.prefix(&b, b"k").next().unwrap().is_none());
+    };
+    probe();
+    let before = shared_writes::this_thread();
+    for _ in 0..100 {
+        probe();
+    }
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
+}
+
+#[test]
+fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    a.put(b"k", b"one").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let old = Arc::downgrade(&e.core.waves.as_ref().unwrap().picture(a.id()).unwrap());
+    let mut idle = e.reader();
+    let mut reader = e.reader();
+    assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"one"[..]));
+    let mut scan = reader.range(&a, ..);
+    a.delete(b"k").unwrap();
+    assert!(idle.get(&a, b"k").unwrap().is_none());
+    e.flush().unwrap();
+    a.put(b"k", b"two").unwrap();
+    e.flush().unwrap();
+    assert_eq!(scan.next().unwrap().unwrap().1, b"one");
+    drop(scan);
+    assert_eq!(reader.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    crate::test_support::wait_until(|| old.upgrade().is_none());
+    assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    e.drop_keyspace("a").unwrap();
+    assert_eq!(
+        idle.get(&a, b"k").unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    assert_eq!(
+        reader.range(&a, ..).next().unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+}

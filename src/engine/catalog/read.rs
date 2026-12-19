@@ -22,6 +22,17 @@ pub(in crate::engine) struct Point {
 }
 
 impl Point {
+    pub(in crate::engine) fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + self.packed.retained_bytes() + self.waiting.retained_bytes()
+    }
+
+    pub(in crate::engine) fn trim(&mut self, limit: usize) {
+        self.packed.trim(limit);
+        if self.waiting.retained_bytes() > limit {
+            self.waiting = Values::default();
+        }
+    }
+
     pub(in crate::engine) fn get<'a>(
         &'a mut self,
         picture: &'a Picture,

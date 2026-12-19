@@ -552,6 +552,9 @@ impl Values {
     pub(crate) fn load(&mut self, pos: &Position<'_>) -> Result<Value<'_>, CorruptRun> {
         self.0.value(std::slice::from_ref(pos.0), 0, pos.1.meta)
     }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
+    }
     pub(crate) fn reset(&mut self) {
         self.0.reset();
     }

@@ -79,6 +79,7 @@ impl View {
             runs,
             key,
             logical,
+            &mut None,
             None,
         )
     }
@@ -91,6 +92,7 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        point: &mut Option<Box<catalog::read::Point>>,
         blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         self.get_in_tables(
@@ -99,10 +101,12 @@ impl View {
             runs,
             key,
             logical,
+            point,
             blocks,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_in_tables<'r>(
         &'r self,
         tables: &'r [Arc<FrozenMemtable>],
@@ -110,6 +114,7 @@ impl View {
         runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        point: &mut Option<Box<catalog::read::Point>>,
         blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
@@ -117,7 +122,7 @@ impl View {
         if in_memory.is_none()
             && let Some(picture) = self.picture(prefix)
         {
-            let mut point = catalog::read::Point::default();
+            let point = point.get_or_insert_default();
             let Some(Version {
                 seq,
                 value: Value::Bytes(bytes),
@@ -265,11 +270,65 @@ impl fmt::Debug for Snapshot {
     }
 }
 
+impl ReaderCache {
+    pub(super) fn enter(&self, shared: &handle::Shared) -> Result<MutexGuard<'_, ()>> {
+        let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_closed() {
+            return Err(Error::stopped());
+        }
+        Ok(guard)
+    }
+}
+
+/// Only spaces this reader has touched. Move the pins, never clone them,
+/// between the evictable slot and a read. A scan holds them until the
+/// reader's next call, just like a scan over a full view.
+pub(super) struct Pictures {
+    pub(super) version: u64,
+    spaces: BTreeMap<u32, Option<Arc<catalog::Picture>>>,
+}
+
+impl Pictures {
+    pub(super) fn take(core: &Core, pool: &waves::Pool, cache: &ReaderCache, id: u32) -> Self {
+        let pins = cache
+            .pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // Sample before pinning. A publication racing the miss can only
+        // make the version too old, in which case put discards the pins.
+        let version = core.dir_version();
+        let mut pins = pins
+            .filter(|p| p.version == version)
+            .unwrap_or_else(|| Self {
+                version,
+                spaces: BTreeMap::new(),
+            });
+        pins.spaces.entry(id).or_insert_with(|| pool.picture(id));
+        pins
+    }
+
+    pub(super) fn picture(&self, id: u32) -> Option<&catalog::Picture> {
+        self.spaces[&id].as_deref()
+    }
+
+    pub(super) fn put(self, core: &Core, cache: &ReaderCache) {
+        let mut slot = cache
+            .pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.version == core.dir_version() {
+            *slot = Some(self);
+        }
+    }
+}
+
 /// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
     pub(super) logical: LogicalWorkspace,
-    value: Vec<u8>,
+    pub(super) value: Vec<u8>,
+    pub(super) point: Option<Box<catalog::read::Point>>,
     pub(super) multi: multi::Workspace,
     /// Always empty outside a multi-get; keeps only the allocation.
     keys: Vec<&'static [u8]>,
@@ -280,7 +339,7 @@ pub(super) struct Buffers {
     lower: Vec<u8>,
     upper: Vec<u8>,
     /// Registered directory cache slot, cleared when its runs retire.
-    dir_cache: Option<Arc<ReaderCache>>,
+    pub(super) dir_cache: Option<Arc<ReaderCache>>,
 }
 
 /// Retained capacity above this is released when buffers return to the
@@ -290,6 +349,10 @@ const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 impl Buffers {
     fn retained_bytes(&self) -> usize {
         self.logical.retained_bytes()
+            + self
+                .point
+                .as_ref()
+                .map_or(0, |point| point.retained_bytes())
             + self.multi.retained_bytes()
             + self.value.capacity()
             + self.lower.capacity()
@@ -310,6 +373,9 @@ impl Buffers {
         }
         if self.results.capacity() * size_of::<Option<&'static [u8]>>() > RETAINED_BYTES {
             self.results = Vec::new();
+        }
+        if let Some(point) = &mut self.point {
+            point.trim(RETAINED_BYTES);
         }
         self.logical.trim(RETAINED_BYTES);
         self.multi.trim(RETAINED_BYTES);
@@ -569,6 +635,7 @@ pub struct Reader<'a> {
     pub(super) buffers: Buffers,
     /// The state the current latest-state scan reads.
     pinned: Option<View>,
+    pictures: Option<Pictures>,
     /// The pooled buffers' cumulative counters when this reader took them.
     #[cfg(any(test, feature = "diagnostics"))]
     initial: ReaderCounters,
@@ -586,6 +653,7 @@ impl<'a> Reader<'a> {
             pool,
             buffers: pool.take(),
             pinned: None,
+            pictures: None,
             #[cfg(any(test, feature = "diagnostics"))]
             initial: ReaderCounters::default(),
             _not_sync: PhantomData,
@@ -597,6 +665,15 @@ impl<'a> Reader<'a> {
             reader
         };
         reader
+    }
+
+    fn release_scan(&mut self) {
+        self.pinned = None;
+        if let Some(pins) = self.pictures.take()
+            && let Source::Latest(shared) = self.source
+        {
+            pins.put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
+        }
     }
 
     /// The value of `key` in `keyspace`, or `None` if it is absent or
@@ -612,13 +689,7 @@ impl<'a> Reader<'a> {
     /// # Panics
     /// A latest-state reader panics if the state lock is poisoned.
     pub fn get(&mut self, keyspace: &Keyspace, key: &[u8]) -> Result<Option<&[u8]>> {
-        self.pinned = None;
-        let Buffers {
-            logical,
-            value,
-            dir_cache,
-            ..
-        } = &mut self.buffers;
+        self.release_scan();
         match self.source {
             Source::Latest(shared) => {
                 // Keep Stopped precedence without a second check on valid reads.
@@ -626,18 +697,10 @@ impl<'a> Reader<'a> {
                     let _open = shared.enter()?;
                     return Err(error);
                 }
-                let (partition, _open) = shared.enter_key(key)?;
+                let partition = shared.core.partition_of(key);
                 shared
                     .core
-                    .get(
-                        partition,
-                        keyspace.id(),
-                        keyspace.live(),
-                        key,
-                        dir_cache,
-                        logical,
-                        value,
-                    )
+                    .get(shared, partition, keyspace, key, &mut self.buffers)
                     .map_err(|error| keyspace.named(error))
             }
             Source::Snapshot(snapshot) => {
@@ -650,7 +713,8 @@ impl<'a> Reader<'a> {
                             KeyPrefix::new(keyspace.id()),
                             runs,
                             key,
-                            logical,
+                            &mut self.buffers.logical,
+                            &mut self.buffers.point,
                             snapshot.blocks.as_deref(),
                         )?
                         .map(|found| found.value)),
@@ -678,7 +742,7 @@ impl<'a> Reader<'a> {
         keyspace: &Keyspace,
         keys: &[K],
     ) -> Result<MultiGet<'_>> {
-        self.pinned = None;
+        self.release_scan();
         let Buffers {
             multi,
             keys: spare_keys,
@@ -777,14 +841,16 @@ impl<'a> Reader<'a> {
     }
 
     fn scan(&mut self, keyspace: &Keyspace, bounds: Bounds<'_>) -> Scan<'_> {
+        self.release_scan();
         let Self {
             source,
             buffers,
             pinned,
+            pictures,
             ..
         } = self;
-        *pinned = None;
         let Buffers {
+            dir_cache,
             logical,
             scan_tables,
             lower,
@@ -798,6 +864,26 @@ impl<'a> Reader<'a> {
         let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
+            Source::Latest(shared)
+                if shared
+                    .core
+                    .waves
+                    .as_ref()
+                    .is_some_and(|p| p.covers_tables(&shared.core)) =>
+            {
+                let core = &shared.core;
+                let cache = core.reader_cache(dir_cache);
+                cache.enter(shared).and_then(|_open| {
+                    own(shared.id, keyspace)?;
+                    let id = keyspace.id();
+                    let pins = Pictures::take(core, core.waves.as_ref().unwrap(), cache, id);
+                    if !keyspace.live().load(Ordering::Acquire) {
+                        return Err(Error::keyspace_dropped(keyspace.name()));
+                    }
+                    let pins = pictures.insert(pins);
+                    Ok(Some((&[][..], &*EMPTY, pins.picture(id))))
+                })
+            }
             Source::Latest(shared) => shared.enter().and_then(|_open| {
                 own(shared.id, keyspace)?;
                 let view = match single_part {
@@ -928,7 +1014,7 @@ impl<'a> Reader<'a> {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        self.pinned = None;
+        self.release_scan();
         self.pool.give(std::mem::take(&mut self.buffers));
     }
 }
@@ -953,25 +1039,11 @@ pub(super) fn get_latest(
     keyspace: &Keyspace,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let (partition, _open) = shared.enter_key(key)?;
+    let partition = shared.core.partition_of(key);
     shared.pool.with_buffers(|buffers| {
-        let Buffers {
-            logical,
-            value,
-            dir_cache,
-            ..
-        } = buffers;
         shared
             .core
-            .get(
-                partition,
-                keyspace.id(),
-                keyspace.live(),
-                key,
-                dir_cache,
-                logical,
-                value,
-            )
+            .get(shared, partition, keyspace, key, buffers)
             .map(|found| found.map(<[u8]>::to_vec))
             .map_err(|error| keyspace.named(error))
     })

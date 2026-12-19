@@ -29,6 +29,7 @@ impl Core {
             work: Condvar::new(),
             done: Condvar::new(),
             failed: AtomicBool::new(false),
+            published: AtomicU64::new(0),
             #[cfg(test)]
             before: Mutex::new(None),
             state: Mutex::new(State {
@@ -57,6 +58,8 @@ pub(super) struct Pool {
     work: Condvar,
     done: Condvar,
     failed: AtomicBool,
+    /// Sequence through the last whole cohort installed in the catalogs.
+    published: AtomicU64,
 }
 
 struct State {
@@ -81,6 +84,7 @@ pub(super) struct Space {
 }
 
 struct Table {
+    through: u64,
     cohort: Arc<Cohort>,
     plan: Option<Arc<flush::Plan>>,
     slices: BTreeMap<u32, flush::Slice>,
@@ -162,6 +166,9 @@ impl Pool {
         s.tables.insert(
             job,
             Table {
+                // Freeze still owns all partition locks. Even a wide write
+                // reserves its sequences under those locks.
+                through: core.current_seq(),
                 cohort,
                 plan: None,
                 slices: BTreeMap::new(),
@@ -173,7 +180,15 @@ impl Pool {
         self.work.notify_all();
     }
 
+    /// Equality means the picture suffices at the second load. A racing
+    /// write either changes last_seq or can follow this read. A later
+    /// picture also represents a complete cut, at a subsequent freeze.
+    pub(super) fn covers_tables(&self, core: &Core) -> bool {
+        self.published.load(Ordering::Acquire) == core.current_seq()
+    }
+
     pub(super) fn pictures(&self) -> BTreeMap<u32, Arc<Picture>> {
+        shared_writes::note(Scope::Global, 1);
         self.state
             .lock()
             .unwrap()
@@ -184,6 +199,7 @@ impl Pool {
     }
 
     pub(super) fn picture(&self, id: u32) -> Option<Arc<Picture>> {
+        shared_writes::note(Scope::Global, 1);
         self.state
             .lock()
             .unwrap()
@@ -349,8 +365,10 @@ impl Pool {
             };
             let old = space.catalog.begin(prepared).map_err(catalog_error)?;
             s.planner.preparing(piece, false);
+            core.gates.dir_version.fetch_add(1, Ordering::Release);
             drop(s);
             self.work.notify_all();
+            core.evict_reader_caches();
             drop(old);
             s = self.state.lock().unwrap();
         }
@@ -369,7 +387,9 @@ impl Pool {
         let size = output.size;
         let replaced = output.replaced;
         let retired = if let Some(space) = s.spaces.get_mut(&id) {
-            Some(space.catalog.apply(output).map_err(catalog_error)?)
+            let replaced = space.catalog.apply(output).map_err(catalog_error)?;
+            core.gates.dir_version.fetch_add(1, Ordering::Release);
+            Some(replaced)
         } else {
             None
         };
@@ -381,6 +401,9 @@ impl Pool {
         }
         self.changed(&s);
         drop(s);
+        if retired.is_some() {
+            core.evict_reader_caches();
+        }
         drop(retired);
         Ok(())
     }
@@ -472,7 +495,11 @@ impl Pool {
             shared.flushed_bytes += report.run_bytes as u64;
             shared.flushes += 1;
             shared.flush_totals.add(report);
+            // Invalidate before removing the frozen table. Readers that
+            // miss it must already see the new picture generation.
+            core.gates.dir_version.fetch_add(1, Ordering::Release);
             let (visible, release) = claim.publish();
+            self.published.store(table.through, Ordering::Release);
             for t in visible.tables() {
                 t.retire();
                 shared.retire(Retired::Memtable(t.retained_credit()));
@@ -482,6 +509,9 @@ impl Pool {
         self.changed(&s);
         drop(s);
         drop(shared);
+        if !released.is_empty() {
+            core.evict_reader_caches();
+        }
         drop(retired);
         drop(discarded);
         drop(released);

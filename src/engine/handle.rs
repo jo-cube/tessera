@@ -705,6 +705,13 @@ impl Engine {
                 false
             }
         };
+        if self.core.waves.is_some() {
+            // Registration precedes checking closed under the reader's
+            // own gate. Registrations missed here therefore see closed.
+            for cache in self.core.live_readers() {
+                drop(cache.reading.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+        }
         let stopped = self.shared.stop_workers();
         drop(
             self.shared

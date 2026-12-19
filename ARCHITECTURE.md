@@ -370,7 +370,19 @@ changes, with one worker tracking the next keyspace silence deadline.
 A keyspace presses when its cohorts arrive less than a quarter second apart
 or a cohort is already queued. Otherwise it writes lightly. A second without
 a new cohort marks it still. An explicit settle also marks it still.
-Each view pins the catalogs and tables under shared metadata protection.
+Snapshots pin the catalogs and tables under shared metadata protection.
+For latest reads, each cohort carries the sequence reached under all partition
+locks at freeze. After publication, equality with the write counter means
+there are no newer tables to consult. Otherwise a point checks the tables
+first and a scan takes a view under the usual locks.
+
+Readers cache pictures of the keyspaces they touch. Publication advances the
+directory version before removing a cohort and evicts idle pins outside the
+scheduler lock. A reader moves its pins out during use and returns them only
+if the version still matches. A scan keeps its pins until the next reader
+call or drop. Catalog lookups and scans over published data take a private
+admission lock and check the closed flag. Close sets that flag before
+draining registered readers, so it also excludes readers registered later.
 A gather samples older stripe filters to estimate replaced bytes.
 A failed build returns its claim and parks the pool until an explicit settle.
 A panic stops progress and is reported at close. Oversized outputs split
