@@ -1,0 +1,1053 @@
+//! Which job a free worker does next, decided from sizes and counts alone.
+//!
+//! The planner holds no data, starts no threads and reads no clock. Its caller
+//! tells it what happened and asks for work, under one lock; a call costs
+//! nothing that grows with the store.
+//!
+//! # What it sees
+//!
+//! Writers fill *tables*. Within each keyspace data then ages through two
+//! forms, newest on top:
+//!
+//! ```text
+//! tables ─flush→ key runs, values waiting ─gather→ stripes ─fold→ fewer stripes
+//!                  └─merge─┘ (keys only)
+//! ```
+//!
+//! A *stripe* is one sorted sequence of whole records, in many files. All
+//! tables flushed since the last seal form the *wave*; sealing it hands every
+//! keyspace's part of it to a gather.
+//!
+//! # The rule
+//!
+//! A record is compressed by its flush, its gather and each fold, so a wave is
+//! as large as memory for waiting values allows and folds are wide and late.
+//! A free worker takes the first of these:
+//!
+//! 1. a merge of eight neighbouring key runs, which is cheap and keeps the
+//!    number of runs a reader meets low;
+//! 2. a piece of a gather, then of a needed fold, that writers *owe*: each
+//!    byte flushed owes slightly more than one byte of each while there is
+//!    any to do;
+//! 3. a slice of the oldest table;
+//! 4. gathers and needed folds ahead of what is owed, then folds that only
+//!    tidy up, with half of the workers at most while writers press.
+//!
+//! Paying as data arrives finishes a gather before the next wave is full and a
+//! needed fold before its stripes are too many, so writers slow down evenly.
+//! The ceilings in [`Limits`] hold if the estimate behind that fails: flushes
+//! pause at them, tables fill up and writers wait, and the work that lifts the
+//! ceiling is then the first on offer.
+//!
+//! How much of a keyspace may wait, and whether it is tidied, depends on its
+//! [`Writers`]. Tidying folds a stripe together with everything newer once the
+//! newer ones amount to half of it. Stripe sizes thus at least halve against
+//! all that came later, which bounds their number by the logarithm of the
+//! store's size and spares a large old stripe from small new ones.
+//!
+//! # What it relies on
+//!
+//! - Sizes are raw bytes as tables charge them, whatever the size of a record.
+//!   They may be estimates.
+//! - Tables become key runs in age order, whole.
+//! - A piece is the `index`-th of `of` key intervals of about equal size. The
+//!   caller chooses the cuts once per job and replaces the inputs by the output
+//!   interval by interval, at the inputs' age. A reader of a key meets either
+//!   the inputs or the output.
+//! - A claimed piece comes back exactly once, through [`Planner::flushed`],
+//!   [`Planner::finish`] or [`Planner::give_back`]. Delaying the retry of a
+//!   piece that failed is the caller's business.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+/// Names a table, a job, and the run or stripe either leaves behind.
+pub(super) type Id = u64;
+
+/// Names a keyspace. Never reused.
+pub(super) type SpaceId = u32;
+
+/// Neighbouring key runs merged into one.
+const MERGE_WIDTH: usize = 8;
+
+/// Times a key is merged before it is gathered.
+const MERGE_LEVELS: u8 = 2;
+
+/// Tables' worth of input in one piece of any other job: small enough that a
+/// worker is free again soon, large enough that a piece of a full wave reads
+/// several pages from each of its tables.
+const PIECE_TABLES: u64 = 4;
+
+/// Under light writing, this fraction of a keyspace's packed data may wait.
+const LIGHT_SHARE: u64 = 64;
+
+/// Each flushed byte owes a byte and this fraction of one to other work.
+const SURCHARGE: u64 = 16;
+
+/// Bytes owed to a fold that frees space for each one written. Until it ends,
+/// what is written may be as dead as what it removes.
+const RECLAIM_RATE: u64 = 3;
+
+/// A fold of some stripes rather than all takes this many neighbours.
+const FOLD_WIDTH: usize = 16;
+
+/// Ceilings, and the table size that everything is measured in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// Workers that ask for pieces.
+    pub(super) workers: usize,
+    /// Raw bytes of a full table.
+    pub(super) table: u64,
+    /// Tables that may await or undergo their flush before writers wait.
+    pub(super) tables: usize,
+    /// Pieces a full table is flushed in.
+    pub(super) slices: u64,
+    /// Tables in a full wave. Flushes pause while two waves wait.
+    pub(super) wave: usize,
+    /// Key runs in a keyspace's part of the open wave at which flushes pause.
+    pub(super) runs: usize,
+    /// Stripes a keyspace may have before some are folded while it is loaded.
+    pub(super) stripes: usize,
+}
+
+impl Limits {
+    pub(super) fn new(table: u64, workers: usize) -> Self {
+        Self {
+            workers,
+            table,
+            // Two keep writers going; the rest cover for a slow slice, which
+            // holds back the tables behind it.
+            tables: 4,
+            // Every worker finds a slice while the oldest table is finished.
+            slices: workers.max(16) as u64,
+            wave: 1024,
+            // A wave at rest has 30, and more are in merges the faster
+            // tables come.
+            runs: 48 + workers / 2,
+            stripes: 48,
+        }
+    }
+
+    /// Stripes outside an open fold at which flushes pause.
+    fn most_stripes(&self) -> usize {
+        self.stripes + FOLD_WIDTH
+    }
+
+    /// Bytes that may wait for a gather before flushes pause.
+    fn most_waiting(&self) -> u64 {
+        2 * self.wave as u64 * self.table
+    }
+}
+
+/// How hard a keyspace is being written, judged by the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Writers {
+    /// Writers could keep the workers busy: a full wave may wait, and folds
+    /// are left for later. Always so while a writer of the keyspace waits.
+    Pressing,
+    /// Writers leave most workers idle: a small share of the keyspace waits.
+    Light,
+    /// Nothing was written for a while and the table's tail is flushed or on
+    /// its way: nothing is left waiting.
+    #[default]
+    Still,
+}
+
+/// What keeps writers from handing over another table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    /// Its predecessors are being flushed.
+    Tables,
+    /// A keyspace has too many key runs.
+    Runs,
+    /// Too much waits for a gather.
+    Waiting,
+    /// A keyspace has too many stripes.
+    Stripes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Kind {
+    /// A table into one key run per keyspace.
+    Flush,
+    /// Key runs into one, values untouched.
+    Merge,
+    /// A sealed part into a stripe.
+    Gather,
+    /// Stripes into one.
+    Fold,
+}
+
+/// One worker's share of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Piece {
+    pub(super) kind: Kind,
+    pub(super) job: Id,
+    pub(super) index: u32,
+    pub(super) of: u32,
+}
+
+/// What a slice of a table held for one keyspace.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Flushed {
+    pub(super) space: SpaceId,
+    pub(super) size: u64,
+    /// Every key lies above all older keys of the keyspace, deleted ones
+    /// included, so whole records were written and they extend a stripe.
+    pub(super) above: bool,
+}
+
+/// A table that left its place above the key runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Published {
+    pub(super) table: Id,
+    /// Where its records lay above all older keys, the stripe they now belong
+    /// to: the newest, or a new one named after the table. Elsewhere they are
+    /// a key run named after the table.
+    pub(super) extended: Vec<(SpaceId, Id)>,
+}
+
+/// The pieces of a job and where each stands.
+#[derive(Debug)]
+struct Pieces {
+    of: u32,
+    /// Pieces from here on were never claimed.
+    next: u32,
+    /// Claimed and given back.
+    returned: Vec<u32>,
+    unfinished: u32,
+}
+
+impl Pieces {
+    fn new(size: u64, piece: u64) -> Self {
+        let of = size.div_ceil(piece.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
+        Self {
+            of,
+            next: 0,
+            returned: Vec::new(),
+            unfinished: of,
+        }
+    }
+
+    fn claim(&mut self) -> Option<u32> {
+        self.returned.pop().or_else(|| {
+            let index = self.next;
+            (index < self.of).then(|| {
+                self.next += 1;
+                index
+            })
+        })
+    }
+
+    fn claimable(&self) -> bool {
+        self.next < self.of || !self.returned.is_empty()
+    }
+
+    /// No worker has seen a piece yet.
+    fn untouched(&self) -> bool {
+        self.next == 0
+    }
+
+    /// Returns whether this was the last piece.
+    fn finish(&mut self) -> bool {
+        self.unfinished -= 1;
+        self.unfinished == 0
+    }
+}
+
+/// A merge, gather or fold. It owns its inputs until all pieces are finished.
+#[derive(Debug)]
+struct Job {
+    space: SpaceId,
+    kind: Kind,
+    inputs: Vec<Id>,
+    size: u64,
+    /// Nothing older lies below the inputs.
+    bottom: bool,
+    /// Bytes of it that writers owe for each they write.
+    rate: u64,
+    pieces: Pieces,
+    output: u64,
+    replaced: u64,
+}
+
+impl Job {
+    /// Input of the pieces not yet finished.
+    fn left(&self) -> u64 {
+        self.share(self.pieces.unfinished)
+    }
+
+    fn share(&self, pieces: u32) -> u64 {
+        (u128::from(self.size) * u128::from(pieces) / u128::from(self.pieces.of)) as u64
+    }
+}
+
+/// Jobs in the order they are worked on, and what writers owe them.
+#[derive(Debug, Default)]
+struct Lane {
+    queue: VecDeque<Id>,
+    /// Bytes of work due; negative once workers are ahead.
+    owed: i64,
+}
+
+impl Lane {
+    /// The first job with a piece to claim. Jobs leave the queue when they
+    /// have none, and come back if a piece does.
+    fn front(&mut self, jobs: &HashMap<Id, Job>) -> Option<Id> {
+        while let Some(&id) = self.queue.front() {
+            if jobs.get(&id).is_some_and(|job| job.pieces.claimable()) {
+                return Some(id);
+            }
+            self.queue.pop_front();
+        }
+        self.owed = 0;
+        None
+    }
+
+    fn claim(&mut self, jobs: &mut HashMap<Id, Job>) -> Option<Piece> {
+        let id = self.front(jobs)?;
+        let job = jobs.get_mut(&id)?;
+        let index = job.pieces.claim()?;
+        self.owed -= job.share(1) as i64;
+        Some(Piece {
+            kind: job.kind,
+            job: id,
+            index,
+            of: job.pieces.of,
+        })
+    }
+
+    fn claim_owed(&mut self, jobs: &mut HashMap<Id, Job>) -> Option<Piece> {
+        if self.owed <= 0 {
+            return None;
+        }
+        self.claim(jobs)
+    }
+
+    /// Charges writers for `size` flushed bytes. The surcharge lets a gather
+    /// end before the wave behind it is full.
+    fn charge(&mut self, size: u64, jobs: &HashMap<Id, Job>) {
+        if let Some(front) = self.front(jobs) {
+            self.owed += (jobs[&front].rate * (size + size / SURCHARGE)) as i64;
+        }
+    }
+}
+
+/// A table on its way to key runs.
+#[derive(Debug)]
+struct Table {
+    id: Id,
+    size: u64,
+    pieces: Pieces,
+    /// What its finished slices held, by keyspace.
+    held: BTreeMap<SpaceId, Flushed>,
+}
+
+#[derive(Debug)]
+struct Run {
+    id: Id,
+    /// Merges its keys went through.
+    level: u8,
+    size: u64,
+    /// The merge that has claimed it.
+    merge: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// Takes new key runs, or waits for merges of its runs to end.
+    #[default]
+    Collecting,
+    Gathering(Id),
+    /// Gathered, behind an older part that is not.
+    Gathered {
+        stripe: Stripe,
+        replaced: u64,
+    },
+}
+
+/// One keyspace's share of a wave, oldest key run first.
+#[derive(Debug, Default)]
+struct Part {
+    stage: Stage,
+    runs: Vec<Run>,
+    /// Tables it has data from.
+    tables: usize,
+    size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stripe {
+    id: Id,
+    size: u64,
+}
+
+/// The fold a keyspace has open. Its stripes keep their places until it ends.
+#[derive(Debug)]
+struct Fold {
+    job: Id,
+    stripes: Range<usize>,
+    reason: Reason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    /// Fewer stripes, whenever workers have nothing else to do.
+    Tidy,
+    /// There are too many stripes, so writers pay.
+    Stripes,
+    /// Half of what the stripes hold is dead, so writers pay, and more.
+    Space,
+}
+
+impl Reason {
+    fn rate(self) -> u64 {
+        match self {
+            Self::Tidy | Self::Stripes => 1,
+            Self::Space => RECLAIM_RATE,
+        }
+    }
+}
+
+/// Everything below the tables in one keyspace. A key's newest version is in
+/// the first place that has it: `open`, `sealed` from the back, then `stripes`
+/// from the back.
+#[derive(Debug, Default)]
+struct Space {
+    writers: Writers,
+    stripes: Vec<Stripe>,
+    sealed: VecDeque<Part>,
+    open: Part,
+    fold: Option<Fold>,
+    /// Bytes in stripes that newer stripes replace or delete.
+    dead: u64,
+    /// The ceiling it is at.
+    stop: Option<Stop>,
+}
+
+impl Space {
+    fn packed(&self) -> u64 {
+        self.stripes.iter().map(|stripe| stripe.size).sum()
+    }
+
+    /// Whether enough waits to gather it without a full wave.
+    fn worth_gathering(&self) -> bool {
+        match self.writers {
+            Writers::Pressing => false,
+            Writers::Light => {
+                self.open.tables >= MERGE_WIDTH && self.open.size >= self.packed() / LIGHT_SHARE
+            }
+            Writers::Still => self.open.tables > 0,
+        }
+    }
+
+    /// Why a fold cannot wait for idle workers, if it cannot.
+    fn needs_fold(&self, limits: &Limits) -> Option<Reason> {
+        if self.stripes.len() > 1 && self.dead >= self.packed() / 2 {
+            Some(Reason::Space)
+        } else if self.stripes.len() > limits.stripes {
+            Some(Reason::Stripes)
+        } else {
+            None
+        }
+    }
+
+    /// The stripes to fold next.
+    fn choose_fold(&self, limits: &Limits) -> Option<(Range<usize>, Reason)> {
+        let stripes = &self.stripes;
+        let count = stripes.len();
+        let need = self.needs_fold(limits);
+        if need == Some(Reason::Space) {
+            return Some((0..count, Reason::Space));
+        }
+        if self.writers != Writers::Pressing && self.sealed.is_empty() {
+            let mut newer = self.packed();
+            for (at, stripe) in stripes.iter().enumerate() {
+                newer -= stripe.size;
+                if at + 1 < count && newer >= stripe.size / 2 {
+                    return Some((at..count, Reason::Tidy));
+                }
+            }
+        }
+        let reason = need?;
+        let cost = |at: &usize| -> u64 {
+            let group = &stripes[*at..at + FOLD_WIDTH];
+            group.iter().map(|stripe| stripe.size).sum()
+        };
+        let at = (0..=count - FOLD_WIDTH).min_by_key(cost)?;
+        Some((at..at + FOLD_WIDTH, reason))
+    }
+
+    fn at_ceiling(&self, limits: &Limits) -> Option<Stop> {
+        let folding = self.fold.as_ref().map_or(0, |fold| fold.stripes.len());
+        if self.open.runs.len() >= limits.runs {
+            Some(Stop::Runs)
+        } else if self.stripes.len() - folding >= limits.most_stripes() {
+            Some(Stop::Stripes)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Planner {
+    limits: Limits,
+    last_id: Id,
+    /// Oldest first.
+    tables: VecDeque<Table>,
+    spaces: HashMap<SpaceId, Space>,
+    jobs: HashMap<Id, Job>,
+    merges: Lane,
+    gathers: Lane,
+    /// Folds writers pay for.
+    folds: Lane,
+    /// Folds that only tidy up.
+    tidy: Lane,
+    /// Keyspaces with data in the open wave, and the tables and bytes it took.
+    wave: BTreeSet<SpaceId>,
+    wave_tables: usize,
+    wave_size: u64,
+    /// Bytes in key runs and their values, of all keyspaces.
+    waiting: u64,
+    /// Pieces with a worker.
+    running: usize,
+    /// Keyspaces whose writers press.
+    pressing: usize,
+    /// Keyspaces at each ceiling.
+    many_runs: usize,
+    many_stripes: usize,
+}
+
+impl Planner {
+    pub(super) fn new(limits: Limits) -> Self {
+        let width = MERGE_WIDTH;
+        debug_assert!(
+            limits.runs > 2 * (width - 1) + limits.wave.div_ceil(width.pow(2)),
+            "runs at rest reach the ceiling"
+        );
+        debug_assert!(limits.stripes >= FOLD_WIDTH && limits.tables > 0);
+        Self {
+            limits,
+            last_id: 0,
+            tables: VecDeque::new(),
+            spaces: HashMap::new(),
+            jobs: HashMap::new(),
+            merges: Lane::default(),
+            gathers: Lane::default(),
+            folds: Lane::default(),
+            tidy: Lane::default(),
+            wave: BTreeSet::new(),
+            wave_tables: 0,
+            wave_size: 0,
+            waiting: 0,
+            running: 0,
+            pressing: 0,
+            many_runs: 0,
+            many_stripes: 0,
+        }
+    }
+
+    /// Adds a keyspace, with the sizes of the stripes it already has, oldest
+    /// first. Returns the stripes' names.
+    pub(super) fn add_space(&mut self, space: SpaceId, stripes: &[u64]) -> Vec<Id> {
+        let stripes: Vec<_> = stripes
+            .iter()
+            .map(|&size| Stripe {
+                id: self.new_id(),
+                size,
+            })
+            .collect();
+        let ids = stripes.iter().map(|stripe| stripe.id).collect();
+        self.spaces.insert(
+            space,
+            Space {
+                stripes,
+                ..Space::default()
+            },
+        );
+        self.review(space);
+        ids
+    }
+
+    /// Forgets a keyspace and its jobs. Their pieces finish into nothing.
+    pub(super) fn drop_space(&mut self, space: SpaceId) {
+        let Some(gone) = self.spaces.remove(&space) else {
+            return;
+        };
+        self.waiting -= gone.open.size;
+        for part in &gone.sealed {
+            self.waiting -= match part.stage {
+                Stage::Collecting => part.size,
+                Stage::Gathering(job) => self.jobs[&job].left(),
+                Stage::Gathered { .. } => 0,
+            };
+        }
+        self.jobs.retain(|_, job| job.space != space);
+        self.wave.remove(&space);
+        self.pressing -= usize::from(gone.writers == Writers::Pressing);
+        self.count_ceiling(gone.stop, None);
+    }
+
+    /// Tells how hard a keyspace is being written from now on.
+    pub(super) fn set_writers(&mut self, space: SpaceId, writers: Writers) {
+        if let Some(state) = self.spaces.get_mut(&space)
+            && state.writers != writers
+        {
+            self.pressing -= usize::from(state.writers == Writers::Pressing);
+            self.pressing += usize::from(writers == Writers::Pressing);
+            state.writers = writers;
+            self.review(space);
+        }
+    }
+
+    /// Why writers must wait with a full table, if they must.
+    pub(super) fn stop(&self) -> Option<Stop> {
+        if self.tables.len() < self.limits.tables {
+            return None;
+        }
+        self.flush_stop().or(Some(Stop::Tables))
+    }
+
+    /// Takes over a table. Only a tail may come while writers must wait.
+    pub(super) fn add_table(&mut self, size: u64) -> Id {
+        let id = self.new_id();
+        self.tables.push_back(Table {
+            id,
+            size,
+            pieces: Pieces::new(size, self.limits.table / self.limits.slices),
+            held: BTreeMap::new(),
+        });
+        id
+    }
+
+    /// The next piece of work, or nothing until something changes.
+    pub(super) fn claim(&mut self) -> Option<Piece> {
+        let jobs = &mut self.jobs;
+        let piece = self
+            .merges
+            .claim(jobs)
+            .or_else(|| self.gathers.claim_owed(jobs))
+            .or_else(|| self.folds.claim_owed(jobs))
+            .or_else(|| self.claim_slice())
+            .or_else(|| self.claim_unowed());
+        self.running += usize::from(piece.is_some());
+        piece
+    }
+
+    /// Work that is not due. While writers press it is left alone if half of
+    /// the workers are busy, so that the next table finds some free; a worker
+    /// beside a stopped writer takes it all the same.
+    fn claim_unowed(&mut self) -> Option<Piece> {
+        let busy = self.running >= self.limits.workers.div_ceil(2);
+        if busy && self.pressing > 0 && self.stop().is_none() {
+            return None;
+        }
+        let jobs = &mut self.jobs;
+        self.gathers
+            .claim(jobs)
+            .or_else(|| self.folds.claim(jobs))
+            .or_else(|| self.tidy.claim(jobs))
+    }
+
+    /// What a merge, gather or fold reads, oldest first, and whether nothing
+    /// older lies below, so that deletions end there.
+    pub(super) fn inputs(&self, job: Id) -> Option<(&[Id], bool)> {
+        let job = self.jobs.get(&job)?;
+        Some((&job.inputs, job.bottom))
+    }
+
+    /// A slice of a table is written. Returns the tables, oldest first, that
+    /// are now complete down to the oldest.
+    pub(super) fn flushed(&mut self, piece: Piece, held: &[Flushed]) -> Vec<Published> {
+        self.running -= 1;
+        let Some(table) = self.tables.iter_mut().find(|table| table.id == piece.job) else {
+            debug_assert!(false, "a table stays until its last slice is written");
+            return Vec::new();
+        };
+        for part in held {
+            let sum = table.held.entry(part.space).or_insert(Flushed {
+                size: 0,
+                above: true,
+                ..*part
+            });
+            sum.size += part.size;
+            sum.above &= part.above;
+        }
+        table.pieces.finish();
+        let mut published = Vec::new();
+        while self
+            .tables
+            .front()
+            .is_some_and(|table| table.pieces.unfinished == 0)
+        {
+            if let Some(table) = self.tables.pop_front() {
+                published.push(self.publish(table));
+            }
+        }
+        published
+    }
+
+    /// A piece of a merge, gather or fold is done and left `size` bytes, which
+    /// replace or delete `replaced` bytes of older stripes. Returns `false`,
+    /// and the output is to be thrown away, if the keyspace is gone.
+    pub(super) fn finish(&mut self, piece: Piece, size: u64, replaced: u64) -> bool {
+        self.running -= 1;
+        let Some(job) = self.jobs.get_mut(&piece.job) else {
+            return false;
+        };
+        let before = job.left();
+        job.output += size;
+        job.replaced += replaced;
+        let last = job.pieces.finish();
+        if job.kind == Kind::Gather {
+            self.waiting -= before - job.left();
+        }
+        if last && let Some(job) = self.jobs.remove(&piece.job) {
+            let space = job.space;
+            self.replace_inputs(piece.job, job);
+            self.review(space);
+        }
+        true
+    }
+
+    /// A piece failed or was cancelled. It will be offered again.
+    pub(super) fn give_back(&mut self, piece: Piece) {
+        self.running -= 1;
+        if let Some(table) = self.tables.iter_mut().find(|table| table.id == piece.job) {
+            table.pieces.returned.push(piece.index);
+            return;
+        }
+        let Some(job) = self.jobs.get_mut(&piece.job) else {
+            return;
+        };
+        job.pieces.returned.push(piece.index);
+        let lane = match job.kind {
+            Kind::Gather => &mut self.gathers,
+            Kind::Fold if self.spaces[&job.space].writers_pay_for(piece.job) => &mut self.folds,
+            Kind::Fold => &mut self.tidy,
+            Kind::Merge | Kind::Flush => &mut self.merges,
+        };
+        lane.owed += job.share(1) as i64;
+        if lane.queue.front() != Some(&piece.job) {
+            lane.queue.push_front(piece.job);
+        }
+    }
+
+    fn new_id(&mut self) -> Id {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// The ceiling that keeps a table from being flushed.
+    fn flush_stop(&self) -> Option<Stop> {
+        let tables: u64 = self.tables.iter().map(|table| table.size).sum();
+        if self.many_runs > 0 {
+            Some(Stop::Runs)
+        } else if self.many_stripes > 0 {
+            Some(Stop::Stripes)
+        } else if self.waiting > 0 && self.waiting + tables > self.limits.most_waiting() {
+            Some(Stop::Waiting)
+        } else {
+            None
+        }
+    }
+
+    fn claim_slice(&mut self) -> Option<Piece> {
+        let stop = self.flush_stop().is_some();
+        let table = self
+            .tables
+            .iter_mut()
+            .find(|table| table.pieces.claimable())?;
+        if stop && table.pieces.untouched() {
+            return None;
+        }
+        Some(Piece {
+            kind: Kind::Flush,
+            job: table.id,
+            index: table.pieces.claim()?,
+            of: table.pieces.of,
+        })
+    }
+
+    /// Adds a flushed table to the open wave, and seals the wave if full.
+    fn publish(&mut self, table: Table) -> Published {
+        let mut extended = Vec::new();
+        self.gathers.charge(table.size, &self.jobs);
+        self.folds.charge(table.size, &self.jobs);
+        for (id, held) in table.held {
+            let Some(space) = self.spaces.get_mut(&id) else {
+                continue;
+            };
+            if held.size == 0 {
+                continue;
+            }
+            if held.above {
+                extended.push((id, space.extend(table.id, held.size)));
+            } else {
+                space.open.runs.push(Run {
+                    id: table.id,
+                    level: 0,
+                    size: held.size,
+                    merge: None,
+                });
+                space.open.tables += 1;
+                space.open.size += held.size;
+                self.waiting += held.size;
+                self.wave.insert(id);
+            }
+            self.review(id);
+        }
+        self.wave_tables += 1;
+        self.wave_size += table.size;
+        if self.wave_tables >= self.limits.wave || self.wave_size >= self.limits.most_waiting() / 2
+        {
+            for id in std::mem::take(&mut self.wave) {
+                self.seal(id);
+                self.review(id);
+            }
+        }
+        if self.wave.is_empty() {
+            self.wave_tables = 0;
+            self.wave_size = 0;
+        }
+        Published {
+            table: table.id,
+            extended,
+        }
+    }
+
+    fn seal(&mut self, id: SpaceId) {
+        if let Some(space) = self.spaces.get_mut(&id) {
+            space.sealed.push_back(std::mem::take(&mut space.open));
+        }
+        self.wave.remove(&id);
+    }
+
+    /// Puts a finished job's output where its inputs were.
+    fn replace_inputs(&mut self, id: Id, job: Job) {
+        let Some(space) = self.spaces.get_mut(&job.space) else {
+            return;
+        };
+        let output = Stripe {
+            id,
+            size: job.output,
+        };
+        match job.kind {
+            Kind::Flush => {}
+            Kind::Merge => {
+                let mut parts = space.sealed.iter_mut().chain([&mut space.open]);
+                let Some((part, at)) = parts.find_map(|part| {
+                    let at = part.runs.iter().position(|run| run.merge == Some(id))?;
+                    Some((part, at))
+                }) else {
+                    return;
+                };
+                let merged = Run {
+                    id,
+                    level: part.runs[at].level + 1,
+                    size: job.output,
+                    merge: None,
+                };
+                part.runs.splice(at..at + job.inputs.len(), [merged]);
+                part.size = part.size - job.size + job.output;
+                self.waiting = self.waiting - job.size + job.output;
+            }
+            Kind::Gather => {
+                let gathering = Stage::Gathering(id);
+                let mut parts = space.sealed.iter_mut();
+                if let Some(part) = parts.find(|part| part.stage == gathering) {
+                    part.stage = Stage::Gathered {
+                        stripe: output,
+                        replaced: job.replaced,
+                    };
+                }
+                while let Some(&Part {
+                    stage: Stage::Gathered { stripe, replaced },
+                    ..
+                }) = space.sealed.front()
+                {
+                    space.sealed.pop_front();
+                    space.dead += replaced;
+                    space.stripes.extend((stripe.size > 0).then_some(stripe));
+                }
+            }
+            Kind::Fold => {
+                let Some(fold) = space.fold.take() else {
+                    return;
+                };
+                let left = (output.size > 0).then_some(output);
+                space.stripes.splice(fold.stripes, left);
+                space.dead = match space.stripes.len() {
+                    // Estimates of what was dead end with a fold of everything.
+                    0 | 1 => 0,
+                    _ => space.dead.saturating_sub(job.size - job.output),
+                };
+            }
+        }
+    }
+
+    /// Opens whatever a change to a keyspace calls for.
+    fn review(&mut self, id: SpaceId) {
+        let Some(space) = self.spaces.get(&id) else {
+            return;
+        };
+        if space.worth_gathering() {
+            self.seal(id);
+        }
+        self.open_merges(id);
+        self.open_gathers(id);
+        self.open_fold(id);
+        if let Some(space) = self.spaces.get_mut(&id) {
+            let now = space.at_ceiling(&self.limits);
+            let before = std::mem::replace(&mut space.stop, now);
+            self.count_ceiling(before, now);
+        }
+    }
+
+    fn count_ceiling(&mut self, before: Option<Stop>, now: Option<Stop>) {
+        self.many_runs -= usize::from(before == Some(Stop::Runs));
+        self.many_runs += usize::from(now == Some(Stop::Runs));
+        self.many_stripes -= usize::from(before == Some(Stop::Stripes));
+        self.many_stripes += usize::from(now == Some(Stop::Stripes));
+    }
+
+    fn open_job(
+        &mut self,
+        space: SpaceId,
+        kind: Kind,
+        inputs: Vec<Id>,
+        size: u64,
+        bottom: bool,
+        rate: u64,
+    ) {
+        let id = self.new_id();
+        let job = Job {
+            space,
+            kind,
+            inputs,
+            size,
+            bottom,
+            rate,
+            pieces: Pieces::new(size, PIECE_TABLES * self.limits.table),
+            output: 0,
+            replaced: 0,
+        };
+        self.jobs.insert(id, job);
+    }
+
+    /// Merges eight neighbours of the open part whose keys went through
+    /// equally many merges.
+    fn open_merges(&mut self, id: SpaceId) {
+        while let Some(space) = self.spaces.get_mut(&id) {
+            let alike = |run: &Run, next: &Run| {
+                run.level == next.level && run.merge.is_none() == next.merge.is_none()
+            };
+            let mut groups = space.open.runs.chunk_by_mut(alike);
+            let Some(runs) = groups.find(|group| {
+                let first = &group[0];
+                group.len() >= MERGE_WIDTH && first.merge.is_none() && first.level < MERGE_LEVELS
+            }) else {
+                return;
+            };
+            let runs = &mut runs[..MERGE_WIDTH];
+            let job = self.last_id + 1;
+            runs.iter_mut().for_each(|run| run.merge = Some(job));
+            let inputs = runs.iter().map(|run| run.id).collect();
+            let size = runs.iter().map(|run| run.size).sum();
+            self.open_job(id, Kind::Merge, inputs, size, false, 1);
+            self.merges.queue.push_back(job);
+        }
+    }
+
+    /// Gathers sealed parts whose last merges have ended.
+    fn open_gathers(&mut self, id: SpaceId) {
+        while let Some(space) = self.spaces.get_mut(&id) {
+            let bottom = space.stripes.is_empty();
+            let mut parts = space.sealed.iter_mut().enumerate();
+            let Some((at, part)) = parts.find(|(_, part)| {
+                part.stage == Stage::Collecting && part.runs.iter().all(|run| run.merge.is_none())
+            }) else {
+                return;
+            };
+            let job = self.last_id + 1;
+            part.stage = Stage::Gathering(job);
+            let inputs = part.runs.iter().map(|run| run.id).collect();
+            let size = part.size;
+            self.open_job(id, Kind::Gather, inputs, size, bottom && at == 0, 1);
+            self.gathers.queue.push_back(job);
+        }
+    }
+
+    /// Opens the fold a keyspace needs now, in place of one not yet begun. One
+    /// that has begun keeps its stripes; writers pay for the rest of it once
+    /// one is needed.
+    fn open_fold(&mut self, id: SpaceId) {
+        let Some(space) = self.spaces.get_mut(&id) else {
+            return;
+        };
+        let need = space.needs_fold(&self.limits);
+        if let Some(fold) = &mut space.fold {
+            if !self.jobs[&fold.job].pieces.untouched() {
+                if fold.reason == Reason::Tidy
+                    && let Some(reason) = need
+                    && let Some(job) = self.jobs.get_mut(&fold.job)
+                {
+                    fold.reason = reason;
+                    job.rate = reason.rate();
+                    self.folds.queue.push_back(fold.job);
+                }
+                return;
+            }
+            self.jobs.remove(&fold.job);
+            space.fold = None;
+        }
+        let Some((stripes, reason)) = space.choose_fold(&self.limits) else {
+            return;
+        };
+        let inputs = &space.stripes[stripes.clone()];
+        let size = inputs.iter().map(|stripe| stripe.size).sum();
+        let inputs = inputs.iter().map(|stripe| stripe.id).collect();
+        let bottom = stripes.start == 0;
+        let job = self.last_id + 1;
+        space.fold = Some(Fold {
+            job,
+            stripes,
+            reason,
+        });
+        self.open_job(id, Kind::Fold, inputs, size, bottom, reason.rate());
+        let lane = if reason == Reason::Tidy {
+            &mut self.tidy
+        } else {
+            &mut self.folds
+        };
+        lane.queue.push_back(job);
+    }
+}
+
+impl Space {
+    fn writers_pay_for(&self, job: Id) -> bool {
+        let fold = self.fold.as_ref();
+        fold.is_some_and(|fold| fold.job == job && fold.reason != Reason::Tidy)
+    }
+
+    /// Appends records above every older key to the newest stripe, or begins
+    /// one if that is being folded.
+    fn extend(&mut self, id: Id, size: u64) -> Id {
+        let folding = self.fold.as_ref().map_or(0, |fold| fold.stripes.end);
+        let free = self.stripes.len() > folding;
+        match self.stripes.last_mut() {
+            Some(last) if free => {
+                last.size += size;
+                last.id
+            }
+            _ => {
+                self.stripes.push(Stripe { id, size });
+                id
+            }
+        }
+    }
+}

@@ -47,6 +47,11 @@ use batch::{each, wide};
 use pacing::Hold;
 mod pages;
 mod pieces;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the engine still plans with `levels`")
+)]
+mod planner;
 mod read;
 mod records;
 mod resources;
