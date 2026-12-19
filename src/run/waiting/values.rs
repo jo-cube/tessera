@@ -67,6 +67,10 @@ impl Source {
     pub(super) fn id(&self) -> usize {
         Arc::as_ptr(&self.pages) as usize
     }
+    /// The same pages in the same place.
+    pub(super) fn identity(&self) -> (usize, usize) {
+        (self.id(), Arc::as_ptr(&self.backing) as usize)
+    }
 
     fn encoded(&self, page: usize) -> Result<(usize, &[u8]), CorruptRun> {
         let invalid = || damaged(page);

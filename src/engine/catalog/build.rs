@@ -8,6 +8,13 @@ use crate::run::{
 };
 use std::ops::Bound;
 
+/// Files a key run has at least. A file is freed as a whole, so this bounds
+/// what a later job holds back behind its frontier to a share of each run.
+const FILES: u64 = 16;
+
+/// Except that a small run is not cut into files of fewer raw bytes.
+const SMALLEST_FILE: u64 = 64 << 10;
+
 struct Stripes<'a> {
     files: Vec<&'a File>,
     groups: Vec<Range<usize>>,
@@ -36,14 +43,10 @@ impl Work {
                 .map(|f| f.keys().clone())
                 .collect();
             if self.job.kind == Kind::Merge {
-                let keys = waiting::merge(pool, &inputs, span, |_| true)?;
-                let size = keys.weight;
-                let files = if size == 0 {
-                    vec![]
-                } else {
-                    vec![Data::Waiting(keys)]
-                };
-                (files, size)
+                let target = (self.job.size / FILES).max(SMALLEST_FILE);
+                let files = waiting::merge(pool, &inputs, span, target, |_| true)?;
+                let size = files.iter().map(|f| f.weight).sum();
+                (files.into_iter().map(Data::Waiting).collect(), size)
             } else {
                 let keep = |_: &[u8]| !self.job.bottom;
                 let (run, _) = waiting::gather::gather(pool, &inputs, span, None, keep, |_, s| s)?;

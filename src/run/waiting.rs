@@ -23,6 +23,8 @@ use crate::block::{BuildError, Record, Value, Version, cmp_internal};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
 use keys::{Cursor, Encoder};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::ops::Range;
 use std::sync::Arc;
 use values::{Decoder, Source};
@@ -129,6 +131,10 @@ impl Keys {
     pub(crate) fn range(&self) -> Option<(&[u8], &[u8])> {
         Some((self.head(self.index.first()?), &self.last))
     }
+    /// Raw bytes within a span, give or take a group at either end.
+    fn weight_in(&self, span: Span<'_>) -> u64 {
+        span.hi.map_or(self.weight, |hi| self.weight_below(hi)) - self.weight_below(span.lo)
+    }
 }
 
 /// The keys from `lo` up to but excluding `hi`. All of them by default.
@@ -138,19 +144,22 @@ pub(crate) struct Span<'a> {
     pub(crate) hi: Option<&'a [u8]>,
 }
 
-/// The output of a merge. Its sources are numbered on first use, and `used`
-/// holds the pages it refers to in each.
+/// One output file of a merge. Its sources are numbered on first use, once
+/// even if two inputs share one, and `used` holds the pages it refers to in
+/// each.
 struct Output {
     keys: Encoder,
     mapping: Vec<Vec<Option<u16>>>,
+    shared: HashMap<(usize, usize), u16>,
     sources: Vec<Source>,
     used: Vec<Range<usize>>,
 }
 impl Output {
-    fn new(inputs: &[Stream]) -> Self {
+    fn new(inputs: &[Stream], rows: usize) -> Self {
         Self {
-            keys: Encoder::new(0, inputs.iter().map(|r| r.base).min().unwrap_or(0)),
+            keys: Encoder::new(rows, inputs.iter().map(|r| r.base).min().unwrap_or(0)),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
+            shared: HashMap::new(),
             sources: Vec::new(),
             used: Vec::new(),
         }
@@ -167,9 +176,17 @@ impl Output {
             let id = if let Some(id) = *dst {
                 id
             } else {
-                let id = u16::try_from(self.sources.len()).map_err(|_| BuildError::RunFull)?;
-                self.sources.push(inputs[input].sources[m.source()].clone());
-                self.used.push(m.page()..0);
+                let source = &inputs[input].sources[m.source()];
+                let next = self.sources.len();
+                let id = match self.shared.entry(source.identity()) {
+                    Occupied(known) => *known.get(),
+                    Vacant(free) => {
+                        let id = u16::try_from(next).map_err(|_| BuildError::RunFull)?;
+                        self.sources.push(source.clone());
+                        self.used.push(m.page()..0);
+                        *free.insert(id)
+                    }
+                };
                 *dst = Some(id);
                 id
             };
@@ -185,24 +202,45 @@ impl Output {
     }
 }
 
-/// A key-only merge of one span. Values are fetched only to check duplicate
-/// copies. The caller knows which unselected inputs may still contain a
-/// deleted key.
+/// A key-only merge of one span, in sorted files of about `target` raw
+/// bytes. A file is the unit in which keys and values are freed, so narrow
+/// files let a later job give memory back as it goes. Values are fetched
+/// only to check duplicate copies. The caller knows which unselected inputs
+/// may still contain a deleted key.
 pub(crate) fn merge(
     pool: &ChunkPool,
     inputs: &[Stream],
     span: Span<'_>,
+    target: u64,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
-) -> Result<Stream, Error> {
+) -> Result<Vec<Stream>, Error> {
+    let mut weight = 0;
+    let mut rows = 0.0;
+    for r in inputs {
+        let part = r.weight_in(span);
+        weight += part;
+        rows += r.n as f64 * (part as f64 / r.weight.max(1) as f64);
+    }
+    // Share the span out evenly instead of leaving a short last file.
+    let files = ((weight + target / 2) / target.max(1)).max(1);
+    let rows = rows as usize / files as usize + 1;
+    let limit = weight / files;
     let mut heads = Heads::new(inputs, span, false)?;
-    let mut out = Output::new(inputs);
+    let mut done = Vec::with_capacity(files as usize);
+    let mut out = Output::new(inputs, rows);
     while let Some((key, input, m)) = heads.next(u64::MAX)? {
         if m.len == DELETE && !keep_delete(key) {
             continue;
         }
+        if out.keys.weight >= limit && out.keys.weight > 0 && done.len() + 1 < files as usize {
+            done.push(std::mem::replace(&mut out, Output::new(inputs, rows)).finish(pool));
+        }
         out.add(inputs, input, key, m)?;
     }
-    Ok(out.finish(pool))
+    if out.keys.weight > 0 {
+        done.push(out.finish(pool));
+    }
+    Ok(done)
 }
 
 /// Borrowed key, input position and that input's local address.

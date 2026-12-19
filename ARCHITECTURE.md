@@ -332,7 +332,10 @@ restart groups. Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
 Merges and gathers read a span of keys out of whole files.
 
-A file is the unit in which keys and values are freed. A merge renumbers surviving sources. Flush slices keep allocations of their own until
+A key run is written in about 16 files or more, unless they would be very small.
+A file is the unit in which keys and values are freed, so a later job that
+works in key order holds back about a file's width of each run. A merge
+renumbers surviving sources. Flush slices keep allocations of their own until
 a merged file refers to enough of them to fill a pool chunk. It then copies
 the compressed pages it refers to, so a chunk spans no more keys than its file
 and neighbours share no slice afterwards. The charge follows the backing

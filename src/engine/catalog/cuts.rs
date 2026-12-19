@@ -120,17 +120,17 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
     Ok((found, at))
 }
 
-/// Cuts for `count` pieces of about equal weight.
+/// Cuts for `count` pieces of about equal weight, and the weight of all rows.
 ///
 /// With steps of `total / (count * (16 + rows))` every row is placed within
 /// half a step at each cut, so a piece differs from the mean by less than the
 /// mean, whatever the rows look like. Fences further apart than that will do
 /// while all rows together are off by at most half of the mean. A row with
 /// fewer fences yet is small, and is read.
-pub(super) fn choose(rows: &[Row], count: usize) -> Result<Vec<Vec<u8>>, waiting::Error> {
+pub(super) fn choose(rows: &[Row], count: usize) -> Result<(Vec<Vec<u8>>, u64), waiting::Error> {
     let total: u64 = rows.iter().flat_map(|r| r.files.iter()).map(weight).sum();
     if count == 1 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), total));
     }
     let step = (total / (count * (16 + rows.len())) as u64).max(1);
     let apart = (total / (2 * count * rows.len()) as u64).max(step);
@@ -188,5 +188,5 @@ pub(super) fn choose(rows: &[Row], count: usize) -> Result<Vec<Vec<u8>>, waiting
     if let Some((last, ..)) = samples.last() {
         cuts.resize(count - 1, last.clone());
     }
-    Ok(cuts)
+    Ok((cuts, total))
 }

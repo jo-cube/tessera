@@ -24,7 +24,7 @@ impl Keys {
 
 pub(super) struct Encoder {
     n: usize,
-    weight: u64,
+    pub(super) weight: u64,
     base: u64,
     prev: Vec<u8>,
     data: Vec<u8>,
@@ -258,6 +258,15 @@ impl Keys {
         let r = &self.index[i];
         (self.head(r), r.before)
     }
+    /// Raw bytes of the records below `key`, short by at most one group.
+    pub(super) fn weight_below(&self, key: &[u8]) -> u64 {
+        if &*self.last < key {
+            return self.weight;
+        }
+        let i = self.index.partition_point(|r| self.head(r) <= key);
+        self.index[i.saturating_sub(1)].before
+    }
+
     /// The last key below `key` with the number of rows up to it, and the
     /// first key from `key` on. Reads one group and at most opens the next.
     pub(crate) fn around(&self, key: &[u8]) -> Result<Around, CorruptRun> {

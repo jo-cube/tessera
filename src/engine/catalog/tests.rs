@@ -533,3 +533,4 @@ fn a_fold_releases_files_when_the_last_view_leaves() {
 }
 
 mod counts;
+mod start;

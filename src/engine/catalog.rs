@@ -323,7 +323,7 @@ impl Picture {
         {
             return Err(Error::Stale);
         }
-        let cuts = cuts::choose(inputs, piece.of as usize)?;
+        let (cuts, size) = cuts::choose(inputs, piece.of as usize)?;
         let bytes = size_of::<Job>()
             + size_of::<Active>()
             + size_of_val(ids)
@@ -339,6 +339,7 @@ impl Picture {
             // Being conservative also protects against an incorrect hint.
             bottom: bottom && at == 0 && piece.kind != Kind::Merge,
             cuts,
+            size,
             _charge: pool.ledger().charge(Account::Directory, bytes),
         });
         Ok(Prepared {
@@ -370,6 +371,8 @@ struct Job {
     ids: Box<[Id]>,
     bottom: bool,
     cuts: Vec<Vec<u8>>,
+    /// Raw bytes of all inputs.
+    size: u64,
     _charge: Charge,
 }
 
