@@ -31,7 +31,7 @@ mod tests;
 type Packed = Run<Vec<u8>>;
 
 #[derive(Clone)]
-enum Data {
+pub(super) enum Data {
     Waiting(Stream),
     Packed(Packed),
 }
@@ -158,14 +158,20 @@ impl Entry for File {
 pub(super) struct Batch(Pages<File>);
 
 impl Batch {
-    pub(super) fn report(&self) -> super::FlushReport {
+    pub(super) fn report(&self, space: SpaceId) -> (super::planner::Flushed, super::FlushReport) {
+        let mut size = 0;
+        let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
         let mut seen = std::collections::HashSet::new();
         for file in self.0.iter() {
             report.runs += 1;
             match &file.data {
-                Data::Waiting(keys) => report.run_bytes += keys.stored(&mut seen),
+                Data::Waiting(keys) => {
+                    size += keys.weight;
+                    report.run_bytes += keys.stored(&mut seen);
+                }
                 Data::Packed(run) => {
+                    size += run.logical_len() as u64;
                     report.run_bytes += run.stored_len();
                     report.held_bytes += run.held_bytes();
                     report.filter_build_bytes =
@@ -173,7 +179,7 @@ impl Batch {
                 }
             }
         }
-        report
+        (super::planner::Flushed { space, size, above }, report)
     }
 
     fn new(files: Vec<File>) -> Self {
@@ -182,15 +188,17 @@ impl Batch {
         let ledger = files[0]._charge.ledger().clone();
         Self(Pages::from_iter_in(files, Some(&ledger)))
     }
+    #[cfg(test)]
     pub(super) fn waiting(pool: &ChunkPool, files: Vec<Stream>) -> Self {
         assert!(files.iter().all(|f| f.n > 0));
         Self::from_data(pool, files.into_iter().map(Data::Waiting))
     }
+    #[cfg(test)]
     pub(super) fn packed(pool: &ChunkPool, files: Vec<Packed>) -> Self {
         assert!(files.iter().all(|f| f.key_range().is_some()));
         Self::from_data(pool, files.into_iter().map(Data::Packed))
     }
-    fn from_data(pool: &ChunkPool, files: impl Iterator<Item = Data>) -> Self {
+    pub(super) fn from_data(pool: &ChunkPool, files: impl Iterator<Item = Data>) -> Self {
         Self::new(files.map(|data| File::new(pool.ledger(), data)).collect())
     }
 }

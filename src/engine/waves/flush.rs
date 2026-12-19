@@ -101,15 +101,7 @@ impl Bounds {
     }
 }
 
-enum Files {
-    Keys(Vec<waiting::Stream>),
-    Packed(Vec<Run<Vec<u8>>>),
-}
-
-pub(super) struct Slice {
-    pub(super) held: Vec<Flushed>,
-    files: Vec<(u32, Files)>,
-}
+pub(super) type Slice = Vec<(u32, catalog::Data)>;
 
 impl Plan {
     pub(super) fn build(
@@ -118,10 +110,7 @@ impl Plan {
         cohort: &Cohort,
         index: usize,
     ) -> Result<Slice, waiting::Error> {
-        let mut slice = Slice {
-            held: vec![],
-            files: vec![],
-        };
+        let mut slice = Slice::new();
         if index > self.cuts.len() {
             return Ok(slice);
         }
@@ -193,12 +182,8 @@ impl Plan {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
-        let size = rows
-            .iter()
-            .map(|r| crate::run::input_len(r.key, r.value) as u64)
-            .sum();
         let dictionary = target.dictionary.as_ref();
-        let files = if target.above {
+        if target.above {
             let mut files = vec![];
             let mut builder = packed(core, dictionary);
             let mut bytes = 0;
@@ -213,48 +198,30 @@ impl Plan {
                 bytes += n;
             }
             files.push(builder.finish());
-            Files::Packed(files)
+            slice.extend(files.into_iter().map(|r| (id, catalog::Data::Packed(r))));
         } else {
             let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
-            Files::Keys(vec![encoder.flush(&core.chunks, rows.iter().copied())?])
-        };
-        slice.held.push(Flushed {
-            space: id,
-            size,
-            above: target.above,
-        });
-        slice.files.push((id, files));
+            let stream = encoder.flush(&core.chunks, rows.iter().copied())?;
+            slice.push((id, catalog::Data::Waiting(stream)));
+        }
         Ok(())
     }
 }
 
-pub(super) type Batches = BTreeMap<u32, catalog::Batch>;
+pub(super) type Batches = Vec<(u32, FlushReport, catalog::Batch)>;
 
-pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> Batches {
+/// Account from the sealed files, once per table and outside the pool lock.
+pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<Flushed>, Batches) {
     let mut spaces = BTreeMap::new();
-    for (id, files) in slices.into_values().flat_map(|s| s.files) {
-        use std::collections::btree_map::Entry;
-        match spaces.entry(id) {
-            Entry::Vacant(e) => {
-                e.insert(files);
-            }
-            Entry::Occupied(mut e) => match (e.get_mut(), files) {
-                (Files::Packed(all), Files::Packed(part)) => all.extend(part),
-                (Files::Keys(all), Files::Keys(part)) => all.extend(part),
-                _ => unreachable!("one form per table and keyspace"),
-            },
-        }
+    for (id, file) in slices.into_values().flatten() {
+        spaces.entry(id).or_insert_with(Vec::new).push(file);
     }
     spaces
         .into_iter()
         .map(|(id, files)| {
-            (
-                id,
-                match files {
-                    Files::Keys(files) => catalog::Batch::waiting(pool, files),
-                    Files::Packed(files) => catalog::Batch::packed(pool, files),
-                },
-            )
+            let batch = catalog::Batch::from_data(pool, files.into_iter());
+            let (held, report) = batch.report(id);
+            (held, (id, report, batch))
         })
-        .collect()
+        .unzip()
 }

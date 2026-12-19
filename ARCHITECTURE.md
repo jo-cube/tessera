@@ -373,8 +373,9 @@ including deletions. Waiting runs have no checkpoint representation.
 ### Catalog
 
 The scheduler owns the planner and catalogs. It follows the partition and
-shared metadata locks and precedes the cohort queue. Flush publication
-installs all the pictures under these locks before removing the cohort.
+shared metadata locks and precedes the cohort queue. The last slice assembles
+the files and sums their raw sizes outside the scheduler lock. Complete
+cohorts publish in freeze order. Publication installs all the pictures under these locks before removing the cohort.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
 A keyspace presses when its cohorts arrive less than a quarter second apart

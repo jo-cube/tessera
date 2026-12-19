@@ -292,20 +292,18 @@ impl World {
         if piece.kind == Kind::Flush {
             let tables = &self.planner.tables;
             let table = tables.iter().find(|table| table.id == piece.job).unwrap();
-            let of = u64::from(piece.of);
-            let size = table.size / of;
-            let spaces = u64::from(self.spaces);
-            let first = u64::from(piece.index) * spaces / of;
-            let last = ((u64::from(piece.index) + 1) * spaces).div_ceil(of);
-            let held: Vec<_> = (first..last)
-                .map(|space| Flushed {
-                    space: space as u32,
-                    size: size / (last - first),
-                    above: self.keys == Keys::Ordered,
-                })
-                .collect();
-            self.totals.flushed += size as f64 / RECORD as f64;
-            clock(&mut self.finishes, || self.planner.flushed(piece, &held));
+            let size = table.size;
+            self.totals.flushed += size as f64 / f64::from(piece.of) / RECORD as f64;
+            if clock(&mut self.finishes, || self.planner.finish_slice(piece)) {
+                let held = (0..self.spaces)
+                    .map(|space| Flushed {
+                        space,
+                        size: size / u64::from(self.spaces),
+                        above: self.keys == Keys::Ordered,
+                    })
+                    .collect();
+                clock(&mut self.finishes, || self.planner.flushed(piece.job, held));
+            }
             return;
         }
         let job = &self.planner.jobs[&piece.job];

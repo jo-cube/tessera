@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::Rng;
+use std::collections::BTreeMap;
 
 type Key = u32;
 
@@ -236,13 +237,17 @@ impl Model {
     }
 
     fn finish_slice(&mut self, piece: Piece) {
-        let table = self.tables.iter().find(|table| table.id == piece.job);
-        let table = table.unwrap();
+        if !self.planner.finish_slice(piece) {
+            return;
+        }
+        let table = self
+            .tables
+            .iter()
+            .find(|table| table.id == piece.job)
+            .unwrap();
         let mut held = BTreeMap::new();
-        for (at, (&(space, _), _)) in table.records.iter().enumerate() {
-            if at % piece.of as usize == piece.index as usize {
-                *held.entry(space).or_insert(0) += 1;
-            }
+        for &(space, _) in table.records.keys() {
+            *held.entry(space).or_insert(0) += 1;
         }
         let held: Vec<_> = held
             .into_iter()
@@ -252,7 +257,7 @@ impl Model {
                 above: table.above.contains(&space),
             })
             .collect();
-        for published in self.planner.flushed(piece, &held) {
+        for published in self.planner.flushed(piece.job, held) {
             let table = self.tables.remove(0);
             assert_eq!(table.id, published.table, "tables leave in order");
             let mut parts: BTreeMap<SpaceId, Records> = BTreeMap::new();
@@ -514,12 +519,15 @@ fn flush(planner: &mut Planner, size: u64, above: bool) -> Published {
             planner.finish(piece, size, 0);
             continue;
         }
+        if !planner.finish_slice(piece) {
+            continue;
+        }
         let held = Flushed {
             space: 0,
-            size: size / u64::from(piece.of),
+            size,
             above,
         };
-        if let Some(published) = planner.flushed(piece, &[held]).pop() {
+        if let Some(published) = planner.flushed(piece.job, vec![held]).pop() {
             return published;
         }
     }
@@ -668,4 +676,24 @@ fn a_small_first_stripe_joins_the_next_large_fold() {
     p.set_writers(0, Writers::Still);
     assert_eq!(work(&mut p)[&Kind::Fold], 25 * table);
     assert_eq!(stripes(&p), [25 * table]);
+}
+
+#[test]
+fn an_assembled_table_waits_for_older_assembly_even_after_all_slices_finish() {
+    let mut planner = Planner::new(Limits::new(1600, 2));
+    let older = planner.add_table(100);
+    let newer = planner.add_table(100);
+    for expected in [older, newer] {
+        let piece = planner.claim().unwrap();
+        assert_eq!(piece.job, expected);
+        assert!(planner.finish_slice(piece));
+    }
+    assert!(planner.flushed(newer, vec![]).is_empty());
+    assert!(!planner.idle());
+    let published = planner.flushed(older, vec![]);
+    assert_eq!(
+        published.iter().map(|p| p.table).collect::<Vec<_>>(),
+        [older, newer]
+    );
+    assert!(planner.idle());
 }

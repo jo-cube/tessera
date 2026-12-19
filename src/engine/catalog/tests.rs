@@ -192,10 +192,6 @@ impl Model {
             .filter(|(i, _)| i * p.of as usize / table.data.len() == p.index as usize)
             .map(|(_, (k, v))| (*k, v.clone()))
             .collect();
-        let size = records(&data)
-            .iter()
-            .map(|(k, _, v)| input_len(k, *v) as u64)
-            .sum();
         if !data.is_empty() {
             let data = if table.ordered {
                 Data::Packed(packed(&self.pool, &data))
@@ -204,12 +200,19 @@ impl Model {
             };
             table.parts.insert(p.index, data);
         }
+        if !self.planner.finish_slice(p) {
+            return;
+        }
+        let size = records(&table.data)
+            .iter()
+            .map(|(k, _, v)| input_len(k, *v) as u64)
+            .sum();
         let held = Flushed {
             space: self.space,
             size,
             above: table.ordered,
         };
-        for published in self.planner.flushed(p, &[held]) {
+        for published in self.planner.flushed(p.job, vec![held]) {
             let table = self.tables.remove(&published.table).unwrap();
             let stripe = published.extended.first().map(|&(_, id)| id);
             let batch = Batch::from_data(&self.pool, table.parts.into_values());

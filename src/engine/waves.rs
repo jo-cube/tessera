@@ -88,7 +88,7 @@ struct Table {
     cohort: Arc<Cohort>,
     plan: Option<Arc<flush::Plan>>,
     slices: BTreeMap<u32, flush::Slice>,
-    batches: BTreeMap<u32, (FlushReport, catalog::Batch)>,
+    batches: flush::Batches,
     training: Vec<(u32, u64)>,
 }
 
@@ -172,7 +172,7 @@ impl Pool {
                 cohort,
                 plan: None,
                 slices: BTreeMap::new(),
-                batches: BTreeMap::new(),
+                batches: Vec::new(),
                 training,
             },
         );
@@ -433,37 +433,32 @@ impl Pool {
             self.work.notify_all();
             plan
         };
-        let mut slice = plan
+        let slice = plan
             .build(core, &cohort, piece.index as usize)
             .map_err(data_error)?;
         for (id, bytes) in training {
             core.train_values(&cohort, id, bytes)?;
         }
         drop(cohort);
-        let held = std::mem::take(&mut slice.held);
         let mut s = self.state.lock().unwrap();
+        let last = s.planner.finish_slice(piece);
         let table = s.tables.get_mut(&piece.job).unwrap();
         table.slices.insert(piece.index, slice);
-        if table.slices.len() != piece.of as usize {
-            let ready = s.planner.flushed(piece, &held);
+        if !last {
             // No cohort can publish yet. At most one additional worker
             // may now work ahead, and this worker asks again immediately.
-            debug_assert!(ready.is_empty());
             return Ok(());
         }
         let slices = std::mem::take(&mut table.slices);
         drop(s);
-        let batches = flush::assemble(&core.chunks, slices)
-            .into_iter()
-            .map(|(id, b)| (id, (b.report(), b)))
-            .collect();
+        let (held, batches) = flush::assemble(&core.chunks, slices);
         let mut shared = core.write_shared();
         let mut s = self.state.lock().unwrap();
         s.tables.get_mut(&piece.job).unwrap().batches = batches;
         let mut retired = vec![];
         let mut released = vec![];
         let mut discarded = vec![];
-        for published in s.planner.flushed(piece, &held) {
+        for published in s.planner.flushed(piece.job, held) {
             let table = s.tables.remove(&published.table).unwrap();
             let claim = core.cohorts.claim(u64::MAX, false).unwrap();
             assert_eq!(table.cohort.epoch, claim.cohort().epoch);
@@ -472,7 +467,7 @@ impl Pool {
                 records: table.cohort.tables().map(|t| t.len()).sum(),
                 ..Default::default()
             };
-            for (id, (part, batch)) in table.batches {
+            for (id, part, batch) in table.batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
                     discarded.push(batch);
                     continue;

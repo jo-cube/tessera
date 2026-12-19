@@ -54,11 +54,11 @@
 //!   caller chooses the cuts once per job and replaces the inputs by the output
 //!   interval by interval, at the inputs' age. A reader of a key meets either
 //!   the inputs or the output.
-//! - A claimed piece comes back exactly once, through [`Planner::flushed`],
+//! - A claimed piece comes back exactly once, through [`Planner::finish_slice`],
 //!   [`Planner::finish`] or [`Planner::give_back`]. Delaying the retry of a
 //!   piece that failed is the caller's business.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -192,7 +192,7 @@ pub(super) struct Piece {
     pub(super) of: u32,
 }
 
-/// What a slice of a table held for one keyspace.
+/// What a completed table holds for one keyspace.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Flushed {
     pub(super) space: SpaceId,
@@ -350,8 +350,8 @@ struct Table {
     id: Id,
     size: u64,
     pieces: Pieces,
-    /// What its finished slices held, by keyspace.
-    held: BTreeMap<SpaceId, Flushed>,
+    /// Present after assembly, in keyspace order.
+    held: Option<Vec<Flushed>>,
 }
 
 #[derive(Debug)]
@@ -639,7 +639,7 @@ impl Planner {
             id,
             size,
             pieces: Pieces::new(size, self.limits.table / self.limits.slices),
-            held: BTreeMap::new(),
+            held: None,
         });
         id
     }
@@ -727,29 +727,33 @@ impl Planner {
         Some((&job.inputs, job.bottom))
     }
 
-    /// A slice of a table is written. Returns the tables, oldest first, that
-    /// are now complete down to the oldest.
-    pub(super) fn flushed(&mut self, piece: Piece, held: &[Flushed]) -> Vec<Published> {
+    /// The last slice keeps its worker until it hands back the assembled
+    /// table. A younger table may finish assembly first.
+    pub(super) fn finish_slice(&mut self, piece: Piece) -> bool {
+        let last = self.table(piece.job).pieces.finish();
+        self.running -= usize::from(!last);
+        last
+    }
+
+    fn table(&mut self, id: Id) -> &mut Table {
+        self.tables
+            .iter_mut()
+            .find(|t| t.id == id)
+            .expect("claimed table")
+    }
+
+    /// Returns the assembled tables ready to publish, oldest first.
+    pub(super) fn flushed(&mut self, id: Id, held: Vec<Flushed>) -> Vec<Published> {
         self.running -= 1;
-        let Some(table) = self.tables.iter_mut().find(|table| table.id == piece.job) else {
-            debug_assert!(false, "a table stays until its last slice is written");
-            return Vec::new();
-        };
-        for part in held {
-            let sum = table.held.entry(part.space).or_insert(Flushed {
-                size: 0,
-                above: true,
-                ..*part
-            });
-            sum.size += part.size;
-            sum.above &= part.above;
-        }
-        table.pieces.finish();
+        let table = self.table(id);
+        debug_assert_eq!(table.pieces.unfinished, 0);
+        debug_assert!(table.held.is_none());
+        table.held = Some(held);
         let mut published = Vec::new();
         while self
             .tables
             .front()
-            .is_some_and(|table| table.pieces.unfinished == 0)
+            .is_some_and(|table| table.held.is_some())
         {
             if let Some(table) = self.tables.pop_front() {
                 published.push(self.publish(table));
@@ -845,7 +849,8 @@ impl Planner {
         let mut extended = Vec::new();
         self.gathers.charge(table.size, &self.jobs);
         self.folds.charge(table.size, &self.jobs);
-        for (id, held) in table.held {
+        for held in table.held.expect("assembled table") {
+            let id = held.space;
             let Some(space) = self.spaces.get_mut(&id) else {
                 continue;
             };
