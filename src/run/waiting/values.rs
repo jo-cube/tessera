@@ -14,6 +14,7 @@ const SLOTS: usize = 32;
 const DIRECTORY: usize = (SLOTS + 1) * 2;
 const TARGET: usize = 32 << 10;
 const MAX_PAGES: usize = 1 << 11;
+const SCAN_PAGES: usize = 64;
 
 struct Backing {
     data: Chunk,
@@ -227,14 +228,39 @@ impl<'d> Flush<'d> {
     }
 }
 
+struct DecodedPage {
+    id: (usize, u32),
+    raw: Vec<u8>,
+}
+#[derive(Default)]
+struct Cache {
+    pages: Vec<DecodedPage>,
+    next: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     decoder: Decompressor,
     raw: Vec<u8>,
     last: Option<(usize, u32)>,
+    cache: Option<Cache>,
     pub(super) loads: usize,
 }
 impl Decoder {
+    /// A scan retains at most 64 ordinary pages in addition to its scratch.
+    /// Oversized values use only the scratch and never enter the cache.
+    pub(super) fn scan() -> Self {
+        Self {
+            cache: Some(Cache::default()),
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.cache
+            .as_ref()
+            .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
+    }
     pub(super) fn reset(&mut self) {
         self.last = None;
     }
@@ -251,14 +277,54 @@ impl Decoder {
             return Ok(Value::Bytes(&[]));
         }
         let invalid = || damaged(m.addr as usize);
+        let raw = self.page(runs, input, m)?;
+        let v = if raw.len() > TARGET {
+            if m.slot() != 0 {
+                return Err(invalid());
+            }
+            &raw[DIRECTORY..]
+        } else {
+            let at = m.slot() * 2;
+            let [a, b, c, d] = *raw
+                .get(at..)
+                .and_then(|s| s.first_chunk())
+                .ok_or_else(invalid)?;
+            let lo = u16::from_le_bytes([a, b]) as usize;
+            let hi = u16::from_le_bytes([c, d]) as usize;
+            if lo < DIRECTORY {
+                return Err(invalid());
+            }
+            raw.get(lo..hi).ok_or_else(invalid)?
+        };
+        if v.len() != m.bytes() {
+            return Err(invalid());
+        }
+        Ok(Value::Bytes(v))
+    }
+    fn page(&mut self, runs: &[Stream], input: usize, m: Meta) -> Result<&[u8], CorruptRun> {
+        let invalid = || damaged(m.addr as usize);
         let id = (input, m.addr >> 5);
+        if let Some(slot) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.pages.iter().position(|p| p.id == id))
+        {
+            return Ok(&self.cache.as_ref().unwrap().pages[slot].raw);
+        }
         if self.last != Some(id) {
-            self.reset();
+            self.last = None;
             let f = runs[input]
                 .sources
                 .get(m.source())
                 .ok_or_else(invalid)?
                 .frame(m.page())?;
+            if self.cache.is_some() && f.decoded_len <= TARGET {
+                if self.raw.capacity() > TARGET {
+                    self.raw = Vec::new();
+                }
+                self.raw
+                    .reserve_exact(f.decoded_len.saturating_sub(self.raw.len()));
+            }
             self.raw.resize(f.decoded_len, 0);
             match f.codec {
                 Codec::None => self.raw.copy_from_slice(f.stored),
@@ -278,28 +344,26 @@ impl Decoder {
             self.loads += 1;
             self.last = Some(id);
         }
-        let v = if self.raw.len() > TARGET {
-            if m.slot() != 0 {
-                return Err(invalid());
-            }
-            &self.raw[DIRECTORY..]
-        } else {
-            let at = m.slot() * 2;
-            let [a, b, c, d] = *self
-                .raw
-                .get(at..)
-                .and_then(|s| s.first_chunk())
-                .ok_or_else(invalid)?;
-            let lo = u16::from_le_bytes([a, b]) as usize;
-            let hi = u16::from_le_bytes([c, d]) as usize;
-            if lo < DIRECTORY {
-                return Err(invalid());
-            }
-            self.raw.get(lo..hi).ok_or_else(invalid)?
-        };
-        if v.len() != m.bytes() {
-            return Err(invalid());
+        if let Some(cache) = &mut self.cache
+            && self.raw.len() <= TARGET
+        {
+            let slot = if cache.pages.len() < SCAN_PAGES {
+                cache.pages.push(DecodedPage {
+                    id,
+                    raw: Vec::new(),
+                });
+                cache.pages.len() - 1
+            } else {
+                let slot = cache.next;
+                cache.next = (slot + 1) % SCAN_PAGES;
+                slot
+            };
+            let page = &mut cache.pages[slot];
+            page.id = id;
+            std::mem::swap(&mut page.raw, &mut self.raw);
+            self.last = None;
+            return Ok(&page.raw);
         }
-        Ok(Value::Bytes(v))
+        Ok(&self.raw)
     }
 }

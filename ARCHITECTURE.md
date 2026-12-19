@@ -334,6 +334,11 @@ A key merge renumbers surviving sources and can copy compressed slices into
 a shared pool chunk. An incomplete group can stay in exact allocations.
 The charge follows the backing through its last reference, including snapshots.
 
+Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
+so interleaved sources can reuse pages. Oversized values use one separate
+scratch buffer; scans with more active pages remain correct under FIFO
+eviction. Point reads and gathers retain only their current decoded page.
+
 A gather groups references by source within a bounded tile, decodes values
 and streams them in key order to the ordinary run builder. Callers keep
 old roots for snapshots and supply the coverage decisions for deletion

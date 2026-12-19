@@ -209,3 +209,47 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     drop(streams);
     assert_eq!(pool.ledger().used(), 0);
 }
+
+#[test]
+fn interleaved_scans_bound_page_decoding_and_preserve_values() {
+    for codec in [Codec::None, Codec::Zstd] {
+        let pool = ChunkPool::new(0);
+        let mut flush = Flush::new(codec, None);
+        // Four rows share each source page, and key order alternates sources.
+        // The second fan-in exceeds the scan cache and exercises eviction.
+        for sources in [48u8, 80] {
+            let data = vec![31; 7000];
+            let streams: Vec<_> = (0..sources)
+                .map(|i| {
+                    let keys: Vec<_> = (0..4u8).map(|j| [j, i]).collect();
+                    flush
+                        .flush(
+                            &pool,
+                            0,
+                            keys.iter().map(|key| Record {
+                                key,
+                                seq: 1,
+                                value: Value::Bytes(&data),
+                            }),
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let merged = merge(&pool, &streams, |_| true).unwrap();
+            let inputs = [merged];
+            let mut scan = Scan::new(&inputs, &[], u64::MAX).unwrap();
+            for j in 0..4u8 {
+                for i in 0..sources {
+                    let record = scan.next().unwrap().unwrap();
+                    assert_eq!(record.key, [j, i]);
+                    assert_eq!(record.value, Value::Bytes(&data));
+                }
+            }
+            assert!(scan.next().unwrap().is_none());
+            assert!(scan.decoder.cached_bytes() <= 2 << 20);
+            if sources == 48 {
+                assert_eq!(scan.decoder.loads, usize::from(sources));
+            }
+        }
+    }
+}

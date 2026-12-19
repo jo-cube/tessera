@@ -240,7 +240,7 @@ impl<'a> Scan<'a> {
         Ok(Self {
             heads: Heads::new(runs, start, false)?,
             at,
-            decoder: Decoder::default(),
+            decoder: Decoder::scan(),
         })
     }
     pub(crate) fn next(&mut self) -> Result<Option<Record<'_>>, Error> {
