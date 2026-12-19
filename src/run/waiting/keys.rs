@@ -13,7 +13,8 @@ pub(super) struct Restart {
     start: u32,
     head: std::ops::Range<u32>,
     crc: u32,
-    weight: u64,
+    /// Raw bytes of the records before this group.
+    before: u64,
 }
 impl Keys {
     pub(super) fn head(&self, r: &Restart) -> &[u8] {
@@ -23,6 +24,7 @@ impl Keys {
 
 pub(super) struct Encoder {
     n: usize,
+    weight: u64,
     base: u64,
     prev: Vec<u8>,
     data: Vec<u8>,
@@ -34,6 +36,7 @@ impl Encoder {
     pub(super) fn new(n: usize, base: u64) -> Self {
         Self {
             n: 0,
+            weight: 0,
             base,
             prev: vec![],
             data: Vec::with_capacity(n.min(1 << 20) * 19),
@@ -59,7 +62,7 @@ impl Encoder {
                 start: self.data.len() as u32,
                 head: start..self.heads.len() as u32,
                 crc: 0,
-                weight: 0,
+                before: self.weight,
             });
             0
         } else {
@@ -97,8 +100,7 @@ impl Encoder {
         self.prev.clear();
         self.prev.extend_from_slice(key);
         self.hashes.add(key);
-        self.index.last_mut().unwrap().weight +=
-            (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
+        self.weight += (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
         self.n += 1;
         Ok(())
     }
@@ -114,6 +116,7 @@ impl Encoder {
             + filter.as_ref().map_or(0, |f| f.bytes());
         Arc::new(Keys {
             n: self.n,
+            weight: self.weight,
             base: self.base,
             data: self.data.into(),
             index: self.index.into(),
@@ -239,7 +242,12 @@ impl<'a> Cursor<'a> {
 }
 
 impl Keys {
-    pub(crate) fn weights(&self) -> impl Iterator<Item = (&[u8], u64)> {
-        self.index.iter().map(|r| (self.head(r), r.weight))
+    /// Keys at which the raw bytes of everything before are known.
+    pub(crate) fn fences(&self) -> usize {
+        self.index.len()
+    }
+    pub(crate) fn fence(&self, i: usize) -> (&[u8], u64) {
+        let r = &self.index[i];
+        (self.head(r), r.before)
     }
 }

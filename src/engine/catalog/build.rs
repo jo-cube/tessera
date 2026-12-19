@@ -41,7 +41,7 @@ impl Work {
                 .collect();
             if self.job.kind == Kind::Merge {
                 let keys = waiting::merge(pool, &inputs, |_| true)?;
-                let size = keys.weights().map(|(_, w)| w).sum();
+                let size = keys.weight;
                 (vec![File::Waiting(keys)], size)
             } else {
                 let (run, _) =

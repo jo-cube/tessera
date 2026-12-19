@@ -842,22 +842,21 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
-    /// Raw lengths at block fences of a complete packed file. The
-    /// catalog chooses cuts before dividing any file into views.
-    pub(crate) fn visit_raw_weights(
-        &self,
-        mut visit: impl FnMut(&[u8], u64),
-    ) -> Result<(), CorruptRun> {
+    /// Raw bytes of the physical run up to the end of `block`, placed by its
+    /// share of the stored bytes.
+    pub(crate) fn raw_through(&self, block: usize) -> u64 {
         let view = self.view();
-        let mut key = IndexKey::new();
-        let mut scratch = Vec::new();
-        for block in 0..view.block_count() {
-            view.append_index_key(block, &mut key)?;
-            scratch.clear();
-            key.extend_into(&mut scratch);
-            visit(&scratch, view.frame(block)?.decoded_len as u64);
-        }
-        Ok(())
+        let stored = view.frames.len();
+        let end = view
+            .table
+            .get(block + 1)
+            .map_or(stored, |entry| frame_offset(*entry));
+        (u128::from(self.raw_block_bytes()) * end as u128 / stored.max(1) as u128) as u64
+    }
+
+    /// The index key of `block`: no key in it is larger, every later one is.
+    pub(crate) fn separator(&self, block: usize) -> Result<Vec<u8>, CorruptRun> {
+        Ok(self.view().last_key(block)?.to_vec())
     }
 
     /// Stored block weights at index fence keys, clipped to this run's view.

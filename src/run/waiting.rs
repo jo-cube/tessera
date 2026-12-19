@@ -85,6 +85,8 @@ impl Meta {
 /// reference-counted source storage and prepared dictionaries.
 pub(crate) struct Keys {
     pub(crate) n: usize,
+    /// Raw bytes of all records.
+    pub(crate) weight: u64,
     base: u64,
     data: Box<[u8]>,
     index: Box<[keys::Restart]>,

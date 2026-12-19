@@ -353,6 +353,10 @@ hit including a deletion. A scan compares waiting and packed heap heads
 before requesting the winner's value. Snapshots keep their original picture.
 
 Job preparation cuts neighbouring rows once at weighted key boundaries.
+Both kinds of index know the raw bytes before each fence, exactly or by share
+of the stored bytes, so the samples grow with pieces times rows, not with
+data. Every piece stays below twice the mean unless single fences or records
+weigh more.
 A packed file crossing a cut lends bounded views. Waiting files split their
 keys and separate compressed pages so a shared boundary page lasts through
 its last use. Publication verifies the original roots, then replaces each
