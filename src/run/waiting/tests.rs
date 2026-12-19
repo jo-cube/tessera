@@ -269,7 +269,7 @@ fn a_page_survives_cuts_and_a_fast_neighbour() {
             }),
         )
         .unwrap();
-    let parts = partition(&pool, &quiet, &[b"m".to_vec(), b"m".to_vec()], true).unwrap();
+    let parts = partition(&pool, &quiet, &[b"m".to_vec(), b"m".to_vec()]).unwrap();
     assert_eq!(parts[1].0, 2);
     drop(quiet);
     let hot = flush

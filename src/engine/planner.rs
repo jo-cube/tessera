@@ -655,6 +655,12 @@ impl Planner {
             .or_else(|| self.tidy.claim(jobs))
     }
 
+    /// Routes a claimed merge, gather or fold to its catalog. A flush
+    /// spans keyspaces and a dropped keyspace no longer owns a job.
+    pub(super) fn job_space(&self, job: Id) -> Option<SpaceId> {
+        self.jobs.get(&job).map(|job| job.space)
+    }
+
     /// What a merge, gather or fold reads, oldest first, and whether nothing
     /// older lies below, so that deletions end there.
     pub(super) fn inputs(&self, job: Id) -> Option<(&[Id], bool)> {

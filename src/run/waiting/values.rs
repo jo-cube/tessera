@@ -55,10 +55,21 @@ impl Source {
         let b = Arc::get_mut(backing).unwrap();
         b.data.bytes_mut()[*start + frame::HEADER_LEN] ^= 1;
     }
+    #[cfg(test)]
+    pub(super) fn allocation(&self, page: usize) -> (std::sync::Weak<dyn Send + Sync>, usize) {
+        let b = match &self.storage {
+            Storage::Slice { backing, .. } => backing,
+            Storage::Part(part) => part.frames[page - part.first].as_ref().unwrap(),
+        };
+        (
+            Arc::downgrade(b) as std::sync::Weak<dyn Send + Sync>,
+            b.data.bytes().len(),
+        )
+    }
     fn bytes(&self) -> usize {
         self.pages.ends.last().copied().unwrap_or(0) as usize
     }
-    fn id(&self) -> usize {
+    pub(super) fn id(&self) -> usize {
         Arc::as_ptr(&self.pages) as usize
     }
 
@@ -126,17 +137,25 @@ impl Split {
             return Ok(());
         }
         if self.last.as_ref().is_none_or(|(n, _)| *n != page) {
-            let (_, bytes) = source.encoded(page)?;
-            self.last = Some((
-                page,
-                Arc::new(Backing {
-                    data: Chunk::exact(bytes),
-                    pooled: false,
-                    charge: pool
-                        .ledger()
-                        .charge(Account::Runs, size_of::<Backing>() + bytes.len()),
-                }),
-            ));
+            let frame = match &source.storage {
+                Storage::Part(part) => page
+                    .checked_sub(part.first)
+                    .and_then(|i| part.frames.get(i))
+                    .cloned()
+                    .flatten()
+                    .ok_or_else(|| damaged(page))?,
+                Storage::Slice { .. } => {
+                    let (_, bytes) = source.encoded(page)?;
+                    Arc::new(Backing {
+                        data: Chunk::exact(bytes),
+                        pooled: false,
+                        charge: pool
+                            .ledger()
+                            .charge(Account::Runs, size_of::<Backing>() + bytes.len()),
+                    })
+                }
+            };
+            self.last = Some((page, frame));
         }
         self.frames.resize(page - self.first, None);
         self.frames

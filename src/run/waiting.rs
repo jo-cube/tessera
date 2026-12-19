@@ -309,6 +309,18 @@ impl<'a> Position<'a> {
     pub(crate) fn weight(&self) -> u64 {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64
     }
+    #[cfg(test)]
+    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize) {
+        let m = self.1.meta;
+        self.0.sources[m.source()].allocation(m.page())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> Option<(usize, usize)> {
+        let m = self.1.meta;
+        (m.bytes() > 0).then(|| (self.0.sources[m.source()].id(), m.page()))
+    }
+
     pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {
         self.1.step()
     }
@@ -323,6 +335,9 @@ impl Values {
     pub(crate) fn load(&mut self, pos: &Position<'_>) -> Result<Value<'_>, CorruptRun> {
         self.0.value(std::slice::from_ref(pos.0), 0, pos.1.meta)
     }
+    pub(crate) fn reset(&mut self) {
+        self.0.reset();
+    }
     pub(crate) fn loads(&self) -> usize {
         self.0.loads
     }
@@ -336,14 +351,13 @@ impl Keys {
     }
 }
 
-/// Splits a crossing file in one key pass. A key merge keeps source
-/// references. A gather separates their compressed pages at this point
-/// so completing one interval can return their storage independently.
+/// Splits a crossing file in one key pass. Separate compressed pages
+/// at the first cut, including cuts between key-merge outputs. Later
+/// splits share the same page allocations without copying their bytes.
 pub(crate) fn partition(
     pool: &ChunkPool,
     file: &Stream,
     cuts: &[Vec<u8>],
-    gather: bool,
 ) -> Result<Vec<(usize, Stream)>, Error> {
     if cuts.is_empty() {
         return Ok(vec![(0, file.clone())]);
@@ -369,9 +383,7 @@ pub(crate) fn partition(
                     used.push(src);
                     used.len() - 1
                 });
-                if gather {
-                    split[src].include(pool, &file.sources[src], m.page())?;
-                }
+                split[src].include(pool, &file.sources[src], m.page())?;
                 m.addr = ((dest as u32) << 16) | (m.addr & 0xffff);
             }
             keys.push(&cursor.key, m)?;
@@ -384,14 +396,17 @@ pub(crate) fn partition(
             .into_iter()
             .map(|i| {
                 mapping[i] = None;
-                if gather {
-                    split[i].take(pool, &file.sources[i])
-                } else {
-                    file.sources[i].clone()
-                }
+                split[i].take(pool, &file.sources[i])
             })
             .collect();
         out.push((at, keys.finish(pool, sources)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+impl Keys {
+    pub(crate) fn damage_value(&mut self) {
+        self.sources[0].damage();
+    }
 }

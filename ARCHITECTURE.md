@@ -335,14 +335,30 @@ a shared pool chunk. An incomplete group can stay in exact allocations.
 The charge follows the backing through its last reference, including snapshots.
 
 Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
-so interleaved sources can reuse pages. Oversized values use one separate
-scratch buffer; scans with more active pages remain correct under FIFO
-eviction. Point reads and gathers retain only their current decoded page.
+one current page per source. A new source at capacity takes the oldest
+slot in rotation. Oversized values use a separate scratch buffer. Point reads and gathers retain only their current decoded page.
 
 A gather groups references by source within a bounded tile, decodes values
 and streams them in key order to the ordinary run builder. Callers keep
 old roots for snapshots and supply the coverage decisions for deletion
 and sequence erasure. Waiting runs have no checkpoint representation.
+
+### Catalog
+
+The internal catalog (`src/engine/catalog.rs`) and planner are independent
+of the public engine. Each keyspace has one immutable picture of rows below
+the tables. Each row is a sequence of disjoint files indexed by shared B+
+pages. A point lookup searches from newest to oldest, stopping at the first
+hit including a deletion. A scan compares waiting and packed heap heads
+before requesting the winner's value. Snapshots keep their original picture.
+
+Job preparation cuts neighbouring rows once at weighted key boundaries.
+A packed file crossing a cut lends bounded views. Waiting files split their
+keys and separate compressed pages so a shared boundary page lasts through
+its last use. Publication verifies the original roots, then replaces each
+interval independently at the inputs' age. Only a gather or fold covering
+the oldest data can discard deletions. Replaced pictures can be released
+outside publication.
 
 ## Reads and caches
 

@@ -842,6 +842,24 @@ impl<B: AsRef<[u8]>> Run<B> {
         })
     }
 
+    /// Raw lengths at block fences of a complete packed file. The
+    /// catalog chooses cuts before dividing any file into views.
+    pub(crate) fn visit_raw_weights(
+        &self,
+        mut visit: impl FnMut(&[u8], u64),
+    ) -> Result<(), CorruptRun> {
+        let view = self.view();
+        let mut key = IndexKey::new();
+        let mut scratch = Vec::new();
+        for block in 0..view.block_count() {
+            view.append_index_key(block, &mut key)?;
+            scratch.clear();
+            key.extend_into(&mut scratch);
+            visit(&scratch, view.frame(block)?.decoded_len as u64);
+        }
+        Ok(())
+    }
+
     /// Stored block weights at index fence keys, clipped to this run's view.
     pub(crate) fn block_weights(&self) -> impl Iterator<Item = (Vec<u8>, usize)> + '_ {
         let view = self.view();
@@ -1797,7 +1815,6 @@ impl<'a> RunCursor<'a> {
 
     /// Advances to the next record, or returns `None` at the end of the run or
     /// of the prefix. After `None`, it keeps returning `None` until a seek.
-    #[cfg(test)]
     pub fn next_record(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
         self.fill_head()?;
         self.load_value()?;

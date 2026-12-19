@@ -61,7 +61,13 @@ impl Entry for u64 {
 }
 
 #[cfg(test)]
+pub(super) fn page_count() -> usize {
+    CREATED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 thread_local! {
+    static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOUCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -102,6 +108,8 @@ impl<T: Entry> Clone for Page<T> {
             Body::Leaf(entries) => entries.len() + 3,
             Body::Branch(_) => 3,
         });
+        #[cfg(test)]
+        CREATED.with(|n| n.set(n.get() + 1));
         let mut page = Self {
             body: self.body.clone(),
             charge: self
@@ -127,6 +135,8 @@ impl<T: Entry> Page<T> {
             Body::Leaf(entries) => entries.last().unwrap().clone(),
             Body::Branch(children) => children.last().unwrap().last.clone(),
         };
+        #[cfg(test)]
+        CREATED.with(|n| n.set(n.get() + 1));
         let mut page = Self {
             body,
             charge: ledger.map(|l| l.charge(Account::Directory, 0)),
@@ -410,7 +420,6 @@ impl<T: Entry> Pages<T> {
     pub(super) fn heap_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.heap)
     }
-    #[cfg(test)]
     pub(super) fn same_root(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,

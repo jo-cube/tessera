@@ -21,6 +21,8 @@
 mod backings;
 mod batch;
 mod builders;
+#[cfg_attr(not(test), allow(dead_code))]
+mod catalog;
 mod checkpoint;
 mod cohorts;
 mod compaction;

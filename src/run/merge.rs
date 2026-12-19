@@ -430,7 +430,7 @@ impl<'a> MergeCursor<'a> {
 
     /// Returns the record the last step stopped on, decoding its value if
     /// only the keys of its block have been decoded.
-    pub(super) fn current(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
+    pub(crate) fn current(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
         let Some(&input) = self.heap.first() else {
             return Ok(None);
         };
@@ -440,7 +440,7 @@ impl<'a> MergeCursor<'a> {
 
     /// The user key and sequence number of that record and whether it is a
     /// tombstone, without its value.
-    pub(super) fn current_key(&self) -> Option<(&[u8], u64, bool)> {
+    pub(crate) fn current_key(&self) -> Option<(&[u8], u64, bool)> {
         let cursor = &self.cursors[*self.heap.first()?];
         let (key, seq) = cursor.head_key()?;
         Some((key, seq, cursor.head_is_tombstone()))
