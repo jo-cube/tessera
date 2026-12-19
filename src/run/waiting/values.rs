@@ -340,6 +340,15 @@ impl Decoder {
             .as_ref()
             .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
     }
+    /// Source addresses identify pages only within one pinned picture.
+    /// Keep the page buffers, but forget every address before reuse.
+    pub(super) fn begin_scan(&mut self) {
+        self.reset();
+        self.loads = 0;
+        let cache = self.cache.get_or_insert_with(Cache::default);
+        cache.slots.clear();
+        cache.next = 0;
+    }
     pub(super) fn retained_bytes(&self) -> usize {
         self.raw.capacity()
             + self.decoder.context_bytes()
@@ -436,6 +445,8 @@ impl Decoder {
         {
             let slot = if let Some(slot) = existing {
                 slot
+            } else if cache.slots.len() < cache.pages.len() {
+                cache.slots.len()
             } else if cache.pages.len() < SCAN_PAGES {
                 cache.pages.push(DecodedPage {
                     id,

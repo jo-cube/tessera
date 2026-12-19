@@ -105,6 +105,25 @@ fn consolidated(compression: Compression) -> (Engine, Keyspace) {
 fn warm_lookups_allocate_nothing_and_decode_at_most_one_block() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let (engine, ks) = consolidated(compression);
+        if std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let snapshot = engine.snapshot();
+            for mut reader in [engine.reader(), snapshot.reader()] {
+                let mut read = || {
+                    for i in 0..128 {
+                        let k = key(i * 137);
+                        assert!(reader.get(&ks, &k).unwrap().is_some());
+                        let mut scan = reader.range(&ks, &k[..]..);
+                        assert_eq!(scan.next().unwrap().unwrap().0, k);
+                    }
+                };
+                read();
+                engine.wait_for_compaction().unwrap();
+                let before = ALLOCATIONS.load(Ordering::Relaxed);
+                read();
+                assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
+            }
+            continue;
+        }
         assert_eq!(engine.engine_stats().max_overlap, 1);
         let lookups = |reader: &mut Reader<'_>, from: u32| {
             for j in from..from + 4_000 {

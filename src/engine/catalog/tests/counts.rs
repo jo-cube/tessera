@@ -100,7 +100,8 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
         assert!(p <= 1 && b + p as u64 <= 1 + point.false_positives as u64);
         let mut ws = MergeWorkspace::default();
         let mut touched = BTreeSet::new();
-        let mut scan = Scan::new(pic, &key, &mut ws).unwrap();
+        let mut spare = read::Scratch::default();
+        let mut scan = Scan::new(pic, &key, &mut ws, &mut spare).unwrap();
         for expected in k..k + 100 {
             assert!(scan.advance().unwrap());
             if let Some(id) = scan.page() {
@@ -111,6 +112,7 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
         assert_eq!(scan.pages(), touched.len());
         unique += touched.len();
         loads += scan.pages();
+        drop(scan);
         scans += ws.blocks_loaded();
     }
     println!(

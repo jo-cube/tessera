@@ -152,6 +152,13 @@ impl<'a> Cursor<'a> {
         }
     }
     pub(super) fn seek(run: &'a Keys, key: &[u8]) -> Result<Option<Self>, CorruptRun> {
+        Self::seek_with(run, key, &mut Vec::new())
+    }
+    pub(super) fn seek_with(
+        run: &'a Keys,
+        key: &[u8],
+        spare: &mut Vec<u8>,
+    ) -> Result<Option<Self>, CorruptRun> {
         if &*run.last < key {
             return Ok(None);
         }
@@ -162,11 +169,13 @@ impl<'a> Cursor<'a> {
             .partition_point(|r| run.head(r) < key)
             .saturating_sub(1);
         let mut c = Self::at(run, page * INTERVAL);
+        c.key = std::mem::take(spare);
         while c.step()? {
             if c.key.as_slice() >= key {
                 return Ok(Some(c));
             }
         }
+        *spare = c.key;
         Ok(None)
     }
     fn open(&mut self) -> Result<(), CorruptRun> {

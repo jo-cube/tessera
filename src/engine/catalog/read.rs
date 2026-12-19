@@ -13,6 +13,7 @@ use waiting::{Position, Values};
 pub(in crate::engine) struct Point {
     packed: LookupWorkspace,
     waiting: Values,
+    key: Vec<u8>,
     #[cfg(test)]
     pub(super) rows: usize,
     #[cfg(test)]
@@ -23,7 +24,10 @@ pub(in crate::engine) struct Point {
 
 impl Point {
     pub(in crate::engine) fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + self.packed.retained_bytes() + self.waiting.retained_bytes()
+        size_of::<Self>()
+            + self.key.capacity()
+            + self.packed.retained_bytes()
+            + self.waiting.retained_bytes()
     }
 
     pub(in crate::engine) fn trim(&mut self, limit: usize) {
@@ -58,14 +62,15 @@ impl Point {
                     if probe == Some(false) {
                         continue;
                     }
-                    if let Some(pos) = Position::seek(s, key)?
-                        && pos.head().0 == key
-                    {
-                        self.waiting.reset();
-                        return Ok(Some(Version {
-                            seq: pos.head().1,
-                            value: self.waiting.load(&pos)?,
-                        }));
+                    if let Some(mut pos) = Position::seek_with(s, key, file.end(), &mut self.key)? {
+                        self.key = pos.take_key();
+                        if self.key == key {
+                            self.waiting.reset();
+                            return Ok(Some(Version {
+                                seq: pos.head().1,
+                                value: self.waiting.load(&pos)?,
+                            }));
+                        }
                     }
                 }
                 Data::Packed(run) => {
@@ -136,33 +141,63 @@ impl PartialEq for Head<'_> {
 impl Eq for Head<'_> {}
 
 impl<'a> Head<'a> {
-    fn seek(row: &'a Row, file: usize, start: &[u8]) -> Result<Option<Self>, CorruptRun> {
+    fn seek(
+        spare: &mut Vec<u8>,
+        row: &'a Row,
+        file: usize,
+        start: &[u8],
+    ) -> Result<Option<Self>, CorruptRun> {
         let Some(held) = row.files.get(file) else {
             return Ok(None);
         };
         let start = start.max(held.bounds().0);
-        let pos = Position::seek_before(held.keys(), start, held.end())?;
+        let pos = Position::seek_with(held.keys(), start, held.end(), spare)?;
         Ok(pos.map(|pos| Self { row, file, pos }))
     }
 
-    fn step(&mut self) -> Result<bool, CorruptRun> {
+    fn step(&mut self, keys: &mut Vec<Vec<u8>>) -> Result<bool, CorruptRun> {
         if self.pos.advance()? {
             return Ok(true);
         }
-        if let Some(next) = Self::seek(self.row, self.file + 1, &[])? {
+        let mut spare = self.pos.take_key();
+        if let Some(next) = Self::seek(&mut spare, self.row, self.file + 1, &[])? {
             *self = next;
             Ok(true)
         } else {
+            keys.push(spare);
             Ok(false)
         }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::engine) struct Scratch {
+    packed: crate::run::Groups,
+    groups: Vec<Range<usize>>,
+    heads: Vec<Head<'static>>,
+    keys: Vec<Vec<u8>>,
+    values: Values,
+    previous: Vec<u8>,
+}
+
+impl Scratch {
+    pub(in crate::engine) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.packed.retained_bytes()
+            + self.groups.capacity() * size_of::<Range<usize>>()
+            + self.heads.capacity() * size_of::<Head<'static>>()
+            + self.keys.capacity() * size_of::<Vec<u8>>()
+            + self.keys.iter().map(Vec::capacity).sum::<usize>()
+            + self.values.retained_bytes()
+            + self.previous.capacity()
     }
 }
 
 pub(in crate::engine) struct Scan<'a> {
     packed: MergeCursor<'a>,
     waiting: BinaryHeap<Head<'a>>,
-    values: Values,
-    previous: Option<Vec<u8>>,
+    scratch: &'a mut Scratch,
+    started: bool,
     from_waiting: bool,
     failure: Option<CorruptRun>,
 }
@@ -172,37 +207,51 @@ impl<'a> Scan<'a> {
         picture: &'a Picture,
         start: &[u8],
         workspace: &'a mut MergeWorkspace,
+        scratch: &'a mut Scratch,
     ) -> Result<Self, CorruptRun> {
-        let mut groups = vec![];
-        let mut heads = vec![];
+        let groups = &mut scratch.groups;
+        groups.clear();
+        let mut heads: Vec<Head<'a>> = std::mem::take(&mut scratch.heads);
+        scratch.values.begin_scan();
         for row in &picture.rows {
             if row.files.is_empty() {
                 continue;
             }
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
-                heads.extend(Head::seek(row, at, start)?);
+                let mut spare = scratch.keys.pop().unwrap_or_default();
+                if let Some(head) = Head::seek(&mut spare, row, at, start)? {
+                    heads.push(head);
+                } else {
+                    scratch.keys.push(spare);
+                }
             } else {
                 groups.push(row.start..row.start + row.files.len());
             }
         }
-        let mut packed = MergeCursor::grouped(picture, groups, workspace);
+        let mut packed = MergeCursor::reuse(
+            picture,
+            groups.iter().cloned(),
+            workspace,
+            &mut scratch.packed,
+        );
         packed.seek_range(start, Bound::Unbounded, None)?;
         Ok(Self {
             packed,
             waiting: heads.into(),
-            values: Values::scan(),
-            previous: None,
+            scratch,
+            started: false,
             from_waiting: false,
             failure: None,
         })
     }
 
     fn step(&mut self) -> Result<bool, CorruptRun> {
-        if let Some(key) = &self.previous {
+        if self.started {
+            let key = &self.scratch.previous;
             while self.waiting.peek().is_some_and(|h| h.pos.head().0 == key) {
                 let mut top = self.waiting.peek_mut().unwrap();
-                if !top.step()? {
+                if !top.step(&mut self.scratch.keys)? {
                     std::collections::binary_heap::PeekMut::pop(top);
                 }
             }
@@ -226,7 +275,8 @@ impl<'a> Scan<'a> {
         let Some((key, ..)) = next else {
             return Ok(false);
         };
-        let prev = self.previous.get_or_insert_default();
+        self.started = true;
+        let prev = &mut self.scratch.previous;
         prev.clear();
         prev.extend_from_slice(key);
         Ok(true)
@@ -255,6 +305,7 @@ impl<'a> Scan<'a> {
             let pos = &self.waiting.peek().unwrap().pos;
             let (key, seq, _) = pos.head();
             let value = self
+                .scratch
                 .values
                 .load(pos)
                 .inspect_err(|&e| self.failure = Some(e))?;
@@ -276,6 +327,20 @@ impl<'a> Scan<'a> {
     }
     #[cfg(test)]
     pub(super) fn pages(&self) -> usize {
-        self.values.loads()
+        self.scratch.values.loads()
+    }
+}
+
+impl Drop for Scan<'_> {
+    fn drop(&mut self) {
+        self.packed.recycle(&mut self.scratch.packed);
+        let mut heads = std::mem::take(&mut self.waiting).into_vec();
+        for mut head in heads.drain(..) {
+            self.scratch.keys.push(head.pos.take_key());
+        }
+        self.scratch.heads = heads
+            .into_iter()
+            .map(|_| unreachable!("waiting heads were cleared"))
+            .collect();
     }
 }

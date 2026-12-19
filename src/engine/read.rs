@@ -220,6 +220,7 @@ impl Snapshot {
         let Visible::Live(runs) = self.view.visible(id) else {
             unreachable!("the keyspace is live in the view")
         };
+        let mut scratch = None;
         let mut scan = Scan::new(
             &self.view.tables,
             runs,
@@ -227,6 +228,7 @@ impl Snapshot {
             (limit, None),
             &mut logical,
             &mut spare,
+            &mut scratch,
         );
         let mut out = Vec::new();
         while let Some(record) = scan.next_record().unwrap() {
@@ -336,6 +338,7 @@ pub(super) struct Buffers {
     results: Vec<Option<&'static [u8]>>,
     /// Always empty outside a scan; keeps only the allocation.
     pub(super) scan_tables: Vec<TableCursor<'static>>,
+    scan_scratch: Option<Box<catalog::read::Scratch>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
     /// Registered directory cache slot, cleared when its runs retire.
@@ -349,6 +352,7 @@ const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 impl Buffers {
     fn retained_bytes(&self) -> usize {
         self.logical.retained_bytes()
+            + self.scan_scratch.as_ref().map_or(0, |s| s.retained_bytes())
             + self
                 .point
                 .as_ref()
@@ -376,6 +380,13 @@ impl Buffers {
         }
         if let Some(point) = &mut self.point {
             point.trim(RETAINED_BYTES);
+        }
+        if self
+            .scan_scratch
+            .as_ref()
+            .is_some_and(|s| s.retained_bytes() > RETAINED_BYTES)
+        {
+            self.scan_scratch = None;
         }
         self.logical.trim(RETAINED_BYTES);
         self.multi.trim(RETAINED_BYTES);
@@ -853,6 +864,7 @@ impl<'a> Reader<'a> {
             dir_cache,
             logical,
             scan_tables,
+            scan_scratch,
             lower,
             upper,
             ..
@@ -922,10 +934,27 @@ impl<'a> Reader<'a> {
                 (limit, prefix_probe.as_ref()),
                 logical,
                 scan_tables,
+                scan_scratch,
             ),
-            Ok(None) => Scan::new(&[], &EMPTY, None, (limit, None), logical, scan_tables),
+            Ok(None) => Scan::new(
+                &[],
+                &EMPTY,
+                None,
+                (limit, None),
+                logical,
+                scan_tables,
+                scan_scratch,
+            ),
             Err(error) => {
-                let mut scan = Scan::new(&[], &EMPTY, None, (limit, None), logical, scan_tables);
+                let mut scan = Scan::new(
+                    &[],
+                    &EMPTY,
+                    None,
+                    (limit, None),
+                    logical,
+                    scan_tables,
+                    scan_scratch,
+                );
                 scan.error = Some(error);
                 scan
             }
@@ -1360,7 +1389,7 @@ pub struct Scan<'r> {
 
 enum Lower<'a> {
     Runs(LogicalCursor<'a>),
-    Picture(Box<catalog::read::Scan<'a>>),
+    Picture(catalog::read::Scan<'a>),
     Empty,
 }
 
@@ -1411,11 +1440,17 @@ impl<'r> Scan<'r> {
         (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
+        scratch: &'r mut Option<Box<catalog::read::Scratch>>,
     ) -> Self {
         let mut error = None;
         let cursor = if let Some(pic) = picture {
-            match catalog::read::Scan::new(pic, limit.start, &mut logical.merge) {
-                Ok(scan) => Lower::Picture(Box::new(scan)),
+            match catalog::read::Scan::new(
+                pic,
+                limit.start,
+                &mut logical.merge,
+                scratch.get_or_insert_default(),
+            ) {
+                Ok(scan) => Lower::Picture(scan),
                 Err(e) => {
                     error = Some(ReadError::from(e).into());
                     Lower::Empty

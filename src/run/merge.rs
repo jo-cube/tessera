@@ -91,6 +91,17 @@ impl MergeWorkspace {
     }
 }
 
+/// Empty between scans. Like the reader's table cursors, these keep
+/// their allocation but never retain references into an old view.
+#[derive(Default)]
+pub(crate) struct Groups(Vec<GroupCursor<'static>>);
+
+impl Groups {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<GroupCursor<'static>>()
+    }
+}
+
 /// An ordered stream over several runs, which may overlap and may use
 /// different codecs and block sizes.
 ///
@@ -201,6 +212,19 @@ impl<'a> MergeCursor<'a> {
         I: IntoIterator<Item = Range<usize>>,
         I::IntoIter: ExactSizeIterator,
     {
+        Self::reuse(runs, groups, workspace, &mut Groups::default())
+    }
+
+    pub(crate) fn reuse<I>(
+        runs: &'a dyn RunList,
+        groups: I,
+        workspace: &'a mut MergeWorkspace,
+        spare: &mut Groups,
+    ) -> Self
+    where
+        I: IntoIterator<Item = Range<usize>>,
+        I::IntoIter: ExactSizeIterator,
+    {
         let groups = groups.into_iter();
         workspace.reads(groups.len());
         let MergeWorkspace {
@@ -208,11 +232,21 @@ impl<'a> MergeCursor<'a> {
             heap,
             pending,
         } = workspace;
-        let cursors = groups
-            .zip(workspaces.iter_mut())
-            .map(|(members, workspace)| GroupCursor::many(runs, members, workspace))
-            .collect();
+        let mut cursors: Vec<GroupCursor<'a>> = std::mem::take(&mut spare.0);
+        cursors.extend(
+            groups
+                .zip(workspaces.iter_mut())
+                .map(|(members, workspace)| GroupCursor::many(runs, members, workspace)),
+        );
         Self::from_cursors(cursors, heap, pending)
+    }
+
+    pub(crate) fn recycle(&mut self, spare: &mut Groups) {
+        self.cursors.clear();
+        spare.0 = std::mem::take(&mut self.cursors)
+            .into_iter()
+            .map(|_| unreachable!("group cursors were cleared"))
+            .collect();
     }
 
     fn from_cursors(

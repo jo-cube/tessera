@@ -60,7 +60,8 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     }
     assert!(point.get(pic, b"missing").unwrap().is_none());
     let mut workspace = MergeWorkspace::default();
-    let mut scan = Scan::new(pic, &start.to_be_bytes(), &mut workspace).unwrap();
+    let mut spare = read::Scratch::default();
+    let mut scan = Scan::new(pic, &start.to_be_bytes(), &mut workspace, &mut spare).unwrap();
     let mut want = model.range(start..).filter(|(_, (_, v))| v.is_some());
     let mut previous = None;
     while scan.advance().unwrap() {
@@ -425,7 +426,8 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
             let picture = Picture::new(pool.ledger(), 1, vec![row]);
             check(&picture, &left, 0);
             let mut scratch = MergeWorkspace::default();
-            let mut scan = Scan::new(&picture, &[], &mut scratch).unwrap();
+            let mut spare = read::Scratch::default();
+            let mut scan = Scan::new(&picture, &[], &mut scratch, &mut spare).unwrap();
             let mut seen = 0;
             while scan.advance().unwrap() {
                 seen += 1;
@@ -487,7 +489,8 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
             .is_err()
     );
     let mut scratch = MergeWorkspace::default();
-    let mut scan = Scan::new(&c.current, &[], &mut scratch).unwrap();
+    let mut spare = read::Scratch::default();
+    let mut scan = Scan::new(&c.current, &[], &mut scratch, &mut spare).unwrap();
     assert!(scan.advance().unwrap());
     assert!(scan.record().is_err());
     assert!(scan.advance().is_err());

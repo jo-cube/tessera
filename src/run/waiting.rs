@@ -513,12 +513,26 @@ impl<'a> Position<'a> {
         start: &[u8],
         end: usize,
     ) -> Result<Option<Self>, CorruptRun> {
-        Ok(Cursor::seek(file, start)?
-            .filter(|cursor| cursor.row <= end)
-            .map(|mut cursor| {
-                cursor.end = end;
-                Self(file, cursor)
-            }))
+        Self::seek_with(file, start, end, &mut Vec::new())
+    }
+    pub(crate) fn seek_with(
+        file: &'a Stream,
+        start: &[u8],
+        end: usize,
+        spare: &mut Vec<u8>,
+    ) -> Result<Option<Self>, CorruptRun> {
+        let Some(mut cursor) = Cursor::seek_with(file, start, spare)? else {
+            return Ok(None);
+        };
+        if cursor.row > end {
+            *spare = cursor.key;
+            return Ok(None);
+        }
+        cursor.end = end;
+        Ok(Some(Self(file, cursor)))
+    }
+    pub(crate) fn take_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.1.key)
     }
     pub(crate) fn head(&self) -> (&[u8], u64, bool) {
         (&self.1.key, self.1.meta.seq, self.1.meta.len == DELETE)
@@ -548,6 +562,9 @@ pub(crate) struct Values(Decoder);
 impl Values {
     pub(crate) fn scan() -> Self {
         Self(Decoder::scan())
+    }
+    pub(crate) fn begin_scan(&mut self) {
+        self.0.begin_scan();
     }
     pub(crate) fn load(&mut self, pos: &Position<'_>) -> Result<Value<'_>, CorruptRun> {
         self.0.value(std::slice::from_ref(pos.0), 0, pos.1.meta)
