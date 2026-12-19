@@ -178,20 +178,22 @@ impl Waiter {
         }
     }
 
-    fn wait(&self) -> Reply {
+    fn wait(&self, poll: bool) -> Reply {
         if self.ready_flag.load(Ordering::Acquire) {
             return self.take_reply();
         }
-        let start = Instant::now();
-        loop {
-            for _ in 0..FOLLOWER_POLL_SPINS {
-                if self.ready_flag.load(Ordering::Acquire) {
-                    return self.take_reply();
+        if poll {
+            let start = Instant::now();
+            loop {
+                for _ in 0..FOLLOWER_POLL_SPINS {
+                    if self.ready_flag.load(Ordering::Acquire) {
+                        return self.take_reply();
+                    }
+                    std::hint::spin_loop();
                 }
-                std::hint::spin_loop();
-            }
-            if start.elapsed() >= FOLLOWER_POLL_TIME {
-                break;
+                if start.elapsed() >= FOLLOWER_POLL_TIME {
+                    break;
+                }
             }
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -750,7 +752,7 @@ impl Core {
                             hook();
                         }
                     }
-                    match waiter.wait() {
+                    match waiter.wait(self.waves.is_none()) {
                         Reply::Done(result) => return result,
                         Reply::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                         Reply::Lead => match self.apply_group(p, op, can_group, true) {

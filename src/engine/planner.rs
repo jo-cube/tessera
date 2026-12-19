@@ -129,7 +129,7 @@ impl Limits {
             // A wave at rest has 30, and more are in merges the faster
             // tables come.
             runs: 48 + workers / 2,
-            stripes: 48,
+            stripes: 64,
         }
     }
 
@@ -221,6 +221,7 @@ struct Pieces {
     /// Claimed and given back.
     returned: Vec<u32>,
     unfinished: u32,
+    preparing: bool,
 }
 
 impl Pieces {
@@ -231,6 +232,7 @@ impl Pieces {
             next: 0,
             returned: Vec::new(),
             unfinished: of,
+            preparing: false,
         }
     }
 
@@ -310,7 +312,11 @@ impl Lane {
     }
 
     fn claim(&mut self, jobs: &mut HashMap<Id, Job>) -> Option<Piece> {
-        let id = self.front(jobs)?;
+        self.front(jobs)?;
+        let id = *self.queue.iter().find(|id| {
+            jobs.get(id)
+                .is_some_and(|job| !job.pieces.preparing && job.pieces.claimable())
+        })?;
         let job = jobs.get_mut(&id)?;
         let index = job.pieces.claim()?;
         self.owed -= job.share(1) as i64;
@@ -640,6 +646,20 @@ impl Planner {
         piece
     }
 
+    /// Hide siblings until the first worker has chosen their boundaries.
+    /// Flush boundaries also advance the high key for the following table.
+    pub(super) fn preparing(&mut self, piece: Piece, busy: bool) {
+        if let Some(job) = self.jobs.get_mut(&piece.job) {
+            job.pieces.preparing = busy;
+        } else if let Some(t) = self.tables.iter_mut().find(|t| t.id == piece.job) {
+            t.pieces.preparing = busy;
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.running == 0 && self.jobs.is_empty() && self.tables.is_empty()
+    }
+
     /// Work that is not due. While writers press it is left alone if half of
     /// the workers are busy, so that the next table finds some free; a worker
     /// beside a stopped writer takes it all the same.
@@ -770,7 +790,7 @@ impl Planner {
             .tables
             .iter_mut()
             .find(|table| table.pieces.claimable())?;
-        if stop && table.pieces.untouched() {
+        if table.pieces.preparing || (stop && table.pieces.untouched()) {
             return None;
         }
         Some(Piece {

@@ -240,6 +240,78 @@ impl Core {
             }
             base += blocks_in_run;
         }
+        self.adopt(&job, blocks, bytes)
+    }
+
+    /// Waiting pages contain values alone. Take chunks of that same input,
+    /// keeping the packed trainer's held-out test and adoption policy.
+    pub(super) fn train_values(
+        &self,
+        cohort: &cohorts::Cohort,
+        id: u32,
+        raw: u64,
+    ) -> Result<(), CompactionError> {
+        let (context, live) = {
+            let shared = self.read_shared();
+            let Some(space) = shared.keyspaces.get(&id) else {
+                return Ok(());
+            };
+            (space.dictionaries.clone(), space.live.clone())
+        };
+        let target =
+            (raw as usize / crate::run::DICTIONARY_MULTIPLE).clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+        let sample = (target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
+        let Some(charge) = self.resources.try_admit_build(
+            crate::ledger::BuildClass::Training,
+            2 * sample + TRAINER_WORKSPACE,
+        ) else {
+            return Ok(());
+        };
+        let job = Training {
+            context,
+            live,
+            runs: vec![],
+            target,
+            sample,
+            raw,
+            held: raw,
+            waited: raw,
+            _charge: charge,
+        };
+        let mut bytes = 0;
+        let mut blocks = vec![];
+        let prefix = KeyPrefix::new(id);
+        let mut block = Vec::new();
+        'tables: for table in cohort.tables() {
+            for r in table
+                .iter_from_in(prefix.key(&[]))
+                .take_while(|r| r.key.starts_with(prefix.as_bytes()))
+            {
+                if let Value::Bytes(value) = r.value {
+                    let n = value
+                        .len()
+                        .min(crate::run::SAMPLE_CHUNK)
+                        .min(sample - bytes);
+                    block.extend_from_slice(&value[..n]);
+                    bytes += n;
+                    if block.len() >= crate::run::SAMPLE_CHUNK {
+                        blocks.push(std::mem::take(&mut block));
+                    }
+                    if bytes == sample {
+                        break 'tables;
+                    }
+                }
+            }
+        }
+        self.adopt(&job, blocks, bytes)
+    }
+
+    fn adopt(
+        &self,
+        job: &Training,
+        blocks: Vec<Vec<u8>>,
+        bytes: usize,
+    ) -> Result<(), CompactionError> {
         let mut train = Vec::with_capacity(bytes);
         let mut sizes = Vec::new();
         let mut held = Vec::new();

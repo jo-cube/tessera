@@ -230,6 +230,9 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
+        if self.waves.is_some() {
+            return Err(UpdateError::BulkIngest);
+        }
         // Memory is admitted after the pacing wait, against usage at the
         // time the batch is built.
         let input = batch.records().fold(0usize, |sum, (_, key, value)| {

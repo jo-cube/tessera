@@ -1244,6 +1244,26 @@ impl FrozenMemtable {
         self.table.iter_from(start)
     }
 
+    /// Greatest stored key strictly below the exclusive end of a prefix.
+    pub(crate) fn before(&self, end: &[u8]) -> Option<&[u8]> {
+        let position = self.iter_from_in(Key::plain(end));
+        if position.at > 0 {
+            return Some(position.leaf.slots[position.at - 1].key(position.arena));
+        }
+        let &(branch, child) = position.path[..position.depth]
+            .iter()
+            .rev()
+            .flatten()
+            .find(|(_, i)| *i != 0)?;
+        let mut node = &**branch.child(child - 1);
+        loop {
+            match node {
+                Node::Branch(b) => node = b.child(b.len() - 1),
+                Node::Leaf(l) => return Some(l.slots[l.len() - 1].key(position.arena)),
+            }
+        }
+    }
+
     /// Stored keys, ascending, that cut it into parts of about equal record
     /// counts: the separators of the first branch level with `want` of them.
     pub(crate) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
@@ -1389,7 +1409,7 @@ fn locate<'k>(
 }
 
 /// Min-heap entry for k-way flush merging: smallest key first, newest table wins ties.
-struct HeapEntry<'a>(Record<'a>, usize);
+pub(crate) struct HeapEntry<'a>(pub(crate) Record<'a>, pub(crate) usize);
 
 impl PartialEq for HeapEntry<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -1412,7 +1432,7 @@ impl PartialOrd for HeapEntry<'_> {
     }
 }
 
-fn pop_and_advance<'a>(
+pub(crate) fn pop_and_advance<'a>(
     heap: &mut std::collections::BinaryHeap<HeapEntry<'a>>,
     iters: &mut [Records<'a>],
 ) -> Option<Record<'a>> {

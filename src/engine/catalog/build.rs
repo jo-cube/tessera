@@ -2,10 +2,7 @@
 //! up which keys remain next to it in those that cross. Outputs are sealed
 //! before they can enter the publisher.
 use super::*;
-use crate::run::{
-    Codec, MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList,
-    TARGET_BLOCK_COMPRESSED, input_len,
-};
+use crate::run::{MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList, input_len};
 use std::ops::Bound;
 
 /// Files a key run has at least. A file is freed as a whole, so this bounds
@@ -31,10 +28,25 @@ impl RunList for Stripes<'_> {
 }
 
 impl Work {
+    #[cfg(test)]
     pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
+        self.build_with(pool, || {
+            RunBuilder::in_pool(
+                crate::run::Codec::Zstd,
+                crate::run::TARGET_BLOCK_COMPRESSED,
+                pool,
+            )
+        })
+    }
+
+    pub(in crate::engine) fn build_with<'a>(
+        self,
+        pool: &ChunkPool,
+        builder: impl Fn() -> RunBuilder<'a>,
+    ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
         let (data, size) = if self.job.kind == Kind::Fold {
-            self.fold(pool, span)?
+            self.fold(&builder, span)?
         } else {
             let inputs: Vec<_> = self
                 .inputs
@@ -49,7 +61,8 @@ impl Work {
                 (files.into_iter().map(Data::Waiting).collect(), size)
             } else {
                 let keep = |_: &[u8]| !self.job.bottom;
-                let (run, _) = waiting::gather::gather(pool, &inputs, span, None, keep, |_, s| s)?;
+                let (run, _) =
+                    waiting::gather::build(pool, &inputs, span, builder(), keep, |_, s| s)?;
                 let size = run.logical_len() as u64;
                 let files = if size == 0 {
                     vec![]
@@ -73,7 +86,11 @@ impl Work {
     }
 
     /// Use a single packed cursor per stripe even for very many files.
-    fn fold(&self, pool: &ChunkPool, span: Span<'_>) -> Result<(Vec<Data>, u64), waiting::Error> {
+    fn fold<'a>(
+        &self,
+        builder: impl Fn() -> RunBuilder<'a>,
+        span: Span<'_>,
+    ) -> Result<(Vec<Data>, u64), waiting::Error> {
         let mut end = 0;
         let groups = self
             .inputs
@@ -94,7 +111,7 @@ impl Work {
             MergeCursor::grouped(&stripes, stripes.groups.iter().cloned(), &mut scratch);
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         cursor.seek_range(span.lo, hi, None)?;
-        let builder = || RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
+
         let mut out = builder();
         let mut files = vec![];
         let mut previous = None::<Vec<u8>>;

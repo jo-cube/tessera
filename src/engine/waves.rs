@@ -1,0 +1,438 @@
+//! Workers share one planner. Lock order is partitions, shared metadata,
+//! pool, cohort queue. A worker never holds the pool while choosing cuts,
+//! building a file, training a dictionary or releasing a replaced picture.
+use super::*;
+use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
+use catalog::{Catalog, Picture};
+use cohorts::Cohort;
+use planner::{Flushed, Id, Kind, Limits, Piece, Planner, Writers};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Condvar;
+use std::time::{Duration, Instant};
+
+mod flush;
+#[cfg(test)]
+mod tests;
+
+pub(super) fn enabled() -> bool {
+    std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+impl Core {
+    pub(super) fn enable_waves(&mut self) {
+        let limits = Limits::new(self.memtable_budget as u64, self.background_threads);
+        self.background = None;
+        self.wide.park = true;
+        self.bulk_ingest_min = usize::MAX;
+        self.cohorts = cohorts::CohortQueue::new(limits.tables);
+        self.waves = Some(Box::new(Pool {
+            work: Condvar::new(),
+            done: Condvar::new(),
+            failed: AtomicBool::new(false),
+            state: Mutex::new(State {
+                planner: Planner::new(limits),
+                tables: BTreeMap::new(),
+                spaces: BTreeMap::new(),
+                deadlines: std::collections::BTreeSet::new(),
+                timer: false,
+                stop: false,
+                failure: None,
+            }),
+        }));
+    }
+}
+
+pub(super) struct Pool {
+    state: Mutex<State>,
+    work: Condvar,
+    done: Condvar,
+    failed: AtomicBool,
+}
+
+struct State {
+    planner: Planner,
+    tables: BTreeMap<Id, Table>,
+    spaces: BTreeMap<u32, Space>,
+    deadlines: std::collections::BTreeSet<(Instant, u32)>,
+    timer: bool,
+    stop: bool,
+    failure: Option<BackgroundError>,
+}
+
+pub(super) struct Space {
+    catalog: Catalog,
+    context: Arc<DictionaryContext>,
+    high: Option<Vec<u8>>,
+    last: Option<Instant>,
+    sampled: bool,
+}
+
+struct Table {
+    cohort: Arc<Cohort>,
+    plan: Option<Arc<flush::Plan>>,
+    slices: BTreeMap<u32, flush::Slice>,
+    batches: flush::Batches,
+    training: Vec<(u32, u64)>,
+}
+
+const SILENCE: Duration = Duration::from_secs(1);
+
+impl State {
+    fn quiet(&mut self, now: Option<Instant>) {
+        while let Some(&(deadline, id)) = self.deadlines.first() {
+            if now.is_some_and(|now| deadline > now) {
+                break;
+            }
+            self.deadlines.pop_first();
+            self.planner.set_writers(id, Writers::Still);
+        }
+    }
+}
+
+impl Pool {
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn enqueue(&self, core: &Core, cohort: Arc<Cohort>) {
+        let shared = core.read_shared();
+        let mut s = self.state.lock().unwrap();
+        let now = Instant::now();
+        let mut training = vec![];
+        let size = cohort
+            .tables()
+            .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
+            .sum();
+        debug_assert!(s.planner.stop().is_none());
+        for (&id, &bytes) in &cohort.accepted {
+            let Some(live) = shared.keyspaces.get(&id) else {
+                continue;
+            };
+            if !s.spaces.contains_key(&id) {
+                s.planner.add_space(id, &[]);
+                s.spaces.insert(
+                    id,
+                    Space {
+                        catalog: Catalog::new(&core.chunks, id),
+                        context: live.dictionaries.clone(),
+                        high: None,
+                        last: None,
+                        sampled: false,
+                    },
+                );
+            }
+            let space = s.spaces.get_mut(&id).unwrap();
+            if !space.sampled
+                && bytes >= crate::run::MIN_STORED
+                && core.encoding.codec == Codec::Zstd
+            {
+                training.push((id, bytes as u64));
+                space.sampled = true;
+            }
+            let last = space.last.replace(now);
+            if let Some(last) = last {
+                s.deadlines.remove(&(last + SILENCE, id));
+            }
+            s.deadlines.insert((now + SILENCE, id));
+            let pressing = last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250))
+                || !s.tables.is_empty();
+            s.planner.set_writers(
+                id,
+                if pressing {
+                    Writers::Pressing
+                } else {
+                    Writers::Light
+                },
+            );
+        }
+        let job = s.planner.add_table(size);
+        s.tables.insert(
+            job,
+            Table {
+                cohort,
+                plan: None,
+                slices: BTreeMap::new(),
+                batches: BTreeMap::new(),
+                training,
+            },
+        );
+        drop(s);
+        self.work.notify_all();
+    }
+
+    pub(super) fn picture(&self, id: u32) -> Option<Arc<Picture>> {
+        self.state
+            .lock()
+            .unwrap()
+            .spaces
+            .get(&id)
+            .map(|s| s.catalog.pin())
+    }
+
+    pub(super) fn remove(&self, id: u32) -> Option<Space> {
+        let mut s = self.state.lock().unwrap();
+        let space = s.spaces.remove(&id)?;
+        s.planner.drop_space(id);
+        if let Some(last) = space.last {
+            s.deadlines.remove(&(last + SILENCE, id));
+        }
+        self.work.notify_all();
+        self.done.notify_all();
+        Some(space)
+    }
+
+    pub(super) fn stop(&self) {
+        self.state.lock().unwrap().stop = true;
+        self.work.notify_all();
+        self.done.notify_all();
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn settle(&self) -> Result<(), BackgroundError> {
+        let mut s = self.state.lock().unwrap();
+        s.quiet(None);
+        self.work.notify_all();
+        while !s.planner.idle() && s.failure.is_none() && !s.stop {
+            s = self.done.wait(s).unwrap();
+        }
+        s.failure.clone().map_or(Ok(()), Err)
+    }
+
+    fn next(&self) -> Option<Piece> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.stop || s.failure.is_some() {
+                return None;
+            }
+            if !s.deadlines.is_empty() {
+                s.quiet(Some(Instant::now()));
+            }
+            if let Some(piece) = s.planner.claim() {
+                let prepare = match s.planner.job_space(piece.job) {
+                    Some(id) => !s.spaces[&id].catalog.active(piece.job),
+                    None => s.tables[&piece.job].plan.is_none(),
+                };
+                if prepare {
+                    s.planner.preparing(piece, true);
+                }
+                return Some(piece);
+            }
+            // One sleeper owns the next transition to Still. There is no
+            // periodic wakeup and no deadline once all bursts are settled.
+            if !s.timer
+                && let Some(&(at, _)) = s.deadlines.first()
+            {
+                s.timer = true;
+                (s, _) = self
+                    .work
+                    .wait_timeout(s, at.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                s.timer = false;
+            } else {
+                s = self.work.wait(s).unwrap();
+            }
+        }
+    }
+
+    fn run(&self, core: &Core) {
+        while let Some(piece) = self.next() {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                if piece.kind == Kind::Flush {
+                    self.flush(core, piece)
+                } else {
+                    self.compact(core, piece)
+                }
+            }));
+            let error = match outcome {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => BackgroundError::Failed(e),
+                Err(e) => BackgroundError::Panicked(worker::message(&*e)),
+            };
+            let mut s = self.state.lock().unwrap();
+            s.planner.preparing(piece, false);
+            s.planner.give_back(piece);
+            s.failure.get_or_insert(error.clone());
+            self.failed.store(true, Ordering::Release);
+            core.cohorts.mark_failed(error);
+            self.done.notify_all();
+            self.work.notify_all();
+        }
+    }
+
+    fn compact(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
+        let mut s = self.state.lock().unwrap();
+        let Some(id) = s.planner.job_space(piece.job) else {
+            s.planner.give_back(piece);
+            self.changed(&s);
+            return Ok(());
+        };
+        if !s.spaces[&id].catalog.active(piece.job) {
+            let picture = s.spaces[&id].catalog.pin();
+            let (ids, bottom) = s.planner.inputs(piece.job).unwrap();
+            let ids = ids.to_vec();
+            drop(s);
+            let prepared = picture
+                .prepare(&core.chunks, piece, &ids, bottom)
+                .map_err(catalog_error)?;
+            drop(picture);
+            s = self.state.lock().unwrap();
+            let Some(space) = s.spaces.get_mut(&id) else {
+                s.planner.give_back(piece);
+                self.changed(&s);
+                return Ok(());
+            };
+            let old = space.catalog.begin(prepared).map_err(catalog_error)?;
+            s.planner.preparing(piece, false);
+            drop(s);
+            self.work.notify_all();
+            drop(old);
+            s = self.state.lock().unwrap();
+        }
+        let Some(space) = s.spaces.get(&id) else {
+            s.planner.give_back(piece);
+            self.changed(&s);
+            return Ok(());
+        };
+        let work = space.catalog.take(piece).map_err(catalog_error)?;
+        let dictionary = space.context.active();
+        drop(s);
+        let output = work
+            .build_with(&core.chunks, || packed(core, dictionary.as_ref()))
+            .map_err(data_error)?;
+        let mut s = self.state.lock().unwrap();
+        let size = output.size;
+        let retired = if let Some(space) = s.spaces.get_mut(&id) {
+            Some(space.catalog.apply(output).map_err(catalog_error)?)
+        } else {
+            None
+        };
+        s.planner.finish(piece, size, 0);
+        self.changed(&s);
+        drop(s);
+        drop(retired);
+        Ok(())
+    }
+
+    fn changed(&self, s: &State) {
+        if s.planner.idle() {
+            self.done.notify_all();
+        } else {
+            self.work.notify_all();
+        }
+    }
+
+    fn flush(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
+        let mut s = self.state.lock().unwrap();
+        let table = s.tables.get_mut(&piece.job).unwrap();
+        let cohort = table.cohort.clone();
+        let training = std::mem::take(&mut table.training);
+        let plan = if let Some(plan) = &table.plan {
+            let plan = plan.clone();
+            drop(s);
+            plan
+        } else {
+            drop(s);
+            let bounds = flush::Bounds::choose(&cohort, piece.of);
+            let mut s = self.state.lock().unwrap();
+            let plan = Arc::new(bounds.install(&mut s));
+            s.tables.get_mut(&piece.job).unwrap().plan = Some(plan.clone());
+            s.planner.preparing(piece, false);
+            drop(s);
+            self.work.notify_all();
+            plan
+        };
+        let mut slice = plan
+            .build(core, &cohort, piece.index as usize)
+            .map_err(data_error)?;
+        for (id, bytes) in training {
+            core.train_values(&cohort, id, bytes)?;
+        }
+        drop(cohort);
+        let held = std::mem::take(&mut slice.held);
+        let mut s = self.state.lock().unwrap();
+        let table = s.tables.get_mut(&piece.job).unwrap();
+        table.slices.insert(piece.index, slice);
+        if table.slices.len() != piece.of as usize {
+            let ready = s.planner.flushed(piece, &held);
+            debug_assert!(ready.is_empty());
+            self.changed(&s);
+            return Ok(());
+        }
+        let slices = std::mem::take(&mut table.slices);
+        drop(s);
+        let batches = flush::assemble(&core.chunks, slices);
+        let mut shared = core.write_shared();
+        let mut s = self.state.lock().unwrap();
+        s.tables.get_mut(&piece.job).unwrap().batches = batches;
+        let mut retired = vec![];
+        let mut released = vec![];
+        for published in s.planner.flushed(piece, &held) {
+            let table = s.tables.remove(&published.table).unwrap();
+            let claim = core.cohorts.claim(u64::MAX, false).unwrap();
+            assert_eq!(table.cohort.epoch, claim.cohort().epoch);
+            let mut report = FlushReport {
+                tables: table.cohort.tables().count(),
+                records: table.cohort.tables().map(|t| t.len()).sum(),
+                ..Default::default()
+            };
+            for (id, batch) in table.batches {
+                let Some(space) = s.spaces.get_mut(&id) else {
+                    continue;
+                };
+                let stripe = published
+                    .extended
+                    .binary_search_by_key(&id, |e| e.0)
+                    .ok()
+                    .map(|i| published.extended[i].1);
+                report.runs += 1;
+                retired.push(
+                    space
+                        .catalog
+                        .flush(id, published.table, stripe, batch)
+                        .expect("planner and catalog agree"),
+                );
+            }
+            shared.flushes += 1;
+            shared.flush_totals.add(report);
+            let (visible, release) = claim.publish();
+            for t in visible.tables() {
+                t.retire();
+                shared.retire(Retired::Memtable(t.retained_credit()));
+            }
+            released.push((visible, release));
+        }
+        self.changed(&s);
+        drop(s);
+        drop(shared);
+        drop(retired);
+        drop(released);
+        core.resources.changed();
+        Ok(())
+    }
+}
+
+fn packed<'a>(core: &Core, dictionary: Option<&'a Arc<SharedDictionary>>) -> RunBuilder<'a> {
+    let mut builder =
+        RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
+    builder.set_dictionary(dictionary);
+    builder
+}
+
+fn data_error(e: waiting::Error) -> CompactionError {
+    match e {
+        waiting::Error::Read(e) => CompactionError::Read(e),
+        waiting::Error::Build(_) => CompactionError::Stale,
+    }
+}
+fn catalog_error(e: catalog::Error) -> CompactionError {
+    match e {
+        catalog::Error::Stale => CompactionError::Stale,
+        catalog::Error::Data(e) => data_error(e),
+    }
+}
+
+pub(super) fn start(core: Arc<Core>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("tessera-wave".into())
+        .spawn(move || core.waves.as_ref().unwrap().run(&core))
+}

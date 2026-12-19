@@ -250,6 +250,7 @@ const BACK_OFF: u8 = 2;
 #[repr(align(128))]
 #[derive(Default)]
 pub(in crate::engine) struct Queue {
+    pub(in crate::engine) park: bool,
     reader: AtomicU8,
     state: Mutex<State>,
     #[cfg(test)]
@@ -303,7 +304,7 @@ impl Queue {
     }
 
     fn skip_poll(&self) -> bool {
-        self.reader.load(Ordering::Relaxed) == BACK_OFF
+        self.park || self.reader.load(Ordering::Relaxed) == BACK_OFF
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -412,7 +413,7 @@ impl Core {
                             #[cfg(test)]
                             self,
                         );
-                        group.wait_committed(end)
+                        group.wait_committed(end, self.waves.is_none())
                     }
                     Reply::Done(result, recycled) => {
                         if let Some(recycled) = recycled {
@@ -885,8 +886,10 @@ impl Group {
         }
     }
 
-    fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
-        spin_until(|| self.outcome.load(Ordering::Acquire) != OUTCOME_PENDING);
+    fn wait_committed(&self, end: u64, poll: bool) -> Result<u64, UpdateError> {
+        if poll {
+            spin_until(|| self.outcome.load(Ordering::Acquire) != OUTCOME_PENDING);
+        }
         let mut outcome = self.outcome.load(Ordering::Acquire);
         if outcome == OUTCOME_PENDING {
             let mut g = self

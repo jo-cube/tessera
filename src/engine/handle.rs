@@ -73,6 +73,7 @@ impl Drop for DirectoryLock {
 
 #[derive(Default)]
 struct Workers {
+    pool: Vec<JoinHandle<()>>,
     compaction: Option<JoinHandle<()>>,
     flush: Option<JoinHandle<()>>,
 }
@@ -107,6 +108,12 @@ impl Shared {
     /// Joins both workers, then the builder pool, reporting a worker's panic.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pool) = &self.core.waves {
+            pool.stop();
+            for handle in workers.pool.drain(..) {
+                let _ = handle.join();
+            }
+        }
         self.core.cohorts.stop();
         if let Some(signal) = &self.core.background {
             signal.stop();
@@ -185,6 +192,12 @@ impl Engine {
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
+        if waves::enabled() {
+            return Err(Error::new(
+                ErrorKind::Config,
+                "the keys-first engine cannot open checkpoints",
+            ));
+        }
         let dir = dir.as_ref();
         options.validate()?;
         checkpoint::create_dir(dir)
@@ -215,7 +228,18 @@ impl Engine {
     /// worker thread cannot start.
     pub fn in_memory(options: Options) -> Result<Engine> {
         options.validate()?;
-        Self::start(Core::new(&options), &options, None, None)
+        let enabled = waves::enabled();
+        if enabled && options.memory_limit.is_some() {
+            return Err(Error::new(
+                ErrorKind::Config,
+                "the keys-first engine does not support memory_limit",
+            ));
+        }
+        let mut core = Core::new(&options);
+        if enabled {
+            core.enable_waves();
+        }
+        Self::start(core, &options, None, None)
     }
 
     /// Starts the workers of `core`. On failure nothing is left running.
@@ -249,13 +273,22 @@ impl Engine {
         });
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
-        core.builders
-            .start(core.background_threads)
-            .map_err(OpenError::Worker)?;
-        if enabled {
-            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+        if core.waves.is_some() {
+            for _ in 0..core.background_threads {
+                workers
+                    .pool
+                    .push(waves::start(core.clone()).map_err(OpenError::Worker)?);
+            }
+        } else {
+            core.builders
+                .start(core.background_threads)
+                .map_err(OpenError::Worker)?;
+            if enabled {
+                workers.compaction =
+                    Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+            }
+            workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
         }
-        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
         drop(workers);
         Ok(Engine { core, shared })
     }

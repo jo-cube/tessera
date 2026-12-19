@@ -17,18 +17,30 @@ struct Row {
 /// One span of the inputs in ordinary packed frames. The caller decides which tombstones
 /// can be dropped and which sequences have no competing older version.
 /// Split a job at a key boundary on RunFull.
+#[cfg(test)]
 pub(crate) fn gather(
     pool: &ChunkPool,
     inputs: &[Stream],
     span: Span<'_>,
     dictionary: Option<&Arc<SharedDictionary>>,
+    keep_delete: impl FnMut(&[u8]) -> bool,
+    sequence: impl FnMut(&[u8], u64) -> u64,
+) -> Result<(Run<Vec<u8>>, usize), Error> {
+    let mut builder = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
+    builder.set_dictionary(dictionary);
+    build(pool, inputs, span, builder, keep_delete, sequence)
+}
+
+pub(crate) fn build(
+    pool: &ChunkPool,
+    inputs: &[Stream],
+    span: Span<'_>,
+    mut out: RunBuilder<'_>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
     mut sequence: impl FnMut(&[u8], u64) -> u64,
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut heads = Heads::new(inputs, span, false)?;
-    let mut out = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     out.batch_accounting();
-    out.set_dictionary(dictionary);
     let mut decoder = Decoder::default();
     let mut rows = Vec::with_capacity(ROWS);
     let mut keys = Vec::new();

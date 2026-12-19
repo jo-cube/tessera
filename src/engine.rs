@@ -49,16 +49,13 @@ use batch::{each, wide};
 use pacing::Hold;
 mod pages;
 mod pieces;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine still plans with `levels`")
-)]
 mod planner;
 mod read;
 mod records;
 mod resources;
 pub(crate) mod shared_writes;
 mod stats;
+mod waves;
 mod worker;
 
 #[cfg(test)]
@@ -675,6 +672,7 @@ struct Core {
     /// Held by a checkpoint, so that checkpoints run one at a time.
     checkpointing: Mutex<()>,
     memtable_budget: usize,
+    waves: Option<Box<waves::Pool>>,
     cohorts: cohorts::CohortQueue,
     ingest_gate: ingest::GateSignal,
     bulk_ingest_min: usize,
@@ -904,6 +902,7 @@ impl Core {
             partition_key: options.partition_key,
             checkpointing: Mutex::new(()),
             memtable_budget: options.memtable_size,
+            waves: None,
             cohorts: cohorts::CohortQueue::new(max_frozen_memtables),
             ingest_gate: ingest::GateSignal::new(),
             bulk_ingest_min,
@@ -1104,7 +1103,9 @@ impl Core {
     }
 
     fn check_writing(&self) -> Result<(), UpdateError> {
-        if self.is_closing() {
+        if self.waves.as_ref().is_some_and(|p| p.failed()) {
+            Err(UpdateError::Worker)
+        } else if self.is_closing() {
             Err(UpdateError::Stopped)
         } else {
             Ok(())
@@ -1335,6 +1336,9 @@ impl Core {
                 #[cfg(feature = "diagnostics")]
                 let _flush = self.resources.flush_waiting();
                 if !self.cohorts.wait_room(seen, || self.is_closing()) {
+                    if self.waves.is_some() {
+                        return;
+                    }
                     self.flush_synchronously_up_to(u64::MAX);
                 }
                 continue;
@@ -1474,6 +1478,9 @@ impl Core {
             .freeze(tables.into_boxed_slice(), accepted, timing, claim_now);
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
+        if let Some(pool) = &self.waves {
+            pool.enqueue(self, self.cohorts.visible().last().unwrap().clone());
+        }
         Some(frozen)
     }
 
@@ -1523,6 +1530,18 @@ impl Core {
         });
         if let Some(present) = in_memory {
             return Ok(present.then_some(&value[..]));
+        }
+        if let Some(pool) = &self.waves {
+            let picture = pool.picture(keyspace);
+            if !live.load(Ordering::Acquire) {
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            let Some(picture) = picture else {
+                return Ok(None);
+            };
+            let mut point = catalog::read::Point::default();
+            let found = point.get(&picture, key).map_err(ReadError::from)?;
+            return Ok(found.is_some_and(copy).then_some(&value[..]));
         }
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
@@ -1637,8 +1656,10 @@ impl Core {
         if !shared.remove_keyspace(name, &self.gates.level0_flushes, &self.gates.dir_version) {
             return false;
         }
+        let retired = self.waves.as_ref().and_then(|pool| pool.remove(id));
         drop(shared);
         drop(_parts);
+        drop(retired);
         if let Some(records) = &self.records {
             records.forget_prefix(KeyPrefix::new(id).as_bytes());
         }
@@ -2183,6 +2204,9 @@ impl Core {
     /// flight.
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
+        if let Some(pool) = &self.waves {
+            return pool.settle();
+        }
         let Some(signal) = &self.background else {
             return Ok(());
         };

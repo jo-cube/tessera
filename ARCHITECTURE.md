@@ -326,7 +326,13 @@ from sorted records with bounded raw buffering.
 
 ### Waiting runs
 
-The internal `run::waiting` jobs operate independently of the write path.
+The internal keys-first engine uses a single worker pool for flushes, key
+merges, gathers and folds. The planner allows four frozen cohorts. The first
+worker chooses cuts outside the scheduler lock and records the highest key
+per keyspace in cohort order, including deletions. A range wholly above that
+watermark extends packed data directly. Other ranges enter waiting runs.
+The first substantial frozen sample supplies values for dictionary training.
+The usual held-out comparison decides adoption for subsequent builds.
 A flush produces a prefix-compressed key stream with a filter and checksummed
 restart groups. Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
@@ -352,8 +358,13 @@ and sequence erasure. Waiting runs have no checkpoint representation.
 
 ### Catalog
 
-The internal catalog (`src/engine/catalog.rs`) and planner are independent
-of the public engine. Each keyspace has one immutable picture of rows below
+The scheduler owns the planner and catalogs. It follows the partition and
+shared metadata locks and precedes the cohort queue. Flush publication
+installs all the pictures under these locks before removing the cohort.
+Writers waiting for a slot sleep on the queue. Workers sleep on planner
+changes, with one worker tracking the next keyspace silence deadline.
+
+Each keyspace has one immutable picture of rows below
 the tables. Each row is a sequence of disjoint files indexed by shared B+
 pages. A point lookup searches from newest to oldest, stopping at the first
 hit including a deletion. A scan compares waiting and packed heap heads

@@ -190,7 +190,7 @@ impl Slices {
 /// Up to `slices - 1` ascending stored keys that cut the cohort's input into
 /// about equal parts, from keys spread over each table and weighted by its
 /// input per key.
-fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
+pub(super) fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
     let mut samples = Vec::new();
     for table in cohort.tables().filter(|_| slices > 1) {
         let keys = table.split_keys(16 * slices);
