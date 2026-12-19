@@ -779,9 +779,17 @@ impl<B: AsRef<[u8]>> Run<B> {
             }
         }
         last = last.min(range.max.to_vec());
-        let mut bounded = self.clone();
-        bounded.slice = Some(Box::new((first, last)));
-        Ok(Some(bounded))
+        Ok(Some(self.within(first, last)))
+    }
+
+    /// A view of the same immutable bytes between two of its keys.
+    pub(crate) fn within(&self, first: Vec<u8>, last: Vec<u8>) -> Self
+    where
+        B: Clone,
+    {
+        let mut view = self.clone();
+        view.slice = Some(Box::new((first, last)));
+        view
     }
 
     pub(crate) fn slice(&self) -> Option<(&[u8], &[u8])> {

@@ -14,17 +14,18 @@ struct Row {
     offset: usize,
 }
 
-/// Output uses ordinary packed frames. The caller decides which tombstones
+/// One span of the inputs in ordinary packed frames. The caller decides which tombstones
 /// can be dropped and which sequences have no competing older version.
 /// Split a job at a key boundary on RunFull.
 pub(crate) fn gather(
     pool: &ChunkPool,
     inputs: &[Stream],
+    span: Span<'_>,
     dictionary: Option<&Arc<SharedDictionary>>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
     mut sequence: impl FnMut(&[u8], u64) -> u64,
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
-    let mut heads = Heads::new(inputs, &[], false)?;
+    let mut heads = Heads::new(inputs, span, false)?;
     let mut out = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     out.batch_accounting();
     out.set_dictionary(dictionary);

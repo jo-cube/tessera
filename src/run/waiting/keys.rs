@@ -54,6 +54,8 @@ impl Encoder {
         if self.data.len() > u32::MAX as usize - key.len() - 32 {
             return Err(BuildError::RunFull);
         }
+        #[cfg(test)]
+        worked(|w| w.keys_encoded += 1);
         let shared = if self.n.is_multiple_of(INTERVAL) {
             self.seal();
             let start = self.heads.len() as u32;
@@ -131,12 +133,24 @@ impl Encoder {
 
 pub(super) struct Cursor<'a> {
     run: &'a Keys,
-    row: usize,
+    pub(super) row: usize,
+    /// The row to stop at, for a reader of part of the file.
+    pub(super) end: usize,
     data: &'a [u8],
     pub(super) key: Vec<u8>,
     pub(super) meta: Meta,
 }
 impl<'a> Cursor<'a> {
+    fn at(run: &'a Keys, row: usize) -> Self {
+        Self {
+            run,
+            row,
+            end: run.n,
+            data: &[],
+            key: Vec::new(),
+            meta: Meta::default(),
+        }
+    }
     pub(super) fn seek(run: &'a Keys, key: &[u8]) -> Result<Option<Self>, CorruptRun> {
         if &*run.last < key {
             return Ok(None);
@@ -147,13 +161,7 @@ impl<'a> Cursor<'a> {
             .index
             .partition_point(|r| run.head(r) < key)
             .saturating_sub(1);
-        let mut c = Self {
-            run,
-            row: page * INTERVAL,
-            data: &[],
-            key: Vec::new(),
-            meta: Meta::default(),
-        };
+        let mut c = Self::at(run, page * INTERVAL);
         while c.step()? {
             if c.key.as_slice() >= key {
                 return Ok(Some(c));
@@ -186,7 +194,7 @@ impl<'a> Cursor<'a> {
     }
     #[inline]
     pub(super) fn step(&mut self) -> Result<bool, CorruptRun> {
-        if self.row == self.run.n {
+        if self.row == self.end {
             return Ok(false);
         }
         if self.row.is_multiple_of(INTERVAL) {
@@ -250,4 +258,24 @@ impl Keys {
         let r = &self.index[i];
         (self.head(r), r.before)
     }
+    /// The last key below `key` with the number of rows up to it, and the
+    /// first key from `key` on. Reads one group and at most opens the next.
+    pub(crate) fn around(&self, key: &[u8]) -> Result<Around, CorruptRun> {
+        let mut below = None::<Vec<u8>>;
+        let group = self.index.partition_point(|r| self.head(r) < key);
+        let Some(group) = group.checked_sub(1) else {
+            return Ok((None, self.index.first().map(|r| self.head(r).to_vec())));
+        };
+        let mut c = Cursor::at(self, group * INTERVAL);
+        while c.step()? {
+            if c.key.as_slice() >= key {
+                return Ok((below.map(|k| (k, c.row - 1)), Some(c.key)));
+            }
+            let k = below.get_or_insert_default();
+            k.clear();
+            k.extend_from_slice(&c.key);
+        }
+        Ok((below.map(|k| (k, self.n)), None))
+    }
 }
+pub(crate) type Around = (Option<(Vec<u8>, usize)>, Option<Vec<u8>>);

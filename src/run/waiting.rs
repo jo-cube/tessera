@@ -23,6 +23,7 @@ use crate::block::{BuildError, Record, Value, Version, cmp_internal};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
 use keys::{Cursor, Encoder};
+use std::ops::Range;
 use std::sync::Arc;
 use values::{Decoder, Source};
 
@@ -53,6 +54,31 @@ fn damaged(offset: usize) -> CorruptRun {
         offset,
         kind: RunCorruption::InvalidFrame,
     }
+}
+
+/// Work of this thread, for tests that state what a job costs.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Work {
+    pub(crate) keys_encoded: usize,
+    pub(crate) page_bytes_copied: usize,
+    /// Fences or records whose key was read to choose cuts.
+    pub(crate) samples: usize,
+    /// Fences whose weight was looked at for that.
+    pub(crate) probes: usize,
+}
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<Work> = std::cell::Cell::default();
+}
+#[cfg(test)]
+pub(crate) fn worked(add: impl FnOnce(&mut Work)) -> Work {
+    WORK.with(|cell| {
+        let mut work = cell.get();
+        add(&mut work);
+        cell.set(work);
+        work
+    })
 }
 
 const DELETE: u32 = u32::MAX;
@@ -105,40 +131,78 @@ impl Keys {
     }
 }
 
-/// A key-only merge. Values are fetched only to check duplicate copies.
-/// The caller knows which unselected inputs may still contain a deleted key.
-pub(crate) fn merge(
-    pool: &ChunkPool,
-    inputs: &[Stream],
-    mut keep_delete: impl FnMut(&[u8]) -> bool,
-) -> Result<Stream, Error> {
-    let mut heads = Heads::new(inputs, &[], false)?;
-    let mut out = Encoder::new(
-        inputs.iter().map(|r| r.n).sum(),
-        inputs.iter().map(|r| r.base).min().unwrap_or(0),
-    );
-    let mut mapping: Vec<_> = inputs.iter().map(|r| vec![None; r.sources.len()]).collect();
-    let mut sources = Vec::new();
-    while let Some((key, input, mut m)) = heads.next(u64::MAX)? {
-        if m.len == DELETE && !keep_delete(key) {
-            continue;
+/// The keys from `lo` up to but excluding `hi`. All of them by default.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Span<'a> {
+    pub(crate) lo: &'a [u8],
+    pub(crate) hi: Option<&'a [u8]>,
+}
+
+/// The output of a merge. Its sources are numbered on first use, and `used`
+/// holds the pages it refers to in each.
+struct Output {
+    keys: Encoder,
+    mapping: Vec<Vec<Option<u16>>>,
+    sources: Vec<Source>,
+    used: Vec<Range<usize>>,
+}
+impl Output {
+    fn new(inputs: &[Stream]) -> Self {
+        Self {
+            keys: Encoder::new(0, inputs.iter().map(|r| r.base).min().unwrap_or(0)),
+            mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
+            sources: Vec::new(),
+            used: Vec::new(),
         }
+    }
+    fn add(
+        &mut self,
+        inputs: &[Stream],
+        input: usize,
+        key: &[u8],
+        mut m: Meta,
+    ) -> Result<(), BuildError> {
         if m.bytes() > 0 {
-            let dst = &mut mapping[input][m.source()];
+            let dst = &mut self.mapping[input][m.source()];
             let id = if let Some(id) = *dst {
                 id
             } else {
-                let id = u16::try_from(sources.len()).map_err(|_| BuildError::RunFull)?;
-                sources.push(inputs[input].sources[m.source()].clone());
+                let id = u16::try_from(self.sources.len()).map_err(|_| BuildError::RunFull)?;
+                self.sources.push(inputs[input].sources[m.source()].clone());
+                self.used.push(m.page()..0);
                 *dst = Some(id);
                 id
             };
+            // Keys and pages of a source rise together.
+            self.used[usize::from(id)].end = m.page() + 1;
             m.addr = (u32::from(id) << 16) | (m.addr & 0xffff);
         }
-        out.push(key, m)?;
+        self.keys.push(key, m)
     }
-    values::pool_slices(pool, &mut sources);
-    Ok(out.finish(pool, sources))
+    fn finish(mut self, pool: &ChunkPool) -> Stream {
+        values::pool_pages(pool, &mut self.sources, &self.used);
+        self.keys.finish(pool, self.sources)
+    }
+}
+
+/// A key-only merge of one span. Values are fetched only to check duplicate
+/// copies. The caller knows which unselected inputs may still contain a
+/// deleted key.
+pub(crate) fn merge(
+    pool: &ChunkPool,
+    inputs: &[Stream],
+    span: Span<'_>,
+    mut keep_delete: impl FnMut(&[u8]) -> bool,
+) -> Result<Stream, Error> {
+    let mut heads = Heads::new(inputs, span, false)?;
+    let mut out = Output::new(inputs);
+    while let Some((key, input, m)) = heads.next(u64::MAX)? {
+        if m.len == DELETE && !keep_delete(key) {
+            continue;
+        }
+        out.add(inputs, input, key, m)?;
+    }
+    Ok(out.finish(pool))
 }
 
 /// Borrowed key, input position and that input's local address.
@@ -148,31 +212,61 @@ struct Head<'a> {
     input: usize,
     cursor: Cursor<'a>,
 }
+impl<'a> Head<'a> {
+    /// The first key from `start` on in `runs[input]` or the files behind it.
+    fn open(
+        runs: &'a [Stream],
+        mut input: usize,
+        start: &[u8],
+    ) -> Result<Option<Self>, CorruptRun> {
+        loop {
+            if let Some(cursor) = Cursor::seek(&runs[input], start)? {
+                return Ok(Some(Self { input, cursor }));
+            }
+            if !continued(runs, input) {
+                return Ok(None);
+            }
+            input += 1;
+        }
+    }
+}
+
+/// Whether the next input starts above this one, as files of one row do.
+/// One position then reads both, which keeps the heap small.
+fn continued(runs: &[Stream], input: usize) -> bool {
+    let next = runs.get(input + 1).and_then(|r| r.range());
+    let this = runs[input].range();
+    next.zip(this).is_some_and(|(next, this)| this.1 < next.0)
+}
 
 /// Only the minimum moves, so the heap needs just a sift down.
 struct Heads<'a> {
     active: Vec<Head<'a>>,
     runs: &'a [Stream],
+    end: Option<&'a [u8]>,
     key: Vec<u8>,
     copies: [Decoder; 2],
 }
 impl<'a> Heads<'a> {
-    fn new(runs: &'a [Stream], start: &[u8], point: bool) -> Result<Self, Error> {
+    fn new(runs: &'a [Stream], span: Span<'a>, point: bool) -> Result<Self, Error> {
         let mut active = Vec::with_capacity(runs.len());
-        let hash = point.then(|| super::filter::hash(start));
+        let hash = point.then(|| super::filter::hash(span.lo));
         for (input, run) in runs.iter().enumerate() {
-            if hash.is_some_and(|h| run.filter.as_ref().is_some_and(|f| !f.may_contain(h))) {
-                continue;
-            }
-            if let Some(cursor) = Cursor::seek(run, start)?
-                && (!point || cursor.key == start)
-            {
-                active.push(Head { input, cursor });
+            if let Some(hash) = hash {
+                if run.filter.as_ref().is_none_or(|f| f.may_contain(hash))
+                    && let Some(cursor) = Cursor::seek(run, span.lo)?
+                    && cursor.key == span.lo
+                {
+                    active.push(Head { input, cursor });
+                }
+            } else if input == 0 || !continued(runs, input - 1) {
+                active.extend(Head::open(runs, input, span.lo)?);
             }
         }
         let mut heads = Self {
             active,
             runs,
+            end: span.hi,
             key: Vec::new(),
             copies: Default::default(),
         };
@@ -183,7 +277,17 @@ impl<'a> Heads<'a> {
     }
     fn advance(&mut self, i: usize) -> Result<(), CorruptRun> {
         if !self.active[i].cursor.step()? {
-            self.active.swap_remove(i);
+            let input = self.active[i].input;
+            let next = if continued(self.runs, input) {
+                Head::open(self.runs, input + 1, &[])?
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                self.active[i] = next;
+            } else {
+                self.active.swap_remove(i);
+            }
         }
         self.sift(i);
         Ok(())
@@ -212,6 +316,10 @@ impl<'a> Heads<'a> {
     /// sequence filtering applies to the pinned input set only.
     fn next(&mut self, at: u64) -> Result<Option<Entry<'_>>, Error> {
         while let Some(i) = self.best() {
+            let key = self.active[i].cursor.key.as_slice();
+            if self.end.is_some_and(|end| key >= end) {
+                break;
+            }
             self.key.clear();
             self.key.extend_from_slice(&self.active[i].cursor.key);
             let mut winner = None;
@@ -254,9 +362,16 @@ pub(crate) struct Scan<'a> {
     decoder: Decoder,
 }
 impl<'a> Scan<'a> {
-    pub(crate) fn new(runs: &'a [Stream], start: &[u8], at: u64) -> Result<Self, Error> {
+    pub(crate) fn new(runs: &'a [Stream], start: &'a [u8], at: u64) -> Result<Self, Error> {
         Ok(Self {
-            heads: Heads::new(runs, start, false)?,
+            heads: Heads::new(
+                runs,
+                Span {
+                    lo: start,
+                    hi: None,
+                },
+                false,
+            )?,
             at,
             decoder: Decoder::scan(),
         })
@@ -283,7 +398,7 @@ impl Reader {
         key: &[u8],
         at: u64,
     ) -> Result<Option<Version<'a>>, Error> {
-        let mut heads = Heads::new(runs, key, true)?;
+        let mut heads = Heads::new(runs, Span { lo: key, hi: None }, true)?;
         let Some((found, input, m)) = heads.next(at)? else {
             return Ok(None);
         };
@@ -303,7 +418,20 @@ impl Reader {
 pub(crate) struct Position<'a>(&'a Stream, Cursor<'a>);
 impl<'a> Position<'a> {
     pub(crate) fn seek(file: &'a Stream, start: &[u8]) -> Result<Option<Self>, CorruptRun> {
-        Ok(Cursor::seek(file, start)?.map(|cursor| Self(file, cursor)))
+        Self::seek_before(file, start, file.n)
+    }
+    /// Reads only the rows before `end`.
+    pub(crate) fn seek_before(
+        file: &'a Stream,
+        start: &[u8],
+        end: usize,
+    ) -> Result<Option<Self>, CorruptRun> {
+        Ok(Cursor::seek(file, start)?
+            .filter(|cursor| cursor.row <= end)
+            .map(|mut cursor| {
+                cursor.end = end;
+                Self(file, cursor)
+            }))
     }
     pub(crate) fn head(&self) -> (&[u8], u64, bool) {
         (&self.1.key, self.1.meta.seq, self.1.meta.len == DELETE)
@@ -312,7 +440,7 @@ impl<'a> Position<'a> {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64
     }
     #[cfg(test)]
-    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize) {
+    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
         let m = self.1.meta;
         self.0.sources[m.source()].allocation(m.page())
     }
@@ -353,61 +481,11 @@ impl Keys {
     }
 }
 
-/// Splits a crossing file in one key pass. Separate compressed pages
-/// at the first cut, including cuts between key-merge outputs. Later
-/// splits share the same page allocations without copying their bytes.
-pub(crate) fn partition(
-    pool: &ChunkPool,
-    file: &Stream,
-    cuts: &[Vec<u8>],
-) -> Result<Vec<(usize, Stream)>, Error> {
-    if cuts.is_empty() {
-        return Ok(vec![(0, file.clone())]);
-    }
-    let mut out = Vec::new();
-    let Some(mut cursor) = Cursor::seek(file, &[])? else {
-        return Ok(out);
-    };
-    let mut split: Vec<_> = (0..file.sources.len())
-        .map(|_| values::Split::default())
-        .collect();
-    let mut mapping = vec![None; file.sources.len()];
-    let mut more = true;
-    while more {
-        let at = cuts.partition_point(|k| k <= &cursor.key);
-        let mut keys = Encoder::new(file.n / (cuts.len() + 1), file.base);
-        let mut used = Vec::new();
-        loop {
-            let mut m = cursor.meta;
-            if m.bytes() != 0 {
-                let src = m.source();
-                let dest = *mapping[src].get_or_insert_with(|| {
-                    used.push(src);
-                    used.len() - 1
-                });
-                split[src].include(pool, &file.sources[src], m.page())?;
-                m.addr = ((dest as u32) << 16) | (m.addr & 0xffff);
-            }
-            keys.push(&cursor.key, m)?;
-            more = cursor.step()?;
-            if !more || cuts.get(at).is_some_and(|end| cursor.key >= *end) {
-                break;
-            }
-        }
-        let sources = used
-            .into_iter()
-            .map(|i| {
-                mapping[i] = None;
-                split[i].take(pool, &file.sources[i])
-            })
-            .collect();
-        out.push((at, keys.finish(pool, sources)));
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 impl Keys {
+    pub(crate) fn held(&self) -> usize {
+        self.charge.bytes()
+    }
     pub(crate) fn damage_value(&mut self) {
         self.sources[0].damage();
     }

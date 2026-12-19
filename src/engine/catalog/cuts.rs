@@ -5,47 +5,47 @@
 use super::*;
 use crate::run::{ReadWorkspace, input_len};
 
-fn files(row: &Row) -> impl Iterator<Item = &File> {
-    row.batches.iter().flat_map(|b| b.files.iter())
-}
-
 /// A key of one row, and the raw bytes of that row halfway back to the
 /// sample before it and halfway on to the next.
 type Sample = (Vec<u8>, u64, u64);
 
 fn weight(file: &File) -> u64 {
-    match file {
-        File::Waiting(s) => s.weight,
-        File::Packed(view) => view.run.raw_block_bytes(),
+    match &file.data {
+        Data::Waiting(s) => s.weight,
+        Data::Packed(run) => run.raw_block_bytes(),
     }
 }
 
 fn fences(file: &File) -> usize {
-    match file {
-        File::Waiting(s) => s.fences(),
-        File::Packed(view) => view.run.view().block_count(),
+    match &file.data {
+        Data::Waiting(s) => s.fences(),
+        Data::Packed(run) => run.view().block_count(),
     }
 }
 
 fn records(file: &File) -> usize {
-    match file {
-        File::Waiting(s) => s.n,
-        File::Packed(view) => view.run.view().len(),
+    match &file.data {
+        Data::Waiting(s) => s.n,
+        Data::Packed(run) => run.view().len(),
     }
 }
 
 /// Raw bytes of the file before a fence.
 fn before(file: &File, fence: usize) -> u64 {
-    match file {
-        File::Waiting(s) => s.fence(fence).1,
-        File::Packed(view) => view.run.raw_through(fence),
+    #[cfg(test)]
+    waiting::worked(|w| w.probes += 1);
+    match &file.data {
+        Data::Waiting(s) => s.fence(fence).1,
+        Data::Packed(run) => run.raw_through(fence),
     }
 }
 
 fn key(file: &File, fence: usize) -> Result<Vec<u8>, waiting::Error> {
-    Ok(match file {
-        File::Waiting(s) => s.fence(fence).0.to_vec(),
-        File::Packed(view) => view.run.separator(fence)?,
+    #[cfg(test)]
+    waiting::worked(|w| w.samples += 1);
+    Ok(match &file.data {
+        Data::Waiting(s) => s.fence(fence).0.to_vec(),
+        Data::Packed(run) => run.separator(fence)?,
     })
 }
 
@@ -54,10 +54,10 @@ fn key(file: &File, fence: usize) -> Result<Vec<u8>, waiting::Error> {
 type Found = (Vec<(Vec<u8>, u64)>, u64);
 
 fn sample(row: &Row, step: u64) -> Result<Found, waiting::Error> {
-    let mut found = vec![(files(row).next().unwrap().bounds().0.to_vec(), 0)];
+    let mut found = vec![(row.files.first().unwrap().bounds().0.to_vec(), 0)];
     let mut start = 0;
     let mut next = step;
-    for file in files(row) {
+    for file in row.files.iter() {
         let n = fences(file);
         let mut i = 0;
         while start + weight(file) >= next {
@@ -85,10 +85,12 @@ fn sample(row: &Row, step: u64) -> Result<Found, waiting::Error> {
 
 /// The same from the records themselves, for a row with too few fences.
 fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
-    let mut found = vec![(files(row).next().unwrap().bounds().0.to_vec(), 0)];
+    let mut found = vec![(row.files.first().unwrap().bounds().0.to_vec(), 0)];
     let mut at = 0;
     let mut next = step;
     let mut visit = |key: &[u8], weight: u64| {
+        #[cfg(test)]
+        waiting::worked(|w| w.samples += 1);
         if at >= next {
             found.push((key.to_vec(), at));
             next = at + step;
@@ -96,9 +98,9 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
         at += weight;
     };
     let mut scratch = ReadWorkspace::default();
-    for file in files(row) {
-        match file {
-            File::Waiting(s) => {
+    for file in row.files.iter() {
+        match &file.data {
+            Data::Waiting(s) => {
                 let mut pos = waiting::Position::seek(s, &[])?;
                 while let Some(p) = &mut pos {
                     visit(p.head().0, p.weight());
@@ -107,8 +109,8 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
                     }
                 }
             }
-            File::Packed(view) => {
-                let mut cursor = view.run.view().cursor(&mut scratch);
+            Data::Packed(run) => {
+                let mut cursor = run.view().cursor(&mut scratch);
                 while let Some(r) = cursor.next_record()? {
                     visit(r.key, input_len(r.key, r.value) as u64);
                 }
@@ -126,7 +128,7 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
 /// while all rows together are off by at most half of the mean. A row with
 /// fewer fences yet is small, and is read.
 pub(super) fn choose(rows: &[Row], count: usize) -> Result<Vec<Vec<u8>>, waiting::Error> {
-    let total: u64 = rows.iter().flat_map(files).map(weight).sum();
+    let total: u64 = rows.iter().flat_map(|r| r.files.iter()).map(weight).sum();
     if count == 1 {
         return Ok(Vec::new());
     }
@@ -135,7 +137,7 @@ pub(super) fn choose(rows: &[Row], count: usize) -> Result<Vec<Vec<u8>>, waiting
     let mut samples = Vec::<Sample>::new();
     let mut twice = 0;
     for row in rows {
-        let sum = |part: fn(&File) -> u64| files(row).map(part).sum::<u64>();
+        let sum = |part: fn(&File) -> u64| row.files.iter().map(part).sum::<u64>();
         let few = sum(|f| fences(f) as u64);
         let coarse = sum(weight) / few.max(1) > apart && sum(|f| records(f) as u64) > 2 * few;
         let (found, all) = if coarse {
@@ -187,49 +189,4 @@ pub(super) fn choose(rows: &[Row], count: usize) -> Result<Vec<Vec<u8>>, waiting
         cuts.resize(count - 1, last.clone());
     }
     Ok(cuts)
-}
-
-pub(super) fn divide(
-    pool: &ChunkPool,
-    row: &Row,
-    cuts: &[Vec<u8>],
-) -> Result<Pages<Batch>, waiting::Error> {
-    let mut groups: Vec<(usize, Vec<File>)> = vec![];
-    let mut push = |index, file| {
-        if groups.last().is_none_or(|g| g.0 != index) {
-            groups.push((index, vec![]));
-        }
-        groups.last_mut().unwrap().1.push(file);
-    };
-    let mut scratch = ReadWorkspace::default();
-    for file in files(row) {
-        let (lo, hi) = file.bounds();
-        let start = cuts.partition_point(|k| k.as_slice() <= lo);
-        let end = cuts.partition_point(|k| k.as_slice() <= hi);
-        if start == end {
-            push(start, file.clone());
-            continue;
-        }
-        let inside = &cuts[start..end];
-        match file {
-            File::Waiting(s) => {
-                for (i, part) in waiting::partition(pool, s, inside)? {
-                    push(start + i, File::Waiting(part));
-                }
-            }
-            File::Packed(v) => {
-                for i in 0..=inside.len() {
-                    let lo = i.checked_sub(1).map(|j| inside[j].as_slice());
-                    let hi = inside.get(i).map(Vec::as_slice);
-                    if let Some(run) = v.run.bounded(lo, hi, &mut scratch)? {
-                        push(start + i, File::packed(run, pool.ledger()));
-                    }
-                }
-            }
-        }
-    }
-    Ok(groups
-        .into_iter()
-        .map(|(i, files)| Batch::new(pool, i, files))
-        .collect())
 }

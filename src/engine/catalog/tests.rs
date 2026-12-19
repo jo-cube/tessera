@@ -86,7 +86,7 @@ const WORKERS: usize = 6;
 struct Table {
     data: Records,
     ordered: bool,
-    parts: BTreeMap<u32, Batch>,
+    parts: BTreeMap<u32, Data>,
 }
 
 struct Model {
@@ -177,12 +177,12 @@ impl Model {
             .map(|(k, _, v)| input_len(k, *v) as u64)
             .sum();
         if !data.is_empty() {
-            let batch = if table.ordered {
-                Batch::packed(&self.pool, vec![packed(&self.pool, &data)])
+            let data = if table.ordered {
+                Data::Packed(packed(&self.pool, &data))
             } else {
-                Batch::waiting(&self.pool, vec![waiting(&self.pool, &data)])
+                Data::Waiting(waiting(&self.pool, &data))
             };
-            table.parts.insert(p.index, batch);
+            table.parts.insert(p.index, data);
         }
         let held = Flushed {
             space: self.space,
@@ -192,12 +192,7 @@ impl Model {
         for published in self.planner.flushed(p, &[held]) {
             let table = self.tables.remove(&published.table).unwrap();
             let stripe = published.extended.first().map(|&(_, id)| id);
-            let files = table
-                .parts
-                .into_values()
-                .flat_map(|b| b.files.to_vec())
-                .collect();
-            let batch = Batch::new(&self.pool, 0, files);
+            let batch = Batch::from_data(&self.pool, table.parts.into_values());
             self.catalog
                 .flush(self.space, published.table, stripe, batch)
                 .unwrap();
@@ -386,6 +381,65 @@ fn stale_roots_and_missing_inputs_are_refused() {
 }
 
 #[test]
+fn taking_intervals_out_leaves_exactly_the_other_records() {
+    let pool = ChunkPool::new(0);
+    // Every cut is below, at or between keys, and at either end of a file.
+    let files: [&[u32]; 3] = [&[1, 3, 5], &[7], &[9, 11, 13]];
+    let key = |k: u32| k.to_be_bytes();
+    for form in [Form::Waiting, Form::Stripe] {
+        let build = |keys: &&[u32]| {
+            let data = data(keys.iter().copied(), 1);
+            if form == Form::Waiting {
+                Data::Waiting(waiting(&pool, &data))
+            } else {
+                Data::Packed(packed(&pool, &data))
+            }
+        };
+        let whole = Batch::from_data(&pool, files.iter().map(build));
+        // Any two disjoint intervals, the upper or the lower one first.
+        for n in 0..15usize.pow(4) {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| (n / 15usize.pow(i) % 15) as u32);
+            if a >= b || c >= d || (b > c && d > a) {
+                continue;
+            }
+            let mut row = Row {
+                id: 1,
+                form,
+                owner: None,
+                files: whole.0.clone(),
+                start: 0,
+            };
+            // Workers look up what surrounds an interval before either ends.
+            let cuts = [(a, b), (c, d)].map(|(lo, hi)| (key(lo), key(hi)));
+            let spans = cuts.each_ref().map(|(lo, hi)| Span { lo, hi: Some(hi) });
+            let found = spans.map(|span| {
+                let files = row.files.range(row.touched(span)).cloned();
+                build::edges(&files.collect::<Vec<_>>(), span).unwrap()
+            });
+            for (span, edges) in spans.iter().zip(&found) {
+                row.clear(*span, edges);
+            }
+            let left = files.concat().into_iter();
+            let left = left.filter(|k| !(a..b).contains(k) && !(c..d).contains(k));
+            let left = data(left, 1);
+            let picture = Picture::new(pool.ledger(), 1, vec![row]);
+            check(&picture, &left, 0);
+            let mut scratch = MergeWorkspace::default();
+            let mut scan = Scan::new(&picture, &[], &mut scratch).unwrap();
+            let mut seen = 0;
+            while scan.advance().unwrap() {
+                seen += 1;
+            }
+            assert_eq!(seen, left.len());
+            for k in files.concat().into_iter().filter(|k| !left.contains_key(k)) {
+                let found = Point::default().get(&picture, &key(k)).unwrap().is_some();
+                assert!(!found, "{k} without {a}..{b} and {c}..{d}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
@@ -408,7 +462,8 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
     let mut nonempty = 0;
     for index in (0..17).rev() {
         let p = Piece { index, ..p };
-        nonempty += usize::from(!c.take(p).unwrap().inputs.is_empty());
+        let output = c.take(p).unwrap().build(&pool).unwrap();
+        nonempty += usize::from(output.size > 0);
         finish(&mut c, &pool, p);
         assert!(matches!(c.take(p), Err(Error::Stale)));
         let mut pt = Point::default();
@@ -450,70 +505,6 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
         c.current.prepare(&pool, p, &[1], true),
         Err(Error::Data(waiting::Error::Read(_)))
     ));
-}
-
-#[test]
-fn an_ordered_gather_releases_each_page_after_its_last_interval() {
-    let pool = ChunkPool::new(0);
-    let mut c = Catalog::new(&pool, 1);
-    for id in 1..=8 {
-        let d = data((0..8192).filter(|k| k % 8 == id as u32 - 1), id);
-        c.flush(1, id, None, Batch::waiting(&pool, vec![waiting(&pool, &d)]))
-            .unwrap();
-    }
-    let m = piece(9, Kind::Merge, 3);
-    start(&mut c, &pool, m, &(1..=8).collect::<Vec<_>>(), false);
-    for index in [2, 0, 1] {
-        finish(&mut c, &pool, Piece { index, ..m });
-    }
-    let p = piece(10, Kind::Gather, 19);
-    start(&mut c, &pool, p, &[9], true);
-    let mut pages = BTreeMap::new();
-    for b in c.current.rows[0].batches.iter() {
-        for file in b.files.iter() {
-            let File::Waiting(s) = file else {
-                unreachable!()
-            };
-            let mut pos = waiting::Position::seek(s, &[]).unwrap().unwrap();
-            loop {
-                let (weak, bytes) = pos.allocation();
-                pages.insert(weak.as_ptr() as *const () as usize, (weak, bytes, b.index));
-                if !pos.advance().unwrap() {
-                    break;
-                }
-            }
-        }
-    }
-    let total = pages.values().map(|x| x.1).sum::<usize>();
-    assert!(total > 0);
-    let mut worst = 0;
-    for index in 0..p.of {
-        finish(&mut c, &pool, Piece { index, ..p });
-        let mut extra = 0;
-        for (page, bytes, last) in pages.values() {
-            if *last > index as usize {
-                assert!(page.upgrade().is_some());
-            } else if page.upgrade().is_some() {
-                extra += bytes;
-            }
-        }
-        worst = worst.max(extra);
-        assert!(extra <= total / 8);
-    }
-    println!(
-        "gather allocations={} compressed={total} excess={worst}",
-        pages.len()
-    );
-    let output: usize = c.current.rows[0]
-        .batches
-        .iter()
-        .flat_map(|b| b.files.iter())
-        .map(|f| f.run().stored_len() + f.run().held_bytes())
-        .sum();
-    assert_eq!(pool.ledger().held(Account::Runs), output);
-    assert!(pool.ledger().held(Account::Directory) > 0);
-    drop(c);
-    assert_eq!(pool.ledger().used(), 0);
 }
 
 #[test]

@@ -330,9 +330,13 @@ The internal `run::waiting` jobs operate independently of the write path.
 A flush produces a prefix-compressed key stream with a filter and checksummed
 restart groups. Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
-A key merge renumbers surviving sources and can copy compressed slices into
-a shared pool chunk. An incomplete group can stay in exact allocations.
-The charge follows the backing through its last reference, including snapshots.
+Merges and gathers read a span of keys out of whole files.
+
+A file is the unit in which keys and values are freed. A merge renumbers surviving sources. Flush slices keep allocations of their own until
+a merged file refers to enough of them to fill a pool chunk. It then copies
+the compressed pages it refers to, so a chunk spans no more keys than its file
+and neighbours share no slice afterwards. The charge follows the backing
+through its last reference, including snapshots.
 
 Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
 one current page per source. A new source at capacity takes the oldest
@@ -352,17 +356,18 @@ pages. A point lookup searches from newest to oldest, stopping at the first
 hit including a deletion. A scan compares waiting and packed heap heads
 before requesting the winner's value. Snapshots keep their original picture.
 
-Job preparation cuts neighbouring rows once at weighted key boundaries.
-Both kinds of index know the raw bytes before each fence, exactly or by share
-of the stored bytes, so the samples grow with pieces times rows, not with
-data. Every piece stays below twice the mean unless single fences or records
-weigh more.
-A packed file crossing a cut lends bounded views. Waiting files split their
-keys and separate compressed pages so a shared boundary page lasts through
-its last use. Publication verifies the original roots, then replaces each
-interval independently at the inputs' age. Only a gather or fold covering
-the oldest data can discard deletions. Replaced pictures can be released
-outside publication.
+Starting a job only chooses weighted key boundaries. Both kinds of index
+know the raw bytes before each fence, exactly or by share of the stored bytes,
+so the samples grow with pieces times rows, not with data. Every piece stays
+below twice the mean unless single fences or records weigh more. The input
+rows stay as they are. A worker reads its interval out of the files that reach
+into it and looks up the keys next to it in those that cross its ends.
+Publication takes the interval out of each input row: covered files go,
+crossing ones are replaced by views of what is left, and the output enters at
+the inputs' age. Directory entries therefore grow only with unfinished
+intervals. Beginning verifies the original roots. Only a gather or fold
+covering the oldest data can discard deletions. Replaced pictures can be
+released outside publication.
 
 ## Reads and caches
 

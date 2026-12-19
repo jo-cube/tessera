@@ -33,17 +33,12 @@ impl Point {
             {
                 self.rows += 1;
             }
-            let i = row.batches.partition_point(|b| b.max_key() < key);
-            let Some(batch) = row.batches.get(i) else {
+            let i = row.files.partition_point(|f| f.max_key() < key);
+            let Some(file) = row.files.get(i).filter(|f| f.bounds().0 <= key) else {
                 continue;
             };
-            let j = batch.files.partition_point(|f| f.max_key() < key);
-            let file = &batch.files[j];
-            if file.bounds().0 > key {
-                continue;
-            }
-            match file {
-                File::Waiting(s) => {
+            match &file.data {
+                Data::Waiting(s) => {
                     let probe = s.filter_matches(&mut hash, key);
                     #[cfg(test)]
                     {
@@ -62,15 +57,15 @@ impl Point {
                         }));
                     }
                 }
-                File::Packed(v) => {
+                Data::Packed(run) => {
                     #[cfg(test)]
                     {
-                        self.filters += usize::from(v.run.filter().is_some());
+                        self.filters += usize::from(run.filter().is_some());
                     }
-                    if v.run.excludes(key, &mut hash) {
+                    if run.excludes(key, &mut hash) {
                         continue;
                     }
-                    if let Some((seq, found)) = self.packed.get(v.run.view(), key, 0, None)? {
+                    if let Some((seq, found)) = self.packed.get(run.view(), key, 0, None)? {
                         return Ok(Some(Version {
                             seq,
                             value: self.packed.value(found),
@@ -78,7 +73,7 @@ impl Point {
                     }
                     #[cfg(test)]
                     {
-                        self.false_positives += usize::from(v.run.filter().is_some());
+                        self.false_positives += usize::from(run.filter().is_some());
                     }
                 }
             }
@@ -101,7 +96,7 @@ impl std::fmt::Debug for Picture {
 impl RunList for Picture {
     fn run(&self, position: usize) -> &Packed {
         let row = &self.rows[self.rows.partition_point(|r| r.start <= position) - 1];
-        row.file(position - row.start).run()
+        row.files[position - row.start].run()
     }
 }
 
@@ -131,13 +126,12 @@ impl Eq for Head<'_> {}
 
 impl<'a> Head<'a> {
     fn seek(row: &'a Row, file: usize, start: &[u8]) -> Result<Option<Self>, CorruptRun> {
-        if file == row.batches.weight() {
+        let Some(held) = row.files.get(file) else {
             return Ok(None);
-        }
-        let File::Waiting(s) = row.file(file) else {
-            unreachable!("waiting row")
         };
-        Ok(Position::seek(s, start)?.map(|pos| Self { row, file, pos }))
+        let start = start.max(held.bounds().0);
+        let pos = Position::seek_before(held.keys(), start, held.end())?;
+        Ok(pos.map(|pos| Self { row, file, pos }))
     }
 
     fn step(&mut self) -> Result<bool, CorruptRun> {
@@ -171,20 +165,14 @@ impl<'a> Scan<'a> {
         let mut groups = vec![];
         let mut heads = vec![];
         for row in &picture.rows {
-            if row.batches.is_empty() {
+            if row.files.is_empty() {
                 continue;
             }
             if row.form == Form::Waiting {
-                let i = row.batches.partition_point(|b| b.max_key() < start);
-                if let Some(batch) = row.batches.get(i) {
-                    let at = row.batches.prefix_weight(i)
-                        + batch.files.partition_point(|f| f.max_key() < start);
-                    if let Some(head) = Head::seek(row, at, start)? {
-                        heads.push(head);
-                    }
-                }
+                let at = row.files.partition_point(|f| f.max_key() < start);
+                heads.extend(Head::seek(row, at, start)?);
             } else {
-                groups.push(row.start..row.start + row.batches.weight());
+                groups.push(row.start..row.start + row.files.len());
             }
         }
         let mut packed = MergeCursor::grouped(picture, groups, workspace);

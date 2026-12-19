@@ -156,8 +156,7 @@ fn publication_copies_only_paths_at_both_scales() {
         for index in [0, n / 2, n - 1] {
             let old = c.pin();
             counts.push(finish(&mut c, &pool, Piece { index, ..p }));
-            assert!(old.rows[0].batch(index as usize).is_some());
-            assert!(c.current.rows[0].batch(index as usize).is_none());
+            assert_eq!(old.rows[0].files.len(), c.current.rows[0].files.len() + 1);
         }
         println!("files={n} flush={flush} preparation={prepared} begin={begin} edits={counts:?}");
         assert!(counts.iter().all(|n| *n < 16));

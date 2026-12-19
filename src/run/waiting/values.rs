@@ -1,7 +1,7 @@
 //! Each source holds up to 2048 frames. The low sixteen address bits
 //! select a frame and one of its 32 slots. Small flush slices start exact.
-//! A key merge groups whole slices into immutable chunks once enough are
-//! available. No shared append cursor or partly filled chunk per range.
+//! A key merge moves them into chunks once one of its files fills a chunk.
+//! No shared append cursor or partly filled chunk per range.
 use super::*;
 use crate::block::{BlockBuilder, MAX_VALUE_LEN};
 use crate::chunk::{CHUNK_BYTES, Chunk};
@@ -27,48 +27,43 @@ struct Pages {
     dictionary: Option<Arc<SharedDictionary>>,
     charge: Charge,
 }
+/// Pages as their flush wrote them, or the part of them that one key run
+/// refers to. Page numbers stay those of the flush.
 #[derive(Clone)]
 pub(super) struct Source {
     pages: Arc<Pages>,
-    storage: Storage,
-}
-
-#[derive(Clone)]
-enum Storage {
-    Slice { backing: Arc<Backing>, start: usize },
-    // During a gather each crossing page is shared by just the pieces
-    // that still address it. The small original offset index names it.
-    Part(Arc<Part>),
-}
-
-struct Part {
-    first: usize,
-    frames: Box<[Option<Arc<Backing>>]>,
-    charge: Charge,
+    backing: Arc<Backing>,
+    start: usize,
+    /// Bytes of the pages before the first one that is kept.
+    skipped: usize,
 }
 impl Source {
     #[cfg(test)]
     pub(super) fn damage(&mut self) {
-        let Storage::Slice { backing, start } = &mut self.storage else {
-            unreachable!()
-        };
-        let b = Arc::get_mut(backing).unwrap();
-        b.data.bytes_mut()[*start + frame::HEADER_LEN] ^= 1;
+        let b = Arc::get_mut(&mut self.backing).unwrap();
+        b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
     }
     #[cfg(test)]
-    pub(super) fn allocation(&self, page: usize) -> (std::sync::Weak<dyn Send + Sync>, usize) {
-        let b = match &self.storage {
-            Storage::Slice { backing, .. } => backing,
-            Storage::Part(part) => part.frames[page - part.first].as_ref().unwrap(),
-        };
+    /// What holds a page, its bytes, and those of the page.
+    pub(super) fn allocation(
+        &self,
+        page: usize,
+    ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
         (
-            Arc::downgrade(b) as std::sync::Weak<dyn Send + Sync>,
-            b.data.bytes().len(),
+            Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
+            self.backing.charge.bytes() - size_of::<Backing>(),
+            self.offset(page + 1) - self.offset(page),
         )
     }
     fn bytes(&self) -> usize {
         self.pages.ends.last().copied().unwrap_or(0) as usize
     }
+    /// Where a page starts in what the flush wrote.
+    fn offset(&self, page: usize) -> usize {
+        page.checked_sub(1)
+            .map_or(0, |last| self.pages.ends[last] as usize)
+    }
+    /// Names the pages, wherever their bytes are.
     pub(super) fn id(&self) -> usize {
         Arc::as_ptr(&self.pages) as usize
     }
@@ -82,22 +77,11 @@ impl Source {
         } else {
             pages.ends[page - 1] as usize
         };
-        let slice = match &self.storage {
-            Storage::Slice {
-                backing,
-                start: base,
-            } => backing
-                .data
-                .bytes()
-                .get(*base..)
-                .and_then(|d| d.get(start..end)),
-            Storage::Part(part) => page
-                .checked_sub(part.first)
-                .and_then(|i| part.frames.get(i))
-                .and_then(Option::as_ref)
-                .map(|b| b.data.bytes()),
-        }
-        .ok_or_else(invalid)?;
+        let slice = start
+            .checked_sub(self.skipped)
+            .zip(end.checked_sub(self.skipped))
+            .and_then(|(a, b)| self.backing.data.bytes().get(self.start..)?.get(a..b))
+            .ok_or_else(invalid)?;
         Ok((start, slice))
     }
 
@@ -115,114 +99,76 @@ impl Source {
     }
 }
 
-/// One pass in address order within a source. Only the last page
-/// can straddle the next cut, even when many cuts share a page.
-#[derive(Default)]
-pub(super) struct Split {
-    last: Option<(usize, Arc<Backing>)>,
-    first: usize,
-    frames: Vec<Option<Arc<Backing>>>,
-}
-
-impl Split {
-    pub(super) fn include(
-        &mut self,
-        pool: &ChunkPool,
-        source: &Source,
-        page: usize,
-    ) -> Result<(), CorruptRun> {
-        if self.frames.is_empty() {
-            self.first = page;
-        } else if page == self.first + self.frames.len() - 1 {
-            return Ok(());
-        }
-        if self.last.as_ref().is_none_or(|(n, _)| *n != page) {
-            let frame = match &source.storage {
-                Storage::Part(part) => page
-                    .checked_sub(part.first)
-                    .and_then(|i| part.frames.get(i))
-                    .cloned()
-                    .flatten()
-                    .ok_or_else(|| damaged(page))?,
-                Storage::Slice { .. } => {
-                    let (_, bytes) = source.encoded(page)?;
-                    Arc::new(Backing {
-                        data: Chunk::exact(bytes),
-                        pooled: false,
-                        charge: pool
-                            .ledger()
-                            .charge(Account::Runs, size_of::<Backing>() + bytes.len()),
-                    })
-                }
-            };
-            self.last = Some((page, frame));
-        }
-        self.frames.resize(page - self.first, None);
-        self.frames
-            .push(Some(self.last.as_ref().unwrap().1.clone()));
-        Ok(())
+/// Values loose in allocations of a flush slice each are gathered in chunks
+/// once a file refers to enough of them to fill one. The file copies only the
+/// pages it refers to, so a neighbour sharing a slice keeps no second copy,
+/// and a chunk never spans more keys than the file it was filled for.
+pub(super) fn pool_pages(pool: &ChunkPool, sources: &mut [Source], used: &[Range<usize>]) {
+    const FULL: usize = CHUNK_BYTES * 7 / 8;
+    let loose: Vec<_> = sources
+        .iter()
+        .zip(used)
+        .enumerate()
+        .filter(|(_, (s, _))| !s.backing.pooled && s.bytes() <= CHUNK_BYTES)
+        .map(|(i, (s, pages))| (i, s.offset(pages.start)..s.offset(pages.end)))
+        .collect();
+    if loose.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() < FULL {
+        return;
     }
-
-    pub(super) fn take(&mut self, pool: &ChunkPool, source: &Source) -> Source {
-        let frames = std::mem::take(&mut self.frames).into_boxed_slice();
-        Source {
-            pages: source.pages.clone(),
-            storage: Storage::Part(Arc::new(Part {
-                first: self.first,
-                charge: pool
-                    .ledger()
-                    .charge(Account::Runs, size_of::<Part>() + size_of_val(&*frames)),
-                frames,
-            })),
-        }
-    }
-}
-
-pub(super) fn pool_slices(pool: &ChunkPool, sources: &mut [Source]) {
-    let mut group: Vec<usize> = Vec::new();
-    let mut used = 0;
-    for i in 0..sources.len() {
-        let n = sources[i].bytes();
-        if n == 0
-            || n > CHUNK_BYTES
-            || !matches!(&sources[i].storage, Storage::Slice { backing, .. } if !backing.pooled)
+    let mut rest = loose.as_slice();
+    while !rest.is_empty() {
+        let mut used = 0;
+        let n = rest
+            .iter()
+            .take_while(|(_, bytes)| {
+                used += bytes.len();
+                used <= CHUNK_BYTES
+            })
+            .count();
+        let (group, next) = rest.split_at(n);
+        rest = next;
+        let used = group.iter().map(|(_, bytes)| bytes.len()).sum();
+        if let [(i, bytes)] = group
+            && used < FULL
+            && bytes.len() == sources[*i].bytes()
         {
             continue;
         }
-        if used + n > CHUNK_BYTES {
-            if used >= CHUNK_BYTES * 7 / 8 {
-                let mut chunk = pool.take();
-                let mut at = 0;
-                for &j in &group {
-                    let s: &mut Source = &mut sources[j];
-                    let end = at + s.bytes();
-                    // Only unpooled, exact slices enter a group.
-                    let Storage::Slice { backing, start } = &mut s.storage else {
-                        unreachable!()
-                    };
-                    chunk.bytes_mut()[at..end].copy_from_slice(backing.data.bytes());
-                    *start = at;
-                    at = end;
-                }
-                chunk.set_used_in(pool, used);
-                let backing = Arc::new(Backing {
-                    data: chunk,
-                    pooled: true,
-                    charge: pool
-                        .ledger()
-                        .charge(Account::Runs, used + size_of::<Backing>()),
-                });
-                for &j in &group {
-                    if let Storage::Slice { backing: slot, .. } = &mut sources[j].storage {
-                        *slot = backing.clone();
-                    }
-                }
+        let parts: Vec<_> = group
+            .iter()
+            .map(|(i, bytes)| &sources[*i].backing.data.bytes()[bytes.clone()])
+            .collect();
+        #[cfg(test)]
+        worked(|w| w.page_bytes_copied += used);
+        let data = if used >= FULL {
+            let mut chunk = pool.take();
+            let mut at = 0;
+            for part in parts {
+                chunk.bytes_mut()[at..at + part.len()].copy_from_slice(part);
+                at += part.len();
             }
-            group.clear();
-            used = 0;
+            chunk.set_used_in(pool, used);
+            chunk
+        } else {
+            Chunk::exact_parts(&parts)
+        };
+        let backing = Arc::new(Backing {
+            data,
+            pooled: true,
+            charge: pool
+                .ledger()
+                .charge(Account::Runs, used + size_of::<Backing>()),
+        });
+        let mut at = 0;
+        for (i, bytes) in group {
+            sources[*i] = Source {
+                pages: sources[*i].pages.clone(),
+                backing: backing.clone(),
+                start: at,
+                skipped: bytes.start,
+            };
+            at += bytes.len();
         }
-        group.push(i);
-        used += n;
     }
 }
 
@@ -263,14 +209,13 @@ impl<'d> Flush<'d> {
                 ends: ends.into(),
                 dictionary: self.encoder.dictionary.cloned(),
             }),
-            storage: Storage::Slice {
-                start: 0,
-                backing: Arc::new(Backing {
-                    data: Chunk::exact(data),
-                    pooled: false,
-                    charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
-                }),
-            },
+            start: 0,
+            skipped: 0,
+            backing: Arc::new(Backing {
+                data: Chunk::exact(data),
+                pooled: false,
+                charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
+            }),
         }
     }
     /// Input order is key ascending, sequence descending. A low sequence

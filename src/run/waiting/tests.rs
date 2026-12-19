@@ -3,6 +3,8 @@ use super::{gather::gather, values::Flush};
 use crate::run::{ReadWorkspace, Run};
 use std::collections::BTreeMap;
 
+const ALL: Span<'static> = Span { lo: &[], hi: None };
+
 type Map = BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)>;
 
 fn own(value: Value<'_>) -> Option<Vec<u8>> {
@@ -102,14 +104,24 @@ fn snapshots_and_partial_jobs_preserve_the_ordered_map() {
             for _ in 0..=random() % streams.len() {
                 selected.push(streams.swap_remove(random() % streams.len()));
             }
-            if random().is_multiple_of(3) {
-                packed.push(
-                    gather(&pool, &selected, None, |_| true, |_, s| s)
-                        .unwrap()
-                        .0,
-                );
-            } else {
-                streams.push(merge(&pool, &selected, |_| true).unwrap());
+            let cut = [random() as u8 % 128; 2];
+            let spans = [
+                Span {
+                    lo: &[],
+                    hi: Some(&cut),
+                },
+                Span { lo: &cut, hi: None },
+            ];
+            for span in spans {
+                if random().is_multiple_of(3) {
+                    packed.push(
+                        gather(&pool, &selected, span, None, |_| true, |_, s| s)
+                            .unwrap()
+                            .0,
+                    );
+                } else {
+                    streams.push(merge(&pool, &selected, span, |_| true).unwrap());
+                }
             }
         }
         check(&streams, &packed, seq, &model);
@@ -150,12 +162,12 @@ fn complete_coverage_settles_values_and_checks_identical_versions() {
         u64::MAX - 100
     );
     assert!(matches!(
-        merge(&pool, &[a.clone(), b], |_| true),
+        merge(&pool, &[a.clone(), b], ALL, |_| true),
         Err(Error::Read(ReadError::ConflictingCopies(_)))
     ));
-    let merged = merge(&pool, &[a.clone(), a], |_| false).unwrap();
+    let merged = merge(&pool, &[a.clone(), a], ALL, |_| false).unwrap();
     assert_eq!(merged.n, 1);
-    let (run, _) = gather(&pool, &[merged], None, |_| false, |_, _| 0).unwrap();
+    let (run, _) = gather(&pool, &[merged], ALL, None, |_| false, |_, _| 0).unwrap();
     assert_eq!(
         run.get(b"b", &mut ReadWorkspace::default()).unwrap(),
         Some(Version {
@@ -185,25 +197,33 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
                 .unwrap()
         })
         .collect();
-    let merged = merge(&pool, &streams, |_| true).unwrap();
+    let merged = merge(&pool, &streams, ALL, |_| true).unwrap();
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
     let snapshot = merged.clone();
-    let (packed, loads) = gather(&pool, &[merged], None, |_| false, |_, _| 0).unwrap();
+    let (packed, loads) = gather(
+        &pool,
+        std::slice::from_ref(&merged),
+        ALL,
+        None,
+        |_| false,
+        |_, _| 0,
+    )
+    .unwrap();
     assert_eq!(loads, 48);
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
-    drop(snapshot);
+    drop((merged, snapshot));
     assert_eq!(pool.accounting().1, 0);
     drop(packed);
     let mut broken = streams.pop().unwrap();
     Arc::get_mut(&mut broken).unwrap().sources[0].damage();
     assert!(matches!(
-        gather(&pool, &[broken], None, |_| true, |_, s| s),
+        gather(&pool, &[broken], ALL, None, |_| true, |_, s| s),
         Err(Error::Read(ReadError::Corrupt(_)))
     ));
     let mut bad = streams.pop().unwrap();
     Arc::get_mut(&mut bad).unwrap().data[0] ^= 1;
     assert!(matches!(
-        merge(&pool, &[bad], |_| true),
+        merge(&pool, &[bad], ALL, |_| true),
         Err(Error::Read(ReadError::Corrupt(_)))
     ));
     drop(streams);
@@ -235,8 +255,7 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
                         .unwrap()
                 })
                 .collect();
-            let merged = merge(&pool, &streams, |_| true).unwrap();
-            let inputs = [merged];
+            let inputs = [merge(&pool, &streams, ALL, |_| true).unwrap()];
             let mut scan = Scan::new(&inputs, &[], u64::MAX).unwrap();
             for j in 0..4u8 {
                 for i in 0..sources {
@@ -255,7 +274,7 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
 }
 
 #[test]
-fn a_page_survives_cuts_and_a_fast_neighbour() {
+fn parts_of_a_file_share_a_cached_page_beside_a_fast_neighbour() {
     let pool = ChunkPool::new(0);
     let mut flush = Flush::new(Codec::None, None);
     let quiet = flush
@@ -269,9 +288,11 @@ fn a_page_survives_cuts_and_a_fast_neighbour() {
             }),
         )
         .unwrap();
-    let parts = partition(&pool, &quiet, &[b"m".to_vec(), b"m".to_vec()]).unwrap();
-    assert_eq!(parts[1].0, 2);
-    drop(quiet);
+    let (below, above) = quiet.around(b"m").unwrap();
+    assert_eq!(
+        (below, above),
+        (Some((b"a".to_vec(), 1)), Some(b"z".to_vec()))
+    );
     let hot = flush
         .flush(
             &pool,
@@ -284,8 +305,9 @@ fn a_page_survives_cuts_and_a_fast_neighbour() {
         )
         .unwrap();
     let mut decoder = Values::scan();
-    let a = Position::seek(&parts[0].1, &[]).unwrap().unwrap();
+    let mut a = Position::seek_before(&quiet, &[], 1).unwrap().unwrap();
     assert_eq!(decoder.load(&a).unwrap(), Value::Bytes(b"a"));
+    assert!(!a.advance().unwrap());
     let mut b = Position::seek(&hot, &[]).unwrap().unwrap();
     loop {
         assert_eq!(decoder.load(&b).unwrap(), Value::Bytes(b"value"));
@@ -293,7 +315,94 @@ fn a_page_survives_cuts_and_a_fast_neighbour() {
             break;
         }
     }
-    let z = Position::seek(&parts[1].1, &[]).unwrap().unwrap();
+    let z = Position::seek(&quiet, b"z").unwrap().unwrap();
     assert_eq!(decoder.load(&z).unwrap(), Value::Bytes(b"z"));
     assert_eq!(decoder.loads(), 81);
+}
+
+#[test]
+fn a_cut_keeps_every_version_of_a_key_on_one_side() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::None, None);
+    // Keys 1, 3, 5 ... with 1 to 90 versions each, across restart groups.
+    let rows: Vec<_> = (0..40u8)
+        .flat_map(|i| (0..=u64::from(i) * 37 % 90).map(move |v| ([2 * i + 1], 1000 - v)))
+        .collect();
+    let file = flush
+        .flush(
+            &pool,
+            0,
+            rows.iter().map(|(key, seq)| Record {
+                key,
+                seq: *seq,
+                value: Value::Bytes(b"v"),
+            }),
+        )
+        .unwrap();
+    for cut in 0..82u8 {
+        let (below, above) = file.around(&[cut]).unwrap();
+        let n = rows.partition_point(|(k, _)| k[0] < cut);
+        assert_eq!(below, n.checked_sub(1).map(|i| (rows[i].0.to_vec(), n)));
+        assert_eq!(above, rows.get(n).map(|(k, _)| k.to_vec()));
+        let mut pos = Position::seek_before(&file, &[], n).unwrap();
+        for (key, seq) in &rows[..n] {
+            let p = pos.as_mut().unwrap();
+            assert_eq!(p.head(), (&key[..], *seq, false));
+            if !p.advance().unwrap() {
+                pos = None;
+            }
+        }
+        assert!(pos.is_none());
+        assert!(Position::seek_before(&file, &[cut], n).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_filled_file_copies_only_the_pages_it_refers_to() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::None, None);
+    let data = vec![7; 10_000];
+    // Four slices of half a chunk each. Every record has a page pair.
+    let slices: Vec<_> = (0..4u8)
+        .map(|i| {
+            let keys: Vec<_> = (0..50u8).map(|k| [k, i]).collect();
+            let rows = keys.iter().map(|key| Record {
+                key,
+                seq: 1,
+                value: Value::Bytes(&data),
+            });
+            flush.flush(&pool, 0, rows).unwrap()
+        })
+        .collect();
+    let raw = 4 * 50 * data.len();
+    let half = [
+        Span {
+            lo: &[],
+            hi: Some(&[24]),
+        },
+        Span {
+            lo: &[24],
+            hi: None,
+        },
+    ];
+    let parts: Vec<_> = half
+        .iter()
+        .map(|span| merge(&pool, &slices, *span, |_| true).unwrap())
+        .collect();
+    assert_eq!(parts.len(), 2);
+    drop(slices);
+    let held = pool.ledger().held(Account::Runs);
+    // One page of three records a slice is on both sides.
+    assert!(held < raw + 4 * 3 * data.len() + 20_000, "{held}");
+    let mut scan = Scan::new(&parts, &[], u64::MAX).unwrap();
+    for k in 0..50u8 {
+        for i in 0..4u8 {
+            let r = scan.next().unwrap().unwrap();
+            assert_eq!((r.key, r.value), (&[k, i][..], Value::Bytes(&data)));
+        }
+    }
+    assert!(scan.next().unwrap().is_none());
+    drop(scan);
+    drop(parts);
+    assert_eq!(pool.ledger().used(), 0);
 }

@@ -3,9 +3,11 @@
 //! flush may go below waiting data only because their keys are disjoint.
 //! Snapshots pin the whole picture before any obsolete version can disappear.
 //!
-//! Prepare once outside publication. A job owns neighbouring rows and an
-//! initially empty output at their age. In each half-open interval either
-//! the inputs or the output are present. Workers take just their interval.
+//! Starting a job only chooses its cuts. A job owns neighbouring rows, left
+//! as they are, and an initially empty output at their age. Workers read
+//! their half-open interval out of whole files. Publishing a piece takes the
+//! interval out of the inputs, so either the inputs or the output hold it:
+//! files it covered go, and files it crossed lend what is left of them.
 //! The publisher checks identities and exchanges roots under the planner
 //! lock. Release replaced pictures and finished jobs after unlocking.
 
@@ -15,8 +17,9 @@ use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use crate::run::{
     Run,
-    waiting::{self, Stream},
+    waiting::{self, Span, Stream},
 };
+use std::ops::Range;
 use std::sync::Arc;
 
 mod build;
@@ -27,44 +30,113 @@ mod tests;
 
 type Packed = Run<Vec<u8>>;
 
-struct View {
-    run: Packed,
+#[derive(Clone)]
+enum Data {
+    Waiting(Stream),
+    Packed(Packed),
+}
+
+/// What is left of a key run after a finished interval replaced the others
+/// of its records. A packed run carries the bounds of such a view itself.
+struct Rest {
+    first: Vec<u8>,
+    last: Vec<u8>,
+    /// Rows up to and with `last`.
+    end: usize,
+}
+
+/// A whole file or the rest of one. Files of a row are in key order.
+struct Held {
+    data: Data,
+    rest: Option<Rest>,
     _charge: Charge,
 }
 
 #[derive(Clone)]
-enum File {
-    Waiting(Stream),
-    Packed(Arc<View>),
+struct File(Arc<Held>);
+
+impl std::ops::Deref for File {
+    type Target = Held;
+    fn deref(&self) -> &Held {
+        &self.0
+    }
 }
 
 impl File {
-    fn packed(run: Packed, ledger: &Arc<Ledger>) -> Self {
-        let bounds = run
-            .slice()
-            .map_or(0, |(a, b)| a.len() + b.len() + 2 * size_of::<Vec<u8>>());
-        let bytes = size_of::<View>() + 2 * size_of::<usize>() + bounds;
-        Self::Packed(Arc::new(View {
-            run,
+    fn new(ledger: &Arc<Ledger>, data: Data) -> Self {
+        Self::part(ledger, data, None)
+    }
+
+    fn part(ledger: &Arc<Ledger>, data: Data, rest: Option<Rest>) -> Self {
+        let keys = match (&data, &rest) {
+            (Data::Packed(run), _) => run
+                .slice()
+                .map_or(0, |(a, b)| a.len() + b.len() + 2 * size_of::<Vec<u8>>()),
+            (_, Some(rest)) => rest.first.len() + rest.last.len(),
+            _ => 0,
+        };
+        let bytes = size_of::<Held>() + 2 * size_of::<usize>() + keys;
+        Self(Arc::new(Held {
+            data,
+            rest,
             _charge: ledger.charge(Account::Directory, bytes),
         }))
     }
 
+    /// The records up to the last key below an interval.
+    fn below(&self, (last, end): &(Vec<u8>, usize)) -> Self {
+        self.keep(self.bounds().0, last, *end)
+    }
+
+    /// The records from the first key above an interval on.
+    fn above(&self, first: &[u8]) -> Self {
+        self.keep(first, self.bounds().1, self.end())
+    }
+
+    fn keep(&self, first: &[u8], last: &[u8], end: usize) -> Self {
+        let (first, last) = (first.to_vec(), last.to_vec());
+        let (data, rest) = match &self.data {
+            Data::Waiting(keys) => (Data::Waiting(keys.clone()), Some(Rest { first, last, end })),
+            Data::Packed(run) => (Data::Packed(run.within(first, last)), None),
+        };
+        Self::part(self._charge.ledger(), data, rest)
+    }
+}
+
+impl Held {
     fn bounds(&self) -> (&[u8], &[u8]) {
-        match self {
-            Self::Waiting(file) => file.range().unwrap(),
-            Self::Packed(view) => {
-                let range = view.run.key_range().unwrap();
+        if let Some(rest) = &self.rest {
+            return (&rest.first, &rest.last);
+        }
+        match &self.data {
+            Data::Waiting(keys) => keys.range().unwrap(),
+            Data::Packed(run) => {
+                let range = run.key_range().unwrap();
                 (range.min, range.max)
             }
         }
     }
 
+    fn end(&self) -> usize {
+        match (&self.rest, &self.data) {
+            (Some(rest), _) => rest.end,
+            (None, Data::Waiting(keys)) => keys.n,
+            (None, Data::Packed(_)) => 0,
+        }
+    }
+
+    fn keys(&self) -> &Stream {
+        let Data::Waiting(keys) = &self.data else {
+            unreachable!("waiting row")
+        };
+        keys
+    }
+
     fn run(&self) -> &Packed {
-        let Self::Packed(view) = self else {
+        let Data::Packed(run) = &self.data else {
             unreachable!("packed row")
         };
-        &view.run
+        run
     }
 }
 
@@ -73,6 +145,9 @@ impl Entry for File {
         0
     }
     fn touches(_: usize) {}
+    fn ledger(&self) -> Option<&Arc<Ledger>> {
+        Some(self._charge.ledger())
+    }
     fn max_key(&self) -> &[u8] {
         self.bounds().1
     }
@@ -80,50 +155,25 @@ impl Entry for File {
 
 /// One prebuilt, nonempty, sorted group of files. Construct before publishing.
 #[derive(Clone)]
-pub(super) struct Batch {
-    index: usize,
-    files: Pages<File>,
-}
-
-impl Entry for Batch {
-    fn sequence(&self) -> u64 {
-        0
-    }
-    fn touches(_: usize) {}
-    fn weight(&self) -> usize {
-        self.files.len()
-    }
-    fn ledger(&self) -> Option<&Arc<Ledger>> {
-        self.files.ledger()
-    }
-    fn max_key(&self) -> &[u8] {
-        self.files.last().unwrap().max_key()
-    }
-}
+pub(super) struct Batch(Pages<File>);
 
 impl Batch {
-    fn new(pool: &ChunkPool, index: usize, files: Vec<File>) -> Self {
+    fn new(files: Vec<File>) -> Self {
         assert!(!files.is_empty());
-        assert!(files.windows(2).all(|w| w[0].max_key() < w[1].bounds().0));
-        Self {
-            index,
-            files: Pages::from_iter_in(files, Some(pool.ledger())),
-        }
+        assert!(files.windows(2).all(|w| w[0].bounds().1 < w[1].bounds().0));
+        let ledger = files[0]._charge.ledger().clone();
+        Self(Pages::from_iter_in(files, Some(&ledger)))
     }
     pub(super) fn waiting(pool: &ChunkPool, files: Vec<Stream>) -> Self {
         assert!(files.iter().all(|f| f.n > 0));
-        Self::new(pool, 0, files.into_iter().map(File::Waiting).collect())
+        Self::from_data(pool, files.into_iter().map(Data::Waiting))
     }
     pub(super) fn packed(pool: &ChunkPool, files: Vec<Packed>) -> Self {
         assert!(files.iter().all(|f| f.key_range().is_some()));
-        Self::new(
-            pool,
-            0,
-            files
-                .into_iter()
-                .map(|r| File::packed(r, pool.ledger()))
-                .collect(),
-        )
+        Self::from_data(pool, files.into_iter().map(Data::Packed))
+    }
+    fn from_data(pool: &ChunkPool, files: impl Iterator<Item = Data>) -> Self {
+        Self::new(files.map(|data| File::new(pool.ledger(), data)).collect())
     }
 }
 
@@ -141,24 +191,66 @@ struct Row {
     id: Id,
     form: Form,
     owner: Option<Id>,
-    batches: Pages<Batch>,
+    files: Pages<File>,
     // Rank in the packed cursor's concatenation of stripes.
     start: usize,
 }
 
 impl Row {
-    fn batch_at(&self, index: usize) -> usize {
-        self.batches.partition_point(|b| b.index < index)
+    /// Positions of the files that reach into a span.
+    fn touched(&self, span: Span<'_>) -> Range<usize> {
+        if span.hi.is_some_and(|hi| hi <= span.lo) {
+            return 0..0;
+        }
+        let start = self.files.partition_point(|f| f.bounds().1 < span.lo);
+        let end = span.hi.map_or(self.files.len(), |hi| {
+            self.files.partition_point(|f| f.bounds().0 < hi)
+        });
+        start..end
     }
-    fn batch(&self, index: usize) -> Option<&Batch> {
-        self.batches
-            .get(self.batch_at(index))
-            .filter(|b| b.index == index)
+
+    /// Takes a span out, given the keys next to it.
+    fn clear(&mut self, span: Span<'_>, edges: &Edges) {
+        let touched = self.touched(span);
+        let mut kept = Vec::with_capacity(2);
+        if let Some(file) = self
+            .files
+            .get(touched.start)
+            .filter(|_| !touched.is_empty())
+            && file.bounds().0 < span.lo
+        {
+            kept.push(file.below(edges.below.as_ref().expect(CROSSED)));
+        }
+        if let Some(file) = touched.end.checked_sub(1).and_then(|i| self.files.get(i))
+            && span.hi.is_some_and(|hi| file.bounds().1 >= hi)
+        {
+            kept.push(file.above(edges.above.as_ref().expect(CROSSED)));
+        }
+        // Change entries in place first. Most intervals change one.
+        let mut at = touched.start;
+        let mut kept = kept.into_iter();
+        for _ in touched {
+            if let Some(file) = kept.next() {
+                self.files.set(at, file);
+                at += 1;
+            } else {
+                self.files.remove(at);
+            }
+        }
+        for file in kept {
+            self.files.insert(at, file);
+        }
     }
-    fn file(&self, i: usize) -> &File {
-        let (batch, at) = self.batches.by_weight(i);
-        &batch.files[at]
-    }
+}
+
+const CROSSED: &str = "a file crossing the end of an interval has keys on both sides";
+
+/// Around a finished interval, the last key below it, with the rows up to
+/// it, and the first key above it, in the files that cross its ends.
+#[derive(Default)]
+struct Edges {
+    below: Option<(Vec<u8>, usize)>,
+    above: Option<Vec<u8>>,
 }
 
 /// A clone of the Arc is the only pin a reader needs.
@@ -179,7 +271,7 @@ impl Picture {
             settled &= row.form == Form::Stripe;
             row.start = start;
             if row.form != Form::Waiting {
-                start += row.batches.weight();
+                start += row.files.len();
             }
         }
         let bytes = size_of::<Self>() + 2 * size_of::<usize>() + rows.capacity() * size_of::<Row>();
@@ -232,11 +324,12 @@ impl Picture {
             return Err(Error::Stale);
         }
         let cuts = cuts::choose(inputs, piece.of as usize)?;
-        let divided = inputs
-            .iter()
-            .map(|r| cuts::divide(pool, r, &cuts))
-            .collect::<Result<_, _>>()?;
-        let bytes = size_of::<Job>() + size_of::<Active>() + size_of_val(ids) + piece.of as usize;
+        let bytes = size_of::<Job>()
+            + size_of::<Active>()
+            + size_of_val(ids)
+            + piece.of as usize
+            + size_of_val(&*cuts)
+            + cuts.iter().map(Vec::len).sum::<usize>();
         let job = Arc::new(Job {
             space: self.space,
             id: piece.job,
@@ -245,11 +338,11 @@ impl Picture {
             // A newly extended stripe below a sealed part is disjoint.
             // Being conservative also protects against an incorrect hint.
             bottom: bottom && at == 0 && piece.kind != Kind::Merge,
+            cuts,
             _charge: pool.ledger().charge(Account::Directory, bytes),
         });
         Ok(Prepared {
-            original: inputs.iter().map(|r| r.batches.clone()).collect(),
-            divided,
+            inputs: inputs.iter().map(|r| r.files.clone()).collect(),
             active: Active {
                 job,
                 done: vec![false; piece.of as usize],
@@ -276,12 +369,21 @@ struct Job {
     kind: Kind,
     ids: Box<[Id]>,
     bottom: bool,
+    cuts: Vec<Vec<u8>>,
     _charge: Charge,
 }
 
+impl Job {
+    fn span(&self, index: usize) -> Span<'_> {
+        Span {
+            lo: index.checked_sub(1).map_or(&[], |i| &self.cuts[i]),
+            hi: self.cuts.get(index).map(Vec::as_slice),
+        }
+    }
+}
+
 pub(super) struct Prepared {
-    original: Vec<Pages<Batch>>,
-    divided: Vec<Pages<Batch>>,
+    inputs: Vec<Pages<File>>,
     active: Active,
 }
 
@@ -294,13 +396,15 @@ pub(super) struct Active {
 pub(super) struct Work {
     job: Arc<Job>,
     index: usize,
-    inputs: Vec<Batch>,
+    /// Of each input row, the files that reach into the interval.
+    inputs: Vec<Vec<File>>,
 }
 
 pub(super) struct Output {
     job: Arc<Job>,
     index: usize,
-    batch: Option<Batch>,
+    files: Vec<File>,
+    edges: Vec<Edges>,
     pub(super) size: u64,
 }
 
@@ -335,7 +439,7 @@ impl Catalog {
         space: SpaceId,
         table: Id,
         stripe: Option<Id>,
-        mut batch: Batch,
+        batch: Batch,
     ) -> Result<Arc<Picture>, Error> {
         if space != self.current.space
             || table <= self.last_table
@@ -345,12 +449,12 @@ impl Catalog {
         }
         let mut rows = self.current.rows.clone();
         if let Some(id) = stripe {
-            let first = batch.files.first().unwrap();
-            if !matches!(first, File::Packed(_))
+            let first = batch.0.first().unwrap();
+            if !matches!(first.data, Data::Packed(_))
                 || rows.iter().any(|r| {
-                    r.batches
+                    r.files
                         .last()
-                        .is_some_and(|b| b.max_key() >= first.bounds().0)
+                        .is_some_and(|f| f.max_key() >= first.bounds().0)
                 })
             {
                 return Err(Error::Stale);
@@ -363,7 +467,7 @@ impl Catalog {
                         id,
                         form: Form::Stripe,
                         owner: None,
-                        batches: [batch].into_iter().collect(),
+                        files: batch.0,
                         start: 0,
                     },
                 );
@@ -372,18 +476,19 @@ impl Catalog {
                     .last_mut()
                     .filter(|r| r.id == id && r.owner.is_none())
                     .ok_or(Error::Stale)?;
-                batch.index = last.batches.last().map_or(0, |b| b.index + 1);
-                last.batches.push(batch);
+                for file in batch.0.iter() {
+                    last.files.push(file.clone());
+                }
             }
         } else {
-            if !matches!(batch.files.first(), Some(File::Waiting(_))) {
+            if !matches!(batch.0.first().unwrap().data, Data::Waiting(_)) {
                 return Err(Error::Stale);
             }
             rows.push(Row {
                 id: table,
                 form: Form::Waiting,
                 owner: None,
-                batches: [batch].into_iter().collect(),
+                files: batch.0,
                 start: 0,
             });
         }
@@ -392,24 +497,19 @@ impl Catalog {
     }
 
     pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
-        let Prepared {
-            original,
-            divided,
-            active,
-        } = prepared;
+        let Prepared { inputs, active } = prepared;
         let job = &active.job;
         let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
         if job.space != self.current.space || self.current.rows.iter().any(|r| r.id == job.id) {
             return Err(Error::Stale);
         }
         let mut rows = self.current.rows.clone();
-        let end = at + original.len();
-        for ((r, old), next) in rows[at..end].iter_mut().zip(original).zip(divided) {
-            if r.owner.is_some() || !r.batches.same_root(&old) {
+        let end = at + inputs.len();
+        for (r, seen) in rows[at..end].iter_mut().zip(&inputs) {
+            if r.owner.is_some() || !r.files.same_root(seen) {
                 return Err(Error::Stale);
             }
             r.owner = Some(job.id);
-            r.batches = next;
         }
         let form = match job.kind {
             Kind::Merge => Form::Waiting,
@@ -423,7 +523,7 @@ impl Catalog {
                 id: job.id,
                 form,
                 owner: Some(job.id),
-                batches: Pages::default(),
+                files: Pages::default(),
                 start: 0,
             },
         );
@@ -452,7 +552,7 @@ impl Catalog {
         let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
         let inputs = self.current.rows[at..at + job.ids.len()]
             .iter()
-            .filter_map(|r| r.batch(index).cloned())
+            .map(|r| r.files.range(r.touched(job.span(index))).cloned().collect())
             .collect();
         Ok(Work {
             job: job.clone(),
@@ -468,7 +568,11 @@ impl Catalog {
         output: Output,
     ) -> Result<(Arc<Picture>, Option<Active>), Error> {
         let Output {
-            job, index, batch, ..
+            job,
+            index,
+            files,
+            edges,
+            ..
         } = output;
         let slot = self
             .jobs
@@ -487,21 +591,21 @@ impl Catalog {
         {
             return Err(Error::Stale);
         }
-        for row in &mut rows[at..end] {
-            let i = row.batch_at(index);
-            if row.batches.get(i).is_some_and(|b| b.index == index) {
-                row.batches.remove(i);
-            }
+        for (row, edges) in rows[at..end].iter_mut().zip(&edges) {
+            row.clear(job.span(index), edges);
         }
-        let out = &mut rows[end];
-        if let Some(batch) = batch {
-            out.batches.insert(out.batch_at(index), batch);
+        let out = &mut rows[end].files;
+        if let Some(first) = files.first() {
+            let at = out.partition_point(|f| f.max_key() < first.bounds().0);
+            for (i, file) in files.into_iter().enumerate() {
+                out.insert(at + i, file);
+            }
         }
         active.done[index] = true;
         active.left -= 1;
         let finished = (active.left == 0).then(|| {
             rows[end].owner = None;
-            let empty = rows[end].batches.is_empty() && job.kind != Kind::Merge;
+            let empty = rows[end].files.is_empty() && job.kind != Kind::Merge;
             rows.drain(at..end + usize::from(empty));
             self.jobs.swap_remove(slot)
         });

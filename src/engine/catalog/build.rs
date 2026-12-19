@@ -1,13 +1,15 @@
-//! A worker owns only the groups in its interval. Outputs are sealed
+//! A worker reads its interval from the files that reach into it, and looks
+//! up which keys remain next to it in those that cross. Outputs are sealed
 //! before they can enter the publisher.
 use super::*;
 use crate::run::{
-    Codec, MergeCursor, MergeWorkspace, RunBuilder, RunList, TARGET_BLOCK_COMPRESSED, input_len,
+    Codec, MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList,
+    TARGET_BLOCK_COMPRESSED, input_len,
 };
-use std::ops::Range;
+use std::ops::Bound;
 
 struct Stripes<'a> {
-    batches: &'a [Batch],
+    files: Vec<&'a File>,
     groups: Vec<Range<usize>>,
 }
 impl std::fmt::Debug for Stripes<'_> {
@@ -17,67 +19,78 @@ impl std::fmt::Debug for Stripes<'_> {
 }
 impl RunList for Stripes<'_> {
     fn run(&self, position: usize) -> &Packed {
-        let i = self.groups.partition_point(|r| r.end <= position);
-        self.batches[i].files[position - self.groups[i].start].run()
+        self.files[position].run()
     }
 }
 
 impl Work {
     pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
-        let index = self.index;
-        let (files, size) = if self.job.kind == Kind::Fold {
-            self.fold(pool)?
+        let span = self.job.span(self.index);
+        let (data, size) = if self.job.kind == Kind::Fold {
+            self.fold(pool, span)?
         } else {
             let inputs: Vec<_> = self
                 .inputs
                 .iter()
-                .flat_map(|b| b.files.iter())
-                .map(|file| {
-                    let File::Waiting(keys) = file else {
-                        unreachable!("waiting inputs")
-                    };
-                    keys.clone()
-                })
+                .flatten()
+                .map(|f| f.keys().clone())
                 .collect();
             if self.job.kind == Kind::Merge {
-                let keys = waiting::merge(pool, &inputs, |_| true)?;
+                let keys = waiting::merge(pool, &inputs, span, |_| true)?;
                 let size = keys.weight;
-                (vec![File::Waiting(keys)], size)
+                let files = if size == 0 {
+                    vec![]
+                } else {
+                    vec![Data::Waiting(keys)]
+                };
+                (files, size)
             } else {
-                let (run, _) =
-                    waiting::gather::gather(pool, &inputs, None, |_| !self.job.bottom, |_, s| s)?;
+                let keep = |_: &[u8]| !self.job.bottom;
+                let (run, _) = waiting::gather::gather(pool, &inputs, span, None, keep, |_, s| s)?;
                 let size = run.logical_len() as u64;
-                (vec![File::packed(run, pool.ledger())], size)
+                let files = if size == 0 {
+                    vec![]
+                } else {
+                    vec![Data::Packed(run)]
+                };
+                (files, size)
             }
         };
-        let batch = (size != 0).then(|| Batch::new(pool, index, files));
+        let edges = self.inputs.iter().map(|row| edges(row, span));
         Ok(Output {
+            edges: edges.collect::<Result<_, _>>()?,
             job: self.job,
-            index,
-            batch,
+            index: self.index,
+            files: data
+                .into_iter()
+                .map(|data| File::new(pool.ledger(), data))
+                .collect(),
             size,
         })
     }
 
     /// Use a single packed cursor per stripe even for very many files.
-    fn fold(&self, pool: &ChunkPool) -> Result<(Vec<File>, u64), waiting::Error> {
+    fn fold(&self, pool: &ChunkPool, span: Span<'_>) -> Result<(Vec<Data>, u64), waiting::Error> {
         let mut end = 0;
         let groups = self
             .inputs
             .iter()
-            .map(|b| {
+            .map(|files| {
                 let start = end;
-                end += b.files.len();
+                end += files.len();
                 start..end
             })
+            .filter(|group| !group.is_empty())
             .collect();
         let stripes = Stripes {
-            batches: &self.inputs,
+            files: self.inputs.iter().flatten().collect(),
             groups,
         };
         let mut scratch = MergeWorkspace::default();
         let mut cursor =
             MergeCursor::grouped(&stripes, stripes.groups.iter().cloned(), &mut scratch);
+        let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
+        cursor.seek_range(span.lo, hi, None)?;
         let builder = || RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
         let mut out = builder();
         let mut files = vec![];
@@ -99,7 +112,7 @@ impl Work {
             let r = cursor.current()?.unwrap();
             let weight = input_len(r.key, r.value);
             if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
-                files.push(File::packed(out.finish(), pool.ledger()));
+                files.push(Data::Packed(out.finish()));
                 out = builder();
                 bytes = 0;
             }
@@ -108,8 +121,33 @@ impl Work {
             bytes += weight;
         }
         if bytes > 0 {
-            files.push(File::packed(out.finish(), pool.ledger()));
+            files.push(Data::Packed(out.finish()));
         }
         Ok((files, size))
     }
+}
+
+/// Reads at most a group or two blocks at each end of the interval.
+pub(super) fn edges(row: &[File], span: Span<'_>) -> Result<Edges, waiting::Error> {
+    let mut edges = Edges::default();
+    let mut scratch = ReadWorkspace::default();
+    if let Some(file) = row.first().filter(|f| f.bounds().0 < span.lo) {
+        edges.below = match &file.data {
+            Data::Waiting(keys) => keys.around(span.lo)?.0,
+            Data::Packed(run) => run
+                .bounded(None, Some(span.lo), &mut scratch)?
+                .map(|r| (r.key_range().unwrap().max.to_vec(), 0)),
+        };
+    }
+    if let (Some(file), Some(hi)) = (row.last(), span.hi)
+        && file.bounds().1 >= hi
+    {
+        edges.above = match &file.data {
+            Data::Waiting(keys) => keys.around(hi)?.1,
+            Data::Packed(run) => run
+                .bounded(Some(hi), None, &mut scratch)?
+                .map(|r| r.key_range().unwrap().min.to_vec()),
+        };
+    }
+    Ok(edges)
 }
