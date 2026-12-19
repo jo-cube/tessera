@@ -460,3 +460,19 @@ fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
         assert_eq!(ordered.get(&[i]).unwrap(), Some(vec![i]));
     }
 }
+
+#[test]
+fn a_single_piece_gather_invalidates_readers_once() {
+    let e = engine(2);
+    let ks = e.keyspace("changes").unwrap();
+    ks.put(b"z", b"first").unwrap();
+    e.flush().unwrap();
+    let before = e.core.dir_version();
+    ks.put(b"a", b"second").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    // One flush, one gather and one fold of two equally sized stripes.
+    assert_eq!(e.core.dir_version() - before, 3);
+    assert_eq!(ks.get(b"a").unwrap().unwrap(), b"second");
+    assert_eq!(ks.get(b"z").unwrap().unwrap(), b"first");
+}

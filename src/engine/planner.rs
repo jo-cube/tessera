@@ -668,8 +668,7 @@ impl Planner {
         }
     }
 
-    /// Check the sleep decision independently, without consuming a claim.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// Whether a sleeper could take a piece, without consuming a claim.
     pub(super) fn ready(&self) -> bool {
         let ahead = self.running < self.limits.workers.div_ceil(2)
             || self.pressing == 0

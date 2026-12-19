@@ -1170,11 +1170,14 @@ impl Core {
                     .pictures
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|p| p.version != current) {
+                // A slower publisher can reach this cache after a newer
+                // one. Leave newer pins in place.
+                if slot.as_ref().is_some_and(|p| p.version < current) {
                     let retired = slot.take();
                     drop(slot);
                     drop(retired);
                 }
+                continue;
             }
             let mut guard = cache.cached.lock().unwrap_or_else(PoisonError::into_inner);
             if guard

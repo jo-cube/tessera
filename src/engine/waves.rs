@@ -348,7 +348,7 @@ impl Pool {
             self.changed(&s);
             return Ok(());
         };
-        if !s.spaces[&id].catalog.active(piece.job) {
+        let old = if !s.spaces[&id].catalog.active(piece.job) {
             let picture = s.spaces[&id].catalog.pin();
             let (ids, bottom) = s.planner.inputs(piece.job).unwrap();
             let ids = ids.to_vec();
@@ -363,23 +363,20 @@ impl Pool {
                 self.changed(&s);
                 return Ok(());
             };
+            // Reserving the rows changes no key or file. Readers can
+            // keep their pins until an interval is actually replaced.
             let old = space.catalog.begin(prepared).map_err(catalog_error)?;
             s.planner.preparing(piece, false);
-            core.gates.dir_version.fetch_add(1, Ordering::Release);
-            drop(s);
-            self.work.notify_all();
-            core.evict_reader_caches();
-            drop(old);
-            s = self.state.lock().unwrap();
-        }
-        let Some(space) = s.spaces.get(&id) else {
-            s.planner.give_back(piece);
             self.changed(&s);
-            return Ok(());
+            Some(old)
+        } else {
+            None
         };
+        let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let dictionary = space.context.active();
         drop(s);
+        drop(old);
         let output = work
             .build_with(&core.chunks, || packed(core, dictionary.as_ref()))
             .map_err(data_error)?;
@@ -411,7 +408,7 @@ impl Pool {
     fn changed(&self, s: &State) {
         if s.planner.idle() {
             self.done.notify_all();
-        } else {
+        } else if s.planner.ready() {
             self.work.notify_all();
         }
     }
@@ -449,8 +446,9 @@ impl Pool {
         table.slices.insert(piece.index, slice);
         if table.slices.len() != piece.of as usize {
             let ready = s.planner.flushed(piece, &held);
+            // No cohort can publish yet. At most one additional worker
+            // may now work ahead, and this worker asks again immediately.
             debug_assert!(ready.is_empty());
-            self.changed(&s);
             return Ok(());
         }
         let slices = std::mem::take(&mut table.slices);

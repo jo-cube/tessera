@@ -390,7 +390,8 @@ cohorts. Consecutive scans can reuse that cut while the partition range,
 write counter and directory version match. The reader releases the table
 pins before a point read or a multi-get and never pools them.
 
-Readers cache pictures of the keyspaces they touch. Publication advances the
+Readers cache pictures of the keyspaces they touch. Reserving job inputs leaves
+cached pictures valid. Publishing changed files advances the
 directory version before removing a cohort and evicts idle pins outside the
 scheduler lock. A reader moves its pins out during use and returns them only
 if the version still matches. A scan keeps its pins until the next reader
