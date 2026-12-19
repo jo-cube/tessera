@@ -15,7 +15,14 @@ struct Target {
 
 pub(super) struct Bounds {
     cuts: Vec<Vec<u8>>,
-    ranges: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    ranges: Vec<Range>,
+}
+
+struct Range {
+    id: u32,
+    first: Vec<u8>,
+    last: Vec<u8>,
+    ascending: bool,
 }
 
 impl Bounds {
@@ -27,10 +34,23 @@ impl Bounds {
             // Prefixes end with a byte below 128, so this cannot overflow.
             let mut end = prefix.as_bytes().to_vec();
             *end.last_mut().unwrap() += 1;
+            // With no older keys, disjointness alone says nothing about
+            // append order. Sample the first few keys in each partition
+            // during the lower-bound seek. A mistaken prediction costs
+            // work only. The high key still proves every later extension.
+            let mut ascending = true;
             let first = cohort
                 .tables()
-                .filter_map(|t| t.iter_from_in(prefix.key(&[])).next())
-                .map(|r| r.key)
+                .filter_map(|t| {
+                    let mut rows = t.iter_from_in(prefix.key(&[])).peekable();
+                    let first = rows.peek()?.key;
+                    ascending = ascending
+                        && rows
+                            .take(8)
+                            .take_while(|r| r.key.starts_with(prefix.as_bytes()))
+                            .is_sorted_by_key(|r| r.seq);
+                    Some(first)
+                })
                 .min()
                 .and_then(|k| k.strip_prefix(prefix.as_bytes()));
             if let Some(first) = first {
@@ -39,7 +59,12 @@ impl Bounds {
                     .filter_map(|t| t.before(&end))
                     .max()
                     .unwrap();
-                ranges.push((id, first.to_vec(), last[prefix.as_bytes().len()..].to_vec()));
+                ranges.push(Range {
+                    id,
+                    first: first.to_vec(),
+                    last: last[prefix.as_bytes().len()..].to_vec(),
+                    ascending,
+                });
             }
         }
         Self { cuts, ranges }
@@ -47,11 +72,17 @@ impl Bounds {
 
     pub(super) fn install(self, state: &mut State) -> Plan {
         let mut spaces = BTreeMap::new();
-        for (id, first, last) in self.ranges {
+        for Range {
+            id,
+            first,
+            last,
+            ascending,
+        } in self.ranges
+        {
             let Some(space) = state.spaces.get_mut(&id) else {
                 continue;
             };
-            let above = space.high.as_ref().is_none_or(|high| first > *high);
+            let above = space.high.as_ref().map_or(ascending, |high| first > *high);
             if space.high.as_ref().is_none_or(|high| last > *high) {
                 space.high = Some(last);
             }

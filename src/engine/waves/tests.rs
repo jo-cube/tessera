@@ -426,3 +426,28 @@ fn unchanged_tail_scans_reuse_their_table_and_picture_pins() {
         shared_writes::SharedWrites::default()
     );
 }
+
+#[test]
+fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
+    let e = engine(2);
+    let random = e.keyspace("random").unwrap();
+    let ordered = e.keyspace("ordered").unwrap();
+    for i in (0..64u8).rev() {
+        random.put(&[i], &[i]).unwrap();
+    }
+    // Only packed files contribute to the packed allocation count.
+    assert_eq!(e.flush().unwrap().held_bytes, 0);
+    for i in 0..64u8 {
+        ordered.put(&[i], &[i]).unwrap();
+    }
+    assert!(e.flush().unwrap().held_bytes > 0);
+    for i in 0..64u8 {
+        random.put(&[i], &[i + 1]).unwrap();
+    }
+    assert_eq!(e.flush().unwrap().held_bytes, 0);
+    e.wait_for_compaction().unwrap();
+    for i in 0..64u8 {
+        assert_eq!(random.get(&[i]).unwrap(), Some(vec![i + 1]));
+        assert_eq!(ordered.get(&[i]).unwrap(), Some(vec![i]));
+    }
+}
