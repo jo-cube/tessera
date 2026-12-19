@@ -1,5 +1,5 @@
 //! One immutable picture per keyspace, oldest row first. For any key,
-//! sequence ranges of successive rows are strictly increasing. An ordered
+//! successive rows contain strictly newer updates. An ordered
 //! flush may go below waiting data only because their keys are disjoint.
 //! Snapshots pin the whole picture before any obsolete version can disappear.
 //!

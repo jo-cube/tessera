@@ -67,7 +67,7 @@ impl Work {
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
                 // Sample filters, including deletes, without decoding older values.
-                let sample = |key: &[u8], seq| {
+                let sample = |key: &[u8], _| {
                     if !self.older.is_empty() && rows.is_multiple_of(1024) {
                         sampled += 1;
                         let mut hash = None;
@@ -80,7 +80,7 @@ impl Work {
                         hits += u64::from(hit);
                     }
                     rows += 1;
-                    seq
+                    0
                 };
                 let (run, _) =
                     waiting::gather::build(pool, &inputs, span, builder(), keep, sample)?;
@@ -136,7 +136,7 @@ impl Work {
         };
         let mut scratch = MergeWorkspace::default();
         let mut cursor =
-            MergeCursor::grouped(&stripes, stripes.groups.iter().cloned(), &mut scratch);
+            MergeCursor::grouped(&stripes, stripes.groups.iter().rev().cloned(), &mut scratch);
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         cursor.seek_range(span.lo, hi, None)?;
 
@@ -146,7 +146,8 @@ impl Work {
         let mut size = 0;
         let mut bytes = 0;
         while cursor.advance()? {
-            cursor.collapse_copies()?;
+            // Equal keys are different ages. The first input wins, even
+            // for a tombstone that is itself discarded at the bottom.
             let (key, _, delete) = cursor.current_key().unwrap();
             if previous.as_deref() == Some(key) {
                 continue;
@@ -164,12 +165,12 @@ impl Work {
                 out = builder();
                 bytes = 0;
             }
-            match out.add(r.key, r.seq, r.value) {
+            match out.add(r.key, 0, r.value) {
                 Err(crate::block::BuildError::RunFull) if bytes > 0 => {
                     files.push(Data::Packed(out.finish()));
                     out = builder();
                     bytes = 0;
-                    out.add(r.key, r.seq, r.value)?;
+                    out.add(r.key, 0, r.value)?;
                 }
                 result => result?,
             }

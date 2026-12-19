@@ -201,8 +201,9 @@ impl<'a> MergeCursor<'a> {
     /// `runs` read as one input with one decoding buffer.
     ///
     /// Each group's runs must have strictly disjoint key ranges, in key order,
-    /// and no group may be empty. Ranges must ascend, because a conflict
-    /// between copies reports the positions of the two runs, lower first.
+    /// and no group may be empty. Callers checking for conflicting copies
+    /// use ascending ranges to report the lower run position first.
+    /// Catalogs instead supply newest groups first to break ties.
     pub(crate) fn grouped<I>(
         runs: &'a dyn RunList,
         groups: I,
@@ -487,7 +488,7 @@ impl<'a> MergeCursor<'a> {
     }
 
     /// The input position holding the current record.
-    pub(super) fn current_input(&self) -> Option<usize> {
+    pub(crate) fn current_input(&self) -> Option<usize> {
         Some(self.cursors[*self.heap.first()?].position())
     }
 

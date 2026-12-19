@@ -2,7 +2,7 @@
 //! decides the result. A scan lends its winning head separately from
 //! loading its record so a table can hide it without fetching a value.
 use super::*;
-use crate::block::{Record, Version, cmp_internal};
+use crate::block::{Record, Version};
 use crate::run::{CorruptRun, LookupWorkspace, MergeCursor, MergeWorkspace, RunList};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -118,14 +118,18 @@ impl RunList for Picture {
 
 struct Head<'a> {
     row: &'a Row,
+    age: usize,
     file: usize,
     pos: Position<'a>,
 }
 impl Ord for Head<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let (a, s, _) = self.pos.head();
-        let (b, t, _) = other.pos.head();
-        cmp_internal(b, t, a, s)
+        other
+            .pos
+            .head()
+            .0
+            .cmp(self.pos.head().0)
+            .then(self.age.cmp(&other.age))
     }
 }
 impl PartialOrd for Head<'_> {
@@ -144,6 +148,7 @@ impl<'a> Head<'a> {
     fn seek(
         spare: &mut Vec<u8>,
         row: &'a Row,
+        age: usize,
         file: usize,
         start: &[u8],
     ) -> Result<Option<Self>, CorruptRun> {
@@ -152,7 +157,12 @@ impl<'a> Head<'a> {
         };
         let start = start.max(held.bounds().0);
         let pos = Position::seek_with(held.keys(), start, held.end(), spare)?;
-        Ok(pos.map(|pos| Self { row, file, pos }))
+        Ok(pos.map(|pos| Self {
+            row,
+            age,
+            file,
+            pos,
+        }))
     }
 
     fn step(&mut self, keys: &mut Vec<Vec<u8>>) -> Result<bool, CorruptRun> {
@@ -160,7 +170,7 @@ impl<'a> Head<'a> {
             return Ok(true);
         }
         let mut spare = self.pos.take_key();
-        if let Some(next) = Self::seek(&mut spare, self.row, self.file + 1, &[])? {
+        if let Some(next) = Self::seek(&mut spare, self.row, self.age, self.file + 1, &[])? {
             *self = next;
             Ok(true)
         } else {
@@ -213,14 +223,14 @@ impl<'a> Scan<'a> {
         groups.clear();
         let mut heads: Vec<Head<'a>> = std::mem::take(&mut scratch.heads);
         scratch.values.begin_scan();
-        for row in &picture.rows {
+        for (age, row) in picture.rows.iter().enumerate().rev() {
             if row.files.is_empty() {
                 continue;
             }
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
                 let mut spare = scratch.keys.pop().unwrap_or_default();
-                if let Some(head) = Head::seek(&mut spare, row, at, start)? {
+                if let Some(head) = Head::seek(&mut spare, row, age, at, start)? {
                     heads.push(head);
                 } else {
                     scratch.keys.push(spare);
@@ -262,10 +272,16 @@ impl<'a> Scan<'a> {
             self.packed.advance()?;
         }
         let waiting = self.waiting.peek().map(|h| h.pos.head());
-        self.from_waiting = waiting.is_some_and(|(k, s, _)| {
+        // A gather can finish ahead of an older waiting row. Its files
+        // then follow that row's start in the packed concatenation.
+        self.from_waiting = self.waiting.peek().is_some_and(|head| {
             self.packed
                 .current_key()
-                .is_none_or(|(p, t, _)| cmp_internal(k, s, p, t).is_lt())
+                .is_none_or(|(p, ..)| match head.pos.head().0.cmp(p) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => self.packed.current_input().unwrap() < head.row.start,
+                })
         });
         let next = if self.from_waiting {
             waiting

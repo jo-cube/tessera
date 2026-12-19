@@ -24,8 +24,8 @@ fn records(data: &Records) -> Vec<([u8; 4], u64, Value<'_>)> {
 
 fn packed(pool: &ChunkPool, data: &Records) -> Packed {
     let mut b = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
-    for (k, s, v) in records(data) {
-        b.add(&k, s, v).unwrap();
+    for (k, _, v) in records(data) {
+        b.add(&k, 0, v).unwrap();
     }
     b.finish()
 }
@@ -55,8 +55,8 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut point = Point::default();
     for (&key, (s, v)) in model {
         let found = point.get(pic, &key.to_be_bytes()).unwrap();
-        let got = found.and_then(|r| live(r.value).map(|v| (r.seq, v)));
-        assert_eq!(got, v.clone().map(|v| (*s, v)), "point {key}, {pic:?}");
+        let got = found.and_then(|r| live(r.value));
+        assert_eq!(&got, v, "point {key}, expected update {s}, {pic:?}");
     }
     assert!(point.get(pic, b"missing").unwrap().is_none());
     let mut workspace = MergeWorkspace::default();
@@ -65,12 +65,16 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut want = model.range(start..).filter(|(_, (_, v))| v.is_some());
     let mut previous = None;
     while scan.advance().unwrap() {
-        let (key, seq, delete) = scan.head().unwrap();
+        let (key, _, delete) = scan.head().unwrap();
         let key = u32::from_be_bytes(key.try_into().unwrap());
         assert!(previous.is_none_or(|p| p < key));
         previous = Some(key);
         let (s, v) = &model[&key];
-        assert_eq!((*s, v.is_none()), (seq, delete), "scan {key}, {pic:?}");
+        assert_eq!(
+            v.is_none(),
+            delete,
+            "scan {key}, expected update {s}, {pic:?}"
+        );
         if !delete {
             assert_eq!(*want.next().unwrap().0, key);
             let r = scan.record().unwrap();
@@ -146,7 +150,11 @@ impl Model {
                 self.rng.below(80) as u32
             };
             self.sequence += 1;
-            let v = (self.rng.below(4) != 0).then(|| vec![self.sequence as u8; self.rng.below(10)]);
+            let v = (self.rng.below(4) != 0).then(|| {
+                let mut bytes = self.sequence.to_be_bytes().to_vec();
+                bytes.extend(vec![0; self.rng.below(10)]);
+                bytes
+            });
             data.insert(k, (self.sequence, v));
         }
         let size = records(&data)
@@ -197,7 +205,13 @@ impl Model {
             self.catalog
                 .flush(self.space, published.table, stripe, batch)
                 .unwrap();
-            self.model.extend(table.data);
+            // The oracle retains original sequences even when publication
+            // changes physical row order or an output loses its inputs.
+            for (key, update) in table.data {
+                if self.model.get(&key).is_none_or(|old| old.0 < update.0) {
+                    self.model.insert(key, update);
+                }
+            }
             check(&self.catalog.current, &self.model, 0);
         }
     }
@@ -453,7 +467,7 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
             (1..=300).rev().map(|seq| Record {
                 key: if seq == 1 { b"z" } else { b"" },
                 seq,
-                value: Value::Bytes(b"x"),
+                value: Value::Bytes(if seq == 300 { b"winner" } else { b"x" }),
             }),
         )
         .unwrap();
@@ -469,8 +483,14 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
         finish(&mut c, &pool, p);
         assert!(matches!(c.take(p), Err(Error::Stale)));
         let mut pt = Point::default();
-        assert_eq!(pt.get(&c.current, b"").unwrap().unwrap().seq, 300);
-        assert_eq!(pt.get(&c.current, b"z").unwrap().unwrap().seq, 1);
+        assert_eq!(
+            pt.get(&c.current, b"").unwrap().unwrap().value,
+            Value::Bytes(b"winner")
+        );
+        assert_eq!(
+            pt.get(&c.current, b"z").unwrap().unwrap().value,
+            Value::Bytes(b"x")
+        );
     }
     assert_eq!(nonempty, 2);
 }
@@ -537,3 +557,57 @@ fn a_fold_releases_files_when_the_last_view_leaves() {
 
 mod counts;
 mod start;
+
+#[test]
+fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
+    let pool = ChunkPool::new(0);
+    let mut c = Catalog::new(&pool, 1);
+    let mut oracle = Records::new();
+    let mut pins = vec![];
+    for id in 1..=4 {
+        let mut rows = if id == 4 {
+            data(128..132, id)
+        } else {
+            data(0..96, id)
+        };
+        if id == 2 || id == 3 {
+            for (&key, (_, value)) in &mut rows {
+                if key % if id == 2 { 2 } else { 3 } == 0 {
+                    *value = None;
+                }
+            }
+        }
+        let batch = if id == 1 || id == 4 {
+            Batch::packed(&pool, vec![packed(&pool, &rows)])
+        } else {
+            Batch::waiting(&pool, vec![waiting(&pool, &rows)])
+        };
+        c.flush(1, id, (id == 1 || id == 4).then_some(1), batch)
+            .unwrap();
+        for (k, update) in rows {
+            if oracle.get(&k).is_none_or(|old| old.0 < update.0) {
+                oracle.insert(k, update);
+            }
+        }
+        check(&c.current, &oracle, 0);
+        pins.push((c.pin(), oracle.clone()));
+    }
+    // The later gather finishes first, then the two packed outputs fold
+    // above a still older stripe. Its tombstones must survive that fold.
+    for (id, kind, inputs, bottom) in [
+        (5, Kind::Gather, [3].as_slice(), false),
+        (6, Kind::Gather, &[2], false),
+        (7, Kind::Fold, &[6, 5], false),
+        (8, Kind::Fold, &[1, 7], true),
+    ] {
+        let job = piece(id, kind, 4);
+        start(&mut c, &pool, job, inputs, bottom);
+        for index in [2, 0, 3, 1] {
+            finish(&mut c, &pool, Piece { index, ..job });
+            check(&c.current, &oracle, 0);
+        }
+    }
+    for (pin, expected) in pins {
+        check(&pin, &expected, 0);
+    }
+}

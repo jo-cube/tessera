@@ -178,7 +178,7 @@ impl Plan {
                     builder = packed(core, dictionary);
                     bytes = 0;
                 }
-                builder.add(r.key, r.seq, r.value)?;
+                builder.add(r.key, 0, r.value)?;
                 bytes += n;
             }
             files.push(builder.finish());
