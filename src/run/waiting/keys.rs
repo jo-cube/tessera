@@ -13,6 +13,7 @@ pub(super) struct Restart {
     start: u32,
     head: std::ops::Range<u32>,
     crc: u32,
+    weight: u64,
 }
 impl Keys {
     pub(super) fn head(&self, r: &Restart) -> &[u8] {
@@ -58,6 +59,7 @@ impl Encoder {
                 start: self.data.len() as u32,
                 head: start..self.heads.len() as u32,
                 crc: 0,
+                weight: 0,
             });
             0
         } else {
@@ -95,6 +97,8 @@ impl Encoder {
         self.prev.clear();
         self.prev.extend_from_slice(key);
         self.hashes.add(key);
+        self.index.last_mut().unwrap().weight +=
+            (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
         self.n += 1;
         Ok(())
     }
@@ -231,5 +235,11 @@ impl<'a> Cursor<'a> {
         }
         self.data = rest;
         Ok(true)
+    }
+}
+
+impl Keys {
+    pub(crate) fn weights(&self) -> impl Iterator<Item = (&[u8], u64)> {
+        self.index.iter().map(|r| (self.head(r), r.weight))
     }
 }

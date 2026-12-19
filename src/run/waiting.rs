@@ -147,13 +147,12 @@ struct Head<'a> {
     cursor: Cursor<'a>,
 }
 
-/// Small fan-in. Only one head per input mutates at each step.
+/// Only the minimum moves, so the heap needs just a sift down.
 struct Heads<'a> {
     active: Vec<Head<'a>>,
     runs: &'a [Stream],
     key: Vec<u8>,
     copies: [Decoder; 2],
-    pending: Option<usize>,
 }
 impl<'a> Heads<'a> {
     fn new(runs: &'a [Stream], start: &[u8], point: bool) -> Result<Self, Error> {
@@ -169,30 +168,48 @@ impl<'a> Heads<'a> {
                 active.push(Head { input, cursor });
             }
         }
-        Ok(Self {
+        let mut heads = Self {
             active,
             runs,
             key: Vec::new(),
             copies: Default::default(),
-            pending: None,
-        })
+        };
+        for i in (0..heads.active.len() / 2).rev() {
+            heads.sift(i);
+        }
+        Ok(heads)
     }
     fn advance(&mut self, i: usize) -> Result<(), CorruptRun> {
         if !self.active[i].cursor.step()? {
             self.active.swap_remove(i);
         }
+        self.sift(i);
         Ok(())
     }
+    fn sift(&mut self, mut i: usize) {
+        let before = |a: &Head<'_>, b: &Head<'_>| {
+            let (a, b) = (&a.cursor, &b.cursor);
+            cmp_internal(&a.key, a.meta.seq, &b.key, b.meta.seq).is_lt()
+        };
+        while 2 * i + 1 < self.active.len() {
+            let mut j = 2 * i + 1;
+            if j + 1 < self.active.len() && before(&self.active[j + 1], &self.active[j]) {
+                j += 1;
+            }
+            if !before(&self.active[j], &self.active[i]) {
+                break;
+            }
+            self.active.swap(i, j);
+            i = j;
+        }
+    }
     fn best(&self) -> Option<usize> {
-        (0..self.active.len()).min_by(|&a, &b| {
-            let (a, b) = (&self.active[a].cursor, &self.active[b].cursor);
-            cmp_internal(&a.key, a.meta.seq, &b.key, b.meta.seq)
-        })
+        (!self.active.is_empty()).then_some(0)
     }
     /// Collapse identical copies before dropping older versions. Snapshot
     /// sequence filtering applies to the pinned input set only.
     fn next(&mut self, at: u64) -> Result<Option<Entry<'_>>, Error> {
-        while let Some(i) = self.pending.take().or_else(|| self.best()) {
+        while let Some(i) = self.best() {
             self.key.clear();
             self.key.extend_from_slice(&self.active[i].cursor.key);
             let mut winner = None;
@@ -216,7 +233,6 @@ impl<'a> Heads<'a> {
                 self.advance(j)?;
                 let Some(next) = self.best() else { break };
                 if self.active[next].cursor.key != self.key {
-                    self.pending = Some(next);
                     break;
                 }
                 j = next;
@@ -278,4 +294,104 @@ impl Reader {
             value: self.0.value(runs, input, m)?,
         }))
     }
+}
+
+/// A position in one file. Its value can wait until after arbitration
+/// with other rows and the tables above them.
+pub(crate) struct Position<'a>(&'a Stream, Cursor<'a>);
+impl<'a> Position<'a> {
+    pub(crate) fn seek(file: &'a Stream, start: &[u8]) -> Result<Option<Self>, CorruptRun> {
+        Ok(Cursor::seek(file, start)?.map(|cursor| Self(file, cursor)))
+    }
+    pub(crate) fn head(&self) -> (&[u8], u64, bool) {
+        (&self.1.key, self.1.meta.seq, self.1.meta.len == DELETE)
+    }
+    pub(crate) fn weight(&self) -> u64 {
+        (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64
+    }
+    pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {
+        self.1.step()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Values(Decoder);
+impl Values {
+    pub(crate) fn scan() -> Self {
+        Self(Decoder::scan())
+    }
+    pub(crate) fn load(&mut self, pos: &Position<'_>) -> Result<Value<'_>, CorruptRun> {
+        self.0.value(std::slice::from_ref(pos.0), 0, pos.1.meta)
+    }
+    pub(crate) fn loads(&self) -> usize {
+        self.0.loads
+    }
+}
+
+impl Keys {
+    pub(crate) fn filter_matches(&self, hash: &mut Option<u64>, key: &[u8]) -> Option<bool> {
+        self.filter
+            .as_ref()
+            .map(|f| f.may_contain(*hash.get_or_insert_with(|| super::key_hash(key))))
+    }
+}
+
+/// Splits a crossing file in one key pass. A key merge keeps source
+/// references. A gather separates their compressed pages at this point
+/// so completing one interval can return their storage independently.
+pub(crate) fn partition(
+    pool: &ChunkPool,
+    file: &Stream,
+    cuts: &[Vec<u8>],
+    gather: bool,
+) -> Result<Vec<(usize, Stream)>, Error> {
+    if cuts.is_empty() {
+        return Ok(vec![(0, file.clone())]);
+    }
+    let mut out = Vec::new();
+    let Some(mut cursor) = Cursor::seek(file, &[])? else {
+        return Ok(out);
+    };
+    let mut split: Vec<_> = (0..file.sources.len())
+        .map(|_| values::Split::default())
+        .collect();
+    let mut mapping = vec![None; file.sources.len()];
+    let mut more = true;
+    while more {
+        let at = cuts.partition_point(|k| k <= &cursor.key);
+        let mut keys = Encoder::new(file.n / (cuts.len() + 1), file.base);
+        let mut used = Vec::new();
+        loop {
+            let mut m = cursor.meta;
+            if m.bytes() != 0 {
+                let src = m.source();
+                let dest = *mapping[src].get_or_insert_with(|| {
+                    used.push(src);
+                    used.len() - 1
+                });
+                if gather {
+                    split[src].include(pool, &file.sources[src], m.page())?;
+                }
+                m.addr = ((dest as u32) << 16) | (m.addr & 0xffff);
+            }
+            keys.push(&cursor.key, m)?;
+            more = cursor.step()?;
+            if !more || cuts.get(at).is_some_and(|end| cursor.key >= *end) {
+                break;
+            }
+        }
+        let sources = used
+            .into_iter()
+            .map(|i| {
+                mapping[i] = None;
+                if gather {
+                    split[i].take(pool, &file.sources[i])
+                } else {
+                    file.sources[i].clone()
+                }
+            })
+            .collect();
+        out.push((at, keys.finish(pool, sources)));
+    }
+    Ok(out)
 }

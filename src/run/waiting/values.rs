@@ -9,6 +9,7 @@ use crate::run::{
     codec::{Compressor, Decompressor},
     frame::{self, Frame},
 };
+use std::collections::HashMap;
 
 const SLOTS: usize = 32;
 const DIRECTORY: usize = (SLOTS + 1) * 2;
@@ -29,19 +30,39 @@ struct Pages {
 #[derive(Clone)]
 pub(super) struct Source {
     pages: Arc<Pages>,
-    backing: Arc<Backing>,
-    start: usize,
+    storage: Storage,
+}
+
+#[derive(Clone)]
+enum Storage {
+    Slice { backing: Arc<Backing>, start: usize },
+    // During a gather each crossing page is shared by just the pieces
+    // that still address it. The small original offset index names it.
+    Part(Arc<Part>),
+}
+
+struct Part {
+    first: usize,
+    frames: Box<[Option<Arc<Backing>>]>,
+    charge: Charge,
 }
 impl Source {
     #[cfg(test)]
     pub(super) fn damage(&mut self) {
-        let b = Arc::get_mut(&mut self.backing).unwrap();
-        b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
+        let Storage::Slice { backing, start } = &mut self.storage else {
+            unreachable!()
+        };
+        let b = Arc::get_mut(backing).unwrap();
+        b.data.bytes_mut()[*start + frame::HEADER_LEN] ^= 1;
     }
     fn bytes(&self) -> usize {
         self.pages.ends.last().copied().unwrap_or(0) as usize
     }
-    fn frame(&self, page: usize) -> Result<Frame<'_>, CorruptRun> {
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.pages) as usize
+    }
+
+    fn encoded(&self, page: usize) -> Result<(usize, &[u8]), CorruptRun> {
         let invalid = || damaged(page);
         let pages = &self.pages;
         let end = *pages.ends.get(page).ok_or_else(invalid)? as usize;
@@ -50,19 +71,91 @@ impl Source {
         } else {
             pages.ends[page - 1] as usize
         };
-        let data = self.backing.data.bytes();
-        let slice = data
-            .get(self.start..)
-            .and_then(|d| d.get(start..end))
-            .ok_or_else(invalid)?;
+        let slice = match &self.storage {
+            Storage::Slice {
+                backing,
+                start: base,
+            } => backing
+                .data
+                .bytes()
+                .get(*base..)
+                .and_then(|d| d.get(start..end)),
+            Storage::Part(part) => page
+                .checked_sub(part.first)
+                .and_then(|i| part.frames.get(i))
+                .and_then(Option::as_ref)
+                .map(|b| b.data.bytes()),
+        }
+        .ok_or_else(invalid)?;
+        Ok((start, slice))
+    }
+
+    fn frame(&self, page: usize) -> Result<Frame<'_>, CorruptRun> {
+        let invalid = || damaged(page);
+        let (start, slice) = self.encoded(page)?;
         let (header, stored) = slice.split_first_chunk().ok_or_else(invalid)?;
         let mut f = Frame::parse(start, header, stored)?;
         f.verify_checksum()?;
         if f.layout.keys.is_some() || f.decoded_len > MAX_VALUE_LEN + DIRECTORY {
             return Err(invalid());
         }
-        f.dictionary = pages.dictionary.as_deref();
+        f.dictionary = self.pages.dictionary.as_deref();
         Ok(f)
+    }
+}
+
+/// One pass in address order within a source. Only the last page
+/// can straddle the next cut, even when many cuts share a page.
+#[derive(Default)]
+pub(super) struct Split {
+    last: Option<(usize, Arc<Backing>)>,
+    first: usize,
+    frames: Vec<Option<Arc<Backing>>>,
+}
+
+impl Split {
+    pub(super) fn include(
+        &mut self,
+        pool: &ChunkPool,
+        source: &Source,
+        page: usize,
+    ) -> Result<(), CorruptRun> {
+        if self.frames.is_empty() {
+            self.first = page;
+        } else if page == self.first + self.frames.len() - 1 {
+            return Ok(());
+        }
+        if self.last.as_ref().is_none_or(|(n, _)| *n != page) {
+            let (_, bytes) = source.encoded(page)?;
+            self.last = Some((
+                page,
+                Arc::new(Backing {
+                    data: Chunk::exact(bytes),
+                    pooled: false,
+                    charge: pool
+                        .ledger()
+                        .charge(Account::Runs, size_of::<Backing>() + bytes.len()),
+                }),
+            ));
+        }
+        self.frames.resize(page - self.first, None);
+        self.frames
+            .push(Some(self.last.as_ref().unwrap().1.clone()));
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self, pool: &ChunkPool, source: &Source) -> Source {
+        let frames = std::mem::take(&mut self.frames).into_boxed_slice();
+        Source {
+            pages: source.pages.clone(),
+            storage: Storage::Part(Arc::new(Part {
+                first: self.first,
+                charge: pool
+                    .ledger()
+                    .charge(Account::Runs, size_of::<Part>() + size_of_val(&*frames)),
+                frames,
+            })),
+        }
     }
 }
 
@@ -71,7 +164,10 @@ pub(super) fn pool_slices(pool: &ChunkPool, sources: &mut [Source]) {
     let mut used = 0;
     for i in 0..sources.len() {
         let n = sources[i].bytes();
-        if n == 0 || n > CHUNK_BYTES || sources[i].backing.pooled {
+        if n == 0
+            || n > CHUNK_BYTES
+            || !matches!(&sources[i].storage, Storage::Slice { backing, .. } if !backing.pooled)
+        {
             continue;
         }
         if used + n > CHUNK_BYTES {
@@ -82,8 +178,11 @@ pub(super) fn pool_slices(pool: &ChunkPool, sources: &mut [Source]) {
                     let s: &mut Source = &mut sources[j];
                     let end = at + s.bytes();
                     // Only unpooled, exact slices enter a group.
-                    chunk.bytes_mut()[at..end].copy_from_slice(s.backing.data.bytes());
-                    s.start = at;
+                    let Storage::Slice { backing, start } = &mut s.storage else {
+                        unreachable!()
+                    };
+                    chunk.bytes_mut()[at..end].copy_from_slice(backing.data.bytes());
+                    *start = at;
                     at = end;
                 }
                 chunk.set_used_in(pool, used);
@@ -95,7 +194,9 @@ pub(super) fn pool_slices(pool: &ChunkPool, sources: &mut [Source]) {
                         .charge(Account::Runs, used + size_of::<Backing>()),
                 });
                 for &j in &group {
-                    sources[j].backing = backing.clone();
+                    if let Storage::Slice { backing: slot, .. } = &mut sources[j].storage {
+                        *slot = backing.clone();
+                    }
                 }
             }
             group.clear();
@@ -138,17 +239,19 @@ impl<'d> Flush<'d> {
     fn source(&self, pool: &ChunkPool, data: &[u8], ends: Vec<u32>) -> Source {
         let ledger = pool.ledger();
         Source {
-            start: 0,
             pages: Arc::new(Pages {
                 charge: ledger.charge(Account::Runs, size_of::<Pages>() + ends.len() * 4),
                 ends: ends.into(),
                 dictionary: self.encoder.dictionary.cloned(),
             }),
-            backing: Arc::new(Backing {
-                data: Chunk::exact(data),
-                pooled: false,
-                charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
-            }),
+            storage: Storage::Slice {
+                start: 0,
+                backing: Arc::new(Backing {
+                    data: Chunk::exact(data),
+                    pooled: false,
+                    charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
+                }),
+            },
         }
     }
     /// Input order is key ascending, sequence descending. A low sequence
@@ -235,6 +338,7 @@ struct DecodedPage {
 #[derive(Default)]
 struct Cache {
     pages: Vec<DecodedPage>,
+    slots: HashMap<usize, usize>,
     next: usize,
 }
 
@@ -303,21 +407,21 @@ impl Decoder {
     }
     fn page(&mut self, runs: &[Stream], input: usize, m: Meta) -> Result<&[u8], CorruptRun> {
         let invalid = || damaged(m.addr as usize);
-        let id = (input, m.addr >> 5);
-        if let Some(slot) = self
+        let source = runs[input].sources.get(m.source()).ok_or_else(invalid)?;
+        // A scan borrows all its inputs, so page identities cannot be reused.
+        let id = (source.id(), m.page() as u32);
+        let existing = self
             .cache
             .as_ref()
-            .and_then(|c| c.pages.iter().position(|p| p.id == id))
+            .and_then(|c| c.slots.get(&id.0).copied());
+        if let Some(slot) = existing
+            && self.cache.as_ref().unwrap().pages[slot].id == id
         {
             return Ok(&self.cache.as_ref().unwrap().pages[slot].raw);
         }
         if self.last != Some(id) {
             self.last = None;
-            let f = runs[input]
-                .sources
-                .get(m.source())
-                .ok_or_else(invalid)?
-                .frame(m.page())?;
+            let f = source.frame(m.page())?;
             if self.cache.is_some() && f.decoded_len <= TARGET {
                 if self.raw.capacity() > TARGET {
                     self.raw = Vec::new();
@@ -347,7 +451,9 @@ impl Decoder {
         if let Some(cache) = &mut self.cache
             && self.raw.len() <= TARGET
         {
-            let slot = if cache.pages.len() < SCAN_PAGES {
+            let slot = if let Some(slot) = existing {
+                slot
+            } else if cache.pages.len() < SCAN_PAGES {
                 cache.pages.push(DecodedPage {
                     id,
                     raw: Vec::new(),
@@ -356,8 +462,10 @@ impl Decoder {
             } else {
                 let slot = cache.next;
                 cache.next = (slot + 1) % SCAN_PAGES;
+                cache.slots.remove(&cache.pages[slot].id.0);
                 slot
             };
+            cache.slots.insert(id.0, slot);
             let page = &mut cache.pages[slot];
             page.id = id;
             std::mem::swap(&mut page.raw, &mut self.raw);

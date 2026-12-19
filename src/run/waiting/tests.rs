@@ -253,3 +253,47 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
         }
     }
 }
+
+#[test]
+fn a_page_survives_cuts_and_a_fast_neighbour() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::None, None);
+    let quiet = flush
+        .flush(
+            &pool,
+            0,
+            [b"a", b"z"].into_iter().map(|key| Record {
+                key,
+                seq: 2,
+                value: Value::Bytes(key),
+            }),
+        )
+        .unwrap();
+    let parts = partition(&pool, &quiet, &[b"m".to_vec(), b"m".to_vec()], true).unwrap();
+    assert_eq!(parts[1].0, 2);
+    drop(quiet);
+    let hot = flush
+        .flush(
+            &pool,
+            0,
+            (0..2560).map(|i| Record {
+                key: b"b",
+                seq: 3000 - i,
+                value: Value::Bytes(b"value"),
+            }),
+        )
+        .unwrap();
+    let mut decoder = Values::scan();
+    let a = Position::seek(&parts[0].1, &[]).unwrap().unwrap();
+    assert_eq!(decoder.load(&a).unwrap(), Value::Bytes(b"a"));
+    let mut b = Position::seek(&hot, &[]).unwrap().unwrap();
+    loop {
+        assert_eq!(decoder.load(&b).unwrap(), Value::Bytes(b"value"));
+        if !b.advance().unwrap() {
+            break;
+        }
+    }
+    let z = Position::seek(&parts[1].1, &[]).unwrap().unwrap();
+    assert_eq!(decoder.load(&z).unwrap(), Value::Bytes(b"z"));
+    assert_eq!(decoder.loads(), 81);
+}
