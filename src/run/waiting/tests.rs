@@ -265,6 +265,55 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
 }
 
 #[test]
+fn prepared_waiting_pages_and_packed_blocks_share_a_decoder_dictionary() {
+    let pool = ChunkPool::new(0);
+    let mut dict = crate::run::tests::dictionary::trained(3, pool.ledger().clone());
+    let packed_bytes = dict.memory();
+    Arc::get_mut(&mut dict).unwrap().prepare_waiting();
+    assert!(dict.memory() > packed_bytes);
+    assert_eq!(pool.ledger().used(), dict.memory());
+    {
+        let mut flush = Flush::new(Codec::Zstd, Some(&dict));
+        let mut model = Map::new();
+        let mut rng = crate::test_support::Rng(81);
+        let mut inputs = Vec::new();
+        for seq in 1..=8 {
+            let mut table = Map::new();
+            for _ in 0..80 {
+                let key = vec![rng.next() as u8];
+                let value = match rng.below(10) {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    2 => Some(vec![seq as u8; 33000]),
+                    _ => {
+                        Some(b"dictionary vocabulary and reusable metadata ".repeat(rng.below(50)))
+                    }
+                };
+                table.insert(key, (seq, value));
+            }
+            inputs.push(
+                flush
+                    .flush(
+                        &pool,
+                        table.iter().map(|(key, (seq, value))| Record {
+                            key,
+                            seq: *seq,
+                            value: value.as_deref().map_or(Value::Tombstone, Value::Bytes),
+                        }),
+                    )
+                    .unwrap(),
+            );
+            model.extend(table);
+        }
+        check(&inputs, &[], u64::MAX, &model);
+        let (run, _) = gather(&pool, &inputs, ALL, Some(&dict), |_| true).unwrap();
+        check(&[], &[run], u64::MAX, &model);
+    }
+    drop(dict);
+    assert_eq!(pool.ledger().used(), 0);
+}
+
+#[test]
 fn a_gather_decodes_each_interleaved_source_page_once() {
     let pool = ChunkPool::new(0);
     let mut flush = Flush::new(Codec::Zstd, None);

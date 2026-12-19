@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use zstd_safe::zstd_sys::ZSTD_EndDirective::{ZSTD_e_end, ZSTD_e_flush};
 use zstd_safe::{
-    CCtx, CParameter, DCtx, DParameter, DictAttachPref, FrameFormat, InBuffer, OutBuffer,
+    CCtx, CDict, CParameter, DCtx, DParameter, DictAttachPref, FrameFormat, InBuffer, OutBuffer,
     ParamSwitch, ResetDirective,
 };
 
@@ -42,6 +42,7 @@ impl From<Codec> for Encoding {
 }
 
 pub(super) const ZSTD_LEVEL: i32 = 3;
+pub(super) const WAITING_LEVEL: i32 = 1;
 
 /// Conservative allowance for dictionary and probe scratch.
 pub(super) const CDICT_ALLOWANCE: usize = 2 << 20;
@@ -120,11 +121,22 @@ impl<'d> Compressor<'d> {
     /// Configures bounded-buffer compression and attaches the shared prepared
     /// dictionary, if any.
     pub(super) fn begin_segment(&mut self, block_len: usize) {
+        self.begin(block_len, ZSTD_LEVEL, self.dictionary.map(|d| &d.cdict));
+    }
+
+    /// A prepared dictionary supplies its own compression parameters.
+    pub(super) fn begin_waiting(&mut self, block_len: usize) {
+        let tables = self
+            .dictionary
+            .map(|d| d.waiting.as_ref().unwrap_or(&d.cdict));
+        self.begin(block_len, WAITING_LEVEL, tables);
+    }
+
+    fn begin(&mut self, block_len: usize, level: i32, tables: Option<&'d CDict<'static>>) {
         if let Some(ctx) = &mut self.zstd {
-            set_level(ctx, self.literals, block_len);
-            if let Some(dict) = self.dictionary {
-                ctx.ref_cdict(&dict.cdict)
-                    .expect("shared prepared dictionary");
+            set_level(ctx, self.literals, block_len, level);
+            if let Some(dict) = tables {
+                ctx.ref_cdict(dict).expect("shared prepared dictionary");
             } else {
                 ctx.load_dictionary(&[]).expect("clear dictionary");
             }
@@ -134,7 +146,7 @@ impl<'d> Compressor<'d> {
     /// Updates the source-size hint without reloading any dictionary.
     pub(super) fn set_hint(&mut self, block_len: usize) {
         if let Some(ctx) = &mut self.zstd {
-            set_level(ctx, self.literals, block_len);
+            set_level(ctx, self.literals, block_len, ZSTD_LEVEL);
         }
     }
 
@@ -423,10 +435,10 @@ fn rebuild_keys(
     Some(())
 }
 
-/// Level 3 with `literals`, its tables sized for `len` input bytes.
-fn set_level(ctx: &mut CCtx<'_>, literals: ParamSwitch, len: usize) {
+/// Size the compression tables for `len` input bytes.
+fn set_level(ctx: &mut CCtx<'_>, literals: ParamSwitch, len: usize, level: i32) {
     for parameter in [
-        CParameter::CompressionLevel(ZSTD_LEVEL),
+        CParameter::CompressionLevel(level),
         CParameter::LiteralCompressionMode(literals),
         CParameter::SrcSizeHint(len as u32),
     ] {

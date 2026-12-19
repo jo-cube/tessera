@@ -326,7 +326,7 @@ impl Core {
         if sizes.is_empty() || held.is_empty() || !job.live.load(Ordering::Acquire) {
             return Ok(());
         }
-        let candidate =
+        let mut candidate =
             SharedDictionary::train(&train, &sizes, job.target, Arc::clone(self.chunks.ledger()));
         let active = job.context.active();
         let none = evaluate(&held, None, self.encoding);
@@ -338,6 +338,11 @@ impl Core {
             evaluate(&held, Some(d.clone()), self.encoding)
                 + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw as u64) as f64
         });
+        if self.waves.is_some()
+            && let Some(dict) = candidate.as_mut().and_then(Arc::get_mut)
+        {
+            dict.prepare_waiting();
+        }
         let _catalog = self.write_shared();
         let mut state = job
             .context

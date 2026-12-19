@@ -197,7 +197,7 @@ impl<'d> Flush<'d> {
         if encoding.codec == Codec::Zstd {
             encoder.dictionary = dictionary;
         }
-        encoder.begin_segment(TARGET);
+        encoder.begin_waiting(TARGET);
         Self {
             encoder,
             raw: Vec::new(),

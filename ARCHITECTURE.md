@@ -347,6 +347,9 @@ Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
 Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
+Temporary Zstandard pages use level 1. The trainer prepares a separate set
+of encoding tables for them, falling back to the ordinary level 3 tables
+if preparation fails. Both encodings share the same decoding tables.
 Merges and gathers read a span of keys out of whole files.
 
 A key run is written in about 16 files or more, unless they would be very small.

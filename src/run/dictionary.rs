@@ -108,6 +108,7 @@ pub(crate) struct SharedDictionary {
     pub(crate) id: u64,
     pub(crate) bytes: Box<[u8]>,
     pub(super) cdict: CDict<'static>,
+    pub(super) waiting: Option<CDict<'static>>,
     pub(super) ddict: DDict<'static>,
     /// Held until the last run, snapshot or build using it drops.
     charge: Charge,
@@ -125,9 +126,21 @@ impl SharedDictionary {
             id,
             bytes: bytes.into_boxed_slice(),
             cdict,
+            waiting: None,
             ddict,
             charge: ledger.charge(Account::Dictionaries, charged),
         }))
+    }
+
+    /// Prepare once before publication. A failed allocation leaves the
+    /// ordinary tables available for both kinds of file.
+    pub(crate) fn prepare_waiting(&mut self) {
+        if self.waiting.is_none()
+            && let Some(tables) = CDict::try_create(&self.bytes, super::codec::WAITING_LEVEL)
+        {
+            self.charge.resize(self.charge.bytes() + tables.sizeof());
+            self.waiting = Some(tables);
+        }
     }
 
     pub(crate) fn train(
