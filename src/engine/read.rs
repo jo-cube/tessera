@@ -325,6 +325,73 @@ impl Pictures {
     }
 }
 
+/// The tables and picture used by a latest scan. Only the pictures may
+/// return to an idle reader cache. A table pin can make a writer copy.
+struct ScanPin {
+    pictures: Pictures,
+    slots: ops::Range<usize>,
+    through: u64,
+    tables: Vec<Arc<FrozenMemtable>>,
+}
+
+impl ScanPin {
+    fn take(
+        previous: Option<Self>,
+        core: &Core,
+        pool: &waves::Pool,
+        cache: &ReaderCache,
+        id: u32,
+        partition: Option<usize>,
+    ) -> Self {
+        let slots = partition.map_or(0..core.partitions.len(), |p| p..p + 1);
+        let mut tables = Vec::new();
+        if let Some(old) = previous {
+            // Reuse the entire cut, never pair old tables with a newer
+            // picture. A write reserves its sequence under its partition lock.
+            if old.slots == slots
+                && old.through == core.current_seq()
+                && old.pictures.version == core.dir_version()
+                && old.pictures.spaces.contains_key(&id)
+            {
+                return old;
+            }
+            old.pictures.put(core, cache);
+            tables = old.tables;
+            tables.clear();
+        }
+        if pool.covers_tables(core) {
+            return Self {
+                pictures: Pictures::take(core, pool, cache, id),
+                slots: 0..0,
+                through: 0,
+                tables,
+            };
+        }
+        let guards: Vec<_> = slots.clone().map(|p| core.read_partition_at(p)).collect();
+        tables.extend(
+            guards
+                .iter()
+                .filter(|p| !p.active.is_empty())
+                .map(|p| p.active.snapshot()),
+        );
+        // A freeze needs every partition. Only an already frozen cohort
+        // can move below us, under the shared metadata write lock.
+        let publication = core.cohorts.has_frozen().then(|| core.read_shared());
+        if publication.is_some() {
+            for cohort in core.cohorts.visible().iter().rev() {
+                tables.extend(slots.clone().filter_map(|p| cohort.table(p).cloned()));
+            }
+        }
+        shared_writes::note(Scope::Partition, tables.len() as u64);
+        Self {
+            pictures: Pictures::take(core, pool, cache, id),
+            through: core.current_seq(),
+            slots,
+            tables,
+        }
+    }
+}
+
 /// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
@@ -646,7 +713,7 @@ pub struct Reader<'a> {
     pub(super) buffers: Buffers,
     /// The state the current latest-state scan reads.
     pinned: Option<View>,
-    pictures: Option<Pictures>,
+    pictures: Option<ScanPin>,
     /// The pooled buffers' cumulative counters when this reader took them.
     #[cfg(any(test, feature = "diagnostics"))]
     initial: ReaderCounters,
@@ -683,7 +750,8 @@ impl<'a> Reader<'a> {
         if let Some(pins) = self.pictures.take()
             && let Source::Latest(shared) = self.source
         {
-            pins.put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
+            pins.pictures
+                .put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
         }
     }
 
@@ -852,7 +920,7 @@ impl<'a> Reader<'a> {
     }
 
     fn scan(&mut self, keyspace: &Keyspace, bounds: Bounds<'_>) -> Scan<'_> {
-        self.release_scan();
+        self.pinned = None;
         let Self {
             source,
             buffers,
@@ -876,24 +944,20 @@ impl<'a> Reader<'a> {
         let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
-            Source::Latest(shared)
-                if shared
-                    .core
-                    .waves
-                    .as_ref()
-                    .is_some_and(|p| p.covers_tables(&shared.core)) =>
-            {
+            Source::Latest(shared) if shared.core.waves.is_some() => {
+                let pool = shared.core.waves.as_ref().unwrap();
                 let core = &shared.core;
                 let cache = core.reader_cache(dir_cache);
+                let previous = pictures.take();
                 cache.enter(shared).and_then(|_open| {
                     own(shared.id, keyspace)?;
                     let id = keyspace.id();
-                    let pins = Pictures::take(core, core.waves.as_ref().unwrap(), cache, id);
+                    let pins = ScanPin::take(previous, core, pool, cache, id, single_part);
                     if !keyspace.live().load(Ordering::Acquire) {
                         return Err(Error::keyspace_dropped(keyspace.name()));
                     }
                     let pins = pictures.insert(pins);
-                    Ok(Some((&[][..], &*EMPTY, pins.picture(id))))
+                    Ok(Some((&pins.tables[..], &*EMPTY, pins.pictures.picture(id))))
                 })
             }
             Source::Latest(shared) => shared.enter().and_then(|_open| {

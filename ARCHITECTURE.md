@@ -380,7 +380,11 @@ Snapshots pin the catalogs and tables under shared metadata protection.
 For latest reads, each cohort carries the sequence reached under all partition
 locks at freeze. After publication, equality with the write counter means
 there are no newer tables to consult. Otherwise a point checks the tables
-first and a scan takes a view under the usual locks.
+first. A latest scan pins only the requested catalog and the tables of
+the partitions in scope. It takes shared metadata protection for frozen
+cohorts. Consecutive scans can reuse that cut while the partition range,
+write counter and directory version match. The reader releases the table
+pins before a point read or a multi-get and never pools them.
 
 Readers cache pictures of the keyspaces they touch. Publication advances the
 directory version before removing a cohort and evicts idle pins outside the

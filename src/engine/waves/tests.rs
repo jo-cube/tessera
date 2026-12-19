@@ -345,3 +345,84 @@ fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
         ErrorKind::KeyspaceDropped
     );
 }
+
+#[test]
+fn consecutive_scans_follow_an_active_tail_and_keep_frozen_cuts() {
+    use crate::test_support::Rng;
+    let e = engine(2);
+    let ks = e.keyspace("tail").unwrap();
+    let other = e.keyspace("other").unwrap();
+    ks.put(b"a", b"old").unwrap();
+    other.put(b"a", b"other").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let mut reader = e.reader();
+    let mut map = Map::from([(b"a".to_vec(), b"old".to_vec())]);
+    let mut rng = Rng(460);
+    for round in 0..60 {
+        let k = vec![b'a' + rng.below(12) as u8];
+        if rng.below(4) == 0 {
+            ks.delete(&k).unwrap();
+            map.remove(&k);
+        } else {
+            ks.put(&k, &[round]).unwrap();
+            map.insert(k, vec![round]);
+        }
+        let mut scan = reader.range(&ks, ..);
+        if round % 7 == 0 {
+            e.flush().unwrap();
+        }
+        for (key, value) in &map {
+            assert_eq!(scan.next().unwrap(), Some((&key[..], &value[..])));
+        }
+        assert_eq!(scan.next().unwrap(), None);
+        drop(scan);
+        assert_eq!(
+            reader.range(&other, ..).next().unwrap().unwrap().1,
+            b"other"
+        );
+        for _ in 0..2 {
+            let mut scan = reader.prefix(&ks, b"");
+            for (key, value) in &map {
+                assert_eq!(scan.next().unwrap(), Some((&key[..], &value[..])));
+            }
+            assert_eq!(scan.next().unwrap(), None);
+        }
+    }
+    e.drop_keyspace("tail").unwrap();
+    assert_eq!(
+        reader.range(&ks, ..).next().unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    e.clone().close().unwrap();
+    assert_eq!(
+        reader.range(&other, ..).next().unwrap_err().kind(),
+        ErrorKind::Stopped
+    );
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn unchanged_tail_scans_reuse_their_table_and_picture_pins() {
+    let e = engine(2);
+    let ks = e.keyspace("tail").unwrap();
+    ks.put(b"a", b"old").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    ks.put(b"b", b"new").unwrap();
+    let mut reader = e.reader();
+    let mut probe = || {
+        let mut scan = reader.range(&ks, ..);
+        assert_eq!(scan.next().unwrap().unwrap().1, b"old");
+        assert_eq!(scan.next().unwrap().unwrap().1, b"new");
+    };
+    probe();
+    let before = shared_writes::this_thread();
+    for _ in 0..100 {
+        probe();
+    }
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
+}
