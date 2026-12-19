@@ -338,7 +338,10 @@ ceilings still take precedence.
 The first substantial frozen sample supplies values for dictionary training.
 The usual held-out comparison decides adoption for subsequent builds.
 A flush produces a prefix-compressed key stream with a filter and checksummed
-restart groups. Each nonempty value has a local source, frame and slot.
+restart groups. Neither the stream nor its value pages store sequences.
+Merges and gathers take adjacent rows oldest first. Within a row files
+are disjoint, so the last input containing a key always wins.
+Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
 Merges and gathers read a span of keys out of whole files.
 

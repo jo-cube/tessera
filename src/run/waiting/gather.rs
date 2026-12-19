@@ -28,7 +28,7 @@ pub(crate) fn gather(
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut builder = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     builder.set_dictionary(dictionary);
-    build(pool, inputs, span, builder, keep_delete, sequence)
+    build(pool, inputs, span, builder, keep_delete, |_| (), sequence)
 }
 
 pub(crate) fn build(
@@ -37,9 +37,10 @@ pub(crate) fn build(
     span: Span<'_>,
     mut out: RunBuilder<'_>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
-    mut sequence: impl FnMut(&[u8], u64) -> u64,
+    mut sample: impl FnMut(&[u8]),
+    #[cfg(test)] mut sequence: impl FnMut(&[u8], u64) -> u64,
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
-    let mut heads = Heads::new(inputs, span, false)?;
+    let mut heads = Heads::new(inputs, span)?;
     out.batch_accounting();
     let mut decoder = Decoder::default();
     let mut rows = Vec::with_capacity(ROWS);
@@ -63,13 +64,18 @@ pub(crate) fn build(
         ends.fill(0);
         let mut len = 0;
         while rows.len() < ROWS && len + keys.len() < TILE_BYTES {
-            let Some((key, input, mut m)) = heads.next(u64::MAX)? else {
+            let Some((key, input, m)) = heads.next()? else {
                 break;
             };
             if m.len == DELETE && !keep_delete(key) {
                 continue;
             }
-            m.seq = sequence(key, m.seq);
+            #[cfg(test)]
+            let m = Meta {
+                seq: sequence(key, m.seq),
+                ..m
+            };
+            sample(key);
             keys.extend_from_slice(key);
             rows.push(Row {
                 key_end: keys.len(),
@@ -115,7 +121,7 @@ pub(crate) fn build(
             } else {
                 Value::Bytes(&data[r.offset..r.offset + r.meta.bytes()])
             };
-            out.add(&keys[start..r.key_end], r.meta.seq, value)?;
+            out.add(&keys[start..r.key_end], r.meta.sequence(), value)?;
             start = r.key_end;
         }
     }

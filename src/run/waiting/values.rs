@@ -229,17 +229,15 @@ impl<'d> Flush<'d> {
             }),
         }
     }
-    /// Input order is key ascending, sequence descending. A low sequence
-    /// hint saves space but does not constrain the accepted sequence range.
+    /// Input order is key ascending. The table has already resolved ties.
     pub(crate) fn flush<'a>(
         &mut self,
         pool: &ChunkPool,
-        base: u64,
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
         self.raw.clear();
         let n = rows.size_hint().0.min(1 << 20);
-        let mut keys = Encoder::new(n, base);
+        let mut keys = Encoder::new(n);
         let mut sources = Vec::new();
         let mut data = Vec::with_capacity(n * 32);
         let mut ends = Vec::with_capacity(n.div_ceil(SLOTS).min(MAX_PAGES));
@@ -256,6 +254,7 @@ impl<'d> Flush<'d> {
             }
             prev = Some((key, seq));
             let mut m = Meta {
+                #[cfg(test)]
                 seq,
                 addr: 0,
                 len: DELETE,

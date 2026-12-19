@@ -127,6 +127,7 @@ impl Plan {
                 current = Some(id);
             }
             r.key = key;
+            r.seq = 0;
             rows.push(r);
         }
         if let Some(id) = current {
@@ -185,12 +186,7 @@ impl Plan {
             Files::Packed(files)
         } else {
             let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
-            let base = rows.iter().map(|r| r.seq).min().unwrap();
-            Files::Keys(vec![encoder.flush(
-                &core.chunks,
-                base,
-                rows.iter().copied(),
-            )?])
+            Files::Keys(vec![encoder.flush(&core.chunks, rows.iter().copied())?])
         };
         slice.held.push(Flushed {
             space: id,

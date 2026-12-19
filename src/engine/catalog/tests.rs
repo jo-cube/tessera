@@ -34,10 +34,9 @@ fn waiting(pool: &ChunkPool, data: &Records) -> Stream {
     let mut f = Flush::new(Codec::Zstd, None);
     f.flush(
         pool,
-        0,
-        records(data).iter().map(|(k, s, v)| Record {
+        records(data).iter().map(|(k, _, v)| Record {
             key: k,
-            seq: *s,
+            seq: 0,
             value: *v,
         }),
     )
@@ -463,7 +462,6 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
     let file = f
         .flush(
             &pool,
-            0,
             (1..=300).rev().map(|seq| Record {
                 key: if seq == 1 { b"z" } else { b"" },
                 seq,

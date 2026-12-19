@@ -25,7 +25,8 @@ impl Keys {
 pub(super) struct Encoder {
     n: usize,
     pub(super) weight: u64,
-    base: u64,
+    #[cfg(test)]
+    sequences: Vec<u64>,
     prev: Vec<u8>,
     data: Vec<u8>,
     heads: Vec<u8>,
@@ -33,13 +34,14 @@ pub(super) struct Encoder {
     hashes: KeyHashes,
 }
 impl Encoder {
-    pub(super) fn new(n: usize, base: u64) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self {
             n: 0,
             weight: 0,
-            base,
+            #[cfg(test)]
+            sequences: Vec::new(),
             prev: vec![],
-            data: Vec::with_capacity(n.min(1 << 20) * 19),
+            data: Vec::with_capacity(n.min(1 << 20) * 15),
             heads: vec![],
             index: Vec::with_capacity(n.div_ceil(INTERVAL)),
             hashes: KeyHashes::new(),
@@ -79,23 +81,18 @@ impl Encoder {
             buf.extend_from_slice(&(shared as u32).to_le_bytes());
             buf.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
         }
-        // Common case: delta, address, length. Escape to an absolute
-        // sequence and full length for either overflow.
-        let delta = m.seq.checked_sub(self.base).unwrap_or(u64::MAX);
-        let len = if delta > u32::MAX as u64 {
-            WIDE
-        } else if m.len == DELETE {
+        #[cfg(test)]
+        self.sequences.push(m.seq);
+        let len = if m.len == DELETE {
             TOMBSTONE
         } else if m.len >= u32::from(TOMBSTONE) {
             WIDE
         } else {
             m.len as u16
         };
-        buf.extend_from_slice(&(delta as u32).to_le_bytes());
         buf.extend_from_slice(&m.addr.to_le_bytes());
         buf.extend_from_slice(&len.to_le_bytes());
         if len == WIDE {
-            buf.extend_from_slice(&m.seq.to_le_bytes());
             buf.extend_from_slice(&m.len.to_le_bytes());
         }
         buf.extend_from_slice(suffix);
@@ -119,7 +116,8 @@ impl Encoder {
         Arc::new(Keys {
             n: self.n,
             weight: self.weight,
-            base: self.base,
+            #[cfg(test)]
+            sequences: self.sequences,
             data: self.data.into(),
             index: self.index.into(),
             heads: self.heads.into(),
@@ -221,23 +219,23 @@ impl<'a> Cursor<'a> {
                 crate::run::read_u32(pair, 4) as usize,
             )
         };
-        let (hdr, mut bytes) = bytes.split_first_chunk::<10>().ok_or_else(invalid)?;
-        let addr = crate::run::read_u32(hdr, 4);
-        let (seq, n) = match u16::from_le_bytes([hdr[8], hdr[9]]) {
+        let (hdr, mut bytes) = bytes.split_first_chunk::<6>().ok_or_else(invalid)?;
+        let addr = crate::run::read_u32(hdr, 0);
+        let len_value = match u16::from_le_bytes([hdr[4], hdr[5]]) {
             WIDE => {
-                let (wide, rest) = bytes.split_first_chunk::<12>().ok_or_else(invalid)?;
+                let (wide, rest) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
                 bytes = rest;
-                (crate::run::read_u64(wide, 0), crate::run::read_u32(wide, 8))
+                u32::from_le_bytes(*wide)
             }
-            n => (
-                self.run
-                    .base
-                    .checked_add(u64::from(crate::run::read_u32(hdr, 0)))
-                    .ok_or_else(invalid)?,
-                if n == TOMBSTONE { DELETE } else { u32::from(n) },
-            ),
+            TOMBSTONE => DELETE,
+            n => u32::from(n),
         };
-        let m = Meta { seq, addr, len: n };
+        let m = Meta {
+            #[cfg(test)]
+            seq: self.run.sequences[self.row],
+            addr,
+            len: len_value,
+        };
         if shared > self.key.len()
             || len > MAX_KEY_LEN - shared
             || m.bytes() > MAX_VALUE_LEN

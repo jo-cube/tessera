@@ -133,10 +133,9 @@ fn publication_copies_only_paths_at_both_scales() {
             .map(|i| {
                 f.flush(
                     &pool,
-                    0,
                     std::iter::once(Record {
                         key: &i.to_be_bytes(),
-                        seq: 1,
+                        seq: 0,
                         value: Value::Tombstone,
                     }),
                 )

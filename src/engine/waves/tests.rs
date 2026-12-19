@@ -236,7 +236,6 @@ fn full_outputs_split_between_distinct_winners() {
     let input = f
         .flush(
             &e.core.chunks,
-            0,
             keys.iter().enumerate().map(|(i, k)| Record {
                 key: *k,
                 seq: 4 - i as u64,

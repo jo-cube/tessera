@@ -1,4 +1,49 @@
 use super::*;
+use crate::block::Version;
+use crate::run::logical::conflict;
+
+/// A sequence-bearing reference for standalone histories, including
+/// multiple versions within one file and copies in arbitrary input order.
+pub(super) struct History {
+    at: u64,
+    previous: Option<(Meta, usize)>,
+    copies: [Decoder; 2],
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            at: u64::MAX,
+            previous: None,
+            copies: Default::default(),
+        }
+    }
+}
+
+impl History {
+    pub(super) fn begin(&mut self) {
+        self.previous = None;
+    }
+    pub(super) fn check(
+        &mut self,
+        runs: &[Stream],
+        head: &Head<'_>,
+        key: &[u8],
+    ) -> Result<bool, Error> {
+        let m = head.cursor.meta;
+        if m.seq != 0
+            && let Some((last, k)) = self.previous.replace((m, head.input))
+            && last.seq == m.seq
+        {
+            let [a, b] = &mut self.copies;
+            if a.value(runs, k, last)? != b.value(runs, head.input, m)? {
+                return Err(conflict(key, m.seq, head.input.min(k), head.input.max(k)).into());
+            }
+        }
+        Ok(m.seq <= self.at)
+    }
+}
+
 use super::{gather::gather, values::Flush};
 use crate::run::{ReadWorkspace, Run};
 use std::collections::BTreeMap;
@@ -86,7 +131,6 @@ fn snapshots_and_partial_jobs_preserve_the_ordered_map() {
         let stream = flush
             .flush(
                 &pool,
-                0,
                 rows.iter().map(|(k, s, v)| Record {
                     key: k,
                     seq: *s,
@@ -144,7 +188,6 @@ fn complete_coverage_settles_values_and_checks_identical_versions() {
         flush
             .flush(
                 &pool,
-                0,
                 (0..130).map(|i| Record {
                     key: if i == 0 { b"a" } else { b"b" },
                     seq: u64::MAX - i,
@@ -190,7 +233,6 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
             flush
                 .flush(
                     &pool,
-                    0,
                     std::iter::once(Record {
                         key: &[i],
                         seq: 1,
@@ -240,7 +282,6 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
                     flush
                         .flush(
                             &pool,
-                            0,
                             keys.iter().map(|key| Record {
                                 key,
                                 seq: 1,
@@ -275,7 +316,6 @@ fn parts_of_a_file_share_a_cached_page_beside_a_fast_neighbour() {
     let quiet = flush
         .flush(
             &pool,
-            0,
             [b"a", b"z"].into_iter().map(|key| Record {
                 key,
                 seq: 2,
@@ -291,7 +331,6 @@ fn parts_of_a_file_share_a_cached_page_beside_a_fast_neighbour() {
     let hot = flush
         .flush(
             &pool,
-            0,
             (0..2560).map(|i| Record {
                 key: b"b",
                 seq: 3000 - i,
@@ -326,7 +365,6 @@ fn a_cut_keeps_every_version_of_a_key_on_one_side() {
     let file = flush
         .flush(
             &pool,
-            0,
             rows.iter().map(|(key, seq)| Record {
                 key,
                 seq: *seq,
@@ -366,7 +404,7 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
                 seq: 1,
                 value: Value::Bytes(&data),
             });
-            flush.flush(&pool, 0, rows).unwrap()
+            flush.flush(&pool, rows).unwrap()
         })
         .collect();
     let raw = 4 * 50 * data.len();
@@ -400,4 +438,62 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
     drop(scan);
     drop(parts);
     assert_eq!(pool.ledger().used(), 0);
+}
+
+/// Ordered versions, including deletions so callers can combine packed inputs.
+pub(crate) struct Scan<'a> {
+    heads: Heads<'a>,
+    decoder: Decoder,
+}
+impl<'a> Scan<'a> {
+    pub(crate) fn new(runs: &'a [Stream], start: &'a [u8], at: u64) -> Result<Self, Error> {
+        let mut heads = Heads::new(
+            runs,
+            Span {
+                lo: start,
+                hi: None,
+            },
+        )?;
+        heads.history.at = at;
+        Ok(Self {
+            heads,
+            decoder: Decoder::scan(),
+        })
+    }
+    pub(crate) fn next(&mut self) -> Result<Option<Record<'_>>, Error> {
+        let Some((_, input, m)) = self.heads.next()? else {
+            return Ok(None);
+        };
+        let value = self.decoder.value(self.heads.runs, input, m)?;
+        Ok(Some(Record {
+            key: &self.heads.key,
+            seq: m.seq,
+            value,
+        }))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Reader(Decoder);
+impl Reader {
+    pub(crate) fn get<'a>(
+        &'a mut self,
+        runs: &[Stream],
+        key: &[u8],
+        at: u64,
+    ) -> Result<Option<Version<'a>>, Error> {
+        let mut heads = Heads::new(runs, Span { lo: key, hi: None })?;
+        heads.history.at = at;
+        let Some((found, input, m)) = heads.next()? else {
+            return Ok(None);
+        };
+        if found != key {
+            return Ok(None);
+        }
+        self.0.reset();
+        Ok(Some(Version {
+            seq: m.seq,
+            value: self.0.value(runs, input, m)?,
+        }))
+    }
 }

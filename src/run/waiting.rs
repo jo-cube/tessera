@@ -1,10 +1,9 @@
 //! Immutable key runs and the value pages they address.
 //!
-//! A flush keeps internal order. Merges retain the newest version per key,
-//! just as packed compaction does. A snapshot must keep its original inputs
-//! before replacing them. Only a job with complete coverage may discard a
-//! deletion or erase a sequence. Equal internal keys must agree even when
-//! their payloads live in different dictionaries.
+//! A flush emits the winner of each key in order. Inputs are oldest
+//! first, with disjoint files of one row adjacent. On a tie the larger
+//! input position wins. Snapshots pin the original inputs. Only a job
+//! with complete coverage may discard a deletion.
 //!
 //! Source numbers are local to a run. Merging assigns a new number on
 //! first use, so an obsolete source costs nothing in the output.
@@ -16,10 +15,8 @@ mod keys;
 mod tests;
 pub(crate) mod values;
 
-use super::{
-    Codec, CorruptRun, ReadError, RunCorruption, dictionary::SharedDictionary, logical::conflict,
-};
-use crate::block::{BuildError, Record, Value, Version, cmp_internal};
+use super::{Codec, CorruptRun, ReadError, RunCorruption, dictionary::SharedDictionary};
+use crate::block::{BuildError, Record, Value, cmp_internal};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
 use keys::{Cursor, Encoder};
@@ -86,11 +83,23 @@ pub(crate) fn worked(add: impl FnOnce(&mut Work)) -> Work {
 const DELETE: u32 = u32::MAX;
 #[derive(Default, Clone, Copy)]
 struct Meta {
+    #[cfg(test)]
     seq: u64,
     addr: u32,
     len: u32,
 }
 impl Meta {
+    fn sequence(self) -> u64 {
+        #[cfg(test)]
+        {
+            self.seq
+        }
+        #[cfg(not(test))]
+        {
+            0
+        }
+    }
+
     fn source(self) -> usize {
         (self.addr >> 16) as usize
     }
@@ -115,7 +124,10 @@ pub(crate) struct Keys {
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,
-    base: u64,
+    /// Standalone version-history fixtures can query an arbitrary cut
+    /// through a file. Catalog inputs use only zero, even in tests.
+    #[cfg(test)]
+    sequences: Vec<u64>,
     data: Box<[u8]>,
     index: Box<[keys::Restart]>,
     heads: Box<[u8]>,
@@ -170,7 +182,7 @@ struct Output {
 impl Output {
     fn new(inputs: &[Stream], rows: usize) -> Self {
         Self {
-            keys: Encoder::new(rows, inputs.iter().map(|r| r.base).min().unwrap_or(0)),
+            keys: Encoder::new(rows),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
             shared: HashMap::new(),
             sources: Vec::new(),
@@ -217,8 +229,8 @@ impl Output {
 
 /// A key-only merge of one span, in sorted files of about `target` raw
 /// bytes. A file is the unit in which keys and values are freed, so narrow
-/// files let a later job give memory back as it goes. Values are fetched
-/// only to check duplicate copies. The caller knows which unselected inputs
+/// files let a later job give memory back as it goes. The caller knows
+/// which unselected inputs
 /// may still contain a deleted key.
 pub(crate) fn merge(
     pool: &ChunkPool,
@@ -238,10 +250,10 @@ pub(crate) fn merge(
     let files = ((weight + target / 2) / target.max(1)).max(1);
     let rows = rows as usize / files as usize + 1;
     let limit = weight / files;
-    let mut heads = Heads::new(inputs, span, false)?;
+    let mut heads = Heads::new(inputs, span)?;
     let mut done = Vec::with_capacity(files as usize);
     let mut out = Output::new(inputs, rows);
-    while let Some((key, input, m)) = heads.next(u64::MAX)? {
+    while let Some((key, input, m)) = heads.next()? {
         if m.len == DELETE && !keep_delete(key) {
             continue;
         }
@@ -267,19 +279,19 @@ pub(crate) fn split_full<T>(
         Err(Error::Build(BuildError::RunFull)) => (),
         other => return other,
     }
-    let mut heads = Heads::new(inputs, span, false)?;
+    let mut heads = Heads::new(inputs, span)?;
     let mut count = 0;
-    while heads.next(u64::MAX)?.is_some() {
+    while heads.next()?.is_some() {
         count += 1;
     }
     if count < 2 {
         return Err(BuildError::RunFull.into());
     }
-    let mut heads = Heads::new(inputs, span, false)?;
+    let mut heads = Heads::new(inputs, span)?;
     for _ in 0..count / 2 {
-        heads.next(u64::MAX)?;
+        heads.next()?;
     }
-    let mid = heads.next(u64::MAX)?.unwrap().0.to_vec();
+    let mid = heads.next()?.unwrap().0.to_vec();
     let mut left = split_full(
         inputs,
         Span {
@@ -332,21 +344,14 @@ struct Heads<'a> {
     runs: &'a [Stream],
     end: Option<&'a [u8]>,
     key: Vec<u8>,
-    copies: [Decoder; 2],
+    #[cfg(test)]
+    history: tests::History,
 }
 impl<'a> Heads<'a> {
-    fn new(runs: &'a [Stream], span: Span<'a>, point: bool) -> Result<Self, Error> {
+    fn new(runs: &'a [Stream], span: Span<'a>) -> Result<Self, Error> {
         let mut active = Vec::with_capacity(runs.len());
-        let hash = point.then(|| super::filter::hash(span.lo));
-        for (input, run) in runs.iter().enumerate() {
-            if let Some(hash) = hash {
-                if run.filter.as_ref().is_none_or(|f| f.may_contain(hash))
-                    && let Some(cursor) = Cursor::seek(run, span.lo)?
-                    && cursor.key == span.lo
-                {
-                    active.push(Head { input, cursor });
-                }
-            } else if input == 0 || !continued(runs, input - 1) {
+        for input in 0..runs.len() {
+            if input == 0 || !continued(runs, input - 1) {
                 active.extend(Head::open(runs, input, span.lo)?);
             }
         }
@@ -355,7 +360,8 @@ impl<'a> Heads<'a> {
             runs,
             end: span.hi,
             key: Vec::new(),
-            copies: Default::default(),
+            #[cfg(test)]
+            history: tests::History::default(),
         };
         for i in (0..heads.active.len() / 2).rev() {
             heads.sift(i);
@@ -381,8 +387,10 @@ impl<'a> Heads<'a> {
     }
     fn sift(&mut self, mut i: usize) {
         let before = |a: &Head<'_>, b: &Head<'_>| {
-            let (a, b) = (&a.cursor, &b.cursor);
-            cmp_internal(&a.key, a.meta.seq, &b.key, b.meta.seq).is_lt()
+            let order = a.cursor.key.cmp(&b.cursor.key);
+            #[cfg(test)]
+            let order = order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq));
+            order.then(b.input.cmp(&a.input)).is_lt()
         };
         while 2 * i + 1 < self.active.len() {
             let mut j = 2 * i + 1;
@@ -396,107 +404,38 @@ impl<'a> Heads<'a> {
             i = j;
         }
     }
-    fn best(&self) -> Option<usize> {
-        (!self.active.is_empty()).then_some(0)
-    }
-    /// Collapse identical copies before dropping older versions. Snapshot
-    /// sequence filtering applies to the pinned input set only.
-    fn next(&mut self, at: u64) -> Result<Option<Entry<'_>>, Error> {
-        while let Some(i) = self.best() {
-            let key = self.active[i].cursor.key.as_slice();
-            if self.end.is_some_and(|end| key >= end) {
+    fn next(&mut self) -> Result<Option<Entry<'_>>, Error> {
+        while let Some(first) = self.active.first() {
+            if self
+                .end
+                .is_some_and(|end| first.cursor.key.as_slice() >= end)
+            {
                 break;
             }
-            self.key.clear();
-            self.key.extend_from_slice(&self.active[i].cursor.key);
+            self.key.clone_from(&first.cursor.key);
             let mut winner = None;
-            let mut j = i;
-            let mut previous: Option<(Meta, usize)> = None;
+            #[cfg(test)]
+            self.history.begin();
             loop {
-                let m = self.active[j].cursor.meta;
-                let input = self.active[j].input;
-                if winner.is_none() && m.seq <= at {
-                    winner = Some((input, m));
+                let head = &self.active[0];
+                let m = head.cursor.meta;
+                #[cfg(test)]
+                let visible = self.history.check(self.runs, head, &self.key)?;
+                #[cfg(not(test))]
+                let visible = true;
+                if visible && winner.is_none() {
+                    winner = Some((head.input, m));
                 }
-                if let Some((last, k)) = previous
-                    && last.seq == m.seq
-                {
-                    let [a, b] = &mut self.copies;
-                    if a.value(self.runs, k, last)? != b.value(self.runs, input, m)? {
-                        return Err(conflict(&self.key, m.seq, input.min(k), input.max(k)).into());
-                    }
-                }
-                previous = Some((m, input));
-                self.advance(j)?;
-                let Some(next) = self.best() else { break };
-                if self.active[next].cursor.key != self.key {
+                self.advance(0)?;
+                if self.active.first().is_none_or(|h| h.cursor.key != self.key) {
                     break;
                 }
-                j = next;
             }
             if let Some((input, m)) = winner {
                 return Ok(Some((&self.key, input, m)));
             }
         }
         Ok(None)
-    }
-}
-
-/// Ordered versions, including deletions so callers can combine packed inputs.
-pub(crate) struct Scan<'a> {
-    heads: Heads<'a>,
-    at: u64,
-    decoder: Decoder,
-}
-impl<'a> Scan<'a> {
-    pub(crate) fn new(runs: &'a [Stream], start: &'a [u8], at: u64) -> Result<Self, Error> {
-        Ok(Self {
-            heads: Heads::new(
-                runs,
-                Span {
-                    lo: start,
-                    hi: None,
-                },
-                false,
-            )?,
-            at,
-            decoder: Decoder::scan(),
-        })
-    }
-    pub(crate) fn next(&mut self) -> Result<Option<Record<'_>>, Error> {
-        let Some((_, input, m)) = self.heads.next(self.at)? else {
-            return Ok(None);
-        };
-        let value = self.decoder.value(self.heads.runs, input, m)?;
-        Ok(Some(Record {
-            key: &self.heads.key,
-            seq: m.seq,
-            value,
-        }))
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Reader(Decoder);
-impl Reader {
-    pub(crate) fn get<'a>(
-        &'a mut self,
-        runs: &[Stream],
-        key: &[u8],
-        at: u64,
-    ) -> Result<Option<Version<'a>>, Error> {
-        let mut heads = Heads::new(runs, Span { lo: key, hi: None }, true)?;
-        let Some((found, input, m)) = heads.next(at)? else {
-            return Ok(None);
-        };
-        if found != key {
-            return Ok(None);
-        }
-        self.0.reset();
-        Ok(Some(Version {
-            seq: m.seq,
-            value: self.0.value(runs, input, m)?,
-        }))
     }
 }
 
@@ -535,7 +474,11 @@ impl<'a> Position<'a> {
         std::mem::take(&mut self.1.key)
     }
     pub(crate) fn head(&self) -> (&[u8], u64, bool) {
-        (&self.1.key, self.1.meta.seq, self.1.meta.len == DELETE)
+        (
+            &self.1.key,
+            self.1.meta.sequence(),
+            self.1.meta.len == DELETE,
+        )
     }
     pub(crate) fn weight(&self) -> u64 {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64

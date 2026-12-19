@@ -67,7 +67,7 @@ impl Work {
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
                 // Sample filters, including deletes, without decoding older values.
-                let sample = |key: &[u8], _| {
+                let sample = |key: &[u8]| {
                     if !self.older.is_empty() && rows.is_multiple_of(1024) {
                         sampled += 1;
                         let mut hash = None;
@@ -80,10 +80,17 @@ impl Work {
                         hits += u64::from(hit);
                     }
                     rows += 1;
-                    0
                 };
-                let (run, _) =
-                    waiting::gather::build(pool, &inputs, span, builder(), keep, sample)?;
+                let (run, _) = waiting::gather::build(
+                    pool,
+                    &inputs,
+                    span,
+                    builder(),
+                    keep,
+                    sample,
+                    #[cfg(test)]
+                    |_, _| 0,
+                )?;
                 Ok(if run.logical_len() == 0 {
                     vec![]
                 } else {

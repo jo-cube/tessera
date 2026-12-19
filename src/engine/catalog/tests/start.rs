@@ -64,10 +64,9 @@ impl Load {
             Flush::new(Codec::None, None)
                 .flush(
                     &self.pool,
-                    0,
                     rows.iter().map(|(key, value)| Record {
                         key,
-                        seq: self.last,
+                        seq: 0,
                         value: Value::Bytes(&value[..100]),
                     }),
                 )
@@ -311,12 +310,8 @@ fn fold_start_work_counts() {
             keys.sort_unstable();
             for key in keys {
                 let value = std::array::from_fn::<_, 13, _>(|_| load.rng.next().to_le_bytes());
-                b.add(
-                    &key.to_be_bytes(),
-                    stripe,
-                    Value::Bytes(value.as_flattened()),
-                )
-                .unwrap();
+                b.add(&key.to_be_bytes(), 0, Value::Bytes(value.as_flattened()))
+                    .unwrap();
             }
             b.finish()
         });
