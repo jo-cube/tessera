@@ -180,6 +180,8 @@ pub use observer::with_block_observer;
 /// use their key bounds and sparse index directly.
 #[derive(Clone, Debug)]
 pub struct Run<B> {
+    #[cfg(test)]
+    originals: Option<Arc<std::collections::BTreeMap<Vec<u8>, u64>>>,
     backing: Arc<RunBacking<B>>,
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
@@ -354,6 +356,8 @@ impl<B: AsRef<[u8]>> Run<B> {
         let bounds = KeyBounds::from_view(&data, view);
         let restart_heads = Self::restart_heads_from(view);
         Ok(Self {
+            #[cfg(test)]
+            originals: None,
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),
@@ -393,6 +397,8 @@ impl<B: AsRef<[u8]>> Run<B> {
         let bounds = KeyBounds::from_view(&data, view);
         let restart_heads = Self::restart_heads_from(view);
         let mut run = Self {
+            #[cfg(test)]
+            originals: None,
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),
@@ -544,6 +550,20 @@ impl<B: AsRef<[u8]>> Run<B> {
             .is_some_and(|filter| filter.excludes(probe))
     }
 
+    #[cfg(test)]
+    pub(super) fn with_originals(
+        mut self,
+        originals: std::collections::BTreeMap<Vec<u8>, u64>,
+    ) -> Self {
+        self.originals = (!originals.is_empty()).then(|| Arc::new(originals));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn original(&self, key: &[u8]) -> u64 {
+        self.originals.as_ref().map_or(0, |versions| versions[key])
+    }
+
     /// The run with one stored byte inverted and everything found at
     /// validation kept, as memory damaged after a run was published would
     /// read.
@@ -574,6 +594,8 @@ impl<B: AsRef<[u8]>> Run<B> {
             }
         }
         Run {
+            #[cfg(test)]
+            originals: None,
             backing: Arc::new(RunBacking {
                 charge: None,
                 cache_id: next_cache_id(),

@@ -15,7 +15,7 @@ struct Row {
 }
 
 /// One span of the inputs in ordinary packed frames. The caller decides which tombstones
-/// can be dropped and which sequences have no competing older version.
+/// can be dropped.
 /// Split a job at a key boundary on RunFull.
 #[cfg(test)]
 pub(crate) fn gather(
@@ -24,11 +24,10 @@ pub(crate) fn gather(
     span: Span<'_>,
     dictionary: Option<&Arc<SharedDictionary>>,
     keep_delete: impl FnMut(&[u8]) -> bool,
-    sequence: impl FnMut(&[u8], u64) -> u64,
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut builder = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     builder.set_dictionary(dictionary);
-    build(pool, inputs, span, builder, keep_delete, |_| (), sequence)
+    build(pool, inputs, span, builder, keep_delete, |_| ())
 }
 
 pub(crate) fn build(
@@ -38,7 +37,6 @@ pub(crate) fn build(
     mut out: RunBuilder<'_>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
     mut sample: impl FnMut(&[u8]),
-    #[cfg(test)] mut sequence: impl FnMut(&[u8], u64) -> u64,
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut heads = Heads::new(inputs, span)?;
     out.batch_accounting();
@@ -70,11 +68,6 @@ pub(crate) fn build(
             if m.len == DELETE && !keep_delete(key) {
                 continue;
             }
-            #[cfg(test)]
-            let m = Meta {
-                seq: sequence(key, m.seq),
-                ..m
-            };
             sample(key);
             keys.extend_from_slice(key);
             rows.push(Row {
@@ -121,7 +114,7 @@ pub(crate) fn build(
             } else {
                 Value::Bytes(&data[r.offset..r.offset + r.meta.bytes()])
             };
-            out.add(&keys[start..r.key_end], r.meta.sequence(), value)?;
+            out.add_catalog(&keys[start..r.key_end], r.meta.sequence(), value)?;
             start = r.key_end;
         }
     }

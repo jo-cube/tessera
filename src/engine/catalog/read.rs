@@ -81,9 +81,12 @@ impl Point {
                     if run.excludes(key, &mut hash) {
                         continue;
                     }
-                    if let Some((seq, found)) = self.packed.get(run.view(), key, 0, None)? {
+                    if let Some((_seq, found)) = self.packed.get(run.view(), key, 0, None)? {
                         return Ok(Some(Version {
-                            seq,
+                            #[cfg(test)]
+                            seq: run.original(key),
+                            #[cfg(not(test))]
+                            seq: _seq,
                             value: self.packed.value(found),
                         }));
                     }
@@ -204,6 +207,8 @@ impl Scratch {
 }
 
 pub(in crate::engine) struct Scan<'a> {
+    #[cfg(test)]
+    picture: &'a Picture,
     packed: MergeCursor<'a>,
     waiting: BinaryHeap<Head<'a>>,
     scratch: &'a mut Scratch,
@@ -247,6 +252,8 @@ impl<'a> Scan<'a> {
         );
         packed.seek_range(start, Bound::Unbounded, None)?;
         Ok(Self {
+            #[cfg(test)]
+            picture,
             packed,
             waiting: heads.into(),
             scratch,
@@ -310,7 +317,16 @@ impl<'a> Scan<'a> {
         if self.from_waiting {
             Some(self.waiting.peek()?.pos.head())
         } else {
-            self.packed.current_key()
+            let head = self.packed.current_key()?;
+            #[cfg(test)]
+            let head = (
+                head.0,
+                self.picture
+                    .run(self.packed.current_input()?)
+                    .original(head.0),
+                head.2,
+            );
+            Some(head)
         }
     }
     pub(in crate::engine) fn record(&mut self) -> Result<Record<'_>, CorruptRun> {
@@ -327,11 +343,16 @@ impl<'a> Scan<'a> {
                 .inspect_err(|&e| self.failure = Some(e))?;
             Ok(Record { key, seq, value })
         } else {
-            Ok(self
+            #[cfg(test)]
+            let seq = self.head().expect("positioned scan").1;
+            let record = self
                 .packed
                 .current()
                 .inspect_err(|&e| self.failure = Some(e))?
-                .expect("positioned scan"))
+                .expect("positioned scan");
+            #[cfg(test)]
+            let record = Record { seq, ..record };
+            Ok(record)
         }
     }
     #[cfg(test)]

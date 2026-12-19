@@ -65,8 +65,9 @@ fn check(streams: &[Stream], packed: &[Run<Vec<u8>>], at: u64, expected: &Map) {
         let mut workspace = ReadWorkspace::default();
         let mut cursor = file.cursor(&mut workspace);
         while let Some(r) = cursor.next_record().unwrap() {
-            if r.seq <= at && all.get(r.key).is_none_or(|(seq, _)| *seq < r.seq) {
-                all.insert(r.key.to_vec(), (r.seq, own(r.value)));
+            let original = file.original(r.key);
+            if original <= at && all.get(r.key).is_none_or(|(seq, _)| *seq < original) {
+                all.insert(r.key.to_vec(), (original, own(r.value)));
             }
         }
     }
@@ -138,7 +139,7 @@ fn snapshots_and_partial_jobs_preserve_the_ordered_map() {
                 }),
             )
             .unwrap();
-        streams.push(stream);
+        streams.push(with_history(stream, true));
         check(&streams, &packed, at, &before);
         if step % 11 == 0 {
             pinned = Some((streams.clone(), packed.clone(), seq, model.clone()));
@@ -159,11 +160,7 @@ fn snapshots_and_partial_jobs_preserve_the_ordered_map() {
             let target = [1, 10_000, 1 << 30][random() % 3];
             for span in spans {
                 if random().is_multiple_of(3) {
-                    packed.push(
-                        gather(&pool, &selected, span, None, |_| true, |_, s| s)
-                            .unwrap()
-                            .0,
-                    );
+                    packed.push(gather(&pool, &selected, span, None, |_| true).unwrap().0);
                 } else {
                     let files = merge(&pool, &selected, span, target, |_| true).unwrap();
                     assert!(files.windows(2).all(|w| w[0].last < w[1].last));
@@ -196,8 +193,8 @@ fn complete_coverage_settles_values_and_checks_identical_versions() {
             )
             .unwrap()
     };
-    let a = make(Value::Bytes(b""));
-    let b = make(Value::Bytes(b"value"));
+    let a = with_history(make(Value::Bytes(b"")), true);
+    let b = with_history(make(Value::Bytes(b"value")), true);
     let mut reader = Reader::default();
     assert_eq!(
         reader
@@ -213,7 +210,7 @@ fn complete_coverage_settles_values_and_checks_identical_versions() {
     ));
     let merged = merge(&pool, &[a.clone(), a], ALL, u64::MAX, |_| false).unwrap();
     assert_eq!((merged.len(), merged[0].n), (1, 1));
-    let (run, _) = gather(&pool, &merged, ALL, None, |_| false, |_, _| 0).unwrap();
+    let (run, _) = gather(&pool, &merged, ALL, None, |_| false).unwrap();
     assert_eq!(
         run.get(b"b", &mut ReadWorkspace::default()).unwrap(),
         Some(Version {
@@ -245,7 +242,7 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     let merged = merge(&pool, &streams, ALL, u64::MAX, |_| true).unwrap();
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
     let snapshot = merged.clone();
-    let (packed, loads) = gather(&pool, &merged, ALL, None, |_| false, |_, _| 0).unwrap();
+    let (packed, loads) = gather(&pool, &merged, ALL, None, |_| false).unwrap();
     assert_eq!(loads, 48);
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
     drop((merged, snapshot));
@@ -254,7 +251,7 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     let mut broken = streams.pop().unwrap();
     Arc::get_mut(&mut broken).unwrap().sources[0].damage();
     assert!(matches!(
-        gather(&pool, &[broken], ALL, None, |_| true, |_, s| s),
+        gather(&pool, &[broken], ALL, None, |_| true),
         Err(Error::Read(ReadError::Corrupt(_)))
     ));
     let mut bad = streams.pop().unwrap();
@@ -496,4 +493,9 @@ impl Reader {
             value: self.0.value(runs, input, m)?,
         }))
     }
+}
+
+pub(super) fn with_history(mut stream: Stream, history: bool) -> Stream {
+    Arc::get_mut(&mut stream).unwrap().history = history;
+    stream
 }

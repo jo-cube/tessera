@@ -63,6 +63,8 @@ pub(crate) fn reservation_bound(
 /// block calibrates the raw length and is re-cut if it exceeds the target;
 /// subsequent blocks stream directly and update the ratio.
 pub struct RunBuilder<'d> {
+    #[cfg(test)]
+    originals: std::collections::BTreeMap<Vec<u8>, u64>,
     target: usize,
     /// Raw block cap derived from the stored target.
     raw_cap: usize,
@@ -136,6 +138,8 @@ impl<'d> RunBuilder<'d> {
         let mut compressor = Compressor::new(encoding);
         compressor.keys_limit = target / SPLIT_SHARE;
         Self {
+            #[cfg(test)]
+            originals: Default::default(),
             target,
             raw_cap: raw_block_cap(target),
             raw_target: None,
@@ -201,6 +205,21 @@ impl<'d> RunBuilder<'d> {
             .unwrap_or(1)
             .clamp(1, self.raw_cap)
     }
+    /// Catalog rows are disjoint within an age. Keep original sequences
+    /// only as witnesses for tests, outside everything the merge can see.
+    pub(crate) fn add_catalog(
+        &mut self,
+        key: &[u8],
+        original: u64,
+        value: Value<'_>,
+    ) -> Result<(), BuildError> {
+        self.add(key, 0, value)?;
+        #[cfg(test)]
+        self.originals.insert(key.to_vec(), original);
+        let _ = original;
+        Ok(())
+    }
+
     pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
         let (common, duplicate) = if self.record_count > 0 {
@@ -581,7 +600,7 @@ impl<'d> RunBuilder<'d> {
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
         let (data, charge) = self.storage.finish(data.into_boxed_slice());
-        Ok(Run::from_builder(
+        let run = Run::from_builder(
             RunData::Segmented(data),
             charge,
             self.compressor.dictionary.cloned(),
@@ -602,7 +621,10 @@ impl<'d> RunBuilder<'d> {
                 raw_block_bytes: self.raw_block_bytes,
                 settled: SettledCounts::from_blocks(&self.settled),
             },
-        ))
+        );
+        #[cfg(test)]
+        let run = run.with_originals(self.originals);
+        Ok(run)
     }
     /// Calibrates the adaptive target on the first multi-record Zstd block,
     /// reusing the compressed bytes if they already fit the target and

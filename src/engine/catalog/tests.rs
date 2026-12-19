@@ -24,8 +24,8 @@ fn records(data: &Records) -> Vec<([u8; 4], u64, Value<'_>)> {
 
 fn packed(pool: &ChunkPool, data: &Records) -> Packed {
     let mut b = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
-    for (k, _, v) in records(data) {
-        b.add(&k, 0, v).unwrap();
+    for (k, seq, v) in records(data) {
+        b.add_catalog(&k, seq, v).unwrap();
     }
     b.finish()
 }
@@ -34,9 +34,9 @@ fn waiting(pool: &ChunkPool, data: &Records) -> Stream {
     let mut f = Flush::new(Codec::Zstd, None);
     f.flush(
         pool,
-        records(data).iter().map(|(k, _, v)| Record {
+        records(data).iter().map(|(k, s, v)| Record {
             key: k,
-            seq: 0,
+            seq: *s,
             value: *v,
         }),
     )
@@ -54,6 +54,9 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut point = Point::default();
     for (&key, (s, v)) in model {
         let found = point.get(pic, &key.to_be_bytes()).unwrap();
+        if let Some(r) = found {
+            assert_eq!(r.seq, *s, "point {key}, {pic:?}");
+        }
         let got = found.and_then(|r| live(r.value));
         assert_eq!(&got, v, "point {key}, expected update {s}, {pic:?}");
     }
@@ -64,11 +67,12 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut want = model.range(start..).filter(|(_, (_, v))| v.is_some());
     let mut previous = None;
     while scan.advance().unwrap() {
-        let (key, _, delete) = scan.head().unwrap();
+        let (key, seq, delete) = scan.head().unwrap();
         let key = u32::from_be_bytes(key.try_into().unwrap());
         assert!(previous.is_none_or(|p| p < key));
         previous = Some(key);
         let (s, v) = &model[&key];
+        assert_eq!(*s, seq, "scan {key}, {pic:?}");
         assert_eq!(
             v.is_none(),
             delete,

@@ -118,6 +118,8 @@ impl Encoder {
             weight: self.weight,
             #[cfg(test)]
             sequences: self.sequences,
+            #[cfg(test)]
+            history: false,
             data: self.data.into(),
             index: self.index.into(),
             heads: self.heads.into(),

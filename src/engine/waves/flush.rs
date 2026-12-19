@@ -127,7 +127,6 @@ impl Plan {
                 current = Some(id);
             }
             r.key = key;
-            r.seq = 0;
             rows.push(r);
         }
         if let Some(id) = current {
@@ -179,7 +178,7 @@ impl Plan {
                     builder = packed(core, dictionary);
                     bytes = 0;
                 }
-                builder.add(r.key, 0, r.value)?;
+                builder.add_catalog(r.key, r.seq, r.value)?;
                 bytes += n;
             }
             files.push(builder.finish());

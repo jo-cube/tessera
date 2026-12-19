@@ -81,16 +81,8 @@ impl Work {
                     }
                     rows += 1;
                 };
-                let (run, _) = waiting::gather::build(
-                    pool,
-                    &inputs,
-                    span,
-                    builder(),
-                    keep,
-                    sample,
-                    #[cfg(test)]
-                    |_, _| 0,
-                )?;
+                let (run, _) =
+                    waiting::gather::build(pool, &inputs, span, builder(), keep, sample)?;
                 Ok(if run.logical_len() == 0 {
                     vec![]
                 } else {
@@ -165,6 +157,10 @@ impl Work {
             if delete && self.job.bottom {
                 continue;
             }
+            #[cfg(test)]
+            let original = stripes.run(cursor.current_input().unwrap()).original(key);
+            #[cfg(not(test))]
+            let original = 0;
             let r = cursor.current()?.unwrap();
             let weight = input_len(r.key, r.value);
             if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
@@ -172,12 +168,12 @@ impl Work {
                 out = builder();
                 bytes = 0;
             }
-            match out.add(r.key, 0, r.value) {
+            match out.add_catalog(r.key, original, r.value) {
                 Err(crate::block::BuildError::RunFull) if bytes > 0 => {
                     files.push(Data::Packed(out.finish()));
                     out = builder();
                     bytes = 0;
-                    out.add(r.key, 0, r.value)?;
+                    out.add_catalog(r.key, original, r.value)?;
                 }
                 result => result?,
             }

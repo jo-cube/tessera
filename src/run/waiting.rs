@@ -124,8 +124,10 @@ pub(crate) struct Keys {
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,
-    /// Standalone version-history fixtures can query an arbitrary cut
-    /// through a file. Catalog inputs use only zero, even in tests.
+    /// Outside the encoded file. Catalogs check the selected update
+    /// against a model. Only standalone history fixtures order by it.
+    #[cfg(test)]
+    history: bool,
     #[cfg(test)]
     sequences: Vec<u64>,
     data: Box<[u8]>,
@@ -173,6 +175,8 @@ pub(crate) struct Span<'a> {
 /// even if two inputs share one, and `used` holds the pages it refers to in
 /// each.
 struct Output {
+    #[cfg(test)]
+    history: bool,
     keys: Encoder,
     mapping: Vec<Vec<Option<u16>>>,
     shared: HashMap<(usize, usize), u16>,
@@ -182,6 +186,8 @@ struct Output {
 impl Output {
     fn new(inputs: &[Stream], rows: usize) -> Self {
         Self {
+            #[cfg(test)]
+            history: inputs.first().is_some_and(|s| s.history),
             keys: Encoder::new(rows),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
             shared: HashMap::new(),
@@ -223,7 +229,10 @@ impl Output {
     }
     fn finish(mut self, pool: &ChunkPool) -> Stream {
         values::pool_pages(pool, &mut self.sources, &self.used);
-        self.keys.finish(pool, self.sources)
+        let keys = self.keys.finish(pool, self.sources);
+        #[cfg(test)]
+        let keys = tests::with_history(keys, self.history);
+        keys
     }
 }
 
@@ -389,7 +398,11 @@ impl<'a> Heads<'a> {
         let before = |a: &Head<'_>, b: &Head<'_>| {
             let order = a.cursor.key.cmp(&b.cursor.key);
             #[cfg(test)]
-            let order = order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq));
+            let order = if self.runs[a.input].history {
+                order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq))
+            } else {
+                order
+            };
             order.then(b.input.cmp(&a.input)).is_lt()
         };
         while 2 * i + 1 < self.active.len() {
@@ -420,7 +433,8 @@ impl<'a> Heads<'a> {
                 let head = &self.active[0];
                 let m = head.cursor.meta;
                 #[cfg(test)]
-                let visible = self.history.check(self.runs, head, &self.key)?;
+                let visible = !self.runs[head.input].history
+                    || self.history.check(self.runs, head, &self.key)?;
                 #[cfg(not(test))]
                 let visible = true;
                 if visible && winner.is_none() {
