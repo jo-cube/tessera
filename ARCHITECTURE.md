@@ -363,6 +363,14 @@ shared metadata locks and precedes the cohort queue. Flush publication
 installs all the pictures under these locks before removing the cohort.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
+A keyspace presses when its cohorts arrive less than a quarter second apart
+or a cohort is already queued. Otherwise it writes lightly. A second without
+a new cohort marks it still. An explicit settle also marks it still.
+Each view pins the catalogs and tables under shared metadata protection.
+A gather samples older stripe filters to estimate replaced bytes.
+A failed build returns its claim and parks the pool until an explicit settle.
+A panic stops progress and is reported at close. Oversized outputs split
+between distinct keys within the same claim.
 
 Each keyspace has one immutable picture of rows below
 the tables. Each row is a sequence of disjoint files indexed by shared B+

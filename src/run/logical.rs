@@ -40,9 +40,9 @@ pub struct RunSet<'a> {
 /// whatever the number of runs, and one key.
 #[derive(Debug, Default)]
 pub struct LogicalWorkspace {
-    merge: MergeWorkspace,
+    pub(crate) merge: MergeWorkspace,
     lookup: LookupWorkspace,
-    key: Vec<u8>,
+    pub(crate) key: Vec<u8>,
     #[cfg(feature = "diagnostics")]
     filter_probes: u64,
     #[cfg(feature = "diagnostics")]

@@ -281,6 +281,22 @@ impl Workspace {
             .map(|hit| hit.value.as_ref().map(|range| &self.values[range.clone()]))
     }
 
+    fn picture<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        picture: &catalog::Picture,
+    ) -> Result<(), ReadError> {
+        let mut point = catalog::read::Point::default();
+        for (hit, key) in self.hits.iter_mut().zip(keys) {
+            if hit.seq.is_none()
+                && let Some(version) = point.get(picture, key.as_ref())?
+            {
+                hit.set(version, 0, &mut self.values);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn lookup_view<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
@@ -302,6 +318,9 @@ impl Workspace {
             }
         }
         self.touched = touched;
+        if let Some(picture) = view.picture(prefix) {
+            return self.picture(keys, picture);
+        }
         self.runs(keys, runs)
     }
 
@@ -438,6 +457,15 @@ impl Core {
             }
             multi.touched = touched;
             if multi.unresolved == 0 {
+                return Ok(());
+            }
+            if let Some(pool) = &self.waves {
+                let picture = pool.picture(keyspace);
+                drop(inline);
+                drop(overflow);
+                if let Some(picture) = picture {
+                    multi.picture(keys, &picture)?;
+                }
                 return Ok(());
             }
             taken = self.take_directories(cache);

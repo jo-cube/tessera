@@ -55,6 +55,9 @@ impl Source {
             self.offset(page + 1) - self.offset(page),
         )
     }
+    pub(super) fn backing_bytes(&self) -> usize {
+        self.backing.data.bytes().len()
+    }
     fn bytes(&self) -> usize {
         self.pages.ends.last().copied().unwrap_or(0) as usize
     }
@@ -183,9 +186,13 @@ pub(crate) struct Flush<'d> {
     compressed: Vec<u8>,
 }
 impl<'d> Flush<'d> {
-    pub(crate) fn new(codec: Codec, dictionary: Option<&'d Arc<SharedDictionary>>) -> Self {
-        let mut encoder = Compressor::new(codec);
-        if codec == Codec::Zstd {
+    pub(crate) fn new(
+        encoding: impl Into<crate::run::Encoding>,
+        dictionary: Option<&'d Arc<SharedDictionary>>,
+    ) -> Self {
+        let encoding = encoding.into();
+        let mut encoder = Compressor::new(encoding);
+        if encoding.codec == Codec::Zstd {
             encoder.dictionary = dictionary;
         }
         encoder.begin_segment(TARGET);

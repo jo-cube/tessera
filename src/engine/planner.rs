@@ -656,6 +656,34 @@ impl Planner {
         }
     }
 
+    /// Check the sleep decision independently, without consuming a claim.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn ready(&self) -> bool {
+        let ahead = self.running < self.limits.workers.div_ceil(2)
+            || self.pressing == 0
+            || self.stop().is_some();
+        let lane_ready = |lane: &Lane| {
+            lane.queue.iter().any(|id| {
+                self.jobs
+                    .get(id)
+                    .is_some_and(|job| !job.pieces.preparing && job.pieces.claimable())
+            })
+        };
+        if lane_ready(&self.merges)
+            || ((ahead || self.gathers.owed > 0) && lane_ready(&self.gathers))
+            || ((ahead || self.folds.owed > 0) && lane_ready(&self.folds))
+            || (ahead && lane_ready(&self.tidy))
+        {
+            return true;
+        }
+        self.tables
+            .iter()
+            .find(|t| t.pieces.preparing || t.pieces.claimable())
+            .is_some_and(|t| {
+                !t.pieces.preparing && (!t.pieces.untouched() || self.flush_stop().is_none())
+            })
+    }
+
     pub(super) fn idle(&self) -> bool {
         self.running == 0 && self.jobs.is_empty() && self.tables.is_empty()
     }
@@ -789,7 +817,7 @@ impl Planner {
         let table = self
             .tables
             .iter_mut()
-            .find(|table| table.pieces.claimable())?;
+            .find(|t| t.pieces.preparing || t.pieces.claimable())?;
         if table.pieces.preparing || (stop && table.pieces.untouched()) {
             return None;
         }

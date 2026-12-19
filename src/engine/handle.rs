@@ -638,10 +638,11 @@ impl Engine {
             .iter()
             .map(|(name, id)| {
                 let space = &state.keyspaces[id];
+                let (_, stored, logical_bytes) = self.core.storage(*id, space);
                 KeyspaceStats {
                     name: name.to_string(),
-                    stored_bytes: space.run_bytes + space.dictionary_storage(),
-                    logical_bytes: space.runs.backings.logical,
+                    stored_bytes: stored + space.dictionary_storage(),
+                    logical_bytes,
                 }
             })
             .collect();
@@ -884,10 +885,11 @@ impl Keyspace {
         let space = state
             .keyspace(self.id)
             .map_err(|error| self.named(error.into()))?;
+        let (_, stored, logical_bytes) = self.shared.core.storage(self.id, space);
         Ok(KeyspaceStats {
             name: self.name.to_string(),
-            stored_bytes: space.run_bytes + space.dictionary_storage(),
-            logical_bytes: space.runs.backings.logical,
+            stored_bytes: stored + space.dictionary_storage(),
+            logical_bytes,
         })
     }
 }
@@ -979,7 +981,11 @@ impl Engine {
     }
 
     pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core.background.as_ref().map(|signal| signal.status())
+        self.core
+            .waves
+            .as_ref()
+            .map(|p| p.status())
+            .or_else(|| self.core.background.as_ref().map(|signal| signal.status()))
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its

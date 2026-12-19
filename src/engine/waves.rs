@@ -29,6 +29,8 @@ impl Core {
             work: Condvar::new(),
             done: Condvar::new(),
             failed: AtomicBool::new(false),
+            #[cfg(test)]
+            before: Mutex::new(None),
             state: Mutex::new(State {
                 planner: Planner::new(limits),
                 tables: BTreeMap::new(),
@@ -37,12 +39,20 @@ impl Core {
                 timer: false,
                 stop: false,
                 failure: None,
+                status: worker::BackgroundStatus::default(),
+                #[cfg(any(test, feature = "diagnostics"))]
+                violations: 0,
             }),
         }));
     }
 }
 
+#[cfg(test)]
+type Hook = Arc<dyn Fn(Piece) -> Result<(), CompactionError> + Send + Sync>;
+
 pub(super) struct Pool {
+    #[cfg(test)]
+    before: Mutex<Option<Hook>>,
     state: Mutex<State>,
     work: Condvar,
     done: Condvar,
@@ -57,6 +67,9 @@ struct State {
     timer: bool,
     stop: bool,
     failure: Option<BackgroundError>,
+    status: worker::BackgroundStatus,
+    #[cfg(any(test, feature = "diagnostics"))]
+    violations: u64,
 }
 
 pub(super) struct Space {
@@ -71,7 +84,7 @@ struct Table {
     cohort: Arc<Cohort>,
     plan: Option<Arc<flush::Plan>>,
     slices: BTreeMap<u32, flush::Slice>,
-    batches: flush::Batches,
+    batches: BTreeMap<u32, (FlushReport, catalog::Batch)>,
     training: Vec<(u32, u64)>,
 }
 
@@ -160,6 +173,16 @@ impl Pool {
         self.work.notify_all();
     }
 
+    pub(super) fn pictures(&self) -> BTreeMap<u32, Arc<Picture>> {
+        self.state
+            .lock()
+            .unwrap()
+            .spaces
+            .iter()
+            .map(|(&id, s)| (id, s.catalog.pin()))
+            .collect()
+    }
+
     pub(super) fn picture(&self, id: u32) -> Option<Arc<Picture>> {
         self.state
             .lock()
@@ -188,8 +211,26 @@ impl Pool {
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) fn settle(&self) -> Result<(), BackgroundError> {
+    pub(super) fn status(&self) -> worker::BackgroundStatus {
+        let s = self.state.lock().unwrap();
+        worker::BackgroundStatus {
+            running: !s.stop && s.failure.is_none(),
+            busy: !s.planner.idle() && s.failure.is_none(),
+            ..s.status.clone()
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn settle(&self, core: &Core) -> Result<(), BackgroundError> {
         let mut s = self.state.lock().unwrap();
+        // A failed pass stays parked until an explicit request. A panic
+        // remains visible through close.
+        if matches!(s.failure, Some(BackgroundError::Failed(_))) {
+            s.failure = None;
+            s.status.last_failure = None;
+            core.cohorts.resume();
+            self.failed.store(false, Ordering::Release);
+        }
         s.quiet(None);
         self.work.notify_all();
         while !s.planner.idle() && s.failure.is_none() && !s.stop {
@@ -201,8 +242,12 @@ impl Pool {
     fn next(&self) -> Option<Piece> {
         let mut s = self.state.lock().unwrap();
         loop {
-            if s.stop || s.failure.is_some() {
+            if s.stop {
                 return None;
+            }
+            if s.failure.is_some() {
+                s = self.work.wait(s).unwrap();
+                continue;
             }
             if !s.deadlines.is_empty() {
                 s.quiet(Some(Instant::now()));
@@ -216,6 +261,10 @@ impl Pool {
                     s.planner.preparing(piece, true);
                 }
                 return Some(piece);
+            }
+            #[cfg(any(test, feature = "diagnostics"))]
+            if s.planner.ready() {
+                s.violations += 1;
             }
             // One sleeper owns the next transition to Still. There is no
             // periodic wakeup and no deadline once all bursts are settled.
@@ -237,6 +286,13 @@ impl Pool {
     fn run(&self, core: &Core) {
         while let Some(piece) = self.next() {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                {
+                    let hook = self.before.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook(piece)?;
+                    }
+                }
                 if piece.kind == Kind::Flush {
                     self.flush(core, piece)
                 } else {
@@ -251,7 +307,17 @@ impl Pool {
             let mut s = self.state.lock().unwrap();
             s.planner.preparing(piece, false);
             s.planner.give_back(piece);
-            s.failure.get_or_insert(error.clone());
+            s.status.failures += 1;
+            match &error {
+                BackgroundError::Panicked(message) => {
+                    s.status.panic = Some(message.clone());
+                    s.failure = Some(error.clone());
+                }
+                BackgroundError::Failed(failure) => {
+                    s.status.last_failure = Some(failure.clone());
+                }
+            }
+            let error = s.failure.get_or_insert(error).clone();
             self.failed.store(true, Ordering::Release);
             core.cohorts.mark_failed(error);
             self.done.notify_all();
@@ -301,12 +367,18 @@ impl Pool {
             .map_err(data_error)?;
         let mut s = self.state.lock().unwrap();
         let size = output.size;
+        let replaced = output.replaced;
         let retired = if let Some(space) = s.spaces.get_mut(&id) {
             Some(space.catalog.apply(output).map_err(catalog_error)?)
         } else {
             None
         };
-        s.planner.finish(piece, size, 0);
+        if s.planner.finish(piece, size, replaced) {
+            s.status.compactions += 1;
+            if s.planner.idle() {
+                s.status.passes += 1;
+            }
+        }
         self.changed(&s);
         drop(s);
         drop(retired);
@@ -360,12 +432,16 @@ impl Pool {
         }
         let slices = std::mem::take(&mut table.slices);
         drop(s);
-        let batches = flush::assemble(&core.chunks, slices);
+        let batches = flush::assemble(&core.chunks, slices)
+            .into_iter()
+            .map(|(id, b)| (id, (b.report(), b)))
+            .collect();
         let mut shared = core.write_shared();
         let mut s = self.state.lock().unwrap();
         s.tables.get_mut(&piece.job).unwrap().batches = batches;
         let mut retired = vec![];
         let mut released = vec![];
+        let mut discarded = vec![];
         for published in s.planner.flushed(piece, &held) {
             let table = s.tables.remove(&published.table).unwrap();
             let claim = core.cohorts.claim(u64::MAX, false).unwrap();
@@ -375,8 +451,9 @@ impl Pool {
                 records: table.cohort.tables().map(|t| t.len()).sum(),
                 ..Default::default()
             };
-            for (id, batch) in table.batches {
+            for (id, (part, batch)) in table.batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
+                    discarded.push(batch);
                     continue;
                 };
                 let stripe = published
@@ -384,7 +461,7 @@ impl Pool {
                     .binary_search_by_key(&id, |e| e.0)
                     .ok()
                     .map(|i| published.extended[i].1);
-                report.runs += 1;
+                report.add(part);
                 retired.push(
                     space
                         .catalog
@@ -392,6 +469,7 @@ impl Pool {
                         .expect("planner and catalog agree"),
                 );
             }
+            shared.flushed_bytes += report.run_bytes as u64;
             shared.flushes += 1;
             shared.flush_totals.add(report);
             let (visible, release) = claim.publish();
@@ -405,6 +483,7 @@ impl Pool {
         drop(s);
         drop(shared);
         drop(retired);
+        drop(discarded);
         drop(released);
         core.resources.changed();
         Ok(())

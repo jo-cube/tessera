@@ -45,6 +45,8 @@ impl Work {
         builder: impl Fn() -> RunBuilder<'a>,
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
+        let mut sampled = 0u64;
+        let mut hits = 0u64;
         let (data, size) = if self.job.kind == Kind::Fold {
             self.fold(&builder, span)?
         } else {
@@ -54,23 +56,48 @@ impl Work {
                 .flatten()
                 .map(|f| f.keys().clone())
                 .collect();
-            if self.job.kind == Kind::Merge {
-                let target = (self.job.size / FILES).max(SMALLEST_FILE);
-                let files = waiting::merge(pool, &inputs, span, target, |_| true)?;
-                let size = files.iter().map(|f| f.weight).sum();
-                (files.into_iter().map(Data::Waiting).collect(), size)
-            } else {
+            let mut rows = 0usize;
+            let data = waiting::split_full(&inputs, span, &mut |span| {
+                if self.job.kind == Kind::Merge {
+                    let target = (self.job.size / FILES).max(SMALLEST_FILE);
+                    return Ok(waiting::merge(pool, &inputs, span, target, |_| true)?
+                        .into_iter()
+                        .map(Data::Waiting)
+                        .collect());
+                }
                 let keep = |_: &[u8]| !self.job.bottom;
+                // Sample filters, including deletes, without decoding older values.
+                let sample = |key: &[u8], seq| {
+                    if !self.older.is_empty() && rows.is_multiple_of(1024) {
+                        sampled += 1;
+                        let mut hash = None;
+                        let hit = self.older.iter().rev().any(|files| {
+                            let i = files.partition_point(|f| f.max_key() < key);
+                            files.get(i).is_some_and(|f| {
+                                f.bounds().0 <= key && !f.run().excludes(key, &mut hash)
+                            })
+                        });
+                        hits += u64::from(hit);
+                    }
+                    rows += 1;
+                    seq
+                };
                 let (run, _) =
-                    waiting::gather::build(pool, &inputs, span, builder(), keep, |_, s| s)?;
-                let size = run.logical_len() as u64;
-                let files = if size == 0 {
+                    waiting::gather::build(pool, &inputs, span, builder(), keep, sample)?;
+                Ok(if run.logical_len() == 0 {
                     vec![]
                 } else {
                     vec![Data::Packed(run)]
-                };
-                (files, size)
-            }
+                })
+            })?;
+            let size = data
+                .iter()
+                .map(|d| match d {
+                    Data::Waiting(k) => k.weight,
+                    Data::Packed(r) => r.logical_len() as u64,
+                })
+                .sum();
+            (data, size)
         };
         let edges = self.inputs.iter().map(|row| edges(row, span));
         Ok(Output {
@@ -82,6 +109,7 @@ impl Work {
                 .map(|data| File::new(pool.ledger(), data))
                 .collect(),
             size,
+            replaced: ((u128::from(size) * u128::from(hits)) / u128::from(sampled.max(1))) as u64,
         })
     }
 
@@ -136,7 +164,15 @@ impl Work {
                 out = builder();
                 bytes = 0;
             }
-            out.add(r.key, r.seq, r.value)?;
+            match out.add(r.key, r.seq, r.value) {
+                Err(crate::block::BuildError::RunFull) if bytes > 0 => {
+                    files.push(Data::Packed(out.finish()));
+                    out = builder();
+                    bytes = 0;
+                    out.add(r.key, r.seq, r.value)?;
+                }
+                result => result?,
+            }
             size += weight as u64;
             bytes += weight;
         }

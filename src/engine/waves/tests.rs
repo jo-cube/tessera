@@ -42,3 +42,247 @@ fn ordered_and_overlapping_tables_publish_in_every_space() {
         engine.close().unwrap();
     }
 }
+
+type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn check(reader: &mut Reader<'_>, ks: &Keyspace, expected: &Map) {
+    let mut scan = reader.range(ks, ..);
+    for (key, value) in expected {
+        assert_eq!(
+            scan.next().unwrap(),
+            Some((key.as_slice(), value.as_slice()))
+        );
+    }
+    assert_eq!(scan.next().unwrap(), None);
+    drop(scan);
+    let keys: Vec<_> = (0..3).flat_map(|a| (0..24).map(move |b| [a, b])).collect();
+    for k in &keys {
+        assert_eq!(
+            reader.get(ks, k).unwrap(),
+            expected.get(&k[..]).map(Vec::as_slice)
+        );
+    }
+    let hits = reader.multi_get(ks, &keys).unwrap();
+    for (k, v) in keys.iter().zip(hits.iter()) {
+        assert_eq!(*v, expected.get(&k[..]).map(Vec::as_slice));
+    }
+}
+
+#[test]
+fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
+    use crate::test_support::Rng;
+    let e = engine(4);
+    let pool = e.core.waves.as_ref().unwrap();
+    let mut spaces = ["a", "b", "c"].map(|n| e.keyspace(n).unwrap());
+    let mut maps = [Map::new(), Map::new(), Map::new()];
+    for round in 0..9u64 {
+        let snap = e.snapshot();
+        let old = spaces.clone();
+        let before = maps.clone();
+        // Each writer owns a disjoint prefix. Replay in any writer order.
+        let logs = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..3u8)
+                .map(|writer| {
+                    let (e, spaces) = (&e, &spaces);
+                    scope.spawn(move || {
+                        let mut rng = Rng(round * 3 + u64::from(writer) + 35);
+                        let mut log = Vec::new();
+                        for _ in 0..28 {
+                            let mut b = WriteBatch::new();
+                            for _ in 0..4 {
+                                let i = rng.below(spaces.len());
+                                let k = vec![writer, rng.below(24) as u8];
+                                let v = (rng.below(5) != 0)
+                                    .then(|| vec![rng.next() as u8; rng.below(180)]);
+                                if let Some(value) = &v {
+                                    b.put(&spaces[i], &k, value)
+                                } else {
+                                    b.delete(&spaces[i], &k)
+                                }
+                                log.push((i, k, v));
+                            }
+                            if rng.below(2) == 0 {
+                                e.write_each(&b).unwrap()
+                            } else {
+                                e.write(&b).unwrap()
+                            }
+                        }
+                        log
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .flat_map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (i, k, v) in logs {
+            if let Some(value) = v {
+                maps[i].insert(k, value);
+            } else {
+                maps[i].remove(&k);
+            }
+        }
+        e.flush().unwrap();
+        if round == 3 {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counter = attempts.clone();
+            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+                if piece.kind == Kind::Flush && counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(CompactionError::Stale);
+                }
+                Ok(())
+            }));
+            spaces[1].put(b"retry", b"kept").unwrap();
+            maps[1].insert(b"retry".to_vec(), b"kept".to_vec());
+            assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
+            check(&mut e.reader(), &spaces[1], &maps[1]);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            e.wait_for_compaction().unwrap();
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            *pool.before.lock().unwrap() = None;
+        }
+        if round % 3 == 2 {
+            assert!(e.drop_keyspace("a").unwrap());
+            assert_eq!(
+                old[0].get(b"").unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            spaces[0] = e.keyspace("a").unwrap();
+            maps[0].clear();
+        }
+        for i in 0..3 {
+            check(&mut snap.reader(), &old[i], &before[i]);
+            check(&mut e.reader(), &spaces[i], &maps[i]);
+        }
+    }
+    e.wait_for_compaction().unwrap();
+    let s = pool.state.lock().unwrap();
+    assert!(s.deadlines.is_empty() && s.planner.idle());
+    assert_eq!(s.violations, 0);
+    drop(s);
+    let snap = e.snapshot();
+    e.close().unwrap();
+    for (ks, map) in spaces.iter().zip(maps.iter()) {
+        check(&mut snap.reader(), ks, map);
+    }
+}
+
+#[test]
+fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
+    use std::sync::mpsc;
+    let e = engine(1);
+    let ks = e.keyspace("g").unwrap();
+    let mut map = Map::new();
+    // Keep enough overlapping input for more than one gather interval.
+    for n in 0..14u8 {
+        for i in 0..24u8 {
+            let key = vec![0, i, n];
+            let value = vec![n; 200];
+            ks.put(&key, &value).unwrap();
+            map.insert(key, value);
+        }
+        e.flush().unwrap();
+    }
+    let (ready, here) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let finished = ready.clone();
+    let go = Mutex::new(go);
+    let pool = e.core.waves.as_ref().unwrap();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        if piece.kind == Kind::Gather && piece.index == 1 {
+            ready.send(true).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    }));
+    let snap = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let result = e.wait_for_compaction();
+            let _ = finished.send(false);
+            result
+        });
+        assert!(here.recv().unwrap(), "the gather needs a second interval");
+        let snap = e.snapshot();
+        let removed = e.drop_keyspace("g");
+        resume.send(()).unwrap();
+        drain.join().unwrap().unwrap();
+        assert!(removed.unwrap());
+        snap
+    });
+    let new = e.keyspace("g").unwrap();
+    assert_eq!(new.get(&[0, 0]).unwrap(), None);
+    check(&mut snap.reader(), &ks, &map);
+    e.close().unwrap();
+}
+
+#[test]
+fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
+    let e = engine(2);
+    let ks = e.keyspace("panic").unwrap();
+    let pool = e.core.waves.as_ref().unwrap();
+    *pool.before.lock().unwrap() = Some(Arc::new(|_| panic!("injected wave failure")));
+    ks.put(b"k", b"v").unwrap();
+    assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(pool.status().failures, 1);
+    assert_eq!(e.close().unwrap_err().kind(), ErrorKind::Background);
+}
+
+#[test]
+fn full_outputs_split_between_distinct_winners() {
+    let e = engine(1);
+    let mut f = waiting::values::Flush::new(Codec::None, None);
+    let keys = [b"a", b"a", b"b", b"c"];
+    let input = f
+        .flush(
+            &e.core.chunks,
+            0,
+            keys.iter().enumerate().map(|(i, k)| Record {
+                key: *k,
+                seq: 4 - i as u64,
+                value: Value::Tombstone,
+            }),
+        )
+        .unwrap();
+    let parts = waiting::split_full(&[input], waiting::Span::default(), &mut |span| {
+        if span.hi.is_none() && span.lo.is_empty() {
+            return Err(crate::block::BuildError::RunFull.into());
+        }
+        Ok(vec![span.lo.to_vec()])
+    })
+    .unwrap();
+    assert_eq!(parts, vec![vec![], b"b".to_vec()]);
+}
+
+#[test]
+fn a_single_slice_advances_the_high_key_before_the_next_table_starts() {
+    let mut p = Planner::new(Limits::new(4096, 2));
+    let first = p.add_table(1);
+    let second = p.add_table(1);
+    let piece = p.claim().unwrap();
+    assert_eq!((piece.job, piece.of), (first, 1));
+    p.preparing(piece, true);
+    assert!(!p.ready());
+    assert!(p.claim().is_none());
+    p.preparing(piece, false);
+    assert_eq!(p.claim().unwrap().job, second);
+}
+
+#[test]
+fn deleted_high_keys_prevent_an_ordered_extension() {
+    let e = engine(2);
+    let ks = e.keyspace("above").unwrap();
+    ks.delete(b"z").unwrap();
+    e.flush().unwrap();
+    ks.put(b"a", b"valid").unwrap();
+    e.flush().unwrap();
+    let pool = e.core.waves.as_ref().unwrap();
+    assert_eq!(
+        pool.state.lock().unwrap().spaces[&ks.id()].high.as_deref(),
+        Some(&b"z"[..])
+    );
+    e.wait_for_compaction().unwrap();
+    assert_eq!(ks.get(b"a").unwrap().unwrap(), b"valid");
+    assert_eq!(ks.get(b"z").unwrap(), None);
+    e.close().unwrap();
+}

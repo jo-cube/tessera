@@ -158,6 +158,24 @@ impl Entry for File {
 pub(super) struct Batch(Pages<File>);
 
 impl Batch {
+    pub(super) fn report(&self) -> super::FlushReport {
+        let mut report = super::FlushReport::default();
+        let mut seen = std::collections::HashSet::new();
+        for file in self.0.iter() {
+            report.runs += 1;
+            match &file.data {
+                Data::Waiting(keys) => report.run_bytes += keys.stored(&mut seen),
+                Data::Packed(run) => {
+                    report.run_bytes += run.stored_len();
+                    report.held_bytes += run.held_bytes();
+                    report.filter_build_bytes =
+                        report.filter_build_bytes.max(run.filter_build_bytes());
+                }
+            }
+        }
+        report
+    }
+
     fn new(files: Vec<File>) -> Self {
         assert!(!files.is_empty());
         assert!(files.windows(2).all(|w| w[0].bounds().1 < w[1].bounds().0));
@@ -282,6 +300,28 @@ impl Picture {
         })
     }
 
+    /// Count physical files once even while a piece has split their views.
+    pub(super) fn storage(&self) -> (usize, usize, usize) {
+        let mut files = std::collections::HashSet::new();
+        let mut values = std::collections::HashSet::new();
+        let mut stored = 0;
+        let mut logical = 0;
+        for file in self.rows.iter().flat_map(|r| r.files.iter()) {
+            match &file.data {
+                Data::Waiting(keys) if files.insert((true, Arc::as_ptr(keys) as usize)) => {
+                    stored += keys.stored(&mut values);
+                    logical += keys.weight as usize - keys.n * crate::run::RECORD_INPUT_OVERHEAD;
+                }
+                Data::Packed(run) if files.insert((false, run.storage_id())) => {
+                    stored += run.stored_len();
+                    logical += run.payload_bytes();
+                }
+                _ => (),
+            }
+        }
+        (files.len(), stored, logical)
+    }
+
     fn find(&self, ids: &[Id]) -> Option<usize> {
         let at = self
             .rows
@@ -401,6 +441,7 @@ pub(super) struct Work {
     index: usize,
     /// Of each input row, the files that reach into the interval.
     inputs: Vec<Vec<File>>,
+    older: Vec<Pages<File>>,
 }
 
 pub(super) struct Output {
@@ -409,6 +450,7 @@ pub(super) struct Output {
     files: Vec<File>,
     edges: Vec<Edges>,
     pub(super) size: u64,
+    pub(super) replaced: u64,
 }
 
 pub(super) struct Catalog {
@@ -561,6 +603,15 @@ impl Catalog {
             job: job.clone(),
             index,
             inputs,
+            older: if piece.kind == Kind::Gather {
+                self.current.rows[..at]
+                    .iter()
+                    .filter(|r| r.form == Form::Stripe)
+                    .map(|r| r.files.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 

@@ -125,6 +125,19 @@ pub(crate) struct Keys {
     charge: Charge,
 }
 impl Keys {
+    pub(crate) fn stored(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.data.len()
+            + self.heads.len()
+            + self.last.len()
+            + std::mem::size_of_val(&*self.index)
+            + self
+                .sources
+                .iter()
+                .filter(|s| seen.insert(s.identity().1))
+                .map(Source::backing_bytes)
+                .sum::<usize>()
+    }
+
     pub(crate) fn sources(&self) -> usize {
         self.sources.len()
     }
@@ -241,6 +254,42 @@ pub(crate) fn merge(
         done.push(out.finish(pool));
     }
     Ok(done)
+}
+
+/// Split only on overflow. Counting distinct winners keeps a version chain
+/// together and guarantees both children are strictly smaller.
+pub(crate) fn split_full<T>(
+    inputs: &[Stream],
+    span: Span<'_>,
+    build: &mut impl FnMut(Span<'_>) -> Result<Vec<T>, Error>,
+) -> Result<Vec<T>, Error> {
+    match build(span) {
+        Err(Error::Build(BuildError::RunFull)) => (),
+        other => return other,
+    }
+    let mut heads = Heads::new(inputs, span, false)?;
+    let mut count = 0;
+    while heads.next(u64::MAX)?.is_some() {
+        count += 1;
+    }
+    if count < 2 {
+        return Err(BuildError::RunFull.into());
+    }
+    let mut heads = Heads::new(inputs, span, false)?;
+    for _ in 0..count / 2 {
+        heads.next(u64::MAX)?;
+    }
+    let mid = heads.next(u64::MAX)?.unwrap().0.to_vec();
+    let mut left = split_full(
+        inputs,
+        Span {
+            hi: Some(&mid),
+            ..span
+        },
+        build,
+    )?;
+    left.extend(split_full(inputs, Span { lo: &mid, ..span }, build)?);
+    Ok(left)
 }
 
 /// Borrowed key, input position and that input's local address.

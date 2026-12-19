@@ -1627,6 +1627,7 @@ impl Core {
         View {
             tables,
             part_ranges: ranges.map(Vec::into_boxed_slice),
+            pictures: self.waves.as_ref().map(|pool| pool.pictures()),
             directories: Arc::clone(&shared.directories),
             #[cfg(test)]
             last_seq: self.current_seq(),
@@ -1704,6 +1705,9 @@ impl Core {
     /// Freezes every non-empty active table and starts its oldest frozen cohort. Returns `None` if there is nothing to flush.
     #[cfg(test)]
     fn begin_flush(&self) -> Option<FlushJob<'_>> {
+        if self.waves.is_some() {
+            return None;
+        }
         let serial = self.serialize_flush();
         self.wait_for_progress(Hold::Stop).unwrap();
         let mut parts = self.write_all_partitions();
@@ -2205,7 +2209,7 @@ impl Core {
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         if let Some(pool) = &self.waves {
-            return pool.settle();
+            return pool.settle(self);
         }
         let Some(signal) = &self.background else {
             return Ok(());
@@ -2292,7 +2296,11 @@ impl Core {
             frozen,
             frozen_tables,
             runs: sum(|space| space.runs),
-            run_bytes: shared.run_bytes + dictionaries,
+            run_bytes: if self.waves.is_some() {
+                sum(|space| space.run_bytes)
+            } else {
+                shared.run_bytes + dictionaries
+            },
             held_bytes: shared.held_bytes + usage.dictionaries.saturating_sub(dictionaries),
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
@@ -2324,10 +2332,11 @@ impl Core {
             .map(|id| {
                 let space = &state.keyspaces[id];
                 let physical: Vec<_> = physical_runs(&space.runs).collect();
+                let (runs, bytes, _) = self.storage(*id, space);
                 KeyspaceDetail {
                     name: space.name.to_string(),
-                    runs: space.runs.len(),
-                    run_bytes: space.run_bytes + space.dictionary_storage(),
+                    runs,
+                    run_bytes: bytes + space.dictionary_storage(),
                     held_bytes: space.held_bytes,
                     filter_bytes: (physical.iter())
                         .map(|run| run.run.filter_bytes() + run.run.prefix_filter_bytes())
@@ -2342,6 +2351,17 @@ impl Core {
                 }
             })
             .collect()
+    }
+
+    fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
+        if let Some(pic) = self.waves.as_ref().and_then(|p| p.picture(id)) {
+            return pic.storage();
+        }
+        (
+            space.runs.len(),
+            space.run_bytes,
+            space.runs.backings.logical,
+        )
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {

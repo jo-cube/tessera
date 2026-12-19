@@ -142,6 +142,23 @@ impl Plan {
         rows: &[Record<'_>],
         slice: &mut Slice,
     ) -> Result<(), waiting::Error> {
+        match self.file(core, id, rows, slice) {
+            Err(waiting::Error::Build(crate::block::BuildError::RunFull)) if rows.len() > 1 => {
+                let (left, right) = rows.split_at(rows.len() / 2);
+                self.encode(core, id, left, slice)?;
+                self.encode(core, id, right, slice)
+            }
+            result => result,
+        }
+    }
+
+    fn file(
+        &self,
+        core: &Core,
+        id: u32,
+        rows: &[Record<'_>],
+        slice: &mut Slice,
+    ) -> Result<(), waiting::Error> {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
@@ -167,7 +184,7 @@ impl Plan {
             files.push(builder.finish());
             Files::Packed(files)
         } else {
-            let mut encoder = waiting::values::Flush::new(core.encoding.codec, dictionary);
+            let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
             let base = rows.iter().map(|r| r.seq).min().unwrap();
             Files::Keys(vec![encoder.flush(
                 &core.chunks,

@@ -312,6 +312,10 @@ impl CohortQueue {
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn resume(&self) {
+        self.lock().failure = None;
+    }
     pub(super) fn mark_failed(&self, error: BackgroundError) {
         self.lock().failure = Some(error);
         self.room_cv.notify_all();

@@ -23,6 +23,7 @@ pub(super) struct View {
     pub(super) part_ranges: Option<Box<[ops::Range<usize>]>>,
     /// The directory of every keyspace live at that moment.
     pub(super) directories: Directories,
+    pub(super) pictures: Option<BTreeMap<u32, Arc<catalog::Picture>>>,
     #[cfg(test)]
     pub(super) last_seq: u64,
     /// The ID the next keyspace created after that moment gets.
@@ -39,6 +40,12 @@ enum Visible<'v> {
 }
 
 impl View {
+    pub(super) fn picture(&self, prefix: KeyPrefix) -> Option<&catalog::Picture> {
+        let pictures = self.pictures.as_ref()?;
+        let (id, _) = KeyPrefix::split(prefix.as_bytes())?;
+        pictures.get(&id).map(Arc::as_ref)
+    }
+
     pub(super) fn tables_for(&self, partition: usize) -> &[Arc<FrozenMemtable>] {
         match &self.part_ranges {
             Some(ranges) => &self.tables[ranges[partition].clone()],
@@ -107,6 +114,24 @@ impl View {
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
         let in_memory = tables.iter().find_map(|table| table.get_in(stored));
+        if in_memory.is_none()
+            && let Some(picture) = self.picture(prefix)
+        {
+            let mut point = catalog::read::Point::default();
+            let Some(Version {
+                seq,
+                value: Value::Bytes(bytes),
+            }) = point.get(picture, key)?
+            else {
+                return Ok(None);
+            };
+            logical.key.clear();
+            logical.key.extend_from_slice(bytes);
+            return Ok(Some(LiveValue {
+                seq,
+                value: &logical.key,
+            }));
+        }
         resolve(in_memory, runs, key, logical, blocks)
     }
 
@@ -193,6 +218,7 @@ impl Snapshot {
         let mut scan = Scan::new(
             &self.view.tables,
             runs,
+            self.view.picture(limit.prefix),
             (limit, None),
             &mut logical,
             &mut spare,
@@ -786,7 +812,7 @@ impl<'a> Reader<'a> {
                 let Visible::Live(runs) = view.visible(keyspace.id()) else {
                     unreachable!("checked above")
                 };
-                Ok(Some((&view.tables[..], runs)))
+                Ok(Some((&view.tables[..], runs, view.picture(limit.prefix))))
             }),
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
@@ -795,7 +821,7 @@ impl<'a> Reader<'a> {
                             Some(p) => snapshot.view.tables_for(p),
                             None => &snapshot.view.tables[..],
                         };
-                        Ok(Some((tables, runs)))
+                        Ok(Some((tables, runs, snapshot.view.picture(limit.prefix))))
                     }
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
@@ -803,16 +829,17 @@ impl<'a> Reader<'a> {
             }),
         };
         match view {
-            Ok(Some((tables, runs))) => Scan::new(
+            Ok(Some((tables, runs, picture))) => Scan::new(
                 tables,
                 runs,
+                picture,
                 (limit, prefix_probe.as_ref()),
                 logical,
                 scan_tables,
             ),
-            Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
+            Ok(None) => Scan::new(&[], &EMPTY, None, (limit, None), logical, scan_tables),
             Err(error) => {
-                let mut scan = Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables);
+                let mut scan = Scan::new(&[], &EMPTY, None, (limit, None), logical, scan_tables);
                 scan.error = Some(error);
                 scan
             }
@@ -1249,7 +1276,7 @@ pub struct Scan<'r> {
     /// Each table's records and the next of them, newest table first.
     pub(super) tables: Vec<TableCursor<'r>>,
     spare_tables: &'r mut Vec<TableCursor<'static>>,
-    runs: LogicalCursor<'r>,
+    runs: Lower<'r>,
     /// Whether the record the runs stand on has been used.
     runs_stale: bool,
     limit: Limit<'r>,
@@ -1259,27 +1286,83 @@ pub struct Scan<'r> {
     error: Option<Error>,
 }
 
+enum Lower<'a> {
+    Runs(LogicalCursor<'a>),
+    Picture(Box<catalog::read::Scan<'a>>),
+    Empty,
+}
+
+impl Lower<'_> {
+    fn advance(&mut self) -> Result<(), ReadError> {
+        match self {
+            Self::Runs(r) => r.advance(),
+            Self::Picture(scan) => {
+                while scan.advance()? && scan.head().is_some_and(|(_, _, delete)| delete) {}
+                Ok(())
+            }
+            Self::Empty => Ok(()),
+        }
+    }
+    fn live_key(&self, limit: &Limit<'_>) -> Option<&[u8]> {
+        match self {
+            Self::Runs(r) => r.live_key(),
+            Self::Picture(scan) => scan.head().map(|h| h.0).filter(|key| limit.admits(key)),
+            Self::Empty => None,
+        }
+    }
+    fn live(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        match self {
+            Self::Runs(r) => r.live(),
+            Self::Picture(scan) => {
+                let Record {
+                    key,
+                    seq,
+                    value: Value::Bytes(value),
+                } = scan.record()?
+                else {
+                    unreachable!("deletions skipped")
+                };
+                Ok(Some(LiveRecord { key, seq, value }))
+            }
+            Self::Empty => Ok(None),
+        }
+    }
+}
+
 impl<'r> Scan<'r> {
     /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
     /// where every key matches `prefix_probe`, if known.
     fn new(
         tables: &'r [Arc<FrozenMemtable>],
         runs: &'r RunDirectory,
+        picture: Option<&'r catalog::Picture>,
         (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
         spare_tables: &'r mut Vec<TableCursor<'static>>,
     ) -> Self {
-        let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
-        // A failed seek is repeated by the first read of the cursor.
-        let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
-            End::Below => {
-                cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
+        let mut error = None;
+        let cursor = if let Some(pic) = picture {
+            match catalog::read::Scan::new(pic, limit.start, &mut logical.merge) {
+                Ok(scan) => Lower::Picture(Box::new(scan)),
+                Err(e) => {
+                    error = Some(ReadError::from(e).into());
+                    Lower::Empty
+                }
             }
-            End::Through => {
-                cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
-            }
+        } else {
+            let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
+            // A failed seek is repeated by the first read of the cursor.
+            let _ = match limit.end {
+                End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
+                End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
+                End::Below => {
+                    cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
+                }
+                End::Through => {
+                    cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
+                }
+            };
+            Lower::Runs(cursor)
         };
         let skip = limit.after.then_some(limit.start);
         let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
@@ -1298,7 +1381,7 @@ impl<'r> Scan<'r> {
             runs_stale: true,
             limit,
             skip,
-            error: None,
+            error,
         }
     }
 
@@ -1324,13 +1407,13 @@ impl<'r> Scan<'r> {
             if self.runs_stale {
                 self.runs.advance()?;
                 if let Some(skip) = self.skip.take()
-                    && self.runs.live_key() == Some(skip)
+                    && self.runs.live_key(&self.limit) == Some(skip)
                 {
                     self.runs.advance()?;
                 }
                 self.runs_stale = false;
             }
-            let run_key = self.runs.live_key();
+            let run_key = self.runs.live_key(&self.limit);
             let smallest = self
                 .tables
                 .iter()
