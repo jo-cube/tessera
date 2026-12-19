@@ -330,7 +330,11 @@ The internal keys-first engine uses a single worker pool for flushes, key
 merges, gathers and folds. The planner allows four frozen cohorts. The first
 worker chooses cuts outside the scheduler lock and records the highest key
 per keyspace in cohort order, including deletions. A range wholly above that
-watermark extends packed data directly. Other ranges enter waiting runs.
+watermark extends packed data directly. Other ranges enter waiting runs. A random load also starts above an empty
+keyspace. To avoid rewriting its first large gather, the oldest stripe of
+at most one table waits for the next stripe to be folded if the latter is
+more than twice its size and larger than a target run. Space and stripe
+ceilings still take precedence.
 The first substantial frozen sample supplies values for dictionary training.
 The usual held-out comparison decides adoption for subsequent builds.
 A flush produces a prefix-compressed key stream with a filter and checksummed

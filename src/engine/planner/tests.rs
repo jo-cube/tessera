@@ -643,3 +643,29 @@ fn writers_pay_for_a_fold_begun_in_a_quiet_time_once_space_is_short() {
     assert_eq!(reason(&planner), Reason::Space);
     planner.finish(begun, 0, 0);
 }
+
+#[test]
+fn a_small_first_stripe_joins_the_next_large_fold() {
+    // Each table splits evenly both into sixteen slices and across
+    // the seven pieces of the final fold.
+    let table = 7 * (1 << 20);
+    let mut p = Planner::new(Limits::new(table, 4));
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Pressing);
+    flush(&mut p, table, true);
+    for _ in 0..16 {
+        flush(&mut p, table, false);
+    }
+    p.set_writers(0, Writers::Still);
+    let first = work(&mut p);
+    assert_eq!(first[&Kind::Gather], 16 * table);
+    assert!(!first.contains_key(&Kind::Fold));
+    assert_eq!(stripes(&p), [table, 16 * table]);
+    p.set_writers(0, Writers::Pressing);
+    for _ in 0..8 {
+        flush(&mut p, table, false);
+    }
+    p.set_writers(0, Writers::Still);
+    assert_eq!(work(&mut p)[&Kind::Fold], 25 * table);
+    assert_eq!(stripes(&p), [25 * table]);
+}

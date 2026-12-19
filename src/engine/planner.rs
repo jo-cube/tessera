@@ -472,11 +472,23 @@ impl Space {
             return Some((0..count, Reason::Space));
         }
         if self.writers != Writers::Pressing && self.sealed.is_empty() {
+            // Even a random load starts above an empty keyspace. Rewriting
+            // its first large gather to absorb one table costs a whole pass.
+            // Allow just that oldest small stripe to wait for its neighbour.
+            // Keep tidying small stores where one run can serve the reads.
+            let pair = count >= 2
+                && stripes[1].size > super::TARGET_RUN_LEN as u64
+                && stripes[0].size <= limits.table
+                && stripes[1].size > stripes[0].size.saturating_mul(2);
             let mut newer = self.packed();
             for (at, stripe) in stripes.iter().enumerate() {
                 newer -= stripe.size;
+                if pair && at == 0 {
+                    continue;
+                }
                 if at + 1 < count && newer >= stripe.size / 2 {
-                    return Some((at..count, Reason::Tidy));
+                    let start = if pair && at == 1 { 0 } else { at };
+                    return Some((start..count, Reason::Tidy));
                 }
             }
         }
