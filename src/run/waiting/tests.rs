@@ -265,6 +265,38 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
 }
 
 #[test]
+fn a_gather_decodes_each_interleaved_source_page_once() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::Zstd, None);
+    let streams: Vec<_> = (0..640u32)
+        .map(|source| {
+            let keys: Vec<_> = (0..32).map(|i| (i * 640 + source).to_be_bytes()).collect();
+            flush
+                .flush(
+                    &pool,
+                    keys.iter().map(|key| Record {
+                        key,
+                        seq: 1,
+                        value: Value::Bytes(key),
+                    }),
+                )
+                .unwrap()
+        })
+        .collect();
+    let inputs = merge(&pool, &streams, ALL, u64::MAX, |_| true).unwrap();
+    let (packed, loads) = gather(&pool, &inputs, ALL, None, |_| false).unwrap();
+    assert_eq!(loads, streams.len());
+    let mut workspace = ReadWorkspace::default();
+    let mut cursor = packed.cursor(&mut workspace);
+    for i in 0..640u32 * 32 {
+        let row = cursor.next_record().unwrap().unwrap();
+        assert_eq!(row.key, i.to_be_bytes());
+        assert_eq!(row.value, Value::Bytes(row.key));
+    }
+    assert!(cursor.next_record().unwrap().is_none());
+}
+
+#[test]
 fn interleaved_scans_bound_page_decoding_and_preserve_values() {
     for codec in [Codec::None, Codec::Zstd] {
         let pool = ChunkPool::new(0);

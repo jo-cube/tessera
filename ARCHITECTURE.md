@@ -360,10 +360,11 @@ through its last reference, including snapshots.
 
 Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
 one current page per source. A new source at capacity takes the oldest
-slot in rotation. Oversized values use a separate scratch buffer. Point reads and gathers retain only their current decoded page.
+slot in rotation. Oversized values use a separate scratch buffer. Point reads retain only their current decoded page.
 
-A gather groups references by source within a bounded tile, decodes values
-and streams them in key order to the ordinary run builder. Packed stripes
+A gather streams winners directly into the ordinary run builder. It keeps
+up to 40 MiB of ordinary pages in the same rotating cache, enough for a page
+per table in a full wave plus some overlap between slices. Packed stripes
 store zero sequences. Their groups enter scans and folds newest first.
 A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.

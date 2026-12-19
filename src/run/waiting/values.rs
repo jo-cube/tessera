@@ -16,6 +16,8 @@ const DIRECTORY: usize = (SLOTS + 1) * 2;
 const TARGET: usize = 32 << 10;
 const MAX_PAGES: usize = 1 << 11;
 const SCAN_PAGES: usize = 64;
+// One page per table in a full wave, plus room for flush slice boundaries.
+const GATHER_PAGES: usize = (40 << 20) / TARGET;
 
 struct Backing {
     data: Chunk,
@@ -314,6 +316,7 @@ struct Cache {
     pages: Vec<DecodedPage>,
     slots: HashMap<usize, usize>,
     next: usize,
+    limit: usize,
 }
 
 #[derive(Default)]
@@ -329,9 +332,36 @@ impl Decoder {
     /// Oversized values use only the scratch and never enter the cache.
     pub(super) fn scan() -> Self {
         Self {
-            cache: Some(Cache::default()),
+            cache: Some(Cache {
+                limit: SCAN_PAGES,
+                ..Default::default()
+            }),
             ..Self::default()
         }
+    }
+    /// A gather borrows all its sources until the output file is sealed.
+    /// Reserve the workspace for ordinary pages before decoding any of them.
+    pub(super) fn gather(pool: &ChunkPool, inputs: &[Stream]) -> (Self, Charge) {
+        let limit = inputs
+            .iter()
+            .map(|r| r.sources.len())
+            .sum::<usize>()
+            .min(GATHER_PAGES);
+        let charge = pool.ledger().charge(
+            Account::BuildWorkspace,
+            limit * (TARGET + size_of::<DecodedPage>()) + TARGET,
+        );
+        let cache = Cache {
+            limit,
+            ..Default::default()
+        };
+        (
+            Self {
+                cache: Some(cache),
+                ..Self::default()
+            },
+            charge,
+        )
     }
     #[cfg(test)]
     pub(super) fn cached_bytes(&self) -> usize {
@@ -345,6 +375,7 @@ impl Decoder {
         self.reset();
         self.loads = 0;
         let cache = self.cache.get_or_insert_with(Cache::default);
+        cache.limit = SCAN_PAGES;
         cache.slots.clear();
         cache.next = 0;
     }
@@ -446,7 +477,7 @@ impl Decoder {
                 slot
             } else if cache.slots.len() < cache.pages.len() {
                 cache.slots.len()
-            } else if cache.pages.len() < SCAN_PAGES {
+            } else if cache.pages.len() < cache.limit {
                 cache.pages.push(DecodedPage {
                     id,
                     raw: Vec::new(),
@@ -454,7 +485,7 @@ impl Decoder {
                 cache.pages.len() - 1
             } else {
                 let slot = cache.next;
-                cache.next = (slot + 1) % SCAN_PAGES;
+                cache.next = (slot + 1) % cache.limit;
                 cache.slots.remove(&cache.pages[slot].id.0);
                 slot
             };
