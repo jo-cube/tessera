@@ -1,4 +1,5 @@
 use super::super::planner::{Flushed, Limits, Planner, Writers};
+use super::super::read::End;
 use super::*;
 use crate::block::{Record, Value};
 use crate::run::{
@@ -63,7 +64,14 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     assert!(point.get(pic, b"missing").unwrap().is_none());
     let mut workspace = MergeWorkspace::default();
     let mut spare = read::Scratch::default();
-    let mut scan = Scan::new(pic, &start.to_be_bytes(), &mut workspace, &mut spare).unwrap();
+    let mut scan = Scan::new(
+        pic,
+        &start.to_be_bytes(),
+        End::Range(std::ops::Bound::Unbounded),
+        &mut workspace,
+        &mut spare,
+    )
+    .unwrap();
     let mut want = model.range(start..).filter(|(_, (_, v))| v.is_some());
     let mut previous = None;
     while scan.advance().unwrap() {
@@ -444,7 +452,14 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
             check(&picture, &left, 0);
             let mut scratch = MergeWorkspace::default();
             let mut spare = read::Scratch::default();
-            let mut scan = Scan::new(&picture, &[], &mut scratch, &mut spare).unwrap();
+            let mut scan = Scan::new(
+                &picture,
+                &[],
+                End::Range(std::ops::Bound::Unbounded),
+                &mut scratch,
+                &mut spare,
+            )
+            .unwrap();
             let mut seen = 0;
             while scan.advance().unwrap() {
                 seen += 1;
@@ -512,7 +527,14 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
     );
     let mut scratch = MergeWorkspace::default();
     let mut spare = read::Scratch::default();
-    let mut scan = Scan::new(&c.current, &[], &mut scratch, &mut spare).unwrap();
+    let mut scan = Scan::new(
+        &c.current,
+        &[],
+        End::Range(std::ops::Bound::Unbounded),
+        &mut scratch,
+        &mut spare,
+    )
+    .unwrap();
     assert!(scan.advance().unwrap());
     assert!(scan.record().is_err());
     assert!(scan.advance().is_err());
@@ -611,5 +633,39 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
     }
     for (pin, expected) in pins {
         check(&pin, &expected, 0);
+    }
+}
+
+#[test]
+fn scan_bounds_stop_both_kinds_of_rows_before_later_damage() {
+    use std::ops::Bound::{Excluded, Included};
+    let pool = ChunkPool::new(0);
+    let mut c = Catalog::new(&pool, 1);
+    let broken = packed(&pool, &data(20..80, 1)).damaged_at(9);
+    c.flush(1, 1, Some(1), Batch::packed(&pool, vec![broken]))
+        .unwrap();
+    let deletes = (0..100).map(|i| (i, (2, None))).collect();
+    c.flush(
+        1,
+        2,
+        None,
+        Batch::waiting(&pool, vec![waiting(&pool, &deletes)]),
+    )
+    .unwrap();
+    let mut workspace = MergeWorkspace::default();
+    let mut spare = read::Scratch::default();
+    let key = 5u32.to_be_bytes();
+    for (end, count) in [
+        (End::Range(Excluded(&key)), 0),
+        (End::Range(Included(&key)), 1),
+        (End::Prefix(&key), 1),
+    ] {
+        let mut scan = Scan::new(&c.current, &key, end, &mut workspace, &mut spare).unwrap();
+        for _ in 0..count {
+            assert!(scan.advance().unwrap());
+            assert_eq!(scan.head(), Some((&key[..], 2, true)));
+        }
+        assert!(!scan.advance().unwrap());
+        assert!(scan.head().is_none());
     }
 }

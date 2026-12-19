@@ -381,6 +381,15 @@ fn consecutive_scans_follow_an_active_tail_and_keep_frozen_cuts() {
             reader.range(&other, ..).next().unwrap().unwrap().1,
             b"other"
         );
+        let lo = vec![b'a' + rng.below(6) as u8];
+        let hi = vec![b'g' + rng.below(6) as u8];
+        {
+            let mut range = reader.range(&ks, lo.clone()..hi.clone());
+            for (key, value) in map.range(lo..hi) {
+                assert_eq!(range.next().unwrap(), Some((&key[..], &value[..])));
+            }
+            assert_eq!(range.next().unwrap(), None);
+        }
         for _ in 0..2 {
             let mut scan = reader.prefix(&ks, b"");
             for (key, value) in &map {

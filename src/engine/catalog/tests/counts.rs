@@ -101,7 +101,14 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
         let mut ws = MergeWorkspace::default();
         let mut touched = BTreeSet::new();
         let mut spare = read::Scratch::default();
-        let mut scan = Scan::new(pic, &key, &mut ws, &mut spare).unwrap();
+        let mut scan = Scan::new(
+            pic,
+            &key,
+            End::Range(std::ops::Bound::Unbounded),
+            &mut ws,
+            &mut spare,
+        )
+        .unwrap();
         for expected in k..k + 100 {
             assert!(scan.advance().unwrap());
             if let Some(id) = scan.page() {

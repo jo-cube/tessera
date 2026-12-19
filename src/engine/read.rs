@@ -1336,8 +1336,7 @@ impl<'a> Bounds<'a> {
                     prefix: keyspace,
                     start: lower,
                     after: false,
-                    end: End::Prefix,
-                    upper,
+                    end: End::Prefix(lower),
                 }
             }
             Bounds::Range(start, end) => {
@@ -1346,26 +1345,25 @@ impl<'a> Bounds<'a> {
                     lower.extend_from_slice(key);
                 }
                 let end = match end {
-                    Bound::Unbounded => End::Unbounded,
+                    Bound::Unbounded => Bound::Unbounded,
                     Bound::Included(key) | Bound::Excluded(key) if key.len() > MAX_KEY_LEN => {
                         upper.extend_from_slice(&key[..MAX_KEY_LEN]);
-                        End::Through
+                        Bound::Included(&upper[..])
                     }
                     Bound::Included(key) => {
                         upper.extend_from_slice(key);
-                        End::Through
+                        Bound::Included(&upper[..])
                     }
                     Bound::Excluded(key) => {
                         upper.extend_from_slice(key);
-                        End::Below
+                        Bound::Excluded(&upper[..])
                     }
                 };
                 Limit {
                     prefix: keyspace,
                     start: lower,
                     after,
-                    end,
-                    upper,
+                    end: End::Range(end),
                 }
             }
         }
@@ -1374,38 +1372,29 @@ impl<'a> Bounds<'a> {
 
 /// Where a scan ends, beside its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
-    /// Keys starting with the start key.
-    Prefix,
-    Unbounded,
-    /// Keys below the upper key.
-    Below,
-    /// Keys up to and including the upper key.
-    Through,
+pub(super) enum End<'a> {
+    Prefix(&'a [u8]),
+    Range(Bound<&'a [u8]>),
+}
+
+impl End<'_> {
+    pub(super) fn admits(self, key: &[u8]) -> bool {
+        match self {
+            Self::Prefix(prefix) => key.starts_with(prefix),
+            Self::Range(Bound::Unbounded) => true,
+            Self::Range(Bound::Excluded(end)) => key < end,
+            Self::Range(Bound::Included(end)) => key <= end,
+        }
+    }
 }
 
 /// A scan's bounds, borrowed from the reader's buffers.
 #[derive(Clone, Copy)]
 struct Limit<'r> {
-    /// The keyspace's prefix of the memtables' keys.
     prefix: KeyPrefix,
-    /// The first key, or the prefix.
     start: &'r [u8],
-    /// Whether `start` itself is excluded.
     after: bool,
-    end: End,
-    upper: &'r [u8],
-}
-
-impl Limit<'_> {
-    fn admits(&self, key: &[u8]) -> bool {
-        match self.end {
-            End::Prefix => key.starts_with(self.start),
-            End::Unbounded => true,
-            End::Below => key < self.upper,
-            End::Through => key <= self.upper,
-        }
-    }
+    end: End<'r>,
 }
 
 /// A directory with no runs, for scans that read nothing.
@@ -1415,7 +1404,7 @@ static EMPTY: LazyLock<RunDirectory> = LazyLock::new(RunDirectory::empty);
 fn next_within<'a>(records: &mut Records<'a>, limit: &Limit<'_>) -> Option<Record<'a>> {
     let record = records.next()?;
     let key = record.key.strip_prefix(limit.prefix.as_bytes())?;
-    limit.admits(key).then_some(Record { key, ..record })
+    limit.end.admits(key).then_some(Record { key, ..record })
 }
 
 type TableCursor<'a> = (Records<'a>, Record<'a>);
@@ -1468,10 +1457,10 @@ impl Lower<'_> {
             Self::Empty => Ok(()),
         }
     }
-    fn live_key(&self, limit: &Limit<'_>) -> Option<&[u8]> {
+    fn live_key(&self) -> Option<&[u8]> {
         match self {
             Self::Runs(r) => r.live_key(),
-            Self::Picture(scan) => scan.head().map(|h| h.0).filter(|key| limit.admits(key)),
+            Self::Picture(scan) => scan.head().map(|h| h.0),
             Self::Empty => None,
         }
     }
@@ -1511,6 +1500,7 @@ impl<'r> Scan<'r> {
             match catalog::read::Scan::new(
                 pic,
                 limit.start,
+                limit.end,
                 &mut logical.merge,
                 scratch.get_or_insert_default(),
             ) {
@@ -1524,14 +1514,8 @@ impl<'r> Scan<'r> {
             let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
             // A failed seek is repeated by the first read of the cursor.
             let _ = match limit.end {
-                End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
-                End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
-                End::Below => {
-                    cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
-                }
-                End::Through => {
-                    cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
-                }
+                End::Prefix(prefix) => cursor.seek_prefix(prefix, prefix_probe),
+                End::Range(end) => cursor.seek_range(limit.start, end, prefix_probe),
             };
             Lower::Runs(cursor)
         };
@@ -1578,13 +1562,13 @@ impl<'r> Scan<'r> {
             if self.runs_stale {
                 self.runs.advance()?;
                 if let Some(skip) = self.skip.take()
-                    && self.runs.live_key(&self.limit) == Some(skip)
+                    && self.runs.live_key() == Some(skip)
                 {
                     self.runs.advance()?;
                 }
                 self.runs_stale = false;
             }
-            let run_key = self.runs.live_key(&self.limit);
+            let run_key = self.runs.live_key();
             let smallest = self
                 .tables
                 .iter()

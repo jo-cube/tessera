@@ -1,12 +1,12 @@
 //! Read only the pinned picture. A point hit, including a deletion,
 //! decides the result. A scan lends its winning head separately from
 //! loading its record so a table can hide it without fetching a value.
+use super::super::read::End;
 use super::*;
 use crate::block::{Record, Version};
 use crate::run::{CorruptRun, LookupWorkspace, MergeCursor, MergeWorkspace, RunList};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::ops::Bound;
 use waiting::{Position, Values};
 
 #[derive(Default)]
@@ -154,13 +154,23 @@ impl<'a> Head<'a> {
         age: usize,
         file: usize,
         start: &[u8],
+        end: End<'_>,
     ) -> Result<Option<Self>, CorruptRun> {
         let Some(held) = row.files.get(file) else {
             return Ok(None);
         };
         let start = start.max(held.bounds().0);
-        let pos = Position::seek_with(held.keys(), start, held.end(), spare)?;
-        Ok(pos.map(|pos| Self {
+        if !end.admits(start) {
+            return Ok(None);
+        }
+        let Some(mut pos) = Position::seek_with(held.keys(), start, held.end(), spare)? else {
+            return Ok(None);
+        };
+        if !end.admits(pos.head().0) {
+            *spare = pos.take_key();
+            return Ok(None);
+        }
+        Ok(Some(Self {
             row,
             age,
             file,
@@ -168,12 +178,16 @@ impl<'a> Head<'a> {
         }))
     }
 
-    fn step(&mut self, keys: &mut Vec<Vec<u8>>) -> Result<bool, CorruptRun> {
+    fn step(&mut self, keys: &mut Vec<Vec<u8>>, end: End<'_>) -> Result<bool, CorruptRun> {
         if self.pos.advance()? {
-            return Ok(true);
+            if end.admits(self.pos.head().0) {
+                return Ok(true);
+            }
+            keys.push(self.pos.take_key());
+            return Ok(false);
         }
         let mut spare = self.pos.take_key();
-        if let Some(next) = Self::seek(&mut spare, self.row, self.age, self.file + 1, &[])? {
+        if let Some(next) = Self::seek(&mut spare, self.row, self.age, self.file + 1, &[], end)? {
             *self = next;
             Ok(true)
         } else {
@@ -212,6 +226,7 @@ pub(in crate::engine) struct Scan<'a> {
     packed: MergeCursor<'a>,
     waiting: BinaryHeap<Head<'a>>,
     scratch: &'a mut Scratch,
+    end: End<'a>,
     started: bool,
     from_waiting: bool,
     failure: Option<CorruptRun>,
@@ -221,6 +236,7 @@ impl<'a> Scan<'a> {
     pub(in crate::engine) fn new(
         picture: &'a Picture,
         start: &[u8],
+        end: End<'a>,
         workspace: &'a mut MergeWorkspace,
         scratch: &'a mut Scratch,
     ) -> Result<Self, CorruptRun> {
@@ -235,7 +251,7 @@ impl<'a> Scan<'a> {
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
                 let mut spare = scratch.keys.pop().unwrap_or_default();
-                if let Some(head) = Head::seek(&mut spare, row, age, at, start)? {
+                if let Some(head) = Head::seek(&mut spare, row, age, at, start, end)? {
                     heads.push(head);
                 } else {
                     scratch.keys.push(spare);
@@ -250,13 +266,17 @@ impl<'a> Scan<'a> {
             workspace,
             &mut scratch.packed,
         );
-        packed.seek_range(start, Bound::Unbounded, None)?;
+        match end {
+            End::Prefix(prefix) => packed.seek_prefix(prefix, None)?,
+            End::Range(bound) => packed.seek_range(start, bound, None)?,
+        }
         Ok(Self {
             #[cfg(test)]
             picture,
             packed,
             waiting: heads.into(),
             scratch,
+            end,
             started: false,
             from_waiting: false,
             failure: None,
@@ -268,7 +288,7 @@ impl<'a> Scan<'a> {
             let key = &self.scratch.previous;
             while self.waiting.peek().is_some_and(|h| h.pos.head().0 == key) {
                 let mut top = self.waiting.peek_mut().unwrap();
-                if !top.step(&mut self.scratch.keys)? {
+                if !top.step(&mut self.scratch.keys, self.end)? {
                     std::collections::binary_heap::PeekMut::pop(top);
                 }
             }
