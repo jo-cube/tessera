@@ -56,36 +56,8 @@ struct Inner {
     path: Option<PathBuf>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
     committed: bool,
-    unapplied: Option<Unapplied>,
-}
-
-/// The positions of a batch that a failed [`Engine::write_each`] left
-/// unapplied: every position below `len` except those `applied` marks.
-///
-/// [`Engine::write_each`]: crate::Engine::write_each
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Unapplied {
-    len: usize,
-    applied: u32,
-}
-
-impl Unapplied {
-    /// Positions a call can mark applied: those below this.
-    pub(super) const MAX_MARKED: usize = u32::BITS as usize;
-
-    /// Every position of a batch of `len` operations.
-    pub(super) fn all(len: usize) -> Self {
-        Self { len, applied: 0 }
-    }
-
-    /// Marks position `i`, below [`Self::MAX_MARKED`], applied.
-    pub(super) fn mark(&mut self, i: usize) {
-        self.applied |= 1 << i;
-    }
-
-    fn indices(self) -> impl Iterator<Item = usize> {
-        (0..self.len).filter(move |&i| i >= Self::MAX_MARKED || self.applied & (1 << i) == 0)
-    }
+    /// The positions of a batch that a failed `write_each` did not apply.
+    unapplied: Vec<usize>,
 }
 
 impl Error {
@@ -97,7 +69,7 @@ impl Error {
                 path: None,
                 source: None,
                 committed: false,
-                unapplied: None,
+                unapplied: Vec::new(),
             }),
         }
     }
@@ -128,8 +100,8 @@ impl Error {
     }
 
     /// Records which positions of a `write_each` batch were not applied.
-    pub(super) fn with_unapplied(mut self, unapplied: Unapplied) -> Self {
-        self.inner.unapplied = Some(unapplied);
+    pub(super) fn with_unapplied(mut self, unapplied: Vec<usize>) -> Self {
+        self.inner.unapplied = unapplied;
         self
     }
 
@@ -164,7 +136,7 @@ impl Error {
     ///
     /// [`Engine::write_each`]: crate::Engine::write_each
     pub fn unapplied_indices(&self) -> impl Iterator<Item = usize> + use<> {
-        self.inner.unapplied.unwrap_or(Unapplied::all(0)).indices()
+        self.inner.unapplied.clone().into_iter()
     }
 }
 

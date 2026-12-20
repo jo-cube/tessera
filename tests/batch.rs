@@ -461,6 +461,17 @@ mod write_each {
         .unwrap()
     }
 
+    /// The same on the keys-first path, which splits batches of every size.
+    fn keys_first_engine() -> Engine {
+        let options = Options {
+            partitions: Some(4),
+            ..Options::default()
+        };
+        let mut core = crate::engine::Core::new(&options);
+        core.enable_waves();
+        Engine::start(core, &options, None, None).unwrap()
+    }
+
     fn key(i: usize) -> [u8; 4] {
         (i as u32).to_be_bytes()
     }
@@ -560,11 +571,15 @@ mod write_each {
 
     #[test]
     fn a_keyspace_dropped_mid_call_stops_it_with_the_exact_unapplied_positions() {
-        let engine = engine();
+        drop_mid_call(engine(), MAX_SLICED_OPS);
+        drop_mid_call(keys_first_engine(), 1_000);
+    }
+
+    fn drop_mid_call(engine: Engine, operations: usize) {
         let kept = engine.keyspace("kept").unwrap();
         let doomed = engine.keyspace("doomed").unwrap();
         let mut batch = WriteBatch::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..operations {
             let ks = if i % 2 == 0 { &kept } else { &doomed };
             batch.put(ks, &key(i), b"value");
         }
@@ -580,10 +595,11 @@ mod write_each {
         assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
         let unapplied = unapplied(&error);
         assert!(
-            !unapplied.is_empty() && unapplied.len() < MAX_SLICED_OPS,
+            !unapplied.is_empty() && unapplied.len() < operations,
             "{unapplied:?}"
         );
-        for i in (0..MAX_SLICED_OPS).step_by(2) {
+        assert!(unapplied.is_sorted());
+        for i in (0..operations).step_by(2) {
             let applied = kept.get(&key(i)).unwrap().is_some();
             assert_eq!(applied, !unapplied.contains(&i), "position {i}");
         }
@@ -884,6 +900,33 @@ mod write_each {
         }
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0], results[2]);
+    }
+
+    /// On the keys-first path a lone call splits its batch too, whatever its
+    /// size, and the result is that of the operations in order.
+    #[test]
+    fn a_large_batch_is_split_without_another_caller() {
+        let engine = keys_first_engine();
+        let ks = engine.ks();
+        let mut model = BTreeMap::new();
+        let mut batch = WriteBatch::new();
+        for i in 0..5_000 {
+            let k = key(i * 7 % 900);
+            if i % 5 == 4 {
+                batch.delete(&ks, &k);
+                model.remove(&k);
+            } else {
+                let value = format!("{i}").into_bytes();
+                batch.put(&ks, &k, &value);
+                model.insert(k, value);
+            }
+        }
+        let applies = count_applies(&engine);
+        engine.write_each(&batch).unwrap();
+        assert_eq!(applies.load(Ordering::SeqCst), 4, "once per partition");
+        for i in 0..900 {
+            assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
+        }
     }
 
     #[test]

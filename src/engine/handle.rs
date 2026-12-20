@@ -468,14 +468,11 @@ impl Engine {
     /// atomic and admitted like a write of its own. Other writes may apply
     /// between parts, and a read, [`Snapshot`] or checkpoint taken during
     /// the call may hold any parts applied so far: a later operation without
-    /// an earlier one. A call takes [`Engine::write`]'s path when it meets
-    /// no other `write_each` call in flight, or when its batch has 32
-    /// operations or more, or is large enough that [`Engine::write`] may
-    /// build it into runs. An empty batch changes nothing.
+    /// an earlier one. Do not rely on a batch of any size applying whole; some
+    /// do, where the engine finds [`Engine::write`]'s path cheaper. An empty
+    /// batch changes nothing.
     ///
-    /// Where updates can be grouped, larger [`Engine::write`] batches are
-    /// usually faster, and with only two concurrent callers `write_each` may
-    /// gain nothing or lose a little.
+    /// Larger batches are faster than smaller ones here too.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -503,7 +500,7 @@ impl Engine {
     /// # Ok::<(), tessera::Error>(())
     /// ```
     pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
-        let all = |error: Error| error.with_unapplied(error::Unapplied::all(batch.len()));
+        let all = |error: Error| error.with_unapplied((0..batch.len()).collect());
         let _entered = match self.core.each_route(batch) {
             each::Route::Atomic(_entered) => return self.write(batch).map_err(all),
             each::Route::Sliced(entered) => entered,

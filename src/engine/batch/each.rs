@@ -1,18 +1,18 @@
 //! Batches written without atomicity across partitions. A small batch is
 //! split by partition, and each partition's share, a slice, commits on its
-//! own through that partition's write queue with the ordinary admission. A
-//! call alone, or on a larger batch, takes the atomic path instead.
+//! own through that partition's write queue with the ordinary admission. On
+//! the keys-first path every batch is split; otherwise a call alone, or on a
+//! larger batch, takes the atomic path instead.
 
 use super::*;
-use crate::engine::error::Unapplied;
 use crate::engine::options::MAX_PARTITIONS;
 
-/// The most operations of a batch that slices. A larger batch takes the
-/// atomic path, which already spreads it over partitions with helpers and
-/// commits concurrent callers together: slicing it gains little, and lets
-/// callers drift apart, so that each memtable holds more scattered keys.
+/// The most operations of a batch that slices outside the keys-first path.
+/// A larger batch takes the atomic path, which already spreads it over
+/// partitions with helpers and commits concurrent callers together: slicing
+/// it gains little there, and lets callers drift apart, so that each memtable
+/// holds more scattered keys, which makes merges of whole runs cost more.
 pub(in crate::engine) const MAX_SLICED_OPS: usize = wide::PARALLEL_OPS - 1;
-const _: () = assert!(MAX_SLICED_OPS <= Unapplied::MAX_MARKED);
 
 /// Counts a call in [`WriteCounters::each_callers`] until it returns.
 pub(in crate::engine) struct Entered<'a>(&'a AtomicUsize);
@@ -183,15 +183,19 @@ fn visit_order(k: usize) -> [u8; MAX_PARTITIONS] {
 pub(in crate::engine) enum Route<'a> {
     /// Atomically, by `write`; counted in flight if it could have sliced.
     Atomic(Option<Entered<'a>>),
-    /// Slice by slice, counted in flight.
-    Sliced(Entered<'a>),
+    /// Slice by slice, counted in flight if that decides anything.
+    Sliced(Option<Entered<'a>>),
 }
 
 impl Core {
-    /// Routes a `write_each` call on `batch`: a batch on several partitions
-    /// of at most [`MAX_SLICED_OPS`] operations is counted in flight, and
-    /// slices if another such call is.
+    /// Routes a `write_each` call on `batch`. On the keys-first path a batch
+    /// on several partitions slices. Otherwise one of at most
+    /// [`MAX_SLICED_OPS`] operations is counted in flight, and slices if
+    /// another such call is.
     pub(in crate::engine) fn each_route(&self, batch: &WriteBatch) -> Route<'_> {
+        if batch.multi_partition && self.waves.is_some() {
+            return Route::Sliced(None);
+        }
         if !batch.multi_partition || batch.len() > MAX_SLICED_OPS {
             return Route::Atomic(None);
         }
@@ -199,7 +203,7 @@ impl Core {
         let others = callers.fetch_add(1, Ordering::Relaxed);
         let entered = Entered(callers);
         if others > 0 {
-            Route::Sliced(entered)
+            Route::Sliced(Some(entered))
         } else {
             Route::Atomic(Some(entered))
         }
@@ -212,14 +216,14 @@ impl Core {
     pub(in crate::engine) fn write_each(
         &self,
         batch: &WriteBatch,
-    ) -> Option<Result<(), (UpdateError, Unapplied)>> {
-        let all = Unapplied::all(batch.len());
+    ) -> Option<Result<(), (UpdateError, Vec<usize>)>> {
+        let all = || (0..batch.len()).collect();
         let size = match batch.validate(self.memtable_budget) {
             Ok(size) => size,
-            Err(error) => return Some(Err((error, all))),
+            Err(error) => return Some(Err((error, all()))),
         };
         if let Err(error) = batch.check_live() {
-            return Some(Err((error, all)));
+            return Some(Err((error, all())));
         }
         if size.charge >= self.bulk_ingest_min || size.charge > self.memtable_budget {
             return None;
@@ -227,12 +231,17 @@ impl Core {
         Some(self.write_slices(batch))
     }
 
-    fn write_slices(&self, batch: &WriteBatch) -> Result<(), (UpdateError, Unapplied)> {
+    fn write_slices(&self, batch: &WriteBatch) -> Result<(), (UpdateError, Vec<usize>)> {
         let k = self.partitions.len();
         assert!(k <= MAX_PARTITIONS);
         let order = visit_order(k);
-        let mut unapplied = Unapplied::all(batch.len());
-        let mut indices = [0usize; MAX_SLICED_OPS];
+        let (mut few, mut many) = ([0usize; MAX_SLICED_OPS], Vec::new());
+        let indices = if batch.len() <= MAX_SLICED_OPS {
+            &mut few[..]
+        } else {
+            many.resize(batch.len(), 0);
+            &mut many[..]
+        };
         let mut mixed_keyspaces = Vec::new();
         let mut shares = [Share::default(); MAX_PARTITIONS];
         for op in &batch.operations {
@@ -254,7 +263,7 @@ impl Core {
             indices[share.end] = i;
             share.end += 1;
         }
-        for &p in &order[..k] {
+        for (applied, &p) in order[..k].iter().enumerate() {
             let p = usize::from(p);
             let share = shares[p];
             let indices = &indices[share.start..share.end];
@@ -293,10 +302,9 @@ impl Core {
                 }
             };
             if let Err(error) = result {
-                return Err((error, unapplied));
-            }
-            for &i in indices {
-                unapplied.mark(i);
+                let applied = &order[..applied];
+                let left = |i: &usize| !applied.contains(&(batch.operations[*i].partition as u8));
+                return Err((error, (0..batch.len()).filter(left).collect()));
             }
         }
         Ok(())

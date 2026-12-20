@@ -138,9 +138,9 @@ engine.checkpoint()?;
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
   trade-offs.
 - **Many writers of independent updates:** first group updates into larger
-  `Engine::write` batches if you can. Batches of hundreds of operations are
-  faster than small `write_each` ones and stay atomic. If batches must stay
-  small and their records are independent, `Engine::write_each` lets them
+  batches if you can. Batches of hundreds of operations are
+  faster than small ones, and with `Engine::write` stay atomic. If batches
+  must stay small and their records are independent, `Engine::write_each` lets them
   proceed in parallel on different partitions, where `write` makes
   overlapping batches spanning partitions take turns; see
   [its guarantees](#operations-and-consistency).
@@ -149,8 +149,8 @@ engine.checkpoint()?;
   - **When it does not:** two writers can be somewhat slower than with
     `write`, for example on separate, interleaved keys: they no longer move
     in step, so each memtable covers more scattered keys and flushing costs
-    more. A lone writer, or a batch of 32 operations or more, takes `write`'s
-    path and performs the same. Measure with your own workload.
+    more. A lone writer, or a batch of 32 operations or more, may take
+    `write`'s path and then performs the same. Measure with your own workload.
   - **What must stay on `write`:** anything that must apply whole, such as
     rows with their indexes or state with its source offsets. A checkpoint
     taken during a `write_each` call may hold only part of it, so write a
