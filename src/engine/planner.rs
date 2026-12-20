@@ -716,6 +716,14 @@ impl Planner {
         self.running == 0 && self.jobs.is_empty() && self.tables.is_empty()
     }
 
+    /// Whether an ordered extension of `space` would write into the bottom
+    /// stripe with nothing older below it.
+    pub(super) fn is_bottom_extension(&self, space: SpaceId) -> bool {
+        self.spaces.get(&space).is_some_and(|space| {
+            space.stripes.is_empty() || (space.stripes.len() == 1 && space.fold.is_none())
+        })
+    }
+
     /// Work that is not due. While writers press it is left alone if half of
     /// the workers are busy, so that the next table finds some free; a worker
     /// beside a stopped writer takes it all the same.

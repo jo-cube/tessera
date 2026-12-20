@@ -535,3 +535,24 @@ fn ordered_deletions_above_the_watermark_need_no_packed_file() {
         assert_eq!(b.get(key).unwrap(), None);
     }
 }
+
+#[test]
+fn bottom_stripes_omit_key_filters() {
+    let e = engine(2);
+    let ordered = e.keyspace("ordered").unwrap();
+    let random = e.keyspace("random").unwrap();
+    for i in 0..64u8 {
+        ordered.put(&[i], &[i; 64]).unwrap();
+    }
+    for i in (0..64u8).rev() {
+        random.put(&[i], &[i; 64]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pool = e.core.waves.as_ref().unwrap();
+    for ks in [&ordered, &random] {
+        let pic = pool.picture(ks.id()).unwrap();
+        assert_eq!(pic.filtered_files(), vec![(true, 0)]);
+    }
+    e.close().unwrap();
+}

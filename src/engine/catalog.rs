@@ -341,6 +341,25 @@ impl Picture {
         (files.len(), stored, logical)
     }
 
+    #[cfg(test)]
+    pub(super) fn filtered_files(&self) -> Vec<(bool, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let n = r
+                    .files
+                    .iter()
+                    .filter(|f| match &f.data {
+                        Data::Packed(run) => run.filter().is_some(),
+                        Data::Waiting(_) => false,
+                    })
+                    .count();
+                (i == 0, n)
+            })
+            .collect()
+    }
+
     fn find(&self, ids: &[Id]) -> Option<usize> {
         let at = self
             .rows
@@ -461,6 +480,12 @@ pub(super) struct Work {
     /// Of each input row, the files that reach into the interval.
     inputs: Vec<Vec<File>>,
     older: Vec<Pages<File>>,
+}
+
+impl Work {
+    pub(super) fn is_bottom(&self) -> bool {
+        self.job.bottom
+    }
 }
 
 pub(super) struct Output {

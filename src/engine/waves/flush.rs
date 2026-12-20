@@ -169,6 +169,7 @@ pub(super) struct Plan {
 
 struct Target {
     above: bool,
+    bottom: bool,
     dictionary: Option<Arc<SharedDictionary>>,
 }
 
@@ -245,11 +246,14 @@ impl Bounds {
             if space.high.as_ref().is_none_or(|high| last > *high) {
                 space.high = Some(last);
             }
+            let dictionary = space.context.active();
+            let bottom = above && state.planner.is_bottom_extension(id);
             spaces.insert(
                 id,
                 Target {
                     above,
-                    dictionary: space.context.active(),
+                    bottom,
+                    dictionary,
                 },
             );
         }
@@ -331,7 +335,7 @@ impl Plan {
         let dictionary = target.dictionary.as_ref();
         if target.above {
             let mut files = vec![];
-            let mut builder = packed(core, dictionary);
+            let mut builder = packed(core, dictionary, target.bottom);
             let mut bytes = 0;
             for r in rows {
                 // There cannot be an older value for a key above the
@@ -342,7 +346,7 @@ impl Plan {
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
                     files.push(builder.finish());
-                    builder = packed(core, dictionary);
+                    builder = packed(core, dictionary, target.bottom);
                     bytes = 0;
                 }
                 builder.add_catalog(r.key, r.seq, r.value)?;

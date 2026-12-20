@@ -399,11 +399,14 @@ impl Pool {
         };
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
+        let bottom = work.is_bottom();
         let dictionary = space.context.active();
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, scratch, || packed(core, dictionary.as_ref()))
+            .build_with(&core.chunks, scratch, || {
+                packed(core, dictionary.as_ref(), bottom)
+            })
             .map_err(data_error)?;
         let mut s = self.state.lock().unwrap();
         let size = output.size;
@@ -540,11 +543,17 @@ impl Pool {
     }
 }
 
-fn packed<'a>(core: &Core, dictionary: Option<&'a Arc<SharedDictionary>>) -> RunBuilder<'a> {
+fn packed<'a>(
+    core: &Core,
+    dictionary: Option<&'a Arc<SharedDictionary>>,
+    bottom: bool,
+) -> RunBuilder<'a> {
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_dictionary(dictionary);
-    builder.split_any_keys();
+    if bottom {
+        builder.limit_filter_build_bytes(0);
+    }
     builder
 }
 

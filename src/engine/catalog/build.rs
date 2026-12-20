@@ -2,7 +2,9 @@
 //! up which keys remain next to it in those that cross. Outputs are sealed
 //! before they can enter the publisher.
 use super::*;
-use crate::run::{MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList, input_len};
+use crate::run::{
+    LookupWorkspace, MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList, input_len,
+};
 use std::ops::Bound;
 
 /// Files a key run has at least. A file is freed as a whole, so this bounds
@@ -35,6 +37,7 @@ pub(in crate::engine) struct Scratch {
     gather_charge: Option<Charge>,
     fold: MergeWorkspace,
     edges: ReadWorkspace,
+    sample: LookupWorkspace,
 }
 
 impl Scratch {
@@ -43,6 +46,7 @@ impl Scratch {
         self.gather.release_cache(&mut self.gather_charge);
         self.fold.trim(0);
         self.edges.trim(0);
+        self.sample.trim(0);
     }
 
     pub(in crate::engine) fn release_gather(&mut self) {
@@ -93,7 +97,9 @@ impl Work {
                         .collect());
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
-                // Sample filters, including deletes, without decoding older values.
+                // Sample older stripes to estimate dead bytes. Upper stripes
+                // answer from their filters; a filterless bottom stripe does a
+                // point probe once per sample interval.
                 let sample = |key: &[u8]| {
                     if !self.older.is_empty() && rows.is_multiple_of(1024) {
                         sampled += 1;
@@ -101,7 +107,20 @@ impl Work {
                         let hit = self.older.iter().rev().any(|files| {
                             let i = files.partition_point(|f| f.max_key() < key);
                             files.get(i).is_some_and(|f| {
-                                f.bounds().0 <= key && !f.run().excludes(key, &mut hash)
+                                if f.bounds().0 > key {
+                                    return false;
+                                }
+                                let run = f.run();
+                                if run.filter().is_some() {
+                                    !run.excludes(key, &mut hash)
+                                } else {
+                                    scratch
+                                        .sample
+                                        .get(run.view(), key, 0, None)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                }
                             })
                         });
                         hits += u64::from(hit);
