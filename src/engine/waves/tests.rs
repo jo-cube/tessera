@@ -710,31 +710,40 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
 
 #[test]
 fn quiet_active_tail_flushes_and_settles_after_silence() {
-    let options = Options {
-        memtable_size: 32 << 10,
-        background_threads: 2,
-        background_compaction: Some(CompactionPolicy::default()),
-        ..Options::default()
-    };
-    let mut core = Core::new(&options);
-    core.enable_waves();
-    core.waves.as_mut().unwrap().tail_period = Duration::from_millis(25);
-    let e = Engine::start(core, &options, None, None).unwrap();
-    let ks = e.keyspace("quiet").unwrap();
-    // Cross 1/8 of the 32 KiB budget without filling the table.
-    for i in 0..80u32 {
-        ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
+    for partitions in [None, Some(8)] {
+        let options = Options {
+            memtable_size: 32 << 10,
+            background_threads: 2,
+            background_compaction: Some(CompactionPolicy::default()),
+            partition_key: if partitions.is_some() {
+                PartitionKey::Whole
+            } else {
+                PartitionKey::Prefix(0)
+            },
+            partitions,
+            ..Options::default()
+        };
+        let mut core = Core::new(&options);
+        core.enable_waves();
+        core.waves.as_mut().unwrap().tail_period = Duration::from_millis(25);
+        let e = Engine::start(core, &options, None, None).unwrap();
+        let ks = e.keyspace("quiet").unwrap();
+        // Cross 1/8 of the 32 KiB budget with single-key puts across all
+        // partitions without filling the table.
+        for i in 0..80u32 {
+            ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
+        }
+        let stats = e.engine_stats();
+        assert!(stats.active.charged >= e.core.quiet_tail_min());
+        crate::test_support::wait_until(|| {
+            let s = e.engine_stats();
+            s.active.charged == 0 && s.memtable_bytes == 0
+        });
+        for i in 0..80u32 {
+            assert_eq!(ks.get(&i.to_be_bytes()).unwrap(), Some(vec![b'q'; 100]));
+        }
+        e.close().unwrap();
     }
-    let stats = e.engine_stats();
-    assert!(stats.active.charged >= e.core.quiet_tail_min());
-    crate::test_support::wait_until(|| {
-        let s = e.engine_stats();
-        s.active.charged == 0 && s.memtable_bytes == 0
-    });
-    for i in 0..80u32 {
-        assert_eq!(ks.get(&i.to_be_bytes()).unwrap(), Some(vec![b'q'; 100]));
-    }
-    e.close().unwrap();
 }
 
 #[test]

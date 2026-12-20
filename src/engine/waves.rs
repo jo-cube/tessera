@@ -32,6 +32,7 @@ impl Core {
             published: AtomicU64::new(0),
             pictures: Mutex::default(),
             tail_period: TAIL_PERIOD,
+            tail_armed: AtomicBool::new(false),
             #[cfg(test)]
             before: Mutex::new(None),
             state: Mutex::new(State {
@@ -72,6 +73,9 @@ pub(super) struct Pool {
     /// Sequence through the last whole cohort installed in the catalogs.
     published: AtomicU64,
     tail_period: Duration,
+    /// Mirrors whether a tail watch is currently armed or running, so writers
+    /// above the quiet-tail floor avoid taking the pool mutex.
+    tail_armed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -184,12 +188,17 @@ impl Pool {
         self.failed.load(Ordering::Acquire)
     }
 
+    pub(super) fn tail_armed(&self) -> bool {
+        self.tail_armed.load(Ordering::Relaxed)
+    }
+
     /// Arms the active-tail watch when active memtable memory crosses the
     /// quiet-tail floor and no watch is already pending.
     pub(super) fn arm_tail(&self, seq: u64, bytes: usize) {
         let mut s = self.state.lock().unwrap();
         if !s.stop && s.tail.is_none() && !s.tail_busy {
             s.tail = Some(TailWatch::new(Instant::now(), self.tail_period, seq, bytes));
+            self.tail_armed.store(true, Ordering::Release);
             self.work.notify_all();
         }
     }
@@ -198,6 +207,9 @@ impl Pool {
         let shared = core.read_shared();
         let mut s = self.state.lock().unwrap();
         s.tail = None;
+        if !s.tail_busy {
+            self.tail_armed.store(false, Ordering::Release);
+        }
         let now = Instant::now();
         let size = cohort
             .tables()
@@ -294,7 +306,11 @@ impl Pool {
     }
 
     pub(super) fn stop(&self) {
-        self.state.lock().unwrap().stop = true;
+        let mut s = self.state.lock().unwrap();
+        s.stop = true;
+        s.tail = None;
+        self.tail_armed.store(false, Ordering::Release);
+        drop(s);
         self.work.notify_all();
         self.done.notify_all();
     }
@@ -413,6 +429,7 @@ impl Pool {
                     core.current_seq(),
                     active,
                 ));
+                self.tail_armed.store(true, Ordering::Release);
             }
             // One sleeper owns the next transition to Still or tail check.
             // There is no periodic wakeup once idle below the tail floor.
@@ -477,6 +494,9 @@ impl Pool {
                 }
                 Task::Tail(_) => {
                     s.tail_busy = false;
+                    if s.tail.is_none() {
+                        self.tail_armed.store(false, Ordering::Release);
+                    }
                 }
             }
             s.status.failures += 1;
@@ -542,6 +562,9 @@ impl Pool {
         {
             let mut s = self.state.lock().unwrap();
             s.tail_busy = false;
+            if s.tail.is_none() {
+                self.tail_armed.store(false, Ordering::Release);
+            }
             self.changed(&s);
             return;
         }
@@ -589,6 +612,9 @@ impl Pool {
             drop(parts);
             let mut s = self.state.lock().unwrap();
             s.tail_busy = false;
+            if s.tail.is_none() {
+                self.tail_armed.store(false, Ordering::Release);
+            }
             self.changed(&s);
             return;
         }
@@ -597,7 +623,10 @@ impl Pool {
         s.tail_busy = false;
         if !s.stop && !core.cohorts.has_frozen() && total >= min && s.tail.is_none() {
             s.tail = Some(TailWatch::new(Instant::now(), period, seq_locked, total));
+            self.tail_armed.store(true, Ordering::Release);
             self.work.notify_all();
+        } else if s.tail.is_none() {
+            self.tail_armed.store(false, Ordering::Release);
         }
         self.changed(&s);
     }
