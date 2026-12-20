@@ -429,7 +429,7 @@ fn parts_of_a_file_share_a_cached_page_beside_a_fast_neighbour() {
     }
     let z = Position::seek(&quiet, b"z").unwrap().unwrap();
     assert_eq!(decoder.load(&z).unwrap(), Value::Bytes(b"z"));
-    assert_eq!(decoder.loads(), 81);
+    assert_eq!(decoder.loads(), 11);
 }
 
 #[test]
@@ -696,4 +696,90 @@ fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
     values.release_cache(&mut charge);
     assert!(charge.is_none());
     assert_eq!(pool.ledger().used(), 0);
+}
+
+#[test]
+fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
+    let pool = ChunkPool::new(0);
+    for codec in [Codec::None, Codec::Zstd] {
+        let mut flush = Flush::new(codec, None);
+        let lengths: Vec<_> = std::iter::repeat_n(8, 257)
+            .chain([
+                0, 1, 32759, 32760, 32761, 32764, 32765, 32768, 32769, 65534, 0,
+            ])
+            .collect();
+        let keys: Vec<_> = (0..lengths.len())
+            .map(|i| (i as u32).to_be_bytes())
+            .collect();
+        let values: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| vec![i as u8; n])
+            .collect();
+        let stream = flush
+            .flush(
+                &pool,
+                keys.iter()
+                    .zip(&values)
+                    .enumerate()
+                    .map(|(i, (key, value))| Record {
+                        key,
+                        seq: 1,
+                        value: if i == lengths.len() - 1 {
+                            Value::Tombstone
+                        } else {
+                            Value::Bytes(value)
+                        },
+                    }),
+            )
+            .unwrap();
+        let mut first = Position::seek(&stream, &keys[0]).unwrap().unwrap();
+        let page = first.page().unwrap();
+        for _ in 0..255 {
+            assert!(first.advance().unwrap());
+            assert_eq!(first.page(), Some(page));
+        }
+        assert!(first.advance().unwrap());
+        assert_ne!(first.page(), Some(page));
+        let mut reader = Reader::default();
+        let inputs = [stream];
+        let merged = merge(&pool, &inputs, ALL, 4096, |_| true).unwrap();
+        for (i, (key, value)) in keys.iter().zip(&values).enumerate() {
+            let expected = if i == lengths.len() - 1 {
+                Value::Tombstone
+            } else {
+                Value::Bytes(value)
+            };
+            assert_eq!(
+                reader.get(&inputs, key, 1).unwrap().unwrap().value,
+                expected
+            );
+            assert_eq!(
+                reader.get(&merged, key, 1).unwrap().unwrap().value,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn a_waiting_page_accepts_the_largest_key_and_value() {
+    let pool = ChunkPool::new(0);
+    let key = vec![17; crate::block::MAX_KEY_LEN];
+    let value = vec![29; crate::block::MAX_VALUE_LEN];
+    let run = Flush::new(Codec::Zstd, None)
+        .flush(
+            &pool,
+            std::iter::once(Record {
+                key: &key,
+                seq: 1,
+                value: Value::Bytes(&value),
+            }),
+        )
+        .unwrap();
+    let mut reader = Reader::default();
+    assert_eq!(
+        reader.get(&[run], &key, 1).unwrap().unwrap().value,
+        Value::Bytes(&value)
+    );
 }

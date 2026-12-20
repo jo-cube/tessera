@@ -1,5 +1,5 @@
-//! Each source holds up to 2048 frames. The low sixteen address bits
-//! select a frame and one of its 32 slots. Small flush slices start exact.
+//! Each source holds up to 256 frames. The low sixteen address bits
+//! select a frame and one of its 256 slots. Small flush slices start exact.
 //! A key merge moves them into chunks once one of its files fills a chunk.
 //! No shared append cursor or partly filled chunk per range.
 use super::*;
@@ -11,10 +11,10 @@ use crate::run::{
 };
 use std::collections::HashMap;
 
-const SLOTS: usize = 32;
-const DIRECTORY: usize = (SLOTS + 1) * 2;
+pub(super) const SLOT_BITS: usize = 8;
+pub(super) const SLOTS: usize = 1 << SLOT_BITS;
 const TARGET: usize = 32 << 10;
-const MAX_PAGES: usize = 1 << 11;
+const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);
 const SCAN_PAGES: usize = (2 << 20) / TARGET;
 // One page per table in a full wave, plus room for flush slice boundaries.
 const GATHER_PAGES: usize = (40 << 20) / TARGET;
@@ -101,7 +101,7 @@ impl Source {
         let (header, stored) = slice.split_first_chunk().ok_or_else(invalid)?;
         let mut f = Frame::parse(start, header, stored)?;
         f.verify_checksum()?;
-        if f.layout.keys.is_some() || f.decoded_len > MAX_VALUE_LEN + DIRECTORY {
+        if f.layout.keys.is_some() || f.decoded_len > MAX_VALUE_LEN {
             return Err(invalid());
         }
         f.dictionary = self.pages.dictionary.as_deref();
@@ -187,6 +187,7 @@ pub(crate) struct Flush<'d> {
     encoder: Compressor<'d>,
     raw: Vec<u8>,
     compressed: Vec<u8>,
+    offsets: [u8; SLOTS * 2],
 }
 impl<'d> Flush<'d> {
     pub(crate) fn new(
@@ -203,9 +204,22 @@ impl<'d> Flush<'d> {
             encoder,
             raw: Vec::new(),
             compressed: Vec::new(),
+            offsets: [0; SLOTS * 2],
         }
     }
-    fn seal(&mut self, data: &mut Vec<u8>, ends: &mut Vec<u32>) -> Result<(), BuildError> {
+    fn seal(
+        &mut self,
+        data: &mut Vec<u8>,
+        ends: &mut Vec<u32>,
+        slots: usize,
+    ) -> Result<(), BuildError> {
+        // Singletons need no directory: their length is in the key stream.
+        // Otherwise the directory contains one end offset per occupied slot,
+        // followed by the slot count. No padding for unoccupied slots.
+        if slots > 1 {
+            self.raw.extend_from_slice(&self.offsets[..slots * 2]);
+            self.raw.extend_from_slice(&(slots as u16).to_le_bytes());
+        }
         let raw = &self.raw;
         let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
         let hdr = frame::header(self.encoder.codec(), layout, raw.len(), &self.compressed);
@@ -275,8 +289,8 @@ impl<'d> Flush<'d> {
         self.raw.clear();
         let mut keys = Encoder::new(n);
         let mut sources = Vec::new();
-        let mut data = Vec::with_capacity(n * 32);
-        let mut ends = Vec::with_capacity(n.div_ceil(SLOTS).min(MAX_PAGES));
+        let mut data = Vec::new();
+        let mut ends = Vec::new();
         let mut slot = 0;
         let mut prev = None;
         for (idx, Record { key, seq, value }) in rows.enumerate() {
@@ -299,8 +313,15 @@ impl<'d> Flush<'d> {
             if let Value::Bytes(v) = value {
                 m.len = v.len() as u32;
                 if !v.is_empty() {
-                    if slot == SLOTS || slot > 0 && self.raw.len() + v.len() > TARGET {
-                        self.seal(&mut data, &mut ends)?;
+                    if data.capacity() == 0 {
+                        // Avoid allocating value storage for key-only flushes.
+                        data.reserve(n * (v.len().min(30) + 2));
+                        ends.reserve(n.div_ceil(SLOTS).min(MAX_PAGES));
+                    }
+                    if slot == SLOTS
+                        || slot > 0 && self.raw.len() + v.len() + (slot + 2) * 2 > TARGET
+                    {
+                        self.seal(&mut data, &mut ends, slot)?;
                         slot = 0;
                     }
                     if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
@@ -310,30 +331,21 @@ impl<'d> Flush<'d> {
                     if sources.len() >= 65536 {
                         return Err(BuildError::RunFull.into());
                     }
-                    m.addr = ((sources.len() << 16) | (ends.len() << 5) | slot) as u32;
-                    // A singleton larger than the page payload has no
-                    // offset directory. Padding makes its raw length
-                    // larger than every ordinary page.
-                    if v.len() > TARGET - DIRECTORY {
-                        self.raw.resize(DIRECTORY, 0);
-                        self.raw.extend_from_slice(v);
-                        self.seal(&mut data, &mut ends)?;
+                    m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
+                    self.raw.extend_from_slice(v);
+                    if v.len() > TARGET - 4 {
+                        self.seal(&mut data, &mut ends, 1)?;
                     } else {
-                        if slot == 0 {
-                            self.raw.resize(DIRECTORY, 0);
-                            self.raw[..2].copy_from_slice(&(DIRECTORY as u16).to_le_bytes());
-                        }
-                        self.raw.extend_from_slice(v);
-                        slot += 1;
                         let end = self.raw.len() as u16;
-                        self.raw[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
+                        self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
+                        slot += 1;
                     }
                 }
             }
             keys.push(key, m)?;
         }
         if slot > 0 {
-            self.seal(&mut data, &mut ends)?;
+            self.seal(&mut data, &mut ends, slot)?;
         }
         if !ends.is_empty() {
             sources.push(self.source(pool, &data, ends));
@@ -481,23 +493,21 @@ impl Decoder {
         }
         let invalid = || damaged(m.addr as usize);
         let raw = self.page(runs, input, m)?;
-        let v = if raw.len() > TARGET {
-            if m.slot() != 0 {
-                return Err(invalid());
-            }
-            &raw[DIRECTORY..]
+        let v = if m.slot() == 0 && raw.len() == m.bytes() {
+            raw
         } else {
-            let at = m.slot() * 2;
-            let [a, b, c, d] = *raw
-                .get(at..)
-                .and_then(|s| s.first_chunk())
-                .ok_or_else(invalid)?;
-            let lo = u16::from_le_bytes([a, b]) as usize;
-            let hi = u16::from_le_bytes([c, d]) as usize;
-            if lo < DIRECTORY {
+            let count = u16::from_le_bytes(*raw.last_chunk::<2>().ok_or_else(invalid)?) as usize;
+            let slot = m.slot();
+            if raw.len() > TARGET || !(2..=SLOTS).contains(&count) || slot >= count {
                 return Err(invalid());
             }
-            raw.get(lo..hi).ok_or_else(invalid)?
+            let split = raw.len().checked_sub((count + 1) * 2).ok_or_else(invalid)?;
+            let (payload, directory) = raw.split_at(split);
+            let end = |i: usize| {
+                u16::from_le_bytes(directory[2 * i..2 * i + 2].try_into().unwrap()) as usize
+            };
+            let lo = if slot == 0 { 0 } else { end(slot - 1) };
+            payload.get(lo..end(slot)).ok_or_else(invalid)?
         };
         if v.len() != m.bytes() {
             return Err(invalid());
@@ -545,9 +555,9 @@ impl Decoder {
                 if self.raw.capacity() > TARGET {
                     self.raw = Vec::new();
                 }
-                if self.raw.len() < TARGET {
-                    self.raw.reserve_exact(TARGET - self.raw.len());
-                    self.raw.resize(TARGET, 0);
+                if self.raw.len() < f.decoded_len {
+                    self.raw.reserve_exact(f.decoded_len - self.raw.len());
+                    self.raw.resize(f.decoded_len, 0);
                 }
             } else if self.raw.len() < f.decoded_len {
                 self.raw.resize(f.decoded_len, 0);

@@ -346,8 +346,10 @@ A flush produces a prefix-compressed key stream with a filter and checksummed
 restart groups. Neither the stream nor its value pages store sequences.
 Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
-Each nonempty value has a local source, frame and slot.
-Empty values and deletions need no page. Each source retains its dictionary.
+Each nonempty value has a local source, frame and slot. A page fills up to
+32 KiB or 256 values, with only the occupied slots in its offset directory.
+A singleton can exceed the byte limit and needs no directory. Empty values
+and deletions need no page. Each source retains its dictionary.
 Temporary Zstandard pages use level 1. The trainer prepares a separate set
 of encoding tables for them, falling back to the ordinary level 3 tables
 if preparation fails. Both encodings share the same decoding tables.

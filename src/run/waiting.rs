@@ -104,10 +104,10 @@ impl Meta {
         (self.addr >> 16) as usize
     }
     fn page(self) -> usize {
-        (self.addr as u16 >> 5) as usize
+        (self.addr as u16 >> values::SLOT_BITS) as usize
     }
     fn slot(self) -> usize {
-        (self.addr & 31) as usize
+        self.addr as usize & (values::SLOTS - 1)
     }
     fn bytes(self) -> usize {
         if self.len == DELETE {
