@@ -768,3 +768,61 @@ fn low_rate_trickle_flushes_at_tail_floor_without_silence() {
     assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![b't'; 100]));
     e.close().unwrap();
 }
+
+#[test]
+fn streaming_flush_drops_empty_space_tombstones_and_preserves_multi_space_rows() {
+    let options = Options {
+        memtable_size: 32 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let deletes_only = e.keyspace("deletes_only").unwrap();
+    let ordered = e.keyspace("ordered").unwrap();
+    let random = e.keyspace("random").unwrap();
+
+    // Cohort 0: tombstones only in deletes_only, ascending keys in ordered,
+    // descending/unordered keys + tombstones in random.
+    for i in 0..500u32 {
+        let k = i.wrapping_mul(2654435761).to_be_bytes();
+        deletes_only.delete(&k).unwrap();
+    }
+    for i in 0..100u32 {
+        ordered.put(&i.to_be_bytes(), &[b'o'; 64]).unwrap();
+    }
+    for i in (0..100u32).rev() {
+        random.put(&i.to_be_bytes(), &[b'r'; 64]).unwrap();
+    }
+    random.delete(&50u32.to_be_bytes()).unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+
+    assert_eq!(deletes_only.stats().unwrap().stored_bytes, 0);
+    assert!(
+        e.core.read_shared().keyspaces[&deletes_only.id()]
+            .dictionaries
+            .active()
+            .is_none()
+    );
+    assert_eq!(random.get(&50u32.to_be_bytes()).unwrap(), None);
+    assert_eq!(
+        random.get(&49u32.to_be_bytes()).unwrap(),
+        Some(vec![b'r'; 64])
+    );
+
+    // Cohort 1: deletes in random must still hide keys written in cohort 0.
+    for i in 0..50u32 {
+        random.delete(&i.to_be_bytes()).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+
+    for i in 0..100u32 {
+        let expected = (i > 50).then(|| vec![b'r'; 64]);
+        assert_eq!(random.get(&i.to_be_bytes()).unwrap(), expected);
+        assert_eq!(ordered.get(&i.to_be_bytes()).unwrap(), Some(vec![b'o'; 64]));
+    }
+    e.close().unwrap();
+}

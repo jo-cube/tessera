@@ -198,6 +198,12 @@ impl Encoder {
             hashes: KeyHashes::new(),
         }
     }
+    pub(super) fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    pub(super) fn would_overflow(&self, key: &[u8]) -> bool {
+        self.data.len() > u32::MAX as usize - key.len() - 32
+    }
     fn seal(&mut self) {
         if let Some(r) = self.index.last_mut() {
             r.crc = crc32fast::hash(&self.data[r.start as usize..]);
@@ -205,7 +211,7 @@ impl Encoder {
     }
     #[inline]
     pub(super) fn push(&mut self, key: &[u8], m: Meta) -> Result<(), BuildError> {
-        if self.data.len() > u32::MAX as usize - key.len() - 32 {
+        if self.would_overflow(key) {
             return Err(BuildError::RunFull);
         }
         #[cfg(test)]

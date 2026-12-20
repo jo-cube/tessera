@@ -169,6 +169,7 @@ pub(super) struct Plan {
 
 struct Target {
     above: bool,
+    drop_tombstones: bool,
     bottom: bool,
     dictionary: CapturedDictionary,
 }
@@ -242,6 +243,7 @@ impl Bounds {
             let Some(space) = state.spaces.get_mut(&id) else {
                 continue;
             };
+            let empty = space.high.is_none();
             let above = space.high.as_ref().map_or(ascending, |high| first > *high);
             if space.high.as_ref().is_none_or(|high| last > *high) {
                 space.high = Some(last);
@@ -252,6 +254,7 @@ impl Bounds {
                 id,
                 Target {
                     above,
+                    drop_tombstones: empty || above,
                     bottom,
                     dictionary,
                 },
@@ -265,6 +268,36 @@ impl Bounds {
 }
 
 pub(super) type Slice = Vec<(u32, catalog::Data)>;
+
+struct SpaceRows<'a, 'm> {
+    merge: &'m mut PartitionMerge<'a>,
+    id: u32,
+    next: &'m mut Option<(u32, Record<'a>)>,
+}
+
+impl<'a> Iterator for SpaceRows<'a, '_> {
+    type Item = Record<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((id, r)) = self.next.take() {
+            if id == self.id {
+                return Some(r);
+            }
+            *self.next = Some((id, r));
+            return None;
+        }
+        let mut r = self.merge.next_unique()?;
+        let (id, key) = KeyPrefix::split(r.key).unwrap();
+        r.key = key;
+        if id == self.id {
+            Some(r)
+        } else {
+            *self.next = Some((id, r));
+            None
+        }
+    }
+}
 
 impl Plan {
     pub(super) fn build(
@@ -284,49 +317,32 @@ impl Plan {
             .map(|t| t.iter_from_in(Key::plain(lo)))
             .collect();
         let mut merge = PartitionMerge::new(iters, end);
-        let mut rows = Vec::new();
-        let mut current = None;
-        while let Some(mut r) = merge.next_unique() {
+        let mut pending: Option<(u32, Record<'_>)> = None;
+        while let Some((id, first)) = pending.take().or_else(|| {
+            let mut r = merge.next_unique()?;
             let (id, key) = KeyPrefix::split(r.key).unwrap();
-            if current != Some(id) {
-                if let Some(previous) = current {
-                    self.encode(core, previous, &rows, &mut slice)?;
-                    rows.clear();
-                }
-                current = Some(id);
-            }
             r.key = key;
-            rows.push(r);
+            Some((id, r))
+        }) {
+            pending = Some((id, first));
+            let mut rows = SpaceRows {
+                merge: &mut merge,
+                id,
+                next: &mut pending,
+            };
+            self.encode_stream(core, id, &mut rows, &mut slice)?;
+            // Drain remaining keys for a space removed before install.
+            for _ in rows {}
         }
         std::hint::black_box(merge.touch);
-        if let Some(id) = current {
-            self.encode(core, id, &rows, &mut slice)?;
-        }
         Ok(slice)
     }
 
-    fn encode(
+    fn encode_stream<'a>(
         &self,
         core: &Core,
         id: u32,
-        rows: &[Record<'_>],
-        slice: &mut Slice,
-    ) -> Result<(), waiting::Error> {
-        match self.file(core, id, rows, slice) {
-            Err(waiting::Error::Build(crate::block::BuildError::RunFull)) if rows.len() > 1 => {
-                let (left, right) = rows.split_at(rows.len() / 2);
-                self.encode(core, id, left, slice)?;
-                self.encode(core, id, right, slice)
-            }
-            result => result,
-        }
-    }
-
-    fn file(
-        &self,
-        core: &Core,
-        id: u32,
-        rows: &[Record<'_>],
+        rows: impl Iterator<Item = Record<'a>>,
         slice: &mut Slice,
     ) -> Result<(), waiting::Error> {
         let Some(target) = self.spaces.get(&id) else {
@@ -334,7 +350,6 @@ impl Plan {
         };
         let dictionary = &target.dictionary;
         if target.above {
-            let mut files = vec![];
             let mut builder = packed(core, dictionary, target.bottom);
             let mut bytes = 0;
             for r in rows {
@@ -345,22 +360,36 @@ impl Plan {
                 }
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
-                    files.push(builder.finish());
+                    slice.push((id, catalog::Data::Packed(builder.finish())));
                     builder = packed(core, dictionary, target.bottom);
                     bytes = 0;
                 }
-                builder.add_catalog(r.key, r.seq, r.value)?;
+                match builder.add_catalog(r.key, r.seq, r.value) {
+                    Ok(()) => {}
+                    Err(crate::block::BuildError::RunFull) if bytes != 0 => {
+                        slice.push((id, catalog::Data::Packed(builder.finish())));
+                        builder = packed(core, dictionary, target.bottom);
+                        bytes = 0;
+                        builder.add_catalog(r.key, r.seq, r.value)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
                 bytes += n;
             }
             if bytes != 0 {
-                files.push(builder.finish());
+                slice.push((id, catalog::Data::Packed(builder.finish())));
             }
-            slice.extend(files.into_iter().map(|r| (id, catalog::Data::Packed(r))));
         } else {
             let mut encoder =
                 waiting::values::Flush::new(core.encoding, dictionary.active.as_ref());
-            let stream = encoder.flush_slice(&core.chunks, rows)?;
-            slice.push((id, catalog::Data::Waiting(stream)));
+            let mut streams = Vec::new();
+            let drop_tombstones = target.drop_tombstones;
+            encoder.flush_streams(
+                &core.chunks,
+                rows.filter(|r| !drop_tombstones || !matches!(r.value, Value::Tombstone)),
+                &mut streams,
+            )?;
+            slice.extend(streams.into_iter().map(|s| (id, catalog::Data::Waiting(s))));
         }
         Ok(())
     }

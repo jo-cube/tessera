@@ -501,6 +501,11 @@ impl Picture {
                 let mut added = 0usize;
                 while more {
                     let val = values.load(&pos)?;
+                    if matches!(val, crate::engine::Value::Tombstone) {
+                        added += 1;
+                        more = pos.advance()?;
+                        continue;
+                    }
                     let (key, _, _) = pos.head();
                     if !block.is_empty() && block.encoded_len() >= block_target {
                         break;

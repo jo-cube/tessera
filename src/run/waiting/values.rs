@@ -253,30 +253,131 @@ impl<'d> Flush<'d> {
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
         let hint = rows.size_hint().0.min(1 << 20);
-        self.flush_inner(pool, hint, rows, |_| {})
+        self.flush_inner(pool, hint, rows)
     }
 
-    /// Slice-backed flush that touches upcoming values to overlap random
-    /// memtable-arena cache misses across multiple records.
-    pub(crate) fn flush_slice(
+    /// Streams records into one or more waiting streams without buffering the
+    /// whole slice, splitting only if a stream reaches its encoding capacity.
+    /// Keeps a fixed lookahead ring to overlap random memtable-arena fetches.
+    pub(crate) fn flush_streams<'a>(
         &mut self,
         pool: &ChunkPool,
-        rows: &[Record<'_>],
-    ) -> Result<Stream, Error> {
+        mut rows: impl Iterator<Item = Record<'a>>,
+        out: &mut Vec<Stream>,
+    ) -> Result<(), Error> {
+        const AHEAD: usize = 16;
+        let mut ring: [Option<Record<'a>>; AHEAD] = [None; AHEAD];
+        let mut count = 0usize;
+        let mut head = 0usize;
         let mut touch = 0u8;
-        let result = self.flush_inner(pool, rows.len().min(1 << 20), rows.iter().copied(), |i| {
-            if let Some(Record {
-                value: Value::Bytes(ahead),
-                ..
-            }) = rows.get(i + 16)
+        while count < AHEAD {
+            let Some(r) = rows.next() else {
+                break;
+            };
+            if let Value::Bytes(ahead) = r.value
                 && !ahead.is_empty()
             {
                 let last = ahead.len() - 1;
                 touch ^= ahead[0] ^ ahead[ahead.len() / 2] ^ ahead[last];
             }
-        });
+            ring[count] = Some(r);
+            count += 1;
+        }
+        let mut tail = count % AHEAD;
+
+        self.raw.clear();
+        let mut keys = Encoder::new(0);
+        let mut sources = Vec::new();
+        let mut data = Vec::new();
+        let mut ends = Vec::new();
+        let mut slot = 0;
+        let mut prev: Option<(&[u8], u64)> = None;
+
+        while count > 0 {
+            let Record { key, seq, value } = ring[head].take().unwrap();
+            head = (head + 1) % AHEAD;
+            if let Some(ahead_rec) = rows.next() {
+                if let Value::Bytes(ahead) = ahead_rec.value
+                    && !ahead.is_empty()
+                {
+                    let last = ahead.len() - 1;
+                    touch ^= ahead[0] ^ ahead[ahead.len() / 2] ^ ahead[last];
+                }
+                ring[tail] = Some(ahead_rec);
+                tail = (tail + 1) % AHEAD;
+            } else {
+                count -= 1;
+            }
+
+            BlockBuilder::check_limits(key, value)?;
+            if let Some((k, s)) = prev {
+                match cmp_internal(k, s, key, seq) {
+                    std::cmp::Ordering::Less => (),
+                    std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey.into()),
+                    std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder.into()),
+                }
+            }
+            prev = Some((key, seq));
+
+            if !keys.is_empty() && (keys.would_overflow(key) || sources.len() >= 65535) {
+                if slot > 0 {
+                    self.seal(&mut data, &mut ends, slot)?;
+                    slot = 0;
+                }
+                if !ends.is_empty() {
+                    sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
+                    data.clear();
+                }
+                out.push(keys.finish(pool, std::mem::take(&mut sources)));
+                keys = Encoder::new(0);
+            }
+
+            let mut m = Meta {
+                #[cfg(test)]
+                seq,
+                addr: 0,
+                len: DELETE,
+            };
+            if let Value::Bytes(v) = value {
+                m.len = v.len() as u32;
+                if !v.is_empty() {
+                    if slot == SLOTS
+                        || slot > 0 && self.raw.len() + v.len() + (slot + 2) * 2 > TARGET
+                    {
+                        self.seal(&mut data, &mut ends, slot)?;
+                        slot = 0;
+                    }
+                    if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
+                        sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
+                        data.clear();
+                    }
+                    if sources.len() >= 65536 {
+                        return Err(BuildError::RunFull.into());
+                    }
+                    m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
+                    self.raw.extend_from_slice(v);
+                    if v.len() > TARGET - 4 {
+                        self.seal(&mut data, &mut ends, 1)?;
+                    } else {
+                        let end = self.raw.len() as u16;
+                        self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
+                        slot += 1;
+                    }
+                }
+            }
+            keys.push(key, m)?;
+        }
         std::hint::black_box(touch);
-        result
+        if slot > 0 {
+            self.seal(&mut data, &mut ends, slot)?;
+        }
+        if !ends.is_empty() {
+            sources.push(self.source(pool, &data, ends));
+        }
+        if !keys.is_empty() {
+            out.push(keys.finish(pool, sources));
+        }
+        Ok(())
     }
 
     fn flush_inner<'a>(
@@ -284,7 +385,6 @@ impl<'d> Flush<'d> {
         pool: &ChunkPool,
         n: usize,
         rows: impl Iterator<Item = Record<'a>>,
-        mut prefetch: impl FnMut(usize),
     ) -> Result<Stream, Error> {
         self.raw.clear();
         let mut keys = Encoder::new(n);
@@ -293,8 +393,7 @@ impl<'d> Flush<'d> {
         let mut ends = Vec::new();
         let mut slot = 0;
         let mut prev = None;
-        for (idx, Record { key, seq, value }) in rows.enumerate() {
-            prefetch(idx);
+        for Record { key, seq, value } in rows {
             BlockBuilder::check_limits(key, value)?;
             if let Some((k, s)) = prev {
                 match cmp_internal(k, s, key, seq) {
