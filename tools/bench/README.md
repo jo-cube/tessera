@@ -114,11 +114,21 @@ settled size. `dictionary_trainings` and `dictionary_adoptions` count the
 training attempts that compared a candidate, and those that adopted it, up to
 that point.
 
+Use `--keys-first both --memory off` to compare the write paths in the same
+replay. `--reference-binary` adds a previously built Tessera replay executable
+with keys-first enabled between the two current-path cells. With
+`TESSERA_BENCH_REPLAY_READS=1`, `TESSERA_BENCH_REPLAY_SHORT_SCANS=1` probes
+points and ten-record range scans. `TESSERA_BENCH_REPLAY_STEADY=1` repeats
+these probes beside replacements of sampled live values at a fixed offered
+rate, bounded in records and bytes. `TESSERA_BENCH_REPLAY_MEMTABLE_MIB` scales
+the active table budget. CPU is reported through the explicit drain and
+again after stability; `prepare_cpu_s` measures the input indexing work.
+
 Heap uses the existing counters tool's counting allocator: requested live
 Rust allocations relative to input/oracle/queues/histograms prepared before
 opening the engine. It excludes native Zstd allocations, allocator metadata
-and retained free pages, and adds allocator counter traffic. Peak heap is
-sampled, so short peaks can be missed. Diagnostics add clocks and counter
+and retained free pages, and adds allocator counter traffic. `peak_rust_heap` records the allocator high-water mark from opening the
+engine through settlement; the one-second samples are also retained. Diagnostics add clocks and counter
 traffic; state sampling takes engine locks. Wait counters measure summed
 writer waits, not total admission time or time spent in each admission state.
 Do not add overlapping waits or interpret lock acquisition time as hold time.

@@ -35,6 +35,16 @@ pub fn live() -> usize {
     LIVE.load(Relaxed)
 }
 
+/// Starts a new peak measurement before starting worker threads.
+#[allow(dead_code)] // Replay resets its peak after staging the input.
+pub fn reset_peak() {
+    PEAK.store(live(), Relaxed);
+}
+
+pub fn peak() -> usize {
+    PEAK.load(Relaxed)
+}
+
 fn add(bytes: usize) {
     let now = LIVE.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(now, Relaxed);
@@ -85,7 +95,7 @@ pub fn sample_stats(reason: &str, s: EngineStats) {
     // Requested Rust allocation sizes; native Zstd mallocs and allocator
     // bookkeeping are outside this counter. Read before allocating /proc text.
     let live = LIVE.load(Relaxed);
-    let peak = PEAK.load(Relaxed);
+    let peak = peak();
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let proc_bytes = |field: &str| -> usize {
         status

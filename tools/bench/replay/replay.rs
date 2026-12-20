@@ -296,13 +296,16 @@ pub fn run() {
         _ => panic!("unknown partition rule"),
     };
     let specs = &args[7..];
+    let prepare_cpu = cpu_seconds();
     let (queues, oracle) = load(&data, specs.len(), threads, scale, check);
+    metric("prepare_cpu_s", cpu_seconds() - prepare_cpu);
     let mut hists: Vec<_> = (0..threads)
         .map(|_| Histogram::<u64>::new_with_bounds(1, 3_600_000_000_000, 3).unwrap())
         .collect();
     let progress: Vec<_> = (0..threads).map(|_| Progress(AtomicU64::new(0))).collect();
     let mut results = vec![(0u64, 0u64, 0u64); threads];
     let base_heap = super::memory::live();
+    super::memory::reset_peak();
     let base_rss = rss();
     let base_footprint = phys_footprint_bytes();
     let base_cpu = cpu_seconds();
@@ -310,6 +313,9 @@ pub fn run() {
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
+    if let Ok(mib) = std::env::var("TESSERA_BENCH_REPLAY_MEMTABLE_MIB") {
+        options.memtable_size = mib.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap();
+    }
     if let Ok(mib) = std::env::var("TESSERA_BENCH_BLOCK_CACHE_MIB") {
         options.block_cache_size = mib
             .parse::<usize>()
@@ -486,7 +492,7 @@ pub fn run() {
                 s.build_output_bytes,
                 s.build_workspace_bytes,
             );
-            let idle = s.build_output_bytes == 0 && s.build_workspace_bytes == 0;
+            let idle = !engine.background_status().unwrap().busy;
             still = if idle && last == Some(signature) {
                 still + 1
             } else {
@@ -499,6 +505,7 @@ pub fn run() {
             last = Some(signature);
         }
         metric("settle_stable", u8::from(stable));
+        metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         let compacted = engine.background_status().unwrap().input_bytes;
         metric(
             "settled_compaction_input_bytes",
@@ -546,6 +553,10 @@ pub fn run() {
     metric("runs", stats.runs);
     metric("rust_heap", settled_heap);
     metric("sampled_peak_rust_heap", peak);
+    metric(
+        "peak_rust_heap",
+        super::memory::peak().saturating_sub(base_heap),
+    );
     metric("errors", errors.len());
     footprint(&engine, &spaces, base_rss, base_footprint);
     for error in &errors {
@@ -639,6 +650,7 @@ fn run_scan_phase(
     sample: &[(u8, Vec<u8>)],
     threads: usize,
     label: &str,
+    short: bool,
 ) {
     let before = engine.stats();
     let barrier = Barrier::new(threads + 1);
@@ -658,8 +670,15 @@ fn run_scan_phase(
                     let (ks, ref pre) = sample[idx];
                     let (mut cnt, mut bytes) = (0u64, 0u64);
                     let t0 = Instant::now();
-                    let mut scan = reader.prefix(&spaces[usize::from(ks)], pre);
-                    while let Some((k, v)) = scan.next().unwrap() {
+                    let space = &spaces[usize::from(ks)];
+                    let mut scan = if short {
+                        reader.range(space, pre.as_slice()..)
+                    } else {
+                        reader.prefix(space, pre)
+                    };
+                    while (!short || cnt < 10)
+                        && let Some((k, v)) = scan.next().unwrap()
+                    {
                         cnt += 1;
                         bytes += (k.len() + v.len()) as u64;
                     }
@@ -699,6 +718,56 @@ fn run_scan_phase(
         metric(&format!("{label}_ops_s"), total_ops as f64 / elapsed);
         metric(&format!("{label}_p50_ns"), merged.value_at_quantile(0.5));
         metric(&format!("{label}_p99_ns"), merged.value_at_quantile(0.99));
+    });
+}
+
+/// Read the same live keys while a single writer replaces a fixed sample
+/// with its existing values. Bound the offered rate in both records and bytes.
+fn steady_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Vec<u8>)]) {
+    let updates: Vec<_> = {
+        let mut reader = engine.reader();
+        sample
+            .iter()
+            .take(256)
+            .map(|(id, key)| {
+                (
+                    *id,
+                    key,
+                    reader
+                        .get(&spaces[usize::from(*id)], key)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec(),
+                )
+            })
+            .collect()
+    };
+    let bytes: usize = updates.iter().map(|(_, k, v)| k.len() + v.len()).sum();
+    let rate = (20_000usize)
+        .min((16 << 20) * updates.len() / bytes.max(1))
+        .max(1);
+    metric("steady_target_ops_s", rate);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let start = Instant::now();
+            let mut written = 0;
+            while !stop.load(Relaxed) && start.elapsed() < READ_WINDOW * 3 {
+                let (id, key, value) = &updates[written % updates.len()];
+                spaces[usize::from(*id)].put(key, value).unwrap();
+                written += 1;
+                if written % 16 == 0 {
+                    let due = Duration::from_secs_f64(written as f64 / rate as f64);
+                    std::thread::sleep(due.saturating_sub(start.elapsed()));
+                }
+            }
+            (written, start.elapsed().as_secs_f64())
+        });
+        run_get_phase(engine, spaces, sample, 1, "steady_get_1t");
+        run_scan_phase(engine, spaces, sample, 1, "steady_short_scan_1t", true);
+        stop.store(true, Relaxed);
+        let (written, elapsed) = writer.join().unwrap();
+        metric("steady_write_ops_s", written as f64 / elapsed);
     });
 }
 
@@ -841,10 +910,18 @@ fn footprint(
 
         if !get_sample.is_empty() {
             run_get_phase(engine, spaces, &get_sample, 1, "get_1t");
-            run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
+            if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none() {
+                run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
+            }
         }
 
-        if !scan_sample.is_empty() {
+        if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some() && !get_sample.is_empty()
+        {
+            run_scan_phase(engine, spaces, &get_sample, 1, "short_scan_1t", true);
+        }
+
+        if !scan_sample.is_empty() && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
+        {
             {
                 let mut reader = engine.reader();
                 let mut rec_sum = 0u64;
@@ -859,8 +936,12 @@ fn footprint(
                 metric("scan_check_records", rec_sum);
                 metric("scan_check_bytes", bytes_sum);
             }
-            run_scan_phase(engine, spaces, &scan_sample, 1, "scan_1t");
-            run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t");
+            run_scan_phase(engine, spaces, &scan_sample, 1, "scan_1t", false);
+            run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t", false);
+        }
+
+        if std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some() && !get_sample.is_empty() {
+            steady_reads(engine, spaces, &get_sample);
         }
 
         drop(get_sample);

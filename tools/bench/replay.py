@@ -23,10 +23,12 @@ SCAN_SPECS = {
 }
 
 
-def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
+def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera", keys_first=None):
     command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), rule,
                *header["keyspaces"]]
     env = dict(os.environ)
+    if keys_first is not None:
+        env["TESSERA_KEYS_FIRST"] = keys_first
     if os.environ.get("TESSERA_BENCH_REPLAY_READS") and "TESSERA_BENCH_REPLAY_SCAN_SPEC" not in os.environ:
         spec = SCAN_SPECS.get(header["workload"])
         if spec:
@@ -74,12 +76,23 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--rules", type=Path, help="JSON: workload -> whole/prefix:N/until:BYTE")
     parser.add_argument("--oracle", action="store_true")
+    parser.add_argument("--keys-first", choices=["0", "1", "both"],
+                        help="compare the two Tessera write paths in alternating order")
+    parser.add_argument("--reference-binary", type=Path,
+                        help="also replay with an earlier Tessera binary and keys-first enabled")
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--delete-probe", action="store_true")
     # Accept the regular harness selection flags only when selecting this case.
     parser.add_argument("--case", choices=["replay"], default="replay")
     parser.add_argument("--engine", default="tessera", help="tessera,rocksdb")
     args = parser.parse_args()
+    paths = ["0", "1"] if args.keys_first == "both" else [args.keys_first]
+    if args.keys_first == "both" and args.memory != "off":
+        parser.error("select --memory off for a write-path comparison")
+    if args.reference_binary and args.keys_first != "both":
+        parser.error("--reference-binary requires --keys-first both")
+    if args.reference_binary:
+        args.reference_binary = args.reference_binary.resolve(strict=True)
     engines = args.engine.split(",")
     if set(engines) - {"tessera", "rocksdb"}:
         parser.error("engine is tessera,rocksdb")
@@ -106,6 +119,9 @@ def main():
     (out / "environment.json").write_text(json.dumps(dict(
         commit=sha, dirty=bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])),
         cores=os.cpu_count(), threads=threads, scale=scale, cycles=cycles, reps=args.reps,
+        keys_first=args.keys_first,
+        reference_sha256=(hashlib.sha256(args.reference_binary.read_bytes()).hexdigest()
+                          if args.reference_binary else None),
         toolchain=subprocess.check_output(["rustc", "--version"], text=True).strip(),
         heap="requested Rust allocations; excludes native Zstd and allocator metadata",
         latency="all write operations including RMW get; stall and write_wall exclude get",
@@ -143,28 +159,43 @@ def main():
                 rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
                 if "tight" in memories:
                     calibration = run(binary, raw, header, target, f"calibrate-{partition}",
-                                      1, 0, scale, rule, args.oracle, args.timeout)
+                                      1, 0, scale, rule, args.oracle, args.timeout, keys_first=paths[0])
                     if calibration["status"] != "ok":
                         raise RuntimeError("unlimited calibration failed")
                     stored = int(calibration["metrics"]["drained_stored"])
                     limits[partition] = int(os.environ.get("TESSERA_BENCH_REPLAY_LIMIT", max(2 << 20, (3 * stored + 1) // 2)))
                     if limits[partition] < 2 << 20: raise ValueError("replay limit must be at least 2 MiB")
             (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
-            cells = [("tessera", *cell) for cell in itertools.product(partitions, threads, memories)
-                     if "tessera" in engines]
+            cells = []
+            if "tessera" in engines:
+                for partition, thread, memory in itertools.product(partitions, threads, memories):
+                    for keys_first in paths:
+                        if keys_first == "1" and args.reference_binary:
+                            cells.append(("tessera-reference", partition, thread, memory, keys_first))
+                        cells.append(("tessera", partition, thread, memory, keys_first))
             # RocksDB: one writer, no limit, one column family per keyspace.
             if "rocksdb" in engines:
-                cells.append(("rocksdb", "plain", 1, "off"))
+                cells.append(("rocksdb", "plain", 1, "off", None))
             for rep in range(args.reps):
                 order = cells if rep % 2 == 0 else list(reversed(cells))
-                for engine, partition, thread, memory in order:
+                for engine, partition, thread, memory, keys_first in order:
                     rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
                     label = f"r{rep + 1}-{partition}-t{thread}-{memory}"
+                    if keys_first is not None:
+                        label += f"-keys{keys_first}"
                     if engine == "rocksdb":
                         label = f"r{rep + 1}-rocksdb"
-                    result = run(rocks_binary if engine == "rocksdb" else binary, raw, header, target,
+                    executable = binary
+                    child_engine = engine
+                    if engine == "rocksdb":
+                        executable = rocks_binary
+                    elif engine == "tessera-reference":
+                        label += "-reference"
+                        executable = args.reference_binary
+                        child_engine = "tessera"
+                    result = run(executable, raw, header, target,
                                  label, thread, 0 if memory == "off" else limits[partition], scale,
-                                 rule, args.oracle, args.timeout, engine)
+                                 rule, args.oracle, args.timeout, child_engine, keys_first)
                     failures += result["status"] != "ok"
                     with (out / "results.csv").open("a", newline="") as f:
                         writer = csv.writer(f)
@@ -173,7 +204,8 @@ def main():
                         rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
                         for metric, value in result["metrics"].items():
                             writer.writerow([f"{header['workload']}.{header['variant']}.{digest.hexdigest()[:16]}",
-                                             engine, f"replay_{partition}_t{thread}_{memory}",
+                                             engine, f"replay_{partition}_t{thread}_{memory}" +
+                                             (f"_keys{keys_first}" if keys_first is not None else ""),
                                              rename.get(metric, metric), value])
     if args.delete_probe:
         with (out / "delete-probe.csv").open("w") as f:
