@@ -128,12 +128,29 @@ fn recycle_slot(slot: Arc<WaitSlot>) {
     });
 }
 
-fn copy_batch_for_queue(src: &WriteBatch) -> WriteBatch {
-    let mut dst = LOCAL_CACHE
-        .with(|cache| cache.borrow_mut().batch.take())
+/// Largest pooled queue batch retained between wide groups.
+const MAX_SPARE_BYTES: usize = 2 << 20;
+const MAX_SPARE_BATCHES: usize = 4;
+
+fn copy_batch_for_queue(spares: &Mutex<Vec<WriteBatch>>, src: &WriteBatch) -> WriteBatch {
+    let mut dst = spares
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .or_else(|| LOCAL_CACHE.with(|cache| cache.borrow_mut().batch.take()))
         .unwrap_or_default();
     src.copy_for_queue(&mut dst);
     dst
+}
+
+fn recycle_spare(spares: &Mutex<Vec<WriteBatch>>, mut batch: WriteBatch) {
+    if batch.bytes.capacity() <= MAX_SPARE_BYTES && batch.operations.capacity() <= MAX_OPS {
+        batch.clear();
+        let mut pool = spares.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_SPARE_BATCHES {
+            pool.push(batch);
+        }
+    }
 }
 
 fn recycle_batch(batch: WriteBatch) {
@@ -253,6 +270,7 @@ pub(in crate::engine) struct Queue {
     pub(in crate::engine) park: bool,
     reader: AtomicU8,
     state: Mutex<State>,
+    spares: Arc<Mutex<Vec<WriteBatch>>>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
 }
@@ -324,6 +342,10 @@ impl Queue {
                 .reply
                 .send(Reply::Done(Err(UpdateError::Stopped), None));
         }
+        self.spares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     #[cfg(test)]
@@ -363,7 +385,13 @@ impl Drop for Leader<'_> {
 }
 
 impl Leader<'_> {
-    fn drain(&self, max_batches: usize, mut ops: usize, mut bytes: usize) -> Vec<Ticket> {
+    fn drain(
+        &self,
+        max_batches: usize,
+        mut ops: usize,
+        mut bytes: usize,
+        max_bytes: usize,
+    ) -> Vec<Ticket> {
         let mut state = self.0.lock();
         let count = state
             .waiting
@@ -372,7 +400,7 @@ impl Leader<'_> {
             .take_while(|t| {
                 ops += t.batch.len();
                 bytes += t.batch.payload_bytes();
-                ops <= MAX_OPS && bytes <= write_queue::GROUP_MAX_BYTES
+                ops <= MAX_OPS && bytes <= max_bytes
             })
             .count();
         state.waiting.drain(..count).collect()
@@ -380,9 +408,18 @@ impl Leader<'_> {
 }
 
 impl Core {
+    fn wide_group_max_bytes(&self) -> usize {
+        if self.waves.is_some() {
+            (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
+        } else {
+            write_queue::GROUP_MAX_BYTES
+        }
+    }
+
     pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         self.check_writing()?;
-        if batch.len() > MAX_OPS || batch.payload_bytes() > write_queue::GROUP_MAX_BYTES {
+        let max_bytes = self.wide_group_max_bytes();
+        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes {
             return self.wide_alone(batch);
         }
         let mut state = self.wide.lock();
@@ -390,7 +427,7 @@ impl Core {
             drop(state);
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
-                batch: copy_batch_for_queue(batch),
+                batch: copy_batch_for_queue(&self.wide.spares, batch),
                 reply,
             };
             state = self.wide.lock();
@@ -453,7 +490,13 @@ impl Core {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.wide.notify(Event::Leading);
-        let tickets = leader.drain(MAX_BATCHES - 1, batch.len(), batch.payload_bytes());
+        let max_bytes = self.wide_group_max_bytes();
+        let tickets = leader.drain(
+            MAX_BATCHES - 1,
+            batch.len(),
+            batch.payload_bytes(),
+            max_bytes,
+        );
         if tickets.is_empty() && batch.len() < PARALLEL_OPS {
             if let Some(owned) = owned {
                 recycle_batch(owned);
@@ -465,11 +508,16 @@ impl Core {
             };
             // After a small singleton batch, drain one warm follow-up group
             // before handing off so two-writer small batches reuse hot trees.
-            let follow = leader.drain(MAX_BATCHES, 0, 0);
+            let follow = leader.drain(MAX_BATCHES, 0, 0, max_bytes);
             if !follow.is_empty() {
                 let total_ops: usize = follow.iter().map(|t| t.batch.len()).sum();
                 if total_ops >= PARALLEL_OPS {
-                    let group = Group::new(None, follow, self.partitions.len());
+                    let group = Group::new(
+                        None,
+                        follow,
+                        self.partitions.len(),
+                        Arc::clone(&self.wide.spares),
+                    );
                     let batches = group.batches();
                     if !matches!(
                         self.apply_wide(&batches, &group.order, Some(&group), false),
@@ -500,8 +548,13 @@ impl Core {
             }
             return Ok(start + (batch.len() - 1) as u64);
         }
-        let own = owned.unwrap_or_else(|| copy_batch_for_queue(batch));
-        let group = Group::new(Some(own), tickets, self.partitions.len());
+        let own = owned.unwrap_or_else(|| copy_batch_for_queue(&self.wide.spares, batch));
+        let group = Group::new(
+            Some(own),
+            tickets,
+            self.partitions.len(),
+            Arc::clone(&self.wide.spares),
+        );
         #[cfg(test)]
         self.wide.notify(Event::Grouped);
         let batches = group.batches();
@@ -840,6 +893,7 @@ impl Drop for CommitGuard<'_> {
 struct Group {
     own: Option<WriteBatch>,
     tickets: Vec<Ticket>,
+    spares: Arc<Mutex<Vec<WriteBatch>>>,
     order: Order,
     next: AtomicUsize,
     jobs: Vec<Mutex<Option<PartState>>>,
@@ -848,8 +902,24 @@ struct Group {
     commit_cv: Condvar,
 }
 
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(own) = self.own.take() {
+            recycle_spare(&self.spares, own);
+        }
+        for ticket in self.tickets.drain(..) {
+            recycle_spare(&self.spares, ticket.batch);
+        }
+    }
+}
+
 impl Group {
-    fn new(own: Option<WriteBatch>, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
+    fn new(
+        own: Option<WriteBatch>,
+        tickets: Vec<Ticket>,
+        partitions: usize,
+        spares: Arc<Mutex<Vec<WriteBatch>>>,
+    ) -> Arc<Self> {
         let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
@@ -860,6 +930,7 @@ impl Group {
         Arc::new(Self {
             own,
             tickets,
+            spares,
             order,
             jobs,
             next: AtomicUsize::new(0),

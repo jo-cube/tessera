@@ -759,8 +759,10 @@ or sequence order disagree as `ErrorKind::Corruption`.
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
 - **Multi-partition batches.** A leader drains queued callers into its own
-  first group (up to 16 batches, 2048 operations and 1 MiB of payload in
-  total) and hands leadership directly to the next waiting caller when it
+  first group (up to 32 batches, 4096 operations and 1 MiB of payload in
+  total, or up to `min(memtable_size / 16, 4 MiB)` with recycled queue
+  buffers on the keys-first path) and hands leadership directly to the next
+  waiting caller when it
   leaves. Larger individual requests skip the queue. An uncontended small
   batch (under 32 operations with no waiters) stays borrowed, and the leader
   drains at most one warm follow-up group before releasing leadership. The

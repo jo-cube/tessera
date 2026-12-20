@@ -103,8 +103,14 @@ impl WriteBatch {
     /// omitting engine-check metadata that queued execution no longer reads.
     pub(super) fn copy_for_queue(&self, dst: &mut Self) {
         dst.bytes.clear();
+        if dst.bytes.capacity() < self.bytes.len() {
+            dst.bytes.reserve_exact(self.bytes.len());
+        }
         dst.bytes.extend_from_slice(&self.bytes);
         dst.operations.clear();
+        if dst.operations.capacity() < self.operations.len() {
+            dst.operations.reserve_exact(self.operations.len());
+        }
         dst.operations.extend_from_slice(&self.operations);
         dst.engine = None;
         dst.foreign = None;
