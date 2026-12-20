@@ -136,6 +136,7 @@ pub(crate) struct Keys {
     heads: Box<[u8]>,
     last: Box<[u8]>,
     filter: Option<super::filter::KeyFilter>,
+    prefix: Option<Box<super::filter::RunPrefixFilter>>,
     sources: Vec<Source>,
     charge: Charge,
 }
@@ -197,11 +198,11 @@ struct Output {
     used: Vec<Range<usize>>,
 }
 impl Output {
-    fn new(inputs: &[Stream], rows: usize) -> Self {
+    fn new(inputs: &[Stream], rows: usize, prefix: crate::PrefixFilter) -> Self {
         Self {
             #[cfg(test)]
             history: inputs.first().is_some_and(|s| s.history),
-            keys: Encoder::new(rows),
+            keys: Encoder::new(rows, prefix),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
             shared: HashMap::new(),
             sources: Vec::new(),
@@ -259,6 +260,7 @@ pub(crate) fn merge(
     inputs: &[Stream],
     span: Span<'_>,
     target: u64,
+    prefix: crate::PrefixFilter,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
 ) -> Result<Vec<Stream>, Error> {
     let mut weight = 0;
@@ -274,13 +276,13 @@ pub(crate) fn merge(
     let limit = weight / files;
     let mut heads = Heads::new(inputs, span)?;
     let mut done = Vec::with_capacity(files as usize);
-    let mut out = Output::new(inputs, rows);
+    let mut out = Output::new(inputs, rows, prefix);
     while let Some((key, input, m)) = heads.next()? {
         if m.len == DELETE && !keep_delete(key) {
             continue;
         }
         if out.keys.weight >= limit && out.keys.weight > 0 && done.len() + 1 < files as usize {
-            done.push(std::mem::replace(&mut out, Output::new(inputs, rows)).finish(pool));
+            done.push(std::mem::replace(&mut out, Output::new(inputs, rows, prefix)).finish(pool));
         }
         out.add(inputs, input, key, m)?;
     }
@@ -654,6 +656,12 @@ impl Values {
 }
 
 impl Keys {
+    pub(crate) fn excludes_prefix(&self, probe: &super::PrefixProbe) -> bool {
+        self.prefix
+            .as_ref()
+            .is_some_and(|filter| filter.excludes(probe))
+    }
+
     pub(crate) fn filter_matches(&self, hash: &mut Option<u64>, key: &[u8]) -> Option<bool> {
         self.filter
             .as_ref()

@@ -105,6 +105,7 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
             pic,
             &key,
             End::Range(std::ops::Bound::Unbounded),
+            None,
             &mut ws,
             &mut spare,
         )

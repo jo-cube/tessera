@@ -446,7 +446,11 @@ Each keyspace has one immutable picture of rows below
 the tables. Each row is a sequence of disjoint files indexed by shared B+
 pages. A point lookup searches from newest to oldest, stopping at the first
 hit including a deletion. A scan compares waiting and packed heap heads
-before requesting the winner's value. Both cursors stop at the scan bound
+before requesting the winner's value. Waiting files and packed runs build
+the [keyspace prefix filter](docs/options.md#keyspaceoptionsprefix_filter)
+as keys pass the encoder, including deletions. A matching rule may reject
+the first file reaching the lower bound before either cursor seeks. A rule
+change leaves older files readable and their mismatched filters unused. Both cursors stop at the scan bound
 even when the remaining keys are deletions. Snapshots keep their original picture.
 
 Starting a job only chooses weighted key boundaries. Both kinds of index

@@ -58,7 +58,7 @@ impl Work {
     #[cfg(test)]
     pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
         let mut scratch = Scratch::default();
-        self.build_with(pool, &mut scratch, || {
+        self.build_with(pool, &mut scratch, crate::PrefixFilter::None, || {
             RunBuilder::in_pool(
                 crate::run::Codec::Zstd,
                 crate::run::TARGET_BLOCK_COMPRESSED,
@@ -71,6 +71,7 @@ impl Work {
         self,
         pool: &ChunkPool,
         scratch: &mut Scratch,
+        prefix: crate::PrefixFilter,
         builder: impl Fn() -> RunBuilder<'a>,
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
@@ -91,10 +92,12 @@ impl Work {
                 if self.job.kind == Kind::Merge {
                     scratch.release_gather();
                     let target = (self.job.size / FILES).max(SMALLEST_FILE);
-                    return Ok(waiting::merge(pool, &inputs, span, target, |_| true)?
-                        .into_iter()
-                        .map(Data::Waiting)
-                        .collect());
+                    return Ok(
+                        waiting::merge(pool, &inputs, span, target, prefix, |_| true)?
+                            .into_iter()
+                            .map(Data::Waiting)
+                            .collect(),
+                    );
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
                 // Sample older stripes to estimate dead bytes. Kept tombstones

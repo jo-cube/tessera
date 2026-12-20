@@ -3,7 +3,7 @@
 //! stream is parsed by readers.
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, common_prefix_len};
-use crate::run::filter::KeyHashes;
+use crate::run::filter::{KeyHashes, PrefixHashes};
 
 const INTERVAL: usize = 64;
 const TOMBSTONE: u16 = u16::MAX - 1;
@@ -182,9 +182,10 @@ pub(super) struct Encoder {
     heads: Vec<u8>,
     index: Vec<Restart>,
     hashes: KeyHashes,
+    prefixes: Option<PrefixHashes>,
 }
 impl Encoder {
-    pub(super) fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize, prefix: crate::PrefixFilter) -> Self {
         Self {
             n: 0,
             weight: 0,
@@ -196,6 +197,7 @@ impl Encoder {
             heads: vec![],
             index: Vec::with_capacity(n.div_ceil(INTERVAL)),
             hashes: KeyHashes::new(),
+            prefixes: PrefixHashes::new(prefix, false),
         }
     }
     pub(super) fn is_empty(&self) -> bool {
@@ -279,6 +281,9 @@ impl Encoder {
         }
         self.prev.set_slice(key);
         self.hashes.add(key);
+        if let Some(prefixes) = &mut self.prefixes {
+            prefixes.add(key);
+        }
         self.weight += (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
         self.key_bytes += key.len() as u64;
         self.n += 1;
@@ -287,6 +292,7 @@ impl Encoder {
     pub(super) fn finish(mut self, pool: &ChunkPool, sources: Vec<Source>) -> Stream {
         self.seal();
         let filter = self.hashes.finish();
+        let prefix = self.prefixes.and_then(|p| p.finish(self.n)).map(Box::new);
         let last = self.prev.into_vec();
         let bytes = size_of::<Keys>()
             + self.data.len()
@@ -294,6 +300,9 @@ impl Encoder {
             + last.len()
             + self.index.len() * size_of::<Restart>()
             + sources.capacity() * size_of::<Source>()
+            + prefix
+                .as_deref()
+                .map_or(0, |f| size_of_val(f) + f.filter().bytes())
             + filter.as_ref().map_or(0, |f| f.bytes());
         Arc::new(Keys {
             n: self.n,
@@ -308,6 +317,7 @@ impl Encoder {
             heads: self.heads.into(),
             last: last.into(),
             filter,
+            prefix,
             sources,
             charge: pool.ledger().charge(Account::Runs, bytes),
         })

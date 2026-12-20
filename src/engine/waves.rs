@@ -120,9 +120,17 @@ struct State {
 pub(super) struct Space {
     catalog: Catalog,
     context: Arc<DictionaryContext>,
+    prefix: Arc<AtomicU64>,
     live: Arc<AtomicBool>,
     high: Option<Vec<u8>>,
     last: Option<Instant>,
+}
+
+impl Space {
+    fn prefix_rule(&self) -> crate::PrefixFilter {
+        crate::PrefixFilter::from_tag(self.prefix.load(Ordering::Acquire))
+            .expect("valid prefix rule")
+    }
 }
 
 struct Table {
@@ -227,6 +235,7 @@ impl Pool {
                     Space {
                         catalog: Catalog::new(&core.chunks, id),
                         context: live.dictionaries.clone(),
+                        prefix: live.prefix_filter.clone(),
                         live: live.live.clone(),
                         high: None,
                         last: None,
@@ -672,11 +681,14 @@ impl Pool {
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
         let captured = space.context.capture();
+        let prefix = space.prefix_rule();
         let captured_id = captured.active.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, scratch, || packed(core, &captured, bottom))
+            .build_with(&core.chunks, scratch, prefix, || {
+                packed(core, &captured, bottom, prefix)
+            })
             .map_err(data_error)?;
         let mut s = self.state.lock().unwrap();
         let size = output.size;
@@ -844,10 +856,16 @@ impl Pool {
     }
 }
 
-fn packed<'a>(core: &Core, captured: &'a CapturedDictionary, bottom: bool) -> RunBuilder<'a> {
+fn packed<'a>(
+    core: &Core,
+    captured: &'a CapturedDictionary,
+    bottom: bool,
+    prefix: crate::PrefixFilter,
+) -> RunBuilder<'a> {
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_captured(captured);
+    builder.prefix_filter(prefix, bottom);
     if bottom {
         builder.limit_filter_build_bytes(0);
     }

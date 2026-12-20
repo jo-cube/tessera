@@ -208,6 +208,11 @@ pub(in crate::engine) struct Scratch {
 }
 
 impl Scratch {
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(in crate::engine) fn count(&self, total: &mut super::super::read::ReaderCounters) {
+        total.add_pages(&self.values);
+    }
+
     pub(in crate::engine) fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             + self.packed.retained_bytes()
@@ -237,6 +242,7 @@ impl<'a> Scan<'a> {
         picture: &'a Picture,
         start: &[u8],
         end: End<'a>,
+        probe: Option<&crate::run::PrefixProbe>,
         workspace: &'a mut MergeWorkspace,
         scratch: &'a mut Scratch,
     ) -> Result<Self, CorruptRun> {
@@ -250,6 +256,16 @@ impl<'a> Scan<'a> {
             }
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
+                // The first file reaching start also rules out all later
+                // files if its last key is past the shared prefix.
+                if let Some(probe) = probe
+                    && row
+                        .files
+                        .get(at)
+                        .is_some_and(|f| f.keys().excludes_prefix(probe))
+                {
+                    continue;
+                }
                 let mut spare = scratch.keys.pop().unwrap_or_default();
                 if let Some(head) = Head::seek(&mut spare, row, age, at, start, end)? {
                     heads.push(head);
@@ -267,8 +283,8 @@ impl<'a> Scan<'a> {
             &mut scratch.packed,
         );
         match end {
-            End::Prefix(prefix) => packed.seek_prefix(prefix, None)?,
-            End::Range(bound) => packed.seek_range(start, bound, None)?,
+            End::Prefix(prefix) => packed.seek_prefix(prefix, probe)?,
+            End::Range(bound) => packed.seek_range(start, bound, probe)?,
         }
         Ok(Self {
             #[cfg(test)]

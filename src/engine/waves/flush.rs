@@ -172,6 +172,7 @@ struct Target {
     drop_tombstones: bool,
     bottom: bool,
     dictionary: CapturedDictionary,
+    prefix: crate::PrefixFilter,
 }
 
 pub(super) struct Bounds {
@@ -255,6 +256,7 @@ impl Bounds {
                 Target {
                     above,
                     drop_tombstones: empty || above,
+                    prefix: space.prefix_rule(),
                     bottom,
                     dictionary,
                 },
@@ -350,7 +352,7 @@ impl Plan {
         };
         let dictionary = &target.dictionary;
         if target.above {
-            let mut builder = packed(core, dictionary, target.bottom);
+            let mut builder = packed(core, dictionary, target.bottom, target.prefix);
             let mut bytes = 0;
             for r in rows {
                 // There cannot be an older value for a key above the
@@ -361,14 +363,14 @@ impl Plan {
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
                     slice.push((id, catalog::Data::Packed(builder.finish())));
-                    builder = packed(core, dictionary, target.bottom);
+                    builder = packed(core, dictionary, target.bottom, target.prefix);
                     bytes = 0;
                 }
                 match builder.add_catalog(r.key, r.seq, r.value) {
                     Ok(()) => {}
                     Err(crate::block::BuildError::RunFull) if bytes != 0 => {
                         slice.push((id, catalog::Data::Packed(builder.finish())));
-                        builder = packed(core, dictionary, target.bottom);
+                        builder = packed(core, dictionary, target.bottom, target.prefix);
                         bytes = 0;
                         builder.add_catalog(r.key, r.seq, r.value)?;
                     }
@@ -386,6 +388,7 @@ impl Plan {
             let drop_tombstones = target.drop_tombstones;
             encoder.flush_streams(
                 &core.chunks,
+                target.prefix,
                 rows.filter(|r| !drop_tombstones || !matches!(r.value, Value::Tombstone)),
                 &mut streams,
             )?;

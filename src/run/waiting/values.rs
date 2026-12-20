@@ -262,6 +262,7 @@ impl<'d> Flush<'d> {
     pub(crate) fn flush_streams<'a>(
         &mut self,
         pool: &ChunkPool,
+        prefix: crate::PrefixFilter,
         mut rows: impl Iterator<Item = Record<'a>>,
         out: &mut Vec<Stream>,
     ) -> Result<(), Error> {
@@ -286,7 +287,7 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
-        let mut keys = Encoder::new(0);
+        let mut keys = Encoder::new(0, prefix);
         let mut sources = Vec::new();
         let mut data = Vec::new();
         let mut ends = Vec::new();
@@ -329,7 +330,7 @@ impl<'d> Flush<'d> {
                     data.clear();
                 }
                 out.push(keys.finish(pool, std::mem::take(&mut sources)));
-                keys = Encoder::new(0);
+                keys = Encoder::new(0, prefix);
             }
 
             let mut m = Meta {
@@ -387,7 +388,7 @@ impl<'d> Flush<'d> {
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
         self.raw.clear();
-        let mut keys = Encoder::new(n);
+        let mut keys = Encoder::new(n, crate::PrefixFilter::None);
         let mut sources = Vec::new();
         let mut data = Vec::new();
         let mut ends = Vec::new();

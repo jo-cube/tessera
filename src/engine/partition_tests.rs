@@ -282,6 +282,14 @@ fn put_items(
 
 #[test]
 fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
+    fn settle(engine: &Engine) {
+        if engine.core.waves.is_some() {
+            engine.wait_for_compaction().unwrap();
+        } else {
+            let mut ws = MergeWorkspace::new();
+            while engine.compact(&mut ws).unwrap().is_some() {}
+        }
+    }
     for (rule, lead) in [
         (
             PrefixFilter::Segments {
@@ -335,8 +343,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         put_items(&engine, &ks, lead, (1..64).step_by(2));
         // Compact into the bottom level, then verify settled runs skip absent
         // prefixes with 0 block decodes (and present scans return all 64).
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         for (records, blocks) in scan_counts(&engine, &ks, present_prefix.as_bytes()) {
             assert!(records == 64 && blocks > 0, "{rule:?}: settled present");
         }
@@ -391,8 +398,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         // 16 items x 4 locations x 20 dates = 1280 records (both L1 and L2 >= 16 rec/prefix).
         put_two_level(0..10);
         put_two_level(10..20);
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         // Present at L1 (80 records) and L2 (20 records).
         for (records, blocks) in scan_counts(&engine, &ks, b"00000010/") {
             assert!(records == 80 && blocks > 0, "settled L1 present");
@@ -460,7 +466,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             }
         }
         engine.flush().unwrap();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         assert_eq!(
             scan_counts(&engine, &sparse, b"00000011/"),
             [(0, 0); 2],

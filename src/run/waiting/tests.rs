@@ -1,4 +1,5 @@
 use super::*;
+use crate::PrefixFilter;
 use crate::block::Version;
 use crate::run::logical::conflict;
 
@@ -162,7 +163,8 @@ fn snapshots_and_partial_jobs_preserve_the_ordered_map() {
                 if random().is_multiple_of(3) {
                     packed.push(gather(&pool, &selected, span, None, |_| true).unwrap().0);
                 } else {
-                    let files = merge(&pool, &selected, span, target, |_| true).unwrap();
+                    let files = merge(&pool, &selected, span, target, PrefixFilter::None, |_| true)
+                        .unwrap();
                     assert!(files.windows(2).all(|w| w[0].last < w[1].last));
                     streams.extend(files);
                 }
@@ -205,10 +207,25 @@ fn complete_coverage_settles_values_and_checks_identical_versions() {
         u64::MAX - 100
     );
     assert!(matches!(
-        merge(&pool, &[a.clone(), b], ALL, u64::MAX, |_| true),
+        merge(
+            &pool,
+            &[a.clone(), b],
+            ALL,
+            u64::MAX,
+            PrefixFilter::None,
+            |_| true
+        ),
         Err(Error::Read(ReadError::ConflictingCopies(_)))
     ));
-    let merged = merge(&pool, &[a.clone(), a], ALL, u64::MAX, |_| false).unwrap();
+    let merged = merge(
+        &pool,
+        &[a.clone(), a],
+        ALL,
+        u64::MAX,
+        PrefixFilter::None,
+        |_| false,
+    )
+    .unwrap();
     assert_eq!((merged.len(), merged[0].n), (1, 1));
     let (run, _) = gather(&pool, &merged, ALL, None, |_| false).unwrap();
     assert_eq!(
@@ -239,7 +256,7 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
                 .unwrap()
         })
         .collect();
-    let merged = merge(&pool, &streams, ALL, u64::MAX, |_| true).unwrap();
+    let merged = merge(&pool, &streams, ALL, u64::MAX, PrefixFilter::None, |_| true).unwrap();
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
     let snapshot = merged.clone();
     let (packed, loads) = gather(&pool, &merged, ALL, None, |_| false).unwrap();
@@ -257,7 +274,7 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     let mut bad = streams.pop().unwrap();
     Arc::get_mut(&mut bad).unwrap().data[0] ^= 1;
     assert!(matches!(
-        merge(&pool, &[bad], ALL, u64::MAX, |_| true),
+        merge(&pool, &[bad], ALL, u64::MAX, PrefixFilter::None, |_| true),
         Err(Error::Read(ReadError::Corrupt(_)))
     ));
     drop(streams);
@@ -332,7 +349,7 @@ fn a_gather_decodes_each_interleaved_source_page_once() {
                 .unwrap()
         })
         .collect();
-    let inputs = merge(&pool, &streams, ALL, u64::MAX, |_| true).unwrap();
+    let inputs = merge(&pool, &streams, ALL, u64::MAX, PrefixFilter::None, |_| true).unwrap();
     let (packed, loads) = gather(&pool, &inputs, ALL, None, |_| false).unwrap();
     assert_eq!(loads, streams.len());
     let mut workspace = ReadWorkspace::default();
@@ -369,7 +386,8 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
                         .unwrap()
                 })
                 .collect();
-            let inputs = merge(&pool, &streams, ALL, u64::MAX, |_| true).unwrap();
+            let inputs =
+                merge(&pool, &streams, ALL, u64::MAX, PrefixFilter::None, |_| true).unwrap();
             let mut scan = Scan::new(&inputs, &[], u64::MAX).unwrap();
             for j in 0..4u8 {
                 for i in 0..sources {
@@ -498,7 +516,12 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
     ];
     let parts: Vec<_> = half
         .iter()
-        .flat_map(|span| merge(&pool, &slices, *span, u64::MAX, |_| true).unwrap())
+        .flat_map(|span| {
+            merge(&pool, &slices, *span, u64::MAX, PrefixFilter::None, |_| {
+                true
+            })
+            .unwrap()
+        })
         .collect();
     assert_eq!(parts.len(), 2);
     drop(slices);
@@ -617,7 +640,15 @@ fn merge_orders_short_long_and_all_ff_prefix_keys() {
             .collect();
         runs.push(flush.flush(&pool, rows.into_iter()).unwrap());
     }
-    let merged = merge(&pool, &runs, Span::default(), u64::MAX, |_| true).unwrap();
+    let merged = merge(
+        &pool,
+        &runs,
+        Span::default(),
+        u64::MAX,
+        PrefixFilter::None,
+        |_| true,
+    )
+    .unwrap();
     let mut scan = Scan::new(&merged, &[], u64::MAX).unwrap();
     let mut got = Vec::new();
     while let Some(r) = scan.next().unwrap() {
@@ -743,7 +774,7 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
         assert_ne!(first.page(), Some(page));
         let mut reader = Reader::default();
         let inputs = [stream];
-        let merged = merge(&pool, &inputs, ALL, 4096, |_| true).unwrap();
+        let merged = merge(&pool, &inputs, ALL, 4096, PrefixFilter::None, |_| true).unwrap();
         for (i, (key, value)) in keys.iter().zip(&values).enumerate() {
             let expected = if i == lengths.len() - 1 {
                 Value::Tombstone
@@ -782,4 +813,38 @@ fn a_waiting_page_accepts_the_largest_key_and_value() {
         reader.get(&[run], &key, 1).unwrap().unwrap().value,
         Value::Bytes(&value)
     );
+}
+
+#[test]
+fn waiting_prefixes_include_deletions_and_survive_key_merges() {
+    let pool = ChunkPool::new(0);
+    let rule = PrefixFilter::SegmentsUpTo {
+        delim: b'/',
+        count: 2,
+    };
+    let mut files = vec![];
+    let mut flush = Flush::new(Codec::Zstd, None);
+    let rows = [
+        Record {
+            key: b"a/x/1",
+            seq: 1,
+            value: Value::Bytes(b"value"),
+        },
+        Record {
+            key: b"z/y/2",
+            seq: 2,
+            value: Value::Tombstone,
+        },
+    ];
+    flush
+        .flush_streams(&pool, rule, rows.into_iter(), &mut files)
+        .unwrap();
+    let merged = merge(&pool, &files, ALL, u64::MAX, rule, |_| true).unwrap();
+    for file in files.iter().chain(&merged) {
+        for key in [b"a/x/", b"z/y/"] {
+            assert!(!file.excludes_prefix(&rule.probe(key).unwrap()));
+        }
+        assert!(file.excludes_prefix(&rule.probe(b"b/").unwrap()));
+        assert!(!file.excludes_prefix(&PrefixFilter::Prefix(1).probe(b"b/").unwrap()));
+    }
 }

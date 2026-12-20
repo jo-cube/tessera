@@ -68,6 +68,7 @@ fn check(pic: &Picture, model: &Records, start: u32) {
         pic,
         &start.to_be_bytes(),
         End::Range(std::ops::Bound::Unbounded),
+        None,
         &mut workspace,
         &mut spare,
     )
@@ -465,6 +466,7 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
                 &picture,
                 &[],
                 End::Range(std::ops::Bound::Unbounded),
+                None,
                 &mut scratch,
                 &mut spare,
             )
@@ -540,6 +542,7 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
         &c.current,
         &[],
         End::Range(std::ops::Bound::Unbounded),
+        None,
         &mut scratch,
         &mut spare,
     )
@@ -669,7 +672,7 @@ fn scan_bounds_stop_both_kinds_of_rows_before_later_damage() {
         (End::Range(Included(&key)), 1),
         (End::Prefix(&key), 1),
     ] {
-        let mut scan = Scan::new(&c.current, &key, end, &mut workspace, &mut spare).unwrap();
+        let mut scan = Scan::new(&c.current, &key, end, None, &mut workspace, &mut spare).unwrap();
         for _ in 0..count {
             assert!(scan.advance().unwrap());
             assert_eq!(scan.head(), Some((&key[..], 2, true)));

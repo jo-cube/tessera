@@ -947,6 +947,9 @@ impl<'a> Reader<'a> {
             capacity: logical.capacity() + multi.capacity(),
             context_bytes: logical.context_bytes() + multi.context_bytes(),
         };
+        if let Some(scan) = &self.buffers.scan_scratch {
+            scan.count(&mut total);
+        }
         if let Some(values) = &multi.waiting {
             total.add_pages(values);
         }
@@ -1400,6 +1403,7 @@ impl<'r> Scan<'r> {
                 pic,
                 limit.start,
                 limit.end,
+                prefix_probe,
                 &mut logical.merge,
                 scratch.get_or_insert_default(),
             ) {
