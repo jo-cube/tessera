@@ -159,45 +159,109 @@ pub struct LevelMemory {
     pub blocks: usize,
 }
 
+/// Pinned roots for all keyspaces.
+type Pictures = std::collections::BTreeMap<u32, std::sync::Arc<super::catalog::Picture>>;
+type Packed = crate::run::Run<Vec<u8>>;
+
 /// Every keyspace's runs by level, level 0 first and the bottom level
 /// last: a keyspace with fewer levels adds its levels below level 0 to the
 /// deepest ones, so that every keyspace's bottom level is the last.
-fn aligned_levels(state: &super::SharedState) -> Vec<Vec<super::SharedRun>> {
+fn aligned_levels<'a>(
+    state: &'a super::SharedState,
+    pictures: Option<&'a Pictures>,
+) -> Vec<Vec<&'a Packed>> {
+    if let Some(pictures) = pictures {
+        let depth = pictures
+            .values()
+            .map(|p| p.depth())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut levels = vec![Vec::new(); depth + 1];
+        for pic in pictures.values() {
+            for (level, file) in pic.files() {
+                if let (Some(n), super::catalog::Data::Packed(run)) = (level, &file.data) {
+                    levels[depth - n].push(run);
+                }
+            }
+        }
+        return levels;
+    }
     let depth = state
         .keyspaces
         .values()
-        .map(|space| space.levels.runs().len())
+        .map(|space| space.levels.depth())
         .max()
-        .unwrap_or(2);
-    let mut levels = vec![Vec::new(); depth];
+        .unwrap_or(1);
+    let mut levels = vec![Vec::new(); depth + 1];
     for space in state.keyspaces.values() {
-        let own = space.levels.runs();
-        for (level, runs) in own.iter().enumerate() {
-            let at = if level == 0 {
-                0
-            } else {
-                depth - (own.len() - level)
-            };
-            levels[at].extend(runs.iter().cloned());
+        levels[0].extend(space.levels.level0().runs().map(|r| &r.run));
+        for (n, runs) in space.levels.deeper().iter().rev().enumerate() {
+            levels[depth - n].extend(runs.iter().map(|r| &r.run));
         }
     }
     levels
+}
+
+fn unique<'a>(runs: &[&'a Packed]) -> impl Iterator<Item = &'a Packed> {
+    let mut seen = std::collections::HashSet::new();
+    runs.iter()
+        .copied()
+        .filter(move |r| seen.insert(r.storage_id()))
+}
+
+fn waiting_level(
+    pictures: &Pictures,
+    dictionaries: &mut std::collections::HashSet<u64>,
+) -> LevelMemory {
+    let mut level = LevelMemory::default();
+    let mut memory = crate::run::waiting::Memory::default();
+    let mut files = std::collections::HashSet::new();
+    for pic in pictures.values() {
+        for (_, file) in pic.files() {
+            if let super::catalog::Data::Waiting(keys) = &file.data
+                && files.insert(std::sync::Arc::as_ptr(keys))
+            {
+                keys.measure(&mut memory);
+                level.records += keys.n;
+                level.raw += keys.weight as usize;
+                for d in keys.dictionaries() {
+                    if dictionaries.insert(d.id) {
+                        level.dictionaries += d.bytes.len();
+                        level.physical += d.memory() - d.bytes.len();
+                    }
+                }
+            }
+        }
+    }
+    level.runs = files.len();
+    level.frames = memory.encoded + memory.frames;
+    level.blocks = memory.blocks;
+    level.index = memory.index;
+    level.filters = memory.filters;
+    level.prefix_filters = memory.prefixes;
+    level.physical += memory.held - memory.filters - memory.prefixes;
+    level
 }
 
 /// Memory of each level over every keyspace, level 0 first and the bottom
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
     let state = engine.core.read_shared();
+    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
     let mut dictionaries = std::collections::HashSet::new();
-    let mut levels: Vec<_> = aligned_levels(&state)
+    let waiting = pictures
+        .as_ref()
+        .map(|pics| waiting_level(pics, &mut dictionaries));
+    let mut levels: Vec<_> = aligned_levels(&state, pictures.as_ref())
         .iter()
         .map(|runs| {
             let mut level = LevelMemory {
                 runs: runs.len(),
                 ..LevelMemory::default()
             };
-            for run in super::physical_runs(runs) {
-                let m = run.run.memory();
+            for run in unique(runs) {
+                let m = run.memory();
                 level.records += m.records;
                 level.raw += m.raw;
                 level.frames += m.frames;
@@ -208,8 +272,8 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
                 level.prefix_filters += m.prefix_filters;
                 level.footer += m.footer;
                 level.physical += m.physical;
-                level.blocks += run.run.view().block_count();
-                if let Some(dictionary) = run.run.dictionary()
+                level.blocks += run.view().block_count();
+                if let Some(dictionary) = run.dictionary()
                     && dictionaries.insert(dictionary.id)
                 {
                     level.dictionaries += dictionary.bytes.len();
@@ -219,6 +283,9 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
             level
         })
         .collect();
+    if let Some(waiting) = waiting {
+        levels[0] = waiting;
+    }
     for space in state.keyspaces.values() {
         if let Some(dictionary) = space.dictionaries.active()
             && dictionaries.insert(dictionary.id)
@@ -236,12 +303,13 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
 /// `(depth, map)`.
 pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
     let state = engine.core.read_shared();
-    let levels = aligned_levels(&state);
+    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
+    let levels = aligned_levels(&state, pictures.as_ref());
     let depth = levels.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
     for (level, runs) in levels.iter().enumerate() {
-        for run in super::physical_runs(runs) {
-            map.insert(run.run.storage_id(), level);
+        for run in unique(runs) {
+            map.insert(run.storage_id(), level);
         }
     }
     (depth, map)
@@ -271,7 +339,8 @@ pub struct StreamingShape {
 /// [`levels`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let state = engine.core.read_shared();
-    let levels = aligned_levels(&state);
+    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
+    let levels = aligned_levels(&state, pictures.as_ref());
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
     // counts once however many views of it are published.
@@ -279,30 +348,60 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let stored_bytes: usize = levels
         .iter()
         .flatten()
-        .filter(|run| seen.insert(run.id))
-        .map(|run| run.run.stored_len())
+        .filter(|run| seen.insert(run.storage_id()))
+        .map(|run| run.stored_len())
         .sum();
     seen.clear();
-    let physical_bottom: Vec<_> = bottom.iter().filter(|run| seen.insert(run.id)).collect();
+    let physical_bottom: Vec<_> = bottom
+        .iter()
+        .filter(|run| seen.insert(run.storage_id()))
+        .collect();
     let bottom_runs = physical_bottom.len();
-    let bottom_bytes: usize = physical_bottom.iter().map(|run| run.run.stored_len()).sum();
-    StreamingShape {
-        runs_per_level: levels.iter().map(Vec::len).collect(),
-        max_overlap: state
+    let bottom_bytes: usize = physical_bottom.iter().map(|run| run.stored_len()).sum();
+    let mut counts: Vec<_> = levels.iter().map(Vec::len).collect();
+    let max_overlap = if let Some(pictures) = &pictures {
+        counts[0] = pictures
+            .values()
+            .map(|p| p.files().filter(|(level, _)| level.is_none()).count())
+            .sum();
+        pictures
+            .values()
+            .map(|p| {
+                super::overlap(
+                    p.files()
+                        .flat_map(|(_, f)| {
+                            let (lo, hi) = f.bounds();
+                            [(lo, false), (hi, true)]
+                        })
+                        .collect(),
+                )
+            })
+            .max()
+            .unwrap_or(0)
+    } else {
+        state
             .keyspaces
             .values()
             .map(|space| super::deepest_overlap(&space.runs))
             .max()
-            .unwrap_or(0),
-        level0_runs: levels.first().map_or(0, Vec::len),
+            .unwrap_or(0)
+    };
+    let waiting = pictures
+        .as_ref()
+        .map(|p| waiting_level(p, &mut Default::default()))
+        .unwrap_or_default();
+    StreamingShape {
+        max_overlap,
+        level0_runs: counts[0],
+        runs_per_level: counts,
         bottom_runs,
         bottom_mean_stored_bytes: bottom_bytes.checked_div(bottom_runs).unwrap_or(0),
         bounded_views: levels
             .iter()
             .flatten()
-            .filter(|run| run.run.slice().is_some())
+            .filter(|run| run.slice().is_some())
             .count(),
-        stored_bytes,
+        stored_bytes: stored_bytes + waiting.frames + waiting.index,
     }
 }
 
@@ -340,7 +439,8 @@ pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let state = engine.core.read_shared();
-    let levels = aligned_levels(&state);
+    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
+    let levels = aligned_levels(&state, pictures.as_ref());
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
     let mut ordinal = 0usize;
@@ -348,8 +448,8 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
         ordinal += 1;
         (ordinal - 1).is_multiple_of(every.max(1))
     };
-    for run in super::physical_runs(bottom) {
-        run.run.segment_samples(&mut keep, &mut out);
+    for run in unique(bottom) {
+        run.segment_samples(&mut keep, &mut out);
     }
     out
 }
@@ -357,11 +457,10 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 /// Raw block bytes of every keyspace's bottom-level physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
     let state = engine.core.read_shared();
-    let levels = aligned_levels(&state);
+    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
+    let levels = aligned_levels(&state, pictures.as_ref());
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
-    super::physical_runs(bottom)
-        .map(|run| run.run.raw_len())
-        .sum()
+    unique(bottom).map(|run| run.raw_len()).sum()
 }
 
 static MEMORY_OBSERVER: std::sync::OnceLock<fn(&str, EngineStats)> = std::sync::OnceLock::new();
@@ -644,6 +743,14 @@ pub fn take_peak_build_workspace(engine: &Engine) -> usize {
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
 pub fn level0_flushes(engine: &Engine) -> usize {
+    if let Some(pool) = &engine.core.waves {
+        return pool
+            .pictures()
+            .values()
+            .map(|p| p.waiting_rows())
+            .max()
+            .unwrap_or(0);
+    }
     engine.core.read_shared().level0_flushes
 }
 
@@ -836,7 +943,15 @@ pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
         .read_shared()
         .keyspaces
         .iter()
-        .map(|(&id, s)| (id, s.directory.generation()))
+        .map(|(&id, s)| {
+            (
+                id,
+                engine.core.waves.as_ref().map_or_else(
+                    || s.directory.generation(),
+                    |pool| pool.picture(id).map_or(0, |p| p.generation),
+                ),
+            )
+        })
         .collect()
 }
 

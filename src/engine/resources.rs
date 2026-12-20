@@ -311,6 +311,12 @@ impl Core {
         usage.pool_reserve = free;
         usage.pool_in_use = in_use;
         usage.pool_cap = cap;
+        // Only the directory path includes finished but unpublished runs
+        // by subtracting its live inventory. Wave files already moved into
+        // Runs at sealing and never enter that inventory.
+        if self.waves.is_some() {
+            return usage;
+        }
         usage.build_output += self
             .chunks
             .ledger()

@@ -58,6 +58,15 @@ impl Source {
             self.offset(page + 1) - self.offset(page),
         )
     }
+    pub(super) fn dictionary(&self) -> Option<&Arc<SharedDictionary>> {
+        self.pages.dictionary.as_ref()
+    }
+    pub(super) fn page_index(&self) -> (usize, usize) {
+        (self.pages.charge.bytes(), self.pages.ends.len())
+    }
+    pub(super) fn backing_charge(&self) -> usize {
+        self.backing.charge.bytes()
+    }
     pub(super) fn backing_bytes(&self) -> usize {
         self.backing.data.bytes().len()
     }
@@ -188,6 +197,7 @@ pub(crate) struct Flush<'d> {
     raw: Vec<u8>,
     compressed: Vec<u8>,
     offsets: [u8; SLOTS * 2],
+    compressed_raw: usize,
 }
 impl<'d> Flush<'d> {
     pub(crate) fn new(
@@ -205,6 +215,7 @@ impl<'d> Flush<'d> {
             raw: Vec::new(),
             compressed: Vec::new(),
             offsets: [0; SLOTS * 2],
+            compressed_raw: 0,
         }
     }
     fn seal(
@@ -222,6 +233,9 @@ impl<'d> Flush<'d> {
         }
         let raw = &self.raw;
         let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
+        if self.encoder.codec() == Codec::Zstd {
+            self.compressed_raw += raw.len();
+        }
         let hdr = frame::header(self.encoder.codec(), layout, raw.len(), &self.compressed);
         data.extend_from_slice(&hdr);
         data.extend_from_slice(&self.compressed);
@@ -229,7 +243,12 @@ impl<'d> Flush<'d> {
         self.raw.clear();
         Ok(())
     }
-    fn source(&self, pool: &ChunkPool, data: &[u8], ends: Vec<u32>) -> Source {
+    fn source(&mut self, pool: &ChunkPool, data: &[u8], ends: Vec<u32>) -> Source {
+        pool.compressed_many(
+            ends.len() as u64,
+            std::mem::take(&mut self.compressed_raw),
+            data.len(),
+        );
         let ledger = pool.ledger();
         Source {
             pages: Arc::new(Pages {

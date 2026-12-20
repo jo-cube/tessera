@@ -460,6 +460,8 @@ impl Pool {
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
+            #[cfg(feature = "diagnostics")]
+            let start = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| match task {
                 Task::Piece(piece) => {
                     #[cfg(test)]
@@ -486,6 +488,19 @@ impl Pool {
                     Ok(())
                 }
             }));
+            #[cfg(feature = "diagnostics")]
+            if let Task::Piece(piece) = task {
+                let elapsed = start.elapsed().as_nanos() as u64;
+                if piece.kind == Kind::Flush {
+                    core.resources
+                        .flush_busy_ns
+                        .fetch_add(elapsed, Ordering::Relaxed);
+                } else {
+                    core.resources
+                        .merge_thread_busy_ns
+                        .fetch_add(elapsed, Ordering::Relaxed);
+                }
+            }
             let error = match outcome {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => BackgroundError::Failed(e),
@@ -690,6 +705,8 @@ impl Pool {
                 packed(core, &captured, bottom, prefix)
             })
             .map_err(data_error)?;
+        #[cfg(any(test, feature = "diagnostics"))]
+        let (input_bytes, output_bytes) = output.work(&core.chunks);
         let mut s = self.state.lock().unwrap();
         let size = output.size;
         let replaced = output.replaced;
@@ -700,6 +717,17 @@ impl Pool {
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             dict_raced =
                 piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured_id;
+            #[cfg(any(test, feature = "diagnostics"))]
+            {
+                #[cfg(feature = "diagnostics")]
+                if let Some(job) = &replaced.1 {
+                    core.resources
+                        .merge_busy_ns
+                        .fetch_add(job.elapsed_ns(), Ordering::Relaxed);
+                }
+                s.status.input_bytes += input_bytes;
+                s.status.output_bytes += output_bytes;
+            }
             Some(replaced)
         } else {
             None

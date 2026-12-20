@@ -409,8 +409,18 @@ pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<F
     spaces
         .into_iter()
         .map(|(id, files)| {
+            #[cfg(feature = "diagnostics")]
+            let raw = files
+                .iter()
+                .map(|data| match data {
+                    catalog::Data::Waiting(k) => k.weight as usize,
+                    catalog::Data::Packed(r) => r.raw_block_bytes() as usize,
+                })
+                .sum();
             let batch = catalog::Batch::from_data(pool, files.into_iter());
             let (held, report) = batch.report(id);
+            #[cfg(feature = "diagnostics")]
+            pool.work(0, 0, raw, report.run_bytes);
             (held, (id, report, batch))
         })
         .unzip()

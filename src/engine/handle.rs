@@ -638,7 +638,7 @@ impl Engine {
                 let (_, stored, logical_bytes) = self.core.storage(*id, space);
                 KeyspaceStats {
                     name: name.to_string(),
-                    stored_bytes: stored + space.dictionary_storage(),
+                    stored_bytes: stored,
                     logical_bytes,
                 }
             })
@@ -892,7 +892,7 @@ impl Keyspace {
         let (_, stored, logical_bytes) = self.shared.core.storage(self.id, space);
         Ok(KeyspaceStats {
             name: self.name.to_string(),
-            stored_bytes: stored + space.dictionary_storage(),
+            stored_bytes: stored,
             logical_bytes,
         })
     }

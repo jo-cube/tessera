@@ -845,3 +845,45 @@ fn streaming_flush_drops_empty_space_tombstones_and_preserves_multi_space_rows()
     }
     e.close().unwrap();
 }
+
+#[test]
+#[cfg(feature = "diagnostics")]
+fn waiting_and_packed_files_account_for_their_storage_and_work() {
+    let e = engine(1);
+    let ks = e
+        .keyspace_with(
+            "groups",
+            crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Prefix(1)),
+        )
+        .unwrap();
+    for i in (0..64u8).rev() {
+        ks.put(&[i / 32, i], b"location").unwrap();
+    }
+    let flush = e.flush().unwrap();
+    let waiting = diagnostics::levels(&e);
+    assert_eq!(waiting[0].records, 64);
+    assert!(waiting[0].filters > 0 && waiting[0].prefix_filters > 0);
+    let mut r = e.reader();
+    assert!(r.get(&ks, &[1, 48]).unwrap().is_some());
+    assert!(r.counters().filter_probes > 0);
+    assert_eq!(r.counters().blocks_loaded, 1);
+    e.wait_for_compaction().unwrap();
+    let levels = diagnostics::levels(&e);
+    let bottom = levels.last().unwrap();
+    assert_eq!(bottom.records, 64);
+    assert!(bottom.blocks > 0 && bottom.prefix_filters > 0);
+    let stats = e.engine_stats();
+    assert_eq!(stats.build_output_bytes, 0);
+    assert_eq!(stats.filter_bytes, bottom.prefix_filters);
+    assert_eq!(stats.index_bytes, bottom.index);
+    assert_eq!(
+        diagnostics::streaming_shape(&e).stored_bytes,
+        stats.run_bytes
+    );
+    assert_eq!(diagnostics::run_levels(&e).1.len(), stats.runs);
+    let status = e.background_status().unwrap();
+    assert_eq!(status.input_bytes, flush.run_bytes as u64);
+    assert_eq!(status.output_bytes, stats.run_bytes as u64);
+    let work = diagnostics::work(&e);
+    assert!(work[0].raw_out > 0 && work[9].raw_in > 0 && work[9].raw_out > 0);
+}

@@ -259,7 +259,7 @@ fn emit_per_record(name: &str, variant: &str, levels: &[diagnostics::LevelMemory
         dicts += m.dictionaries;
         seg_table += m.segment_table;
         index += m.index;
-        filters += m.filters;
+        filters += m.filters + m.prefix_filters;
         footer += m.footer;
         phys += m.physical;
     }

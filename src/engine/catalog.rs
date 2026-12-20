@@ -333,13 +333,112 @@ impl Picture {
         })
     }
 
+    /// Waiting rows share level zero. Number packed rows from the bottom
+    /// so engines can align keyspaces with different stripe counts.
+    pub(super) fn files(&self) -> impl Iterator<Item = (Option<usize>, &Held)> {
+        let mut bottom = 0;
+        self.rows.iter().flat_map(move |row| {
+            let depth = (row.form != Form::Waiting && !row.files.is_empty()).then(|| {
+                bottom += 1;
+                bottom - 1
+            });
+            row.files.iter().map(move |file| (depth, &**file))
+        })
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.form != Form::Waiting && !r.files.is_empty())
+            .count()
+    }
+
+    pub(super) fn waiting_rows(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.form == Form::Waiting && !r.files.is_empty())
+            .count()
+    }
+
+    pub(super) fn dictionary_storage(&self, space: &super::KeyspaceState) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0;
+        let mut count = |d: &Arc<crate::run::SharedDictionary>| {
+            if seen.insert(d.id) {
+                bytes += d.bytes.len();
+            }
+        };
+        if let Some(active) = space.dictionaries.active() {
+            count(&active);
+        }
+        for (_, file) in self.files() {
+            match &file.data {
+                Data::Waiting(keys) => keys.dictionaries().for_each(&mut count),
+                Data::Packed(run) => run.dictionary().into_iter().for_each(&mut count),
+            }
+        }
+        bytes
+    }
+
+    pub(super) fn detail(&self, space: &super::KeyspaceState) -> super::KeyspaceDetail {
+        let mut seen = std::collections::HashSet::new();
+        let mut waiting = waiting::Memory::default();
+        let mut bounds = Vec::new();
+        let mut detail = super::KeyspaceDetail {
+            name: space.name.to_string(),
+            runs: 0,
+            run_bytes: self.dictionary_storage(space),
+            held_bytes: 0,
+            filter_bytes: 0,
+            index_bytes: 0,
+            chunk_bytes_held: 0,
+            block_bytes_live: 0,
+            max_overlap: 0,
+            level0_flushes: self.waiting_rows(),
+            level0_runs: 0,
+            levels: self.depth(),
+        };
+        for (_, file) in self.files() {
+            let (lo, hi) = file.bounds();
+            bounds.extend([(lo, false), (hi, true)]);
+            match &file.data {
+                Data::Waiting(keys) if seen.insert((true, Arc::as_ptr(keys) as usize)) => {
+                    detail.level0_runs += 1;
+                    keys.measure(&mut waiting);
+                }
+                Data::Packed(run) if seen.insert((false, run.storage_id())) => {
+                    detail.run_bytes += run.stored_len();
+                    detail.held_bytes += run.held_bytes();
+                    detail.index_bytes += run.index_bytes();
+                    detail.filter_bytes += run.filter_bytes() + run.prefix_filter_bytes();
+                    detail.chunk_bytes_held += run.chunk_capacity();
+                    detail.block_bytes_live += run.frame_bytes();
+                }
+                _ => (),
+            }
+        }
+        detail.runs = seen.len();
+        detail.run_bytes += waiting.index + waiting.encoded + waiting.frames;
+        detail.held_bytes += waiting.held;
+        detail.index_bytes += waiting.index;
+        detail.filter_bytes += waiting.filters + waiting.prefixes;
+        detail.chunk_bytes_held += waiting.frames;
+        detail.block_bytes_live += waiting.frames;
+        detail.max_overlap = super::overlap(bounds);
+        detail
+    }
+
     /// Count physical files once even while a piece has split their views.
     pub(super) fn storage(&self) -> (usize, usize, usize) {
+        Self::inventory(self.rows.iter().flat_map(|r| r.files.iter()))
+    }
+
+    fn inventory<'a>(entries: impl Iterator<Item = &'a File>) -> (usize, usize, usize) {
         let mut files = std::collections::HashSet::new();
         let mut values = std::collections::HashSet::new();
         let mut stored = 0;
         let mut logical = 0;
-        for file in self.rows.iter().flat_map(|r| r.files.iter()) {
+        for file in entries {
             match &file.data {
                 Data::Waiting(keys) if files.insert((true, Arc::as_ptr(keys) as usize)) => {
                     stored += keys.stored(&mut values);
@@ -643,6 +742,10 @@ impl Picture {
             // Being conservative also protects against an incorrect hint.
             bottom: bottom && at == 0 && piece.kind != Kind::Merge,
             cuts,
+            #[cfg(feature = "diagnostics")]
+            started: std::time::Instant::now(),
+            #[cfg(any(test, feature = "diagnostics"))]
+            stored: Self::inventory(inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
             size,
             _charge: pool.ledger().charge(Account::Directory, bytes),
         });
@@ -675,6 +778,10 @@ struct Job {
     ids: Box<[Id]>,
     bottom: bool,
     cuts: Vec<Vec<u8>>,
+    #[cfg(any(test, feature = "diagnostics"))]
+    stored: u64,
+    #[cfg(feature = "diagnostics")]
+    started: std::time::Instant,
     /// Raw bytes of all inputs.
     size: u64,
     _charge: Charge,
@@ -700,6 +807,13 @@ pub(super) struct Active {
     left: u32,
 }
 
+#[cfg(feature = "diagnostics")]
+impl Active {
+    pub(super) fn elapsed_ns(&self) -> u64 {
+        self.job.started.elapsed().as_nanos() as u64
+    }
+}
+
 pub(super) struct Work {
     job: Arc<Job>,
     index: usize,
@@ -721,6 +835,32 @@ pub(super) struct Output {
     edges: Vec<Edges>,
     pub(super) size: u64,
     pub(super) replaced: u64,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl Output {
+    /// Each input belongs to the job once, however many intervals read it.
+    pub(super) fn work(&self, _pool: &ChunkPool) -> (u64, u64) {
+        let stored = Picture::inventory(self.files.iter()).1;
+        #[cfg(feature = "diagnostics")]
+        {
+            let slot = crate::chunk::work_slot(Some(1), self.job.bottom);
+            let raw_in = if self.index == 0 { self.job.size } else { 0 };
+            let raw_out = self
+                .files
+                .iter()
+                .map(|file| match &file.data {
+                    Data::Packed(r) => r.raw_block_bytes() as usize,
+                    Data::Waiting(k) => k.weight as usize,
+                })
+                .sum();
+            _pool.work(slot, raw_in as usize, raw_out, stored);
+        }
+        (
+            if self.index == 0 { self.job.stored } else { 0 },
+            stored as u64,
+        )
+    }
 }
 
 pub(super) struct Catalog {

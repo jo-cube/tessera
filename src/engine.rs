@@ -2435,14 +2435,22 @@ impl Core {
             } else {
                 shared.run_bytes + dictionaries
             },
-            held_bytes: shared.held_bytes + usage.dictionaries.saturating_sub(dictionaries),
+            held_bytes: if self.waves.is_some() {
+                sum(|s| s.held_bytes)
+            } else {
+                shared.held_bytes
+            } + usage.dictionaries.saturating_sub(dictionaries),
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
             retained_bytes: usage.snapshots,
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
-            level0_flushes: shared.level0_flushes,
+            level0_flushes: if self.waves.is_some() {
+                most(|space| space.level0_flushes)
+            } else {
+                shared.level0_flushes
+            },
             level0_runs: sum(|space| space.level0_runs),
             levels: most(|space| space.levels),
             partitions: self.partitions.len(),
@@ -2465,12 +2473,15 @@ impl Core {
             .values()
             .map(|id| {
                 let space = &state.keyspaces[id];
+                if let Some(pic) = self.waves.as_ref().and_then(|p| p.picture(*id)) {
+                    return pic.detail(space);
+                }
                 let physical: Vec<_> = physical_runs(&space.runs).collect();
                 let (runs, bytes, _) = self.storage(*id, space);
                 KeyspaceDetail {
                     name: space.name.to_string(),
                     runs,
-                    run_bytes: bytes + space.dictionary_storage(),
+                    run_bytes: bytes,
                     held_bytes: space.held_bytes,
                     filter_bytes: (physical.iter())
                         .map(|run| run.run.filter_bytes() + run.run.prefix_filter_bytes())
@@ -2489,11 +2500,12 @@ impl Core {
 
     fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
         if let Some(pic) = self.waves.as_ref().and_then(|p| p.picture(id)) {
-            return pic.storage();
+            let (runs, bytes, logical) = pic.storage();
+            return (runs, bytes + pic.dictionary_storage(space), logical);
         }
         (
             space.runs.len(),
-            space.run_bytes,
+            space.run_bytes + space.dictionary_storage(),
             space.runs.backings.logical,
         )
     }
@@ -2646,13 +2658,17 @@ impl Core {
 
 /// The exact maximum overlap, computed only for statistics and test oracles.
 fn deepest_overlap<'a>(runs: impl IntoIterator<Item = &'a SharedRun>) -> usize {
-    let mut bounds: Vec<(&[u8], bool)> = runs
+    let bounds: Vec<(&[u8], bool)> = runs
         .into_iter()
         .flat_map(|run| {
             let range = run.run.key_range().expect(NOT_EMPTY);
             [(range.min, false), (range.max, true)]
         })
         .collect();
+    overlap(bounds)
+}
+
+fn overlap(mut bounds: Vec<(&[u8], bool)>) -> usize {
     // At one key, starts sort before ends, since ranges include both bounds.
     bounds.sort_unstable();
     let (mut depth, mut deepest) = (0usize, 0);

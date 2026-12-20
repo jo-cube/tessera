@@ -160,7 +160,45 @@ pub(crate) struct Keys {
     sources: Vec<Source>,
     charge: Charge,
 }
+/// Physical waiting allocations shared by key runs and their bounded views.
+#[derive(Default)]
+pub(crate) struct Memory {
+    pages: std::collections::HashSet<usize>,
+    backings: std::collections::HashSet<usize>,
+    pub(crate) held: usize,
+    pub(crate) index: usize,
+    pub(crate) filters: usize,
+    pub(crate) prefixes: usize,
+    pub(crate) frames: usize,
+    pub(crate) blocks: usize,
+    pub(crate) encoded: usize,
+}
+
 impl Keys {
+    pub(crate) fn dictionaries(&self) -> impl Iterator<Item = &Arc<SharedDictionary>> {
+        self.sources.iter().filter_map(Source::dictionary)
+    }
+
+    pub(crate) fn measure(&self, memory: &mut Memory) {
+        let index = self.heads.len() + self.last.len() + std::mem::size_of_val(&*self.index);
+        memory.index += index;
+        memory.encoded += self.data.len();
+        memory.filters += self.filter.as_ref().map_or(0, |f| f.bytes());
+        memory.prefixes += self.prefix.as_ref().map_or(0, |f| f.filter().bytes());
+        memory.held += self.charge.bytes() - self.data.len() - index;
+        for source in &self.sources {
+            let (pages, backing) = source.identity();
+            if memory.pages.insert(pages) {
+                let (bytes, blocks) = source.page_index();
+                memory.held += bytes;
+                memory.blocks += blocks;
+            }
+            if memory.backings.insert(backing) {
+                memory.held += source.backing_charge() - source.backing_bytes();
+                memory.frames += source.backing_bytes();
+            }
+        }
+    }
     pub(crate) fn stored(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         self.data.len()
             + self.heads.len()

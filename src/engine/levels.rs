@@ -413,7 +413,7 @@ impl Levels {
     }
 
     /// The runs of each level, level 0 first.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(super) fn runs(&self) -> Vec<Pages<SharedRun>> {
         std::iter::once(self.level0.runs().cloned().collect())
             .chain(self.deeper.iter().cloned())
