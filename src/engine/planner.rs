@@ -517,7 +517,9 @@ impl Space {
             .is_some_and(|fold| self.stripes.len() - fold.stripes.end > limits.stripes);
         if self.open.runs.len() >= limits.runs {
             Some(Stop::Runs)
-        } else if full {
+        } else if full || self.sealed.len() > limits.stripes {
+            // A late first gather can hold back many completed stripes.
+            // Those no longer reserve waiting bytes, but all appear at once.
             Some(Stop::Stripes)
         } else {
             None

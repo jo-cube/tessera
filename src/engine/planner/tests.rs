@@ -918,3 +918,29 @@ fn cheap_records_hit_a_separate_gather_limit() {
     p.drop_space(0);
     assert_eq!((p.waiting_records, p.waiting_cost), (0, 0));
 }
+
+#[test]
+fn a_delayed_gather_bounds_the_stripes_that_can_appear_together() {
+    let mut p = Planner::new(Limits {
+        wave: 1,
+        ..Limits::new(1600, 4)
+    });
+    p.add_space(0, &[1600]);
+    p.set_writers(0, Writers::Pressing);
+    flush(&mut p, 1600, false);
+    let slow = p.claim().unwrap();
+    assert_eq!(slow.kind, Kind::Gather);
+    for _ in 0..FOLD_WIDTH {
+        assert_eq!(p.flush_stop(), None);
+        flush(&mut p, 1600, false);
+        assert_eq!(work(&mut p)[&Kind::Gather], 1600);
+        assert_eq!(p.waiting_records, 1);
+        assert_eq!(stripes(&p), [1600]);
+    }
+    assert_eq!(p.flush_stop(), Some(Stop::Stripes));
+    assert!(p.finish(slow, 1600, 0));
+    assert_eq!(p.flush_stop(), None);
+    let total = (FOLD_WIDTH as u64 + 2) * 1600;
+    assert_eq!(work(&mut p)[&Kind::Fold], total);
+    assert_eq!(stripes(&p), [total]);
+}
