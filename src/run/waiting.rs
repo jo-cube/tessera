@@ -81,6 +81,11 @@ pub(crate) fn worked(add: impl FnOnce(&mut Work)) -> Work {
 }
 
 const DELETE: u32 = u32::MAX;
+// A four-byte value fits in the address itself. So does either half of
+// an eight-byte value if the other half is all zeroes.
+const WORD: u32 = DELETE - 1;
+const LOW: u32 = DELETE - 2;
+const HIGH: u32 = DELETE - 3;
 #[derive(Default, Clone, Copy)]
 struct Meta {
     #[cfg(test)]
@@ -110,11 +115,26 @@ impl Meta {
         self.addr as usize & (values::SLOTS - 1)
     }
     fn bytes(self) -> usize {
-        if self.len == DELETE {
-            0
-        } else {
-            self.len as usize
+        match self.len {
+            DELETE => 0,
+            WORD => 4,
+            LOW | HIGH => 8,
+            len => len as usize,
         }
+    }
+    fn has_page(self) -> bool {
+        self.len > 0 && self.len < HIGH
+    }
+    fn embed(&mut self, bytes: &[u8]) -> bool {
+        let (tag, word) = match bytes {
+            [a, b, c, d] => (WORD, [*a, *b, *c, *d]),
+            [a, b, c, d, 0, 0, 0, 0] => (LOW, [*a, *b, *c, *d]),
+            [0, 0, 0, 0, a, b, c, d] => (HIGH, [*a, *b, *c, *d]),
+            _ => return false,
+        };
+        self.len = tag;
+        self.addr = u32::from_le_bytes(word);
+        true
     }
 }
 
@@ -216,7 +236,7 @@ impl Output {
         key: &[u8],
         mut m: Meta,
     ) -> Result<(), BuildError> {
-        if m.bytes() > 0 {
+        if m.has_page() {
             let dst = &mut self.mapping[input][m.source()];
             let id = if let Some(id) = *dst {
                 id
@@ -603,7 +623,8 @@ impl<'a> Position<'a> {
     #[cfg(test)]
     pub(crate) fn page(&self) -> Option<(usize, usize)> {
         let m = self.1.meta;
-        (m.bytes() > 0).then(|| (self.0.sources[m.source()].id(), m.page()))
+        m.has_page()
+            .then(|| (self.0.sources[m.source()].id(), m.page()))
     }
 
     pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {

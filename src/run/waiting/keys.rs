@@ -8,6 +8,9 @@ use crate::run::filter::{KeyHashes, PrefixHashes};
 const INTERVAL: usize = 64;
 const TOMBSTONE: u16 = u16::MAX - 1;
 const WIDE: u16 = u16::MAX;
+const INLINE_WORD: u16 = TOMBSTONE - 1;
+const INLINE_LOW: u16 = TOMBSTONE - 2;
+const INLINE_HIGH: u16 = TOMBSTONE - 3;
 const INLINE_CAP: usize = 24;
 
 /// First eight key bytes in big-endian order, zero-padded when shorter.
@@ -243,12 +246,13 @@ impl Encoder {
         let buf = &mut self.data;
         #[cfg(test)]
         self.sequences.push(m.seq);
-        let len = if m.len == DELETE {
-            TOMBSTONE
-        } else if m.len >= u32::from(TOMBSTONE) {
-            WIDE
-        } else {
-            m.len as u16
+        let len = match m.len {
+            DELETE => TOMBSTONE,
+            WORD => INLINE_WORD,
+            LOW => INLINE_LOW,
+            HIGH => INLINE_HIGH,
+            n if n >= u32::from(INLINE_HIGH) => WIDE,
+            n => n as u16,
         };
         if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) && len != WIDE {
             let addr = m.addr.to_le_bytes();
@@ -420,9 +424,16 @@ impl<'a> Cursor<'a> {
             WIDE => {
                 let (wide, rest) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
                 bytes = rest;
-                u32::from_le_bytes(*wide)
+                let n = u32::from_le_bytes(*wide);
+                if n as usize > MAX_VALUE_LEN {
+                    return Err(invalid());
+                }
+                n
             }
             TOMBSTONE => DELETE,
+            INLINE_WORD => WORD,
+            INLINE_LOW => LOW,
+            INLINE_HIGH => HIGH,
             n => u32::from(n),
         };
         let m = Meta {
@@ -434,7 +445,7 @@ impl<'a> Cursor<'a> {
         if shared > self.key.len()
             || len > MAX_KEY_LEN - shared
             || m.bytes() > MAX_VALUE_LEN
-            || (m.bytes() > 0 && m.source() >= self.run.sources.len())
+            || (m.has_page() && m.source() >= self.run.sources.len())
         {
             return Err(invalid());
         }

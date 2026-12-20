@@ -341,7 +341,7 @@ impl<'d> Flush<'d> {
             };
             if let Value::Bytes(v) = value {
                 m.len = v.len() as u32;
-                if !v.is_empty() {
+                if !v.is_empty() && !m.embed(v) {
                     if slot == SLOTS
                         || slot > 0 && self.raw.len() + v.len() + (slot + 2) * 2 > TARGET
                     {
@@ -473,6 +473,7 @@ struct Cache {
 
 #[derive(Default)]
 pub(super) struct Decoder {
+    inline: [u8; 8],
     pub(super) decoder: Decompressor,
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) work: super::PageWork,
@@ -592,6 +593,12 @@ impl Decoder {
         }
         if m.len == 0 {
             return Ok(Value::Bytes(&[]));
+        }
+        if !m.has_page() {
+            self.inline = [0; 8];
+            let start = if m.len == HIGH { 4 } else { 0 };
+            self.inline[start..start + 4].copy_from_slice(&m.addr.to_le_bytes());
+            return Ok(Value::Bytes(&self.inline[..m.bytes()]));
         }
         let invalid = || damaged(m.addr as usize);
         let raw = self.page(runs, input, m)?;

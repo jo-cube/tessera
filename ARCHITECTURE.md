@@ -347,7 +347,10 @@ A flush produces a prefix-compressed key stream with a filter and checksummed
 restart groups. Neither the stream nor its value pages store sequences.
 Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
-Each nonempty value has a local source, frame and slot. A page fills up to
+Four-byte values and eight-byte values with either four-byte half all
+zero fit directly in the key stream's four-byte address field. A length
+tag selects the reconstruction. Other nonempty values have a local source,
+frame and slot. A page fills up to
 32 KiB or 64 values, with only the occupied slots in its offset directory.
 A singleton can exceed the byte limit and needs no directory. Empty values
 and deletions need no page. Each source retains its dictionary.

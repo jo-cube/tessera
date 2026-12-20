@@ -848,3 +848,42 @@ fn waiting_prefixes_include_deletions_and_survive_key_merges() {
         assert!(!file.excludes_prefix(&PrefixFilter::Prefix(1).probe(b"b/").unwrap()));
     }
 }
+
+#[test]
+fn compact_values_need_no_page_through_a_key_merge() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::Zstd, None);
+    let mut files = Vec::new();
+    let items: &[&[u8]] = &[
+        b"word",
+        b"abcd\0\0\0\0",
+        b"\0\0\0\0abcd",
+        &[0; 8],
+        b"12345678",
+        &[5; 65531],
+        &[2; 65532],
+        &[9; 65533],
+    ];
+    let keys: Vec<_> = (0..items.len()).map(usize::to_be_bytes).collect();
+    flush
+        .flush_streams(
+            &pool,
+            PrefixFilter::None,
+            keys.iter().zip(items).map(|(key, v)| Record {
+                key,
+                seq: 1,
+                value: Value::Bytes(v),
+            }),
+            &mut files,
+        )
+        .unwrap();
+    let merged = merge(&pool, &files, ALL, u64::MAX, PrefixFilter::None, |_| true).unwrap();
+    for file in files.iter().chain(&merged) {
+        let mut reader = Values::default();
+        for (i, key) in keys.iter().enumerate() {
+            let pos = Position::seek(file, key).unwrap().unwrap();
+            assert_eq!(reader.load(&pos).unwrap(), Value::Bytes(items[i]));
+            assert_eq!(reader.loads(), i.saturating_sub(3));
+        }
+    }
+}
