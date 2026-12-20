@@ -12,6 +12,11 @@ fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     })
     .unwrap();
     let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    (engine, ks, keys)
+}
+
+fn partition_keys(ks: &Keyspace) -> Vec<Vec<u8>> {
     let mut keys = BTreeMap::new();
     for i in 0..1000u32 {
         let key = i.to_le_bytes().to_vec();
@@ -21,7 +26,7 @@ fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
         }
     }
     assert_eq!(keys.len(), 4);
-    (engine, ks, keys.into_values().collect())
+    keys.into_values().collect()
 }
 
 fn batch(ks: &Keyspace, keys: &[Vec<u8>], value: u8) -> WriteBatch {
@@ -57,6 +62,56 @@ fn pause(
 
 fn expect(rx: &Receiver<Event>, event: Event) {
     assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), event);
+}
+
+#[test]
+fn a_lent_partition_miss_can_read_the_packed_value_before_a_group_update() {
+    let options = Options {
+        partitions: Some(4),
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    ks.put(&keys[1], b"packed").unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+
+    let update = batch(&ks, &keys, 2);
+    let (events, seen) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let go = Mutex::new(go);
+    let first = AtomicBool::new(true);
+    let notify = events.clone();
+    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| match event {
+        Event::Between if first.swap(false, Ordering::Relaxed) => {
+            notify.send(Some(event)).unwrap();
+            let _ = go.lock().unwrap().recv();
+        }
+        Event::ReadBlocked => notify.send(Some(event)).unwrap(),
+        _ => {}
+    }));
+    thread::scope(|s| {
+        let release = resume;
+        let writer = s.spawn(|| engine.write(&update).unwrap());
+        assert_eq!(seen.recv().unwrap(), Some(Event::Between));
+        let read = s.spawn(|| {
+            let old = ks.get(&keys[1]).unwrap();
+            events.send(None).unwrap();
+            old
+        });
+        assert_eq!(seen.recv().unwrap(), None);
+        assert_eq!(read.join().unwrap().as_deref(), Some(&b"packed"[..]));
+        let updated = s.spawn(|| ks.get(&keys[0]).unwrap());
+        assert_eq!(seen.recv().unwrap(), Some(Event::ReadBlocked));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(updated.join().unwrap(), Some(vec![2, 15]));
+    });
+    assert_eq!(ks.get(&keys[1]).unwrap(), Some(vec![2, 15]));
 }
 
 #[test]

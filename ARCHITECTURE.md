@@ -771,7 +771,10 @@ or sequence order disagree as `ErrorKind::Corruption`.
   unlocking. Waiting callers and helpers poll briefly off-lock before
   parking on a condition variable. Restoring a partition empties its
   job slot under the same mutex used by point lookups, so no lookup can
-  still access the old state after publication. A reader that must wait
+  still access the old state after publication. On the keys-first path a
+  miss under the job mutex also lets a point read continue to frozen
+  tables and the catalog. An update from the group itself requires the
+  reader to wait for publication. A reader that must wait
   for a partition lock signals the wide queue. If a wide group starts while the hint is
   set, callers starting a ticket wait skip polling. A contended reader
   acquiring its lock clears the hint even if others still wait. Helpers

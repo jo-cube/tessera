@@ -1545,9 +1545,11 @@ impl Core {
         };
         if !waves.is_some_and(|(pool, _)| pool.covers_tables(self)) {
             let in_memory = match self.read_partition_or(partition, || {
-                self.wide.try_get(partition, live, stored, &mut copy)
+                self.wide
+                    .try_get(partition, live, stored, &mut copy)
+                    .filter(|hit| hit.is_some() || waves.is_some())
             }) {
-                ControlFlow::Break(present) => Some(present),
+                ControlFlow::Break(hit) => hit,
                 ControlFlow::Continue(part) => {
                     if !live.load(Ordering::Acquire) {
                         return Err(UpdateError::KeyspaceDropped.into());

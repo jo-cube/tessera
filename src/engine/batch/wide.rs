@@ -262,13 +262,15 @@ impl Queue {
     // its job slot. Under that slot's mutex an older record is still the
     // pre-group value, even if a later job will overwrite it. Never return
     // a group record (including a delete) or wait here for a busy job.
+    // A miss is also conclusive for this active table. The writer holds
+    // every partition guard while jobs are lent, and deletes leave tombstones.
     pub(in crate::engine) fn try_get(
         &self,
         partition: usize,
         live: &AtomicBool,
         key: Key<'_>,
         copy: &mut impl FnMut(Version<'_>) -> bool,
-    ) -> Option<bool> {
+    ) -> Option<Option<bool>> {
         let (group, start) = {
             shared_writes::note(Scope::Global, 1);
             let state = self.state.try_lock().ok()?;
@@ -280,8 +282,11 @@ impl Queue {
         if !live.load(Ordering::Acquire) {
             return None;
         }
-        let version = slot.as_ref()?.active.get_in(key)?;
-        (version.seq < start).then(|| copy(version))
+        match slot.as_ref()?.active.get_in(key) {
+            Some(version) if version.seq < start => Some(Some(copy(version))),
+            Some(_) => None,
+            None => Some(None),
+        }
     }
 
     pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
