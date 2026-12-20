@@ -177,7 +177,6 @@ impl Keys {
 pub(super) struct Encoder {
     n: usize,
     pub(super) weight: u64,
-    key_bytes: u64,
     #[cfg(test)]
     sequences: Vec<u64>,
     prev: InlineKey,
@@ -192,7 +191,6 @@ impl Encoder {
         Self {
             n: 0,
             weight: 0,
-            key_bytes: 0,
             #[cfg(test)]
             sequences: Vec::new(),
             prev: InlineKey::default(),
@@ -289,7 +287,6 @@ impl Encoder {
             prefixes.add(key);
         }
         self.weight += (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
-        self.key_bytes += key.len() as u64;
         self.n += 1;
         Ok(())
     }
@@ -311,7 +308,6 @@ impl Encoder {
         Arc::new(Keys {
             n: self.n,
             weight: self.weight,
-            key_bytes: self.key_bytes,
             #[cfg(test)]
             sequences: self.sequences,
             #[cfg(test)]

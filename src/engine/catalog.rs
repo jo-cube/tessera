@@ -162,6 +162,7 @@ impl Batch {
     pub(super) fn report(&self, space: SpaceId) -> (super::planner::Flushed, super::FlushReport) {
         let mut size = 0;
         let mut waiting_cost = 0;
+        let mut records = 0;
         let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
         let mut seen = std::collections::HashSet::new();
@@ -171,6 +172,7 @@ impl Batch {
                 Data::Waiting(keys) => {
                     size += keys.weight;
                     waiting_cost += keys.waiting_cost();
+                    records += keys.n as u64;
                     report.run_bytes += keys.stored(&mut seen);
                 }
                 Data::Packed(run) => {
@@ -188,6 +190,7 @@ impl Batch {
                 size,
                 above,
                 waiting_cost,
+                records,
             },
             report,
         )

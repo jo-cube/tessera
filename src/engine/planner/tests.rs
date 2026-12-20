@@ -255,6 +255,7 @@ impl Model {
                 space,
                 size,
                 waiting_cost: size / 16,
+                records: 1,
                 above: table.above.contains(&space),
             })
             .collect();
@@ -375,7 +376,21 @@ impl Model {
         };
         let parts = planner.spaces.values();
         let parts = parts.flat_map(|space| space.sealed.iter().chain([&space.open]));
-        assert_eq!(planner.waiting, parts.map(left).sum::<u64>());
+        assert_eq!(planner.waiting, parts.clone().map(left).sum::<u64>());
+        assert_eq!(
+            planner.waiting_records,
+            parts.clone().map(|part| part.records).sum::<u64>()
+        );
+        assert_eq!(
+            planner.waiting_cost,
+            parts.map(|part| part.cost).sum::<u64>()
+        );
+        let open = planner.spaces.values().map(|space| &space.open);
+        assert_eq!(
+            planner.open_records,
+            open.clone().map(|part| part.records).sum::<u64>()
+        );
+        assert_eq!(planner.open_cost, open.map(|part| part.cost).sum::<u64>());
         assert_eq!(
             planner.packed,
             planner.spaces.values().map(Space::packed).sum::<u64>()
@@ -528,6 +543,16 @@ pub(super) fn flush(planner: &mut Planner, size: u64, above: bool) -> Published 
 }
 
 fn flush_cost(planner: &mut Planner, size: u64, above: bool, waiting_cost: u64) -> Published {
+    flush_records(planner, size, above, waiting_cost, 1)
+}
+
+fn flush_records(
+    planner: &mut Planner,
+    size: u64,
+    above: bool,
+    waiting_cost: u64,
+    records: u64,
+) -> Published {
     let table = planner.add_table(size);
     loop {
         let piece = planner.claim().expect("a table is waiting");
@@ -543,6 +568,7 @@ fn flush_cost(planner: &mut Planner, size: u64, above: bool, waiting_cost: u64) 
             space: 0,
             size,
             waiting_cost,
+            records,
             above,
         };
         if let Some(published) = planner.flushed(piece.job, vec![held]).pop() {
@@ -854,4 +880,41 @@ fn wide_folds_bound_active_stripes_even_without_a_pause() {
             }
         }
     }
+}
+
+#[test]
+fn cheap_records_hit_a_separate_gather_limit() {
+    let limits = Limits::new(1600, 2);
+    let records = limits.wave_records();
+    let mut p = Planner::new(limits);
+    p.add_space(0, &[1_000_000]);
+    p.set_writers(0, Writers::Pressing);
+    let mut pieces = Vec::new();
+    for wave in 1..=2 {
+        for _ in 0..20 {
+            flush_records(&mut p, 1600, false, 800, records / 20);
+        }
+        assert!(p.waiting_cost < p.reservation());
+        assert_eq!(p.open_records, 0);
+        assert_eq!(p.waiting_records, wave * records);
+        while let Some(piece) = p.claim() {
+            assert_eq!(piece.kind, Kind::Gather);
+            pieces.push(piece);
+        }
+    }
+    assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+    // A younger gather can finish first. Its reservation leaves once.
+    let second = pieces.last().unwrap().job;
+    for piece in pieces
+        .into_iter()
+        .rev()
+        .take_while(|piece| piece.job == second)
+    {
+        let size = p.jobs[&piece.job].share(1);
+        p.finish(piece, size, 0);
+    }
+    assert_eq!(p.waiting_records, records);
+    assert_eq!(p.flush_stop(), None);
+    p.drop_space(0);
+    assert_eq!((p.waiting_records, p.waiting_cost), (0, 0));
 }

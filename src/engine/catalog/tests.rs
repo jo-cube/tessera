@@ -212,6 +212,7 @@ impl Model {
             space: self.space,
             size,
             waiting_cost: size / 16,
+            records: 1,
             above: table.ordered,
         };
         for published in self.planner.flushed(p.job, vec![held]) {

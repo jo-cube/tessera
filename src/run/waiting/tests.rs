@@ -887,3 +887,29 @@ fn compact_values_need_no_page_through_a_key_merge() {
         }
     }
 }
+
+#[test]
+fn fresh_waiting_cost_matches_run_charges_even_without_value_pages() {
+    let pool = ChunkPool::new(0);
+    let keys: Vec<_> = (0..4096u64).map(u64::to_be_bytes).collect();
+    let reserve = |codec, value| {
+        let mut files = Vec::new();
+        let rows = keys.iter().map(|key| Record { key, seq: 1, value });
+        Flush::new(codec, None)
+            .flush_streams(&pool, PrefixFilter::Prefix(6), rows, &mut files)
+            .unwrap();
+        let cost: u64 = files.iter().map(|file| file.waiting_cost()).sum();
+        assert_eq!(cost, pool.ledger().held(Account::Runs) as u64);
+        cost
+    };
+    let n = keys.len() as u64;
+    let empty = reserve(Codec::None, Value::Bytes(&[]));
+    assert!((7 * n..16 * n).contains(&empty));
+    assert_eq!(reserve(Codec::None, Value::Tombstone), empty);
+    assert_eq!(reserve(Codec::None, Value::Bytes(b"word")), empty);
+    let value = Value::Bytes(&[7; 1024]);
+    let raw = reserve(Codec::None, value);
+    assert!(raw >= 1024 * n + empty);
+    let compressed = reserve(Codec::Zstd, value);
+    assert!(compressed > empty && compressed < raw);
+}

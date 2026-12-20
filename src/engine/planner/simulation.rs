@@ -300,6 +300,7 @@ impl World {
                         space,
                         size: size / u64::from(self.spaces),
                         waiting_cost: size / u64::from(self.spaces) / 16,
+                        records: size / u64::from(self.spaces) / RECORD,
                         above: self.keys == Keys::Ordered,
                     })
                     .collect();

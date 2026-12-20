@@ -365,12 +365,14 @@ A wave seals when its waiting reservation reaches an eighth of the raw
 bytes in stripes and waiting rows together, with a floor of one table
 budget. Cheap waiting pages therefore need fewer gathers. The ceilings
 are 1,024 cohorts, their raw-byte allowance, or a reservation equal to
-one sixteenth of that allowance. Each freshly flushed
-waiting file reserves the greater of 64 bytes per record and its raw key
-bytes plus encoded value pages. This bounds both the record count and the
-value bytes awaiting gather, including empty values and incompressible data.
+one sixteenth of that allowance. A fresh file reserves its charged
+key stream, restart index, filters, source descriptors, page indexes
+and encoded value backings. Empty values and deletions need only the
+key stream and its indexes. Each entry takes at least seven encoded
+bytes. An independent ceiling of one record per byte of the table
+budget limits the number of winners a gather may need to process.
 The reservation remains with a part until its gather completes or its
-keyspace is dropped. At twice the current reservation allowance, workers finish
+keyspace is dropped. At twice either the byte or record allowance, workers finish
 sealed work before claiming new flushes. An open wave alone cannot block
 flushes if dropping a keyspace shrinks the allowance. Already started cohorts can finish;
 merges, decoded-page workspace and snapshots have their own allocations.

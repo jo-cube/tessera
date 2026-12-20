@@ -140,6 +140,11 @@ impl Limits {
         2 * self.wave as u64 * self.table
     }
 
+    /// Up to one record per byte of table budget, independent of compression.
+    fn wave_records(&self) -> u64 {
+        self.table
+    }
+
     /// Reservation for keys, references and encoded value pages in one wave.
     fn wave_cost(&self) -> u64 {
         (self.most_waiting() / 32).max(1)
@@ -201,6 +206,8 @@ pub(super) struct Flushed {
     pub(super) size: u64,
     /// Reservation of fresh waiting files (zero for packed extensions).
     pub(super) waiting_cost: u64,
+    /// Records that a gather may need to visit.
+    pub(super) records: u64,
     /// Every key lies above all older keys of the keyspace, deleted ones
     /// included, so whole records were written and they extend a stripe.
     pub(super) above: bool,
@@ -391,6 +398,7 @@ struct Part {
     size: u64,
     /// Held until the whole gather ends, even if merges eliminate records.
     cost: u64,
+    records: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,6 +546,9 @@ pub(super) struct Planner {
     /// Waiting reservation in the open parts, and in all unfinished parts.
     open_cost: u64,
     waiting_cost: u64,
+    /// Bound gather work separately, even if the waiting files are tiny.
+    open_records: u64,
+    waiting_records: u64,
     /// Raw bytes in all published stripes.
     packed: u64,
     /// Bytes in key runs and their values, of all keyspaces.
@@ -574,6 +585,8 @@ impl Planner {
             wave_size: 0,
             open_cost: 0,
             waiting_cost: 0,
+            open_records: 0,
+            waiting_records: 0,
             packed: 0,
             waiting: 0,
             running: 0,
@@ -615,8 +628,11 @@ impl Planner {
         self.waiting -= gone.open.size;
         self.open_cost -= gone.open.cost;
         self.waiting_cost -= gone.open.cost;
+        self.open_records -= gone.open.records;
+        self.waiting_records -= gone.open.records;
         for part in &gone.sealed {
             self.waiting_cost -= part.cost;
+            self.waiting_records -= part.records;
             self.waiting -= match part.stage {
                 Stage::Collecting => part.size,
                 Stage::Gathering(job) => self.jobs[&job].left(),
@@ -914,7 +930,9 @@ impl Planner {
             Some(Stop::Runs)
         } else if self.many_stripes > 0 {
             Some(Stop::Stripes)
-        } else if sealed && self.waiting_cost >= 2 * self.reservation()
+        } else if sealed
+            && (self.waiting_cost >= 2 * self.reservation()
+                || self.waiting_records >= 2 * self.limits.wave_records())
             || self.waiting > 0 && self.waiting + tables > self.limits.most_waiting()
         {
             Some(Stop::Waiting)
@@ -977,6 +995,9 @@ impl Planner {
                 space.open.tables += 1;
                 space.open.size += held.size;
                 space.open.cost += held.waiting_cost;
+                space.open.records += held.records;
+                self.open_records += held.records;
+                self.waiting_records += held.records;
                 self.open_cost += held.waiting_cost;
                 self.waiting_cost += held.waiting_cost;
                 self.waiting += held.size;
@@ -989,6 +1010,7 @@ impl Planner {
         if self.wave_tables >= self.limits.wave
             || self.wave_size >= self.limits.most_waiting() / 2
             || self.open_cost >= self.reservation()
+            || self.open_records >= self.limits.wave_records()
         {
             for id in std::mem::take(&mut self.wave) {
                 self.seal(id);
@@ -1008,6 +1030,7 @@ impl Planner {
     fn seal(&mut self, id: SpaceId) {
         if let Some(space) = self.spaces.get_mut(&id) {
             self.open_cost -= space.open.cost;
+            self.open_records -= space.open.records;
             space.sealed.push_back(std::mem::take(&mut space.open));
         }
         self.wave.remove(&id);
@@ -1048,6 +1071,7 @@ impl Planner {
                 let mut parts = space.sealed.iter_mut();
                 if let Some(part) = parts.find(|part| part.stage == gathering) {
                     self.waiting_cost -= std::mem::take(&mut part.cost);
+                    self.waiting_records -= std::mem::take(&mut part.records);
                     part.stage = Stage::Gathered {
                         stripe: output,
                         replaced: job.replaced,
