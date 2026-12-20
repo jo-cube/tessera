@@ -397,7 +397,9 @@ Packed stripes store zero sequences. Their groups enter scans and folds
 newest first. New bottom files omit the whole-key Bloom filter, saving
 about ten bits per key. A miss inside their bounds can therefore require
 a block read. Waiting files and upper stripes keep whole-key filters.
-Prefix filters are independent of that choice.
+Prefix filters are independent of that choice. Point reads reserve one
+of their two decode buffers for the oldest row. A hit in a newer stripe
+can then leave the current bottom block available for the next key.
 
 A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.

@@ -72,7 +72,7 @@ impl Point {
         cache: Option<&crate::run::BlockCache>,
     ) -> Result<Option<Version<'a>>, CorruptRun> {
         let mut hash = None;
-        for row in picture.rows.iter().rev() {
+        for (rank, row) in picture.rows.iter().enumerate().rev() {
             #[cfg(test)]
             {
                 self.rows += 1;
@@ -114,7 +114,11 @@ impl Point {
                     if run.excludes(key, &mut hash) {
                         continue;
                     }
-                    if let Some((_seq, found)) = self.packed.get(run.view(), key, 0, cache)? {
+                    // A filtered stripe can interrupt a walk through the
+                    // bottom block on every other key. Keep that block in
+                    // the first slot while probing newer stripes.
+                    let slot = usize::from(rank != 0);
+                    if let Some((_seq, found)) = self.packed.get(run.view(), key, slot, cache)? {
                         return Ok(Some(Version {
                             #[cfg(test)]
                             seq: run.original(key),

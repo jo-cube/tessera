@@ -382,6 +382,28 @@ fn data(keys: impl Iterator<Item = u32>, seq: u64) -> Records {
 }
 
 #[test]
+fn alternating_stripes_keep_both_decoded_blocks() {
+    let pool = ChunkPool::new(0);
+    let mut c = Catalog::new(&pool, 1);
+    let bottom = packed(&pool, &data(0..64, 1));
+    c.flush(1, 1, Some(1), Batch::packed(&pool, vec![bottom]))
+        .unwrap();
+    let top = waiting(&pool, &data((1..64).step_by(2), 2));
+    c.flush(1, 2, None, Batch::waiting(&pool, vec![top]))
+        .unwrap();
+    let gather = piece(3, Kind::Gather, 1);
+    start(&mut c, &pool, gather, &[2], false);
+    finish(&mut c, &pool, gather);
+    let mut point = Point::default();
+    for i in 0..16u32 {
+        let key = (i % 2).to_be_bytes();
+        let version = point.get(&c.current, &key).unwrap().unwrap();
+        assert_eq!(version.seq, 1 + u64::from(i % 2));
+    }
+    assert_eq!(point.loads().0, 2);
+}
+
+#[test]
 fn stale_roots_and_missing_inputs_are_refused() {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
