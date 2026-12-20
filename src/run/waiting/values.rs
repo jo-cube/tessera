@@ -1,5 +1,5 @@
-//! Each source holds up to 256 frames. The low sixteen address bits
-//! select a frame and one of its 256 slots. Small flush slices start exact.
+//! Each source holds up to 1024 frames. The low sixteen address bits
+//! select a frame and one of its 64 slots. Small flush slices start exact.
 //! A key merge moves them into chunks once one of its files fills a chunk.
 //! No shared append cursor or partly filled chunk per range.
 use super::*;
@@ -11,7 +11,7 @@ use crate::run::{
 };
 use std::collections::HashMap;
 
-pub(super) const SLOT_BITS: usize = 8;
+pub(super) const SLOT_BITS: usize = 6;
 pub(super) const SLOTS: usize = 1 << SLOT_BITS;
 const TARGET: usize = 32 << 10;
 const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);

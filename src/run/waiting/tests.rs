@@ -429,7 +429,7 @@ fn parts_of_a_file_share_a_cached_page_beside_a_fast_neighbour() {
     }
     let z = Position::seek(&quiet, b"z").unwrap().unwrap();
     assert_eq!(decoder.load(&z).unwrap(), Value::Bytes(b"z"));
-    assert_eq!(decoder.loads(), 11);
+    assert_eq!(decoder.loads(), 41);
 }
 
 #[test]
@@ -703,7 +703,7 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     let pool = ChunkPool::new(0);
     for codec in [Codec::None, Codec::Zstd] {
         let mut flush = Flush::new(codec, None);
-        let lengths: Vec<_> = std::iter::repeat_n(8, 257)
+        let lengths: Vec<_> = std::iter::repeat_n(8, values::SLOTS + 1)
             .chain([
                 0, 1, 32759, 32760, 32761, 32764, 32765, 32768, 32769, 65534, 0,
             ])
@@ -735,7 +735,7 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
             .unwrap();
         let mut first = Position::seek(&stream, &keys[0]).unwrap().unwrap();
         let page = first.page().unwrap();
-        for _ in 0..255 {
+        for _ in 0..values::SLOTS - 1 {
             assert!(first.advance().unwrap());
             assert_eq!(first.page(), Some(page));
         }
