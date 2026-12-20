@@ -774,3 +774,58 @@ fn byte_plane_truncation_and_bit_flips_never_panic() {
         }
     }
 }
+
+#[test]
+fn reused_block_builder_handles_in_place_headroom_and_fallbacks() {
+    type Row = (Vec<u8>, u64, Option<Vec<u8>>);
+    let mut builder = BlockBuilder::new();
+    let cases: Vec<Vec<Row>> = vec![
+        // In-place headroom path with large values.
+        (0..12u32)
+            .map(|i| (format!("k{i:04}").into_bytes(), 0, Some(vec![i as u8; 256])))
+            .collect(),
+        // Tombstone-only block (no value bytes).
+        (0..8u32)
+            .map(|i| (format!("t{i:04}").into_bytes(), 1, None))
+            .collect(),
+        // Fallback when keys/metadata exceed the 2048-byte headroom.
+        (0..8u32)
+            .map(|i| {
+                let mut k = vec![b'a' + (i as u8); 400];
+                k[0] = b'a' + (i as u8);
+                (k, 0, Some(vec![i as u8; 128]))
+            })
+            .collect(),
+        // Byte-plane fallback after in-place sealing.
+        (0..8u32)
+            .map(|i| (format!("p{i:04}").into_bytes(), 0, Some(vec![i as u8; 16])))
+            .collect(),
+        // Back to in-place after trim_empty.
+        (0..6u32)
+            .map(|i| (format!("z{i:04}").into_bytes(), 0, Some(vec![i as u8; 300])))
+            .collect(),
+    ];
+    for (idx, rows) in cases.iter().enumerate() {
+        for (k, seq, v) in rows {
+            let val = v.as_deref().map_or(Value::Tombstone, Value::Bytes);
+            builder.add(k, *seq, val).unwrap();
+        }
+        builder.seal();
+        let view = BlockView::open(builder.sealed()).unwrap();
+        let mut cursor = BlockPosition::new();
+        for (k, seq, v) in rows {
+            let rec = cursor.next_record(view).unwrap().unwrap();
+            assert_eq!(rec.key, k.as_slice());
+            assert_eq!(rec.seq, *seq);
+            assert_eq!(
+                rec.value,
+                v.as_deref().map_or(Value::Tombstone, Value::Bytes)
+            );
+        }
+        assert!(cursor.next_record(view).unwrap().is_none());
+        builder.clear_sealed();
+        if idx == 3 {
+            builder.trim_empty(64);
+        }
+    }
+}

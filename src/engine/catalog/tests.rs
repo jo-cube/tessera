@@ -443,7 +443,12 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
             let spans = cuts.each_ref().map(|(lo, hi)| Span { lo, hi: Some(hi) });
             let found = spans.map(|span| {
                 let files = row.files.range(row.touched(span)).cloned();
-                build::edges(&files.collect::<Vec<_>>(), span).unwrap()
+                build::edges(
+                    &files.collect::<Vec<_>>(),
+                    span,
+                    &mut crate::run::ReadWorkspace::default(),
+                )
+                .unwrap()
             });
             for (span, edges) in spans.iter().zip(&found) {
                 row.clear(*span, edges);

@@ -583,7 +583,7 @@ pub(super) fn with_history(mut stream: Stream, history: bool) -> Stream {
 
 #[test]
 fn merge_orders_short_long_and_all_ff_prefix_keys() {
-    let pool = ChunkPool::new(8 * CHUNK_BYTES);
+    let pool = ChunkPool::new(0);
     let mut keys: Vec<Vec<u8>> = vec![
         vec![],
         vec![0x00],
@@ -640,8 +640,8 @@ fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
                     .to_be_bytes()
                     .to_vec();
                 let mut val = vec![0u8; 900];
-                for chunk in val.chunks_exact_mut(8) {
-                    chunk.copy_from_slice(&rng.next().to_le_bytes());
+                for chunk in val.as_chunks_mut::<8>().0 {
+                    *chunk = rng.next().to_le_bytes();
                 }
                 rows.push((key, val));
             }
