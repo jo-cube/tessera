@@ -716,7 +716,7 @@ fn quiet_active_tail_flushes_and_settles_after_silence() {
             background_threads: 2,
             background_compaction: Some(CompactionPolicy::default()),
             partition_key: if partitions.is_some() {
-                PartitionKey::Whole
+                PartitionKey::WholeKey
             } else {
                 PartitionKey::Prefix(0)
             },
