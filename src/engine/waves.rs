@@ -149,9 +149,6 @@ enum Task {
 }
 
 const SILENCE: Duration = Duration::from_secs(1);
-/// A table frozen within this interval of the previous one indicates an active
-/// write stream (even a single saturated writer of tiny or RMW records).
-const PRESS: Duration = Duration::from_millis(750);
 /// Idle or trickle period after which an active table above the quiet-tail
 /// threshold is frozen and flushed.
 const TAIL_PERIOD: Duration = Duration::from_secs(5);
@@ -224,6 +221,12 @@ impl Pool {
             .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
             .sum();
         debug_assert!(s.planner.stop().is_none());
+        // Backlog at handover measures whether this machine can keep up.
+        let writers = if s.planner.idle() {
+            Writers::Light
+        } else {
+            Writers::Pressing
+        };
         for &id in cohort.accepted.keys() {
             let Some(live) = shared.keyspaces.get(&id) else {
                 continue;
@@ -248,16 +251,7 @@ impl Pool {
                 s.deadlines.remove(&(last + SILENCE, id));
             }
             s.deadlines.insert((now + SILENCE, id));
-            let pressing =
-                last.is_some_and(|t| now.duration_since(t) < PRESS) || !s.tables.is_empty();
-            s.planner.set_writers(
-                id,
-                if pressing {
-                    Writers::Pressing
-                } else {
-                    Writers::Light
-                },
-            );
+            s.planner.set_writers(id, writers);
         }
         let job = s.planner.add_table(size);
         s.tables.insert(

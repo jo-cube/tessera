@@ -173,11 +173,12 @@ fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
     let e = engine(1);
     let ks = e.keyspace("g").unwrap();
     let mut map = Map::new();
-    // Keep enough overlapping input for more than one gather interval.
+    // These compressible values span multiple raw intervals while
+    // reserving less than a table, so the gather starts at settle.
     for n in 0..14u8 {
-        for i in 0..24u8 {
+        for i in 0..4u8 {
             let key = vec![0, i, n];
-            let value = vec![n; 200];
+            let value = vec![n; 1500];
             ks.put(&key, &value).unwrap();
             map.insert(key, value);
         }

@@ -39,9 +39,10 @@
 //! pause at them, tables fill up and writers wait, and the work that lifts the
 //! ceiling is then the first on offer.
 //!
-//! How much of a keyspace may wait, and whether it is tidied, depends on its
-//! [`Writers`]. Tidying folds a stripe together with everything newer once the
-//! newer ones amount to half of it. Stripe sizes thus at least halve against
+//! Reservations grow with the raw store. [`Writers`] determines how many
+//! workers can get ahead of the work due. Tidying folds a stripe together
+//! with everything newer once the newer ones amount to half of it.
+//! Stripe sizes thus at least halve against
 //! all that came later, which bounds their number by the logarithm of the
 //! store's size and spares a large old stripe from small new ones.
 //!
@@ -83,8 +84,10 @@ const MERGE_LEVELS: u8 = 2;
 /// several pages from each of its tables.
 const PIECE_TABLES: u64 = 4;
 
-/// Under light writing, this fraction of a keyspace's packed data may wait.
-const LIGHT_SHARE: u64 = 64;
+/// Two concurrent waves together aim to reserve at most a quarter of
+/// the raw store. Cheap waiting pages already below this ratio can grow
+/// to the absolute ceiling without adding another compression pass.
+const WAVE_SHARE: u64 = 8;
 
 /// Each flushed byte owes a byte and this fraction of one to other work.
 const SURCHARGE: u64 = 16;
@@ -120,9 +123,8 @@ impl Limits {
         Self {
             workers,
             table,
-            // Two keep writers going; the rest cover for a slow slice, which
-            // holds back the tables behind it.
-            tables: 4,
+            // One cohort flushes while the next covers its last slow slice.
+            tables: 2,
             // Every worker finds a slice while the oldest table is finished.
             slices: workers.max(16) as u64,
             wave: 1024,
@@ -155,7 +157,7 @@ pub(super) enum Writers {
     /// Writers could keep the workers busy: a full wave may wait, and folds
     /// are left for later. Always so while a writer of the keyspace waits.
     Pressing,
-    /// Writers leave most workers idle: a small share of the keyspace waits.
+    /// Workers finished the preceding work before the next table arrived.
     Light,
     /// Nothing was written for a while and the table's tail is flushed or on
     /// its way: nothing is left waiting.
@@ -455,17 +457,6 @@ impl Space {
         self.stripes.iter().map(|stripe| stripe.size).sum()
     }
 
-    /// Whether enough waits to gather it without a full wave.
-    fn worth_gathering(&self) -> bool {
-        match self.writers {
-            Writers::Pressing => false,
-            Writers::Light => {
-                self.open.tables >= MERGE_WIDTH && self.open.size >= self.packed() / LIGHT_SHARE
-            }
-            Writers::Still => self.open.tables > 0,
-        }
-    }
-
     /// Why a fold cannot wait for idle workers, if it cannot.
     fn needs_fold(&self, limits: &Limits) -> Option<Reason> {
         if self.stripes.len() > 1 && self.dead >= self.packed() / 2 {
@@ -565,6 +556,8 @@ pub(super) struct Planner {
     /// Waiting reservation in the open parts, and in all unfinished parts.
     open_cost: u64,
     waiting_cost: u64,
+    /// Raw bytes in all published stripes.
+    packed: u64,
     /// Bytes in key runs and their values, of all keyspaces.
     waiting: u64,
     /// Pieces with a worker.
@@ -599,6 +592,7 @@ impl Planner {
             wave_size: 0,
             open_cost: 0,
             waiting_cost: 0,
+            packed: 0,
             waiting: 0,
             running: 0,
             pressing: 0,
@@ -610,6 +604,7 @@ impl Planner {
     /// Adds a keyspace, with the sizes of the stripes it already has, oldest
     /// first. Returns the stripes' names.
     pub(super) fn add_space(&mut self, space: SpaceId, stripes: &[u64]) -> Vec<Id> {
+        self.packed += stripes.iter().sum::<u64>();
         let stripes: Vec<_> = stripes
             .iter()
             .map(|&size| Stripe {
@@ -635,6 +630,7 @@ impl Planner {
         let Some(gone) = self.spaces.remove(&space) else {
             return;
         };
+        self.packed -= gone.packed();
         self.waiting -= gone.open.size;
         self.open_cost -= gone.open.cost;
         self.waiting_cost -= gone.open.cost;
@@ -896,14 +892,26 @@ impl Planner {
         self.last_id
     }
 
+    /// Count the open wave too. Otherwise even pages costing very little
+    /// compared with the raw input would be gathered early on an empty store.
+    /// One table of headroom amortizes the first gather across small flushes.
+    fn reservation(&self) -> u64 {
+        ((self.packed + self.waiting) / WAVE_SHARE)
+            .max(self.limits.table)
+            .min(self.limits.wave_cost())
+    }
+
     /// The ceiling that keeps a table from being flushed.
     fn flush_stop(&self) -> Option<Stop> {
         let tables: u64 = self.tables.iter().map(|table| table.size).sum();
+        // Dropping a keyspace may shrink the budget below the open part.
+        // Wait for a gather only if some reservation is already sealed.
+        let sealed = self.waiting_cost > self.open_cost;
         if self.many_runs > 0 {
             Some(Stop::Runs)
         } else if self.many_stripes > 0 {
             Some(Stop::Stripes)
-        } else if self.waiting_cost >= 2 * self.limits.wave_cost()
+        } else if sealed && self.waiting_cost >= 2 * self.reservation()
             || self.waiting > 0 && self.waiting + tables > self.limits.most_waiting()
         {
             Some(Stop::Waiting)
@@ -943,6 +951,7 @@ impl Planner {
                 continue;
             }
             if held.above {
+                self.packed += held.size;
                 extended.push((id, space.extend(table.id, held.size)));
             } else {
                 space.open.runs.push(Run {
@@ -965,7 +974,7 @@ impl Planner {
         self.wave_size += table.size;
         if self.wave_tables >= self.limits.wave
             || self.wave_size >= self.limits.most_waiting() / 2
-            || self.open_cost >= self.limits.wave_cost()
+            || self.open_cost >= self.reservation()
         {
             for id in std::mem::take(&mut self.wave) {
                 self.seal(id);
@@ -1036,6 +1045,7 @@ impl Planner {
                 }) = space.sealed.front()
                 {
                     space.sealed.pop_front();
+                    self.packed += stripe.size;
                     space.dead += replaced;
                     space.stripes.extend((stripe.size > 0).then_some(stripe));
                 }
@@ -1045,6 +1055,7 @@ impl Planner {
                     return;
                 };
                 let left = (output.size > 0).then_some(output);
+                self.packed = self.packed - job.size + job.output;
                 space.stripes.splice(fold.stripes, left);
                 space.dead = match space.stripes.len() {
                     // Estimates of what was dead end with a fold of everything.
@@ -1060,7 +1071,7 @@ impl Planner {
         let Some(space) = self.spaces.get(&id) else {
             return;
         };
-        if space.worth_gathering() {
+        if space.writers == Writers::Still && space.open.tables > 0 {
             self.seal(id);
         }
         self.open_merges(id);

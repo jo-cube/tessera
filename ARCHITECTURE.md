@@ -328,7 +328,7 @@ from sorted records with bounded raw buffering.
 ### Waiting runs
 
 The internal keys-first engine uses a single worker pool for flushes, key
-merges, gathers and folds. The planner allows four frozen cohorts. The first
+merges, gathers and folds. The planner allows two frozen cohorts. The first
 worker chooses cuts outside the scheduler lock and records the highest key
 per keyspace in cohort order, including deletions. A range wholly above that
 watermark extends packed data directly, omitting deletions that cannot
@@ -365,14 +365,18 @@ of encoding tables for them, falling back to the ordinary level 3 tables
 if preparation fails. Both encodings share the same decoding tables.
 Merges and gathers read a span of keys out of whole files.
 
-A wave seals after 1,024 cohorts, their raw-byte allowance, or a waiting
-reservation equal to one sixteenth of that allowance. Each freshly flushed
+A wave seals when its waiting reservation reaches an eighth of the raw
+bytes in stripes and waiting rows together, with a floor of one table
+budget. Cheap waiting pages therefore need fewer gathers. The ceilings
+are 1,024 cohorts, their raw-byte allowance, or a reservation equal to
+one sixteenth of that allowance. Each freshly flushed
 waiting file reserves the greater of 64 bytes per record and its raw key
 bytes plus encoded value pages. This bounds both the record count and the
 value bytes awaiting gather, including empty values and incompressible data.
 The reservation remains with a part until its gather completes or its
-keyspace is dropped. At twice the reservation allowance, workers finish
-waiting work before claiming new flushes. Already started cohorts can finish;
+keyspace is dropped. At twice the current reservation allowance, workers finish
+sealed work before claiming new flushes. An open wave alone cannot block
+flushes if dropping a keyspace shrinks the allowance. Already started cohorts can finish;
 merges, decoded-page workspace and snapshots have their own allocations.
 
 A key run is written in about 16 files or more, unless they would be very small.
@@ -417,8 +421,8 @@ a map with a lock of its own, held for a few pointers, so they never wait for
 the scheduler.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
-A keyspace counts as busy when its cohorts arrive less than 750 ms apart
-or a cohort is already queued. Otherwise it writes lightly. A second without
+Writers press when the previous work is still outstanding at handover.
+Otherwise workers are free to work ahead. A second without
 a new cohort marks it still. An explicit settle also marks it still. With
 no sealed wave left, a still keyspace can fold several stripes totalling
 at most four table budgets into one. It can also refresh a stripe if the

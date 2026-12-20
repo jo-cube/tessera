@@ -376,6 +376,10 @@ impl Model {
         let parts = planner.spaces.values();
         let parts = parts.flat_map(|space| space.sealed.iter().chain([&space.open]));
         assert_eq!(planner.waiting, parts.map(left).sum::<u64>());
+        assert_eq!(
+            planner.packed,
+            planner.spaces.values().map(Space::packed).sum::<u64>()
+        );
         assert!(planner.waiting <= limits.most_waiting());
         assert_eq!(planner.running, self.running.len());
         for (id, job) in &planner.jobs {
@@ -556,29 +560,41 @@ fn stripes(planner: &Planner) -> Vec<u64> {
 }
 
 #[test]
-fn how_much_waits_depends_on_how_hard_writers_press() {
-    for (writers, tables, gathered) in [
-        (Writers::Pressing, 1023, false),
-        (Writers::Pressing, 1024, true),
-        // A 64th of what is packed.
-        (Writers::Light, 15, false),
-        (Writers::Light, 16, true),
-        (Writers::Still, 1, true),
-    ] {
-        let mut planner = Planner::new(Limits::new(1600, 4));
-        planner.add_space(0, &[1024 * 1600]);
-        planner.set_writers(0, writers);
-        for _ in 0..tables {
-            flush(&mut planner, 1600, false);
+fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
+    let table = 1600;
+    for writers in [Writers::Pressing, Writers::Light] {
+        for (base, cost, tables) in [
+            (0, table, 1),
+            (70, table, 10),
+            (0, table / 16, 1024),
+            (1024, table, 64),
+        ] {
+            let mut p = Planner::new(Limits::new(table, 4));
+            p.add_space(0, &[base * table]);
+            p.set_writers(0, writers);
+            for i in 1..=tables {
+                flush_cost(&mut p, table, false, cost);
+                assert_eq!(p.open_cost == 0, i == tables, "{writers:?}, {base}, {i}");
+            }
+            assert!(work(&mut p).contains_key(&Kind::Gather));
+            assert_eq!(p.waiting, 0);
         }
-        let written = work(&mut planner);
-        assert_eq!(
-            written.contains_key(&Kind::Gather),
-            gathered,
-            "{writers:?} after {tables} tables"
-        );
-        assert_eq!(planner.waiting == 0, gathered);
     }
+}
+
+#[test]
+fn shrinking_the_store_never_blocks_a_wave_without_a_gather() {
+    let mut p = Planner::new(Limits::new(1600, 2));
+    p.add_space(0, &[]);
+    p.add_space(1, &[1_000_000]);
+    p.set_writers(0, Writers::Pressing);
+    flush_cost(&mut p, 1600, false, 6400);
+    // The only waiting run must survive dropping the other keyspace.
+    p.drop_space(1);
+    assert!(p.open_cost >= 2 * p.reservation());
+    assert_eq!(p.flush_stop(), None);
+    p.set_writers(0, Writers::Still);
+    assert!(work(&mut p).contains_key(&Kind::Gather));
 }
 
 #[test]
@@ -707,7 +723,7 @@ fn an_assembled_table_waits_for_older_assembly_even_after_all_slices_finish() {
 #[test]
 fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
     let limits = low_limits(64);
-    let budget = limits.wave_cost();
+    let budget = limits.table;
     let mut planner = Planner::new(limits);
     planner.add_space(0, &[]);
     planner.set_writers(0, Writers::Pressing);
