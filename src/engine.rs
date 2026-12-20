@@ -1847,10 +1847,10 @@ impl Core {
     fn crossed_quiet_tail(&self, before: usize, after: usize) {
         let min = self.quiet_tail_min();
         if before < min && after >= min && !self.cohorts.has_frozen() {
-            if let Some(signal) = &self.background {
-                signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
-            } else if let Some(pool) = &self.waves {
+            if let Some(pool) = &self.waves {
                 pool.arm_tail(self.current_seq(), after);
+            } else if let Some(signal) = &self.background {
+                signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
             }
         }
     }

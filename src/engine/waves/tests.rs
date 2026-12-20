@@ -713,6 +713,7 @@ fn quiet_active_tail_flushes_and_settles_after_silence() {
     let options = Options {
         memtable_size: 32 << 10,
         background_threads: 2,
+        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     };
     let mut core = Core::new(&options);
@@ -741,6 +742,7 @@ fn low_rate_trickle_flushes_at_tail_floor_without_silence() {
     let options = Options {
         memtable_size: 64 << 10,
         background_threads: 2,
+        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     };
     let mut core = Core::new(&options);
