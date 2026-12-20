@@ -26,7 +26,7 @@ pub(crate) fn gather(
         &mut values,
         &mut charge,
         keep_delete,
-        |_| (),
+        |_, _| (),
     )
 }
 
@@ -39,17 +39,18 @@ pub(crate) fn build(
     values: &mut Values,
     charge: &mut Option<Charge>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
-    mut sample: impl FnMut(&[u8]),
+    mut sample: impl FnMut(&[u8], bool),
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut heads = Heads::new(inputs, span)?;
     out.batch_accounting();
     let decoder = &mut values.0;
     decoder.prepare_gather(pool, inputs, charge);
     while let Some((key, input, m)) = heads.next()? {
-        if m.len == DELETE && !keep_delete(key) {
+        let delete = m.len == DELETE;
+        if delete && !keep_delete(key) {
             continue;
         }
-        sample(key);
+        sample(key, delete);
         let value = decoder.value(inputs, input, m)?;
         out.add_catalog(key, m.sequence(), value)?;
     }

@@ -666,3 +666,44 @@ fn dictionary_retrains_on_drift_in_waves() {
     );
     e.close().unwrap();
 }
+
+#[test]
+fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
+    let options = Options {
+        memtable_size: 4 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("tombstones").unwrap();
+    // Create a small bottom stripe first.
+    for i in 0..32u32 {
+        ks.put(&i.to_be_bytes(), &[b'a'; 64]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    // Write and delete many keys overlapping the bottom stripe's range so the
+    // second wave keeps tombstones before folding to the bottom.
+    for i in 0..2048u32 {
+        let k = [0u8, 0, (i >> 8) as u8, i as u8];
+        if i >= 32 {
+            ks.delete(&k).unwrap();
+        }
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pic = e.core.waves.as_ref().unwrap().picture(ks.id()).unwrap();
+    assert_eq!(pic.filtered_files(), vec![(true, 0)]);
+    let mut reader = e.reader();
+    let mut count = 0;
+    let mut scan = reader.prefix(&ks, b"");
+    while scan.next().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 32);
+    drop(scan);
+    drop(reader);
+    e.close().unwrap();
+}

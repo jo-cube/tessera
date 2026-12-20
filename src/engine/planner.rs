@@ -505,13 +505,19 @@ impl Space {
                     return Some((start..count, Reason::Tidy));
                 }
             }
-            // Refresh a bounded amount of stale-dictionary data when idle,
-            // without rewriting an entire large store just for a dictionary change.
             if self.writers == Writers::Still {
-                let stale_cap = 4 * limits.table;
+                // At rest, fold a small store into one stripe so short scans do
+                // not pay an extra block decode forever, while sparing large
+                // stores from rewriting everything for a small tail.
+                let tidy_cap = 4 * limits.table;
+                if count >= 2 && self.packed() <= tidy_cap {
+                    return Some((0..count, Reason::Tidy));
+                }
+                // Refresh a bounded amount of stale-dictionary data when idle,
+                // without rewriting an entire large store just for a dictionary change.
                 if let Some(at) = stripes
                     .iter()
-                    .position(|s| s.stale > 0 && s.stale <= stale_cap)
+                    .position(|s| s.stale > 0 && s.stale <= tidy_cap)
                 {
                     return Some((at..at + 1, Reason::Tidy));
                 }

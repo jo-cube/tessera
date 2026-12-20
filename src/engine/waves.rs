@@ -107,6 +107,9 @@ enum Task {
 }
 
 const SILENCE: Duration = Duration::from_secs(1);
+/// A table frozen within this interval of the previous one indicates an active
+/// write stream (even a single saturated writer of tiny or RMW records).
+const PRESS: Duration = Duration::from_millis(750);
 
 impl State {
     fn quiet(&mut self, now: Option<Instant>) {
@@ -170,8 +173,8 @@ impl Pool {
                 s.deadlines.remove(&(last + SILENCE, id));
             }
             s.deadlines.insert((now + SILENCE, id));
-            let pressing = last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250))
-                || !s.tables.is_empty();
+            let pressing =
+                last.is_some_and(|t| now.duration_since(t) < PRESS) || !s.tables.is_empty();
             s.planner.set_writers(
                 id,
                 if pressing {

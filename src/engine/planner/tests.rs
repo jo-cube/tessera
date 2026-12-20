@@ -759,3 +759,23 @@ fn stale_dictionary_stripe_refreshes_only_when_idle_and_bounded() {
     assert!(planner.finish(piece, 2 * table, 0));
     assert_eq!(planner.spaces[&0].stripes[1].stale, 0);
 }
+
+#[test]
+fn small_store_at_rest_folds_to_one_stripe_while_large_store_spares_old_stripe() {
+    let table = 1000;
+    let mut planner = Planner::new(Limits::new(table, 2));
+    // Small store (3 * table <= 4 * table) with newer < older / 2: spared
+    // while Light, folded to one stripe once Still.
+    planner.add_space(0, &[2500, 500]);
+    planner.set_writers(0, Writers::Light);
+    assert!(planner.claim().is_none());
+    planner.set_writers(0, Writers::Still);
+    work(&mut planner);
+    assert_eq!(stripes(&planner), [3000]);
+
+    // Large store (10 * table > 4 * table) with newer < older / 2 stays as two
+    // stripes even when Still so a large store is not rewritten for a small tail.
+    planner.add_space(1, &[9000, 1000]);
+    planner.set_writers(1, Writers::Still);
+    assert!(planner.claim().is_none());
+}

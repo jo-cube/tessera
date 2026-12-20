@@ -97,32 +97,34 @@ impl Work {
                         .collect());
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
-                // Sample older stripes to estimate dead bytes. Upper stripes
-                // answer from their filters; a filterless bottom stripe does a
-                // point probe once per sample interval.
-                let sample = |key: &[u8]| {
-                    if !self.older.is_empty() && rows.is_multiple_of(1024) {
+                // Sample older stripes to estimate dead bytes. Kept tombstones
+                // in a non-bottom stripe are always dead weight; upper stripes
+                // answer from their filters and a filterless bottom stripe does
+                // a point probe once per sample interval.
+                let sample = |key: &[u8], delete: bool| {
+                    if !self.job.bottom && rows.is_multiple_of(1024) {
                         sampled += 1;
                         let mut hash = None;
-                        let hit = self.older.iter().rev().any(|files| {
-                            let i = files.partition_point(|f| f.max_key() < key);
-                            files.get(i).is_some_and(|f| {
-                                if f.bounds().0 > key {
-                                    return false;
-                                }
-                                let run = f.run();
-                                if run.filter().is_some() {
-                                    !run.excludes(key, &mut hash)
-                                } else {
-                                    scratch
-                                        .sample
-                                        .get(run.view(), key, 0, None)
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                                }
-                            })
-                        });
+                        let hit = delete
+                            || self.older.iter().rev().any(|files| {
+                                let i = files.partition_point(|f| f.max_key() < key);
+                                files.get(i).is_some_and(|f| {
+                                    if f.bounds().0 > key {
+                                        return false;
+                                    }
+                                    let run = f.run();
+                                    if run.filter().is_some() {
+                                        !run.excludes(key, &mut hash)
+                                    } else {
+                                        scratch
+                                            .sample
+                                            .get(run.view(), key, 0, None)
+                                            .ok()
+                                            .flatten()
+                                            .is_some()
+                                    }
+                                })
+                            });
                         hits += u64::from(hit);
                     }
                     rows += 1;

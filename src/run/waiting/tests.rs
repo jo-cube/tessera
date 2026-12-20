@@ -678,7 +678,7 @@ fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
             &mut values,
             &mut charge,
             |_| true,
-            |_| (),
+            |_, _| (),
         )
         .unwrap();
         assert!(charge.is_some());
