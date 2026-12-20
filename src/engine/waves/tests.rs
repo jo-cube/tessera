@@ -859,6 +859,17 @@ fn waiting_and_packed_files_account_for_their_storage_and_work() {
     for i in (0..64u8).rev() {
         ks.put(&[i / 32, i], b"location").unwrap();
     }
+    // A delayed observer must still see the waiting file even when
+    // the idle deadline would already allow its gather to complete.
+    let (resume, paused) = std::sync::mpsc::channel::<()>();
+    let paused = Mutex::new(paused);
+    let pool = e.core.waves.as_ref().unwrap();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        if piece.kind == Kind::Gather {
+            let _ = paused.lock().unwrap().recv();
+        }
+        Ok(())
+    }));
     let flush = e.flush().unwrap();
     let waiting = diagnostics::levels(&e);
     assert_eq!(waiting[0].records, 64);
@@ -867,6 +878,8 @@ fn waiting_and_packed_files_account_for_their_storage_and_work() {
     assert!(r.get(&ks, &[1, 48]).unwrap().is_some());
     assert!(r.counters().filter_probes > 0);
     assert_eq!(r.counters().blocks_loaded, 1);
+    *pool.before.lock().unwrap() = None;
+    drop(resume);
     e.wait_for_compaction().unwrap();
     let levels = diagnostics::levels(&e);
     let bottom = levels.last().unwrap();

@@ -140,6 +140,7 @@ fn keyspaces_hold_the_same_keys_apart() {
         .unwrap()
         .is_some()
     {}
+    engine.wait_for_compaction().unwrap();
     check(&mut engine.reader());
 
     let stats = engine.stats();
@@ -918,6 +919,17 @@ fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
             .names
             .iter()
             .map(|(name, id)| {
+                if quiescent && let Some(pool) = &engine.core.waves {
+                    let decoded = pool.picture(*id).map_or(0, |picture| {
+                        assert_eq!(picture.waiting_rows(), 0);
+                        picture
+                            .packed_runs()
+                            .iter()
+                            .map(|run| run.decoded_payload_bytes())
+                            .sum()
+                    });
+                    return (name.to_string(), decoded);
+                }
                 let space = &state.keyspaces[id];
                 let mut seen = std::collections::HashSet::new();
                 let decoded: usize = space

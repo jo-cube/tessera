@@ -38,7 +38,13 @@ fn load(engine: &Engine, ks: &Keyspace, count: u32) {
     for i in 0..count {
         batch.put(ks, &i.to_be_bytes(), &value(i));
     }
-    engine.ingest_sorted(&batch).unwrap();
+    if engine.core.waves.is_some() {
+        engine.write_each(&batch).unwrap();
+        engine.flush().unwrap();
+        engine.wait_for_compaction().unwrap();
+    } else {
+        engine.ingest_sorted(&batch).unwrap();
+    }
 }
 
 /// Reads every key with two readers in turn, so that each block's second

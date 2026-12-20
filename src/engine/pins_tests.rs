@@ -23,6 +23,8 @@ fn key(i: usize) -> Vec<u8> {
 impl World {
     fn new(seed: u64) -> Arc<Self> {
         let options = Options {
+            record_cache_size: 1 << 20,
+            block_cache_size: 1 << 20,
             partitions: Some(4),
             background_threads: 2,
             ..Options::default()
@@ -30,7 +32,12 @@ impl World {
         let mut core = Core::new(&options);
         core.enable_waves();
         let engine = Engine::start(core, &options, None, None).unwrap();
-        let ks = engine.ks();
+        let ks = engine
+            .keyspace_with(
+                "items",
+                crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Prefix(4)),
+            )
+            .unwrap();
         let states = Mutex::new((Rng(seed + 1), vec![State::new()]));
         Arc::new(Self { engine, ks, states })
     }
@@ -118,7 +125,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
         for _ in 0..120 {
             world.act();
             let since = world.count() - 1;
-            match world.below(5) {
+            match world.below(6) {
                 0 => {
                     let key = key(world.below(40));
                     let found = reader.get(ks, &key).unwrap().map(<[u8]>::to_vec);
@@ -151,6 +158,22 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
                         keys.iter().map(|k| state.get(k).cloned()).collect()
                     });
                 }
+                4 => {
+                    let start = key(world.below(50));
+                    let prefix = &start[..4];
+                    let mut scan = reader.prefix(ks, prefix);
+                    let mut found = Vec::new();
+                    while let Some((k, v)) = scan.next().unwrap() {
+                        found.push((k.to_vec(), v.to_vec()));
+                    }
+                    world.check(since, &found, |state| {
+                        state
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(prefix))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    });
+                }
                 _ => {
                     let snapshot = engine.snapshot();
                     let found = all(&mut snapshot.reader(), ks);
@@ -158,7 +181,13 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
                     held.push((snapshot, found));
                     if held.len() > 4 {
                         let (snapshot, then) = held.remove(world.below(4));
-                        assert_eq!(all(&mut snapshot.reader(), ks), then);
+                        let mut reader = snapshot.reader();
+                        assert_eq!(all(&mut reader, ks), then);
+                        let keys = [key(7), key(1), key(7), key(43)];
+                        let found = reader.multi_get(ks, &keys).unwrap();
+                        for (k, v) in keys.iter().zip(found.iter()) {
+                            assert_eq!(*v, then.get(k).map(Vec::as_slice));
+                        }
                     }
                 }
             }
@@ -225,7 +254,12 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
     let mut core = Core::new(&options);
     core.enable_waves();
     let engine = Engine::start(core, &options, None, None).unwrap();
-    let ks = engine.ks();
+    let ks = engine
+        .keyspace_with(
+            "groups",
+            crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Prefix(2)),
+        )
+        .unwrap();
     let member = |writer: u64, i: usize| format!("{writer}/{i:02}").into_bytes();
     let acknowledged: [AtomicU64; WRITERS as usize] = Default::default();
     // The batch each writer's keys are of, checked to be one and the same,
@@ -283,6 +317,17 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
                     let values = reader.multi_get(ks, &keys).unwrap();
                     assert!(values.iter().all(|v| *v == values[0]));
                     drop(values);
+                    if rng.below(4) == 0 {
+                        let mut scan = reader.prefix(ks, &keys[0][..2]);
+                        let mut group = None;
+                        for expected in &keys {
+                            let (k, v) = scan.next().unwrap().unwrap();
+                            assert_eq!(k, expected);
+                            let n = u64::from_be_bytes(v[..8].try_into().unwrap());
+                            assert_eq!(*group.get_or_insert(n), n);
+                            assert!(n >= point);
+                        }
+                    }
                     let now = if rng.below(4) == 0 {
                         assert_eq!(groups(&mut held.reader()), then);
                         held = engine.snapshot();

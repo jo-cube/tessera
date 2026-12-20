@@ -112,6 +112,13 @@ fn warm_lookups_allocate_nothing_and_decode_at_most_one_block() {
                     for i in 0..128 {
                         let k = key(i * 137);
                         assert!(reader.get(&ks, &k).unwrap().is_some());
+                        let keys = [k, key(RECORDS), key(i), k];
+                        let values = reader.multi_get(&ks, &keys).unwrap();
+                        assert_eq!(values[0], values[3]);
+                        assert!(values[1].is_none());
+                        assert!(values[2].is_some());
+                        drop(values);
+                        assert_eq!(reader.prefix(&ks, &k).next().unwrap().unwrap().0, k);
                         let mut scan = reader.range(&ks, &k[..]..);
                         assert_eq!(scan.next().unwrap().unwrap().0, k);
                     }
