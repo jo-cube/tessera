@@ -91,12 +91,14 @@ modules and `tests/`, is left out, so removing a test lowers a number only if
 a library line loses its last test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
-written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which
-gives it an isolated build cache) and wrap long runs with `caffeinate -i` so
-host idle sleep cannot pause the VM under the step timeout. Check
-`docker --context colima ps -q --filter label=tessera.validate` before starting
-so two containers do not contend for the VM's RAM, and stop Colima when done
-if nothing else is using it.
+written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD`. Each
+git checkout or worktree keeps its own build cache between runs; `check`
+empties it first, and the first run after the checkout is deleted removes it.
+Any other copy gets a cache for that run only. Wrap long runs with
+`caffeinate -i` so host idle sleep cannot pause the VM under the step timeout.
+Check `docker --context colima ps -q --filter label=tessera.validate` before
+starting so two containers do not contend for the VM's RAM, and stop Colima
+when done if nothing else is using it.
 
 ## Tests
 

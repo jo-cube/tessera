@@ -43,14 +43,22 @@ case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
 msrv_image="$image-msrv$msrv"
 docker=(docker --context "${TESSERA_DOCKER_CONTEXT:-colima}")
 
-# Cargo fingerprints by path and mtime, and every source mounts at /work, so a
-# modified copy must never share the repository's build cache. An anonymous
-# volume is removed with its container. Downloaded crates are the same for
-# every source and live in their own volume.
-if [ -n "${TESSERA_SOURCE:-}" ]; then
-  cache_mount=/cache
+# Cargo fingerprints by path and mtime, and every source mounts at /work, so
+# two sources must never share a build cache. A git checkout (its top level,
+# main or worktree) keeps a volume of its own, named after its physical path.
+# Any other source, such as an exported copy, may be replaced by files with old
+# mtimes, so its volume lasts for this run only. Both carry the source path as
+# a label, by which `prune_caches` finds those whose source is gone. Downloaded
+# crates are the same for every source and live in their own volume.
+source_path="$(cd "$source_dir" && pwd -P)"
+# A git hook's GIT_DIR would make any directory look like a checkout.
+if [ "$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$source_path" rev-parse --show-toplevel 2>/dev/null)" = "$source_path" ]; then
+  keep_cache=true
+  path_hash="$(printf '%s' "$source_path" | git hash-object --stdin)"
+  cache="tessera-cache-${path_hash:0:12}"
 else
-  cache_mount=tessera-cache:/cache
+  keep_cache=false
+  cache="tessera-cache-run-$$-$(date +%s)"
 fi
 crates_mount=tessera-crates:/crates:ro
 network=none
@@ -65,15 +73,33 @@ pids=256
 run_label="tessera.validate=$$"
 
 cleanup() {
-  local ids
+  local ids tries=10
   ids="$("${docker[@]}" ps -q --filter "label=$run_label" 2>/dev/null || true)"
   if [ -n "$ids" ]; then
     # Word splitting is intended: one argument per container.
     # shellcheck disable=SC2086
     "${docker[@]}" kill $ids >/dev/null 2>&1 || true
   fi
+  # A killed container releases its volume a moment later.
+  while [ "$keep_cache" = false ] && [ "$tries" -gt 0 ] &&
+    "${docker[@]}" volume inspect "$cache" >/dev/null 2>&1; do
+    "${docker[@]}" volume rm "$cache" >/dev/null 2>&1 || sleep 1
+    tries=$((tries - 1))
+  done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Removes the build caches whose source directory no longer exists. One that is
+# still in use stays until a later run.
+prune_caches() {
+  local line
+  while IFS= read -r line; do
+    [ -d "${line#* }" ] || "${docker[@]}" volume rm "${line%% *}" >/dev/null 2>&1 || true
+  done < <("${docker[@]}" volume ls --filter label=tessera.source \
+    --format '{{.Name}} {{.Label "tessera.source"}}')
+}
 
 preflight() {
   local limits
@@ -124,12 +150,14 @@ exit $status
 bounded() {
   local label=$1 seconds=$2
   shift 2
+  # Keeps the volume if it exists; `run` alone would create it without a label.
+  "${docker[@]}" volume create --label "tessera.source=$source_path" "$cache" >/dev/null
   "${docker[@]}" run --rm --init --pull never --network "$network" \
     --label "$run_label" \
     --memory "$memory" --memory-swap "$memory" --cpus "$cpus" --pids-limit "$pids" \
     --ulimit core=0 --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs "/tmp:rw,exec,size=$tmpfs_size,mode=1777" \
-    --volume "$source_dir:/work:ro" --volume "$cache_mount" --volume "$crates_mount" \
+    --volume "$source_dir:/work:ro" --volume "$cache:/cache" --volume "$crates_mount" \
     ${extra_mounts[@]+"${extra_mounts[@]}"} --workdir /work \
     --env STEP="$label" --env CARGO_HOME=/crates --env CARGO_TARGET_DIR=/cache/target \
     --env CARGO_BUILD_JOBS=2 --env RUST_TEST_THREADS=2 --env CARGO_NET_OFFLINE="$offline" \
@@ -153,8 +181,11 @@ fetch_crates() {
 }
 
 # One justfile recipe per step, so each keeps its own bound. `build-tests`
-# compiles the test binaries first, so `test`'s bound covers running them.
+# compiles the test binaries first, so `test`'s bound covers running them. The
+# steps share a cache that starts empty, so the verdict never rests on older
+# artifacts and a kept cache cannot grow for ever. Fails if the cache is in use.
 check() {
+  "${docker[@]}" volume rm --force "$cache" >/dev/null
   bounded fmt 60 just fmt
   bounded clippy 300 just clippy
   bounded build-tests 300 cargo test --locked --no-run
@@ -194,7 +225,8 @@ limits() {
 # to the container's 3 GiB), a few MiB per database and never more than a
 # few hundred MiB at once; each test removes its directory. Builds write the
 # cache volume (tens of MiB for an incremental test build, a few hundred MiB
-# when every test binary relinks); prefer one final `full` to repeated ones.
+# when every test binary relinks or the cache is empty). `check` starts from an
+# empty cache, so prefer focused runs, then one final `full`.
 # Each probe is bounded on its own, so a failed limit cannot run away.
 verify() {
   local failures=0 status output
@@ -241,6 +273,7 @@ preflight
 command="${1:-check}"
 [ $# -eq 0 ] || shift
 case "$command" in image | msrv-image | msrv) ;; *) require_image ;; esac
+prune_caches
 case "$command" in
   image) build_image ;;
   msrv-image)
