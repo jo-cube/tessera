@@ -341,10 +341,16 @@ after a small ordered start, the oldest stripe of
 at most one table waits for the next stripe to be folded if the latter is
 more than twice its size and larger than a target run. Space and stripe
 ceilings still take precedence.
-The first substantial frozen sample supplies values for dictionary training.
-The usual held-out comparison decides adoption for subsequent builds.
-A flush produces a prefix-compressed key stream with a filter and checksummed
-restart groups. Neither the stream nor its value pages store sequences.
+
+One worker at a time can train a dictionary in the background. It samples
+packed blocks when enough are available. Before that, it can try once with
+sampled waiting rows encoded into the packed block layout. Training reserves
+a tenth of the sample for comparison. Later attempts use the packed data and
+track changes in compression and dictionary benefit.
+
+A waiting flush produces a prefix-compressed key stream with a filter and
+checksummed restart groups. Neither the stream nor its value pages store
+sequences.
 Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
 Four-byte values and eight-byte values with either four-byte half all
@@ -388,7 +394,11 @@ up to 40 MiB of ordinary pages in the same rotating cache, reused across
 consecutive gather pieces and released when leaving gathers or going idle,
 enough for a page per table in a full wave plus some overlap between slices.
 Packed stripes store zero sequences. Their groups enter scans and folds
-newest first.
+newest first. New bottom files omit the whole-key Bloom filter, saving
+about ten bits per key. A miss inside their bounds can therefore require
+a block read. Waiting files and upper stripes keep whole-key filters.
+Prefix filters are independent of that choice.
+
 A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.
 An ordered extension can cross waiting rows only above their highest keys,
@@ -405,16 +415,26 @@ a map with a lock of its own, held for a few pointers, so they never wait for
 the scheduler.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
-A keyspace presses when its cohorts arrive less than a quarter second apart
+A keyspace counts as busy when its cohorts arrive less than 750 ms apart
 or a cohort is already queued. Otherwise it writes lightly. A second without
-a new cohort marks it still. An explicit settle also marks it still.
+a new cohort marks it still. An explicit settle also marks it still. With
+no sealed wave left, a still keyspace can fold several stripes totalling
+at most four table budgets into one. It can also refresh a stripe if the
+stored files using a different dictionary fit that bound.
+
+When active tables reach an eighth of the table budget, a worker watches
+for five seconds of silence or growth below a quarter of that threshold in
+five seconds. It rechecks size and activity under the partition locks before
+freezing this tail, provided no frozen cohort remains and the planner allows
+progress.
+
 A snapshot pins all catalogs and tables the same way a scan does.
 For latest reads, each cohort carries the sequence reached under all partition
 locks at freeze. After publication, equality with the write counter means
 there are no newer tables to consult. Otherwise a point checks the tables
 first.
 
-Readers of the latest state take no partition lock and write nothing shared
+Pinning the latest state takes no partition lock and writes nothing shared
 (`src/engine/pins.rs`). A reader keeps the list of all tables, active and
 frozen, and pictures of the keyspaces it touched, for as long as the
 directory version stays the same. A read then only finds out how far each
@@ -435,12 +455,16 @@ reader looks at the version again after its cut, so it never misses a table
 it needs. Reserving job inputs leaves cached pictures valid. A reader moves
 its pins out during use and returns them only if the version still matches;
 publications evict idle ones outside the scheduler lock. A scan keeps its
-pins until the next reader call or drop. Multi-gets take one cut spanning the routed
-partitions. They look up each distinct key once, walking files newest row
-first in key order and decoding each admitted packed block once per file. Catalog lookups and scans over published data take a private
+pins until the next reader call or drop. Multi-gets take one cut spanning
+the routed partitions. They look up each distinct key once, walking files
+newest row first in key order and decoding each admitted packed block once
+per file. Catalog lookups and scans over published data take a private
 admission lock and check the closed flag. Close sets that flag before
 draining registered readers, so it also excludes readers registered later.
-A gather samples older stripe filters to estimate replaced bytes.
+
+A non-bottom gather samples one row in 1,024 to estimate replaced bytes.
+Kept deletions count as dead weight. For other keys it consults older
+stripe filters and does a point lookup where the filter is missing.
 A failed build returns its claim and parks the pool until an explicit settle.
 A panic stops progress and is reported at close. Oversized outputs split
 between distinct keys within the same claim.
@@ -453,8 +477,9 @@ before requesting the winner's value. Waiting files and packed runs build
 the [keyspace prefix filter](docs/options.md#keyspaceoptionsprefix_filter)
 as keys pass the encoder, including deletions. A matching rule may reject
 the first file reaching the lower bound before either cursor seeks. A rule
-change leaves older files readable and their mismatched filters unused. Both cursors stop at the scan bound
-even when the remaining keys are deletions. Snapshots keep their original picture.
+change leaves older files readable and their mismatched filters unused.
+Both cursors stop at the scan bound even when the remaining keys are
+deletions. Snapshots keep their original picture.
 
 The [caches](docs/guide.md#caches) use the same admission and charges on both
 paths. For a picture, the last published table number is the record-cache
@@ -476,6 +501,14 @@ the inputs' age. Directory entries therefore grow only with unfinished
 intervals. Beginning verifies the original roots. Only a gather or fold
 covering the oldest data can discard deletions. Replaced pictures can be
 released outside publication.
+
+Diagnostics put waiting rows at level zero and align packed stripes from
+the bottom across keyspaces. A physical backing counts once within a level.
+The build counters group flushes separately from upper and bottom jobs.
+Input counts once per job and output counts per published piece, including
+data it shares with an input. Use compression counters for encoder work.
+Sealing a backing transfers its charge to runs, so stored files do not
+remain in build output after settling.
 
 ## Reads and caches
 

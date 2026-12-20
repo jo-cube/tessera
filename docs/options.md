@@ -192,9 +192,11 @@ same keyspace (for example both `<item>/` and `<item>/<location>/` over
 `item/<id>/<location>/…`) shifts each level by one and costs about one distinct
 prefix per run without filtering anything.
 
-When enabled, non-bottom runs always build a prefix Bloom filter (10 bits per
-distinct prefix) and bottom runs keep one when at least 16 records share each
-distinct prefix (at most 0.625 bits per record per kept level on bottom runs).
+With a rule enabled, waiting files and upper runs build a prefix Bloom filter
+for matching keys. The filter uses 10 bits per distinct prefix, rounded up to
+a whole 64-byte block per filter. Bottom runs keep a level when at least 16
+records share each distinct prefix on average (at most 0.625 bits per record
+per kept level before rounding).
 Under `SegmentsUpTo`, each level faces the 16-record bottom-run gate on its own;
 a run keeps whichever levels are dense enough, and a scan probes the deepest
 kept level contained in its shared prefix (falling back to a coarser kept level

@@ -63,7 +63,7 @@ impl View {
     }
 
     /// The value `key` had in live keyspace `keyspace`, or `None` if it was
-    /// absent or deleted, without copying it.
+    /// absent or deleted.
     #[cfg(test)]
     pub(super) fn get<'r>(
         &'r self,
@@ -635,8 +635,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The value of `key` in `keyspace`, or `None` if it is absent or
-    /// deleted. It borrows the reader until its next call; a snapshot
-    /// reader returns it in place, a latest-state reader copies it once.
+    /// deleted. The returned slice borrows the reader until its next call.
     ///
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the lookup touches;
@@ -1049,8 +1048,8 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks and waiting value pages loaded, each a decompression when compressed. Memo and
-    /// block-cache hits do not load a block.
+    /// Run blocks and waiting value pages loaded, each a decompression
+    /// when compressed. Memo and block-cache hits do not load a block.
     pub blocks_loaded: u64,
     /// Blocks loaded or completed with their values, not their keys alone.
     pub values_loaded: u64,

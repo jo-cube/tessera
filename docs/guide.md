@@ -418,12 +418,14 @@ The shared block cache helps when other threads request those blocks too.
 and read the runs—both found values and absent keys. A key enters on its second
 miss.
 
-- **Invalidation:** entries are tagged with the keyspace's run-directory
-  generation. Any flush, large batch or compaction of that keyspace makes its
-  older entries stale; the next read refreshes them. Snapshots skip the cache.
+- **Invalidation.** An entry is valid only for the generation from which it
+  was read. Publishing new values or deletions in a keyspace invalidates its
+  older entries. A run-directory compaction changes the generation when it
+  replaces runs. [Catalog compactions](../ARCHITECTURE.md#catalog) preserve
+  it. Snapshots skip the record cache.
 - **When to use it:** enable when readers repeatedly query keys that writers
   rarely update (for example, a materialized view). Recently written keys are
-  already answered by memtables, and read-modify-write patterns never hit.
+  already answered by memtables, so read-modify-write traffic seldom benefits.
   Start at 4–16 MiB and measure: a keyspace publishing many times per second
   refills the cache constantly, and closed-loop readers can increase partition
   lock contention. At a fixed read demand, hits reduce reader CPU.
