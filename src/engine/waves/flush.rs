@@ -170,7 +170,7 @@ pub(super) struct Plan {
 struct Target {
     above: bool,
     bottom: bool,
-    dictionary: Option<Arc<SharedDictionary>>,
+    dictionary: CapturedDictionary,
 }
 
 pub(super) struct Bounds {
@@ -246,7 +246,7 @@ impl Bounds {
             if space.high.as_ref().is_none_or(|high| last > *high) {
                 space.high = Some(last);
             }
-            let dictionary = space.context.active();
+            let dictionary = space.context.capture();
             let bottom = above && state.planner.is_bottom_extension(id);
             spaces.insert(
                 id,
@@ -332,7 +332,7 @@ impl Plan {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
-        let dictionary = target.dictionary.as_ref();
+        let dictionary = &target.dictionary;
         if target.above {
             let mut files = vec![];
             let mut builder = packed(core, dictionary, target.bottom);
@@ -357,7 +357,8 @@ impl Plan {
             }
             slice.extend(files.into_iter().map(|r| (id, catalog::Data::Packed(r))));
         } else {
-            let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
+            let mut encoder =
+                waiting::values::Flush::new(core.encoding, dictionary.active.as_ref());
             let stream = encoder.flush_slice(&core.chunks, rows)?;
             slice.push((id, catalog::Data::Waiting(stream)));
         }

@@ -176,6 +176,9 @@ impl Work {
         builder: impl Fn() -> RunBuilder<'a>,
         span: Span<'_>,
     ) -> Result<(Vec<Data>, u64), waiting::Error> {
+        if self.inputs.len() == 1 {
+            return self.fold_single(scratch, builder, span);
+        }
         let mut end = 0;
         let groups = self
             .inputs
@@ -242,6 +245,88 @@ impl Work {
             }
             size += weight as u64;
             bytes += weight;
+        }
+        if bytes > 0 {
+            files.push(Data::Packed(out.finish()));
+        }
+        Ok((files, size))
+    }
+
+    /// Re-encodes one stripe in place, passing through whole interior files
+    /// that already match the target dictionary and filter policy.
+    fn fold_single<'a>(
+        &self,
+        scratch: &mut Scratch,
+        builder: impl Fn() -> RunBuilder<'a>,
+        span: Span<'_>,
+    ) -> Result<(Vec<Data>, u64), waiting::Error> {
+        let mut out = builder();
+        out.batch_accounting();
+        let target_dict = out.dictionary_id();
+        let want_filter = !self.job.bottom;
+        let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut files = Vec::new();
+        let mut size = 0u64;
+        let mut bytes = 0usize;
+        for file in &self.inputs[0] {
+            let run = file.run();
+            let interior =
+                file.bounds().0 >= span.lo && span.hi.is_none_or(|hi| file.bounds().1 < hi);
+            let fresh = interior
+                && run.dictionary().map(|d| d.id) == target_dict
+                && run.filter().is_some() == want_filter
+                && (!self.job.bottom || !run.reclaimable());
+            if fresh {
+                if bytes > 0 {
+                    files.push(Data::Packed(out.finish()));
+                    out = builder();
+                    out.batch_accounting();
+                    bytes = 0;
+                }
+                size += run.logical_len() as u64;
+                files.push(Data::Packed(run.clone()));
+                continue;
+            }
+            let stripes = Stripes {
+                files: vec![file],
+                groups: std::iter::once(0..1).collect(),
+            };
+            let mut cursor =
+                MergeCursor::grouped(&stripes, std::iter::once(0..1), &mut scratch.fold);
+            cursor.seek_range(span.lo, hi, None)?;
+            while cursor.advance()? {
+                let (key, _, delete) = cursor.current_key().unwrap();
+                if delete && self.job.bottom {
+                    continue;
+                }
+                #[cfg(test)]
+                let original = run.original(key);
+                #[cfg(not(test))]
+                let original = {
+                    let _ = key;
+                    0
+                };
+                let r = cursor.current()?.unwrap();
+                let weight = input_len(r.key, r.value);
+                if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
+                    files.push(Data::Packed(out.finish()));
+                    out = builder();
+                    out.batch_accounting();
+                    bytes = 0;
+                }
+                match out.add_catalog(r.key, original, r.value) {
+                    Err(crate::block::BuildError::RunFull) if bytes > 0 => {
+                        files.push(Data::Packed(out.finish()));
+                        out = builder();
+                        out.batch_accounting();
+                        bytes = 0;
+                        out.add_catalog(r.key, original, r.value)?;
+                    }
+                    result => result?,
+                }
+                size += weight as u64;
+                bytes += weight;
+            }
         }
         if bytes > 0 {
             files.push(Data::Packed(out.finish()));

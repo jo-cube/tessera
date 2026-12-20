@@ -60,7 +60,7 @@ pub(crate) struct DictionaryContext {
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedDictionary {
     pub(super) context: Arc<DictionaryContext>,
-    pub(super) active: Option<Arc<SharedDictionary>>,
+    pub(crate) active: Option<Arc<SharedDictionary>>,
 }
 
 impl PartialEq for DictionaryContext {

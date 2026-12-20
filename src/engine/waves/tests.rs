@@ -556,3 +556,113 @@ fn bottom_stripes_omit_key_filters() {
     }
     e.close().unwrap();
 }
+
+#[test]
+fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
+    let options = Options {
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("views").unwrap();
+    // Key-heavy records (keys composed of distinct random vocabulary tokens
+    // and 4-byte values) where values alone cannot train a useful dictionary.
+    let vocab: Vec<String> = (0..256u64)
+        .map(|w| {
+            let mut r = crate::test_support::Rng(w + 1);
+            format!("{:016x}{:016x}", r.next(), r.next())
+        })
+        .collect();
+    let mut rng = crate::test_support::Rng(7);
+    let mut sample_key = Vec::new();
+    for i in 0..16_000u32 {
+        let key = format!(
+            "{:08x}/{}/{}/{}",
+            rng.next() as u32,
+            vocab[rng.below(vocab.len())],
+            vocab[rng.below(vocab.len())],
+            vocab[rng.below(vocab.len())],
+        );
+        if i == 0 {
+            sample_key = key.as_bytes().to_vec();
+        }
+        ks.put(key.as_bytes(), &i.to_be_bytes()).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pool = e.core.waves.as_ref().unwrap();
+    let active = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("key-heavy records should adopt a packed-block dictionary");
+    let pic = pool.picture(ks.id()).unwrap();
+    assert!(
+        pic.stale_dict_stripes(Some(active.id))
+            .iter()
+            .all(|&(_, stale)| stale == 0),
+        "files written before adoption should be refreshed with the new dictionary"
+    );
+    assert_eq!(
+        ks.get(&sample_key).unwrap(),
+        Some(0u32.to_be_bytes().to_vec())
+    );
+    e.close().unwrap();
+}
+
+#[test]
+fn dictionary_retrains_on_drift_in_waves() {
+    let options = Options {
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    core.dictionary_window_min
+        .store(512 << 10, Ordering::Relaxed);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("drift").unwrap();
+    let make = |gen_id: u64, i: u32| {
+        let mut random = crate::test_support::Rng(u64::from(i));
+        let mut out = format!("{i}:");
+        for field in 0..24u64 {
+            let word = random.next() % 128;
+            let mut vocabulary = crate::test_support::Rng((gen_id << 40) | (field << 20) | word);
+            out.push_str(&format!("{:016x} ", vocabulary.next()));
+        }
+        out.into_bytes()
+    };
+    for i in 0..3500u32 {
+        ks.put(&i.to_be_bytes(), &make(0, i)).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let first = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("first schema adopts a dictionary")
+        .id;
+    // Overwrite the key range with a disjoint vocabulary until enough
+    // encoded bytes accumulate past the drift window.
+    for round in 0..8u32 {
+        for i in 0..3500u32 {
+            let v = make(1, round * 3500 + i);
+            ks.put(&i.to_be_bytes(), &v).unwrap();
+        }
+        e.flush().unwrap();
+        e.wait_for_compaction().unwrap();
+    }
+    let second = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("drifted schema keeps a dictionary")
+        .id;
+    assert_ne!(
+        first, second,
+        "drift should retrain and adopt a new dictionary"
+    );
+    e.close().unwrap();
+}

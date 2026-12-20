@@ -2,7 +2,7 @@
 //! pool, cohort queue. A worker never holds the pool while choosing cuts,
 //! building a file, training a dictionary or releasing a replaced picture.
 use super::*;
-use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
+use crate::run::{CapturedDictionary, DictionaryContext, RunBuilder, waiting};
 use catalog::{Catalog, Picture};
 use cohorts::Cohort;
 use planner::{Flushed, Id, Kind, Limits, Piece, Planner, Writers};
@@ -38,6 +38,8 @@ impl Core {
                 tables: BTreeMap::new(),
                 spaces: BTreeMap::new(),
                 deadlines: std::collections::BTreeSet::new(),
+                train_check: std::collections::BTreeSet::new(),
+                training: false,
                 timer: false,
                 stop: false,
                 failure: None,
@@ -73,6 +75,8 @@ struct State {
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
     deadlines: std::collections::BTreeSet<(Instant, u32)>,
+    train_check: std::collections::BTreeSet<u32>,
+    training: bool,
     timer: bool,
     stop: bool,
     failure: Option<BackgroundError>,
@@ -84,9 +88,9 @@ struct State {
 pub(super) struct Space {
     catalog: Catalog,
     context: Arc<DictionaryContext>,
+    live: Arc<AtomicBool>,
     high: Option<Vec<u8>>,
     last: Option<Instant>,
-    sampled: bool,
 }
 
 struct Table {
@@ -95,7 +99,11 @@ struct Table {
     plan: Option<Arc<flush::Plan>>,
     slices: BTreeMap<u32, flush::Slice>,
     batches: flush::Batches,
-    training: Vec<(u32, u64)>,
+}
+
+enum Task {
+    Piece(Piece),
+    Train(u32),
 }
 
 const SILENCE: Duration = Duration::from_secs(1);
@@ -110,6 +118,19 @@ impl State {
             self.planner.set_writers(id, Writers::Still);
         }
     }
+
+    fn is_idle(&self) -> bool {
+        self.planner.idle() && !self.training && self.train_check.is_empty()
+    }
+
+    fn refresh_stale(&mut self, id: u32) {
+        let Some(space) = self.spaces.get(&id) else {
+            return;
+        };
+        let active = space.context.active().map(|d| d.id);
+        let stale = space.catalog.pin().stale_dict_stripes(active);
+        self.planner.set_stale(id, &stale);
+    }
 }
 
 impl Pool {
@@ -121,13 +142,12 @@ impl Pool {
         let shared = core.read_shared();
         let mut s = self.state.lock().unwrap();
         let now = Instant::now();
-        let mut training = vec![];
         let size = cohort
             .tables()
             .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
             .sum();
         debug_assert!(s.planner.stop().is_none());
-        for (&id, &bytes) in &cohort.accepted {
+        for &id in cohort.accepted.keys() {
             let Some(live) = shared.keyspaces.get(&id) else {
                 continue;
             };
@@ -138,20 +158,13 @@ impl Pool {
                     Space {
                         catalog: Catalog::new(&core.chunks, id),
                         context: live.dictionaries.clone(),
+                        live: live.live.clone(),
                         high: None,
                         last: None,
-                        sampled: false,
                     },
                 );
             }
             let space = s.spaces.get_mut(&id).unwrap();
-            if !space.sampled
-                && bytes >= crate::run::MIN_STORED
-                && core.encoding.codec == Codec::Zstd
-            {
-                training.push((id, bytes as u64));
-                space.sampled = true;
-            }
             let last = space.last.replace(now);
             if let Some(last) = last {
                 s.deadlines.remove(&(last + SILENCE, id));
@@ -179,7 +192,6 @@ impl Pool {
                 plan: None,
                 slices: BTreeMap::new(),
                 batches: Vec::new(),
-                training,
             },
         );
         drop(s);
@@ -215,6 +227,7 @@ impl Pool {
         let space = s.spaces.remove(&id)?;
         self.pictures.lock().unwrap().remove(&id);
         s.planner.drop_space(id);
+        s.train_check.remove(&id);
         if let Some(last) = space.last {
             s.deadlines.remove(&(last + SILENCE, id));
         }
@@ -234,7 +247,7 @@ impl Pool {
         let s = self.state.lock().unwrap();
         worker::BackgroundStatus {
             running: !s.stop && s.failure.is_none(),
-            busy: !s.planner.idle() && s.failure.is_none(),
+            busy: !s.is_idle() && s.failure.is_none(),
             ..s.status.clone()
         }
     }
@@ -252,13 +265,13 @@ impl Pool {
         }
         s.quiet(None);
         self.work.notify_all();
-        while !s.planner.idle() && s.failure.is_none() && !s.stop {
+        while !s.is_idle() && s.failure.is_none() && !s.stop {
             s = self.done.wait(s).unwrap();
         }
         s.failure.clone().map_or(Ok(()), Err)
     }
 
-    fn next(&self, scratch: &mut catalog::Scratch) -> Option<Piece> {
+    fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
         let mut s = self.state.lock().unwrap();
         loop {
             if s.stop {
@@ -279,6 +292,17 @@ impl Pool {
             if !s.deadlines.is_empty() {
                 s.quiet(Some(Instant::now()));
             }
+            // At most one worker runs dictionary training asynchronously while
+            // other workers remain free for flushes and merges.
+            if !s.training
+                && !s.train_check.is_empty()
+                && s.planner.stop().is_none()
+                && s.planner.running() + 1 < core.background_threads
+                && let Some(id) = s.train_check.pop_first()
+            {
+                s.training = true;
+                return Some(Task::Train(id));
+            }
             if let Some(piece) = s.planner.claim() {
                 let prepare = match s.planner.job_space(piece.job) {
                     Some(id) => !s.spaces[&id].catalog.active(piece.job),
@@ -287,7 +311,13 @@ impl Pool {
                 if prepare {
                     s.planner.preparing(piece, true);
                 }
-                return Some(piece);
+                return Some(Task::Piece(piece));
+            }
+            if !s.training
+                && let Some(id) = s.train_check.pop_first()
+            {
+                s.training = true;
+                return Some(Task::Train(id));
             }
             #[cfg(any(test, feature = "diagnostics"))]
             if s.planner.ready() {
@@ -296,7 +326,11 @@ impl Pool {
             drop(s);
             scratch.release();
             s = self.state.lock().unwrap();
-            if s.stop || s.failure.is_some() || s.planner.ready() {
+            if s.stop
+                || s.failure.is_some()
+                || s.planner.ready()
+                || (!s.training && !s.train_check.is_empty())
+            {
                 continue;
             }
             // One sleeper owns the next transition to Still. There is no
@@ -318,20 +352,26 @@ impl Pool {
 
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
-        while let Some(piece) = self.next(&mut scratch) {
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                #[cfg(test)]
-                {
-                    let hook = self.before.lock().unwrap().clone();
-                    if let Some(hook) = hook {
-                        hook(piece)?;
+        while let Some(task) = self.next(core, &mut scratch) {
+            let outcome = catch_unwind(AssertUnwindSafe(|| match task {
+                Task::Piece(piece) => {
+                    #[cfg(test)]
+                    {
+                        let hook = self.before.lock().unwrap().clone();
+                        if let Some(hook) = hook {
+                            hook(piece)?;
+                        }
+                    }
+                    if piece.kind == Kind::Flush {
+                        scratch.release_gather();
+                        self.flush(core, piece)
+                    } else {
+                        self.compact(core, piece, &mut scratch)
                     }
                 }
-                if piece.kind == Kind::Flush {
+                Task::Train(id) => {
                     scratch.release_gather();
-                    self.flush(core, piece)
-                } else {
-                    self.compact(core, piece, &mut scratch)
+                    self.train_space(core, id)
                 }
             }));
             let error = match outcome {
@@ -340,8 +380,16 @@ impl Pool {
                 Err(e) => BackgroundError::Panicked(worker::message(&*e)),
             };
             let mut s = self.state.lock().unwrap();
-            s.planner.preparing(piece, false);
-            s.planner.give_back(piece);
+            match task {
+                Task::Piece(piece) => {
+                    s.planner.preparing(piece, false);
+                    s.planner.give_back(piece);
+                }
+                Task::Train(id) => {
+                    s.training = false;
+                    s.planner.set_hold_gather(id, false);
+                }
+            }
             s.status.failures += 1;
             match &error {
                 BackgroundError::Panicked(message) => {
@@ -358,6 +406,37 @@ impl Pool {
             self.done.notify_all();
             self.work.notify_all();
         }
+    }
+
+    fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
+        let target = {
+            let s = self.state.lock().unwrap();
+            s.spaces.get(&id).map(|space| {
+                (
+                    space.catalog.pin(),
+                    space.context.clone(),
+                    space.live.clone(),
+                )
+            })
+        };
+        let changed = if let Some((picture, context, live)) = target {
+            if let Some(job) = core.claim_training_for_waves(&picture, &context, &live) {
+                drop(picture);
+                core.train_changed(job)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let mut s = self.state.lock().unwrap();
+        s.training = false;
+        s.planner.set_hold_gather(id, false);
+        if changed {
+            s.refresh_stale(id);
+        }
+        self.changed(&s);
+        Ok(())
     }
 
     fn compact(
@@ -400,28 +479,36 @@ impl Pool {
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
-        let dictionary = space.context.active();
+        let captured = space.context.capture();
+        let captured_id = captured.active.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, scratch, || {
-                packed(core, dictionary.as_ref(), bottom)
-            })
+            .build_with(&core.chunks, scratch, || packed(core, &captured, bottom))
             .map_err(data_error)?;
         let mut s = self.state.lock().unwrap();
         let size = output.size;
         let replaced = output.replaced;
+        let mut dict_raced = false;
         let retired = if let Some(space) = s.spaces.get_mut(&id) {
             let replaced = space.catalog.apply(output).map_err(catalog_error)?;
             self.show(id, &space.catalog);
             core.gates.dir_version.fetch_add(1, Ordering::Release);
+            dict_raced =
+                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured_id;
             Some(replaced)
         } else {
             None
         };
         if s.planner.finish(piece, size, replaced) {
             s.status.compactions += 1;
-            if s.planner.idle() {
+            if piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
+                s.train_check.insert(id);
+            }
+            if dict_raced {
+                s.refresh_stale(id);
+            }
+            if s.is_idle() {
                 s.status.passes += 1;
             }
         }
@@ -435,9 +522,9 @@ impl Pool {
     }
 
     fn changed(&self, s: &State) {
-        if s.planner.idle() {
+        if s.is_idle() {
             self.done.notify_all();
-        } else if s.planner.ready() {
+        } else if s.planner.ready() || (!s.training && !s.train_check.is_empty()) {
             self.work.notify_all();
         }
     }
@@ -446,7 +533,6 @@ impl Pool {
         let mut s = self.state.lock().unwrap();
         let table = s.tables.get_mut(&piece.job).unwrap();
         let cohort = table.cohort.clone();
-        let training = std::mem::take(&mut table.training);
         let plan = if let Some(plan) = &table.plan {
             let plan = plan.clone();
             drop(s);
@@ -465,9 +551,6 @@ impl Pool {
         let slice = plan
             .build(core, &cohort, piece.index as usize)
             .map_err(data_error)?;
-        for (id, bytes) in training {
-            core.train_values(&cohort, id, bytes)?;
-        }
         drop(cohort);
         let mut s = self.state.lock().unwrap();
         let last = s.planner.finish_slice(piece);
@@ -487,6 +570,8 @@ impl Pool {
         let mut retired = vec![];
         let mut released = vec![];
         let mut discarded = vec![];
+        let mut refresh = vec![];
+        let mut hold = vec![];
         for published in s.planner.flushed(piece.job, held) {
             let table = s.tables.remove(&published.table).unwrap();
             let claim = core.cohorts.claim(u64::MAX, false).unwrap();
@@ -514,6 +599,24 @@ impl Pool {
                         .expect("planner and catalog agree"),
                 );
                 self.show(id, &space.catalog);
+                if core.encoding.codec == Codec::Zstd {
+                    if stripe.is_none()
+                        && space
+                            .context
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .last_attempt
+                            .is_none()
+                        && space.catalog.pin().waiting_training_stats().0 >= crate::run::MIN_STORED
+                    {
+                        hold.push(id);
+                    }
+                    s.train_check.insert(id);
+                }
+                if stripe.is_some() {
+                    refresh.push(id);
+                }
             }
             shared.flushed_bytes += report.run_bytes as u64;
             shared.flushes += 1;
@@ -529,6 +632,12 @@ impl Pool {
             }
             released.push((visible, release));
         }
+        for id in hold {
+            s.planner.set_hold_gather(id, true);
+        }
+        for id in refresh {
+            s.refresh_stale(id);
+        }
         self.changed(&s);
         drop(s);
         drop(shared);
@@ -543,14 +652,10 @@ impl Pool {
     }
 }
 
-fn packed<'a>(
-    core: &Core,
-    dictionary: Option<&'a Arc<SharedDictionary>>,
-    bottom: bool,
-) -> RunBuilder<'a> {
+fn packed<'a>(core: &Core, captured: &'a CapturedDictionary, bottom: bool) -> RunBuilder<'a> {
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
-    builder.set_dictionary(dictionary);
+    builder.set_captured(captured);
     if bottom {
         builder.limit_filter_build_bytes(0);
     }

@@ -380,6 +380,9 @@ impl<'d> RunBuilder<'d> {
         self.set_dictionary(captured.active.as_ref());
         self.compressor.context = Some(captured.context.clone());
     }
+    pub(crate) fn dictionary_id(&self) -> Option<u64> {
+        self.compressor.dictionary.map(|d| d.id)
+    }
     pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
         self.compressor.codec() == Codec::Zstd
             && self.key_hashes.disabled()

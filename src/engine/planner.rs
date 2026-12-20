@@ -400,6 +400,8 @@ struct Part {
 struct Stripe {
     id: Id,
     size: u64,
+    /// Raw bytes in this stripe encoded with an older dictionary or none.
+    stale: u64,
 }
 
 /// The fold a keyspace has open. Its stripes keep their places until it ends.
@@ -443,6 +445,9 @@ struct Space {
     dead: u64,
     /// The ceiling it is at.
     stop: Option<Stop>,
+    /// Defer opening a gather while initial dictionary training is in flight
+    /// and no flush ceiling is active.
+    hold_gather: bool,
 }
 
 impl Space {
@@ -498,6 +503,17 @@ impl Space {
                 if at + 1 < count && newer >= stripe.size / 2 {
                     let start = if pair && at == 1 { 0 } else { at };
                     return Some((start..count, Reason::Tidy));
+                }
+            }
+            // Refresh a bounded amount of stale-dictionary data when idle,
+            // without rewriting an entire large store just for a dictionary change.
+            if self.writers == Writers::Still {
+                let stale_cap = 4 * limits.table;
+                if let Some(at) = stripes
+                    .iter()
+                    .position(|s| s.stale > 0 && s.stale <= stale_cap)
+                {
+                    return Some((at..at + 1, Reason::Tidy));
                 }
             }
         }
@@ -593,6 +609,7 @@ impl Planner {
             .map(|&size| Stripe {
                 id: self.new_id(),
                 size,
+                stale: 0,
             })
             .collect();
         let ids = stripes.iter().map(|stripe| stripe.id).collect();
@@ -714,6 +731,41 @@ impl Planner {
 
     pub(super) fn idle(&self) -> bool {
         self.running == 0 && self.jobs.is_empty() && self.tables.is_empty()
+    }
+
+    pub(super) fn running(&self) -> usize {
+        self.running
+    }
+
+    pub(super) fn set_hold_gather(&mut self, space: SpaceId, hold: bool) {
+        if let Some(state) = self.spaces.get_mut(&space)
+            && state.hold_gather != hold
+        {
+            state.hold_gather = hold;
+            self.review(space);
+        }
+    }
+
+    /// Updates each stripe's stale-dictionary raw byte count and re-evaluates
+    /// folding eligibility.
+    pub(super) fn set_stale(&mut self, space: SpaceId, stale: &[(Id, u64)]) {
+        let Some(state) = self.spaces.get_mut(&space) else {
+            return;
+        };
+        let mut changed = false;
+        for stripe in &mut state.stripes {
+            let next = stale
+                .iter()
+                .find_map(|&(id, bytes)| (id == stripe.id).then_some(bytes))
+                .unwrap_or(0);
+            if stripe.stale != next {
+                stripe.stale = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.review(space);
+        }
     }
 
     /// Whether an ordered extension of `space` would write into the bottom
@@ -940,6 +992,7 @@ impl Planner {
         let output = Stripe {
             id,
             size: job.output,
+            stale: 0,
         };
         match job.kind {
             Kind::Flush => {}
@@ -1071,7 +1124,11 @@ impl Planner {
 
     /// Gathers sealed parts whose last merges have ended.
     fn open_gathers(&mut self, id: SpaceId) {
+        let stop = self.flush_stop().is_some();
         while let Some(space) = self.spaces.get_mut(&id) {
+            if space.hold_gather && !stop {
+                return;
+            }
             let bottom = space.stripes.is_empty();
             let mut parts = space.sealed.iter_mut().enumerate();
             let Some((at, part)) = parts.find(|(_, part)| {
@@ -1151,7 +1208,7 @@ impl Space {
                 last.id
             }
             _ => {
-                self.stripes.push(Stripe { id, size });
+                self.stripes.push(Stripe { id, size, stale: 0 });
                 id
             }
         }

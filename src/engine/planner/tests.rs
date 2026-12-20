@@ -734,3 +734,28 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
     assert_eq!((planner.waiting_cost, planner.open_cost), (0, 0));
     assert!(!planner.finish(second, 10, 0));
 }
+
+#[test]
+fn stale_dictionary_stripe_refreshes_only_when_idle_and_bounded() {
+    let table = 1000;
+    let mut planner = Planner::new(Limits::new(table, 2));
+    // Older stripe is larger than twice the newer one, so normal tidying does
+    // not fold them.
+    let ids = planner.add_space(0, &[10 * table, 2 * table]);
+    // Oversized stale stripe (> 4 * table) is not rewritten on its own.
+    planner.set_stale(0, &[(ids[0], 5 * table)]);
+    assert!(planner.claim().is_none());
+    // Bounded stale stripe (<= 4 * table) does not fold while writers press,
+    // then runs a single-stripe tidy fold once idle.
+    planner.set_writers(0, Writers::Pressing);
+    planner.set_stale(0, &[(ids[0], 5 * table), (ids[1], 2 * table)]);
+    assert!(planner.claim().is_none());
+    planner.set_writers(0, Writers::Still);
+    let piece = planner
+        .claim()
+        .expect("bounded stale stripe refreshes when idle");
+    assert_eq!(piece.kind, Kind::Fold);
+    assert_eq!(planner.inputs(piece.job), Some((&ids[1..2], false)));
+    assert!(planner.finish(piece, 2 * table, 0));
+    assert_eq!(planner.spaces[&0].stripes[1].stale, 0);
+}

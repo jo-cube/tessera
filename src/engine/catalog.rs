@@ -341,6 +341,213 @@ impl Picture {
         (files.len(), stored, logical)
     }
 
+    /// Deduplicated packed runs in age order (oldest first).
+    pub(super) fn packed_runs(&self) -> Vec<Packed> {
+        let mut seen = std::collections::HashSet::new();
+        let mut runs = Vec::new();
+        for row in &self.rows {
+            if row.form == Form::Waiting {
+                continue;
+            }
+            for file in row.files.iter() {
+                if let Data::Packed(run) = &file.data
+                    && seen.insert(run.storage_id())
+                {
+                    runs.push(run.clone());
+                }
+            }
+        }
+        runs
+    }
+
+    /// Stored and raw bytes held by waiting rows, deduplicated across shared
+    /// value sources.
+    pub(super) fn waiting_training_stats(&self) -> (usize, u64) {
+        let mut files = std::collections::HashSet::new();
+        let mut values = std::collections::HashSet::new();
+        let mut stored = 0usize;
+        let mut raw = 0u64;
+        for row in &self.rows {
+            if row.form != Form::Waiting {
+                continue;
+            }
+            for file in row.files.iter() {
+                if let Data::Waiting(keys) = &file.data
+                    && files.insert(Arc::as_ptr(keys) as usize)
+                {
+                    stored = stored.saturating_add(keys.stored(&mut values));
+                    raw = raw.saturating_add(keys.weight);
+                }
+            }
+        }
+        (stored, raw)
+    }
+
+    /// For each settled stripe, returns `(row_id, stale_stored_bytes)` for files
+    /// whose dictionary id differs from `active`.
+    pub(super) fn stale_dict_stripes(&self, active: Option<u64>) -> Vec<(Id, u64)> {
+        self.rows
+            .iter()
+            .filter(|row| row.form == Form::Stripe && row.owner.is_none())
+            .map(|row| {
+                let stale: u64 = row
+                    .files
+                    .iter()
+                    .filter_map(|file| match &file.data {
+                        Data::Packed(run) if run.dictionary().map(|d| d.id) != active => {
+                            Some(run.stored_len() as u64)
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                (row.id, stale)
+            })
+            .collect()
+    }
+
+    /// Builds evenly spaced settled-layout blocks from waiting files for
+    /// dictionary training, calibrating block length to `target_compressed`.
+    pub(super) fn sample_waiting_blocks(
+        &self,
+        limit: usize,
+        target_compressed: usize,
+        encoding: crate::run::Encoding,
+        sample: &mut super::dictionaries::Sample,
+    ) -> Result<(), crate::run::CorruptRun> {
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in &self.rows {
+            if row.form != Form::Waiting {
+                continue;
+            }
+            for file in row.files.iter() {
+                if let Data::Waiting(keys) = &file.data
+                    && file.end() > 0
+                    && seen.insert(Arc::as_ptr(keys) as usize)
+                {
+                    files.push((keys, file.bounds().0, file.end()));
+                }
+            }
+        }
+        if files.is_empty() || limit == 0 {
+            return Ok(());
+        }
+        let mut key_buf = Vec::new();
+        let mut values = waiting::Values::default();
+        values.begin_scan();
+        let mut block = crate::block::BlockBuilder::new();
+        // Calibrate target raw block size from the first file so held-out
+        // evaluation matches real settled block sizes.
+        let mut block_target = crate::run::SAMPLE_CHUNK;
+        let mut rec_per_block = 1usize;
+        if let Some((file, start, end)) = files.first()
+            && let Some(mut pos) = waiting::Position::seek_with(file, start, *end, &mut key_buf)?
+        {
+            loop {
+                let val = values.load(&pos)?;
+                let (key, _, _) = pos.head();
+                if !block.is_empty() && block.encoded_len() >= crate::run::SAMPLE_CHUNK {
+                    break;
+                }
+                let p = block.project(key, 0, val);
+                if block.append_projected(key, 0, val, p).is_err() {
+                    break;
+                }
+                if block.encoded_len() >= crate::run::SAMPLE_CHUNK || !pos.advance()? {
+                    break;
+                }
+            }
+            key_buf = pos.take_key();
+            if !block.is_empty() {
+                let count = block.len();
+                block.seal();
+                let raw_len = block.sealed().len();
+                let stored =
+                    crate::run::dictionary_size(&[block.sealed().to_vec()], None, encoding)
+                        .saturating_add(8);
+                block_target = (target_compressed.saturating_mul(raw_len) / stored.max(1)).clamp(
+                    target_compressed.min(crate::run::SAMPLE_CHUNK),
+                    crate::run::SAMPLE_CHUNK,
+                );
+                rec_per_block = ((count * block_target) / raw_len.max(1)).max(1);
+                block.clear_sealed();
+            }
+        }
+        let total_weight: u64 = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
+        let mut remaining_weight = total_weight;
+        let mut ordinal = 0usize;
+        for (file, start, end) in files {
+            if sample.bytes() >= limit {
+                break;
+            }
+            let remaining = limit - sample.bytes();
+            let file_budget = ((u128::from(remaining as u64) * u128::from(file.weight))
+                .div_ceil(u128::from(remaining_weight)) as usize)
+                .clamp(1, remaining);
+            remaining_weight = remaining_weight.saturating_sub(file.weight).max(1);
+            let want_blocks = file_budget.div_ceil(block_target.max(1)).max(1);
+            let stride = if want_blocks.saturating_mul(rec_per_block) >= end {
+                0
+            } else {
+                end.saturating_sub(rec_per_block) / want_blocks
+            };
+            let Some(mut pos) = waiting::Position::seek_with(file, start, end, &mut key_buf)?
+            else {
+                continue;
+            };
+            let mut file_bytes = 0usize;
+            let mut more = true;
+            while more && file_bytes < file_budget && sample.bytes() < limit {
+                let mut added = 0usize;
+                while more {
+                    let val = values.load(&pos)?;
+                    let (key, _, _) = pos.head();
+                    if !block.is_empty() && block.encoded_len() >= block_target {
+                        break;
+                    }
+                    let p = block.project(key, 0, val);
+                    if block.append_projected(key, 0, val, p).is_err() {
+                        if block.is_empty() {
+                            more = pos.advance()?;
+                        }
+                        break;
+                    }
+                    added += 1;
+                    more = pos.advance()?;
+                    if block.encoded_len() >= block_target {
+                        break;
+                    }
+                }
+                if !block.is_empty() {
+                    block.seal();
+                    let sealed = block.sealed();
+                    let take = sealed
+                        .len()
+                        .min(crate::run::SAMPLE_CHUNK)
+                        .min(limit - sample.bytes());
+                    let offset = if sealed.len() > take {
+                        ordinal.saturating_mul(crate::run::SAMPLE_CHUNK) % (sealed.len() - take + 1)
+                    } else {
+                        0
+                    };
+                    sample.push(&sealed[offset..offset + take]);
+                    file_bytes += take;
+                    ordinal += 1;
+                    block.clear_sealed();
+                }
+                if stride > added {
+                    let mut skip = stride - added;
+                    while skip > 0 && more {
+                        more = pos.advance()?;
+                        skip -= 1;
+                    }
+                }
+            }
+            key_buf = pos.take_key();
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn filtered_files(&self) -> Vec<(bool, usize)> {
         self.rows
