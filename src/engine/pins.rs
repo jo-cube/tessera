@@ -159,6 +159,8 @@ impl Pins {
     /// The state of every keyspace.
     pub(super) fn snapshot(core: &Core, pool: &waves::Pool) -> View {
         loop {
+            #[cfg(test)]
+            let started_at = core.current_seq();
             let covered = pool.covers_tables(core);
             let mut pins = Self {
                 version: core.dir_version(),
@@ -177,13 +179,23 @@ impl Pins {
             let (directories, next_keyspace) =
                 (Arc::clone(&shared.directories), shared.next_keyspace);
             drop(shared);
-            #[cfg(test)]
-            let last_seq = core.current_seq();
             if !covered {
                 pins.cut(core, 0..core.partitions.len());
                 pause(core);
             }
             if core.dir_version() != pins.version {
+                continue;
+            }
+            // The last write in the cut, for tests that know each one's.
+            #[cfg(test)]
+            let last_seq = if covered {
+                started_at
+            } else {
+                let actives = pins.ranges.iter().map(|range| &pins.tables[range.start]);
+                actives.map(TableView::bound).max().unwrap()
+            };
+            #[cfg(test)]
+            if covered && core.current_seq() != started_at {
                 continue;
             }
             shared_writes::note(Scope::Global, 2);

@@ -507,6 +507,11 @@ impl TableView {
         get(&self.tree, self.bound, key, read)
     }
 
+    #[cfg(test)]
+    pub(crate) fn bound(&self) -> u64 {
+        self.bound
+    }
+
     /// How many handles there are to the table.
     #[cfg(test)]
     pub(crate) fn holders(&self) -> usize {
