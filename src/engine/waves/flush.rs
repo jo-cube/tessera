@@ -21,6 +21,7 @@ struct PartitionMerge<'a> {
     k: usize,
     end: Option<&'a [u8]>,
     end_head: u64,
+    touch: u8,
 }
 
 impl<'a> PartitionMerge<'a> {
@@ -57,6 +58,7 @@ impl<'a> PartitionMerge<'a> {
             k,
             end,
             end_head,
+            touch: 0,
         };
         if k > 1 {
             let mut winners = vec![0u32; 2 * k];
@@ -103,6 +105,7 @@ impl<'a> PartitionMerge<'a> {
         let w = self.tree[0] as usize;
         match self.iters[w].next() {
             Some(r) => {
+                self.touch ^= self.iters[w].touch_next_key();
                 let h = key_head(r.key);
                 if h < self.end_head || self.end.is_none_or(|e| r.key < e) {
                     self.prefixes[w] = h;
@@ -129,11 +132,11 @@ impl<'a> PartitionMerge<'a> {
                 } else {
                     self.before_slow(challenger as usize, winner as usize)
                 };
-                // Unconditional store lets the compiler emit branchless csel.
-                let loser = if take { winner } else { challenger };
-                winner = if take { challenger } else { winner };
-                wp = if take { cp } else { wp };
-                self.tree[node] = loser;
+                if take {
+                    self.tree[node] = winner;
+                    winner = challenger;
+                    wp = cp;
+                }
                 node >>= 1;
             }
             self.tree[0] = winner;
@@ -291,6 +294,7 @@ impl Plan {
             r.key = key;
             rows.push(r);
         }
+        std::hint::black_box(merge.touch);
         if let Some(id) = current {
             self.encode(core, id, &rows, &mut slice)?;
         }

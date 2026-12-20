@@ -360,7 +360,17 @@ impl KeyPrefix {
 
     /// The keyspace ID and the caller's key of a key as the memtables store
     /// it, or `None` if it does not start with a prefix [`Self::new`] makes.
+    #[inline]
     pub(super) fn split(stored: &[u8]) -> Option<(u32, &[u8])> {
+        let (&first, rest) = stored.split_first()?;
+        if first < 0x80 {
+            return Some((u32::from(first), rest));
+        }
+        Self::split_multi(stored)
+    }
+
+    #[cold]
+    fn split_multi(stored: &[u8]) -> Option<(u32, &[u8])> {
         let mut id = 0u64;
         for (at, &byte) in stored.iter().take(MAX_PREFIX_LEN).enumerate() {
             id |= u64::from(byte & 0x7f) << (7 * at);

@@ -1625,6 +1625,19 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
+impl Records<'_> {
+    /// Touches the next key in the current leaf so its arena cache line is
+    /// already in flight before this iterator advances again.
+    #[inline]
+    pub(crate) fn touch_next_key(&self) -> u8 {
+        self.leaf
+            .slots
+            .get(self.at)
+            .and_then(|slot| slot.key(self.arena).first().copied())
+            .unwrap_or(0)
+    }
+}
+
 impl fmt::Debug for Records<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Records").finish_non_exhaustive()
