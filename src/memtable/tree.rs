@@ -612,8 +612,9 @@ impl Tree {
         left.next = id;
         let mut added = Some((right.rows[0], id));
 
-        self.splits.begin();
-        leaf.store(&left);
+        // Readers wait while the parts change places, so all of them are
+        // ready before, and only stores, which cannot fail, are left.
+        let mut changed = Vec::with_capacity(1);
         for (level, &(id, at)) in path.iter().enumerate().rev() {
             let Some((separator, right)) = added.take() else {
                 break;
@@ -626,15 +627,23 @@ impl Tree {
                 let (separator, right) = parts.split(at as usize, bounds, arena);
                 added = Some((separator, self.add_branch(&right, counts)));
             }
-            branch.store(&parts);
+            changed.push((branch, parts));
         }
-        if let Some((separator, right)) = added {
+        let root = added.map(|(separator, right)| {
             let (depth, top) = self.root();
             assert!(depth + 2 < MAX_DEPTH, "a budget cannot fill a deeper tree");
             let mut parts = BranchParts::new(top);
             parts.add(0, separator, right, arena);
             let id = self.add_branch(&parts, counts);
-            let root = (depth as u64 + 1) << 32 | u64::from(id);
+            (depth as u64 + 1) << 32 | u64::from(id)
+        });
+
+        self.splits.begin();
+        leaf.store(&left);
+        for (branch, parts) in &changed {
+            branch.store(parts);
+        }
+        if let Some(root) = root {
             self.root.store(root, Ordering::Release);
         }
         self.splits.end();
