@@ -422,19 +422,29 @@ Otherwise workers are free to work ahead. A second without
 a new cohort marks it still. An explicit settle also marks it still.
 It drains eligible work without advancing quiet time.
 
-A keyspace can earn at most three bytes of optional folding per raw
-byte flushed. Each ordered extension earns one pass, and while the
-bottom is empty waiting files earn at most their reservation or one
-pass, whichever is smaller. Subsequent waiting input can combine with
-up to twice its size of older data. Workers consolidate affordable
-suffixes when newer stripes add up to half the oldest input. Once still,
-they prefer a full pass, including any dictionary refresh. The planner
-charges the entire input once even if some files can pass through.
-If a pass is unaffordable, one timer pays the shortfall at most one
-table budget per quiet-tail period, rounded up to whole periods.
-The next cohort cancels an unpaid timer. Thus even a very small tail
-eventually merges, while repeated requests to settle earn nothing.
-Folds required for space or the stripe ceiling can proceed independently.
+A keyspace folds the widest suffix of at least sixteen stripes whose
+newer stripes together weigh at least as much as its oldest. Writers
+pay for this work as they flush. After sixteen more stripes above a
+running fold, new flushes wait. Jobs in flight may finish. Once still
+and gathered, four stripes suffice for the same rule. With that work
+drained, each stripe beyond the newest three outweighs all newer ones
+together. For packed size P and smallest stripe m this leaves at most
+3 + floor(log2(P/m)) stripes while the final pass waits. During writes
+the corresponding allowance is fifteen instead of three, plus work
+in flight.
+
+Size alone permits these folds. The next such fold taking a result
+must at least double its weight, since the preceding stripe was heavier
+than the entire suffix. Deletions can shrink an output. A separate
+budget lets a still keyspace fold even earlier, when newer stripes
+amount to half the oldest, or pay for a final pass over everything,
+including a dictionary refresh. Each ordered extension earns one pass.
+Waiting input earns three, except with an empty bottom where it earns
+at most its reservation or one pass, whichever is smaller. Every fold
+spends this balance first, charging the whole input even if files pass
+through. A timer pays any shortfall for the final pass at one table
+budget per quiet-tail period, rounded up to whole periods. Another
+cohort cancels the timer. Reclamation can proceed independently.
 
 When active tables reach an eighth of the table budget, a worker watches
 for five seconds of silence or growth below a quarter of that threshold in

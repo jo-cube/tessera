@@ -40,10 +40,10 @@
 //! ceiling is then the first on offer.
 //!
 //! Reservations grow with the raw store. [`Writers`] determines how many
-//! workers can get ahead of the work due. A keyspace pays for optional
-//! folds from new input and quiet time. A suffix can pay for itself when
-//! its newer stripes amount to half the oldest one. Once still, the whole
-//! store can fold as soon as it can pay for a pass.
+//! workers can get ahead of the work due. Fold a wide suffix once its newer
+//! stripes match or outweigh its oldest. The remaining suffixes at least
+//! double going back, apart from a few recent stripes. A final pass
+//! and earlier, smaller folds use credit from input or uninterrupted quiet.
 //!
 //! # What it relies on
 //!
@@ -95,8 +95,9 @@ const SURCHARGE: u64 = 16;
 /// what is written may be as dead as what it removes.
 const RECLAIM_RATE: u64 = 3;
 
-/// A fold of some stripes rather than all takes this many neighbours.
+/// Wait for a wide fold during writes. At rest trade some width for reads.
 const FOLD_WIDTH: usize = 16;
+const QUIET_WIDTH: usize = 4;
 
 /// Ceilings, and the table size that everything is measured in.
 #[derive(Clone, Copy, Debug)]
@@ -113,7 +114,7 @@ pub(super) struct Limits {
     pub(super) wave: usize,
     /// Key runs in a keyspace's part of the open wave at which flushes pause.
     pub(super) runs: usize,
-    /// Stripes a keyspace may have before some are folded while it is loaded.
+    /// Minimum width of a fold charged to writers for stripe pressure.
     pub(super) stripes: usize,
 }
 
@@ -130,13 +131,8 @@ impl Limits {
             // A wave at rest has 30, and more are in merges the faster
             // tables come.
             runs: 48 + workers / 2,
-            stripes: 64,
+            stripes: FOLD_WIDTH,
         }
-    }
-
-    /// Stripes outside an open fold at which flushes pause.
-    fn most_stripes(&self) -> usize {
-        self.stripes + FOLD_WIDTH
     }
 
     /// Raw input bytes that may wait for a gather before flushes pause.
@@ -153,8 +149,8 @@ impl Limits {
 /// How hard a keyspace is being written, judged by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Writers {
-    /// Writers could keep the workers busy: a full wave may wait, and folds
-    /// are left for later. Always so while a writer of the keyspace waits.
+    /// Writers could keep the workers busy. Hold back speculative work.
+    /// Always so while a writer of the keyspace waits.
     Pressing,
     /// Workers finished the preceding work before the next table arrived.
     Light,
@@ -444,7 +440,7 @@ struct Space {
     fold: Option<Fold>,
     /// Bytes in stripes that newer stripes replace or delete.
     dead: u64,
-    /// Raw input available for optional folds, including dictionary refresh.
+    /// Unspent input available for early folds, including dictionary refresh.
     credit: u64,
     /// The ceiling it is at.
     stop: Option<Stop>,
@@ -471,57 +467,49 @@ impl Space {
         self.stripes.iter().map(|stripe| stripe.size).sum()
     }
 
-    /// Why a fold cannot wait for idle workers, if it cannot.
-    fn needs_fold(&self, limits: &Limits) -> Option<Reason> {
-        // At one third dead the pass costs at most three estimated
-        // bytes of input per byte it frees, matching the reclaim rate.
-        if self.stripes.len() > 1 && self.dead >= self.packed().div_ceil(RECLAIM_RATE) {
-            Some(Reason::Space)
-        } else if self.stripes.len() > limits.stripes {
-            Some(Reason::Stripes)
-        } else {
-            None
-        }
-    }
-
-    /// The stripes to fold next.
+    /// Take the widest qualifying suffix. Before a size-triggered fold,
+    /// the preceding stripe (if any) outweighs the entire suffix. The next
+    /// size-triggered fold involving its output must at least double it,
+    /// whether it starts at the output or reaches farther back.
     fn choose_fold(&self, limits: &Limits) -> Option<(Range<usize>, Reason)> {
-        let stripes = &self.stripes;
-        let count = stripes.len();
-        let need = self.needs_fold(limits);
-        if need == Some(Reason::Space) {
+        let count = self.stripes.len();
+        let mut suffix = self.packed();
+        if count > 1 && self.dead >= suffix.div_ceil(RECLAIM_RATE) {
             return Some((0..count, Reason::Space));
         }
-        if self.writers != Writers::Pressing && self.sealed.is_empty() {
-            let mut suffix = self.packed();
-            if self.final_pass() && suffix <= self.credit {
-                return Some((0..count, Reason::Tidy));
-            }
-            // Below the budget for a full pass, consolidate affordable
-            // neighbours. Leave at least half an old stripe's size to
-            // accumulate before touching it.
-            for (at, stripe) in stripes.iter().enumerate() {
-                let newer = suffix - stripe.size;
-                if at + 1 < count && suffix <= self.credit && newer >= stripe.size.div_ceil(2) {
-                    return Some((at..count, Reason::Tidy));
-                }
-                suffix = newer;
-            }
+        if self.final_pass() && suffix <= self.credit {
+            return Some((0..count, Reason::Tidy));
         }
-        let reason = need?;
-        let cost = |at: &usize| -> u64 {
-            let group = &stripes[*at..at + FOLD_WIDTH];
-            group.iter().map(|stripe| stripe.size).sum()
-        };
-        let at = (0..=count - FOLD_WIDTH).min_by_key(cost)?;
-        Some((at..at + FOLD_WIDTH, reason))
+
+        let quiet = self.writers == Writers::Still && self.sealed.is_empty();
+        for (at, stripe) in self.stripes.iter().enumerate() {
+            let newer = suffix - stripe.size;
+            let width = count - at;
+            if width >= limits.stripes && newer >= stripe.size {
+                return Some((at..count, Reason::Stripes));
+            }
+            // At rest accept narrower folds, spending credit for any
+            // that combine less than an old stripe's worth of new data.
+            if quiet
+                && (width >= QUIET_WIDTH && newer >= stripe.size
+                    || suffix <= self.credit && newer >= stripe.size.div_ceil(2))
+            {
+                return Some((at..count, Reason::Tidy));
+            }
+            suffix = newer;
+        }
+        None
     }
 
     fn at_ceiling(&self, limits: &Limits) -> Option<Stop> {
-        let folding = self.fold.as_ref().map_or(0, |fold| fold.stripes.len());
+        // Leave one more group of headroom while the preceding fold runs.
+        let full = self
+            .fold
+            .as_ref()
+            .is_some_and(|fold| self.stripes.len() - fold.stripes.end >= limits.stripes);
         if self.open.runs.len() >= limits.runs {
             Some(Stop::Runs)
-        } else if self.stripes.len() - folding >= limits.most_stripes() {
+        } else if full {
             Some(Stop::Stripes)
         } else {
             None
@@ -1198,11 +1186,12 @@ impl Planner {
         let Some(space) = self.spaces.get_mut(&id) else {
             return;
         };
-        let need = space.needs_fold(&self.limits);
+        let choice = space.choose_fold(&self.limits);
         if let Some(fold) = &mut space.fold {
             if !self.jobs[&fold.job].pieces.untouched() {
                 if fold.reason == Reason::Tidy
-                    && let Some(reason) = need
+                    && let Some((_, reason)) = choice
+                    && reason != Reason::Tidy
                     && let Some(job) = self.jobs.get_mut(&fold.job)
                 {
                     fold.reason = reason;
@@ -1214,7 +1203,7 @@ impl Planner {
             self.jobs.remove(&fold.job);
             space.fold = None;
         }
-        let Some((stripes, reason)) = space.choose_fold(&self.limits) else {
+        let Some((stripes, reason)) = choice else {
             return;
         };
         let inputs = &space.stripes[stripes.clone()];

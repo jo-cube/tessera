@@ -640,9 +640,11 @@ fn scenarios() -> Vec<Scenario> {
     vec![
         new("random 64M", 0, 1, Keys::New, 2.1, load(64)),
         new("random 200M", 0, 1, Keys::New, 3.1, load(200)),
-        new("random 1B", 0, 1, Keys::New, 3.1, load(1000)),
-        new("random 3B", 0, 1, Keys::New, 3.1, load(3000)),
-        new("random 6B", 0, 1, Keys::New, 4.1, load(6000)),
+        // These cross one or two doublings of a full group of waves
+        // before the final pass. Pay for those folds even under load.
+        new("random 1B", 0, 1, Keys::New, 4.1, load(1000)),
+        new("random 3B", 0, 1, Keys::New, 4.1, load(3000)),
+        new("random 6B", 0, 1, Keys::New, 5.1, load(6000)),
         new("ordered 200M", 0, 1, Keys::Ordered, 1.1, load(200)),
         new("64M in 2000 keyspaces", 0, 2000, Keys::New, 2.1, load(64)),
         new("500M in 2000 keyspaces", 0, 2000, Keys::New, 3.1, load(500)),
@@ -652,7 +654,7 @@ fn scenarios() -> Vec<Scenario> {
         new("32M at 10K/s on 64M", 64, 1, Keys::New, 7.0, trickle(1e4)),
         new("32M at 100K/s on 64M", 64, 1, Keys::New, 7.0, trickle(1e5)),
         new("1B, 2 s pause every 20M", 0, 1, Keys::New, 4.1, pauses),
-        new("2.5B twice, 30 s between", 0, 1, Keys::New, 4.1, resumed),
+        new("2.5B twice, 30 s between", 0, 1, Keys::New, 4.2, resumed),
         new("1B updates of 64M keys", 64, 1, some, 4.1, load(1000)),
     ]
 }
@@ -661,7 +663,10 @@ fn play_and_check(machine: Machine, scenario: &Scenario) {
     let outcome = play(machine, Limits::new(TABLE, machine.workers), scenario);
     assert!(outcome.compressions <= scenario.compressions);
     assert!(outcome.waiting <= 1.0);
-    assert!(outcome.stopped_idle < 0.001);
+    // On shared cores even a stopped writer can leave a worker idle
+    // waiting for the last interval of a wide fold or gather.
+    let idle = if machine.writers == 0 { 0.001 } else { 0.002 };
+    assert!(outcome.stopped_idle < idle);
     if scenario.name.contains("bursts") {
         assert!(outcome.runs_added <= 3);
     }
@@ -718,6 +723,47 @@ fn settings_compared() {
         };
         for at in [0, 1, 3] {
             play(FIFTEEN, limits, &all[at]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn steady_arrivals_and_frozen_tables() {
+    let mut p = Planner::new(Limits::new(TABLE, FIVE.workers));
+    p.add_space(0, &[1600 * TABLE]);
+    let mut counts = Vec::new();
+    let mut folded = 0;
+    for n in 1..=3000 {
+        // More than a second between arrivals, short of the quiet deadline.
+        p.set_writers(0, Writers::Light);
+        tests::flush(&mut p, TABLE, false);
+        folded += tests::work(&mut p).get(&Kind::Fold).copied().unwrap_or(0);
+        p.set_writers(0, Writers::Still);
+        folded += tests::work(&mut p).get(&Kind::Fold).copied().unwrap_or(0);
+        counts.push(p.spaces[&0].stripes.len());
+        if [100, 300, 1000, 3000].contains(&n) {
+            println!(
+                "{n} arrivals: mean {:.2} max {} folded {:.3}",
+                counts[n / 2..].iter().sum::<usize>() as f64 * 2.0 / n as f64,
+                counts.iter().max().unwrap(),
+                folded as f64 / TABLE as f64 / n as f64
+            );
+        }
+    }
+    for machine in [FIVE, FIFTEEN, SIXTY_FOUR] {
+        for scenario in scenarios().iter().take(2) {
+            for tables in [2, 4] {
+                println!("frozen {tables}");
+                play(
+                    machine,
+                    Limits {
+                        tables,
+                        ..Limits::new(TABLE, machine.workers)
+                    },
+                    scenario,
+                );
+            }
         }
     }
 }

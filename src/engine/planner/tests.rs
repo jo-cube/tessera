@@ -523,7 +523,7 @@ fn long_planner_model() {
 }
 
 /// Flushes a table of `size` bytes into keyspace 0 and returns where it went.
-fn flush(planner: &mut Planner, size: u64, above: bool) -> Published {
+pub(super) fn flush(planner: &mut Planner, size: u64, above: bool) -> Published {
     flush_cost(planner, size, above, size / 16)
 }
 
@@ -552,7 +552,7 @@ fn flush_cost(planner: &mut Planner, size: u64, above: bool, waiting_cost: u64) 
 }
 
 /// Does all work on offer and returns the bytes written by each kind of job.
-fn work(planner: &mut Planner) -> BTreeMap<Kind, u64> {
+pub(super) fn work(planner: &mut Planner) -> BTreeMap<Kind, u64> {
     let mut written = BTreeMap::new();
     while let Some(piece) = planner.claim() {
         let job = &planner.jobs[&piece.job];
@@ -773,49 +773,85 @@ fn refreshing_a_dictionary_charges_the_whole_stripe_once() {
 }
 
 #[test]
-fn every_pause_pays_at_most_three_passes_of_new_data_plus_quiet_time() {
-    // Include very uneven bursts, repeated settles, and a long trickle.
-    // Count input on the first claim, even if a worker gives the piece back.
+fn steady_and_uneven_arrivals_bound_both_stripes_and_fold_input() {
     let table = 1024;
-    for initial in [table, 16 * table, 1024 * table] {
+    for (base, uneven, pause) in [
+        (1600, false, false),
+        (1, true, true),
+        (16, true, false),
+        (1024, true, true),
+    ] {
+        let initial = base * table;
         let mut p = Planner::new(Limits::new(table, 4));
         p.add_space(0, &[initial]);
         let mut rng = Rng(7);
-        let (mut written, mut quiet, mut tidy) = (0, 0, 0);
-        for step in 0..500 {
-            let bytes = if step < 250 {
-                table / 8
-            } else {
+        let (mut written, mut quiet, mut folded, mut paid) = (0, 0, 0, 0);
+        let mut smallest = table;
+        for step in 1..=3000 {
+            let bytes = if uneven {
                 1 + rng.below(table as usize) as u64
+            } else {
+                table
             };
-            p.set_writers(0, Writers::Pressing);
+            smallest = smallest.min(bytes);
+            p.set_writers(0, Writers::Light);
             flush(&mut p, bytes, false);
             written += bytes;
-            p.set_writers(0, Writers::Still);
-            for pause in 0..2 {
+            for writers in [Writers::Light, Writers::Still, Writers::Still] {
+                p.set_writers(0, writers);
                 while let Some(piece) = p.claim() {
                     let job = &p.jobs[&piece.job];
-                    if piece.kind == Kind::Fold
-                        && piece.index == 0
-                        && p.spaces[&0].fold.as_ref().unwrap().reason == Reason::Tidy
-                    {
-                        tidy += job.size;
-                        assert!(tidy <= 3 * written + quiet);
+                    if piece.kind == Kind::Fold && piece.index == 0 {
+                        // Count a job once on first claim. The short, early
+                        // folds must still fit the budget even over many drains.
+                        if p.spaces[&0].credit >= job.size {
+                            paid += job.size;
+                            assert!(paid <= 3 * written + quiet);
+                        }
+                        folded += job.size;
+                        let levels = (written / smallest).ilog2();
+                        assert!(folded <= (4 + u64::from(levels)) * written + quiet);
                     }
                     let size = job.share(piece.index + 1) - job.share(piece.index);
                     p.finish(piece, size, 0);
                 }
-                p.set_writers(0, Writers::Still);
-                if pause == 0
-                    && (step % 47 == 46 || step == 499)
-                    && let Some((shortfall, periods)) = p.unpaid(0)
-                {
-                    quiet += periods * table;
-                    p.pay_idle(0, shortfall);
+                if writers == Writers::Still {
+                    let count = p.spaces[&0].stripes.len();
+                    let levels = ((initial + written) / smallest).ilog2() as usize;
+                    assert!(count < QUIET_WIDTH + levels);
+                    if (pause && step % 47 == 0 || step == 3000)
+                        && let Some((shortfall, periods)) = p.unpaid(0)
+                    {
+                        quiet += periods * table;
+                        p.pay_idle(0, shortfall);
+                    }
                 }
             }
         }
         assert_eq!(stripes(&p), [initial + written]);
-        assert!(tidy >= initial);
+        assert!(folded >= initial);
+    }
+}
+
+#[test]
+fn wide_folds_bound_active_stripes_even_without_a_pause() {
+    for writers in [Writers::Light, Writers::Pressing] {
+        let mut p = Planner::new(Limits {
+            wave: 1,
+            ..Limits::new(1024, 4)
+        });
+        p.add_space(0, &[1600 * 1024]);
+        p.set_writers(0, writers);
+        let mut folded = 0;
+        for n in 1..=3000u64 {
+            flush(&mut p, 1024, false);
+            folded += work(&mut p).get(&Kind::Fold).copied().unwrap_or(0);
+            let count = p.spaces[&0].stripes.len();
+            assert!(count < FOLD_WIDTH + (1600 + n).ilog2() as usize);
+            assert!(folded <= (1 + u64::from(n.ilog2())) * n * 1024);
+            if n < FOLD_WIDTH as u64 {
+                assert_eq!(folded, 0);
+            }
+        }
     }
 }
