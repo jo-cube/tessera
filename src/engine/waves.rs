@@ -325,6 +325,7 @@ impl Pool {
                     }
                 }
                 if piece.kind == Kind::Flush {
+                    scratch.release_gather();
                     self.flush(core, piece)
                 } else {
                     self.compact(core, piece, &mut scratch)

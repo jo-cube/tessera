@@ -13,11 +13,11 @@ use std::collections::HashMap;
 
 const SLOTS: usize = 32;
 const DIRECTORY: usize = (SLOTS + 1) * 2;
-const TARGET: usize = 16 << 10;
+const TARGET: usize = 32 << 10;
 const MAX_PAGES: usize = 1 << 11;
 const SCAN_PAGES: usize = (2 << 20) / TARGET;
 // One page per table in a full wave, plus room for flush slice boundaries.
-const GATHER_PAGES: usize = (20 << 20) / TARGET;
+const GATHER_PAGES: usize = (40 << 20) / TARGET;
 const EMPTY_SLOT: u16 = u16::MAX;
 
 struct Backing {

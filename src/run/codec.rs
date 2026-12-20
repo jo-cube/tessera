@@ -42,7 +42,7 @@ impl From<Codec> for Encoding {
 }
 
 pub(super) const ZSTD_LEVEL: i32 = 3;
-pub(super) const WAITING_LEVEL: i32 = -3;
+pub(super) const WAITING_LEVEL: i32 = 1;
 
 /// Conservative allowance for dictionary and probe scratch.
 pub(super) const CDICT_ALLOWANCE: usize = 2 << 20;
@@ -121,38 +121,20 @@ impl<'d> Compressor<'d> {
     /// Configures bounded-buffer compression and attaches the shared prepared
     /// dictionary, if any.
     pub(super) fn begin_segment(&mut self, block_len: usize) {
-        self.begin(
-            block_len,
-            ZSTD_LEVEL,
-            self.literals,
-            self.dictionary.map(|d| &d.cdict),
-        );
+        self.begin(block_len, ZSTD_LEVEL, self.dictionary.map(|d| &d.cdict));
     }
 
-    /// A prepared dictionary supplies its own compression parameters. Negative
-    /// levels disable Huffman literals by default, so re-enable them unless
-    /// the caller asked for raw literals to keep waiting waves compact.
+    /// A prepared dictionary supplies its own compression parameters.
     pub(super) fn begin_waiting(&mut self, block_len: usize) {
         let tables = self
             .dictionary
             .map(|d| d.waiting.as_ref().unwrap_or(&d.cdict));
-        let literals = if matches!(self.literals, ParamSwitch::Disable) {
-            ParamSwitch::Disable
-        } else {
-            ParamSwitch::Enable
-        };
-        self.begin(block_len, WAITING_LEVEL, literals, tables);
+        self.begin(block_len, WAITING_LEVEL, tables);
     }
 
-    fn begin(
-        &mut self,
-        block_len: usize,
-        level: i32,
-        literals: ParamSwitch,
-        tables: Option<&'d CDict<'static>>,
-    ) {
+    fn begin(&mut self, block_len: usize, level: i32, tables: Option<&'d CDict<'static>>) {
         if let Some(ctx) = &mut self.zstd {
-            set_level(ctx, literals, block_len, level);
+            set_level(ctx, self.literals, block_len, level);
             if let Some(dict) = tables {
                 ctx.ref_cdict(dict).expect("shared prepared dictionary");
             } else {

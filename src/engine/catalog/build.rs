@@ -85,6 +85,7 @@ impl Work {
             let mut rows = 0usize;
             let data = waiting::split_full(&inputs, span, &mut |span| {
                 if self.job.kind == Kind::Merge {
+                    scratch.release_gather();
                     let target = (self.job.size / FILES).max(SMALLEST_FILE);
                     return Ok(waiting::merge(pool, &inputs, span, target, |_| true)?
                         .into_iter()
