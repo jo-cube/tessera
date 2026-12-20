@@ -609,9 +609,27 @@ impl<'a> Position<'a> {
     }
 }
 
+/// Lifetime counters survive resets of the per-scan page cache.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Default)]
+pub(crate) struct PageWork {
+    pub(crate) loads: u64,
+    pub(crate) decoded: u64,
+    pub(crate) crc: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Values(Decoder);
 impl Values {
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn work(&self) -> &PageWork {
+        &self.0.work
+    }
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn context_bytes(&self) -> usize {
+        self.0.decoder.context_bytes()
+    }
+
     pub(crate) fn scan() -> Self {
         Self(Decoder::scan())
     }

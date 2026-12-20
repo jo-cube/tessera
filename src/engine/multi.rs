@@ -1,7 +1,7 @@
 //! Batched lookups: one index sort, table passes, then one ordered pass per
 //! run group. Values and metadata use reusable arenas; no per-key allocation.
 use super::*;
-use crate::run::ReadWorkspace;
+use crate::run::{ReadWorkspace, waiting};
 use records::RecordCache;
 use std::ops::Range;
 
@@ -15,7 +15,7 @@ struct Hit {
     hash: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct Workspace {
     order: Vec<usize>,
     probes: Vec<usize>,
@@ -25,6 +25,8 @@ pub(super) struct Workspace {
     values: Vec<u8>,
     unresolved: usize,
     read: ReadWorkspace,
+    pub(super) waiting: Option<Box<waiting::Values>>,
+    key: Vec<u8>,
 }
 
 impl Workspace {
@@ -37,6 +39,11 @@ impl Workspace {
             + self.hits.capacity() * size_of::<Hit>()
             + self.values.capacity()
             + self.read.retained_bytes()
+            + self.key.capacity()
+            + self
+                .waiting
+                .as_ref()
+                .map_or(0, |w| size_of::<waiting::Values>() + w.retained_bytes())
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
@@ -284,17 +291,139 @@ impl Workspace {
             .map(|hit| hit.value.as_ref().map(|range| &self.values[range.clone()]))
     }
 
+    /// Resolve distinct keys against their own tables in one cut. Duplicates
+    /// share a range in the value arena, even for large values.
+    fn cut<'a, K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        prefix: KeyPrefix,
+        tables: impl Fn(usize) -> &'a [TableView],
+        picture: Option<&catalog::Picture>,
+    ) -> Result<(), ReadError> {
+        let mut previous: Option<usize> = None;
+        self.order.retain(|&i| {
+            if let Some(j) = previous
+                && keys[i].as_ref() == keys[j].as_ref()
+            {
+                // The directory uses input for run ranks. In a cut its
+                // only nonzero use is the one-based index of a duplicate's owner.
+                self.hits[i].input = j + 1;
+                self.hits[i].memory = true;
+                self.unresolved -= 1;
+                return false;
+            }
+            previous = Some(i);
+            true
+        });
+        for &i in &self.order {
+            let key = keys[i].as_ref();
+            let p = self.partitions.get(i).copied().unwrap_or(0);
+            let hit = &mut self.hits[i];
+            for table in tables(p) {
+                if table
+                    .read(prefix.key(key), |v| hit.set(v, 0, &mut self.values))
+                    .is_some()
+                {
+                    hit.memory = true;
+                    self.unresolved -= 1;
+                    break;
+                }
+            }
+        }
+        if let Some(picture) = picture {
+            self.picture(keys, picture)?;
+        }
+        if self.order.len() != keys.len() {
+            for i in 0..keys.len() {
+                let hit = &self.hits[i];
+                if hit.input != 0 {
+                    self.hits[i].value = self.hits[hit.input - 1].value.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit files in key order within each row, newest row first. A deletion
+    /// decides a key just like a value. Page addresses last only for this cut.
     fn picture<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
         picture: &catalog::Picture,
     ) -> Result<(), ReadError> {
-        let mut point = catalog::read::Point::default();
-        for (hit, key) in self.hits.iter_mut().zip(keys) {
-            if hit.seq.is_none()
-                && let Some(version) = point.get(picture, key.as_ref())?
-            {
-                hit.set(version, 0, &mut self.values);
+        use catalog::Data;
+        if let Some(waiting) = &mut self.waiting {
+            waiting.reset();
+        }
+        for row in picture.newest() {
+            if self.unresolved == 0 {
+                break;
+            }
+            let mut next = 0;
+            while next < self.order.len() {
+                let i = self.order[next];
+                if self.hits[i].seq.is_some() {
+                    next += 1;
+                    continue;
+                }
+                let Some(held) = row.at_or_after(keys[i].as_ref()) else {
+                    break;
+                };
+                let (first, last) = held.bounds();
+                let data = &held.data;
+                self.probes.clear();
+                while next < self.order.len() {
+                    let index = self.order[next];
+                    let key = keys[index].as_ref();
+                    if key > last {
+                        break;
+                    }
+                    next += 1;
+                    let hit = &mut self.hits[index];
+                    if key < first || hit.seq.is_some() {
+                        continue;
+                    }
+                    match data {
+                        Data::Packed(run) => {
+                            if !run.excludes(key, &mut hit.hash) {
+                                self.probes.push(index);
+                            }
+                        }
+                        Data::Waiting(file) => {
+                            if file.filter_matches(&mut hit.hash, key) == Some(false) {
+                                continue;
+                            }
+                            if let Some(mut pos) =
+                                waiting::Position::seek_with(file, key, held.end(), &mut self.key)?
+                            {
+                                self.key = pos.take_key();
+                                if self.key == key {
+                                    let value = self.waiting.get_or_insert_default().load(&pos)?;
+                                    hit.set(
+                                        Version {
+                                            seq: pos.head().1,
+                                            value,
+                                        },
+                                        0,
+                                        &mut self.values,
+                                    );
+                                    self.unresolved -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Data::Packed(run) = data
+                    && !self.probes.is_empty()
+                {
+                    run.view()
+                        .get_many(keys, &self.probes, &mut self.read, |i, found| {
+                            if let Some(version) = found {
+                                self.hits[i].set(version, 0, &mut self.values);
+                                self.unresolved -= 1;
+                            }
+                        })?;
+                }
             }
         }
         Ok(())
@@ -311,6 +440,9 @@ impl Workspace {
         self.prepare(keys);
         let count = view.part_ranges.as_ref().map_or(1, |r| r.len());
         self.route_keys(keys, partition, count);
+        if view.pictures.is_some() {
+            return self.cut(keys, prefix, |p| view.tables_for(p), view.picture(prefix));
+        }
         let filter = !self.partitions.is_empty();
         let touched = std::mem::take(&mut self.touched);
         for &p in &touched {
@@ -321,9 +453,6 @@ impl Workspace {
             }
         }
         self.touched = touched;
-        if let Some(picture) = view.picture(prefix) {
-            return self.picture(keys, picture);
-        }
         self.runs(keys, runs)
     }
 
@@ -396,6 +525,16 @@ impl Workspace {
             }
         }
         self.read.trim(bytes);
+        if self.key.capacity() > bytes {
+            self.key = Vec::new();
+        }
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.retained_bytes() > bytes)
+        {
+            self.waiting = None;
+        }
     }
 }
 
@@ -421,6 +560,22 @@ impl Core {
             self.reader_cache(cache_slot);
         }
         let cache = cache_slot.as_ref().unwrap();
+        if let Some(pool) = &self.waves {
+            let first = multi.touched[0];
+            let slots = first..multi.touched.last().unwrap() + 1;
+            let pins = pins::Pins::take(self, pool, cache, keyspace, slots);
+            if !live.load(Ordering::Acquire) {
+                return Err(UpdateError::KeyspaceDropped.into());
+            }
+            let result = multi.cut(
+                keys,
+                KeyPrefix::new(keyspace),
+                |p| pins.tables(Some(p)),
+                pins.picture(keyspace),
+            );
+            pins.put(self, cache);
+            return Ok(result?);
+        }
         let taken;
         {
             let prefix = KeyPrefix::new(keyspace);
@@ -464,15 +619,6 @@ impl Core {
             }
             multi.touched = touched;
             if multi.unresolved == 0 {
-                return Ok(());
-            }
-            if let Some(pool) = &self.waves {
-                let picture = pool.picture(keyspace);
-                drop(inline);
-                drop(overflow);
-                if let Some(picture) = picture {
-                    multi.picture(keys, &picture)?;
-                }
                 return Ok(());
             }
             taken = self.take_directories(cache);

@@ -432,8 +432,9 @@ reader looks at the version again after its cut, so it never misses a table
 it needs. Reserving job inputs leaves cached pictures valid. A reader moves
 its pins out during use and returns them only if the version still matches;
 publications evict idle ones outside the scheduler lock. A scan keeps its
-pins until the next reader call or drop. Multi-gets still take partition
-read locks. Catalog lookups and scans over published data take a private
+pins until the next reader call or drop. Multi-gets take one cut spanning the routed
+partitions. They look up each distinct key once, walking files newest row
+first in key order and decoding each admitted packed block once per file. Catalog lookups and scans over published data take a private
 admission lock and check the closed flag. Close sets that flag before
 draining registered readers, so it also excludes readers registered later.
 A gather samples older stripe filters to estimate replaced bytes.

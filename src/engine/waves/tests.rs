@@ -326,6 +326,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
         if table {
             ks.put(b"table", b"2").unwrap();
         }
+        let partitions = e.core.write_all_partitions();
         let shared = e.core.write_shared();
         let scheduler = e.core.waves.as_ref().unwrap().state.lock().unwrap();
         let (done, read) = std::sync::mpsc::channel();
@@ -333,6 +334,12 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
             scope.spawn(|| {
                 let mut reader = e.reader();
                 let hit = reader.get(&ks, b"run").unwrap().is_some();
+                let keys: &[&[u8]] = &[b"run", b"table", b"run"];
+                let values = reader.multi_get(&ks, keys).unwrap();
+                assert_eq!(values[0], Some(b"1".as_slice()));
+                assert_eq!(values[1], table.then_some(b"2".as_slice()));
+                assert_eq!(values[2], values[0]);
+                drop(values);
                 let mut scan = reader.range(&ks, ..);
                 let mut rows = 0;
                 while scan.next().unwrap().is_some() {
@@ -343,6 +350,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
             let seen = read.recv_timeout(crate::test_support::HANG_GUARD);
             drop(scheduler);
             drop(shared);
+            drop(partitions);
             assert_eq!(seen, Ok((true, 1 + usize::from(table))));
         });
     }

@@ -47,8 +47,8 @@ struct Rest {
 }
 
 /// A whole file or the rest of one. Files of a row are in key order.
-struct Held {
-    data: Data,
+pub(super) struct Held {
+    pub(super) data: Data,
     rest: Option<Rest>,
     _charge: Charge,
 }
@@ -105,7 +105,7 @@ impl File {
 }
 
 impl Held {
-    fn bounds(&self) -> (&[u8], &[u8]) {
+    pub(super) fn bounds(&self) -> (&[u8], &[u8]) {
         if let Some(rest) = &self.rest {
             return (&rest.first, &rest.last);
         }
@@ -118,7 +118,7 @@ impl Held {
         }
     }
 
-    fn end(&self) -> usize {
+    pub(super) fn end(&self) -> usize {
         match (&self.rest, &self.data) {
             (Some(rest), _) => rest.end,
             (None, Data::Waiting(keys)) => keys.n,
@@ -224,7 +224,7 @@ enum Form {
 }
 
 #[derive(Clone)]
-struct Row {
+pub(super) struct Row {
     id: Id,
     form: Form,
     owner: Option<Id>,
@@ -234,6 +234,13 @@ struct Row {
 }
 
 impl Row {
+    /// The first file that can contain this or a later probe.
+    pub(super) fn at_or_after(&self, key: &[u8]) -> Option<&Held> {
+        self.files
+            .get(self.files.partition_point(|f| f.max_key() < key))
+            .map(|file| &**file)
+    }
+
     /// Positions of the files that reach into a span.
     fn touched(&self, span: Span<'_>) -> Range<usize> {
         if span.hi.is_some_and(|hi| hi <= span.lo) {
@@ -298,6 +305,10 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    pub(super) fn newest(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().rev()
+    }
+
     fn new(ledger: &Arc<Ledger>, space: SpaceId, mut rows: Vec<Row>) -> Arc<Self> {
         let mut start = 0;
         let mut settled = true;

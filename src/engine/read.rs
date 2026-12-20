@@ -928,7 +928,7 @@ impl<'a> Reader<'a> {
     #[cfg(any(test, feature = "diagnostics"))]
     fn cumulative(&self) -> ReaderCounters {
         let Buffers { logical, multi, .. } = &self.buffers;
-        ReaderCounters {
+        let mut total = ReaderCounters {
             blocks_loaded: logical.blocks_loaded() + multi.blocks_loaded(),
             values_loaded: logical.values_loaded() + multi.values_loaded(),
             decoded_bytes: logical.decoded_bytes() + multi.decoded_bytes(),
@@ -946,7 +946,11 @@ impl<'a> Reader<'a> {
             crc_bytes: 0,
             capacity: logical.capacity() + multi.capacity(),
             context_bytes: logical.context_bytes() + multi.context_bytes(),
+        };
+        if let Some(values) = &multi.waiting {
+            total.add_pages(values);
         }
+        total
     }
 
     /// As [`ReaderDiagnostics::counters`](super::diagnostics::ReaderDiagnostics::counters).
@@ -1039,7 +1043,7 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks loaded, each a decompression for a compressed run. Memo and
+    /// Run blocks and waiting value pages loaded, each a decompression when compressed. Memo and
     /// block-cache hits do not load a block.
     pub blocks_loaded: u64,
     /// Blocks loaded or completed with their values, not their keys alone.
@@ -1060,6 +1064,22 @@ pub struct ReaderCounters {
     pub capacity: usize,
     /// Bytes held by Zstandard decompression contexts, outside the Rust heap.
     pub context_bytes: usize,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl ReaderCounters {
+    pub(super) fn add_pages(&mut self, values: &crate::run::waiting::Values) {
+        let work = values.work();
+        self.blocks_loaded += work.loads;
+        self.values_loaded += work.loads;
+        self.decoded_bytes += work.decoded;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.crc_bytes += work.crc;
+        }
+        self.capacity += values.retained_bytes() - values.context_bytes();
+        self.context_bytes += values.context_bytes();
+    }
 }
 
 /// The values of one [`Reader::multi_get`], one per key in input order.

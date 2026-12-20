@@ -118,7 +118,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
         for _ in 0..120 {
             world.act();
             let since = world.count() - 1;
-            match world.below(4) {
+            match world.below(5) {
                 0 => {
                     let key = key(world.below(40));
                     let found = reader.get(ks, &key).unwrap().map(<[u8]>::to_vec);
@@ -142,6 +142,14 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
                 2 => {
                     let found = all(&mut reader, ks);
                     world.check(since, &found, State::clone);
+                }
+                3 => {
+                    let keys: Vec<_> = (0..60).map(|_| key(world.below(42))).collect();
+                    let values = reader.multi_get(ks, &keys).unwrap();
+                    let found: Vec<_> = values.iter().map(|v| v.map(<[u8]>::to_vec)).collect();
+                    world.check(since, &found, |state| {
+                        keys.iter().map(|k| state.get(k).cloned()).collect()
+                    });
                 }
                 _ => {
                     let snapshot = engine.snapshot();
@@ -271,6 +279,10 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
                     let point = reader.get(ks, &key).unwrap().unwrap();
                     let point = u64::from_be_bytes(point[..8].try_into().unwrap());
                     assert!(point >= before[writer]);
+                    let keys: Vec<_> = (0..GROUP).map(|i| member(writer as u64, i)).collect();
+                    let values = reader.multi_get(ks, &keys).unwrap();
+                    assert!(values.iter().all(|v| *v == values[0]));
+                    drop(values);
                     let now = if rng.below(4) == 0 {
                         assert_eq!(groups(&mut held.reader()), then);
                         held = engine.snapshot();

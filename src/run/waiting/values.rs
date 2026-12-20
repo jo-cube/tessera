@@ -472,7 +472,9 @@ struct Cache {
 
 #[derive(Default)]
 pub(super) struct Decoder {
-    decoder: Decompressor,
+    pub(super) decoder: Decompressor,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) work: super::PageWork,
     raw: Vec<u8>,
     raw_len: usize,
     last: Option<(usize, u32)>,
@@ -676,6 +678,14 @@ impl Decoder {
             }
             self.raw_len = f.decoded_len;
             self.loads += 1;
+            #[cfg(any(test, feature = "diagnostics"))]
+            {
+                self.work.loads += 1;
+                self.work.decoded += f.decoded_len as u64;
+                if f.codec != Codec::None {
+                    self.work.crc += (frame::HEADER_LEN + f.stored.len()) as u64;
+                }
+            }
             self.last = Some(id);
         }
         if let Some(cache) = &mut self.cache
