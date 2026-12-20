@@ -31,6 +31,7 @@ impl Core {
             failed: AtomicBool::new(false),
             published: AtomicU64::new(0),
             pictures: Mutex::default(),
+            tail_period: TAIL_PERIOD,
             #[cfg(test)]
             before: Mutex::new(None),
             state: Mutex::new(State {
@@ -40,6 +41,8 @@ impl Core {
                 deadlines: std::collections::BTreeSet::new(),
                 train_check: std::collections::BTreeSet::new(),
                 training: false,
+                tail: None,
+                tail_busy: false,
                 timer: false,
                 stop: false,
                 failure: None,
@@ -68,6 +71,29 @@ pub(super) struct Pool {
     failed: AtomicBool,
     /// Sequence through the last whole cohort installed in the catalogs.
     published: AtomicU64,
+    tail_period: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct TailWatch {
+    next_check: Instant,
+    silent_since: Instant,
+    last_seq: u64,
+    rate_since: Instant,
+    rate_bytes: usize,
+}
+
+impl TailWatch {
+    fn new(now: Instant, period: Duration, seq: u64, bytes: usize) -> Self {
+        let step = (period / 5).max(Duration::from_millis(1));
+        Self {
+            next_check: now + step,
+            silent_since: now,
+            last_seq: seq,
+            rate_since: now,
+            rate_bytes: bytes,
+        }
+    }
 }
 
 struct State {
@@ -77,6 +103,8 @@ struct State {
     deadlines: std::collections::BTreeSet<(Instant, u32)>,
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
+    tail: Option<TailWatch>,
+    tail_busy: bool,
     timer: bool,
     stop: bool,
     failure: Option<BackgroundError>,
@@ -101,15 +129,20 @@ struct Table {
     batches: flush::Batches,
 }
 
+#[derive(Clone, Copy)]
 enum Task {
     Piece(Piece),
     Train(u32),
+    Tail(TailWatch),
 }
 
 const SILENCE: Duration = Duration::from_secs(1);
 /// A table frozen within this interval of the previous one indicates an active
 /// write stream (even a single saturated writer of tiny or RMW records).
 const PRESS: Duration = Duration::from_millis(750);
+/// Idle or trickle period after which an active table above the quiet-tail
+/// threshold is frozen and flushed.
+const TAIL_PERIOD: Duration = Duration::from_secs(5);
 
 impl State {
     fn quiet(&mut self, now: Option<Instant>) {
@@ -123,7 +156,17 @@ impl State {
     }
 
     fn is_idle(&self) -> bool {
-        self.planner.idle() && !self.training && self.train_check.is_empty()
+        self.planner.idle() && !self.training && self.train_check.is_empty() && !self.tail_busy
+    }
+
+    fn earliest_deadline(&self) -> Option<Instant> {
+        match (
+            self.deadlines.first().map(|&(at, _)| at),
+            self.tail.as_ref().map(|w| w.next_check),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn refresh_stale(&mut self, id: u32) {
@@ -141,9 +184,20 @@ impl Pool {
         self.failed.load(Ordering::Acquire)
     }
 
+    /// Arms the active-tail watch when active memtable memory crosses the
+    /// quiet-tail floor and no watch is already pending.
+    pub(super) fn arm_tail(&self, seq: u64, bytes: usize) {
+        let mut s = self.state.lock().unwrap();
+        if !s.stop && s.tail.is_none() && !s.tail_busy {
+            s.tail = Some(TailWatch::new(Instant::now(), self.tail_period, seq, bytes));
+            self.work.notify_all();
+        }
+    }
+
     pub(super) fn enqueue(&self, core: &Core, cohort: Arc<Cohort>) {
         let shared = core.read_shared();
         let mut s = self.state.lock().unwrap();
+        s.tail = None;
         let now = Instant::now();
         let size = cohort
             .tables()
@@ -295,6 +349,15 @@ impl Pool {
             if !s.deadlines.is_empty() {
                 s.quiet(Some(Instant::now()));
             }
+            if !s.tail_busy
+                && s.tail
+                    .as_ref()
+                    .is_some_and(|w| Instant::now() >= w.next_check)
+            {
+                let watch = s.tail.take().unwrap();
+                s.tail_busy = true;
+                return Some(Task::Tail(watch));
+            }
             // At most one worker runs dictionary training asynchronously while
             // other workers remain free for flushes and merges.
             if !s.training
@@ -328,6 +391,8 @@ impl Pool {
             }
             drop(s);
             scratch.release();
+            let active_for_tail =
+                (!core.cohorts.has_frozen()).then(|| core.active_charged_approx());
             s = self.state.lock().unwrap();
             if s.stop
                 || s.failure.is_some()
@@ -336,10 +401,23 @@ impl Pool {
             {
                 continue;
             }
-            // One sleeper owns the next transition to Still. There is no
-            // periodic wakeup and no deadline once all bursts are settled.
+            if s.tail.is_none()
+                && !s.tail_busy
+                && !core.cohorts.has_frozen()
+                && let Some((active, slack)) = active_for_tail
+                && active.saturating_add(slack) >= core.quiet_tail_min()
+            {
+                s.tail = Some(TailWatch::new(
+                    Instant::now(),
+                    self.tail_period,
+                    core.current_seq(),
+                    active,
+                ));
+            }
+            // One sleeper owns the next transition to Still or tail check.
+            // There is no periodic wakeup once idle below the tail floor.
             if !s.timer
-                && let Some(&(at, _)) = s.deadlines.first()
+                && let Some(at) = s.earliest_deadline()
             {
                 s.timer = true;
                 (s, _) = self
@@ -376,6 +454,11 @@ impl Pool {
                     scratch.release_gather();
                     self.train_space(core, id)
                 }
+                Task::Tail(watch) => {
+                    scratch.release_gather();
+                    self.check_tail(core, watch);
+                    Ok(())
+                }
             }));
             let error = match outcome {
                 Ok(Ok(())) => continue,
@@ -391,6 +474,9 @@ impl Pool {
                 Task::Train(id) => {
                     s.training = false;
                     s.planner.set_hold_gather(id, false);
+                }
+                Task::Tail(_) => {
+                    s.tail_busy = false;
                 }
             }
             s.status.failures += 1;
@@ -440,6 +526,80 @@ impl Pool {
         }
         self.changed(&s);
         Ok(())
+    }
+
+    /// Freezes the active memtable when it exceeds the quiet-tail floor and
+    /// writers have either been silent for `tail_period` or trickled below a
+    /// quarter of the floor over `tail_period`. Re-arms without taking
+    /// partition locks while writes continue at a normal rate.
+    fn check_tail(&self, core: &Core, mut watch: TailWatch) {
+        let now = Instant::now();
+        let period = self.tail_period;
+        let step = (period / 5).max(Duration::from_millis(1));
+        let min = core.quiet_tail_min();
+        let (active_est, slack) = core.active_charged_approx();
+        if core.is_closing() || core.cohorts.has_frozen() || active_est.saturating_add(slack) < min
+        {
+            let mut s = self.state.lock().unwrap();
+            s.tail_busy = false;
+            self.changed(&s);
+            return;
+        }
+        let seq_now = core.current_seq();
+        if seq_now != watch.last_seq {
+            watch.last_seq = seq_now;
+            watch.silent_since = now;
+        }
+        let silent = now.duration_since(watch.silent_since) >= period;
+        let rate_elapsed = now.duration_since(watch.rate_since) >= period;
+        let trickle = rate_elapsed && active_est.saturating_sub(watch.rate_bytes) < min.div_ceil(4);
+        if !silent && !trickle {
+            if rate_elapsed {
+                watch.rate_since = now;
+                watch.rate_bytes = active_est;
+            }
+            watch.next_check = now + step;
+            let mut s = self.state.lock().unwrap();
+            s.tail_busy = false;
+            if !s.stop && s.tail.is_none() {
+                s.tail = Some(watch);
+            }
+            self.work.notify_all();
+            self.changed(&s);
+            return;
+        }
+        // Acquire partition locks first to respect lock order:
+        // partitions -> shared metadata -> pool -> cohort queue.
+        let mut parts = core.write_all_partitions();
+        let total = core.sync_all_active_charged(&mut parts);
+        let seq_locked = core.current_seq();
+        let still_silent = silent && seq_locked == watch.last_seq;
+        let still_trickle = trickle && total.saturating_sub(watch.rate_bytes) < min.div_ceil(4);
+        let should_freeze = !core.is_closing()
+            && !core.cohorts.has_frozen()
+            && total >= min
+            && (still_silent || still_trickle)
+            && core.cohorts.has_room()
+            && {
+                let s = self.state.lock().unwrap();
+                !s.stop && s.failure.is_none() && s.planner.stop().is_none()
+            };
+        if should_freeze {
+            core.freeze_cohort(&mut parts, false, false);
+            drop(parts);
+            let mut s = self.state.lock().unwrap();
+            s.tail_busy = false;
+            self.changed(&s);
+            return;
+        }
+        drop(parts);
+        let mut s = self.state.lock().unwrap();
+        s.tail_busy = false;
+        if !s.stop && !core.cohorts.has_frozen() && total >= min && s.tail.is_none() {
+            s.tail = Some(TailWatch::new(Instant::now(), period, seq_locked, total));
+            self.work.notify_all();
+        }
+        self.changed(&s);
     }
 
     fn compact(

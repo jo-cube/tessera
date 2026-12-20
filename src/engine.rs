@@ -1822,6 +1822,21 @@ impl Core {
         self.memtable_budget.div_ceil(QUIET_TAIL_DIVISOR)
     }
 
+    /// Approximate active memtable charge across all partitions, plus its
+    /// maximum unreported slack. Must be called without holding partition or
+    /// pool locks.
+    pub(super) fn active_charged_approx(&self) -> (usize, usize) {
+        if self.partitions.len() == 1 {
+            (self.read_partition_at(0).active.memory().charged, 0)
+        } else {
+            (
+                self.writes.active_charged.load(Ordering::Acquire),
+                self.active_charge_step
+                    .saturating_mul(self.partitions.len()),
+            )
+        }
+    }
+
     fn quiet_tail_ready_parts<G: std::ops::Deref<Target = PartState>>(&self, parts: &[G]) -> bool {
         let total: usize = parts.iter().fold(0usize, |sum, p| {
             sum.saturating_add(p.active.memory().charged)
@@ -1831,12 +1846,12 @@ impl Core {
 
     fn crossed_quiet_tail(&self, before: usize, after: usize) {
         let min = self.quiet_tail_min();
-        if before < min
-            && after >= min
-            && !self.cohorts.has_frozen()
-            && let Some(signal) = &self.background
-        {
-            signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
+        if before < min && after >= min && !self.cohorts.has_frozen() {
+            if let Some(signal) = &self.background {
+                signal.arm_quiet_if_idle(self.write_activity(&self.read_shared()));
+            } else if let Some(pool) = &self.waves {
+                pool.arm_tail(self.current_seq(), after);
+            }
         }
     }
 

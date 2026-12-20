@@ -707,3 +707,64 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
     drop(reader);
     e.close().unwrap();
 }
+
+#[test]
+fn quiet_active_tail_flushes_and_settles_after_silence() {
+    let options = Options {
+        memtable_size: 32 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    core.waves.as_mut().unwrap().tail_period = Duration::from_millis(25);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("quiet").unwrap();
+    // Cross 1/8 of the 32 KiB budget without filling the table.
+    for i in 0..80u32 {
+        ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
+    }
+    let stats = e.engine_stats();
+    assert!(stats.active.charged >= e.core.quiet_tail_min());
+    crate::test_support::wait_until(|| {
+        let s = e.engine_stats();
+        s.active.charged == 0 && s.memtable_bytes == 0
+    });
+    for i in 0..80u32 {
+        assert_eq!(ks.get(&i.to_be_bytes()).unwrap(), Some(vec![b'q'; 100]));
+    }
+    e.close().unwrap();
+}
+
+#[test]
+fn low_rate_trickle_flushes_at_tail_floor_without_silence() {
+    let options = Options {
+        memtable_size: 64 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    core.waves.as_mut().unwrap().tail_period = Duration::from_millis(40);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("trickle").unwrap();
+    // Cross the 8 KiB tail floor, then trickle tiny writes so the store is
+    // never silent; the trickle rule must flush before reaching 64 KiB.
+    for i in 0..100u32 {
+        ks.put(&i.to_be_bytes(), &[b't'; 100]).unwrap();
+    }
+    let before_flushes = e.core.read_shared().flushes;
+    let mut tick = 0u32;
+    crate::test_support::wait_until(|| {
+        ks.put(b"tick", &tick.to_be_bytes()).unwrap();
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(5));
+        e.core.read_shared().flushes > before_flushes
+    });
+    assert!(
+        e.engine_stats().active.charged < options.memtable_size / 2,
+        "trickle must flush well below the full memtable budget"
+    );
+    assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![b't'; 100]));
+    e.close().unwrap();
+}
