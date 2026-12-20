@@ -476,9 +476,13 @@ per file. Catalog lookups and scans over published data take a private
 admission lock and check the closed flag. Close sets that flag before
 draining registered readers, so it also excludes readers registered later.
 
-A non-bottom gather samples one row in 1,024 to estimate replaced bytes.
-Kept deletions count as dead weight. For other keys it consults older
-stripe filters and does a point lookup where the filter is missing.
+A non-bottom gather counts the raw bytes of retained deletion markers.
+It samples one row in 1,024, including deletes, to estimate the size of
+the records hidden in older stripes. A positive filter requires a point
+lookup. Only the newest older value counts. An older deletion already
+counted as a marker stops the search. At an estimated third dead, a
+full fold costs at most three input bytes per estimated byte reclaimed.
+This is an estimate, especially for uneven records or concurrent gathers.
 A failed build returns its claim and parks the pool until an explicit settle.
 A panic stops progress and is reported at close. Oversized outputs split
 between distinct keys within the same claim.

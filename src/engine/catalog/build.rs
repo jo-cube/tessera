@@ -2,6 +2,7 @@
 //! up which keys remain next to it in those that cross. Outputs are sealed
 //! before they can enter the publisher.
 use super::*;
+use crate::block::Value;
 use crate::run::{
     LookupWorkspace, MergeCursor, MergeWorkspace, ReadWorkspace, RunBuilder, RunList, input_len,
 };
@@ -75,8 +76,7 @@ impl Work {
         builder: impl Fn() -> RunBuilder<'a>,
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
-        let mut sampled = 0u64;
-        let mut hits = 0u64;
+        let mut replaced = 0u64;
         let (data, size) = if self.job.kind == Kind::Fold {
             scratch.release_gather();
             self.fold(scratch, &builder, span)?
@@ -87,7 +87,6 @@ impl Work {
                 .flatten()
                 .map(|f| f.keys().clone())
                 .collect();
-            let mut rows = 0usize;
             let data = waiting::split_full(&inputs, span, &mut |span| {
                 if self.job.kind == Kind::Merge {
                     scratch.release_gather();
@@ -100,35 +99,22 @@ impl Work {
                     );
                 }
                 let keep = |_: &[u8]| !self.job.bottom;
-                // Sample older stripes to estimate dead bytes. Kept tombstones
-                // in a non-bottom stripe are always dead weight; upper stripes
-                // answer from their filters and a filterless bottom stripe does
-                // a point probe once per sample interval.
+                let mut sampled = 0u64;
+                let mut rows = 0u64;
+                let mut shadowed = 0u64;
+                let mut tombstones = 0u64;
+                // Count retained markers exactly. Sample the size of the
+                // *previous* record: a short delete may hide a large value.
                 let sample = |key: &[u8], delete: bool| {
-                    if !self.job.bottom && rows.is_multiple_of(1024) {
+                    if self.job.bottom {
+                        return;
+                    }
+                    if delete {
+                        tombstones += input_len(key, Value::Tombstone) as u64;
+                    }
+                    if rows.is_multiple_of(1024) {
                         sampled += 1;
-                        let mut hash = None;
-                        let hit = delete
-                            || self.older.iter().rev().any(|files| {
-                                let i = files.partition_point(|f| f.max_key() < key);
-                                files.get(i).is_some_and(|f| {
-                                    if f.bounds().0 > key {
-                                        return false;
-                                    }
-                                    let run = f.run();
-                                    if run.filter().is_some() {
-                                        !run.excludes(key, &mut hash)
-                                    } else {
-                                        scratch
-                                            .sample
-                                            .get(run.view(), key, 0, None)
-                                            .ok()
-                                            .flatten()
-                                            .is_some()
-                                    }
-                                })
-                            });
-                        hits += u64::from(hit);
+                        shadowed += self.shadowed_bytes(key, &mut scratch.sample);
                     }
                     rows += 1;
                 };
@@ -142,6 +128,14 @@ impl Work {
                     keep,
                     sample,
                 )?;
+                // A failed oversized attempt will be retried as two spans.
+                // Only successful spans contribute their estimates.
+                replaced = replaced.saturating_add(
+                    tombstones.saturating_add(
+                        (u128::from(shadowed) * u128::from(rows) / u128::from(sampled.max(1)))
+                            .min(u128::from(u64::MAX)) as u64,
+                    ),
+                );
                 Ok(if run.logical_len() == 0 {
                     vec![]
                 } else {
@@ -170,8 +164,30 @@ impl Work {
                 .map(|data| File::new(pool.ledger(), data))
                 .collect(),
             size,
-            replaced: ((u128::from(size) * u128::from(hits)) / u128::from(sampled.max(1))) as u64,
+            replaced,
         })
+    }
+
+    /// A filter can rule out a key but cannot establish its presence.
+    /// Stop at the first version, even if it is an already counted marker.
+    fn shadowed_bytes(&self, key: &[u8], sample: &mut LookupWorkspace) -> u64 {
+        let mut hash = None;
+        for files in self.older.iter().rev() {
+            let i = files.partition_point(|f| f.max_key() < key);
+            let Some(file) = files.get(i).filter(|f| f.bounds().0 <= key) else {
+                continue;
+            };
+            let run = file.run();
+            if !run.excludes(key, &mut hash)
+                && let Ok(Some((_, found))) = sample.get(run.view(), key, 0, None)
+            {
+                return match sample.value(found) {
+                    Value::Tombstone => 0,
+                    value => input_len(key, value) as u64,
+                };
+            }
+        }
+        0
     }
 
     /// Use a single packed cursor per stripe even for very many files.

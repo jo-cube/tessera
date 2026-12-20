@@ -419,7 +419,7 @@ enum Reason {
     Tidy,
     /// There are too many stripes, so writers pay.
     Stripes,
-    /// Half of what the stripes hold is dead, so writers pay, and more.
+    /// A third of what the stripes hold is dead, so writers pay, and more.
     Space,
 }
 
@@ -473,7 +473,9 @@ impl Space {
 
     /// Why a fold cannot wait for idle workers, if it cannot.
     fn needs_fold(&self, limits: &Limits) -> Option<Reason> {
-        if self.stripes.len() > 1 && self.dead >= self.packed() / 2 {
+        // At one third dead the pass costs at most three estimated
+        // bytes of input per byte it frees, matching the reclaim rate.
+        if self.stripes.len() > 1 && self.dead >= self.packed().div_ceil(RECLAIM_RATE) {
             Some(Reason::Space)
         } else if self.stripes.len() > limits.stripes {
             Some(Reason::Stripes)
@@ -864,7 +866,7 @@ impl Planner {
         };
         let before = job.left();
         job.output += size;
-        job.replaced += replaced;
+        job.replaced = job.replaced.saturating_add(replaced);
         let last = job.pieces.finish();
         if job.kind == Kind::Gather {
             self.waiting -= before - job.left();
@@ -1070,7 +1072,7 @@ impl Planner {
                 {
                     space.sealed.pop_front();
                     self.packed += stripe.size;
-                    space.dead += replaced;
+                    space.dead = space.dead.saturating_add(replaced);
                     space.stripes.extend((stripe.size > 0).then_some(stripe));
                 }
             }

@@ -634,24 +634,22 @@ fn records_above_all_older_keys_extend_one_stripe() {
 }
 
 #[test]
-fn stripes_are_folded_once_half_of_them_is_dead() {
-    let mut planner = Planner::new(Limits::new(1600, 4));
-    planner.add_space(0, &[1600]);
-    planner.set_writers(0, Writers::Pressing);
-    for _ in 0..1024 {
-        flush(&mut planner, 1600, false);
+fn reclamation_starts_at_one_estimated_dead_byte_in_three() {
+    for dead in [1599, 1600] {
+        let mut planner = Planner::new(Limits::new(1600, 4));
+        planner.add_space(0, &[3200]);
+        planner.set_writers(0, Writers::Pressing);
+        flush_cost(&mut planner, 1600, false, 1600);
+        let gather = planner.claim().unwrap();
+        assert_eq!(gather.kind, Kind::Gather);
+        planner.finish(gather, 1600, dead);
+        let fold = planner.claim();
+        assert_eq!(fold.map(|p| p.kind), (dead == 1600).then_some(Kind::Fold));
+        if let Some(piece) = fold {
+            planner.finish(piece, 3200, 0);
+            assert_eq!(planner.spaces[&0].dead, 0);
+        }
     }
-    while let Some(piece) = planner.claim() {
-        let size = planner.jobs[&piece.job].share(1);
-        // Every record has an older version, and only the newest stay.
-        let left = if piece.kind == Kind::Fold {
-            size / 2
-        } else {
-            size
-        };
-        planner.finish(piece, left, size);
-    }
-    assert_eq!(stripes(&planner).len(), 1);
 }
 
 #[test]

@@ -382,6 +382,29 @@ fn data(keys: impl Iterator<Item = u32>, seq: u64) -> Records {
 }
 
 #[test]
+fn a_small_delete_charges_the_old_value_and_each_retained_marker() {
+    let pool = ChunkPool::new(0);
+    let mut c = Catalog::new(&pool, 1);
+    let old = packed(&pool, &data(0..3, 1));
+    c.flush(1, 1, Some(1), Batch::packed(&pool, vec![old]))
+        .unwrap();
+    let markers = (0..3).map(|i| (i, (2, None))).collect();
+    c.flush(
+        1,
+        2,
+        None,
+        Batch::waiting(&pool, vec![waiting(&pool, &markers)]),
+    )
+    .unwrap();
+    let p = piece(3, Kind::Gather, 1);
+    start(&mut c, &pool, p, &[2], false);
+    let output = c.take(p).unwrap().build(&pool).unwrap();
+    let marker = input_len(&[0; 4], Value::Tombstone) as u64;
+    let old = input_len(&[0; 4], Value::Bytes(&[0; 128])) as u64;
+    assert_eq!(output.replaced, 3 * (marker + old));
+}
+
+#[test]
 fn alternating_stripes_keep_both_decoded_blocks() {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
