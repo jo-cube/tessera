@@ -45,6 +45,7 @@ impl Core {
                 violations: 0,
             }),
         }));
+        self.show_actives(&self.write_all_partitions());
     }
 }
 

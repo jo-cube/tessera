@@ -98,7 +98,7 @@ impl Workspace {
         keys: &[K],
         get: impl Fn(&[u8]) -> Option<Version<'a>>,
     ) {
-        self.table_filtered(keys, None, get);
+        self.table_filtered(keys, None, |key, found| get(key).map(found));
     }
 
     pub(super) fn route_keys<K: AsRef<[u8]>>(
@@ -124,11 +124,13 @@ impl Workspace {
         }
     }
 
-    fn table_filtered<'a, K: AsRef<[u8]>>(
+    /// Resolves keys of `partition` by `get`, which calls its argument with
+    /// what it finds.
+    fn table_filtered<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
         partition: Option<usize>,
-        get: impl Fn(&[u8]) -> Option<Version<'a>>,
+        get: impl Fn(&[u8], &mut dyn FnMut(Version<'_>)) -> Option<()>,
     ) {
         if self.unresolved == 0 {
             return;
@@ -137,9 +139,10 @@ impl Workspace {
             if self.hits[index].memory || partition.is_some_and(|p| self.partitions[index] != p) {
                 continue;
             }
-            if let Some(version) = get(keys[index].as_ref()) {
-                self.hits[index].set(version, 0, &mut self.values);
-                self.hits[index].memory = true;
+            let (hit, values) = (&mut self.hits[index], &mut self.values);
+            let mut set = |version: Version<'_>| hit.set(version, 0, values);
+            if get(keys[index].as_ref(), &mut set).is_some() {
+                hit.memory = true;
                 self.unresolved -= 1;
             }
         }
@@ -312,8 +315,8 @@ impl Workspace {
         let touched = std::mem::take(&mut self.touched);
         for &p in &touched {
             for table in view.tables_for(p) {
-                self.table_filtered(keys, filter.then_some(p), |key| {
-                    table.get_in(prefix.key(key))
+                self.table_filtered(keys, filter.then_some(p), |key, found| {
+                    table.read(prefix.key(key), found)
                 });
             }
         }
@@ -443,14 +446,18 @@ impl Core {
                     .and_then(Option::as_ref)
                     .unwrap_or_else(|| &overflow[idx]);
                 let by = filter.then_some(p);
-                multi.table_filtered(keys, by, |key| part.active.get_in(prefix.key(key)));
+                multi.table_filtered(keys, by, |key, found| {
+                    part.active.read(prefix.key(key), found)
+                });
             }
             if multi.unresolved > 0 && self.cohorts.has_frozen() {
                 for cohort in self.cohorts.visible().iter().rev() {
                     for &p in &touched {
                         if let Some(table) = cohort.table(p) {
                             let by = filter.then_some(p);
-                            multi.table_filtered(keys, by, |key| table.get_in(prefix.key(key)));
+                            multi.table_filtered(keys, by, |key, found| {
+                                table.get_in(prefix.key(key)).map(found)
+                            });
                         }
                     }
                 }

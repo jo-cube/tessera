@@ -86,12 +86,6 @@ impl<'a> Slice<'a> {
             })
     }
 
-    /// The memtable charge of these operations in `part`, as
-    /// [`Core::batch_needed_for`] computes it.
-    pub(in crate::engine) fn needed(self, part: &mut PartState, room: usize) -> usize {
-        Core::ops_needed(part, self.batch, self.operations(), self.charge, room)
-    }
-
     /// Writes these operations into partition `p` with consecutive
     /// sequences from `start`; returns the last.
     pub(in crate::engine) fn write_into(

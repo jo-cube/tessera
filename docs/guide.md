@@ -251,8 +251,8 @@ keyspaces. Charged memory can exceed it as described below.
 `Stats::memory_used` sums:
 
 - active and frozen memtables (arena bytes including overwritten payloads, plus
-  80 bytes and 1–5 keyspace-prefix bytes per entry, plus snapshot-pinned
-  history), plus unused active credit bounded as described in
+  80 bytes per key, 36 bytes per overwrite and 1–5 keyspace-prefix bytes per
+  write), plus unused active credit bounded as described in
   [Memory accounting](../ARCHITECTURE.md#memory-accounting);
 - published runs with their filters, indexes and metadata, plus live keyspace
   dictionaries (`Stats::stored_bytes` covers compressed runs and live keyspace
@@ -261,8 +261,7 @@ keyspaces. Charged memory can exceed it as described below.
 - immutable directory pages, counted once across shared versions until final drop;
 - retired runs and memtables (`Stats::snapshot_bytes`), including those held by
   snapshots, scans, dropped keyspaces and transient publication cleanup
-  (excluding live-memtable pinned history and retired dictionaries, which are
-  charged in their own accounts);
+  (excluding retired dictionaries, which are charged in their own account);
 - the chunk pool's unused checked-out capacity;
 - real output bytes of in-flight flush, ingest and compaction builds, plus
   their admitted workspace upper bounds and, while a builder holds a block of

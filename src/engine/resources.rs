@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
-        // One partition: one partition's unused credit, and its pinned bytes.
+        // One partition: one partition's unused credit.
         let core = Core::new(&Options {
             memtable_size: 1 << 20,
             target_run_len: 8 << 10,
@@ -965,9 +965,7 @@ mod tests {
         }
         let discarded = core.snapshot();
         core.put(b"overwritten", &[4; 4096]).unwrap();
-        assert!(core.read_partition().active.memory().pinned > 0);
         drop(discarded);
-        assert_eq!(core.read_partition().active.memory().pinned, 0);
         assert_memtable_ledger(&core, (64 << 10) - 1);
         let before = core.snapshot();
         core.put(b"later", &[2; 4096]).unwrap();
@@ -1570,25 +1568,23 @@ mod tests {
         assert_eq!(core.stats().snapshot_bytes, 0, "the freed table is not");
     }
 
-    /// Snapshots of the active table are views that share its family and
-    /// never reference the frozen table, so only a snapshot taken after the
-    /// table froze holds it whole.
+    /// A snapshot holds a flushed table whole, whether it was taken before
+    /// the table's last writes or after it froze.
     #[test]
-    fn only_a_snapshot_taken_after_freezing_holds_a_flushed_table_whole() {
+    fn a_snapshot_of_any_moment_holds_a_flushed_table_whole() {
         let core = fixture(0);
         core.put(b"key", &[1; 4096]).unwrap();
         let first = core.snapshot();
         let reused = core.snapshot();
-        assert!(Arc::ptr_eq(&first.tables[0], &reused.tables[0]));
+        assert!(first.tables[0].same(&reused.tables[0]));
         core.put(b"other", &[2; 4096]).unwrap();
         let job = core.begin_flush().unwrap();
         let table = Arc::clone(job.claim.cohort().table(0).unwrap());
         assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
-        let (held, charged) = (first.tables[0].memory().charged, table.memory().charged);
-        assert!(0 < held && held < charged, "held {held} of {charged}");
+        let charged = table.memory().charged;
         drop(table);
         job.build().publish();
-        assert_eq!(core.stats().snapshot_bytes, held);
+        assert_eq!(core.stats().snapshot_bytes, charged);
         drop((first, reused));
         assert_eq!(core.stats().snapshot_bytes, 0);
 
@@ -1602,8 +1598,8 @@ mod tests {
         assert_eq!(core.stats().snapshot_bytes, 0);
     }
 
-    /// Whole-table and earlier views share one shrinking retirement charge,
-    /// whichever of them is released first.
+    /// Views of one table share one retirement charge until the last of them
+    /// is released, whichever that is.
     #[test]
     fn retired_memtables_follow_the_surviving_views() {
         for whole_first in [false, true] {
@@ -1671,13 +1667,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_history_is_counted_once_and_build_charges_unwind() {
+    fn replaced_values_are_counted_once_and_build_charges_unwind() {
         let core = fixture(0);
         core.put(b"key", b"old").unwrap();
         let snapshot = core.snapshot();
         core.put(b"key", b"new").unwrap();
         let stats = core.stats();
-        assert!(stats.active.pinned > 0);
         assert!(stats.memtable_bytes >= stats.active.charged);
         assert!(stats.memtable_bytes - stats.active.charged < crate::memtable::credit::STEP);
         assert_eq!(stats.snapshot_bytes, 0);

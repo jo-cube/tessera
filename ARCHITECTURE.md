@@ -25,23 +25,24 @@ large write ─▶ private runs ────────────────
 
 - **Partitioned memtables.** At open, the engine creates `K` partitions (see
   [partition count](docs/options.md#partition-count)).
-  Each partition owns an active copy-on-write B+ tree backed by the shared 1 MiB
-  chunk pool. A node holds up to 32 entries or children in one allocation.
+  Each partition owns an active B+ tree backed by the shared 1 MiB
+  chunk pool. A node holds up to 32 entries or children.
   Branch separators refer to full keys in the append-only arena. Between
   two separators, every search key shares their common prefix. Nodes skip
   those bytes and compare inline heads (two bytes in leaves, four in
   branches), fetching full keys on ties. An open boundary gives no common
   prefix. A write above the table maximum follows the right edge directly.
-  Each tree holds only the newest update
-  per key; versions are shared trees pinned by snapshots rather than in-tree
-  chains. Each entry charges arena bytes (including overwritten payloads), 80 B
-  overhead, and its 1–5 B keyspace prefix. A write descends its tree once,
-  copying the shared nodes on its path, and the shared partly filled chunk,
-  as it goes; copies are charged as counted. While a snapshot shares the
-  table, admission first checks a bound that needs no descent (every node on
-  each write's path, plus the chunk once); only when that does not fit are
-  exact charges planned, a descent per write, so refusals and rotations follow
-  exact charges. All partitions share one
+  A tree entry leads to the newest update of its key, and every update links
+  to the one it replaced, with skips that find the newest one below a sequence
+  number in a logarithmic number of steps. So a table and a sequence number are
+  a view of it: taking one copies nothing, and later writes neither see it nor
+  pay for it. Tree nodes are atomics under per-node versions, which a reader
+  checks after copying what it needs, and a table's nodes and pages stay where
+  they are until its last view is dropped. Readers therefore never lock the
+  tree. Only a record in the page being filled is read under a lock, held by
+  the writer for one record's copy. Each key charges 80 B of overhead, each
+  overwrite 36 B for its links, and every update its arena bytes and its
+  1–5 B keyspace prefix. A write descends its tree once. All partitions share one
   `memtable_size` (default 64 MiB) rotation budget, tracked via atomic rollups
   with step `min(64 KiB, max(1, memtable_size / (16 * K)))`.
 - **Cohort rotation and flush.** When combined active charge reaches
@@ -388,22 +389,34 @@ changes, with one worker tracking the next keyspace silence deadline.
 A keyspace presses when its cohorts arrive less than a quarter second apart
 or a cohort is already queued. Otherwise it writes lightly. A second without
 a new cohort marks it still. An explicit settle also marks it still.
-Snapshots pin the catalogs and tables under shared metadata protection.
+A snapshot pins all catalogs and tables the same way a scan does.
 For latest reads, each cohort carries the sequence reached under all partition
 locks at freeze. After publication, equality with the write counter means
 there are no newer tables to consult. Otherwise a point checks the tables
-first. A latest scan pins only the requested catalog and the tables of
-the partitions in scope. It takes shared metadata protection for frozen
-cohorts. Consecutive scans can reuse that cut while the partition range,
-write counter and directory version match. The reader releases the table
-pins before a point read or a multi-get and never pools them.
+first. 
+Readers of the latest state take no partition lock and write nothing shared
+(`src/engine/pins.rs`). A reader keeps the list of all tables, active and
+frozen, and pictures of the keyspaces it touched, for as long as the
+directory version stays the same. A read then only finds out how far each
+table is committed, which is its cut. Each partition has a small log of its
+last commits (`src/engine/commits.rs`), each a commit number and the sequence
+number reached. A write group closes the logs of its partitions, draws one
+number from the engine's commit counter, enters it in each log and opens
+them, before it answers its callers. A point read takes the newest entry of
+its partition's log. A scan reads the counter and takes from each log the
+newest entry up to that number, waiting for a log only while it is closed, so
+that its cut holds whole groups. It tries again with a newer number if a log
+no longer remembers one so old.
 
-Readers cache pictures of the keyspaces they touch. Reserving job inputs leaves
-cached pictures valid. Publishing changed files advances the
-directory version before removing a cohort and evicts idle pins outside the
-scheduler lock. A reader moves its pins out during use and returns them only
-if the version still matches. A scan keeps its pins until the next reader
-call or drop. Catalog lookups and scans over published data take a private
+Freezing shows the new tables and advances the directory version before
+anything is written to them. Publishing changed files advances the version
+between installing their pictures and removing the cohort they came from. A
+reader looks at the version again after its cut, so it never misses a table
+it needs. Reserving job inputs leaves cached pictures valid. A reader moves
+its pins out during use and returns them only if the version still matches;
+publications evict idle ones outside the scheduler lock. A scan keeps its
+pins until the next reader call or drop. Multi-gets still take partition
+read locks. Catalog lookups and scans over published data take a private
 admission lock and check the closed flag. Close sets that flag before
 draining registered readers, so it also excludes readers registered later.
 A gather samples older stripe filters to estimate replaced bytes.
@@ -554,11 +567,9 @@ released outside publication.
   bypass the cache.
 - **Scans and conflicts.** A scan whose prefix, or the common prefix of its
   range bounds, contains a complete partition key snapshots one partition;
-  other scans snapshot all partitions. A snapshot takes only shared partition locks: the active table
-  records it under a table-local mutex and hands the same view to every
-  snapshot until its next write, which moves the recorded views to its own
-  list under the exclusive lock. Scans therefore never take a writer's lock;
-  they wait only while a writer holds or awaits one. Scans merge non-empty memtable cursors (dropping empty and exhausted tables
+  other scans snapshot all partitions. A snapshot takes only shared partition
+  locks, and only while it notes each table and its last sequence number.
+  Scans merge the memtables in a heap (dropping empty and exhausted tables
   so per-record merging visits only active sources) with one cursor per disjoint
   directory group, deferring unopened runs until their key range reaches the
   merge frontier. When every key in bounds shares one prefix under the
@@ -589,17 +600,13 @@ The ledger reads checked-out pool slack from shared partition counters;
 capacity changes only at chunk checkout and return, while appends update the
 partition's existing used-byte counter. Chunks keep those counters alive through
 final drop, including when they outlive the pool.
-Memtable credit is the family's charge: the active table reserves in 64 KiB
+An active table reserves credit in 64 KiB
 steps before insertion and spends it under its existing partition lock. Unused
 credit is less than one step per active partition and is returned at freeze.
 Frozen tables carry exact charges; publication moves them to the retained
-account. The last whole-table reference releases its part, leaving the newest
-snapshot view's tree plus history detached between the oldest and newest
-surviving views. View teardown
-updates this estimate and returns credit after releasing its nodes and arena.
-Unique families update credit without a mutex acquisition; families with views
-serialize accounting, view creation and view teardown under a family-local
-mutex.
+account. A view holds its whole table, which its last reference releases, so
+a forgotten snapshot or scan holds at most the active tables of its time, one
+`memtable_size` in all, the frozen cohorts and the runs.
 Workspace upper bounds, dictionaries and cache shards hold
 charges in one per-engine ledger (`src/ledger.rs`), whose per-account atomics
 are read without a lock. Admitting an `Open` writer or a cache entry reads
@@ -639,7 +646,7 @@ partition write queue or the multi-partition batch queue.
 
 A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
-and a COW snapshot of each active table at one sequence ceiling, then writes
+and a view of each active table at one sequence ceiling, then writes
 files outside those locks; level 0 is unchanged. Each run is written once
 under a stable `u128` ID (exact run bytes, key and prefix filter words — with
 an 8-byte kept-levels mask prepended to the prefix filter words for
@@ -759,7 +766,7 @@ or sequence order disagree as `ErrorKind::Corruption`.
   tasks end, failing the job as a serial build would. Shutdown joins the two
   workers, then the pool.
 - **Multi-partition batches.** A leader drains queued callers into its own
-  first group (up to 32 batches, 4096 operations and 1 MiB of payload in
+  first group (up to 16 batches, 2,048 operations and 1 MiB of payload in
   total, or up to `min(memtable_size / 16, 4 MiB)` with recycled queue
   buffers on the keys-first path) and hands leadership directly to the next
   waiting caller when it
@@ -777,9 +784,7 @@ or sequence order disagree as `ErrorKind::Corruption`.
   unlocking. Waiting callers and helpers poll briefly off-lock before
   parking on a condition variable. Restoring a partition empties its
   job slot under the same mutex used by point lookups, so no lookup can
-  still access the old state after publication. On the keys-first path a
-  miss under the job mutex also lets a point read continue to frozen
-  tables and the catalog. An update from the group itself requires the
+  still access the old state after publication. An update from the group itself requires the
   reader to wait for publication. A reader that must wait
   for a partition lock signals the wide queue. If a wide group starts while the hint is
   set, callers starting a ticket wait skip polling. A contended reader
@@ -831,7 +836,7 @@ or sequence order disagree as `ErrorKind::Corruption`.
 ## Design decisions
 
 - **Partitioned memtables with cohort rotation.** One global write lock caps
-  multi-writer scaling, and a lock-free B+ tree is invasive to maintain.
+  multi-writer scaling, and a B+ tree with many writers is invasive to maintain.
   Partitioning by `partition_key` with per-partition write queues scales
   partition-local writers while cohort rotation keeps one shared `memtable_size`
   budget and atomic multi-partition/cross-keyspace batches.

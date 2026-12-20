@@ -524,8 +524,8 @@ mod compaction {
                     max_overlap: 1 + seed as usize % 3,
                     ..CompactionPolicy::default()
                 }),
-                // Odd seeds use small memtables, which the history pinned by
-                // snapshots fills, so writes flush them.
+                // Odd seeds use small memtables, which writes fill, so that
+                // they flush them.
                 memtable_size: if seed % 2 == 0 { 64 << 20 } else { 4 << 10 },
                 ..manual()
             })

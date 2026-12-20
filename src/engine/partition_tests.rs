@@ -840,20 +840,15 @@ fn scans_after_writes_take_shared_locks_and_share_views() {
         for (snapshot, rows) in &done {
             assert_eq!(rows, &expected(1));
             let tables = &snapshot.view.tables;
-            assert!(first.iter().zip(tables).all(|(a, b)| Arc::ptr_eq(a, b)));
+            assert!(first.iter().zip(tables).all(|(a, b)| a.same(b)));
         }
 
         // A later write changes only the partition it touches.
         ks.put(&picked[0].1, b"v2").unwrap();
         let after = engine.snapshot();
         let tables = &after.view.tables;
-        assert!(!Arc::ptr_eq(&first[0], &tables[0]));
-        assert!(
-            first[1..]
-                .iter()
-                .zip(&tables[1..])
-                .all(|(a, b)| Arc::ptr_eq(a, b))
-        );
+        assert!(!first[0].same(&tables[0]));
+        assert!(first[1..].iter().zip(&tables[1..]).all(|(a, b)| a.same(b)));
         assert_eq!(scan(&done[0].0), expected(1));
         let mut rows = expected(1);
         let changed = rows.iter_mut().find(|(k, _)| *k == picked[0].1).unwrap();

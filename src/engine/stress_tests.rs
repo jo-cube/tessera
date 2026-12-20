@@ -445,7 +445,7 @@ impl Hooks {
                 // The flusher cannot wait for room it makes itself.
                 Act::Rotate if stage == Stage::Flushing && !core.cohorts.has_room() => {}
                 Act::Rotate => {
-                    core.rotate_all(Some(core.cohorts.current_epoch()), 0, true, false);
+                    core.rotate_all(Some(core.cohorts.current_epoch()), 0, true);
                 }
                 Act::Snapshot => self.snapshots.lock().unwrap().push(engine.snapshot()),
                 Act::Settle => {
@@ -590,7 +590,7 @@ fn ingestion(seed: u64, rounds: usize) {
             let operations = vec![(key, Some(format!("r{round}/before/{n}").into_bytes()))];
             record(apply(&engine, &operations).unwrap(), operations, 1);
             if rng.below(3) == 0 {
-                engine.core.rotate_all(None, 0, true, false);
+                engine.core.rotate_all(None, 0, true);
             }
         }
         let mut batch = WriteBatch::new();

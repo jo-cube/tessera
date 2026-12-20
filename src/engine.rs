@@ -25,6 +25,7 @@ mod builders;
 mod catalog;
 mod checkpoint;
 mod cohorts;
+mod commits;
 mod compaction;
 #[cfg(feature = "diagnostics")]
 #[doc(hidden)]
@@ -49,12 +50,14 @@ use batch::{each, wide};
 use pacing::Hold;
 mod pages;
 mod pieces;
+mod pins;
 mod planner;
 mod read;
 mod records;
 mod resources;
 pub(crate) mod shared_writes;
 mod stats;
+mod tables;
 mod waves;
 mod worker;
 
@@ -78,6 +81,8 @@ mod generation_planner_tests;
 mod level_invariants_tests;
 #[cfg(test)]
 mod partition_tests;
+#[cfg(test)]
+mod pins_tests;
 #[cfg(test)]
 mod record_cache_tests;
 #[cfg(test)]
@@ -133,7 +138,7 @@ use std::sync::{
 use crate::block::{Record, Value, Version};
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{
-    FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, Records, flush_merged,
+    FlushCuts, FlushSpace, FrozenMemtable, Key, Memtable, TableView, flush_merged,
 };
 use crate::run::{
     BlockCache, Codec, CompactLimits, Encoding, LogicalCursor, LogicalWorkspace, MAX_BLOCK_SIZE,
@@ -374,10 +379,14 @@ struct Partition {
     gate: Mutex<()>,
     waiting_writers: AtomicUsize,
     write_queue: write_queue::WriteQueue,
+    /// What readers may see of the tables.
+    commits: commits::Log,
 }
 
 impl Partition {
     fn new(last_seq: u64, active: Memtable) -> Self {
+        let commits = commits::Log::default();
+        commits.start_at(last_seq);
         Self {
             state: RwLock::new(Some(PartState {
                 last_seq,
@@ -390,6 +399,7 @@ impl Partition {
             gate: Mutex::new(()),
             waiting_writers: AtomicUsize::new(0),
             write_queue: write_queue::WriteQueue::default(),
+            commits,
         }
     }
 
@@ -548,7 +558,7 @@ type StepHook = Arc<dyn Fn(CompactionStepTrace) + Send + Sync>;
 #[repr(align(128))]
 pub(super) struct ReaderCache {
     cached: Mutex<Option<(u64, Directories)>>,
-    pictures: Mutex<Option<read::Pictures>>,
+    pins: Mutex<Option<pins::Pins>>,
     /// Private admission stripe for catalog reads. Only close waits on it.
     reading: Mutex<()>,
 }
@@ -626,7 +636,8 @@ struct Gates {
     level0_flushes: AtomicUsize,
     /// Level-0 writer stop; deterministic tests may change it.
     level0_stop: AtomicUsize,
-    /// Bumped under `shared.write()` whenever `SharedState::directories` changes.
+    /// Bumped under `shared.write()` whenever `SharedState::directories`
+    /// changes, and by a freeze while readers take no partition lock.
     dir_version: AtomicU64,
 }
 
@@ -652,6 +663,12 @@ struct Core {
     wide: wide::Queue,
     /// Written by every write.
     writes: WriteCounters,
+    /// Counts the commits of an engine whose readers take no partition lock.
+    commits: commits::Counter,
+    /// The active table of each partition, for such readers. Replaced by a
+    /// freeze, after the frozen tables joined the cohorts and before the
+    /// directory version moves, which comes before any write to the new ones.
+    actives: Mutex<Arc<[TableView]>>,
     /// Read by every operation, written once per memtable's worth of writes.
     gates: Gates,
     pacing: pacing::Credits,
@@ -750,6 +767,9 @@ struct Core {
     /// still holds the flushed tables.
     #[cfg(test)]
     after_flush_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs at each step of pinning the latest state, holding no lock.
+    #[cfg(test)]
+    during_pin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Runs after each wait of an ingest's drain, holding no lock.
@@ -870,6 +890,8 @@ impl Core {
                 active_charged: AtomicUsize::new(0),
                 each_callers: AtomicUsize::new(0),
             },
+            commits: commits::Counter::default(),
+            actives: Mutex::new(Arc::new([])),
             gates: Gates {
                 level0_flushes: AtomicUsize::new(0),
                 level0_stop: AtomicUsize::new(level0_stop),
@@ -962,6 +984,8 @@ impl Core {
             before_flush_select: Mutex::new(None),
             #[cfg(test)]
             after_flush_publish: Mutex::new(None),
+            #[cfg(test)]
+            during_pin: Mutex::new(None),
             #[cfg(test)]
             after_ingest_build: Mutex::new(None),
             #[cfg(test)]
@@ -1145,7 +1169,7 @@ impl Core {
         slot.get_or_insert_with(|| {
             let cache = Arc::new(ReaderCache {
                 cached: Mutex::new(None),
-                pictures: Mutex::new(None),
+                pins: Mutex::new(None),
                 reading: Mutex::new(()),
             });
             shared_writes::note(Scope::Global, 1);
@@ -1166,10 +1190,7 @@ impl Core {
         let current = self.dir_version();
         for cache in self.live_readers() {
             if self.waves.is_some() {
-                let mut slot = cache
-                    .pictures
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut slot = cache.pins.lock().unwrap_or_else(PoisonError::into_inner);
                 // A slower publisher can reach this cache after a newer
                 // one. Leave newer pins in place.
                 if slot.as_ref().is_some_and(|p| p.version < current) {
@@ -1329,7 +1350,7 @@ impl Core {
 
     /// Freezes every non-empty active table together as one cohort, respecting
     /// level-0 and frozen-cohort backpressure.
-    fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool, timing: bool) {
+    fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool) {
         loop {
             if seen.is_some_and(|epoch| self.cohorts.current_epoch() != epoch) {
                 return;
@@ -1363,9 +1384,7 @@ impl Core {
                 }
                 continue;
             }
-            let timing =
-                timing || seen.is_none() || parts.iter_mut().any(|p| p.active.has_shared_storage());
-            self.freeze_cohort(&mut parts, timing, false);
+            self.freeze_cohort(&mut parts, seen.is_none(), false);
             return;
         }
     }
@@ -1499,9 +1518,39 @@ impl Core {
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
         if let Some(pool) = &self.waves {
+            self.show_actives(parts);
             pool.enqueue(self, self.cohorts.visible().last().unwrap().clone());
         }
         Some(frozen)
+    }
+
+    /// Hands the active tables to readers that take no partition lock. The
+    /// caller holds every partition.
+    fn show_actives(&self, parts: &[PartWriteGuard<'_>]) {
+        let actives = parts.iter().map(|part| part.active.latest()).collect();
+        *self.actives.lock().unwrap_or_else(PoisonError::into_inner) = actives;
+        self.gates.dir_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Makes what was written to `parts`, up to the sequence number given for
+    /// each, visible at once. The caller holds their write locks and has not
+    /// yet answered for any of the writes.
+    fn commit(&self, parts: impl Iterator<Item = (usize, u64)> + Clone) {
+        if self.waves.is_some() {
+            shared_writes::note(Scope::Global, 1);
+            self.commits
+                .commit(parts.map(|(p, seq)| (&self.partitions[p].commits, seq)));
+        }
+    }
+
+    /// [`commit`](Self::commit) for all that was written to `parts`.
+    fn commit_parts(&self, parts: &[usize], guards: &[PartWriteGuard<'_>]) {
+        self.commit(
+            parts
+                .iter()
+                .zip(guards)
+                .map(|(&p, part)| (p, part.last_seq)),
+        );
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
@@ -1522,17 +1571,6 @@ impl Core {
             point,
             ..
         } = buffers;
-        let _stripe;
-        let private;
-        let waves = if let Some(pool) = &self.waves {
-            let cache = self.reader_cache(cache_slot);
-            private = Some(cache.enter(shared)?);
-            Some((pool, cache))
-        } else {
-            private = None;
-            _stripe = shared.enter()?;
-            None
-        };
         let stored = KeyPrefix::new(keyspace);
         let stored = stored.key(key);
         let mut copy = |v: Version<'_>| match v.value {
@@ -1543,51 +1581,54 @@ impl Core {
             }
             Value::Tombstone => false,
         };
-        if !waves.is_some_and(|(pool, _)| pool.covers_tables(self)) {
-            let in_memory = match self.read_partition_or(partition, || {
-                self.wide
-                    .try_get(partition, live, stored, &mut copy)
-                    .filter(|hit| hit.is_some() || waves.is_some())
-            }) {
-                ControlFlow::Break(hit) => hit,
-                ControlFlow::Continue(part) => {
-                    if !live.load(Ordering::Acquire) {
-                        return Err(UpdateError::KeyspaceDropped.into());
-                    }
-                    part.active.get_in(stored).map(&mut copy)
-                }
-            }
-            .or_else(|| {
-                self.cohorts.has_frozen().then(|| {
-                    self.cohorts
-                        .visible()
-                        .iter()
-                        .rev()
-                        .filter_map(|c| c.table(partition))
-                        .find_map(|t| t.get_in(stored))
-                        .map(&mut copy)
-                })?
-            });
-            if let Some(present) = in_memory {
-                return Ok(present.then_some(&value[..]));
-            }
-        }
-        if let Some((pool, cache)) = waves {
-            let pins = read::Pictures::take(self, pool, cache, keyspace);
+        if let Some(pool) = &self.waves {
+            let cache = self.reader_cache(cache_slot);
+            let _open = cache.enter(shared)?;
+            let pins = pins::Pins::take(self, pool, cache, keyspace, partition..partition + 1);
             if !live.load(Ordering::Acquire) {
                 return Err(UpdateError::KeyspaceDropped.into());
             }
-            let result = match pins.picture(keyspace) {
-                Some(picture) => point
+            let in_memory = (pins.tables(Some(partition)).iter())
+                .find_map(|table| table.read(stored, &mut copy));
+            let result = match (in_memory, pins.picture(keyspace)) {
+                (Some(present), _) => Ok(present),
+                (None, Some(picture)) => point
                     .get_or_insert_default()
                     .get(picture, key)
                     .map(|found| found.is_some_and(copy)),
-                None => Ok(false),
+                (None, None) => Ok(false),
             };
             pins.put(self, cache);
             return Ok(result.map_err(ReadError::from)?.then_some(&value[..]));
         }
-        drop(private);
+        let _open = shared.enter()?;
+        let in_memory = match self.read_partition_or(partition, || {
+            self.wide
+                .try_get(partition, live, stored, &mut copy)
+                .filter(Option::is_some)
+        }) {
+            ControlFlow::Break(hit) => hit,
+            ControlFlow::Continue(part) => {
+                if !live.load(Ordering::Acquire) {
+                    return Err(UpdateError::KeyspaceDropped.into());
+                }
+                part.active.read(stored, &mut copy)
+            }
+        }
+        .or_else(|| {
+            self.cohorts.has_frozen().then(|| {
+                self.cohorts
+                    .visible()
+                    .iter()
+                    .rev()
+                    .filter_map(|c| c.table(partition))
+                    .find_map(|t| t.get_in(stored))
+                    .map(&mut copy)
+            })?
+        });
+        if let Some(present) = in_memory {
+            return Ok(present.then_some(&value[..]));
+        }
         // The runs are immutable and shared, so they are read after the lock
         // is released: a writer or publication waits only for the memtable
         // lookup, not for decoding.
@@ -1630,18 +1671,20 @@ impl Core {
         self.snapshot_range(0..self.partitions.len(), true)
     }
 
-    /// Takes shared locks only: a snapshot of an active table needs no more,
-    /// so scans neither wait for nor hold back writers beyond the gate's
-    /// priority for them.
+    /// Takes the locks of the partitions for reading, so scans wait for the
+    /// writes under way in them.
     fn snapshot_range(&self, slots: std::ops::Range<usize>, track_ranges: bool) -> View {
+        if let Some(pool) = &self.waves {
+            return pins::Pins::snapshot(self, pool);
+        }
         let len = slots.len();
         let guards: Vec<PartReadGuard<'_>> = slots
             .clone()
             .map(|slot| self.read_partition_at(slot))
             .collect();
-        let actives: Vec<Option<Arc<FrozenMemtable>>> = guards
+        let actives: Vec<Option<TableView>> = guards
             .iter()
-            .map(|part| (!part.active.is_empty()).then(|| part.active.snapshot()))
+            .map(|part| (!part.active.is_empty()).then(|| part.active.view()))
             .collect();
         let shared = self.read_shared();
         // Clone frozen table Arcs while holding `shared.read()` so every
@@ -1658,7 +1701,7 @@ impl Core {
             }
             for cohort in frozen.iter().rev() {
                 if let Some(table) = cohort.table(slot) {
-                    tables.push(Arc::clone(table));
+                    tables.push(table.view());
                 }
             }
             if let Some(r) = &mut ranges {
@@ -1672,7 +1715,7 @@ impl Core {
         View {
             tables,
             part_ranges: ranges.map(Vec::into_boxed_slice),
-            pictures: self.waves.as_ref().map(|pool| pool.pictures()),
+            pictures: None,
             directories: Arc::clone(&shared.directories),
             #[cfg(test)]
             last_seq: self.current_seq(),
@@ -2294,7 +2337,6 @@ impl Core {
             payload: a.payload + b.payload,
             arena_bytes: a.arena_bytes + b.arena_bytes,
             charged: a.charged + b.charged,
-            pinned: a.pinned + b.pinned,
             budget: a.budget + b.budget,
         };
         let active = parts.iter().fold(
@@ -2350,7 +2392,7 @@ impl Core {
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
-            retained_bytes: usage.snapshots + active.pinned + frozen.map_or(0, |f| f.pinned),
+            retained_bytes: usage.snapshots,
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
             level0_flushes: shared.level0_flushes,
@@ -2753,22 +2795,18 @@ mod tests {
         let mut reader = snapshot.reader();
         let mut scan = reader.range(&ks, ..);
         assert_eq!(scan.tables.len(), 2);
-        let allocation = scan.tables.as_ptr().addr();
-        let capacity = scan.tables.capacity();
         assert_eq!(scan.next().unwrap().unwrap().1, b"new");
         drop(scan); // Leave another live key unread.
-        assert!(reader.buffers.scan_tables.is_empty());
-        assert_eq!(reader.buffers.scan_tables.as_ptr().addr(), allocation);
+        let allocation = reader.buffers.scan_tables.allocation();
         for _ in 0..3 {
             let mut scan = reader.prefix(&ks, b"c");
             assert_eq!(scan.tables.len(), 1);
-            assert_eq!(scan.tables.as_ptr().addr(), allocation);
             assert_eq!(scan.next().unwrap().unwrap().1, b"live");
-            assert!(scan.tables.is_empty());
             assert!(scan.next().unwrap().is_none());
+            assert_eq!(scan.tables.len(), 0);
         }
         let mut empty = reader.prefix(&ks, b"z");
-        assert!(empty.tables.is_empty());
+        assert_eq!(empty.tables.len(), 0);
         assert!(empty.next().unwrap().is_none());
         drop(empty);
         drop(reader);
@@ -2778,10 +2816,9 @@ mod tests {
         // No cursor or borrowed source survives in the pooled buffers.
         let mut reader = engine.reader();
         let mut scan = reader.range(&ks, ..);
-        assert_eq!(scan.tables.as_ptr().addr(), allocation);
         assert!(scan.next().unwrap().is_some());
         drop(scan);
-        assert_eq!(reader.buffers.scan_tables.capacity(), capacity);
+        assert_eq!(reader.buffers.scan_tables.allocation(), allocation);
     }
 
     /// The writer-priority rule: from the moment a writer waits for the
@@ -2861,7 +2898,7 @@ mod tests {
         let ks = engine.ks();
         let extra = engine.keyspace("extra").unwrap();
         let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
-        let active = |snapshot: &Snapshot| Arc::clone(&snapshot.view.tables[0]);
+        let active = |snapshot: &Snapshot| snapshot.view.tables[0].clone();
 
         let before = write_locks();
         let empty = engine.snapshot();
@@ -2880,8 +2917,8 @@ mod tests {
         let snap3 = engine.snapshot();
         drop(held_read);
         assert_eq!(write_locks(), before);
-        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap2)));
-        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap3)));
+        assert!(active(&snap1).same(&active(&snap2)));
+        assert!(active(&snap1).same(&active(&snap3)));
         assert_eq!(snap2.reader().get(&ks, b"k1").unwrap(), Some(&b"v1"[..]));
         assert_eq!(
             snap3.reader().get(&extra, b"e1").unwrap(),
@@ -2895,7 +2932,7 @@ mod tests {
         // rotate the active table during the checks below.
         let _flushing = engine.core.serialize_flush();
         let snap_after_drop = engine.snapshot();
-        assert!(Arc::ptr_eq(&active(&snap1), &active(&snap_after_drop)));
+        assert!(active(&snap1).same(&active(&snap_after_drop)));
         assert_eq!(
             snap1.reader().get(&extra, b"e1").unwrap(),
             Some(&b"ev1"[..])
@@ -2913,10 +2950,6 @@ mod tests {
             Some(&b"v1"[..])
         );
 
-        // Once every holder drops it, the next snapshot is a new view.
-        let first = Arc::downgrade(&active(&snap1));
-        drop((snap1, snap2, snap3, snap_after_drop));
-        assert!(first.upgrade().is_none());
         let snap4 = engine.snapshot();
 
         // A write makes the next snapshot a new view, shared until the next.
@@ -2925,8 +2958,8 @@ mod tests {
         let snap5 = engine.snapshot();
         let snap6 = engine.snapshot();
         assert_eq!(write_locks(), before);
-        assert!(!Arc::ptr_eq(&active(&snap4), &active(&snap5)));
-        assert!(Arc::ptr_eq(&active(&snap5), &active(&snap6)));
+        assert!(!active(&snap4).same(&active(&snap5)));
+        assert!(active(&snap5).same(&active(&snap6)));
         assert_eq!(snap4.reader().get(&ks, b"k2").unwrap(), None);
         assert_eq!(snap5.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));
         assert_eq!(snap6.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));

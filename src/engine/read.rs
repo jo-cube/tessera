@@ -3,6 +3,7 @@
 use super::*;
 
 use std::cell::{Cell, RefCell};
+use std::cmp;
 use std::marker::PhantomData;
 use std::ops::{self, Bound, Deref};
 use std::sync::LazyLock;
@@ -17,7 +18,7 @@ mod tests;
 /// latest-state scan pins for its life.
 pub(super) struct View {
     /// Newest first within each partition.
-    pub(super) tables: Vec<Arc<FrozenMemtable>>,
+    pub(super) tables: Vec<TableView>,
     /// Per-partition slices into `tables` for full-engine snapshots; `None` for
     /// single-partition views whose `tables` belong to one partition.
     pub(super) part_ranges: Option<Box<[ops::Range<usize>]>>,
@@ -46,7 +47,7 @@ impl View {
         pictures.get(&id).map(Arc::as_ref)
     }
 
-    pub(super) fn tables_for(&self, partition: usize) -> &[Arc<FrozenMemtable>] {
+    pub(super) fn tables_for(&self, partition: usize) -> &[TableView] {
         match &self.part_ranges {
             Some(ranges) => &self.tables[ranges[partition].clone()],
             None => &self.tables,
@@ -109,7 +110,7 @@ impl View {
     #[allow(clippy::too_many_arguments)]
     fn get_in_tables<'r>(
         &'r self,
-        tables: &'r [Arc<FrozenMemtable>],
+        tables: &'r [TableView],
         prefix: KeyPrefix,
         runs: &'r RunDirectory,
         key: &[u8],
@@ -118,26 +119,31 @@ impl View {
         blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
-        let in_memory = tables.iter().find_map(|table| table.get_in(stored));
-        if in_memory.is_none()
+        let copied = &mut logical.key;
+        let mut copy = |version: Version<'_>| {
+            let Value::Bytes(bytes) = version.value else {
+                return None;
+            };
+            copied.clear();
+            copied.extend_from_slice(bytes);
+            Some(version.seq)
+        };
+        let mut found = tables
+            .iter()
+            .find_map(|table| table.read(stored, &mut copy));
+        if found.is_none()
             && let Some(picture) = self.picture(prefix)
         {
             let point = point.get_or_insert_default();
-            let Some(Version {
-                seq,
-                value: Value::Bytes(bytes),
-            }) = point.get(picture, key)?
-            else {
-                return Ok(None);
-            };
-            logical.key.clear();
-            logical.key.extend_from_slice(bytes);
-            return Ok(Some(LiveValue {
+            found = Some(point.get(picture, key)?.and_then(copy));
+        }
+        match found {
+            Some(seq) => Ok(seq.map(|seq| LiveValue {
                 seq,
                 value: &logical.key,
-            }));
+            })),
+            None => latest_from(runs.lookup(), key, logical, blocks),
         }
-        resolve(in_memory, runs, key, logical, blocks)
     }
 
     /// The one keyspace live in the view, for tests of one keyspace, or
@@ -146,24 +152,6 @@ impl View {
     pub(super) fn only(&self) -> Option<u32> {
         assert!(self.directories.len() <= 1, "at most one live keyspace");
         self.directories.first().map(|(id, _)| *id)
-    }
-}
-
-/// Decides `key` from the newest table update, or else from the runs.
-fn resolve<'r>(
-    in_memory: Option<Version<'r>>,
-    runs: &'r RunDirectory,
-    key: &[u8],
-    logical: &'r mut LogicalWorkspace,
-    blocks: Option<&BlockCache>,
-) -> Result<Option<LiveValue<'r>>, ReadError> {
-    match in_memory {
-        Some(Version {
-            seq,
-            value: Value::Bytes(value),
-        }) => Ok(Some(LiveValue { seq, value })),
-        Some(_) => Ok(None),
-        None => latest_from(runs.lookup(), key, logical, blocks),
     }
 }
 
@@ -212,7 +200,7 @@ impl Snapshot {
     #[cfg(test)]
     pub(crate) fn records(&self, prefix: &[u8]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
         let (mut lower, mut upper) = (Vec::new(), Vec::new());
-        let (mut logical, mut spare) = (LogicalWorkspace::default(), Vec::new());
+        let (mut logical, mut spare) = (LogicalWorkspace::default(), tables::Scratch::default());
         let Some(id) = self.view.only() else {
             return Vec::new();
         };
@@ -282,116 +270,6 @@ impl ReaderCache {
     }
 }
 
-/// Only spaces this reader has touched. Move the pins, never clone them,
-/// between the evictable slot and a read. A scan holds them until the
-/// reader's next call, just like a scan over a full view.
-pub(super) struct Pictures {
-    pub(super) version: u64,
-    spaces: BTreeMap<u32, Option<Arc<catalog::Picture>>>,
-}
-
-impl Pictures {
-    pub(super) fn take(core: &Core, pool: &waves::Pool, cache: &ReaderCache, id: u32) -> Self {
-        let pins = cache
-            .pictures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // Sample before pinning. A publication racing the miss can only
-        // make the version too old, in which case put discards the pins.
-        let version = core.dir_version();
-        let mut pins = pins
-            .filter(|p| p.version == version)
-            .unwrap_or_else(|| Self {
-                version,
-                spaces: BTreeMap::new(),
-            });
-        pins.spaces.entry(id).or_insert_with(|| pool.picture(id));
-        pins
-    }
-
-    pub(super) fn picture(&self, id: u32) -> Option<&catalog::Picture> {
-        self.spaces[&id].as_deref()
-    }
-
-    pub(super) fn put(self, core: &Core, cache: &ReaderCache) {
-        let mut slot = cache
-            .pictures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.version == core.dir_version() {
-            *slot = Some(self);
-        }
-    }
-}
-
-/// The tables and picture used by a latest scan. Only the pictures may
-/// return to an idle reader cache. A table pin can make a writer copy.
-struct ScanPin {
-    pictures: Pictures,
-    slots: ops::Range<usize>,
-    through: u64,
-    tables: Vec<Arc<FrozenMemtable>>,
-}
-
-impl ScanPin {
-    fn take(
-        previous: Option<Self>,
-        core: &Core,
-        pool: &waves::Pool,
-        cache: &ReaderCache,
-        id: u32,
-        partition: Option<usize>,
-    ) -> Self {
-        let slots = partition.map_or(0..core.partitions.len(), |p| p..p + 1);
-        let mut tables = Vec::new();
-        if let Some(old) = previous {
-            // Reuse the entire cut, never pair old tables with a newer
-            // picture. A write reserves its sequence under its partition lock.
-            if old.slots == slots
-                && old.through == core.current_seq()
-                && old.pictures.version == core.dir_version()
-                && old.pictures.spaces.contains_key(&id)
-            {
-                return old;
-            }
-            old.pictures.put(core, cache);
-            tables = old.tables;
-            tables.clear();
-        }
-        if pool.covers_tables(core) {
-            return Self {
-                pictures: Pictures::take(core, pool, cache, id),
-                slots: 0..0,
-                through: 0,
-                tables,
-            };
-        }
-        let guards: Vec<_> = slots.clone().map(|p| core.read_partition_at(p)).collect();
-        tables.extend(
-            guards
-                .iter()
-                .filter(|p| !p.active.is_empty())
-                .map(|p| p.active.snapshot()),
-        );
-        // A freeze needs every partition. Only an already frozen cohort
-        // can move below us, under the shared metadata write lock.
-        let publication = core.cohorts.has_frozen().then(|| core.read_shared());
-        if publication.is_some() {
-            for cohort in core.cohorts.visible().iter().rev() {
-                tables.extend(slots.clone().filter_map(|p| cohort.table(p).cloned()));
-            }
-        }
-        shared_writes::note(Scope::Partition, tables.len() as u64);
-        Self {
-            pictures: Pictures::take(core, pool, cache, id),
-            through: core.current_seq(),
-            slots,
-            tables,
-        }
-    }
-}
-
 /// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
@@ -403,8 +281,7 @@ pub(super) struct Buffers {
     keys: Vec<&'static [u8]>,
     /// Always empty outside a multi-get; keeps only the allocation.
     results: Vec<Option<&'static [u8]>>,
-    /// Always empty outside a scan; keeps only the allocation.
-    pub(super) scan_tables: Vec<TableCursor<'static>>,
+    pub(super) scan_tables: tables::Scratch,
     scan_scratch: Option<Box<catalog::read::Scratch>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
@@ -430,7 +307,7 @@ impl Buffers {
             + self.upper.capacity()
             + self.keys.capacity() * size_of::<&[u8]>()
             + self.results.capacity() * size_of::<Option<&[u8]>>()
-            + self.scan_tables.capacity() * size_of::<TableCursor<'static>>()
+            + self.scan_tables.retained_bytes()
     }
 
     fn trim(&mut self) {
@@ -455,6 +332,7 @@ impl Buffers {
         {
             self.scan_scratch = None;
         }
+        self.scan_tables.trim(RETAINED_BYTES);
         self.logical.trim(RETAINED_BYTES);
         self.multi.trim(RETAINED_BYTES);
     }
@@ -713,7 +591,9 @@ pub struct Reader<'a> {
     pub(super) buffers: Buffers,
     /// The state the current latest-state scan reads.
     pinned: Option<View>,
-    pictures: Option<ScanPin>,
+    /// What the current latest-state scan reads instead, if readers take no
+    /// partition lock.
+    pins: Option<pins::Pins>,
     /// The pooled buffers' cumulative counters when this reader took them.
     #[cfg(any(test, feature = "diagnostics"))]
     initial: ReaderCounters,
@@ -731,7 +611,7 @@ impl<'a> Reader<'a> {
             pool,
             buffers: pool.take(),
             pinned: None,
-            pictures: None,
+            pins: None,
             #[cfg(any(test, feature = "diagnostics"))]
             initial: ReaderCounters::default(),
             _not_sync: PhantomData,
@@ -747,11 +627,10 @@ impl<'a> Reader<'a> {
 
     fn release_scan(&mut self) {
         self.pinned = None;
-        if let Some(pins) = self.pictures.take()
+        if let Some(pins) = self.pins.take()
             && let Source::Latest(shared) = self.source
         {
-            pins.pictures
-                .put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
+            pins.put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
         }
     }
 
@@ -925,7 +804,7 @@ impl<'a> Reader<'a> {
             source,
             buffers,
             pinned,
-            pictures,
+            pins,
             ..
         } = self;
         let Buffers {
@@ -948,16 +827,20 @@ impl<'a> Reader<'a> {
                 let pool = shared.core.waves.as_ref().unwrap();
                 let core = &shared.core;
                 let cache = core.reader_cache(dir_cache);
-                let previous = pictures.take();
+                let previous = pins.take();
                 cache.enter(shared).and_then(|_open| {
                     own(shared.id, keyspace)?;
                     let id = keyspace.id();
-                    let pins = ScanPin::take(previous, core, pool, cache, id, single_part);
+                    let slots = single_part.map_or(0..core.partitions.len(), |p| p..p + 1);
+                    let taken = match previous {
+                        Some(pins) => pins.renew(core, pool, id, slots),
+                        None => pins::Pins::take(core, pool, cache, id, slots),
+                    };
                     if !keyspace.live().load(Ordering::Acquire) {
                         return Err(Error::keyspace_dropped(keyspace.name()));
                     }
-                    let pins = pictures.insert(pins);
-                    Ok(Some((&pins.tables[..], &*EMPTY, pins.pictures.picture(id))))
+                    let pins = pins.insert(taken);
+                    Ok(Some((pins.tables(single_part), &*EMPTY, pins.picture(id))))
                 })
             }
             Source::Latest(shared) => shared.enter().and_then(|_open| {
@@ -1329,6 +1212,7 @@ impl<'a> Bounds<'a> {
     ) -> Limit<'r> {
         lower.clear();
         upper.clear();
+        let shared = self.shared_prefix().map_or(0, <[u8]>::len);
         match *self {
             Bounds::Prefix(prefix) => {
                 lower.extend_from_slice(prefix);
@@ -1337,6 +1221,7 @@ impl<'a> Bounds<'a> {
                     start: lower,
                     after: false,
                     end: End::Prefix(lower),
+                    shared,
                 }
             }
             Bounds::Range(start, end) => {
@@ -1364,6 +1249,7 @@ impl<'a> Bounds<'a> {
                     start: lower,
                     after,
                     end: End::Range(end),
+                    shared,
                 }
             }
         }
@@ -1390,24 +1276,18 @@ impl End<'_> {
 
 /// A scan's bounds, borrowed from the reader's buffers.
 #[derive(Clone, Copy)]
-struct Limit<'r> {
-    prefix: KeyPrefix,
-    start: &'r [u8],
-    after: bool,
-    end: End<'r>,
+pub(super) struct Limit<'r> {
+    pub(super) prefix: KeyPrefix,
+    pub(super) start: &'r [u8],
+    /// Whether `start` itself is left out.
+    pub(super) after: bool,
+    pub(super) end: End<'r>,
+    /// How many bytes every key within the bounds starts with.
+    pub(super) shared: usize,
 }
 
 /// A directory with no runs, for scans that read nothing.
 static EMPTY: LazyLock<RunDirectory> = LazyLock::new(RunDirectory::empty);
-
-/// The next memtable record in `limit`, with the keyspace prefix removed.
-fn next_within<'a>(records: &mut Records<'a>, limit: &Limit<'_>) -> Option<Record<'a>> {
-    let record = records.next()?;
-    let key = record.key.strip_prefix(limit.prefix.as_bytes())?;
-    limit.end.admits(key).then_some(Record { key, ..record })
-}
-
-type TableCursor<'a> = (Records<'a>, Record<'a>);
 
 /// A lending scan of live keys in ascending order, each once with its
 /// latest value, from [`Reader::prefix`] or [`Reader::range`]. Each record
@@ -1427,13 +1307,12 @@ type TableCursor<'a> = (Records<'a>, Record<'a>);
 /// tables and the runs, so a deletion there hides the key, and no value is
 /// copied.
 pub struct Scan<'r> {
-    /// Each table's records and the next of them, newest table first.
-    pub(super) tables: Vec<TableCursor<'r>>,
-    spare_tables: &'r mut Vec<TableCursor<'static>>,
+    pub(super) tables: tables::Tables<'r>,
+    /// Whether the record the tables stand on has been used.
+    tables_stale: bool,
     runs: Lower<'r>,
     /// Whether the record the runs stand on has been used.
     runs_stale: bool,
-    limit: Limit<'r>,
     /// An excluded start the runs have not passed yet.
     skip: Option<&'r [u8]>,
     /// A failure found before the first step, returned by every step.
@@ -1487,12 +1366,12 @@ impl<'r> Scan<'r> {
     /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
     /// where every key matches `prefix_probe`, if known.
     fn new(
-        tables: &'r [Arc<FrozenMemtable>],
+        tables: &'r [TableView],
         runs: &'r RunDirectory,
         picture: Option<&'r catalog::Picture>,
         (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
-        spare_tables: &'r mut Vec<TableCursor<'static>>,
+        table_scratch: &'r mut tables::Scratch,
         scratch: &'r mut Option<Box<catalog::read::Scratch>>,
     ) -> Self {
         let mut error = None;
@@ -1520,21 +1399,11 @@ impl<'r> Scan<'r> {
             Lower::Runs(cursor)
         };
         let skip = limit.after.then_some(limit.start);
-        let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
-        cursors.extend(tables.iter().filter_map(|table| {
-            let mut records = table.iter_from_in(limit.prefix.key(limit.start));
-            let mut head = next_within(&mut records, &limit);
-            if head.is_some_and(|record| Some(record.key) == skip) {
-                head = next_within(&mut records, &limit);
-            }
-            head.map(|record| (records, record))
-        }));
         Self {
-            tables: cursors,
-            spare_tables,
+            tables: tables::Tables::new(tables, limit, table_scratch),
+            tables_stale: false,
             runs: cursor,
             runs_stale: true,
-            limit,
             skip,
             error,
         }
@@ -1568,58 +1437,34 @@ impl<'r> Scan<'r> {
                 }
                 self.runs_stale = false;
             }
-            let run_key = self.runs.live_key();
-            let smallest = self
-                .tables
-                .iter()
-                .map(|(_, head)| head.key)
-                .chain(run_key)
-                .min();
-            let Some(key) = smallest else {
-                return Ok(None);
+            if self.tables_stale {
+                self.tables.pass();
+                self.tables_stale = false;
+            }
+            let order = match (self.tables.key(), self.runs.live_key()) {
+                (Some(table), Some(run)) => table.cmp(run),
+                (Some(_), None) => cmp::Ordering::Less,
+                (None, Some(_)) => cmp::Ordering::Greater,
+                (None, None) => return Ok(None),
             };
-
-            self.runs_stale = run_key == Some(key);
-            // The newest table holding the key decides it; every table
-            // holding it moves past it, and exhausted tables drop out.
-            let mut decided = None;
-            self.tables.retain_mut(|(records, head)| {
-                if head.key == key {
-                    decided.get_or_insert(*head);
-                    match next_within(records, &self.limit) {
-                        Some(next) => {
-                            *head = next;
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    true
-                }
-            });
-
-            match decided {
-                Some(Record {
-                    key,
-                    seq,
-                    value: Value::Bytes(value),
-                }) => return Ok(Some(LiveRecord { key, seq, value })),
-                Some(_) => {}
-                None => return self.runs.live(),
+            // A table's record hides the same key in the runs.
+            self.tables_stale = order.is_le();
+            self.runs_stale = order.is_ge();
+            if order.is_gt() {
+                return self.runs.live();
+            }
+            if matches!(self.tables.record(), Some(record) if record.value != Value::Tombstone) {
+                break;
             }
         }
-    }
-}
-
-impl Drop for Scan<'_> {
-    fn drop(&mut self) {
-        self.tables.clear();
-        // All borrowed cursors are gone. Vec's in-place collection reuses the
-        // empty allocation while changing its element lifetime, in safe code.
-        *self.spare_tables = std::mem::take(&mut self.tables)
-            .into_iter()
-            .map(|_| unreachable!("scan cursors were cleared"))
-            .collect();
+        Ok(self.tables.record().map(|record| LiveRecord {
+            key: record.key,
+            seq: record.seq,
+            value: match record.value {
+                Value::Bytes(value) => value,
+                Value::Tombstone => unreachable!("deletions are passed over"),
+            },
+        }))
     }
 }
 

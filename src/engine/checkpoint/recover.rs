@@ -190,6 +190,7 @@ impl Loaded {
             let mut parts = core.write_all_partitions();
             for (slot, part) in parts.iter_mut().enumerate() {
                 part.last_seq = self.ceiling;
+                core.partitions[slot].commits.start_at(self.ceiling);
                 part.active = crate::memtable::Memtable::in_pool_slot(
                     options.memtable_size,
                     Some(self.ceiling),

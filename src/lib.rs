@@ -117,6 +117,7 @@ mod engine;
 mod ledger;
 mod memtable;
 mod run;
+mod seqlock;
 
 pub use engine::{
     Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceOptions, KeyspaceStats,

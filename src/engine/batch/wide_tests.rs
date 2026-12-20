@@ -64,8 +64,11 @@ fn expect(rx: &Receiver<Event>, event: Event) {
     assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), event);
 }
 
+/// While a batch is in some of its partitions and not yet in others, every
+/// read answers without waiting, as if the batch did not exist; once the
+/// write returns, every read sees all of it.
 #[test]
-fn a_lent_partition_miss_can_read_the_packed_value_before_a_group_update() {
+fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
     let options = Options {
         partitions: Some(4),
         background_threads: 2,
@@ -76,42 +79,60 @@ fn a_lent_partition_miss_can_read_the_packed_value_before_a_group_update() {
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.ks();
     let keys = partition_keys(&ks);
+    // One key is in a run, the others are in the active tables.
     ks.put(&keys[1], b"packed").unwrap();
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
+    let mut old = BTreeMap::from([(keys[1].clone(), b"packed".to_vec())]);
+    for key in [&keys[0], &keys[2], &keys[3]] {
+        ks.put(key, b"active").unwrap();
+        old.insert(key.clone(), b"active".to_vec());
+    }
+    let new: BTreeMap<_, _> = keys.iter().map(|key| (key.clone(), vec![2, 15])).collect();
+    let check = |expected: &BTreeMap<Vec<u8>, Vec<u8>>| {
+        for key in &keys {
+            assert_eq!(ks.get(key).unwrap().as_ref(), expected.get(key));
+        }
+        let snapshot = engine.snapshot();
+        let (mut latest, mut pinned) = (engine.reader(), snapshot.reader());
+        for reader in [&mut latest, &mut pinned] {
+            let mut scan = reader.range(&ks, ..);
+            for (key, value) in expected {
+                let found = scan.next().unwrap().unwrap();
+                assert_eq!((found.0, found.1), (&key[..], &value[..]));
+            }
+            assert!(scan.next().unwrap().is_none());
+        }
+        drop((latest, pinned));
+        snapshot
+    };
 
     let update = batch(&ks, &keys, 2);
     let (events, seen) = mpsc::channel();
     let (resume, go) = mpsc::channel();
     let go = Mutex::new(go);
     let first = AtomicBool::new(true);
-    let notify = events.clone();
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| match event {
-        Event::Between if first.swap(false, Ordering::Relaxed) => {
-            notify.send(Some(event)).unwrap();
+    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| {
+        if event == Event::Between && first.swap(false, Ordering::Relaxed) {
+            events.send(event).unwrap();
             let _ = go.lock().unwrap().recv();
         }
-        Event::ReadBlocked => notify.send(Some(event)).unwrap(),
-        _ => {}
     }));
-    thread::scope(|s| {
+    let before = thread::scope(|s| {
         let release = resume;
         let writer = s.spawn(|| engine.write(&update).unwrap());
-        assert_eq!(seen.recv().unwrap(), Some(Event::Between));
-        let read = s.spawn(|| {
-            let old = ks.get(&keys[1]).unwrap();
-            events.send(None).unwrap();
-            old
-        });
-        assert_eq!(seen.recv().unwrap(), None);
-        assert_eq!(read.join().unwrap().as_deref(), Some(&b"packed"[..]));
-        let updated = s.spawn(|| ks.get(&keys[0]).unwrap());
-        assert_eq!(seen.recv().unwrap(), Some(Event::ReadBlocked));
+        assert_eq!(seen.recv().unwrap(), Event::Between);
+        // This thread is the only one that can let the writer go on.
+        let before = check(&old);
         release.send(()).unwrap();
         writer.join().unwrap();
-        assert_eq!(updated.join().unwrap(), Some(vec![2, 15]));
+        before
     });
-    assert_eq!(ks.get(&keys[1]).unwrap(), Some(vec![2, 15]));
+    check(&new);
+    let mut reader = before.reader();
+    for (key, value) in &old {
+        assert_eq!(reader.get(&ks, key).unwrap(), Some(&value[..]));
+    }
 }
 
 #[test]
@@ -172,7 +193,7 @@ fn wide_only_pre_group_point_hits_can_pass_a_partial_insert() {
             assert_eq!(next(), Some(Event::ReadBlocked));
         }
         let checkpoint = s.spawn(|| engine.checkpoint_to(&dir).unwrap());
-        let rotate = s.spawn(|| engine.core.rotate_all(None, 0, true, false));
+        let rotate = s.spawn(|| engine.core.rotate_all(None, 0, true));
         crate::test_support::wait_until(|| {
             engine
                 .core

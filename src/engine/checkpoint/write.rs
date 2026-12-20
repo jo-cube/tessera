@@ -2,6 +2,8 @@
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
+use crate::block::Record;
+use crate::memtable::{Key, TableView};
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
 /// once, removing nothing.
@@ -249,11 +251,17 @@ struct ImageKeyspace {
     runs: Vec<(usize, u64, SharedRun)>,
 }
 
+/// A table of a checkpoint image and the last sequence number in it.
+struct ImageTable {
+    table: TableView,
+    last: Option<u64>,
+}
+
 /// One unflushed cohort of a checkpoint image: its frozen tables, or
-/// snapshots of the active tables.
+/// views of the active tables.
 struct ImageCohort {
     id: u128,
-    tables: Vec<Arc<crate::memtable::FrozenMemtable>>,
+    tables: Vec<ImageTable>,
 }
 
 struct Image {
@@ -283,13 +291,21 @@ impl Core {
             .iter()
             .map(|cohort| ImageCohort {
                 id: cohort.id,
-                tables: cohort.tables().cloned().collect(),
+                tables: (cohort.tables())
+                    .map(|table| ImageTable {
+                        table: table.view(),
+                        last: table.last_seq(),
+                    })
+                    .collect(),
             })
             .collect();
         let active: Vec<_> = parts
             .iter()
             .filter(|part| !part.active.is_empty())
-            .map(|part| part.active.snapshot())
+            .map(|part| ImageTable {
+                table: part.active.view(),
+                last: part.active.last_seq(),
+            })
             .collect();
         if !active.is_empty() {
             cohorts.push(ImageCohort {
@@ -431,22 +447,27 @@ fn write_tables(
         if cohort
             .tables
             .iter()
-            .all(|table| table.last_seq().is_none_or(|last| last <= from))
+            .all(|table| table.last.is_none_or(|last| last <= from))
         {
             continue;
         }
-        let mut records = cohort
-            .tables
-            .iter()
-            .flat_map(|table| table.iter())
-            .filter(|record| {
-                record.seq > from
-                    && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
-            })
-            .peekable();
-        if records.peek().is_none() {
+        let listed = |record: &Record<'_>| {
+            record.seq > from
+                && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
+        };
+        let start = Key::plain(&[]);
+        if !(cohort.tables.iter()).any(|image| {
+            let found = image.table.find_from(start, |r| listed(&r).then_some(()));
+            found.is_some()
+        }) {
             continue;
         }
+        let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
+            let failed = cohort.tables.iter().find_map(|image| {
+                (image.table).find_from(start, |r| if listed(&r) { write(r).err() } else { None })
+            });
+            failed.map_or(Ok(()), Err)
+        };
         let id = new_run_id();
         let file = tables_dir.join(run_name(id));
         let tmp = tables_dir.join(format!("{}.tmp", run_name(id)));

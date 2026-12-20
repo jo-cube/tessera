@@ -198,26 +198,23 @@ fn released_sources_are_freed_after_the_last_snapshot_holding_them() {
     assert_eq!((stats.snapshots, stats.frozen_tables), (2, 0));
     assert_eq!((stats.retained_sources, stats.retained_bytes), (0, 0));
 
-    let view_bytes = stats.active.charged;
-
-    // The overwrite copies the leaf the snapshots share and keeps the value
-    // they see, both pinned in the active table.
+    // The value the snapshots see stays in the active table, which is
+    // charged for it with or without them.
     engine.ks().put(b"a", b"3").unwrap();
-    let pinned = engine.engine_stats().active.pinned;
-    assert!(pinned > 0);
-    assert_eq!(engine.engine_stats().retained_bytes, pinned);
+    let table_bytes = engine.engine_stats().active.charged;
+    assert_eq!(engine.engine_stats().retained_bytes, 0);
     let report = engine.flush().unwrap();
     assert_eq!(report.tables, 1);
     assert!(compact_all(&engine) > 0);
     wait_until(|| engine.engine_stats().retained_sources == 2);
     let held = engine.engine_stats();
-    // The snapshots' view and the run it shadowed, since merged away.
+    // The snapshots' table and the run it shadowed, since merged away.
     // The compaction freed the run flushed after the snapshots.
     assert_eq!(held.retained_sources, 2);
     assert!(held.retained_run_bytes > 0);
     assert_eq!(
         held.retained_bytes,
-        view_bytes + held.retained_run_bytes + held.retained_held_bytes
+        table_bytes + held.retained_run_bytes + held.retained_held_bytes
     );
 
     drop(first);
@@ -236,49 +233,44 @@ fn released_sources_are_freed_after_the_last_snapshot_holding_them() {
     assert_eq!((stats.retained_bytes, stats.retained_run_bytes), (0, 0));
 }
 
+/// A snapshot of one early record holds all of a table once that is flushed,
+/// and never more than the table's budget.
 #[test]
-fn a_released_table_is_charged_only_what_its_snapshots_can_hold() {
+fn a_released_table_is_charged_whole_until_its_last_snapshot_goes() {
+    const BUDGET: usize = 256 << 10;
     let engine = Engine::in_memory(Options {
-        memtable_size: 256 << 10,
+        memtable_size: BUDGET,
         ..manual()
     })
     .unwrap();
     engine.ks().put(b"seen", b"1").unwrap();
     let small = engine.snapshot();
-    let seen = engine.engine_stats().active.charged;
     // Nearly full: a write that found no room would flush.
     let mut key = 0u32;
-    while engine.engine_stats().active.charged + (4 << 10) <= 256 << 10 {
+    while engine.engine_stats().active.charged + (4 << 10) <= BUDGET {
         engine.ks().put(&key.to_be_bytes(), &[7; 100]).unwrap();
         key += 1;
     }
     let full = engine.engine_stats().active.charged;
-    assert!(engine.engine_stats().active.pinned > 0);
     engine.flush().unwrap();
-    // Only the small view remains once the table is freed.
     wait_until(|| engine.engine_stats().retained_sources == 1);
-    let retained = engine.engine_stats().retained_bytes;
-    assert_eq!(retained, seen);
-    assert!(retained * 20 < full, "{retained} of {full}");
+    assert_eq!(engine.engine_stats().retained_bytes, full);
 
-    // Holding a frozen table retains all of it through publication.
     engine.ks().put(b"seen", b"2").unwrap();
     let job = engine.core.begin_flush().unwrap();
     let whole = engine.snapshot();
     let frozen = engine.engine_stats().frozen.unwrap().charged;
     job.build().publish();
-    assert_eq!(engine.engine_stats().retained_bytes, retained + frozen);
+    assert_eq!(engine.engine_stats().retained_bytes, full + frozen);
 
     assert_eq!(value(&small, b"seen").unwrap(), b"1");
     assert_eq!(value(&whole, b"seen").unwrap(), b"2");
     drop((small, whole));
     wait_until(|| engine.engine_stats().retained_bytes == 0);
-    assert_eq!(engine.engine_stats().retained_bytes, 0);
 }
 
 /// Snapshots after every write cost no generation: nothing is frozen or
-/// flushed for them, and a write or small batch after each copies one leaf
-/// at most.
+/// flushed for them, and they add nothing to the table's charge.
 #[test]
 fn frequent_snapshots_freeze_and_flush_nothing() {
     let engine = Engine::in_memory(manual()).unwrap();
@@ -297,63 +289,56 @@ fn frequent_snapshots_freeze_and_flush_nothing() {
             batch.put(&engine.ks(), &key(i), b"0");
             engine.write(&batch).unwrap();
         }
-        assert!(engine.engine_stats().active.pinned > 0);
         assert_eq!(value(&snapshot, &key(i * 7 % 2_000)).unwrap(), b"0");
     }
     let stats = engine.engine_stats();
     assert_eq!((stats.frozen_tables, stats.runs), (0, 0));
-    assert_eq!((stats.snapshots, stats.active.pinned), (0, 0));
+    assert_eq!(stats.snapshots, 0);
     assert_eq!(stats.retained_bytes, 0);
 }
 
-/// A table's budget covers the history its snapshots pin, so a long-lived
-/// snapshot brings the next flush forward: the write that finds no room
-/// makes it.
+/// A table is charged for every value it replaced, and what links the new
+/// one to it, whether or not a snapshot sees the old one.
 #[test]
-fn pinned_history_is_charged_to_the_budget_until_the_snapshot_is_dropped() {
-    // Leave room for the snapshot's copied partial arena chunk before rotation.
+fn replaced_values_are_charged_the_same_with_and_without_a_snapshot() {
     const BUDGET: usize = 80 << 10;
-    // One partition, so the charge is exact rather than rolled up per partition.
-    let engine = Engine::in_memory(Options {
-        memtable_size: BUDGET,
-        partitions: Some(1),
-        ..manual()
-    })
-    .unwrap();
     let key = |i: usize| format!("k{i:03}").into_bytes();
-    for i in 0..200 {
-        engine.ks().put(&key(i), &[0; 100]).unwrap();
-    }
-    let live = engine.engine_stats().active.charged;
-    let snapshot = engine.snapshot();
-    let (mut written, mut full) = (0, engine.engine_stats());
-    loop {
-        engine.ks().put(&key(written % 200), &[1; 100]).unwrap();
-        let stats = engine.engine_stats();
-        if stats.frozen_tables > 0 || stats.runs > 0 {
-            break;
+    let filled = |held: bool| {
+        // One partition, so the charge is exact rather than rolled up per partition.
+        let engine = Engine::in_memory(Options {
+            memtable_size: BUDGET,
+            partitions: Some(1),
+            ..manual()
+        })
+        .unwrap();
+        for i in 0..200 {
+            engine.ks().put(&key(i), &[0; 100]).unwrap();
         }
-        (written, full) = (written + 1, stats);
-    }
-    assert!(full.active.charged <= BUDGET);
-    assert_eq!(
-        full.active.charged,
-        // Each write: a 1-byte keyspace prefix, a 4-byte key and 100 bytes.
-        live + written * 105 + full.active.pinned
-    );
-    assert!(full.active.pinned > 0);
-    // Every key was overwritten at most once: the leaves and values the
-    // snapshot shares are pinned once each.
-    assert!(written <= 200, "{written}");
-    engine.flush().unwrap();
-    let stats = engine.engine_stats();
-    assert_eq!((stats.frozen_tables, stats.active.pinned), (0, 0));
-    assert_eq!(scanned(&snapshot, b"k").len(), 200);
-    assert!(scanned(&snapshot, b"k").iter().all(|(_, v)| v == &[0; 100]));
-
-    drop(snapshot);
-    wait_until(|| engine.engine_stats().retained_bytes == 0);
-    assert_eq!(engine.engine_stats().retained_bytes, 0);
+        let live = engine.engine_stats().active.charged;
+        let snapshot = held.then(|| engine.snapshot());
+        let (mut written, mut full) = (0, engine.engine_stats());
+        loop {
+            engine.ks().put(&key(written % 200), &[1; 100]).unwrap();
+            let stats = engine.engine_stats();
+            if stats.frozen_tables > 0 || stats.runs > 0 {
+                break;
+            }
+            (written, full) = (written + 1, stats);
+        }
+        assert!(full.active.charged <= BUDGET);
+        // Each write: a 1-byte keyspace prefix, a 4-byte key, 100 bytes and
+        // 36 bytes for its place in the key's versions.
+        assert_eq!(full.active.charged, live + written * 141);
+        if let Some(snapshot) = snapshot {
+            engine.flush().unwrap();
+            assert_eq!(scanned(&snapshot, b"k").len(), 200);
+            assert!(scanned(&snapshot, b"k").iter().all(|(_, v)| v == &[0; 100]));
+            drop(snapshot);
+            wait_until(|| engine.engine_stats().retained_bytes == 0);
+        }
+        written
+    };
+    assert_eq!(filled(true), filled(false));
 }
 
 /// A writer appends keys in order, flushing as it goes, while snapshots are

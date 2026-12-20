@@ -471,8 +471,9 @@ fn a_single_piece_gather_invalidates_readers_once() {
     ks.put(b"a", b"second").unwrap();
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
-    // One flush, one gather and one fold of two equally sized stripes.
-    assert_eq!(e.core.dir_version() - before, 3);
+    // The freeze, its publication, one gather and one fold of two equally
+    // sized stripes.
+    assert_eq!(e.core.dir_version() - before, 4);
     assert_eq!(ks.get(b"a").unwrap().unwrap(), b"second");
     assert_eq!(ks.get(b"z").unwrap().unwrap(), b"first");
 }

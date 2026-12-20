@@ -347,56 +347,6 @@ impl Core {
         self.write_batch_single_partition(p, batch, charge)
     }
 
-    /// The memtable charge of the operations of `batch` (those of partition
-    /// `filter`, if given) in `part`, for admission against `room` bytes.
-    /// While a view shares the table, an upper bound that descends no tree;
-    /// only when it exceeds `room`, the sum of each operation's exact charge
-    /// in the current tree, which bounds the batch's charge as well.
-    pub(super) fn batch_needed_for(
-        part: &mut PartState,
-        batch: &WriteBatch,
-        filter: Option<usize>,
-        base_charge: usize,
-        room: usize,
-    ) -> usize {
-        match filter {
-            None => Self::ops_needed(part, batch, batch.operations.iter(), base_charge, room),
-            Some(p) => Self::ops_needed(
-                part,
-                batch,
-                batch
-                    .operations
-                    .iter()
-                    .filter(|op| usize::from(op.partition) == p),
-                base_charge,
-                room,
-            ),
-        }
-    }
-
-    /// [`Self::batch_needed_for`] for the operations `ops` of `batch`.
-    fn ops_needed<'b>(
-        part: &mut PartState,
-        batch: &'b WriteBatch,
-        ops: impl Iterator<Item = &'b Operation> + Clone,
-        base_charge: usize,
-        room: usize,
-    ) -> usize {
-        if !part.active.has_shared_storage() {
-            return base_charge;
-        }
-        let bound = base_charge.saturating_add(part.active.shared_write_bound(ops.clone().count()));
-        if bound <= room {
-            return bound;
-        }
-        let (ops, copy) = ops.fold((0usize, 0usize), |(ops, copy), op| {
-            let (ks, key, val) = batch.operation_record(op);
-            let (op_c, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-            (ops.saturating_add(op_c), copy.max(chunk))
-        });
-        ops.saturating_add(copy)
-    }
-
     /// Writes `batch` into `part` with pre-allocated sequences `[start, start + batch.len())`.
     pub(super) fn write_batch_into(
         &self,
@@ -485,10 +435,10 @@ mod tests {
         );
     }
 
-    /// A batch written while a snapshot shares the active tables, in one
-    /// partition and across several, descends a tree once per record.
+    /// A batch overwriting keys a snapshot sees, in one partition and across
+    /// several, leaves the snapshot as it was.
     #[test]
-    fn a_batch_under_a_snapshot_descends_once_per_record() {
+    fn a_batch_under_a_snapshot_leaves_it_unchanged() {
         for partitions in [1, 4] {
             let engine = Engine::in_memory(Options {
                 partitions: Some(partitions),
@@ -497,27 +447,24 @@ mod tests {
             })
             .unwrap();
             let ks = engine.keyspace("data").unwrap();
+            let key = |i: u32| i.wrapping_mul(2_654_435_761).to_be_bytes();
             let mut batch = WriteBatch::new();
             for i in 0..4_000u32 {
-                batch.put(&ks, &i.wrapping_mul(2_654_435_761).to_be_bytes(), b"old");
+                batch.put(&ks, &key(i), b"old");
             }
             engine.write(&batch).unwrap();
             let snapshot = engine.snapshot();
             let mut batch = WriteBatch::new();
-            for i in 0..256u32 {
-                batch.put(
-                    &ks,
-                    &(i * 7).wrapping_mul(2_654_435_761).to_be_bytes(),
-                    b"new",
-                );
+            for i in (0..4_000u32).step_by(7) {
+                batch.put(&ks, &key(i), b"new");
             }
-            let before = crate::memtable::descents();
             engine.write(&batch).unwrap();
-            assert_eq!(crate::memtable::descents() - before, 256, "{partitions}");
-            assert_eq!(
-                snapshot.reader().get(&ks, &0u32.to_be_bytes()).unwrap(),
-                Some(&b"old"[..])
-            );
+            let mut reader = snapshot.reader();
+            for i in 0..4_000u32 {
+                assert_eq!(reader.get(&ks, &key(i)).unwrap(), Some(&b"old"[..]));
+                let now = if i % 7 == 0 { b"new" } else { b"old" };
+                assert_eq!(ks.get(&key(i)).unwrap().unwrap(), now);
+            }
         }
     }
 }

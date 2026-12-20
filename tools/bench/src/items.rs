@@ -462,12 +462,6 @@ pub fn run(engine: &str, out: &Out) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Bytes the engine's memtable writes copied since their oldest live views.
-fn pinned_bytes(e: &tessera::Engine) -> usize {
-    let st = e.engine_stats();
-    st.active.pinned + st.frozen.map_or(0, |f| f.pinned)
-}
-
 /// Distinct runs and blocks decoded per scan by level, through the block
 /// observer, outside the timed scans.
 fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
@@ -532,9 +526,7 @@ fn writer_phase(
         scanning || pin.is_some() || mode.starts_with("write_only"),
         "unknown items mode {mode}"
     );
-    // Sampling takes every partition lock while the previous scan's view
-    // is still held, so it can make a write copy for that view: 0 turns it
-    // off.
+    // Sampling takes every partition lock: 0 turns it off.
     let sample_every: usize =
         std::env::var("TESSERA_BENCH_ITEM_SAMPLE").map_or(8, |s| s.parse().unwrap());
     let before = store.engine().map(|e| (maintenance(e), e.engine_stats()));
@@ -546,14 +538,10 @@ fn writer_phase(
         let pinner = pin.map(|every| {
             s.spawn(move || {
                 let e = store.engine().expect("pin mode needs Tessera");
-                let (mut pinned, mut samples, mut taken) = (0usize, 0usize, 0usize);
+                let mut taken = 0usize;
                 let mut held = None;
                 while !stop.load(Ordering::Relaxed) {
-                    // `pin0` replaces its snapshot without pause or samples.
-                    if held.is_some() && !every.is_zero() {
-                        pinned += pinned_bytes(e);
-                        samples += 1;
-                    }
+                    // `pin0` replaces its snapshot without pause.
                     held = Some(e.snapshot());
                     taken += 1;
                     VIEW_HELD.store(true, Ordering::SeqCst);
@@ -563,7 +551,7 @@ fn writer_phase(
                 }
                 VIEW_HELD.store(false, Ordering::SeqCst);
                 drop(held);
-                (pinned, samples, taken)
+                taken
             })
         });
         let writer = s.spawn(|| {
@@ -584,8 +572,7 @@ fn writer_phase(
                 // One histogram and block count per bin, then the absent item.
                 let mut hs: Vec<Histogram<u64>> = (0..=BINS.len()).map(|_| hist()).collect();
                 let mut per_bin = vec![0u64; BINS.len() + 1];
-                let (mut bad, mut scans, mut pinned, mut samples) =
-                    (0usize, 0usize, 0usize, 0usize);
+                let (mut bad, mut scans, mut samples) = (0usize, 0usize, 0usize);
                 let (mut tables, mut parts, mut l0) = (0usize, 0usize, 0usize);
                 let (mut blocks, mut decoded) = (0u64, 0u64);
                 let mut r = Some(store.reader());
@@ -594,9 +581,7 @@ fn writer_phase(
                         && sample_every > 0
                         && scans % sample_every == 0
                     {
-                        // What writes copied since the previous scan's view.
                         let st = e.engine_stats();
-                        pinned += st.active.pinned + st.frozen.map_or(0, |f| f.pinned);
                         tables += st.frozen_tables;
                         l0 += st.level0_runs;
                         parts = st.partitions;
@@ -634,7 +619,7 @@ fn writer_phase(
                     scans += 1;
                 }
                 let shape = (samples, tables, parts, l0, blocks, decoded, per_bin);
-                (hs, bad, scans, pinned, shape)
+                (hs, bad, scans, shape)
             })
         });
         // The phase ends when the writer has written its records.
@@ -704,15 +689,10 @@ fn writer_phase(
             ),
         );
     }
-    if let Some((pinned, samples, taken)) = pins {
+    if let Some(taken) = pins {
         out.emit(&row, "pins", taken);
-        out.emit(
-            &row,
-            "pinned_kib_at_pin",
-            format!("{:.0}", pinned as f64 / samples.max(1) as f64 / 1024.0),
-        );
     }
-    if let Some((hs, bad, scans, pinned, shape)) = scanner {
+    if let Some((hs, bad, scans, shape)) = scanner {
         let (samples, tables, parts, l0, blocks, decoded, per_bin) = shape;
         out.emit(&row, "scan_ops_s", format!("{:.0}", scans as f64 / wall));
         out.emit(&row, "scans", scans);
@@ -731,11 +711,6 @@ fn writer_phase(
             }
         }
         if samples > 0 {
-            out.emit(
-                &row,
-                "pinned_kib_at_scan",
-                format!("{:.0}", pinned as f64 / samples as f64 / 1024.0),
-            );
             out.emit(
                 &row,
                 "frozen_tables",

@@ -41,7 +41,7 @@ pub(crate) enum Account {
     Directory,
     /// Retained Rust buffer capacity in thread-local reader slots.
     Readers,
-    /// Active credit and visible frozen tables, including pinned history.
+    /// Active credit and visible frozen tables, including replaced values.
     Memtables,
 }
 

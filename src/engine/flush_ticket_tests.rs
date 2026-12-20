@@ -389,7 +389,7 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
             }));
             for cohort in 0..pending {
                 ks.put(b"z-earlier", &[cohort as u8; 300]).unwrap();
-                engine.core.rotate_all(Some(cohort), 0, true, false);
+                engine.core.rotate_all(Some(cohort), 0, true);
             }
             ready_rx.recv().unwrap();
             let accepted = engine.core.cohorts.current_epoch();

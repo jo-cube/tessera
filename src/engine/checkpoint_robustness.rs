@@ -832,11 +832,13 @@ fn recovery_names_each_resealed_inconsistency() {
             entry.id,
             entry.cohort,
             (0, manifest.last_seq),
-            std::iter::once(crate::block::Record {
-                key: &key,
-                seq: manifest.last_seq,
-                value: Value::Bytes(b"large"),
-            }),
+            |write| {
+                write(crate::block::Record {
+                    key: &key,
+                    seq: manifest.last_seq,
+                    value: Value::Bytes(b"large"),
+                })
+            },
         )
         .unwrap();
         let resealed = damaged(&|m| m.tables[0] = entry.clone());
@@ -872,7 +874,10 @@ fn recovery_names_each_resealed_inconsistency() {
                 entry.id,
                 entry.cohort,
                 (0, manifest.last_seq),
-                records[..if hidden { 2 } else { 1 }].iter().copied(),
+                |write| {
+                    let records = &records[..if hidden { 2 } else { 1 }];
+                    records.iter().copied().try_for_each(write)
+                },
             )
             .unwrap();
             let resealed = damaged(&|m| m.tables[0] = entry.clone());

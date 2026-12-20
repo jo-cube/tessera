@@ -1247,8 +1247,8 @@ fn tree() {
     fn emit(shape: &str, op: &str, n: usize) {
         let w = diagnostics::take_tree_work();
         println!(
-            "tree,{shape},{op},{n},{},{},{},{},{},{}",
-            w.nodes, w.comparisons, w.arena_reads, w.cow_nodes, w.cow_node_bytes, w.cow_chunk_bytes
+            "tree,{shape},{op},{n},{},{},{}",
+            w.nodes, w.comparisons, w.arena_reads
         );
     }
     fn mix(mut z: u64) -> u64 {
@@ -1256,7 +1256,7 @@ fn tree() {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    println!("tree,shape,op,count,nodes,comparisons,arena_reads,cow_nodes,node_bytes,chunk_bytes");
+    println!("tree,shape,op,count,nodes,comparisons,arena_reads");
     let mut rng = Rng(0x7472_6565);
     for shape in ["C", "items"] {
         let mut opts = Options::default();

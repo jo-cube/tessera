@@ -300,9 +300,11 @@ impl Queue {
         if !live.load(Ordering::Acquire) {
             return None;
         }
-        match slot.as_ref()?.active.get_in(key) {
-            Some(version) if version.seq < start => Some(Some(copy(version))),
-            Some(_) => None,
+        let found = (slot.as_ref()?.active)
+            .read(key, |version| (version.seq < start).then(|| copy(version)));
+        match found {
+            Some(Some(present)) => Some(Some(present)),
+            Some(None) => None,
             None => Some(None),
         }
     }
@@ -648,62 +650,27 @@ impl Order {
         &self.rows[self.buckets[p].range.clone()]
     }
 
-    // Try bounds first. Revisit shared trees only when their combined
-    // bound exceeds the remaining budget.
+    // The charges are upper bounds, so a batch they admit fits.
     fn check_room(
         &self,
         batches: &[&WriteBatch],
-        guards: &mut [PartWriteGuard<'_>],
+        guards: &[PartWriteGuard<'_>],
         est: usize,
         budget: usize,
     ) -> Result<(), (usize, bool)> {
-        for exact in [false, true] {
-            let mut local_full = false;
-            let mut total = 0usize;
-            for (&p, part) in self.parts.iter().zip(&mut *guards) {
-                let mem = part.active.memory();
-                let room = mem.budget.saturating_sub(mem.charged);
-                let needed = self.needed(p, part, batches, if exact { 0 } else { room });
-                local_full |= needed > room;
-                total = total.saturating_add(needed);
-            }
-            if (est.saturating_add(total) <= budget || est == 0 && batches.len() == 1)
-                && !local_full
-            {
-                return Ok(());
-            }
-            if exact || local_full {
-                return Err((total, local_full));
-            }
+        let (mut local_full, mut total) = (false, 0usize);
+        for (&p, part) in self.parts.iter().zip(guards) {
+            let mem = part.active.memory();
+            let needed = self.buckets[p].charge;
+            local_full |= needed > mem.budget.saturating_sub(mem.charged);
+            total = total.saturating_add(needed);
         }
-        unreachable!()
-    }
-
-    fn needed(
-        &self,
-        p: usize,
-        part: &mut PartState,
-        batches: &[&WriteBatch],
-        room: usize,
-    ) -> usize {
-        let base = self.buckets[p].charge;
-        if !part.active.has_shared_storage() {
-            return base;
+        let fits = est.saturating_add(total) <= budget || est == 0 && batches.len() == 1;
+        if fits && !local_full {
+            Ok(())
+        } else {
+            Err((total, local_full))
         }
-        let rows = self.rows(p);
-        let bound = base.saturating_add(part.active.shared_write_bound(rows.len()));
-        if bound <= room {
-            return bound;
-        }
-        let mut cost = 0usize;
-        let mut copy = 0;
-        for row in rows {
-            let (ks, key, val) = batches[usize::from(row.batch)].record(row.op);
-            let (bytes, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-            cost = cost.saturating_add(bytes);
-            copy = copy.max(chunk);
-        }
-        cost.saturating_add(copy)
     }
 
     fn insert<'a>(
@@ -800,15 +767,14 @@ impl Core {
             }
             let est = self.est_active_charged_multi(&guards);
             if let Err((total, local_full)) =
-                order.check_room(batches, &mut guards, est, self.memtable_budget)
+                order.check_room(batches, &guards, est, self.memtable_budget)
             {
                 if !wait {
                     return Ok(None);
                 }
                 let seen = self.cohorts.current_epoch();
-                let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
                 drop(guards);
-                self.rotate_all(Some(seen), total, local_full, timing);
+                self.rotate_all(Some(seen), total, local_full);
                 continue;
             }
             self.check_writing()?;
@@ -832,6 +798,7 @@ impl Core {
             let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
                 let guard = CommitGuard(group);
                 outcome = group.run(self, &mut guards, start);
+                self.commit_parts(parts, &guards);
                 // `run` returns only after every job is applied, so a later
                 // unwind cannot fail helpers whose writes are in place.
                 guard.commit();
@@ -847,6 +814,7 @@ impl Core {
                         }
                     }
                 }
+                self.commit_parts(parts, &guards);
                 false
             };
             for (&p, guard) in parts.iter().zip(&mut guards) {

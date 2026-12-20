@@ -57,14 +57,15 @@ impl<W: Write> Counted<W> {
     }
 }
 
-/// Writes table file `id` of `cohort` into `out`, holding `records`, whose
-/// sequence numbers lie in `(from, to]`. Returns its entry.
-pub(super) fn encode_table<'a>(
+/// Writes table file `id` of `cohort` into `out` and returns its entry. It
+/// holds every record `records` passes on, whose sequence numbers lie in
+/// `(from, to]`.
+pub(super) fn encode_table(
     out: impl Write,
     id: u128,
     cohort: u128,
     (from, to): (u64, u64),
-    records: impl Iterator<Item = Record<'a>>,
+    records: impl FnOnce(&mut dyn FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<TableEntry> {
     let mut out = Counted {
         out,
@@ -77,7 +78,7 @@ pub(super) fn encode_table<'a>(
     out.put(&from.to_le_bytes())?;
     out.put(&to.to_le_bytes())?;
     let mut count = 0u64;
-    for record in records {
+    records(&mut |record| {
         debug_assert!(from < record.seq && record.seq <= to);
         let (value, flag) = match record.value {
             Value::Bytes(bytes) => (bytes, 0),
@@ -89,7 +90,8 @@ pub(super) fn encode_table<'a>(
         out.put(record.key)?;
         out.put(value)?;
         count += 1;
-    }
+        Ok(())
+    })?;
     out.put(&count.to_le_bytes())?;
     let sum = out.sum.clone().finalize();
     out.out.write_all(&sum.to_le_bytes())?;

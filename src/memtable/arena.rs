@@ -1,147 +1,333 @@
-//! Payloads addressed by stable chunk indices. A snapshot shares the chunk
-//! list; the writer copies only a shared, partially filled chunk before
-//! appending. No references into a mutable chunk escape the owning table.
-use std::sync::Arc;
+//! The records of one table, in chunks its one writer fills in turn. A row
+//! names a record by page and offset and stays valid for the arena's life:
+//! records are never moved, changed or freed before it.
+//!
+//! A full page is sealed: readers then borrow its bytes without a lock. Only
+//! the open page, which the writer still fills, has one, held for the copy of
+//! a single record.
+//!
+//! A record starts with its sequence number and lengths. One that replaces
+//! an older record of its key also links to it, and to one further back, so
+//! that a reader of an earlier state finds its version in a number of steps
+//! logarithmic in the updates since.
+use std::sync::{OnceLock, PoisonError, RwLock};
 
+use super::Key;
+use super::slots::Slots;
+use crate::block::{Record, Value};
 use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Location {
-    allocation: u32,
-    offset: u32,
-    len: u32,
+/// A record's place: its page, counted from 1, and its offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Row(u64);
+
+impl Row {
+    /// No record.
+    pub(super) const NONE: Self = Self(0);
+
+    fn new(page: u32, offset: usize) -> Self {
+        Self((u64::from(page) + 1) << 32 | offset as u64)
+    }
+    pub(super) fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+    pub(super) fn bits(self) -> u64 {
+        self.0
+    }
+    pub(super) fn is_none(self) -> bool {
+        self.0 == 0
+    }
+    fn page(self) -> u32 {
+        (self.0 >> 32) as u32 - 1
+    }
+    fn offset(self) -> usize {
+        self.0 as u32 as usize
+    }
 }
 
-impl Location {
-    pub(super) fn prefix(self, len: usize) -> Self {
-        debug_assert!(len <= self.len as usize);
-        Self {
-            len: len as u32,
-            ..self
-        }
-    }
+/// Sequence number, key length with flags, value length.
+const HEAD: usize = 16;
+/// The replaced record, one further back, and how many came before.
+const LINKS: usize = 20;
+/// What a record that replaces another takes beyond its key and value.
+pub(super) const REPLACING: usize = HEAD + LINKS;
 
-    pub(super) fn is_empty(self) -> bool {
-        self.len == 0
+const DELETES: u32 = 1 << 31;
+const REPLACES: u32 = 1 << 30;
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(*bytes[at..].first_chunk().expect("a whole record"))
+}
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(*bytes[at..].first_chunk().expect("a whole record"))
+}
+
+/// Older versions of a record's key.
+#[derive(Clone, Copy)]
+struct Links {
+    /// The version this one replaced.
+    older: Row,
+    /// A version further back, chosen so that following it whenever it is
+    /// still too new reaches any version in logarithmic time.
+    skip: Row,
+    /// The versions before this one.
+    depth: u32,
+}
+
+#[inline]
+fn key(bytes: &[u8]) -> &[u8] {
+    let len = u32_at(bytes, 8);
+    let start = if len & REPLACES == 0 { HEAD } else { REPLACING };
+    &bytes[start..start + (len & !(DELETES | REPLACES)) as usize]
+}
+
+#[inline]
+fn record(bytes: &[u8]) -> Record<'_> {
+    let key = key(bytes);
+    let len = u32_at(bytes, 8);
+    let start = if len & REPLACES == 0 { HEAD } else { REPLACING } + key.len();
+    Record {
+        key,
+        seq: u64_at(bytes, 0),
+        value: if len & DELETES == 0 {
+            Value::Bytes(&bytes[start..start + u32_at(bytes, 12) as usize])
+        } else {
+            Value::Tombstone
+        },
     }
 }
 
-#[derive(Clone, Debug)]
 struct Page {
     chunk: Chunk,
     used: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Default)]
+struct Open {
+    /// The number the open page has, if there is one.
+    number: u32,
+    page: Option<Page>,
+    /// Pages begun.
+    pages: u32,
+}
+
 pub(super) struct Arena {
     pool: ChunkPool,
     slot: usize,
-    pages: Vec<Arc<Page>>,
-    active: Option<usize>,
-    used: usize,
+    sealed: Slots<OnceLock<Page>>,
+    open: RwLock<Open>,
 }
 
 impl Arena {
-    #[cfg(test)]
-    pub fn new(pool: &ChunkPool) -> Self {
-        Self::with_slot(pool, 0)
-    }
-
-    pub fn with_slot(pool: &ChunkPool, slot: usize) -> Self {
+    pub(super) fn new(pool: &ChunkPool, slot: usize) -> Self {
         Self {
             pool: pool.clone(),
             slot,
-            pages: Vec::new(),
-            active: None,
-            used: 0,
+            sealed: Slots::new(),
+            open: RwLock::default(),
         }
     }
 
-    pub fn used(&self) -> usize {
-        self.used
+    /// Bytes from `row` to the end of its page, if that is sealed.
+    #[inline]
+    fn sealed(&self, row: Row) -> Option<&[u8]> {
+        let page = self.sealed.get(row.page())?.get()?;
+        Some(&page.chunk.bytes()[row.offset()..])
     }
 
-    /// Used bytes of the partial chunk a snapshot would keep when it is copied.
-    pub fn copy_charge(&self, len: usize) -> usize {
-        self.active.map_or(0, |at| {
-            let page = &self.pages[at];
-            if len > 0 && len <= CHUNK_BYTES - page.used && Arc::strong_count(page) > 1 {
-                page.used
-            } else {
-                0
-            }
+    /// Calls `read` with the bytes from `row` on. It must not read another
+    /// row: the open page may be locked.
+    #[inline]
+    fn with<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(bytes) = self.sealed(row) {
+            return read(bytes);
+        }
+        self.with_open(row, read)
+    }
+
+    fn with_open<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
+        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(page) = open.page.as_ref().filter(|_| open.number == row.page()) {
+            return read(&page.chunk.bytes()[row.offset()..]);
+        }
+        drop(open);
+        // A page is sealed before the lock that closed it is released.
+        read(self.sealed(row).expect("the page was sealed"))
+    }
+
+    /// The record at `row`, borrowed if its page is sealed. Every page of a
+    /// table that takes no more writes is.
+    #[inline]
+    pub(super) fn borrow(&self, row: Row) -> Option<Record<'_>> {
+        self.sealed(row).map(record)
+    }
+
+    #[inline]
+    pub(super) fn read<R>(&self, row: Row, read: impl FnOnce(Record<'_>) -> R) -> R {
+        self.with(row, |bytes| read(record(bytes)))
+    }
+
+    #[inline]
+    pub(super) fn with_key<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
+        self.with(row, |bytes| read(key(bytes)))
+    }
+
+    /// Copies the record at `row` to `copy` if its page is still open, and
+    /// empties `copy` if not.
+    #[inline]
+    pub(super) fn copy_open(&self, row: Row, copy: &mut Vec<u8>) {
+        copy.clear();
+        if self.sealed(row).is_none() {
+            self.with_open(row, |bytes| {
+                let record = record(bytes);
+                let value = match record.value {
+                    Value::Bytes(value) => value.len(),
+                    Value::Tombstone => 0,
+                };
+                let links = u32_at(bytes, 8) & REPLACES != 0;
+                let head = if links { REPLACING } else { HEAD };
+                copy.extend_from_slice(&bytes[..head + record.key.len() + value]);
+            });
+        }
+    }
+
+    /// The record [`copy_open`](Self::copy_open) copied.
+    #[inline]
+    pub(super) fn copied(copy: &[u8]) -> Record<'_> {
+        record(copy)
+    }
+
+    #[inline]
+    fn seq(&self, row: Row) -> u64 {
+        self.with(row, |bytes| u64_at(bytes, 0))
+    }
+
+    fn links(&self, row: Row) -> Option<Links> {
+        self.with(row, |bytes| {
+            (u32_at(bytes, 8) & REPLACES != 0).then(|| Links {
+                older: Row(u64_at(bytes, HEAD)),
+                skip: Row(u64_at(bytes, HEAD + 8)),
+                depth: u32_at(bytes, HEAD + 16),
+            })
         })
     }
 
-    /// Returns the location and the used bytes actually copied for snapshots.
-    pub fn append(&mut self, parts: &[&[u8]]) -> (Location, usize) {
-        let len = parts.iter().map(|part| part.len()).sum();
-        if len == 0 {
-            return (
-                Location {
-                    allocation: 0,
-                    offset: 0,
-                    len: 0,
-                },
-                0,
-            );
+    /// The newest version at or below `bound` of the key `row` is the latest
+    /// version of, if it had one.
+    #[inline]
+    pub(super) fn version(&self, row: Row, bound: u64) -> Option<Row> {
+        if self.seq(row) <= bound {
+            return Some(row);
         }
-        let (allocation, offset, copied) = if len > CHUNK_BYTES {
-            let allocation = self.pages.len();
-            self.pages.push(Arc::new(Page {
-                chunk: Chunk::exact_parts(parts),
-                used: len,
-            }));
-            (allocation, 0, 0)
-        } else {
-            let at = match self.active {
-                Some(at) if self.pages[at].used + len <= CHUNK_BYTES => at,
-                _ => {
-                    let at = self.pages.len();
-                    self.pages.push(Arc::new(Page {
-                        chunk: self.pool.take_in(self.slot),
-                        used: 0,
-                    }));
-                    self.active = Some(at);
-                    at
-                }
-            };
-            let copied = self.copy_charge(len);
-            #[cfg(feature = "diagnostics")]
-            let old = Arc::as_ptr(&self.pages[at]);
-            let page = Arc::make_mut(&mut self.pages[at]);
-            #[cfg(feature = "diagnostics")]
-            if !std::ptr::eq(old, page) {
-                super::work::chunk(page.used);
-            }
-            let offset = page.used;
-            let mut end = offset;
-            for part in parts {
-                page.chunk.bytes_mut()[end..end + part.len()].copy_from_slice(part);
-                end += part.len();
-            }
-            page.used += len;
-            page.chunk.set_used_in(&self.pool, page.used);
-            (at, offset, copied)
-        };
-        self.used += len;
-        (
-            Location {
-                allocation: u32::try_from(allocation).expect("arena page index fits in u32"),
-                offset: offset as u32,
-                len: len as u32,
-            },
-            copied,
-        )
+        self.older_version(row, bound)
     }
 
-    pub fn get(&self, location: Location) -> &[u8] {
-        if location.len == 0 {
-            return &[];
+    #[cold]
+    fn older_version(&self, mut row: Row, bound: u64) -> Option<Row> {
+        loop {
+            let links = self.links(row)?;
+            row = if self.seq(links.skip) > bound {
+                links.skip
+            } else if self.seq(links.older) > bound {
+                links.older
+            } else {
+                return Some(links.older);
+            };
         }
-        let offset = location.offset as usize;
-        &self.pages[location.allocation as usize].chunk.bytes()
-            [offset..offset + location.len as usize]
+    }
+
+    /// Links for a record that replaces `older`.
+    fn link(&self, older: Row) -> Links {
+        // The skips form a skew-binary list: two equal jumps in a row merge
+        // into one over both.
+        let at = |row| {
+            self.links(row).unwrap_or(Links {
+                older: row,
+                skip: row,
+                depth: 0,
+            })
+        };
+        let first = at(older);
+        let second = at(first.skip);
+        let third = at(second.skip);
+        let merge = first.depth > 0 && first.depth - second.depth == second.depth - third.depth;
+        Links {
+            older,
+            skip: if merge { second.skip } else { older },
+            depth: first.depth.saturating_add(1),
+        }
+    }
+
+    /// Adds a record, which replaces the one at `older` unless that is none.
+    /// Only the table's writer may call this.
+    pub(super) fn append(&self, key: Key<'_>, seq: u64, value: Option<&[u8]>, older: Row) -> Row {
+        let mut head = [0; REPLACING];
+        let mut flags = if value.is_none() { DELETES } else { 0 };
+        let value = value.unwrap_or_default();
+        head[..8].copy_from_slice(&seq.to_le_bytes());
+        head[12..16].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        let head_len = if older.is_none() {
+            HEAD
+        } else {
+            let links = self.link(older);
+            head[HEAD..HEAD + 8].copy_from_slice(&links.older.0.to_le_bytes());
+            head[HEAD + 8..HEAD + 16].copy_from_slice(&links.skip.0.to_le_bytes());
+            head[HEAD + 16..].copy_from_slice(&links.depth.to_le_bytes());
+            flags |= REPLACES;
+            REPLACING
+        };
+        head[8..12].copy_from_slice(&(key.len() as u32 | flags).to_le_bytes());
+        self.push(&[&head[..head_len], key.prefix, key.key, value])
+    }
+
+    fn push(&self, parts: &[&[u8]]) -> Row {
+        let len = parts.iter().map(|part| part.len()).sum();
+        let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+        let open = &mut *open;
+        if len > CHUNK_BYTES {
+            let number = open.pages;
+            open.pages += 1;
+            let chunk = Chunk::exact_parts(parts);
+            self.keep(number, Page { chunk, used: len });
+            return Row::new(number, 0);
+        }
+        if open
+            .page
+            .as_ref()
+            .is_none_or(|p| p.used + len > CHUNK_BYTES)
+        {
+            self.close(open);
+            open.number = open.pages;
+            open.pages += 1;
+            open.page = Some(Page {
+                chunk: self.pool.take_in(self.slot),
+                used: 0,
+            });
+        }
+        let page = open.page.as_mut().expect("opened above");
+        let row = Row::new(open.number, page.used);
+        for part in parts {
+            page.chunk.bytes_mut()[page.used..page.used + part.len()].copy_from_slice(part);
+            page.used += part.len();
+        }
+        page.chunk.set_used_in(&self.pool, page.used);
+        row
+    }
+
+    fn keep(&self, number: u32, page: Page) {
+        let kept = self.sealed.add(number).set(page);
+        assert!(kept.is_ok(), "a page is sealed once");
+    }
+
+    fn close(&self, open: &mut Open) {
+        if let Some(page) = open.page.take() {
+            self.keep(open.number, page);
+        }
+    }
+
+    /// Seals the open page. Only the table's writer may call this.
+    pub(super) fn seal(&self) {
+        self.close(&mut self.open.write().unwrap_or_else(PoisonError::into_inner));
     }
 }
 
@@ -149,45 +335,80 @@ impl Arena {
 mod tests {
     use super::*;
 
-    #[test]
-    fn records_are_whole_and_accounting_is_used_bytes_including_garbage() {
-        let pool = ChunkPool::new(2 * CHUNK_BYTES);
-        let mut arena = Arena::new(&pool);
-        let (first, _) = arena.append(&[b"a", &vec![1; CHUNK_BYTES - 10]]);
-        let (second, _) = arena.append(&[b"b", &[2; 32]]);
-        let (large, _) = arena.append(&[b"c", &vec![3; CHUNK_BYTES + 1]]);
-        assert_ne!(first.allocation, second.allocation);
-        assert_eq!(
-            arena.pages[large.allocation as usize].chunk.bytes().len(),
-            CHUNK_BYTES + 2
-        );
-        assert_eq!(arena.used(), CHUNK_BYTES - 9 + 33 + CHUNK_BYTES + 2);
-        assert_eq!(arena.get(first)[0], b'a');
-        assert_eq!(
-            arena.get(second),
-            &b"b".iter().copied().chain([2; 32]).collect::<Vec<_>>()
-        );
-        assert_eq!(pool.stats().1, 2 * CHUNK_BYTES);
+    fn bytes(len: usize, byte: u8) -> Vec<u8> {
+        vec![byte; len]
     }
 
     #[test]
-    fn a_snapshot_copies_only_the_partial_chunk_and_keeps_its_bytes_alive() {
-        let pool = ChunkPool::new(3 * CHUNK_BYTES);
-        let mut arena = Arena::new(&pool);
-        let (first, _) = arena.append(&[b"key", b"old"]);
-        let snapshot = arena.clone();
-        assert_eq!(arena.copy_charge(6), 6);
-        let (_, copied) = arena.append(&[b"key", b"new"]);
-        assert_eq!(copied, 6);
-        assert_eq!(arena.used(), 12);
-        assert_eq!(arena.get(first), b"keyold");
-        assert_eq!(snapshot.get(first), b"keyold");
+    fn records_are_whole_and_readable_before_and_after_their_page_is_sealed() {
+        let pool = ChunkPool::new(2 * CHUNK_BYTES);
+        let arena = Arena::new(&pool, 0);
+        let values = [
+            bytes(CHUNK_BYTES - 100, 1),
+            bytes(32, 2),
+            bytes(CHUNK_BYTES + 1, 3),
+            bytes(CHUNK_BYTES - 100, 4),
+            bytes(0, 0),
+        ];
+        let rows: Vec<_> = (values.iter().enumerate())
+            .map(|(i, value)| {
+                arena.append(
+                    Key {
+                        prefix: b"p",
+                        key: &[i as u8],
+                    },
+                    i as u64,
+                    Some(value),
+                    Row::NONE,
+                )
+            })
+            .collect();
+        // The first page is full, the large record has its own, and the last
+        // two share the open one.
+        let borrowed: Vec<_> = rows.iter().map(|&r| arena.borrow(r).is_some()).collect();
+        assert_eq!(borrowed, [true, true, true, false, false]);
+        for sealed in [false, true] {
+            if sealed {
+                arena.seal();
+            }
+            for (i, (&row, value)) in rows.iter().zip(&values).enumerate() {
+                let expected = Record {
+                    key: &[b'p', i as u8],
+                    seq: i as u64,
+                    value: Value::Bytes(value),
+                };
+                arena.read(row, |record| assert_eq!(record, expected));
+                assert!(!sealed || arena.borrow(row) == Some(expected));
+            }
+        }
         assert_eq!(pool.stats().1, 2 * CHUNK_BYTES);
         drop(arena);
-        assert_eq!(pool.stats().1, CHUNK_BYTES);
-        assert_eq!(snapshot.get(first), b"keyold");
-        drop(snapshot);
-        assert_eq!(pool.stats().1, 0);
-        assert_eq!(pool.stats().0, 2 * CHUNK_BYTES);
+        assert_eq!(pool.stats(), (2 * CHUNK_BYTES, 0, 2 * CHUNK_BYTES));
+    }
+
+    /// Every bound finds exactly its version, in logarithmic time.
+    #[test]
+    fn each_version_of_a_key_is_found_in_few_steps() {
+        let arena = Arena::new(&ChunkPool::new(0), 0);
+        let mut rows: Vec<Row> = Vec::new();
+        for i in 0..5_000u64 {
+            let older = rows.last().copied().unwrap_or_default();
+            rows.push(arena.append(Key::plain(b"key"), 10 * i + 5, None, older));
+        }
+        let newest = *rows.last().unwrap();
+        for (i, &row) in rows.iter().enumerate() {
+            for bound in [10 * i as u64 + 5, 10 * i as u64 + 14] {
+                assert!(arena.version(newest, bound) == Some(row), "{bound}");
+            }
+            let (mut at, mut steps) = (newest, 0);
+            while arena.seq(at) > 10 * i as u64 + 5 {
+                let links = arena.links(at).unwrap();
+                let skip = arena.seq(links.skip) > 10 * i as u64 + 5;
+                at = if skip { links.skip } else { links.older };
+                steps += 1;
+            }
+            assert!(steps <= 40, "{steps} steps to version {i}");
+        }
+        assert!(arena.version(newest, 4).is_none());
     }
 }

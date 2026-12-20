@@ -55,22 +55,18 @@ impl GateSignal {
 
 /// Whether an ordered table shares any key with the sorted, unique batch keys.
 /// Starting the table at the first batch key bounds the walk to their range.
-fn overlaps<'a, 'k>(
-    records: impl Iterator<Item = Record<'a>>,
-    keys: impl Iterator<Item = &'k [u8]>,
-) -> bool {
+fn overlaps<'k>(table: &TableView, lo: &[u8], keys: impl Iterator<Item = &'k [u8]>) -> bool {
     let mut keys = keys.peekable();
-    for record in records {
+    let found = table.find_from(Key::plain(lo), |record| {
         while keys.peek().is_some_and(|key| *key < record.key) {
             keys.next();
         }
         match keys.peek() {
-            Some(key) if *key == record.key => return true,
-            None => return false,
-            _ => {}
+            Some(key) => (*key == record.key).then_some(true),
+            None => Some(false),
         }
-    }
-    false
+    });
+    found == Some(true)
 }
 
 /// An operation's position in the batch and its prefixed key in scratch.
@@ -341,10 +337,8 @@ impl Core {
         // Freeze the accepted active cohort before waiting without its locks.
         // A later rotation leaves only exact overlap checks to do below.
         let may_overlap = guards.iter().any(|part| {
-            part.active
-                .iter_from_in(Key::plain(lo))
-                .next()
-                .is_some_and(|record| record.key <= hi)
+            let first = |record: Record<'_>| Some(record.key <= hi);
+            part.active.latest().find_from(Key::plain(lo), first) == Some(true)
         });
         let mut drained = false;
         if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
@@ -380,15 +374,15 @@ impl Core {
                     .rev()
                     .find(|cohort| {
                         touched.iter().any(|&p| {
-                            cohort.table(p).is_some_and(|table| {
-                                overlaps(table.iter_from_in(Key::plain(lo)), keys())
-                            })
+                            cohort
+                                .table(p)
+                                .is_some_and(|table| overlaps(&table.view(), lo, keys()))
                         })
                     })
                     .map(|cohort| cohort.epoch);
                 let active = guards
                     .iter()
-                    .any(|part| overlaps(part.active.iter_from_in(Key::plain(lo)), keys()));
+                    .any(|part| overlaps(&part.active.latest(), lo, keys()));
                 if frozen_epoch.is_none() && !active {
                     break;
                 }
@@ -398,7 +392,7 @@ impl Core {
                 let seen = self.cohorts.current_epoch();
                 drop(guards);
                 if active {
-                    self.rotate_all(Some(seen), 0, true, false);
+                    self.rotate_all(Some(seen), 0, true);
                 }
                 let target = if active {
                     self.cohorts.current_epoch()
@@ -812,7 +806,7 @@ mod tests {
         *engine.core.before_flush_build.lock().unwrap() =
             Some(Arc::new(|| panic!("flush build failed")));
         engine.ks().put(b"z", b"earlier").unwrap();
-        engine.core.rotate_all(Some(0), 0, true, false);
+        engine.core.rotate_all(Some(0), 0, true);
         let mut batch = WriteBatch::new();
         batch.put(&engine.ks(), b"a", b"ingest");
         assert_eq!(engine.ingest_sorted(&batch), Ok(2));

@@ -422,6 +422,23 @@ impl<'a> OpRef<'a> {
     }
 }
 
+/// Commits the operations written so far when dropped, also by a panic in
+/// the next one, whose own writes stay invisible.
+struct WholeOps<'a> {
+    core: &'a Core,
+    p: usize,
+    /// The last sequence number of the last whole operation.
+    last: Option<u64>,
+}
+
+impl Drop for WholeOps<'_> {
+    fn drop(&mut self) {
+        if let Some(seq) = self.last {
+            self.core.commit([(self.p, seq)].into_iter());
+        }
+    }
+}
+
 /// Ensures every drained ticket receives a reply and the queue hands off (or
 /// returns to `Idle`) even if the applier unwinds.
 struct ApplierGuard<'a> {
@@ -856,19 +873,18 @@ impl Core {
                 self.memtable_budget.saturating_sub(est)
             };
             let room = local_room.min(global_room);
-            let shared = part.active.has_shared_storage();
 
             let front_op = if first_outcome.is_none() {
                 first
             } else {
                 guard.pending.front().unwrap().request.as_op()
             };
-            let needed = Self::op_needed(&mut part, front_op, room);
+            let needed = front_op.base_charge();
             if needed > room {
                 let force = needed > local_room;
                 let seen = self.cohorts.current_epoch();
                 drop(part);
-                self.rotate_all(Some(seen), needed, force, shared);
+                self.rotate_all(Some(seen), needed, force);
                 part_opt = self.admit_remaining(
                     p,
                     self.write_partition_at(p),
@@ -882,26 +898,30 @@ impl Core {
             let mut remaining = room - needed;
             let mut run_ops = front_op.op_count();
             let mut run_count = 1usize;
-            if !shared {
-                let start_idx = usize::from(first_outcome.is_some());
-                for ticket in guard.pending.iter().skip(start_idx) {
-                    let op = ticket.request.as_op();
-                    if op.check_live().is_err() || (has_gates && op.gated(&part)) {
-                        break;
-                    }
-                    let need = op.base_charge();
-                    if need > remaining {
-                        break;
-                    }
-                    remaining -= need;
-                    run_ops += op.op_count();
-                    run_count += 1;
+            let start_idx = usize::from(first_outcome.is_some());
+            for ticket in guard.pending.iter().skip(start_idx) {
+                let op = ticket.request.as_op();
+                if op.check_live().is_err() || (has_gates && op.gated(&part)) {
+                    break;
                 }
+                let need = op.base_charge();
+                if need > remaining {
+                    break;
+                }
+                remaining -= need;
+                run_ops += op.op_count();
+                run_count += 1;
             }
 
             let mut next_seq = self.alloc_seqs(run_ops);
+            let mut whole = WholeOps {
+                core: self,
+                p,
+                last: None,
+            };
             if first_outcome.is_none() {
                 let end = self.write_preallocated(p, &mut part, first, &mut next_seq);
+                whole.last = Some(end);
                 first_outcome = Some(Outcome::Done(Ok(end)));
                 run_count -= 1;
             }
@@ -910,9 +930,11 @@ impl Core {
                 // panic while writing it still completes it.
                 let op = guard.pending.front().unwrap().request.as_op();
                 let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
+                whole.last = Some(end);
                 let ticket = guard.pending.pop_front().unwrap();
                 guard.completed.push((ticket.reply, Reply::Done(Ok(end))));
             }
+            drop(whole);
             let after = self.note_active_charged(&mut part);
             self.crossed_quiet_tail(est, after);
             if first_outcome.is_some()
@@ -1039,19 +1061,19 @@ impl Core {
                 self.memtable_budget.saturating_sub(est)
             };
             let room = local_room.min(global_room);
-            let needed = Self::op_needed(&mut part, op, room);
+            let needed = op.base_charge();
             if needed <= room {
                 let mut next_seq = self.alloc_seqs(op.op_count());
                 let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
+                self.commit([(p, part.last_seq)].into_iter());
                 let after = self.note_active_charged(&mut part);
                 self.crossed_quiet_tail(est, after);
                 return Outcome::Done(Ok(end));
             }
             let force = needed > local_room;
-            let shared = part.active.has_shared_storage();
             let seen = self.cohorts.current_epoch();
             drop(part);
-            self.rotate_all(Some(seen), needed, force, shared);
+            self.rotate_all(Some(seen), needed, force);
             part = match self.admit_at(self.write_partition_at(p), p, op.write_kind()) {
                 Ok(admitted) => admitted,
                 Err(error) => return Outcome::Done(Err(error)),
@@ -1101,34 +1123,6 @@ impl Core {
             ticket.request.as_op().push_delete_keyspaces(ks_buf);
         }
         resources::WriteKind::DeleteKeyspaces(ks_buf)
-    }
-
-    fn op_needed(part: &mut PartState, op: OpRef<'_>, room: usize) -> usize {
-        match op {
-            OpRef::Single {
-                keyspace,
-                key,
-                value,
-                ..
-            } => {
-                let base = op.base_charge();
-                if !part.active.has_shared_storage() {
-                    return base;
-                }
-                let bound = base.saturating_add(part.active.shared_write_bound(1));
-                if bound <= room {
-                    return bound;
-                }
-                let (op_c, chunk) = part
-                    .active
-                    .write_charge(KeyPrefix::new(keyspace).key(key), value);
-                op_c.saturating_add(chunk)
-            }
-            OpRef::Batch { batch, charge } => {
-                Self::batch_needed_for(part, batch, None, charge, room)
-            }
-            OpRef::Slice(slice) => slice.needed(part, room),
-        }
     }
 
     fn write_preallocated(

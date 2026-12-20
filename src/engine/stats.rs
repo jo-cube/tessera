@@ -49,10 +49,10 @@ pub struct EngineStats {
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
-    /// Charged active and frozen memtables, including pinned history and
+    /// Charged active and frozen memtables, including replaced values and
     /// unused active credit.
     pub memtable_bytes: usize,
-    /// Retired sources held by snapshots/readers, excluding history already in memtables.
+    /// Retired sources held by snapshots/readers.
     pub snapshot_bytes: usize,
     /// Checked-out chunk capacity not already counted in sources or builder output.
     pub pool_unaccounted_bytes: usize,
@@ -98,10 +98,8 @@ pub struct EngineStats {
     /// Released memtables and runs still held by snapshots, readers or
     /// temporary references during publication cleanup.
     pub retained_sources: usize,
-    /// Bytes of retained sources, including run filters and segment metadata,
-    /// plus history pinned in the engine's memtables. Sources may be held by
-    /// snapshots, readers or publication cleanup. Memtable history is also
-    /// reported as [`MemoryUsage::pinned`] in `active` and `frozen`.
+    /// Bytes of retained sources, including run filters and segment metadata.
+    /// Sources may be held by snapshots, readers or publication cleanup.
     pub retained_bytes: usize,
     /// The part of `retained_bytes` that is runs: stored bytes of runs that
     /// compaction replaced and snapshots, readers or publication cleanup still hold.

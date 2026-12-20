@@ -290,7 +290,7 @@ Additional selectable cases:
   no more behind for the next phase, and scans compare at equal write
   progress. The scanner cycles through the bins and `miss_out`. Rows
   report writer records/s, scan rate and latency per bin, and on Tessera
-  blocks per scan per bin, and the memtables' pinned bytes, frozen
+  blocks per scan per bin, and the frozen
   tables and level-0 runs sampled before every eighth scan, plus each
   phase's lock acquisitions and waits, writer waits and flushes.
   `TESSERA_BENCH_ITEM_RULE=hashed|until|filter` selects `WholeKey` with no

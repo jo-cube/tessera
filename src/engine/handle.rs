@@ -935,7 +935,7 @@ pub struct Stats {
     pub logical_bytes: usize,
     /// Retired runs and memtables held outside the live catalog (by snapshots,
     /// scans, dropped keyspaces and transient publication cleanup); excludes
-    /// live-memtable pinned history and retired dictionaries.
+    /// retired dictionaries.
     pub snapshot_bytes: usize,
     /// Point-read blocks found in the block cache, without decompressing.
     pub block_cache_hits: u64,
