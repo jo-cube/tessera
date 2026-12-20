@@ -114,7 +114,7 @@ pub(super) struct Limits {
     pub(super) wave: usize,
     /// Key runs in a keyspace's part of the open wave at which flushes pause.
     pub(super) runs: usize,
-    /// Minimum width of a fold charged to writers for stripe pressure.
+    /// Newer stripes needed before writers pay to fold an older one.
     pub(super) stripes: usize,
 }
 
@@ -493,7 +493,7 @@ impl Space {
         for (at, stripe) in self.stripes.iter().enumerate() {
             let newer = suffix - stripe.size;
             let width = count - at;
-            if width >= limits.stripes && newer >= stripe.size {
+            if width > limits.stripes && newer >= stripe.size {
                 return Some((at..count, Reason::Stripes));
             }
             // At rest accept narrower folds, spending credit for any
@@ -514,7 +514,7 @@ impl Space {
         let full = self
             .fold
             .as_ref()
-            .is_some_and(|fold| self.stripes.len() - fold.stripes.end >= limits.stripes);
+            .is_some_and(|fold| self.stripes.len() - fold.stripes.end > limits.stripes);
         if self.open.runs.len() >= limits.runs {
             Some(Stop::Runs)
         } else if full {

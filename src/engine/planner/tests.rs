@@ -873,9 +873,9 @@ fn wide_folds_bound_active_stripes_even_without_a_pause() {
             flush(&mut p, 1024, false);
             folded += work(&mut p).get(&Kind::Fold).copied().unwrap_or(0);
             let count = p.spaces[&0].stripes.len();
-            assert!(count < FOLD_WIDTH + (1600 + n).ilog2() as usize);
+            assert!(count <= FOLD_WIDTH + (1600 + n).ilog2() as usize);
             assert!(folded <= (1 + u64::from(n.ilog2())) * n * 1024);
-            if n < FOLD_WIDTH as u64 {
+            if n <= FOLD_WIDTH as u64 {
                 assert_eq!(folded, 0);
             }
         }
