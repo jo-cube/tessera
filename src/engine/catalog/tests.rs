@@ -210,6 +210,7 @@ impl Model {
         let held = Flushed {
             space: self.space,
             size,
+            waiting_cost: size / 16,
             above: table.ordered,
         };
         for published in self.planner.flushed(p.job, vec![held]) {

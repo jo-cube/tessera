@@ -353,6 +353,16 @@ of encoding tables for them, falling back to the ordinary level 3 tables
 if preparation fails. Both encodings share the same decoding tables.
 Merges and gathers read a span of keys out of whole files.
 
+A wave seals after 1,024 cohorts, their raw-byte allowance, or a waiting
+reservation equal to one sixteenth of that allowance. Each freshly flushed
+waiting file reserves the greater of 64 bytes per record and its raw key
+bytes plus encoded value pages. This bounds both the record count and the
+value bytes awaiting gather, including empty values and incompressible data.
+The reservation remains with a part until its gather completes or its
+keyspace is dropped. At twice the reservation allowance, workers finish
+waiting work before claiming new flushes. Already started cohorts can finish;
+merges, decoded-page workspace and snapshots have their own allocations.
+
 A key run is written in about 16 files or more, unless they would be very small.
 A file is the unit in which keys and values are freed, so a later job that
 works in key order holds back about a file's width of each run. A merge

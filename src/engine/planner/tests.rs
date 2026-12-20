@@ -254,6 +254,7 @@ impl Model {
             .map(|(space, size)| Flushed {
                 space,
                 size,
+                waiting_cost: size / 16,
                 above: table.above.contains(&space),
             })
             .collect();
@@ -511,6 +512,10 @@ fn long_planner_model() {
 
 /// Flushes a table of `size` bytes into keyspace 0 and returns where it went.
 fn flush(planner: &mut Planner, size: u64, above: bool) -> Published {
+    flush_cost(planner, size, above, size / 16)
+}
+
+fn flush_cost(planner: &mut Planner, size: u64, above: bool, waiting_cost: u64) -> Published {
     let table = planner.add_table(size);
     loop {
         let piece = planner.claim().expect("a table is waiting");
@@ -525,6 +530,7 @@ fn flush(planner: &mut Planner, size: u64, above: bool) -> Published {
         let held = Flushed {
             space: 0,
             size,
+            waiting_cost,
             above,
         };
         if let Some(published) = planner.flushed(piece.job, vec![held]).pop() {
@@ -696,4 +702,35 @@ fn an_assembled_table_waits_for_older_assembly_even_after_all_slices_finish() {
         [older, newer]
     );
     assert!(planner.idle());
+}
+
+#[test]
+fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
+    let limits = low_limits(64);
+    let budget = limits.wave_cost();
+    let mut planner = Planner::new(limits);
+    planner.add_space(0, &[]);
+    planner.set_writers(0, Writers::Pressing);
+
+    // The raw table is tiny, but its waiting reservation fills a wave.
+    flush_cost(&mut planner, 10, false, budget);
+    assert_eq!(planner.open_cost, 0);
+    assert_eq!(planner.waiting_cost, budget);
+    let first = planner.claim().unwrap();
+    assert_eq!(first.kind, Kind::Gather);
+
+    // Another wave can arrive while the first one gathers. Its cost stays
+    // charged even after a piece finishes, until the whole gather is done.
+    flush_cost(&mut planner, 10, false, budget);
+    assert_eq!(planner.waiting_cost, 2 * budget);
+    assert_eq!(planner.flush_stop(), Some(Stop::Waiting));
+    assert!(planner.finish(first, 10, 0));
+    assert_eq!(planner.waiting_cost, budget);
+    assert_eq!(planner.flush_stop(), None);
+
+    let second = planner.claim().unwrap();
+    assert_eq!(second.kind, Kind::Gather);
+    planner.drop_space(0);
+    assert_eq!((planner.waiting_cost, planner.open_cost), (0, 0));
+    assert!(!planner.finish(second, 10, 0));
 }

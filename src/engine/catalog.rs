@@ -161,6 +161,7 @@ pub(super) struct Batch(Pages<File>);
 impl Batch {
     pub(super) fn report(&self, space: SpaceId) -> (super::planner::Flushed, super::FlushReport) {
         let mut size = 0;
+        let mut waiting_cost = 0;
         let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
         let mut seen = std::collections::HashSet::new();
@@ -169,6 +170,7 @@ impl Batch {
             match &file.data {
                 Data::Waiting(keys) => {
                     size += keys.weight;
+                    waiting_cost += keys.waiting_cost();
                     report.run_bytes += keys.stored(&mut seen);
                 }
                 Data::Packed(run) => {
@@ -180,7 +182,15 @@ impl Batch {
                 }
             }
         }
-        (super::planner::Flushed { space, size, above }, report)
+        (
+            super::planner::Flushed {
+                space,
+                size,
+                above,
+                waiting_cost,
+            },
+            report,
+        )
     }
 
     fn new(files: Vec<File>) -> Self {

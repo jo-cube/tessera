@@ -124,6 +124,7 @@ pub(crate) struct Keys {
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,
+    key_bytes: u64,
     /// Outside the encoded file. Catalogs check the selected update
     /// against a model. Only standalone history fixtures order by it.
     #[cfg(test)]
@@ -150,6 +151,18 @@ impl Keys {
                 .filter(|s| seen.insert(s.identity().1))
                 .map(Source::backing_bytes)
                 .sum::<usize>()
+    }
+
+    /// Admission cost of a newly flushed stream. Raw keys bound the suffixes
+    /// and restart keys of later merges; encoded values need no expansion
+    /// until gather. Count a reservation per record even for empty values.
+    pub(crate) fn waiting_cost(&self) -> u64 {
+        let values = self
+            .sources
+            .iter()
+            .map(|s| s.backing_bytes() as u64)
+            .sum::<u64>();
+        (self.key_bytes + values).max(self.n as u64 * 64)
     }
 
     pub(crate) fn sources(&self) -> usize {

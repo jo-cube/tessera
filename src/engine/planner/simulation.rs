@@ -299,6 +299,7 @@ impl World {
                     .map(|space| Flushed {
                         space,
                         size: size / u64::from(self.spaces),
+                        waiting_cost: size / u64::from(self.spaces) / 16,
                         above: self.keys == Keys::Ordered,
                     })
                     .collect();

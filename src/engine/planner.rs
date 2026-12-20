@@ -138,9 +138,14 @@ impl Limits {
         self.stripes + FOLD_WIDTH
     }
 
-    /// Bytes that may wait for a gather before flushes pause.
+    /// Raw input bytes that may wait for a gather before flushes pause.
     fn most_waiting(&self) -> u64 {
         2 * self.wave as u64 * self.table
+    }
+
+    /// Reservation for keys, references and encoded value pages in one wave.
+    fn wave_cost(&self) -> u64 {
+        (self.most_waiting() / 32).max(1)
     }
 }
 
@@ -197,6 +202,8 @@ pub(super) struct Piece {
 pub(super) struct Flushed {
     pub(super) space: SpaceId,
     pub(super) size: u64,
+    /// Reservation of fresh waiting files (zero for packed extensions).
+    pub(super) waiting_cost: u64,
     /// Every key lies above all older keys of the keyspace, deleted ones
     /// included, so whole records were written and they extend a stripe.
     pub(super) above: bool,
@@ -385,6 +392,8 @@ struct Part {
     /// Tables it has data from.
     tables: usize,
     size: u64,
+    /// Held until the whole gather ends, even if merges eliminate records.
+    cost: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,6 +540,9 @@ pub(super) struct Planner {
     wave: BTreeSet<SpaceId>,
     wave_tables: usize,
     wave_size: u64,
+    /// Waiting reservation in the open parts, and in all unfinished parts.
+    open_cost: u64,
+    waiting_cost: u64,
     /// Bytes in key runs and their values, of all keyspaces.
     waiting: u64,
     /// Pieces with a worker.
@@ -563,6 +575,8 @@ impl Planner {
             wave: BTreeSet::new(),
             wave_tables: 0,
             wave_size: 0,
+            open_cost: 0,
+            waiting_cost: 0,
             waiting: 0,
             running: 0,
             pressing: 0,
@@ -599,7 +613,10 @@ impl Planner {
             return;
         };
         self.waiting -= gone.open.size;
+        self.open_cost -= gone.open.cost;
+        self.waiting_cost -= gone.open.cost;
         for part in &gone.sealed {
+            self.waiting_cost -= part.cost;
             self.waiting -= match part.stage {
                 Stage::Collecting => part.size,
                 Stage::Gathering(job) => self.jobs[&job].left(),
@@ -820,7 +837,9 @@ impl Planner {
             Some(Stop::Runs)
         } else if self.many_stripes > 0 {
             Some(Stop::Stripes)
-        } else if self.waiting > 0 && self.waiting + tables > self.limits.most_waiting() {
+        } else if self.waiting_cost >= 2 * self.limits.wave_cost()
+            || self.waiting > 0 && self.waiting + tables > self.limits.most_waiting()
+        {
             Some(Stop::Waiting)
         } else {
             None
@@ -868,6 +887,9 @@ impl Planner {
                 });
                 space.open.tables += 1;
                 space.open.size += held.size;
+                space.open.cost += held.waiting_cost;
+                self.open_cost += held.waiting_cost;
+                self.waiting_cost += held.waiting_cost;
                 self.waiting += held.size;
                 self.wave.insert(id);
             }
@@ -875,7 +897,9 @@ impl Planner {
         }
         self.wave_tables += 1;
         self.wave_size += table.size;
-        if self.wave_tables >= self.limits.wave || self.wave_size >= self.limits.most_waiting() / 2
+        if self.wave_tables >= self.limits.wave
+            || self.wave_size >= self.limits.most_waiting() / 2
+            || self.open_cost >= self.limits.wave_cost()
         {
             for id in std::mem::take(&mut self.wave) {
                 self.seal(id);
@@ -894,6 +918,7 @@ impl Planner {
 
     fn seal(&mut self, id: SpaceId) {
         if let Some(space) = self.spaces.get_mut(&id) {
+            self.open_cost -= space.open.cost;
             space.sealed.push_back(std::mem::take(&mut space.open));
         }
         self.wave.remove(&id);
@@ -932,6 +957,7 @@ impl Planner {
                 let gathering = Stage::Gathering(id);
                 let mut parts = space.sealed.iter_mut();
                 if let Some(part) = parts.find(|part| part.stage == gathering) {
+                    self.waiting_cost -= std::mem::take(&mut part.cost);
                     part.stage = Stage::Gathered {
                         stripe: output,
                         replaced: job.replaced,
