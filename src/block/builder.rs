@@ -84,6 +84,10 @@ impl Shape {
     }
 }
 
+/// Prefix space reserved ahead of value bytes so sealing writes metadata and
+/// key suffixes directly in front of the values without copying them again.
+const HEADROOM: usize = 2048;
+
 /// Encodes internally sorted records into a split block.
 #[derive(Debug, Default)]
 pub struct BlockBuilder {
@@ -91,6 +95,9 @@ pub struct BlockBuilder {
     suffixes: Vec<u8>,
     values: Vec<u8>,
     sealed: Vec<u8>,
+    /// Start offset in `values` when the sealed block reuses `values` in place.
+    sealed_start: usize,
+    sealed_in_values: bool,
     /// Bytes of `sealed` before its values.
     sealed_keys_len: usize,
     last_key: Vec<u8>,
@@ -199,7 +206,12 @@ impl BlockBuilder {
             seq,
         });
         self.suffixes.extend_from_slice(&key[p.shared..]);
-        if let Value::Bytes(v) = value {
+        if let Value::Bytes(v) = value
+            && !v.is_empty()
+        {
+            if self.values.is_empty() {
+                self.values.resize(HEADROOM, 0);
+            }
             self.values.extend_from_slice(v);
         }
         self.last_key.clear();
@@ -228,13 +240,20 @@ impl BlockBuilder {
     #[cfg(test)]
     pub fn finish(mut self) -> Vec<u8> {
         self.seal();
-        self.sealed
+        if self.sealed_in_values {
+            self.values.split_off(self.sealed_start)
+        } else {
+            self.sealed
+        }
     }
     /// Seals the open block, keeping its last key.
     pub(crate) fn seal(&mut self) {
         let s = self.shape;
+        let keys_len = s.len() - s.values;
+        let in_place = s.values > 0 && s.plane_width().is_none() && keys_len <= HEADROOM;
         let out = &mut self.sealed;
-        out.reserve(s.len());
+        out.clear();
+        out.reserve(if in_place { keys_len } else { s.len() });
         out.push(s.flags());
         for n in [s.count, s.meta_len(), s.suffixes] {
             out.extend_from_slice(&(n as u32).to_le_bytes());
@@ -281,27 +300,48 @@ impl BlockBuilder {
             value += e.tag.saturating_sub(1) as usize;
         }
         out.extend_from_slice(&self.suffixes);
-        self.sealed_keys_len = out.len();
-        if let Some(width) = s.plane_width() {
-            debug_assert_eq!(self.values.len(), s.count * width);
-            let base = out.len();
-            out.resize(base + self.values.len(), 0);
-            let dst = &mut out[base..];
-            for (plane_idx, plane) in (0..width).zip(dst.chunks_exact_mut(s.count)) {
-                for (slot, value) in plane.iter_mut().zip(self.values.chunks_exact(width)) {
-                    *slot = value[plane_idx];
-                }
-            }
+        debug_assert_eq!(out.len(), keys_len);
+        self.sealed_keys_len = keys_len;
+        if in_place {
+            let start = HEADROOM - keys_len;
+            self.values[start..HEADROOM].copy_from_slice(out);
+            out.clear();
+            self.sealed_start = start;
+            self.sealed_in_values = true;
         } else {
-            out.extend_from_slice(&self.values);
+            let values = if self.values.len() > HEADROOM {
+                &self.values[HEADROOM..]
+            } else {
+                &[]
+            };
+            if let Some(width) = s.plane_width() {
+                debug_assert_eq!(values.len(), s.count * width);
+                let base = out.len();
+                out.resize(base + values.len(), 0);
+                let dst = &mut out[base..];
+                for (plane_idx, plane) in (0..width).zip(dst.chunks_exact_mut(s.count)) {
+                    for (slot, value) in plane.iter_mut().zip(values.chunks_exact(width)) {
+                        *slot = value[plane_idx];
+                    }
+                }
+            } else {
+                out.extend_from_slice(values);
+            }
+            if self.values.len() > HEADROOM {
+                self.values.truncate(HEADROOM);
+            }
+            self.sealed_in_values = false;
         }
         self.entries.clear();
         self.suffixes.clear();
-        self.values.clear();
         self.shape = Shape::default();
     }
     pub(crate) fn sealed(&self) -> &[u8] {
-        &self.sealed
+        if self.sealed_in_values {
+            &self.values[self.sealed_start..]
+        } else {
+            &self.sealed
+        }
     }
     /// The length of the sealed block's lengths and keys, which its values
     /// follow.
@@ -310,14 +350,22 @@ impl BlockBuilder {
     }
     pub(crate) fn clear_sealed(&mut self) {
         debug_assert!(self.is_empty());
-        self.sealed.clear();
+        if self.sealed_in_values {
+            self.values.truncate(HEADROOM);
+            self.sealed_in_values = false;
+        } else {
+            self.sealed.clear();
+        }
     }
     pub(crate) fn trim_empty(&mut self, limit: usize) {
-        debug_assert!(self.is_empty() && self.sealed.is_empty());
+        debug_assert!(self.is_empty() && !self.sealed_in_values && self.sealed.is_empty());
         if self.entries.capacity() * size_of::<Entry>() > limit {
             self.entries = Vec::new();
         }
-        for b in [&mut self.suffixes, &mut self.values, &mut self.sealed] {
+        if self.values.capacity() > limit.saturating_add(HEADROOM) {
+            self.values = Vec::new();
+        }
+        for b in [&mut self.suffixes, &mut self.sealed] {
             if b.capacity() > limit {
                 *b = Vec::new();
             }

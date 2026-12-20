@@ -537,6 +537,7 @@ fn packed<'a>(core: &Core, dictionary: Option<&'a Arc<SharedDictionary>>) -> Run
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_dictionary(dictionary);
+    builder.split_any_keys();
     builder
 }
 
