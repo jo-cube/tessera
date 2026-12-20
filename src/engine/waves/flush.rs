@@ -334,6 +334,11 @@ impl Plan {
             let mut builder = packed(core, dictionary);
             let mut bytes = 0;
             for r in rows {
+                // There cannot be an older value for a key above the
+                // high watermark, including in unpublished cohorts.
+                if matches!(r.value, Value::Tombstone) {
+                    continue;
+                }
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
                     files.push(builder.finish());
@@ -343,7 +348,9 @@ impl Plan {
                 builder.add_catalog(r.key, r.seq, r.value)?;
                 bytes += n;
             }
-            files.push(builder.finish());
+            if bytes != 0 {
+                files.push(builder.finish());
+            }
             slice.extend(files.into_iter().map(|r| (id, catalog::Data::Packed(r))));
         } else {
             let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);

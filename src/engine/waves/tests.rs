@@ -512,3 +512,26 @@ fn a_single_piece_gather_invalidates_readers_once() {
     assert_eq!(ks.get(b"a").unwrap().unwrap(), b"second");
     assert_eq!(ks.get(b"z").unwrap().unwrap(), b"first");
 }
+
+#[test]
+fn ordered_deletions_above_the_watermark_need_no_packed_file() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    a.put(b"a", b"value").unwrap();
+    e.flush().unwrap();
+    let before = e.engine_stats().run_bytes;
+    assert!(before > 0);
+    for key in [b"b", b"c", b"d"] {
+        a.delete(key).unwrap();
+        b.delete(key).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    assert_eq!(e.engine_stats().run_bytes, before);
+    assert_eq!(a.get(b"a").unwrap(), Some(b"value".to_vec()));
+    for key in [b"b", b"c", b"d"] {
+        assert_eq!(a.get(key).unwrap(), None);
+        assert_eq!(b.get(key).unwrap(), None);
+    }
+}

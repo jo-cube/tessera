@@ -331,7 +331,8 @@ The internal keys-first engine uses a single worker pool for flushes, key
 merges, gathers and folds. The planner allows four frozen cohorts. The first
 worker chooses cuts outside the scheduler lock and records the highest key
 per keyspace in cohort order, including deletions. A range wholly above that
-watermark extends packed data directly. With no watermark the worker
+watermark extends packed data directly, omitting deletions that cannot
+shadow any older key. With no watermark the worker
 checks whether the first few keys in each partition have ascending write
 sequences. If they do, it predicts an append and writes packed data.
 Otherwise the first table joins the waiting runs, avoiding a separate
