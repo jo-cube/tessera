@@ -944,3 +944,33 @@ fn a_delayed_gather_bounds_the_stripes_that_can_appear_together() {
     assert_eq!(work(&mut p)[&Kind::Fold], total);
     assert_eq!(stripes(&p), [total]);
 }
+
+#[test]
+fn a_queued_fold_cannot_keep_taking_new_stripes_while_other_work_runs() {
+    let table = 1600;
+    let mut p = Planner::new(Limits {
+        wave: 1,
+        ..Limits::new(table, 4)
+    });
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Light);
+    p.add_space(1, &[table; FOLD_WIDTH + 1]);
+    p.set_writers(1, Writers::Pressing);
+    // A piece claimed ahead in the other keyspace covers many tiny
+    // arrivals. Each gather goes first and enlarges the unclaimed fold.
+    let slow = p.claim().unwrap();
+    assert_eq!(slow.kind, Kind::Fold);
+    assert_eq!(p.jobs[&slow.job].space, 1);
+    for _ in 0..=2 * FOLD_WIDTH {
+        assert_eq!(p.flush_stop(), None);
+        flush(&mut p, 32, false);
+        let piece = p.claim().unwrap();
+        assert_eq!(piece.kind, Kind::Gather);
+        p.finish(piece, 32, 0);
+    }
+    assert_eq!(p.flush_stop(), Some(Stop::Stripes));
+    p.finish(slow, p.jobs[&slow.job].share(1), 0);
+    work(&mut p);
+    assert_eq!(p.flush_stop(), None);
+    assert_eq!(stripes(&p), [32 * (2 * FOLD_WIDTH as u64 + 1)]);
+}

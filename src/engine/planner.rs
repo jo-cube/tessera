@@ -510,11 +510,12 @@ impl Space {
     }
 
     fn at_ceiling(&self, limits: &Limits) -> Option<Stop> {
-        // Leave one more group of headroom while the preceding fold runs.
-        let full = self
-            .fold
-            .as_ref()
-            .is_some_and(|fold| self.stripes.len() - fold.stripes.end > limits.stripes);
+        // A running fold can accumulate one more group above it. Until
+        // claimed, the fold itself keeps growing as its suffix is repicked.
+        let full = self.fold.as_ref().is_some_and(|fold| {
+            self.stripes.len() - fold.stripes.end > limits.stripes
+                || fold.stripes.len() > 2 * limits.stripes
+        });
         if self.open.runs.len() >= limits.runs {
             Some(Stop::Runs)
         } else if full || self.sealed.len() > limits.stripes {

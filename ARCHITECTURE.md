@@ -426,10 +426,11 @@ It drains eligible work without advancing quiet time.
 
 A keyspace folds the widest suffix in which at least sixteen newer
 stripes together weigh at least as much as the oldest. Writers
-pay for this work as they flush. New flushes wait for more than sixteen
-stripes above a running fold or more than sixteen sealed parts awaiting
-publication in one keyspace. A slow first gather can otherwise release
-many younger stripes at once. Jobs in flight may finish. Once still
+pay for this work as they flush. New flushes wait if one keyspace
+has more than sixteen stripes above a running fold, more than sixteen
+sealed parts awaiting publication or more than 32 stripes in a fold.
+A slow first gather can release many younger stripes at once. A queued
+fold can grow until its first claim. Jobs in flight may finish. Once still
 and gathered, four stripes suffice for the same rule. With that work
 drained, each stripe beyond the newest three outweighs all newer ones
 together. For packed size P and smallest stripe m this leaves at most
