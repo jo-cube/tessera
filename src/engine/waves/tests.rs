@@ -313,6 +313,41 @@ fn settled_reads_share_no_writes_after_warmup() {
     );
 }
 
+/// A new reader, which has every source still to find, reads while the
+/// scheduler's lock and the engine's state lock are held.
+#[test]
+fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
+    let e = engine(2);
+    let ks = e.keyspace("a").unwrap();
+    ks.put(b"run", b"1").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    for table in [false, true] {
+        if table {
+            ks.put(b"table", b"2").unwrap();
+        }
+        let shared = e.core.write_shared();
+        let scheduler = e.core.waves.as_ref().unwrap().state.lock().unwrap();
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut reader = e.reader();
+                let hit = reader.get(&ks, b"run").unwrap().is_some();
+                let mut scan = reader.range(&ks, ..);
+                let mut rows = 0;
+                while scan.next().unwrap().is_some() {
+                    rows += 1;
+                }
+                done.send((hit, rows)).unwrap();
+            });
+            let seen = read.recv_timeout(crate::test_support::HANG_GUARD);
+            drop(scheduler);
+            drop(shared);
+            assert_eq!(seen, Ok((true, 1 + usize::from(table))));
+        });
+    }
+}
+
 #[test]
 fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
     let e = engine(2);

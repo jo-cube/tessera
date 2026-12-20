@@ -40,7 +40,7 @@ large write ─▶ private runs ────────────────
   checks after copying what it needs, and a table's nodes and pages stay where
   they are until its last view is dropped. Readers therefore never lock the
   tree. Only a record in the page being filled is read under a lock, held by
-  the writer for one record's copy. Each key charges 80 B of overhead, each
+  the writer for one record's copy and by a reader for at most one lookup. Each key charges 80 B of overhead, each
   overwrite 36 B for its links, and every update its arena bytes and its
   1–5 B keyspace prefix. A write descends its tree once. All partitions share one
   `memtable_size` (default 64 MiB) rotation budget, tracked via atomic rollups
@@ -383,7 +383,10 @@ including deletions. Waiting runs have no checkpoint representation.
 The scheduler owns the planner and catalogs. It follows the partition and
 shared metadata locks and precedes the cohort queue. The last slice assembles
 the files and sums their raw sizes outside the scheduler lock. Complete
-cohorts publish in freeze order. Publication installs all the pictures under these locks before removing the cohort.
+cohorts publish in freeze order. Publication installs all the pictures under
+these locks before removing the cohort. Readers take the current pictures from
+a map with a lock of its own, held for a few pointers, so they never wait for
+the scheduler.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
 A keyspace presses when its cohorts arrive less than a quarter second apart
@@ -393,7 +396,8 @@ A snapshot pins all catalogs and tables the same way a scan does.
 For latest reads, each cohort carries the sequence reached under all partition
 locks at freeze. After publication, equality with the write counter means
 there are no newer tables to consult. Otherwise a point checks the tables
-first. 
+first.
+
 Readers of the latest state take no partition lock and write nothing shared
 (`src/engine/pins.rs`). A reader keeps the list of all tables, active and
 frozen, and pictures of the keyspaces it touched, for as long as the

@@ -30,6 +30,7 @@ impl Core {
             done: Condvar::new(),
             failed: AtomicBool::new(false),
             published: AtomicU64::new(0),
+            pictures: Mutex::default(),
             #[cfg(test)]
             before: Mutex::new(None),
             state: Mutex::new(State {
@@ -56,6 +57,10 @@ pub(super) struct Pool {
     #[cfg(test)]
     before: Mutex<Option<Hook>>,
     state: Mutex<State>,
+    /// Every catalog's current picture, for readers: they never wait for the
+    /// scheduler, which plans and publishes under the lock of `state`. This
+    /// one is held for a few pointers, and may be taken with that one held.
+    pictures: Mutex<BTreeMap<u32, Arc<Picture>>>,
     work: Condvar,
     done: Condvar,
     failed: AtomicBool,
@@ -190,28 +195,25 @@ impl Pool {
 
     pub(super) fn pictures(&self) -> BTreeMap<u32, Arc<Picture>> {
         shared_writes::note(Scope::Global, 1);
-        self.state
-            .lock()
-            .unwrap()
-            .spaces
-            .iter()
-            .map(|(&id, s)| (id, s.catalog.pin()))
-            .collect()
+        self.pictures.lock().unwrap().clone()
     }
 
     pub(super) fn picture(&self, id: u32) -> Option<Arc<Picture>> {
         shared_writes::note(Scope::Global, 1);
-        self.state
-            .lock()
-            .unwrap()
-            .spaces
-            .get(&id)
-            .map(|s| s.catalog.pin())
+        self.pictures.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Shows readers the catalog of keyspace `id` as it is now. A change of
+    /// its keys or files must do so before it moves the directory version.
+    fn show(&self, id: u32, catalog: &Catalog) {
+        let old = self.pictures.lock().unwrap().insert(id, catalog.pin());
+        drop(old);
     }
 
     pub(super) fn remove(&self, id: u32) -> Option<Space> {
         let mut s = self.state.lock().unwrap();
         let space = s.spaces.remove(&id)?;
+        self.pictures.lock().unwrap().remove(&id);
         s.planner.drop_space(id);
         if let Some(last) = space.last {
             s.deadlines.remove(&(last + SILENCE, id));
@@ -388,6 +390,7 @@ impl Pool {
             // Reserving the rows changes no key or file. Readers can
             // keep their pins until an interval is actually replaced.
             let old = space.catalog.begin(prepared).map_err(catalog_error)?;
+            self.show(id, &space.catalog);
             s.planner.preparing(piece, false);
             self.changed(&s);
             Some(old)
@@ -407,6 +410,7 @@ impl Pool {
         let replaced = output.replaced;
         let retired = if let Some(space) = s.spaces.get_mut(&id) {
             let replaced = space.catalog.apply(output).map_err(catalog_error)?;
+            self.show(id, &space.catalog);
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             Some(replaced)
         } else {
@@ -506,6 +510,7 @@ impl Pool {
                         .flush(id, published.table, stripe, batch)
                         .expect("planner and catalog agree"),
                 );
+                self.show(id, &space.catalog);
             }
             shared.flushed_bytes += report.run_bytes as u64;
             shared.flushes += 1;
