@@ -580,3 +580,48 @@ pub(super) fn with_history(mut stream: Stream, history: bool) -> Stream {
     Arc::get_mut(&mut stream).unwrap().history = history;
     stream
 }
+
+#[test]
+fn merge_orders_short_long_and_all_ff_prefix_keys() {
+    let pool = ChunkPool::new(8 * CHUNK_BYTES);
+    let mut keys: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0x00],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        b"short-key".to_vec(),
+        vec![b'a'; 24],
+        vec![b'a'; 25],
+        [&[b'a'; 24][..], &[b'b'; 16][..]].concat(),
+        vec![0xff; 7],
+        vec![0xff; 8],
+        vec![0xff; 9],
+        [&[0xff; 8][..], &[0x00][..]].concat(),
+        [&[0xff; 8][..], &[0xfe][..]].concat(),
+        vec![0xff; 32],
+    ];
+    keys.sort();
+    keys.dedup();
+    let mut runs = Vec::new();
+    for lane in 0..4usize {
+        let mut flush = values::Flush::new(Codec::None, None);
+        let rows: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 4 == lane || *i == keys.len() - 1)
+            .map(|(i, k)| Record {
+                key: k.as_slice(),
+                seq: (lane * 100 + i + 1) as u64,
+                value: Value::Bytes(&k[..k.len().min(4)]),
+            })
+            .collect();
+        runs.push(flush.flush(&pool, rows.into_iter()).unwrap());
+    }
+    let merged = merge(&pool, &runs, Span::default(), u64::MAX, |_| true).unwrap();
+    let mut scan = Scan::new(&merged, &[], u64::MAX).unwrap();
+    let mut got = Vec::new();
+    while let Some(r) = scan.next().unwrap() {
+        got.push(r.key.to_vec());
+    }
+    assert_eq!(got, keys);
+}

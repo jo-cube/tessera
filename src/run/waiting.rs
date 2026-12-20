@@ -19,7 +19,7 @@ use super::{Codec, CorruptRun, ReadError, RunCorruption, dictionary::SharedDicti
 use crate::block::{BuildError, Record, Value, cmp_internal};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
-use keys::{Cursor, Encoder};
+use keys::{Cursor, Encoder, InlineKey, key_head};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::ops::Range;
@@ -347,90 +347,168 @@ fn continued(runs: &[Stream], input: usize) -> bool {
     next.zip(this).is_some_and(|(next, this)| this.1 < next.0)
 }
 
-/// Only the minimum moves, so the heap needs just a sift down.
+/// Tournament (loser) tree over active runs. Only the winner advances,
+/// touching `u64` key prefixes in one cache line without moving cursors.
 struct Heads<'a> {
-    active: Vec<Head<'a>>,
+    active: Vec<Option<Head<'a>>>,
+    /// First 8 bytes of each active head in big-endian, or `u64::MAX` when exhausted.
+    prefixes: Vec<u64>,
+    /// `tree[0]` is the winning slot; `tree[1..k]` holds each internal node's loser.
+    tree: Vec<u32>,
+    k: usize,
     runs: &'a [Stream],
     end: Option<&'a [u8]>,
-    key: Vec<u8>,
+    end_head: u64,
+    key: InlineKey,
     #[cfg(test)]
     history: tests::History,
 }
 impl<'a> Heads<'a> {
     fn new(runs: &'a [Stream], span: Span<'a>) -> Result<Self, Error> {
-        let mut active = Vec::with_capacity(runs.len());
+        let mut live = Vec::with_capacity(runs.len());
         for input in 0..runs.len() {
             if input == 0 || !continued(runs, input - 1) {
-                active.extend(Head::open(runs, input, span.lo)?);
+                live.extend(Head::open(runs, input, span.lo)?);
             }
         }
+        let k = live.len().max(1).next_power_of_two();
+        let mut active: Vec<Option<Head<'a>>> = Vec::with_capacity(k);
+        let mut prefixes = Vec::with_capacity(k);
+        for head in live {
+            prefixes.push(head.cursor.key.head());
+            active.push(Some(head));
+        }
+        active.resize_with(k, || None);
+        prefixes.resize(k, u64::MAX);
         let mut heads = Self {
             active,
+            prefixes,
+            tree: vec![0; k],
+            k,
             runs,
             end: span.hi,
-            key: Vec::new(),
+            end_head: span.hi.map_or(u64::MAX, key_head),
+            key: InlineKey::default(),
             #[cfg(test)]
             history: tests::History::default(),
         };
-        for i in (0..heads.active.len() / 2).rev() {
-            heads.sift(i);
+        if k > 1 {
+            let mut winners = vec![0u32; 2 * k];
+            for i in 0..k {
+                winners[k + i] = i as u32;
+            }
+            for node in (1..k).rev() {
+                let l = winners[2 * node];
+                let r = winners[2 * node + 1];
+                if heads.before(l as usize, r as usize) {
+                    winners[node] = l;
+                    heads.tree[node] = r;
+                } else {
+                    winners[node] = r;
+                    heads.tree[node] = l;
+                }
+            }
+            heads.tree[0] = winners[1];
         }
         Ok(heads)
     }
-    fn advance(&mut self, i: usize) -> Result<(), CorruptRun> {
-        if !self.active[i].cursor.step()? {
-            let input = self.active[i].input;
+
+    #[inline(always)]
+    fn before(&self, a: usize, b: usize) -> bool {
+        let pa = self.prefixes[a];
+        let pb = self.prefixes[b];
+        if pa != pb {
+            return pa < pb;
+        }
+        self.before_slow(a, b)
+    }
+
+    #[cold]
+    fn before_slow(&self, a: usize, b: usize) -> bool {
+        match (&self.active[a], &self.active[b]) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => {
+                let order = a.cursor.key.as_slice().cmp(b.cursor.key.as_slice());
+                #[cfg(test)]
+                let order = if self.runs[a.input].history {
+                    order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq))
+                } else {
+                    order
+                };
+                order.then(b.input.cmp(&a.input)).is_lt()
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_winner(&mut self) -> Result<(), CorruptRun> {
+        let w = self.tree[0] as usize;
+        let head = self.active[w].as_mut().unwrap();
+        if head.cursor.step()? {
+            self.prefixes[w] = head.cursor.key.head();
+        } else {
+            let input = head.input;
             let next = if continued(self.runs, input) {
                 Head::open(self.runs, input + 1, &[])?
             } else {
                 None
             };
             if let Some(next) = next {
-                self.active[i] = next;
+                self.prefixes[w] = next.cursor.key.head();
+                self.active[w] = Some(next);
             } else {
-                self.active.swap_remove(i);
+                self.prefixes[w] = u64::MAX;
+                self.active[w] = None;
             }
         }
-        self.sift(i);
+        if self.k > 1 {
+            let mut winner = w as u32;
+            let mut wp = self.prefixes[w];
+            let mut node = (w + self.k) >> 1;
+            while node > 0 {
+                let challenger = self.tree[node];
+                let cp = self.prefixes[challenger as usize];
+                let take = if cp != wp {
+                    cp < wp
+                } else {
+                    self.before_slow(challenger as usize, winner as usize)
+                };
+                // Unconditional store lets the compiler emit branchless csel.
+                let loser = if take { winner } else { challenger };
+                winner = if take { challenger } else { winner };
+                wp = if take { cp } else { wp };
+                self.tree[node] = loser;
+                node >>= 1;
+            }
+            self.tree[0] = winner;
+        }
         Ok(())
     }
-    fn sift(&mut self, mut i: usize) {
-        let before = |a: &Head<'_>, b: &Head<'_>| {
-            let order = a.cursor.key.cmp(&b.cursor.key);
-            #[cfg(test)]
-            let order = if self.runs[a.input].history {
-                order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq))
-            } else {
-                order
-            };
-            order.then(b.input.cmp(&a.input)).is_lt()
-        };
-        while 2 * i + 1 < self.active.len() {
-            let mut j = 2 * i + 1;
-            if j + 1 < self.active.len() && before(&self.active[j + 1], &self.active[j]) {
-                j += 1;
-            }
-            if !before(&self.active[j], &self.active[i]) {
-                break;
-            }
-            self.active.swap(i, j);
-            i = j;
-        }
-    }
+
+    #[inline]
     fn next(&mut self) -> Result<Option<Entry<'_>>, Error> {
-        while let Some(first) = self.active.first() {
-            if self
-                .end
-                .is_some_and(|end| first.cursor.key.as_slice() >= end)
+        loop {
+            let w = self.tree[0] as usize;
+            let Some(first) = self.active[w].as_ref() else {
+                return Ok(None);
+            };
+            let first_head = self.prefixes[w];
+            if first_head >= self.end_head
+                && self
+                    .end
+                    .is_some_and(|end| first.cursor.key.as_slice() >= end)
             {
-                break;
+                return Ok(None);
             }
-            self.key.clone_from(&first.cursor.key);
+            self.key.set_from(&first.cursor.key);
+            let key_head = first_head;
             let mut winner = None;
             #[cfg(test)]
             self.history.begin();
             loop {
-                let head = &self.active[0];
+                let cur = self.tree[0] as usize;
+                let head = self.active[cur].as_ref().unwrap();
                 let m = head.cursor.meta;
                 #[cfg(test)]
                 let visible = !self.runs[head.input].history
@@ -440,16 +518,20 @@ impl<'a> Heads<'a> {
                 if visible && winner.is_none() {
                     winner = Some((head.input, m));
                 }
-                self.advance(0)?;
-                if self.active.first().is_none_or(|h| h.cursor.key != self.key) {
+                self.advance_winner()?;
+                let nxt = self.tree[0] as usize;
+                if self.prefixes[nxt] != key_head
+                    || self.active[nxt]
+                        .as_ref()
+                        .is_none_or(|h| h.cursor.key.as_slice() != self.key.as_slice())
+                {
                     break;
                 }
             }
             if let Some((input, m)) = winner {
-                return Ok(Some((&self.key, input, m)));
+                return Ok(Some((self.key.as_slice(), input, m)));
             }
         }
-        Ok(None)
     }
 }
 
@@ -478,14 +560,14 @@ impl<'a> Position<'a> {
             return Ok(None);
         };
         if cursor.row > end {
-            *spare = cursor.key;
+            cursor.key.return_spare(spare);
             return Ok(None);
         }
         cursor.end = end;
         Ok(Some(Self(file, cursor)))
     }
     pub(crate) fn take_key(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.1.key)
+        self.1.key.take_vec()
     }
     pub(crate) fn head(&self) -> (&[u8], u64, bool) {
         (

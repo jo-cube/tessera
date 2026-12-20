@@ -1,7 +1,163 @@
 //! Flush boundaries, common to every worker for the lifetime of a table.
 use super::*;
-use crate::memtable::{HeapEntry, pop_and_advance};
-use std::collections::BinaryHeap;
+use crate::memtable::Records;
+
+#[inline(always)]
+fn key_head(key: &[u8]) -> u64 {
+    if let Some(first) = key.first_chunk::<8>() {
+        u64::from_be_bytes(*first)
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..key.len()].copy_from_slice(key);
+        u64::from_be_bytes(buf)
+    }
+}
+
+struct PartitionMerge<'a> {
+    iters: Vec<Records<'a>>,
+    current: Vec<Option<Record<'a>>>,
+    prefixes: Vec<u64>,
+    tree: Vec<u32>,
+    k: usize,
+    end: Option<&'a [u8]>,
+    end_head: u64,
+}
+
+impl<'a> PartitionMerge<'a> {
+    fn new(mut iters: Vec<Records<'a>>, end: Option<&'a [u8]>) -> Self {
+        let k = iters.len().max(1).next_power_of_two();
+        let end_head = end.map_or(u64::MAX, key_head);
+        let mut current = Vec::with_capacity(k);
+        let mut prefixes = Vec::with_capacity(k);
+        for iter in &mut iters {
+            match iter.next() {
+                Some(r) => {
+                    let h = key_head(r.key);
+                    if h < end_head || end.is_none_or(|e| r.key < e) {
+                        prefixes.push(h);
+                        current.push(Some(r));
+                    } else {
+                        prefixes.push(u64::MAX);
+                        current.push(None);
+                    }
+                }
+                None => {
+                    prefixes.push(u64::MAX);
+                    current.push(None);
+                }
+            }
+        }
+        current.resize(k, None);
+        prefixes.resize(k, u64::MAX);
+        let mut merge = Self {
+            iters,
+            current,
+            prefixes,
+            tree: vec![0; k],
+            k,
+            end,
+            end_head,
+        };
+        if k > 1 {
+            let mut winners = vec![0u32; 2 * k];
+            for i in 0..k {
+                winners[k + i] = i as u32;
+            }
+            for node in (1..k).rev() {
+                let l = winners[2 * node];
+                let r = winners[2 * node + 1];
+                if merge.before(l as usize, r as usize) {
+                    winners[node] = l;
+                    merge.tree[node] = r;
+                } else {
+                    winners[node] = r;
+                    merge.tree[node] = l;
+                }
+            }
+            merge.tree[0] = winners[1];
+        }
+        merge
+    }
+
+    #[inline(always)]
+    fn before(&self, a: usize, b: usize) -> bool {
+        let pa = self.prefixes[a];
+        let pb = self.prefixes[b];
+        if pa != pb {
+            return pa < pb;
+        }
+        self.before_slow(a, b)
+    }
+
+    #[cold]
+    fn before_slow(&self, a: usize, b: usize) -> bool {
+        match (self.current[a], self.current[b]) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(ra), Some(rb)) => ra.key.cmp(rb.key).then(b.cmp(&a)).is_lt(),
+        }
+    }
+
+    #[inline]
+    fn advance_winner(&mut self) {
+        let w = self.tree[0] as usize;
+        match self.iters[w].next() {
+            Some(r) => {
+                let h = key_head(r.key);
+                if h < self.end_head || self.end.is_none_or(|e| r.key < e) {
+                    self.prefixes[w] = h;
+                    self.current[w] = Some(r);
+                } else {
+                    self.prefixes[w] = u64::MAX;
+                    self.current[w] = None;
+                }
+            }
+            None => {
+                self.prefixes[w] = u64::MAX;
+                self.current[w] = None;
+            }
+        }
+        if self.k > 1 {
+            let mut winner = w as u32;
+            let mut wp = self.prefixes[w];
+            let mut node = (w + self.k) >> 1;
+            while node > 0 {
+                let challenger = self.tree[node];
+                let cp = self.prefixes[challenger as usize];
+                let take = if cp != wp {
+                    cp < wp
+                } else {
+                    self.before_slow(challenger as usize, winner as usize)
+                };
+                // Unconditional store lets the compiler emit branchless csel.
+                let loser = if take { winner } else { challenger };
+                winner = if take { challenger } else { winner };
+                wp = if take { cp } else { wp };
+                self.tree[node] = loser;
+                node >>= 1;
+            }
+            self.tree[0] = winner;
+        }
+    }
+
+    #[inline]
+    fn next_unique(&mut self) -> Option<Record<'a>> {
+        let w = self.tree[0] as usize;
+        let r = self.current[w]?;
+        let head = self.prefixes[w];
+        self.advance_winner();
+        loop {
+            let nxt = self.tree[0] as usize;
+            if self.prefixes[nxt] != head
+                || self.current[nxt].is_none_or(|other| other.key != r.key)
+            {
+                break;
+            }
+            self.advance_winner();
+        }
+        Some(r)
+    }
+}
 
 pub(super) struct Plan {
     cuts: Vec<Vec<u8>>,
@@ -115,29 +271,15 @@ impl Plan {
             return Ok(slice);
         }
         let lo = index.checked_sub(1).map_or(&[][..], |i| &self.cuts[i]);
-        let mut iters: Vec<_> = cohort
+        let end = self.cuts.get(index).map(Vec::as_slice);
+        let iters: Vec<_> = cohort
             .tables()
             .map(|t| t.iter_from_in(Key::plain(lo)))
             .collect();
-        let mut heap = BinaryHeap::new();
-        for (i, iter) in iters.iter_mut().enumerate() {
-            if let Some(r) = iter.next() {
-                heap.push(HeapEntry(r, i));
-            }
-        }
+        let mut merge = PartitionMerge::new(iters, end);
         let mut rows = Vec::new();
         let mut current = None;
-        while let Some(mut r) = pop_and_advance(&mut heap, &mut iters) {
-            if self
-                .cuts
-                .get(index)
-                .is_some_and(|end| r.key >= end.as_slice())
-            {
-                break;
-            }
-            while heap.peek().is_some_and(|e| e.0.key == r.key) {
-                pop_and_advance(&mut heap, &mut iters);
-            }
+        while let Some(mut r) = merge.next_unique() {
             let (id, key) = KeyPrefix::split(r.key).unwrap();
             if current != Some(id) {
                 if let Some(previous) = current {

@@ -8,6 +8,155 @@ use crate::run::filter::KeyHashes;
 const INTERVAL: usize = 64;
 const TOMBSTONE: u16 = u16::MAX - 1;
 const WIDE: u16 = u16::MAX;
+const INLINE_CAP: usize = 24;
+
+/// First eight key bytes in big-endian order, zero-padded when shorter.
+/// Ordered identically to the key's prefix for fast merge comparisons.
+#[inline(always)]
+pub(super) fn key_head(key: &[u8]) -> u64 {
+    if let Some(first) = key.first_chunk::<8>() {
+        u64::from_be_bytes(*first)
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..key.len()].copy_from_slice(key);
+        u64::from_be_bytes(buf)
+    }
+}
+
+/// Key storage keeping short keys inline with a cached 8-byte prefix head.
+/// Longer keys spill to `heap` while keeping `buf[..8]` current.
+#[derive(Default)]
+pub(super) struct InlineKey {
+    buf: [u8; INLINE_CAP],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl InlineKey {
+    #[inline(always)]
+    pub(super) fn head(&self) -> u64 {
+        u64::from_be_bytes(*self.buf.first_chunk::<8>().unwrap())
+    }
+
+    #[inline(always)]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        if self.len <= INLINE_CAP {
+            &self.buf[..self.len]
+        } else {
+            &self.heap[..self.len]
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        self.buf[..8].fill(0);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_from(&mut self, src: &Self) {
+        self.buf = src.buf;
+        self.len = src.len;
+        if src.len > INLINE_CAP {
+            self.heap.clear();
+            self.heap.extend_from_slice(&src.heap[..src.len]);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_slice(&mut self, src: &[u8]) {
+        self.len = src.len();
+        if src.len() <= INLINE_CAP {
+            if src.len() < 8 {
+                self.buf[..8].fill(0);
+            }
+            for (d, &s) in self.buf[..src.len()].iter_mut().zip(src) {
+                *d = s;
+            }
+        } else {
+            self.heap.clear();
+            self.heap.extend_from_slice(src);
+            self.buf[..8].copy_from_slice(&src[..8]);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn truncate_and_append(&mut self, shared: usize, suffix: &[u8]) {
+        let next = shared + suffix.len();
+        if next <= INLINE_CAP {
+            if self.len > INLINE_CAP {
+                self.buf[..shared].copy_from_slice(&self.heap[..shared]);
+            }
+            for (d, &s) in self.buf[shared..next].iter_mut().zip(suffix) {
+                *d = s;
+            }
+            if next < 8 {
+                self.buf[next..8].fill(0);
+            }
+            self.len = next;
+        } else {
+            if self.len <= INLINE_CAP {
+                self.heap.clear();
+                self.heap.extend_from_slice(&self.buf[..shared]);
+            } else {
+                self.heap.truncate(shared);
+            }
+            self.heap.extend_from_slice(suffix);
+            self.len = next;
+            self.buf[..8].copy_from_slice(&self.heap[..8]);
+        }
+    }
+
+    pub(super) fn into_vec(mut self) -> Vec<u8> {
+        if self.len <= INLINE_CAP {
+            self.heap.clear();
+            self.heap.extend_from_slice(&self.buf[..self.len]);
+            self.heap
+        } else {
+            self.heap.truncate(self.len);
+            self.heap
+        }
+    }
+
+    pub(super) fn take_vec(&mut self) -> Vec<u8> {
+        let vec = if self.len <= INLINE_CAP {
+            let mut v = std::mem::take(&mut self.heap);
+            v.clear();
+            v.extend_from_slice(&self.buf[..self.len]);
+            v
+        } else {
+            self.heap.truncate(self.len);
+            std::mem::take(&mut self.heap)
+        };
+        self.clear();
+        vec
+    }
+
+    pub(super) fn adopt_spare(&mut self, spare: &mut Vec<u8>) {
+        self.heap = std::mem::take(spare);
+        self.clear();
+    }
+
+    pub(super) fn return_spare(self, spare: &mut Vec<u8>) {
+        if self.heap.capacity() > spare.capacity() {
+            *spare = self.heap;
+        }
+    }
+}
+
+impl std::ops::Deref for InlineKey {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 pub(super) struct Restart {
     start: u32,
@@ -27,7 +176,7 @@ pub(super) struct Encoder {
     pub(super) weight: u64,
     #[cfg(test)]
     sequences: Vec<u64>,
-    prev: Vec<u8>,
+    prev: InlineKey,
     data: Vec<u8>,
     heads: Vec<u8>,
     index: Vec<Restart>,
@@ -40,7 +189,7 @@ impl Encoder {
             weight: 0,
             #[cfg(test)]
             sequences: Vec::new(),
-            prev: vec![],
+            prev: InlineKey::default(),
             data: Vec::with_capacity(n.min(1 << 20) * 15),
             heads: vec![],
             index: Vec::with_capacity(n.div_ceil(INTERVAL)),
@@ -52,6 +201,7 @@ impl Encoder {
             r.crc = crc32fast::hash(&self.data[r.start as usize..]);
         }
     }
+    #[inline]
     pub(super) fn push(&mut self, key: &[u8], m: Meta) -> Result<(), BuildError> {
         if self.data.len() > u32::MAX as usize - key.len() - 32 {
             return Err(BuildError::RunFull);
@@ -69,18 +219,18 @@ impl Encoder {
                 before: self.weight,
             });
             0
+        } else if self.prev.len() >= 8 && key.len() >= 8 {
+            let diff = self.prev.head() ^ key_head(key);
+            if diff != 0 {
+                (diff.leading_zeros() / 8) as usize
+            } else {
+                8 + common_prefix_len(&self.prev.as_slice()[8..], &key[8..])
+            }
         } else {
-            common_prefix_len(&self.prev, key)
+            common_prefix_len(self.prev.as_slice(), key)
         };
         let suffix = &key[shared..];
         let buf = &mut self.data;
-        if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) {
-            buf.push((shared * 16 + suffix.len()) as u8);
-        } else {
-            buf.push(255);
-            buf.extend_from_slice(&(shared as u32).to_le_bytes());
-            buf.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
-        }
         #[cfg(test)]
         self.sequences.push(m.seq);
         let len = if m.len == DELETE {
@@ -90,14 +240,36 @@ impl Encoder {
         } else {
             m.len as u16
         };
-        buf.extend_from_slice(&m.addr.to_le_bytes());
-        buf.extend_from_slice(&len.to_le_bytes());
-        if len == WIDE {
-            buf.extend_from_slice(&m.len.to_le_bytes());
+        if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) && len != WIDE {
+            let addr = m.addr.to_le_bytes();
+            let lb = len.to_le_bytes();
+            buf.reserve(7 + suffix.len());
+            buf.extend_from_slice(&[
+                (shared * 16 + suffix.len()) as u8,
+                addr[0],
+                addr[1],
+                addr[2],
+                addr[3],
+                lb[0],
+                lb[1],
+            ]);
+            buf.extend_from_slice(suffix);
+        } else {
+            if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) {
+                buf.push((shared * 16 + suffix.len()) as u8);
+            } else {
+                buf.push(255);
+                buf.extend_from_slice(&(shared as u32).to_le_bytes());
+                buf.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
+            }
+            buf.extend_from_slice(&m.addr.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+            if len == WIDE {
+                buf.extend_from_slice(&m.len.to_le_bytes());
+            }
+            buf.extend_from_slice(suffix);
         }
-        buf.extend_from_slice(suffix);
-        self.prev.clear();
-        self.prev.extend_from_slice(key);
+        self.prev.set_slice(key);
         self.hashes.add(key);
         self.weight += (key.len() + m.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64;
         self.n += 1;
@@ -106,10 +278,11 @@ impl Encoder {
     pub(super) fn finish(mut self, pool: &ChunkPool, sources: Vec<Source>) -> Stream {
         self.seal();
         let filter = self.hashes.finish();
+        let last = self.prev.into_vec();
         let bytes = size_of::<Keys>()
             + self.data.len()
             + self.heads.len()
-            + self.prev.len()
+            + last.len()
             + self.index.len() * size_of::<Restart>()
             + sources.capacity() * size_of::<Source>()
             + filter.as_ref().map_or(0, |f| f.bytes());
@@ -123,7 +296,7 @@ impl Encoder {
             data: self.data.into(),
             index: self.index.into(),
             heads: self.heads.into(),
-            last: self.prev.into(),
+            last: last.into(),
             filter,
             sources,
             charge: pool.ledger().charge(Account::Runs, bytes),
@@ -137,7 +310,7 @@ pub(super) struct Cursor<'a> {
     /// The row to stop at, for a reader of part of the file.
     pub(super) end: usize,
     data: &'a [u8],
-    pub(super) key: Vec<u8>,
+    pub(super) key: InlineKey,
     pub(super) meta: Meta,
 }
 impl<'a> Cursor<'a> {
@@ -147,7 +320,7 @@ impl<'a> Cursor<'a> {
             row,
             end: run.n,
             data: &[],
-            key: Vec::new(),
+            key: InlineKey::default(),
             meta: Meta::default(),
         }
     }
@@ -169,13 +342,13 @@ impl<'a> Cursor<'a> {
             .partition_point(|r| run.head(r) < key)
             .saturating_sub(1);
         let mut c = Self::at(run, page * INTERVAL);
-        c.key = std::mem::take(spare);
+        c.key.adopt_spare(spare);
         while c.step()? {
             if c.key.as_slice() >= key {
                 return Ok(Some(c));
             }
         }
-        *spare = c.key;
+        c.key.return_spare(spare);
         Ok(None)
     }
     fn open(&mut self) -> Result<(), CorruptRun> {
@@ -246,8 +419,7 @@ impl<'a> Cursor<'a> {
             return Err(invalid());
         }
         let (suffix, rest) = bytes.split_at_checked(len).ok_or_else(invalid)?;
-        self.key.truncate(shared);
-        self.key.extend_from_slice(suffix);
+        self.key.truncate_and_append(shared, suffix);
         self.meta = m;
         self.row += 1;
         if (self.row.is_multiple_of(INTERVAL) || self.row == self.run.n) && !rest.is_empty() {
@@ -287,7 +459,7 @@ impl Keys {
         let mut c = Cursor::at(self, group * INTERVAL);
         while c.step()? {
             if c.key.as_slice() >= key {
-                return Ok((below.map(|k| (k, c.row - 1)), Some(c.key)));
+                return Ok((below.map(|k| (k, c.row - 1)), Some(c.key.into_vec())));
             }
             let k = below.get_or_insert_default();
             k.clear();
