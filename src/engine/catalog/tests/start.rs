@@ -324,6 +324,7 @@ fn fold_start_work_counts() {
         load.c.current = Picture::new(
             load.pool.ledger(),
             1,
+            stripe,
             load.c
                 .current
                 .rows

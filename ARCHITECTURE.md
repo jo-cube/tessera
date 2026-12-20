@@ -453,6 +453,14 @@ the first file reaching the lower bound before either cursor seeks. A rule
 change leaves older files readable and their mismatched filters unused. Both cursors stop at the scan bound
 even when the remaining keys are deletions. Snapshots keep their original picture.
 
+The [caches](docs/guide.md#caches) use the same admission and charges on both
+paths. For a picture, the last published table number is the record-cache
+generation within that keyspace. A compaction preserves every answer and
+keeps the generation. A latest get or multi-get checks tables first, including
+tombstones. Snapshot gets bypass records. Both kinds of point get share
+immutable packed blocks. Waiting pages use reader scratch with page addresses
+valid only within a pinned read.
+
 Starting a job only chooses weighted key boundaries. Both kinds of index
 know the raw bytes before each fence, exactly or by share of the stored bytes,
 so the samples grow with pieces times rows, not with data. Every piece stays

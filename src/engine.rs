@@ -1592,10 +1592,36 @@ impl Core {
                 .find_map(|table| table.read(stored, &mut copy));
             let result = match (in_memory, pins.picture(keyspace)) {
                 (Some(present), _) => Ok(present),
-                (None, Some(picture)) => point
-                    .get_or_insert_default()
-                    .get(picture, key)
-                    .map(|found| found.is_some_and(copy)),
+                (None, Some(picture)) => {
+                    if let Some(records) = &self.records {
+                        value.clear();
+                        value.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
+                        value.extend_from_slice(key);
+                        if let Some(present) = records.get(value, 0, picture.generation) {
+                            pins.put(self, cache);
+                            return Ok(present.then_some(&value[..]));
+                        }
+                    }
+                    point
+                        .get_or_insert_default()
+                        .lookup(picture, key, self.blocks.as_deref())
+                        .map(|found| {
+                            let bytes = found.and_then(|v| match v.value {
+                                Value::Bytes(bytes) => Some(bytes),
+                                Value::Tombstone => None,
+                            });
+                            if let Some(records) = &self.records {
+                                #[cfg(test)]
+                                self.run_before_record();
+                                records.insert(value, picture.generation, bytes);
+                            }
+                            if let Some(bytes) = bytes {
+                                value.clear();
+                                value.extend_from_slice(bytes);
+                            }
+                            bytes.is_some()
+                        })
+                }
                 (None, None) => Ok(false),
             };
             pins.put(self, cache);

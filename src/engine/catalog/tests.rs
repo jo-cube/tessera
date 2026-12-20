@@ -458,7 +458,7 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
             let left = files.concat().into_iter();
             let left = left.filter(|k| !(a..b).contains(k) && !(c..d).contains(k));
             let left = data(left, 1);
-            let picture = Picture::new(pool.ledger(), 1, vec![row]);
+            let picture = Picture::new(pool.ledger(), 1, 0, vec![row]);
             check(&picture, &left, 0);
             let mut scratch = MergeWorkspace::default();
             let mut spare = read::Scratch::default();

@@ -299,6 +299,7 @@ impl Workspace {
         prefix: KeyPrefix,
         tables: impl Fn(usize) -> &'a [TableView],
         picture: Option<&catalog::Picture>,
+        records: Option<&RecordCache>,
     ) -> Result<(), ReadError> {
         let mut previous: Option<usize> = None;
         self.order.retain(|&i| {
@@ -330,8 +331,16 @@ impl Workspace {
                 }
             }
         }
-        if let Some(picture) = picture {
+        if self.unresolved > 0
+            && let Some(picture) = picture
+        {
+            if let Some(records) = records {
+                self.cached(keys, &prefix, picture.generation, records);
+            }
             self.picture(keys, picture)?;
+            if let Some(records) = records {
+                self.record(keys, &prefix, picture.generation, records);
+            }
         }
         if self.order.len() != keys.len() {
             for i in 0..keys.len() {
@@ -362,7 +371,7 @@ impl Workspace {
             let mut next = 0;
             while next < self.order.len() {
                 let i = self.order[next];
-                if self.hits[i].seq.is_some() {
+                if self.hits[i].memory || self.hits[i].seq.is_some() {
                     next += 1;
                     continue;
                 }
@@ -380,7 +389,7 @@ impl Workspace {
                     }
                     next += 1;
                     let hit = &mut self.hits[index];
-                    if key < first || hit.seq.is_some() {
+                    if key < first || hit.memory || hit.seq.is_some() {
                         continue;
                     }
                     match data {
@@ -441,7 +450,13 @@ impl Workspace {
         let count = view.part_ranges.as_ref().map_or(1, |r| r.len());
         self.route_keys(keys, partition, count);
         if view.pictures.is_some() {
-            return self.cut(keys, prefix, |p| view.tables_for(p), view.picture(prefix));
+            return self.cut(
+                keys,
+                prefix,
+                |p| view.tables_for(p),
+                view.picture(prefix),
+                None,
+            );
         }
         let filter = !self.partitions.is_empty();
         let touched = std::mem::take(&mut self.touched);
@@ -572,6 +587,7 @@ impl Core {
                 KeyPrefix::new(keyspace),
                 |p| pins.tables(Some(p)),
                 pins.picture(keyspace),
+                self.records.as_ref(),
             );
             pins.put(self, cache);
             return Ok(result?);

@@ -16,13 +16,29 @@ pub(in crate::engine) struct Point {
     key: Vec<u8>,
     #[cfg(test)]
     pub(super) rows: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) filters: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) false_positives: usize,
 }
 
 impl Point {
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(in crate::engine) fn count(&self, total: &mut super::super::read::ReaderCounters) {
+        total.add_pages(&self.waiting);
+        total.blocks_loaded += self.packed.blocks_loaded();
+        total.values_loaded += self.packed.values_loaded();
+        total.decoded_bytes += self.packed.decoded_bytes();
+        total.capacity += self.packed.capacity();
+        total.context_bytes += self.packed.context_bytes();
+        total.filter_probes += self.filters as u64;
+        total.filter_false_positives += self.false_positives as u64;
+        #[cfg(feature = "diagnostics")]
+        {
+            total.crc_bytes += self.packed.crc_bytes();
+        }
+    }
+
     pub(in crate::engine) fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             + self.key.capacity()
@@ -32,15 +48,28 @@ impl Point {
 
     pub(in crate::engine) fn trim(&mut self, limit: usize) {
         self.packed.trim(limit);
+        if self.key.capacity() > limit {
+            self.key = Vec::new();
+        }
         if self.waiting.retained_bytes() > limit {
             self.waiting = Values::default();
         }
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn get<'a>(
         &'a mut self,
         picture: &'a Picture,
         key: &[u8],
+    ) -> Result<Option<Version<'a>>, CorruptRun> {
+        self.lookup(picture, key, None)
+    }
+
+    pub(in crate::engine) fn lookup<'a>(
+        &'a mut self,
+        picture: &'a Picture,
+        key: &[u8],
+        cache: Option<&crate::run::BlockCache>,
     ) -> Result<Option<Version<'a>>, CorruptRun> {
         let mut hash = None;
         for row in picture.rows.iter().rev() {
@@ -55,7 +84,7 @@ impl Point {
             match &file.data {
                 Data::Waiting(s) => {
                     let probe = s.filter_matches(&mut hash, key);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "diagnostics"))]
                     {
                         self.filters += usize::from(probe.is_some());
                     }
@@ -72,16 +101,20 @@ impl Point {
                             }));
                         }
                     }
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    {
+                        self.false_positives += usize::from(probe.is_some());
+                    }
                 }
                 Data::Packed(run) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "diagnostics"))]
                     {
                         self.filters += usize::from(run.filter().is_some());
                     }
                     if run.excludes(key, &mut hash) {
                         continue;
                     }
-                    if let Some((_seq, found)) = self.packed.get(run.view(), key, 0, None)? {
+                    if let Some((_seq, found)) = self.packed.get(run.view(), key, 0, cache)? {
                         return Ok(Some(Version {
                             #[cfg(test)]
                             seq: run.original(key),
@@ -90,7 +123,7 @@ impl Point {
                             value: self.packed.value(found),
                         }));
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "diagnostics"))]
                     {
                         self.false_positives += usize::from(run.filter().is_some());
                     }

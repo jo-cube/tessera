@@ -299,6 +299,8 @@ struct Edges {
 
 /// A clone of the Arc is the only pin a reader needs.
 pub(super) struct Picture {
+    /// Ordered flushes change answers. Merges, gathers and folds preserve them.
+    pub(super) generation: Id,
     space: SpaceId,
     rows: Vec<Row>,
     _charge: Charge,
@@ -309,7 +311,7 @@ impl Picture {
         self.rows.iter().rev()
     }
 
-    fn new(ledger: &Arc<Ledger>, space: SpaceId, mut rows: Vec<Row>) -> Arc<Self> {
+    fn new(ledger: &Arc<Ledger>, space: SpaceId, generation: Id, mut rows: Vec<Row>) -> Arc<Self> {
         let mut start = 0;
         let mut settled = true;
         for row in &mut rows {
@@ -325,6 +327,7 @@ impl Picture {
         let bytes = size_of::<Self>() + 2 * size_of::<usize>() + rows.capacity() * size_of::<Row>();
         Arc::new(Self {
             space,
+            generation,
             rows,
             _charge: ledger.charge(Account::Directory, bytes),
         })
@@ -729,7 +732,7 @@ pub(super) struct Catalog {
 impl Catalog {
     pub(super) fn new(pool: &ChunkPool, space: SpaceId) -> Self {
         Self {
-            current: Picture::new(pool.ledger(), space, vec![]),
+            current: Picture::new(pool.ledger(), space, 0, vec![]),
             last_table: 0,
             jobs: vec![],
         }
@@ -740,7 +743,12 @@ impl Catalog {
     }
 
     fn publish(&mut self, rows: Vec<Row>) -> Arc<Picture> {
-        let next = Picture::new(self.current._charge.ledger(), self.current.space, rows);
+        let next = Picture::new(
+            self.current._charge.ledger(),
+            self.current.space,
+            self.last_table,
+            rows,
+        );
         std::mem::replace(&mut self.current, next)
     }
 

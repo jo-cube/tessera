@@ -135,7 +135,7 @@ impl View {
             && let Some(picture) = self.picture(prefix)
         {
             let point = point.get_or_insert_default();
-            found = Some(point.get(picture, key)?.and_then(copy));
+            found = Some(point.lookup(picture, key, blocks)?.and_then(copy));
         }
         match found {
             Some(seq) => Ok(seq.map(|seq| LiveValue {
@@ -947,6 +947,9 @@ impl<'a> Reader<'a> {
             capacity: logical.capacity() + multi.capacity(),
             context_bytes: logical.context_bytes() + multi.context_bytes(),
         };
+        if let Some(point) = &self.buffers.point {
+            point.count(&mut total);
+        }
         if let Some(scan) = &self.buffers.scan_scratch {
             scan.count(&mut total);
         }

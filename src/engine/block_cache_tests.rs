@@ -289,3 +289,58 @@ fn repeated_keyspace_gets_on_one_block_do_not_lock_the_cache() {
             .unwrap()
     });
 }
+
+#[test]
+fn packed_blocks_are_shared_by_snapshots_and_record_hits_follow_publications() {
+    let options = Options {
+        record_cache_size: 1 << 20,
+        ..cached(1 << 20)
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.ks();
+    for i in 0..2000u32 {
+        ks.put(&i.to_be_bytes(), &value(i)).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let old = engine.snapshot();
+    assert_eq!(on_new_thread(|| engine.reader(), 0, &ks), 1);
+    assert_eq!(on_new_thread(|| old.reader(), 0, &ks), 1);
+    assert_eq!(on_new_thread(|| engine.reader(), 1, &ks), 0);
+    assert_eq!(on_new_thread(|| old.reader(), 2, &ks), 0);
+    assert!(engine.stats().block_cache_bytes > 0);
+    let records = engine.core.records.as_ref().unwrap();
+    let keys = [0u32, 9999, 1, 0].map(u32::to_be_bytes);
+    let mut r = engine.reader();
+    let verify = |r: &mut Reader<'_>, a: Option<&[u8]>, b: Option<&[u8]>| {
+        let v = value(1);
+        let found = r.multi_get(&ks, &keys).unwrap();
+        assert_eq!(&*found, &[a, b, Some(v.as_slice()), a]);
+    };
+    for _ in 0..4 {
+        verify(&mut r, Some(&value(0)), None);
+    }
+    assert!(records.lookups().0 >= 3);
+    assert!(records.charged() > 0);
+    ks.delete(&keys[0]).unwrap();
+    ks.put(&keys[1], b"found").unwrap();
+    for phase in 0..3 {
+        if phase == 1 {
+            engine.flush().unwrap();
+        }
+        if phase == 2 {
+            engine.wait_for_compaction().unwrap();
+        }
+        for _ in 0..3 {
+            verify(&mut r, None, Some(b"found"));
+            assert!(ks.get(&keys[0]).unwrap().is_none());
+            assert_eq!(
+                ks.get(&keys[1]).unwrap().as_deref(),
+                Some(b"found".as_slice())
+            );
+            verify(&mut old.reader(), Some(&value(0)), None);
+        }
+    }
+}
