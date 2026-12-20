@@ -2371,12 +2371,7 @@ impl Core {
         let shared = self.read_shared();
         let retained = shared.retained();
         let usage = self.usage_stats(&shared);
-        let spaces = self.keyspace_stats_in(&shared);
-        let dictionaries: usize = shared
-            .keyspaces
-            .values()
-            .map(KeyspaceState::dictionary_storage)
-            .sum();
+        let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
         let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
         let most =
             |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
@@ -2463,25 +2458,32 @@ impl Core {
     /// Each live keyspace's runs and levels, in name order.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
-        self.keyspace_stats_in(&self.read_shared())
+        self.keyspace_stats_in(&self.read_shared()).0
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats_in(&self, state: &SharedState) -> Vec<KeyspaceDetail> {
-        state
+    fn keyspace_stats_in(&self, state: &SharedState) -> (Vec<KeyspaceDetail>, usize) {
+        // Stored dictionary bytes already occur in run_bytes. Subtract the
+        // same set from the ledger, including older dictionaries retained
+        // by a published file after training replaces the active one.
+        let mut dictionaries = 0;
+        let spaces = state
             .names
             .values()
             .map(|id| {
                 let space = &state.keyspaces[id];
                 if let Some(pic) = self.waves.as_ref().and_then(|p| p.picture(*id)) {
-                    return pic.detail(space);
+                    let bytes = pic.dictionary_storage(space);
+                    dictionaries += bytes;
+                    return pic.detail(space, bytes);
                 }
                 let physical: Vec<_> = physical_runs(&space.runs).collect();
-                let (runs, bytes, _) = self.storage(*id, space);
+                let bytes = space.dictionary_storage();
+                dictionaries += bytes;
                 KeyspaceDetail {
                     name: space.name.to_string(),
-                    runs,
-                    run_bytes: bytes,
+                    runs: space.runs.len(),
+                    run_bytes: space.run_bytes + bytes,
                     held_bytes: space.held_bytes,
                     filter_bytes: (physical.iter())
                         .map(|run| run.run.filter_bytes() + run.run.prefix_filter_bytes())
@@ -2495,7 +2497,8 @@ impl Core {
                     levels: space.levels.depth(),
                 }
             })
-            .collect()
+            .collect();
+        (spaces, dictionaries)
     }
 
     fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {

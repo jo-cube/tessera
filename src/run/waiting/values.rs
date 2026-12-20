@@ -591,8 +591,17 @@ impl Decoder {
         cache.next = 0;
     }
     pub(super) fn retained_bytes(&self) -> usize {
-        self.raw.capacity()
+        self.capacity()
             + self.decoder.context_bytes()
+            + self.cache.as_ref().map_or(0, |c| {
+                c.pages.capacity() * size_of::<DecodedPage>()
+                    + c.slots.capacity() * size_of::<(usize, usize)>()
+                    + c.run_offsets.capacity() * size_of::<usize>()
+                    + c.direct.capacity() * size_of::<u16>()
+            })
+    }
+    pub(super) fn capacity(&self) -> usize {
+        self.raw.capacity()
             + self
                 .cache
                 .as_ref()

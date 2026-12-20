@@ -1083,7 +1083,7 @@ impl ReaderCounters {
         {
             self.crc_bytes += work.crc;
         }
-        self.capacity += values.retained_bytes() - values.context_bytes();
+        self.capacity += values.capacity();
         self.context_bytes += values.context_bytes();
     }
 }

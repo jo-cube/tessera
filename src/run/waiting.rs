@@ -690,6 +690,10 @@ impl Values {
     pub(crate) fn context_bytes(&self) -> usize {
         self.0.decoder.context_bytes()
     }
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
 
     pub(crate) fn scan() -> Self {
         Self(Decoder::scan())

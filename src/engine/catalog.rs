@@ -380,14 +380,18 @@ impl Picture {
         bytes
     }
 
-    pub(super) fn detail(&self, space: &super::KeyspaceState) -> super::KeyspaceDetail {
+    pub(super) fn detail(
+        &self,
+        space: &super::KeyspaceState,
+        dictionaries: usize,
+    ) -> super::KeyspaceDetail {
         let mut seen = std::collections::HashSet::new();
         let mut waiting = waiting::Memory::default();
         let mut bounds = Vec::new();
         let mut detail = super::KeyspaceDetail {
             name: space.name.to_string(),
             runs: 0,
-            run_bytes: self.dictionary_storage(space),
+            run_bytes: dictionaries,
             held_bytes: 0,
             filter_bytes: 0,
             index_bytes: 0,
