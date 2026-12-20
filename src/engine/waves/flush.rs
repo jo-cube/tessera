@@ -343,7 +343,7 @@ impl Plan {
             slice.extend(files.into_iter().map(|r| (id, catalog::Data::Packed(r))));
         } else {
             let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
-            let stream = encoder.flush(&core.chunks, rows.iter().copied())?;
+            let stream = encoder.flush_slice(&core.chunks, rows)?;
             slice.push((id, catalog::Data::Waiting(stream)));
         }
         Ok(())

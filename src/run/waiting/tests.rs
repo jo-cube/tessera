@@ -352,8 +352,8 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
         let mut flush = Flush::new(codec, None);
         // Four rows share each source page, and key order alternates sources.
         // The second fan-in exceeds the scan cache and exercises eviction.
-        for sources in [48u8, 80] {
-            let data = vec![31; 7000];
+        for sources in [48u8, 160] {
+            let data = vec![31; 3500];
             let streams: Vec<_> = (0..sources)
                 .map(|i| {
                     let keys: Vec<_> = (0..4u8).map(|j| [j, i]).collect();
@@ -624,4 +624,76 @@ fn merge_orders_short_long_and_all_ff_prefix_keys() {
         got.push(r.key.to_vec());
     }
     assert_eq!(got, keys);
+}
+
+#[test]
+fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
+    let pool = ChunkPool::new(0);
+    let mut rng = crate::test_support::Rng(99);
+    let mut make_streams = |tag: u8| {
+        let mut flush = Flush::new(Codec::Zstd, None);
+        let mut out = Vec::new();
+        for s in 0..8u32 {
+            let mut rows = Vec::new();
+            for i in 0..40u32 {
+                let key = ((i * 8 + s) ^ (u32::from(tag) << 16))
+                    .to_be_bytes()
+                    .to_vec();
+                let mut val = vec![0u8; 900];
+                for chunk in val.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&rng.next().to_le_bytes());
+                }
+                rows.push((key, val));
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let stream = flush
+                .flush(
+                    &pool,
+                    rows.iter().map(|(k, v)| Record {
+                        key: k,
+                        seq: 1,
+                        value: Value::Bytes(v),
+                    }),
+                )
+                .unwrap();
+            out.push((stream, rows));
+        }
+        out
+    };
+    let mut values = Values::default();
+    let mut charge = None;
+    for tag in [1u8, 2u8] {
+        let built = make_streams(tag);
+        let streams: Vec<_> = built.iter().map(|(s, _)| s.clone()).collect();
+        let builder = crate::run::RunBuilder::in_pool(
+            Codec::Zstd,
+            crate::run::TARGET_BLOCK_COMPRESSED,
+            &pool,
+        );
+        let (run, _) = gather::build(
+            &pool,
+            &streams,
+            ALL,
+            builder,
+            &mut values,
+            &mut charge,
+            |_| true,
+            |_| (),
+        )
+        .unwrap();
+        assert!(charge.is_some());
+        let mut expected: Vec<_> = built.into_iter().flat_map(|(_, r)| r).collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut ws = ReadWorkspace::default();
+        let mut cur = run.cursor(&mut ws);
+        for (ek, ev) in expected {
+            let rec = cur.next_record().unwrap().unwrap();
+            assert_eq!(rec.key, ek.as_slice());
+            assert_eq!(rec.value, Value::Bytes(ev.as_slice()));
+        }
+        assert!(cur.next_record().unwrap().is_none());
+    }
+    values.release_cache(&mut charge);
+    assert!(charge.is_none());
+    assert_eq!(pool.ledger().used(), 0);
 }

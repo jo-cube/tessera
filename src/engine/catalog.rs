@@ -23,6 +23,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod build;
+pub(in crate::engine) use build::Scratch;
 mod cuts;
 pub(super) mod read;
 #[cfg(test)]

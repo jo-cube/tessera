@@ -16,20 +16,35 @@ pub(crate) fn gather(
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut builder = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     builder.set_dictionary(dictionary);
-    build(pool, inputs, span, builder, keep_delete, |_| ())
+    let mut values = Values::default();
+    let mut charge = None;
+    build(
+        pool,
+        inputs,
+        span,
+        builder,
+        &mut values,
+        &mut charge,
+        keep_delete,
+        |_| (),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     pool: &ChunkPool,
     inputs: &[Stream],
     span: Span<'_>,
     mut out: RunBuilder<'_>,
+    values: &mut Values,
+    charge: &mut Option<Charge>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
     mut sample: impl FnMut(&[u8]),
 ) -> Result<(Run<Vec<u8>>, usize), Error> {
     let mut heads = Heads::new(inputs, span)?;
     out.batch_accounting();
-    let (mut decoder, _workspace) = Decoder::gather(pool, inputs);
+    let decoder = &mut values.0;
+    decoder.prepare_gather(pool, inputs, charge);
     while let Some((key, input, m)) = heads.next()? {
         if m.len == DELETE && !keep_delete(key) {
             continue;

@@ -122,7 +122,7 @@ impl Default for RunBuilder<'_> {
     }
 }
 impl<'d> RunBuilder<'d> {
-    pub(super) fn batch_accounting(&mut self) {
+    pub(crate) fn batch_accounting(&mut self) {
         self.storage.batch_accounting();
     }
 

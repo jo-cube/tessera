@@ -27,10 +27,34 @@ impl RunList for Stripes<'_> {
     }
 }
 
+/// Per-worker scratch reused across consecutive gathers and folds so page
+/// buffers and decompression contexts are not reallocated per piece.
+#[derive(Default)]
+pub(in crate::engine) struct Scratch {
+    gather: waiting::Values,
+    gather_charge: Option<Charge>,
+    fold: MergeWorkspace,
+    edges: ReadWorkspace,
+}
+
+impl Scratch {
+    /// Drops cached gather pages and large fold buffers when a worker goes idle.
+    pub(in crate::engine) fn release(&mut self) {
+        self.gather.release_cache(&mut self.gather_charge);
+        self.fold.trim(0);
+        self.edges.trim(0);
+    }
+
+    pub(in crate::engine) fn release_gather(&mut self) {
+        self.gather.release_cache(&mut self.gather_charge);
+    }
+}
+
 impl Work {
     #[cfg(test)]
     pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
-        self.build_with(pool, || {
+        let mut scratch = Scratch::default();
+        self.build_with(pool, &mut scratch, || {
             RunBuilder::in_pool(
                 crate::run::Codec::Zstd,
                 crate::run::TARGET_BLOCK_COMPRESSED,
@@ -42,13 +66,15 @@ impl Work {
     pub(in crate::engine) fn build_with<'a>(
         self,
         pool: &ChunkPool,
+        scratch: &mut Scratch,
         builder: impl Fn() -> RunBuilder<'a>,
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
         let mut sampled = 0u64;
         let mut hits = 0u64;
         let (data, size) = if self.job.kind == Kind::Fold {
-            self.fold(&builder, span)?
+            scratch.release_gather();
+            self.fold(scratch, &builder, span)?
         } else {
             let inputs: Vec<_> = self
                 .inputs
@@ -81,8 +107,16 @@ impl Work {
                     }
                     rows += 1;
                 };
-                let (run, _) =
-                    waiting::gather::build(pool, &inputs, span, builder(), keep, sample)?;
+                let (run, _) = waiting::gather::build(
+                    pool,
+                    &inputs,
+                    span,
+                    builder(),
+                    &mut scratch.gather,
+                    &mut scratch.gather_charge,
+                    keep,
+                    sample,
+                )?;
                 Ok(if run.logical_len() == 0 {
                     vec![]
                 } else {
@@ -98,7 +132,10 @@ impl Work {
                 .sum();
             (data, size)
         };
-        let edges = self.inputs.iter().map(|row| edges(row, span));
+        let edges = self
+            .inputs
+            .iter()
+            .map(|row| edges(row, span, &mut scratch.edges));
         Ok(Output {
             edges: edges.collect::<Result<_, _>>()?,
             job: self.job,
@@ -115,6 +152,7 @@ impl Work {
     /// Use a single packed cursor per stripe even for very many files.
     fn fold<'a>(
         &self,
+        scratch: &mut Scratch,
         builder: impl Fn() -> RunBuilder<'a>,
         span: Span<'_>,
     ) -> Result<(Vec<Data>, u64), waiting::Error> {
@@ -133,13 +171,16 @@ impl Work {
             files: self.inputs.iter().flatten().collect(),
             groups,
         };
-        let mut scratch = MergeWorkspace::default();
-        let mut cursor =
-            MergeCursor::grouped(&stripes, stripes.groups.iter().rev().cloned(), &mut scratch);
+        let mut cursor = MergeCursor::grouped(
+            &stripes,
+            stripes.groups.iter().rev().cloned(),
+            &mut scratch.fold,
+        );
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         cursor.seek_range(span.lo, hi, None)?;
 
         let mut out = builder();
+        out.batch_accounting();
         let mut files = vec![];
         let mut previous = None::<Vec<u8>>;
         let mut size = 0;
@@ -166,12 +207,14 @@ impl Work {
             if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
                 files.push(Data::Packed(out.finish()));
                 out = builder();
+                out.batch_accounting();
                 bytes = 0;
             }
             match out.add_catalog(r.key, original, r.value) {
                 Err(crate::block::BuildError::RunFull) if bytes > 0 => {
                     files.push(Data::Packed(out.finish()));
                     out = builder();
+                    out.batch_accounting();
                     bytes = 0;
                     out.add_catalog(r.key, original, r.value)?;
                 }
@@ -188,14 +231,17 @@ impl Work {
 }
 
 /// Reads at most a group or two blocks at each end of the interval.
-pub(super) fn edges(row: &[File], span: Span<'_>) -> Result<Edges, waiting::Error> {
+pub(super) fn edges(
+    row: &[File],
+    span: Span<'_>,
+    scratch: &mut ReadWorkspace,
+) -> Result<Edges, waiting::Error> {
     let mut edges = Edges::default();
-    let mut scratch = ReadWorkspace::default();
     if let Some(file) = row.first().filter(|f| f.bounds().0 < span.lo) {
         edges.below = match &file.data {
             Data::Waiting(keys) => keys.around(span.lo)?.0,
             Data::Packed(run) => run
-                .bounded(None, Some(span.lo), &mut scratch)?
+                .bounded(None, Some(span.lo), scratch)?
                 .map(|r| (r.key_range().unwrap().max.to_vec(), 0)),
         };
     }
@@ -205,7 +251,7 @@ pub(super) fn edges(row: &[File], span: Span<'_>) -> Result<Edges, waiting::Erro
         edges.above = match &file.data {
             Data::Waiting(keys) => keys.around(hi)?.1,
             Data::Packed(run) => run
-                .bounded(Some(hi), None, &mut scratch)?
+                .bounded(Some(hi), None, scratch)?
                 .map(|r| r.key_range().unwrap().min.to_vec()),
         };
     }

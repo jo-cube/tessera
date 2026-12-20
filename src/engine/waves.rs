@@ -255,15 +255,23 @@ impl Pool {
         s.failure.clone().map_or(Ok(()), Err)
     }
 
-    fn next(&self) -> Option<Piece> {
+    fn next(&self, scratch: &mut catalog::Scratch) -> Option<Piece> {
         let mut s = self.state.lock().unwrap();
         loop {
             if s.stop {
                 return None;
             }
             if s.failure.is_some() {
-                s = self.work.wait(s).unwrap();
-                continue;
+                drop(s);
+                scratch.release();
+                s = self.state.lock().unwrap();
+                if s.stop {
+                    return None;
+                }
+                if s.failure.is_some() {
+                    s = self.work.wait(s).unwrap();
+                    continue;
+                }
             }
             if !s.deadlines.is_empty() {
                 s.quiet(Some(Instant::now()));
@@ -281,6 +289,12 @@ impl Pool {
             #[cfg(any(test, feature = "diagnostics"))]
             if s.planner.ready() {
                 s.violations += 1;
+            }
+            drop(s);
+            scratch.release();
+            s = self.state.lock().unwrap();
+            if s.stop || s.failure.is_some() || s.planner.ready() {
+                continue;
             }
             // One sleeper owns the next transition to Still. There is no
             // periodic wakeup and no deadline once all bursts are settled.
@@ -300,7 +314,8 @@ impl Pool {
     }
 
     fn run(&self, core: &Core) {
-        while let Some(piece) = self.next() {
+        let mut scratch = catalog::Scratch::default();
+        while let Some(piece) = self.next(&mut scratch) {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 {
@@ -312,7 +327,7 @@ impl Pool {
                 if piece.kind == Kind::Flush {
                     self.flush(core, piece)
                 } else {
-                    self.compact(core, piece)
+                    self.compact(core, piece, &mut scratch)
                 }
             }));
             let error = match outcome {
@@ -341,7 +356,12 @@ impl Pool {
         }
     }
 
-    fn compact(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
+    fn compact(
+        &self,
+        core: &Core,
+        piece: Piece,
+        scratch: &mut catalog::Scratch,
+    ) -> Result<(), CompactionError> {
         let mut s = self.state.lock().unwrap();
         let Some(id) = s.planner.job_space(piece.job) else {
             s.planner.give_back(piece);
@@ -378,7 +398,7 @@ impl Pool {
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, || packed(core, dictionary.as_ref()))
+            .build_with(&core.chunks, scratch, || packed(core, dictionary.as_ref()))
             .map_err(data_error)?;
         let mut s = self.state.lock().unwrap();
         let size = output.size;

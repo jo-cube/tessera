@@ -13,11 +13,12 @@ use std::collections::HashMap;
 
 const SLOTS: usize = 32;
 const DIRECTORY: usize = (SLOTS + 1) * 2;
-const TARGET: usize = 32 << 10;
+const TARGET: usize = 16 << 10;
 const MAX_PAGES: usize = 1 << 11;
-const SCAN_PAGES: usize = 64;
+const SCAN_PAGES: usize = (2 << 20) / TARGET;
 // One page per table in a full wave, plus room for flush slice boundaries.
-const GATHER_PAGES: usize = (40 << 20) / TARGET;
+const GATHER_PAGES: usize = (20 << 20) / TARGET;
+const EMPTY_SLOT: u16 = u16::MAX;
 
 struct Backing {
     data: Chunk,
@@ -237,15 +238,49 @@ impl<'d> Flush<'d> {
         pool: &ChunkPool,
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
+        let hint = rows.size_hint().0.min(1 << 20);
+        self.flush_inner(pool, hint, rows, |_| {})
+    }
+
+    /// Slice-backed flush that touches upcoming values to overlap random
+    /// memtable-arena cache misses across multiple records.
+    pub(crate) fn flush_slice(
+        &mut self,
+        pool: &ChunkPool,
+        rows: &[Record<'_>],
+    ) -> Result<Stream, Error> {
+        let mut touch = 0u8;
+        let result = self.flush_inner(pool, rows.len().min(1 << 20), rows.iter().copied(), |i| {
+            if let Some(Record {
+                value: Value::Bytes(ahead),
+                ..
+            }) = rows.get(i + 16)
+                && !ahead.is_empty()
+            {
+                let last = ahead.len() - 1;
+                touch ^= ahead[0] ^ ahead[ahead.len() / 2] ^ ahead[last];
+            }
+        });
+        std::hint::black_box(touch);
+        result
+    }
+
+    fn flush_inner<'a>(
+        &mut self,
+        pool: &ChunkPool,
+        n: usize,
+        rows: impl Iterator<Item = Record<'a>>,
+        mut prefetch: impl FnMut(usize),
+    ) -> Result<Stream, Error> {
         self.raw.clear();
-        let n = rows.size_hint().0.min(1 << 20);
         let mut keys = Encoder::new(n);
         let mut sources = Vec::new();
         let mut data = Vec::with_capacity(n * 32);
         let mut ends = Vec::with_capacity(n.div_ceil(SLOTS).min(MAX_PAGES));
         let mut slot = 0;
         let mut prev = None;
-        for Record { key, seq, value } in rows {
+        for (idx, Record { key, seq, value }) in rows.enumerate() {
+            prefetch(idx);
             BlockBuilder::check_limits(key, value)?;
             if let Some((k, s)) = prev {
                 match cmp_internal(k, s, key, seq) {
@@ -309,12 +344,17 @@ impl<'d> Flush<'d> {
 
 struct DecodedPage {
     id: (usize, u32),
+    len: usize,
     raw: Vec<u8>,
 }
 #[derive(Default)]
 struct Cache {
     pages: Vec<DecodedPage>,
     slots: HashMap<usize, usize>,
+    /// Direct source index `(run_offsets[input] + source) -> page slot` for
+    /// gathers where the input list is fixed for the whole piece.
+    run_offsets: Vec<usize>,
+    direct: Vec<u16>,
     next: usize,
     limit: usize,
 }
@@ -323,12 +363,13 @@ struct Cache {
 pub(super) struct Decoder {
     decoder: Decompressor,
     raw: Vec<u8>,
+    raw_len: usize,
     last: Option<(usize, u32)>,
     cache: Option<Cache>,
     pub(super) loads: usize,
 }
 impl Decoder {
-    /// A scan retains at most 64 ordinary pages in addition to its scratch.
+    /// A scan retains at most 2 MiB of ordinary pages in addition to its scratch.
     /// Oversized values use only the scratch and never enter the cache.
     pub(super) fn scan() -> Self {
         Self {
@@ -339,29 +380,59 @@ impl Decoder {
             ..Self::default()
         }
     }
-    /// A gather borrows all its sources until the output file is sealed.
-    /// Reserve the workspace for ordinary pages before decoding any of them.
-    pub(super) fn gather(pool: &ChunkPool, inputs: &[Stream]) -> (Self, Charge) {
-        let limit = inputs
-            .iter()
-            .map(|r| r.sources.len())
-            .sum::<usize>()
-            .min(GATHER_PAGES);
-        let charge = pool.ledger().charge(
-            Account::BuildWorkspace,
-            limit * (TARGET + size_of::<DecodedPage>()) + TARGET,
-        );
-        let cache = Cache {
-            limit,
-            ..Default::default()
-        };
-        (
-            Self {
-                cache: Some(cache),
-                ..Self::default()
-            },
-            charge,
-        )
+    /// Prepares this decoder for a gather piece, reusing existing page buffers
+    /// without zero-filling them and keeping `charge` matched to the limit.
+    pub(super) fn prepare_gather(
+        &mut self,
+        pool: &ChunkPool,
+        inputs: &[Stream],
+        charge: &mut Option<Charge>,
+    ) {
+        let total_sources: usize = inputs.iter().map(|r| r.sources.len()).sum();
+        let limit = total_sources.min(GATHER_PAGES);
+        let bytes = limit * (TARGET + size_of::<DecodedPage>()) + TARGET;
+        match charge {
+            Some(existing) => existing.resize(bytes),
+            None => *charge = Some(pool.ledger().charge(Account::BuildWorkspace, bytes)),
+        }
+        self.reset();
+        self.loads = 0;
+        let cache = self.cache.get_or_insert_with(Cache::default);
+        if cache.pages.len() > limit {
+            cache.pages.truncate(limit);
+            cache.pages.shrink_to_fit();
+        }
+        for page in &mut cache.pages {
+            page.id = (0, u32::MAX);
+            page.len = 0;
+        }
+        cache.slots.clear();
+        cache.run_offsets.clear();
+        cache.run_offsets.reserve(inputs.len());
+        let mut off = 0usize;
+        for r in inputs {
+            cache.run_offsets.push(off);
+            off += r.sources.len();
+        }
+        cache.direct.clear();
+        cache.direct.resize(total_sources, EMPTY_SLOT);
+        cache.next = 0;
+        cache.limit = limit;
+    }
+    /// Releases cached page buffers when a worker goes idle or leaves gathers.
+    pub(super) fn release_cache(&mut self, charge: &mut Option<Charge>) {
+        self.reset();
+        self.raw = Vec::new();
+        self.raw_len = 0;
+        if let Some(cache) = &mut self.cache {
+            cache.pages = Vec::new();
+            cache.slots = HashMap::new();
+            cache.run_offsets = Vec::new();
+            cache.direct = Vec::new();
+            cache.next = 0;
+            cache.limit = 0;
+        }
+        *charge = None;
     }
     #[cfg(test)]
     pub(super) fn cached_bytes(&self) -> usize {
@@ -377,6 +448,12 @@ impl Decoder {
         let cache = self.cache.get_or_insert_with(Cache::default);
         cache.limit = SCAN_PAGES;
         cache.slots.clear();
+        cache.run_offsets.clear();
+        cache.direct.clear();
+        for page in &mut cache.pages {
+            page.id = (0, u32::MAX);
+            page.len = 0;
+        }
         cache.next = 0;
     }
     pub(super) fn retained_bytes(&self) -> usize {
@@ -429,9 +506,23 @@ impl Decoder {
     }
     fn page(&mut self, runs: &[Stream], input: usize, m: Meta) -> Result<&[u8], CorruptRun> {
         let invalid = || damaged(m.addr as usize);
-        let source = runs[input].sources.get(m.source()).ok_or_else(invalid)?;
+        let src_idx = m.source();
+        let source = runs[input].sources.get(src_idx).ok_or_else(invalid)?;
         // A scan borrows all its inputs, so page identities cannot be reused.
         let id = (source.id(), m.page() as u32);
+        let flat = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.run_offsets.get(input).map(|&off| off + src_idx));
+        let direct_hit = self.cache.as_ref().zip(flat).and_then(|(cache, flat)| {
+            let slot = cache.direct[flat];
+            (slot != EMPTY_SLOT && cache.pages[usize::from(slot)].id == id)
+                .then_some(usize::from(slot))
+        });
+        if let Some(slot) = direct_hit {
+            let page = &self.cache.as_ref().unwrap().pages[slot];
+            return Ok(&page.raw[..page.len]);
+        }
         let existing = self
             .cache
             .as_ref()
@@ -439,7 +530,13 @@ impl Decoder {
         if let Some(slot) = existing
             && self.cache.as_ref().unwrap().pages[slot].id == id
         {
-            return Ok(&self.cache.as_ref().unwrap().pages[slot].raw);
+            if let (Some(cache), Some(flat)) = (&mut self.cache, flat)
+                && let Ok(s) = u16::try_from(slot)
+            {
+                cache.direct[flat] = s;
+            }
+            let page = &self.cache.as_ref().unwrap().pages[slot];
+            return Ok(&page.raw[..page.len]);
         }
         if self.last != Some(id) {
             self.last = None;
@@ -448,30 +545,32 @@ impl Decoder {
                 if self.raw.capacity() > TARGET {
                     self.raw = Vec::new();
                 }
-                self.raw
-                    .reserve_exact(f.decoded_len.saturating_sub(self.raw.len()));
+                if self.raw.len() < TARGET {
+                    self.raw.reserve_exact(TARGET - self.raw.len());
+                    self.raw.resize(TARGET, 0);
+                }
+            } else if self.raw.len() < f.decoded_len {
+                self.raw.resize(f.decoded_len, 0);
             }
-            self.raw.resize(f.decoded_len, 0);
+            let dst = &mut self.raw[..f.decoded_len];
             match f.codec {
-                Codec::None => self.raw.copy_from_slice(f.stored),
+                Codec::None => dst.copy_from_slice(f.stored),
                 Codec::Zstd => {
-                    if self.decoder.decompress(
-                        f.layout,
-                        false,
-                        f.stored,
-                        &mut self.raw,
-                        f.dictionary,
-                    ) != Some(f.decoded_len)
+                    if self
+                        .decoder
+                        .decompress(f.layout, false, f.stored, dst, f.dictionary)
+                        != Some(f.decoded_len)
                     {
                         return Err(f.error(RunCorruption::CorruptPayload));
                     }
                 }
             }
+            self.raw_len = f.decoded_len;
             self.loads += 1;
             self.last = Some(id);
         }
         if let Some(cache) = &mut self.cache
-            && self.raw.len() <= TARGET
+            && self.raw_len <= TARGET
         {
             let slot = if let Some(slot) = existing {
                 slot
@@ -480,6 +579,7 @@ impl Decoder {
             } else if cache.pages.len() < cache.limit {
                 cache.pages.push(DecodedPage {
                     id,
+                    len: 0,
                     raw: Vec::new(),
                 });
                 cache.pages.len() - 1
@@ -490,12 +590,19 @@ impl Decoder {
                 slot
             };
             cache.slots.insert(id.0, slot);
+            if let Some(flat) = flat
+                && let Ok(s) = u16::try_from(slot)
+            {
+                cache.direct[flat] = s;
+            }
             let page = &mut cache.pages[slot];
             page.id = id;
+            page.len = self.raw_len;
             std::mem::swap(&mut page.raw, &mut self.raw);
+            self.raw_len = 0;
             self.last = None;
-            return Ok(&page.raw);
+            return Ok(&page.raw[..page.len]);
         }
-        Ok(&self.raw)
+        Ok(&self.raw[..self.raw_len])
     }
 }

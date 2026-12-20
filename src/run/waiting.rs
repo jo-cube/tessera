@@ -617,6 +617,9 @@ impl Values {
     pub(crate) fn loads(&self) -> usize {
         self.0.loads
     }
+    pub(crate) fn release_cache(&mut self, charge: &mut Option<Charge>) {
+        self.0.release_cache(charge);
+    }
 }
 
 impl Keys {

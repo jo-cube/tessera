@@ -347,9 +347,10 @@ Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
 Each nonempty value has a local source, frame and slot.
 Empty values and deletions need no page. Each source retains its dictionary.
-Temporary Zstandard pages use level 1. The trainer prepares a separate set
-of encoding tables for them, falling back to the ordinary level 3 tables
-if preparation fails. Both encodings share the same decoding tables.
+Temporary Zstandard pages use level -3 with Huffman literals enabled. The
+trainer prepares a separate set of encoding tables for them, falling back to
+the ordinary level 3 tables if preparation fails. Both encodings share the same
+decoding tables.
 Merges and gathers read a span of keys out of whole files.
 
 A key run is written in about 16 files or more, unless they would be very small.
@@ -361,12 +362,14 @@ the compressed pages it refers to, so a chunk spans no more keys than its file
 and neighbours share no slice afterwards. The charge follows the backing
 through its last reference, including snapshots.
 
-Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
-one current page per source. A new source at capacity takes the oldest
-slot in rotation. Oversized values use a separate scratch buffer. Point reads retain only their current decoded page.
+Waiting-value scans retain up to 128 decoded 16 KiB ordinary pages (at most
+2 MiB), one current page per source. A new source at capacity takes the oldest
+slot in rotation. Oversized values use a separate scratch buffer. Point reads
+retain only their current decoded page.
 
 A gather streams winners directly into the ordinary run builder. It keeps
-up to 40 MiB of ordinary pages in the same rotating cache, enough for a page
+up to 20 MiB of ordinary 16 KiB pages in the same rotating cache, reused across
+consecutive pieces and released when the worker goes idle, enough for a page
 per table in a full wave plus some overlap between slices. Packed stripes
 store zero sequences. Their groups enter scans and folds newest first.
 A waiting row wins a tie with a packed file exactly when that file precedes
