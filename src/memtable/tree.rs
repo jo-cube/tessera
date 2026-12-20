@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::Key;
-use super::arena::{Arena, Row};
+use super::arena::{self, Arena, Reading, Row};
 use super::credit::Credit;
 use super::slots::Slots;
 #[cfg(feature = "diagnostics")]
@@ -66,14 +66,12 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn skip(self, arena: &Arena) -> u32 {
+    fn skip(self, arena: &Reading<'_>) -> u32 {
         if self.low.is_none() || self.high.is_none() {
             return 0;
         }
-        let low = arena.with_key(self.low, <[u8]>::to_vec);
-        arena.with_key(self.high, |high| {
-            low.iter().zip(high).take_while(|(a, b)| a == b).count() as u32
-        })
+        let (low, high) = (arena.key(self.low), arena.key(self.high));
+        low.iter().zip(high).take_while(|(a, b)| a == b).count() as u32
     }
 }
 
@@ -106,11 +104,11 @@ fn search<H: Ord>(
 /// How the key of the record at `row` compares with `key`. A reader racing
 /// with the writer may find no record and gives any answer.
 #[inline]
-fn order(arena: &Arena, row: Row, key: Key<'_>) -> Order {
+fn order(arena: &Reading<'_>, row: Row, key: Key<'_>) -> Order {
     if row.is_none() {
         return Order::Less;
     }
-    arena.with_key(row, |stored| key.order(stored))
+    key.order(arena.key(row))
 }
 
 /// The occupied prefix of each array has the same order.
@@ -154,7 +152,7 @@ impl Leaf {
     }
 
     #[inline]
-    fn search(&self, key: Key<'_>, arena: &Arena) -> Result<usize, usize> {
+    fn search(&self, key: Key<'_>, arena: &Reading<'_>) -> Result<usize, usize> {
         search(
             self.len(),
             u16::from_be_bytes(key.head(self.skip.load(Ordering::Relaxed))),
@@ -226,12 +224,12 @@ impl LeafParts {
         self.count += 1;
     }
 
-    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
+    fn set_bounds(&mut self, bounds: Bounds, arena: &Reading<'_>) {
         let skip = bounds.skip(arena);
         if self.skip != skip {
             self.skip = skip;
             for (head, &row) in self.heads.iter_mut().zip(&self.rows[..self.count]) {
-                *head = arena.with_key(row, |key| u16::from_be_bytes(Key::plain(key).head(skip)));
+                *head = u16::from_be_bytes(Key::plain(arena.key(row)).head(skip));
             }
         }
     }
@@ -244,7 +242,7 @@ impl LeafParts {
         key: Key<'_>,
         row: Row,
         bounds: Bounds,
-        arena: &Arena,
+        arena: &Reading<'_>,
     ) -> LeafParts {
         let mid = if bounds.high.is_none() && at == NODE_CAPACITY {
             NODE_CAPACITY
@@ -314,7 +312,7 @@ impl Branch {
     }
 
     #[inline]
-    fn route(&self, key: Key<'_>, arena: &Arena) -> usize {
+    fn route(&self, key: Key<'_>, arena: &Reading<'_>) -> usize {
         match search(
             self.len().saturating_sub(1),
             u32::from_be_bytes(key.head(self.skip.load(Ordering::Relaxed))),
@@ -366,13 +364,11 @@ impl BranchParts {
         }
     }
 
-    fn head(&self, separator: Row, arena: &Arena) -> u32 {
-        arena.with_key(separator, |key| {
-            u32::from_be_bytes(Key::plain(key).head(self.skip))
-        })
+    fn head(&self, separator: Row, arena: &Reading<'_>) -> u32 {
+        u32::from_be_bytes(Key::plain(arena.key(separator)).head(self.skip))
     }
 
-    fn add(&mut self, at: usize, separator: Row, right: u32, arena: &Arena) {
+    fn add(&mut self, at: usize, separator: Row, right: u32, arena: &Reading<'_>) {
         let n = self.count;
         self.heads.copy_within(at..n - 1, at + 1);
         self.separators.copy_within(at..n - 1, at + 1);
@@ -383,7 +379,7 @@ impl BranchParts {
         self.count += 1;
     }
 
-    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
+    fn set_bounds(&mut self, bounds: Bounds, arena: &Reading<'_>) {
         let skip = bounds.skip(arena);
         if self.skip != skip {
             self.skip = skip;
@@ -394,7 +390,7 @@ impl BranchParts {
     }
 
     /// Splits a branch holding the extra child, which is at `at + 1`.
-    fn split(&mut self, at: usize, bounds: Bounds, arena: &Arena) -> (Row, BranchParts) {
+    fn split(&mut self, at: usize, bounds: Bounds, arena: &Reading<'_>) -> (Row, BranchParts) {
         let mid = if bounds.high.is_none() && at + 1 == NODE_CAPACITY {
             NODE_CAPACITY
         } else {
@@ -489,13 +485,13 @@ impl Tree {
     /// The leaf `key` belongs in and the version it had then. Both hold as
     /// long as that version does, because a split changes it too.
     #[inline]
-    fn leaf_for(&self, key: Key<'_>) -> (&Leaf, u64) {
+    fn leaf_for(&self, key: Key<'_>, arena: &Reading<'_>) -> (&Leaf, u64) {
         loop {
             let splits = self.splits.stable();
             let (depth, mut id) = self.root();
             for _ in 0..depth {
                 let branch = self.branches.get(id);
-                id = branch.child(branch.route(key, &self.arena));
+                id = branch.child(branch.route(key, arena));
             }
             let leaf = self.leaves.get(id);
             let version = leaf.version.stable();
@@ -507,10 +503,10 @@ impl Tree {
 
     /// The latest record of `key`.
     #[inline]
-    pub(super) fn find(&self, key: Key<'_>) -> Option<Row> {
+    pub(super) fn find(&self, key: Key<'_>, arena: &Reading<'_>) -> Option<Row> {
         loop {
-            let (leaf, version) = self.leaf_for(key);
-            let found = leaf.search(key, &self.arena).map(|at| leaf.row(at));
+            let (leaf, version) = self.leaf_for(key, arena);
+            let found = leaf.search(key, arena).map(|at| leaf.row(at));
             if leaf.version.unchanged(version) {
                 return found.ok();
             }
@@ -521,9 +517,10 @@ impl Tree {
     /// added while it runs may or may not be among them.
     #[inline]
     pub(super) fn rows_from(&self, start: Key<'_>) -> Rows {
+        let arena = &self.arena.reading();
         loop {
-            let (leaf, version) = self.leaf_for(start);
-            let at = leaf.search(start, &self.arena).unwrap_or_else(|at| at);
+            let (leaf, version) = self.leaf_for(start, arena);
+            let at = leaf.search(start, arena).unwrap_or_else(|at| at);
             let rows = leaf.copy(at);
             if leaf.version.unchanged(version) {
                 return rows;
@@ -534,6 +531,7 @@ impl Tree {
     /// Finds `key` for the writer. `last` says that it lies above every key
     /// of the tree, which saves the search.
     pub(super) fn locate(&self, key: Key<'_>, last: bool) -> Place {
+        let arena = &self.arena.reading();
         let mut path = [(0, 0); MAX_DEPTH];
         let (depth, mut id) = self.root();
         for step in &mut path[..depth] {
@@ -541,7 +539,7 @@ impl Tree {
             let at = if last {
                 branch.len() - 1
             } else {
-                branch.route(key, &self.arena)
+                branch.route(key, arena)
             };
             *step = (id, at as u8);
             id = branch.child(at);
@@ -550,7 +548,7 @@ impl Tree {
         let found = if last {
             Err(leaf.len())
         } else {
-            leaf.search(key, &self.arena)
+            leaf.search(key, arena)
         };
         let (at, row) = match found {
             Ok(at) => (at, leaf.row(at)),
@@ -603,10 +601,11 @@ impl Tree {
     }
 
     fn split(&self, place: &Place, key: Key<'_>, row: Row, counts: &mut NodeCounts) {
+        let arena = &self.arena.reading();
         let path = &place.path[..place.depth];
         let leaf = self.leaves.get(place.leaf);
         let mut left = leaf.load();
-        let right = left.split(place.at, key, row, self.bounds(path), &self.arena);
+        let right = left.split(place.at, key, row, self.bounds(path), arena);
         let id = counts.leaves;
         counts.leaves += 1;
         self.leaves.add(id).store(&right);
@@ -621,10 +620,10 @@ impl Tree {
             };
             let branch = self.branches.get(id);
             let mut parts = branch.load();
-            parts.add(at as usize, separator, right, &self.arena);
+            parts.add(at as usize, separator, right, arena);
             if parts.count > NODE_CAPACITY {
                 let bounds = self.bounds(&path[..level]);
-                let (separator, right) = parts.split(at as usize, bounds, &self.arena);
+                let (separator, right) = parts.split(at as usize, bounds, arena);
                 added = Some((separator, self.add_branch(&right, counts)));
             }
             branch.store(&parts);
@@ -633,7 +632,7 @@ impl Tree {
             let (depth, top) = self.root();
             assert!(depth + 2 < MAX_DEPTH, "a budget cannot fill a deeper tree");
             let mut parts = BranchParts::new(top);
-            parts.add(0, separator, right, &self.arena);
+            parts.add(0, separator, right, arena);
             let id = self.add_branch(&parts, counts);
             let root = (depth as u64 + 1) << 32 | u64::from(id);
             self.root.store(root, Ordering::Release);
@@ -764,9 +763,10 @@ impl Position {
     #[inline]
     pub(super) fn advance(&mut self, tree: &Tree, bound: u64) -> bool {
         while let Some(row) = self.rows.next(tree) {
-            if let Some(row) = tree.arena.version(row, bound) {
+            let arena = tree.arena.reading();
+            if let Some(row) = arena.version(row, bound) {
                 self.row = row;
-                tree.arena.copy_open(row, &mut self.copy);
+                arena.copy_open(row, &mut self.copy);
                 return true;
             }
         }
@@ -782,7 +782,7 @@ impl Position {
         } else if self.copy.is_empty() {
             tree.arena.borrow(self.row)
         } else {
-            Some(Arena::copied(&self.copy))
+            Some(arena::copied(&self.copy))
         }
     }
 }

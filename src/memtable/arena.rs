@@ -3,14 +3,15 @@
 //! records are never moved, changed or freed before it.
 //!
 //! A full page is sealed: readers then borrow its bytes without a lock. Only
-//! the open page, which the writer still fills, has one, held for the copy of
-//! a single record.
+//! the open page, which the writer still fills, has one. The writer holds it
+//! for the copy of one record, a reader for at most one lookup.
 //!
 //! A record starts with its sequence number and lengths. One that replaces
 //! an older record of its key also links to it, and to one further back, so
 //! that a reader of an earlier state finds its version in a number of steps
 //! logarithmic in the updates since.
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::cell::OnceCell;
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use super::Key;
 use super::slots::Slots;
@@ -135,26 +136,6 @@ impl Arena {
         Some(&page.chunk.bytes()[row.offset()..])
     }
 
-    /// Calls `read` with the bytes from `row` on. It must not read another
-    /// row: the open page may be locked.
-    #[inline]
-    fn with<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
-        if let Some(bytes) = self.sealed(row) {
-            return read(bytes);
-        }
-        self.with_open(row, read)
-    }
-
-    fn with_open<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
-        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(page) = open.page.as_ref().filter(|_| open.number == row.page()) {
-            return read(&page.chunk.bytes()[row.offset()..]);
-        }
-        drop(open);
-        // A page is sealed before the lock that closed it is released.
-        read(self.sealed(row).expect("the page was sealed"))
-    }
-
     /// The record at `row`, borrowed if its page is sealed. Every page of a
     /// table that takes no more writes is.
     #[inline]
@@ -162,77 +143,12 @@ impl Arena {
         self.sealed(row).map(record)
     }
 
+    /// Reads records wherever they are.
     #[inline]
-    pub(super) fn read<R>(&self, row: Row, read: impl FnOnce(Record<'_>) -> R) -> R {
-        self.with(row, |bytes| read(record(bytes)))
-    }
-
-    #[inline]
-    pub(super) fn with_key<R>(&self, row: Row, read: impl FnOnce(&[u8]) -> R) -> R {
-        self.with(row, |bytes| read(key(bytes)))
-    }
-
-    /// Copies the record at `row` to `copy` if its page is still open, and
-    /// empties `copy` if not.
-    #[inline]
-    pub(super) fn copy_open(&self, row: Row, copy: &mut Vec<u8>) {
-        copy.clear();
-        if self.sealed(row).is_none() {
-            self.with_open(row, |bytes| {
-                let record = record(bytes);
-                let value = match record.value {
-                    Value::Bytes(value) => value.len(),
-                    Value::Tombstone => 0,
-                };
-                let links = u32_at(bytes, 8) & REPLACES != 0;
-                let head = if links { REPLACING } else { HEAD };
-                copy.extend_from_slice(&bytes[..head + record.key.len() + value]);
-            });
-        }
-    }
-
-    /// The record [`copy_open`](Self::copy_open) copied.
-    #[inline]
-    pub(super) fn copied(copy: &[u8]) -> Record<'_> {
-        record(copy)
-    }
-
-    #[inline]
-    fn seq(&self, row: Row) -> u64 {
-        self.with(row, |bytes| u64_at(bytes, 0))
-    }
-
-    fn links(&self, row: Row) -> Option<Links> {
-        self.with(row, |bytes| {
-            (u32_at(bytes, 8) & REPLACES != 0).then(|| Links {
-                older: Row(u64_at(bytes, HEAD)),
-                skip: Row(u64_at(bytes, HEAD + 8)),
-                depth: u32_at(bytes, HEAD + 16),
-            })
-        })
-    }
-
-    /// The newest version at or below `bound` of the key `row` is the latest
-    /// version of, if it had one.
-    #[inline]
-    pub(super) fn version(&self, row: Row, bound: u64) -> Option<Row> {
-        if self.seq(row) <= bound {
-            return Some(row);
-        }
-        self.older_version(row, bound)
-    }
-
-    #[cold]
-    fn older_version(&self, mut row: Row, bound: u64) -> Option<Row> {
-        loop {
-            let links = self.links(row)?;
-            row = if self.seq(links.skip) > bound {
-                links.skip
-            } else if self.seq(links.older) > bound {
-                links.older
-            } else {
-                return Some(links.older);
-            };
+    pub(super) fn reading(&self) -> Reading<'_> {
+        Reading {
+            arena: self,
+            open: OnceCell::new(),
         }
     }
 
@@ -240,8 +156,9 @@ impl Arena {
     fn link(&self, older: Row) -> Links {
         // The skips form a skew-binary list: two equal jumps in a row merge
         // into one over both.
+        let records = self.reading();
         let at = |row| {
-            self.links(row).unwrap_or(Links {
+            records.links(row).unwrap_or(Links {
                 older: row,
                 skip: row,
                 depth: 0,
@@ -331,6 +248,109 @@ impl Arena {
     }
 }
 
+/// One use of an arena's records. From the first record in the open page
+/// on, it keeps the writer from adding to that page, so it should be short,
+/// and the writer itself must end its own before it appends.
+pub(super) struct Reading<'a> {
+    arena: &'a Arena,
+    open: OnceCell<RwLockReadGuard<'a, Open>>,
+}
+
+impl Reading<'_> {
+    /// The bytes from `row` on.
+    #[inline]
+    fn bytes(&self, row: Row) -> &[u8] {
+        match self.arena.sealed(row) {
+            Some(bytes) => bytes,
+            None => self.open_bytes(row),
+        }
+    }
+
+    fn open_bytes(&self, row: Row) -> &[u8] {
+        let open = self.open.get_or_init(|| {
+            let open = self.arena.open.read();
+            open.unwrap_or_else(PoisonError::into_inner)
+        });
+        match &open.page {
+            Some(page) if open.number == row.page() => &page.chunk.bytes()[row.offset()..],
+            // A page is sealed before the lock that closed it is released.
+            _ => self.arena.sealed(row).expect("the page was sealed"),
+        }
+    }
+
+    #[inline]
+    pub(super) fn record(&self, row: Row) -> Record<'_> {
+        record(self.bytes(row))
+    }
+
+    #[inline]
+    pub(super) fn key(&self, row: Row) -> &[u8] {
+        key(self.bytes(row))
+    }
+
+    /// Copies the record at `row` to `copy` if its page is still open, and
+    /// empties `copy` if not.
+    #[inline]
+    pub(super) fn copy_open(&self, row: Row, copy: &mut Vec<u8>) {
+        copy.clear();
+        if self.arena.sealed(row).is_none() {
+            let bytes = self.open_bytes(row);
+            let record = record(bytes);
+            let value = match record.value {
+                Value::Bytes(value) => value.len(),
+                Value::Tombstone => 0,
+            };
+            let links = u32_at(bytes, 8) & REPLACES != 0;
+            let head = if links { REPLACING } else { HEAD };
+            copy.extend_from_slice(&bytes[..head + record.key.len() + value]);
+        }
+    }
+
+    #[inline]
+    fn seq(&self, row: Row) -> u64 {
+        u64_at(self.bytes(row), 0)
+    }
+
+    fn links(&self, row: Row) -> Option<Links> {
+        let bytes = self.bytes(row);
+        (u32_at(bytes, 8) & REPLACES != 0).then(|| Links {
+            older: Row(u64_at(bytes, HEAD)),
+            skip: Row(u64_at(bytes, HEAD + 8)),
+            depth: u32_at(bytes, HEAD + 16),
+        })
+    }
+
+    /// The newest version at or below `bound` of the key `row` is the latest
+    /// version of, if it had one.
+    #[inline]
+    pub(super) fn version(&self, row: Row, bound: u64) -> Option<Row> {
+        if self.seq(row) <= bound {
+            return Some(row);
+        }
+        self.older_version(row, bound)
+    }
+
+    #[cold]
+    fn older_version(&self, mut row: Row, bound: u64) -> Option<Row> {
+        loop {
+            let links = self.links(row)?;
+            row = if self.seq(links.skip) > bound {
+                links.skip
+            } else if self.seq(links.older) > bound {
+                links.older
+            } else {
+                return Some(links.older);
+            };
+        }
+    }
+}
+
+/// The record [`copy_open`](Reading::copy_open) copied.
+#[inline]
+pub(super) fn copied(copy: &[u8]) -> Record<'_> {
+    record(copy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,7 +397,7 @@ mod tests {
                     seq: i as u64,
                     value: Value::Bytes(value),
                 };
-                arena.read(row, |record| assert_eq!(record, expected));
+                assert_eq!(arena.reading().record(row), expected);
                 assert!(!sealed || arena.borrow(row) == Some(expected));
             }
         }
@@ -396,6 +416,7 @@ mod tests {
             rows.push(arena.append(Key::plain(b"key"), 10 * i + 5, None, older));
         }
         let newest = *rows.last().unwrap();
+        let arena = arena.reading();
         for (i, &row) in rows.iter().enumerate() {
             for bound in [10 * i as u64 + 5, 10 * i as u64 + 14] {
                 assert!(arena.version(newest, bound) == Some(row), "{bound}");

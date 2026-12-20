@@ -249,10 +249,12 @@ impl Table {
             self.used += payload;
         } else {
             self.used += needed;
-            self.payload -= tree.arena().read(place.row, |old| match old.value {
+            let records = tree.arena().reading();
+            let old = records.record(place.row);
+            self.payload -= match old.value {
                 Value::Bytes(value) => old.key.len() + value.len(),
                 Value::Tombstone => old.key.len(),
-            });
+            };
         }
         self.payload += payload;
         if last {
@@ -482,13 +484,10 @@ impl Memtable {
 
 #[inline]
 fn get<R>(tree: &Tree, bound: u64, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
-    let row = tree.arena().version(tree.find(key)?, bound)?;
-    Some(tree.arena().read(row, |record| {
-        read(Version {
-            seq: record.seq,
-            value: record.value,
-        })
-    }))
+    let records = tree.arena().reading();
+    let row = records.version(tree.find(key, &records)?, bound)?;
+    let Record { seq, value, .. } = records.record(row);
+    Some(read(Version { seq, value }))
 }
 
 /// A table as of one sequence number: later updates are not in it. Shares
@@ -643,7 +642,8 @@ impl FrozenMemtable {
 
     /// The latest update of a prefixed key.
     pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
-        let record = self.borrow(self.table.tree.0.find(key)?);
+        let tree = &self.table.tree.0;
+        let record = self.borrow(tree.find(key, &tree.arena().reading())?);
         Some(Version {
             seq: record.seq,
             value: record.value,
