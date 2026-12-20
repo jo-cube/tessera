@@ -420,20 +420,28 @@ impl Model {
             self.planner.set_writers(space, Writers::Still);
         }
         let mut pieces = 0;
-        while self.claim() || !self.running.is_empty() {
-            self.finish_any();
-            pieces += 1;
-            assert!(pieces < 100_000, "never at rest");
+        loop {
+            while self.claim() || !self.running.is_empty() {
+                self.finish_any();
+                pieces += 1;
+                assert!(pieces < 100_000, "never at rest");
+            }
+            let mut paid = false;
+            for &id in self.shelves.keys() {
+                if let Some((bytes, _)) = self.planner.unpaid(id) {
+                    self.planner.pay_idle(id, bytes);
+                    paid = true;
+                }
+            }
+            if !paid {
+                break;
+            }
         }
         assert!(self.tables.is_empty() && self.planner.jobs.is_empty());
         assert_eq!(self.planner.waiting, 0);
         for (id, space) in &self.planner.spaces {
             assert!(space.open.runs.is_empty() && space.sealed.is_empty());
-            let sizes: Vec<_> = space.stripes.iter().map(|stripe| stripe.size).collect();
-            for (at, size) in sizes.iter().enumerate() {
-                let newer = sizes[at + 1..].iter().sum::<u64>();
-                assert!(newer == 0 || newer < size / 2, "{sizes:?}");
-            }
+            assert!(space.stripes.len() <= 1);
             let stripes: Vec<_> = space.stripes.iter().map(|stripe| stripe.id).collect();
             let shelf = self.shelves[id].sequences.iter().map(|run| run.id);
             assert_eq!(stripes, shelf.collect::<Vec<_>>());
@@ -547,7 +555,8 @@ fn flush_cost(planner: &mut Planner, size: u64, above: bool, waiting_cost: u64) 
 fn work(planner: &mut Planner) -> BTreeMap<Kind, u64> {
     let mut written = BTreeMap::new();
     while let Some(piece) = planner.claim() {
-        let size = planner.jobs[&piece.job].share(1);
+        let job = &planner.jobs[&piece.job];
+        let size = job.share(piece.index + 1) - job.share(piece.index);
         *written.entry(piece.kind).or_default() += size;
         planner.finish(piece, size, 0);
     }
@@ -675,29 +684,24 @@ fn writers_pay_for_a_fold_begun_in_a_quiet_time_once_space_is_short() {
 }
 
 #[test]
-fn a_small_first_stripe_joins_the_next_large_fold() {
-    // Each table splits evenly both into sixteen slices and across
-    // the seven pieces of the final fold.
+fn a_large_gather_waits_for_the_unpaid_part_of_its_last_pass() {
     let table = 7 * (1 << 20);
     let mut p = Planner::new(Limits::new(table, 4));
     p.add_space(0, &[]);
     p.set_writers(0, Writers::Pressing);
-    flush(&mut p, table, true);
     for _ in 0..16 {
         flush(&mut p, table, false);
     }
     p.set_writers(0, Writers::Still);
-    let first = work(&mut p);
-    assert_eq!(first[&Kind::Gather], 16 * table);
-    assert!(!first.contains_key(&Kind::Fold));
-    assert_eq!(stripes(&p), [table, 16 * table]);
-    p.set_writers(0, Writers::Pressing);
-    for _ in 0..8 {
-        flush(&mut p, table, false);
-    }
-    p.set_writers(0, Writers::Still);
-    assert_eq!(work(&mut p)[&Kind::Fold], 25 * table);
-    assert_eq!(stripes(&p), [25 * table]);
+    work(&mut p);
+    flush(&mut p, table, false);
+    assert!(!work(&mut p).contains_key(&Kind::Fold));
+    let (bytes, periods) = p.unpaid(0).unwrap();
+    assert_eq!((bytes, periods), (13 * table, 13));
+    p.pay_idle(0, bytes);
+    assert_eq!(p.unpaid(0), None);
+    assert_eq!(work(&mut p)[&Kind::Fold], 17 * table);
+    assert_eq!(p.unpaid(0), None);
 }
 
 #[test]
@@ -752,46 +756,68 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 }
 
 #[test]
-fn stale_dictionary_stripe_refreshes_only_when_idle_and_bounded() {
-    let table = 1000;
-    let mut planner = Planner::new(Limits::new(table, 2));
-    // Older stripe is larger than twice the newer one, so normal tidying does
-    // not fold them.
-    let ids = planner.add_space(0, &[10 * table, 2 * table]);
-    // Oversized stale stripe (> 4 * table) is not rewritten on its own.
-    planner.set_stale(0, &[(ids[0], 5 * table)]);
-    assert!(planner.claim().is_none());
-    // Bounded stale stripe (<= 4 * table) does not fold while writers press,
-    // then runs a single-stripe tidy fold once idle.
-    planner.set_writers(0, Writers::Pressing);
-    planner.set_stale(0, &[(ids[0], 5 * table), (ids[1], 2 * table)]);
-    assert!(planner.claim().is_none());
-    planner.set_writers(0, Writers::Still);
-    let piece = planner
-        .claim()
-        .expect("bounded stale stripe refreshes when idle");
-    assert_eq!(piece.kind, Kind::Fold);
-    assert_eq!(planner.inputs(piece.job), Some((&ids[1..2], false)));
-    assert!(planner.finish(piece, 2 * table, 0));
-    assert_eq!(planner.spaces[&0].stripes[1].stale, 0);
+fn refreshing_a_dictionary_charges_the_whole_stripe_once() {
+    let mut p = Planner::new(Limits::new(1000, 2));
+    let id = p.add_space(0, &[10_000])[0];
+    p.set_writers(0, Writers::Pressing);
+    p.set_stale(0, &[(id, 1)]);
+    assert_eq!(p.unpaid(0), None);
+    p.set_writers(0, Writers::Still);
+    assert!(p.claim().is_none());
+    assert_eq!(p.unpaid(0), Some((10_000, 10)));
+    p.pay_idle(0, 10_000);
+    let first = p.claim().unwrap();
+    p.give_back(first);
+    work(&mut p);
+    assert_eq!(p.spaces[&0].credit, 0);
+    assert_eq!(p.spaces[&0].stripes[0].stale, 0);
+    assert_eq!(p.unpaid(0), None);
 }
 
 #[test]
-fn small_store_at_rest_folds_to_one_stripe_while_large_store_spares_old_stripe() {
-    let table = 1000;
-    let mut planner = Planner::new(Limits::new(table, 2));
-    // Small store (3 * table <= 4 * table) with newer < older / 2: spared
-    // while Light, folded to one stripe once Still.
-    planner.add_space(0, &[2500, 500]);
-    planner.set_writers(0, Writers::Light);
-    assert!(planner.claim().is_none());
-    planner.set_writers(0, Writers::Still);
-    work(&mut planner);
-    assert_eq!(stripes(&planner), [3000]);
-
-    // Large store (10 * table > 4 * table) with newer < older / 2 stays as two
-    // stripes even when Still so a large store is not rewritten for a small tail.
-    planner.add_space(1, &[9000, 1000]);
-    planner.set_writers(1, Writers::Still);
-    assert!(planner.claim().is_none());
+fn every_pause_pays_at_most_three_passes_of_new_data_plus_quiet_time() {
+    // Include very uneven bursts, repeated settles, and a long trickle.
+    // Count input on the first claim, even if a worker gives the piece back.
+    let table = 1024;
+    for initial in [table, 16 * table, 1024 * table] {
+        let mut p = Planner::new(Limits::new(table, 4));
+        p.add_space(0, &[initial]);
+        let mut rng = Rng(7);
+        let (mut written, mut quiet, mut tidy) = (0, 0, 0);
+        for step in 0..500 {
+            let bytes = if step < 250 {
+                table / 8
+            } else {
+                1 + rng.below(table as usize) as u64
+            };
+            p.set_writers(0, Writers::Pressing);
+            flush(&mut p, bytes, false);
+            written += bytes;
+            p.set_writers(0, Writers::Still);
+            for pause in 0..2 {
+                while let Some(piece) = p.claim() {
+                    let job = &p.jobs[&piece.job];
+                    if piece.kind == Kind::Fold
+                        && piece.index == 0
+                        && p.spaces[&0].fold.as_ref().unwrap().reason == Reason::Tidy
+                    {
+                        tidy += job.size;
+                        assert!(tidy <= 3 * written + quiet);
+                    }
+                    let size = job.share(piece.index + 1) - job.share(piece.index);
+                    p.finish(piece, size, 0);
+                }
+                p.set_writers(0, Writers::Still);
+                if pause == 0
+                    && (step % 47 == 46 || step == 499)
+                    && let Some((shortfall, periods)) = p.unpaid(0)
+                {
+                    quiet += periods * table;
+                    p.pay_idle(0, shortfall);
+                }
+            }
+        }
+        assert_eq!(stripes(&p), [initial + written]);
+        assert!(tidy >= initial);
+    }
 }

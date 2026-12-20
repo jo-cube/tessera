@@ -40,11 +40,10 @@
 //! ceiling is then the first on offer.
 //!
 //! Reservations grow with the raw store. [`Writers`] determines how many
-//! workers can get ahead of the work due. Tidying folds a stripe together
-//! with everything newer once the newer ones amount to half of it.
-//! Stripe sizes thus at least halve against
-//! all that came later, which bounds their number by the logarithm of the
-//! store's size and spares a large old stripe from small new ones.
+//! workers can get ahead of the work due. A keyspace pays for optional
+//! folds from new input and quiet time. A suffix can pay for itself when
+//! its newer stripes amount to half the oldest one. Once still, the whole
+//! store can fold as soon as it can pay for a pass.
 //!
 //! # What it relies on
 //!
@@ -445,6 +444,8 @@ struct Space {
     fold: Option<Fold>,
     /// Bytes in stripes that newer stripes replace or delete.
     dead: u64,
+    /// Raw input available for optional folds, including dictionary refresh.
+    credit: u64,
     /// The ceiling it is at.
     stop: Option<Stop>,
     /// Defer opening a gather while initial dictionary training is in flight
@@ -453,6 +454,19 @@ struct Space {
 }
 
 impl Space {
+    // A byte of new data can fold itself with up to two older bytes.
+    fn earn(&mut self, bytes: u64) {
+        self.credit = self.credit.saturating_add(bytes.saturating_mul(3));
+    }
+
+    /// The last pass may also replace an outdated dictionary. Charge all
+    /// of a stripe even when a single-input fold can pass some files through.
+    fn final_pass(&self) -> bool {
+        self.writers == Writers::Still
+            && self.sealed.is_empty()
+            && (self.stripes.len() > 1 || self.stripes.first().is_some_and(|s| s.stale > 0))
+    }
+
     fn packed(&self) -> u64 {
         self.stripes.iter().map(|stripe| stripe.size).sum()
     }
@@ -477,41 +491,19 @@ impl Space {
             return Some((0..count, Reason::Space));
         }
         if self.writers != Writers::Pressing && self.sealed.is_empty() {
-            // Even a random load starts above an empty keyspace. Rewriting
-            // its first large gather to absorb one table costs a whole pass.
-            // Allow just that oldest small stripe to wait for its neighbour.
-            // Keep tidying small stores where one run can serve the reads.
-            let pair = count >= 2
-                && stripes[1].size > super::TARGET_RUN_LEN as u64
-                && stripes[0].size <= limits.table
-                && stripes[1].size > stripes[0].size.saturating_mul(2);
-            let mut newer = self.packed();
-            for (at, stripe) in stripes.iter().enumerate() {
-                newer -= stripe.size;
-                if pair && at == 0 {
-                    continue;
-                }
-                if at + 1 < count && newer >= stripe.size / 2 {
-                    let start = if pair && at == 1 { 0 } else { at };
-                    return Some((start..count, Reason::Tidy));
-                }
+            let mut suffix = self.packed();
+            if self.final_pass() && suffix <= self.credit {
+                return Some((0..count, Reason::Tidy));
             }
-            if self.writers == Writers::Still {
-                // At rest, fold a small store into one stripe so short scans do
-                // not pay an extra block decode forever, while sparing large
-                // stores from rewriting everything for a small tail.
-                let tidy_cap = 4 * limits.table;
-                if count >= 2 && self.packed() <= tidy_cap {
-                    return Some((0..count, Reason::Tidy));
+            // Below the budget for a full pass, consolidate affordable
+            // neighbours. Leave at least half an old stripe's size to
+            // accumulate before touching it.
+            for (at, stripe) in stripes.iter().enumerate() {
+                let newer = suffix - stripe.size;
+                if at + 1 < count && suffix <= self.credit && newer >= stripe.size.div_ceil(2) {
+                    return Some((at..count, Reason::Tidy));
                 }
-                // Refresh a bounded amount of stale-dictionary data when idle,
-                // without rewriting an entire large store just for a dictionary change.
-                if let Some(at) = stripes
-                    .iter()
-                    .position(|s| s.stale > 0 && s.stale <= tidy_cap)
-                {
-                    return Some((at..at + 1, Reason::Tidy));
-                }
+                suffix = newer;
             }
         }
         let reason = need?;
@@ -614,13 +606,12 @@ impl Planner {
             })
             .collect();
         let ids = stripes.iter().map(|stripe| stripe.id).collect();
-        self.spaces.insert(
-            space,
-            Space {
-                stripes,
-                ..Space::default()
-            },
-        );
+        let mut state = Space {
+            stripes,
+            ..Space::default()
+        };
+        state.earn(state.stripes.iter().skip(1).map(|stripe| stripe.size).sum());
+        self.spaces.insert(space, state);
         self.review(space);
         ids
     }
@@ -657,6 +648,28 @@ impl Planner {
             self.pressing += usize::from(writers == Writers::Pressing);
             state.writers = writers;
             self.review(space);
+        }
+    }
+
+    /// Unpaid work for a still keyspace and how many table budgets it spans.
+    /// There is at most one outstanding final pass, with no reservation for
+    /// one that could already run.
+    pub(super) fn unpaid(&self, id: SpaceId) -> Option<(u64, u64)> {
+        let space = self.spaces.get(&id)?;
+        if space.fold.is_some() || !space.final_pass() {
+            return None;
+        }
+        let bytes = space.packed().saturating_sub(space.credit);
+        (bytes != 0).then(|| (bytes, bytes.div_ceil(self.limits.table)))
+    }
+
+    /// Credit only the shortfall priced when the timer was armed.
+    pub(super) fn pay_idle(&mut self, id: SpaceId, bytes: u64) {
+        if let Some(space) = self.spaces.get_mut(&id)
+            && space.writers == Writers::Still
+        {
+            space.credit = space.credit.saturating_add(bytes);
+            self.review(id);
         }
     }
 
@@ -950,10 +963,21 @@ impl Planner {
             if held.size == 0 {
                 continue;
             }
+            // Ordered output can pay one dictionary pass. On an empty
+            // keyspace charge at most the waiting reservation: a cheap
+            // first wave should not buy a rewrite of itself for a tiny tail.
             if held.above {
+                space.credit = space.credit.saturating_add(held.size);
                 self.packed += held.size;
                 extended.push((id, space.extend(table.id, held.size)));
             } else {
+                if space.stripes.is_empty() {
+                    space.credit = space
+                        .credit
+                        .saturating_add(held.size.min(held.waiting_cost));
+                } else {
+                    space.earn(held.size);
+                }
                 space.open.runs.push(Run {
                     id: table.id,
                     level: 0,
@@ -1055,6 +1079,9 @@ impl Planner {
                     return;
                 };
                 let left = (output.size > 0).then_some(output);
+                // Only one fold can own stripes here. Debit once, including
+                // if a tidy fold was promoted or a piece had to be retried.
+                space.credit = space.credit.saturating_sub(job.size);
                 self.packed = self.packed - job.size + job.output;
                 space.stripes.splice(fold.stripes, left);
                 space.dead = match space.stripes.len() {

@@ -718,6 +718,59 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
 }
 
 #[test]
+fn settling_does_not_advance_the_quiet_fold_deadline() {
+    let options = Options {
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        compression: crate::Compression::Uncompressed,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("timed").unwrap();
+    let id = ks.id();
+    let pool = e.core.waves.as_ref().unwrap();
+    for i in 0..512u32 {
+        ks.put(&i.to_be_bytes(), &[0; 128]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let key = 1u32.to_be_bytes();
+    let old = e.snapshot();
+    for value in [1, 2] {
+        ks.put(&key, &[value]).unwrap();
+        e.flush().unwrap();
+        e.wait_for_compaction().unwrap();
+    }
+    let deadline = || pool.state.lock().unwrap().spaces[&id].tidy.unwrap().0;
+    let first = deadline();
+    e.wait_for_compaction().unwrap();
+    assert_eq!(deadline(), first);
+    ks.put(&key, &[3]).unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let at = deadline();
+    {
+        let mut state = pool.state.lock().unwrap();
+        assert_eq!(state.tidies.len(), 1);
+        state.quiet(Some(at - Duration::from_nanos(1)));
+        assert!(state.planner.idle());
+        state.quiet(Some(at));
+        assert!(!state.planner.idle());
+        assert!(state.tidies.is_empty());
+    }
+    e.wait_for_compaction().unwrap();
+    assert_eq!(pool.picture(id).unwrap().depth(), 1);
+    assert_eq!(
+        old.reader().get(&ks, &key).unwrap(),
+        Some([0; 128].as_slice())
+    );
+    assert_eq!(ks.get(&key).unwrap().unwrap(), [3]);
+    e.close().unwrap();
+}
+
+#[test]
 fn quiet_active_tail_flushes_and_settles_after_silence() {
     for partitions in [None, Some(8)] {
         let options = Options {

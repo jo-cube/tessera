@@ -336,11 +336,7 @@ shadow any older key. With no watermark the worker
 checks whether the first few keys in each partition have ascending write
 sequences. If they do, it predicts an append and writes packed data.
 Otherwise the first table joins the waiting runs, avoiding a separate
-stripe for the start of a random load. To avoid rewriting a large gather
-after a small ordered start, the oldest stripe of
-at most one table waits for the next stripe to be folded if the latter is
-more than twice its size and larger than a target run. Space and stripe
-ceilings still take precedence.
+stripe for the start of a random load.
 
 One worker at a time can train a dictionary in the background. It samples
 packed blocks when enough are available. Before that, it can try once with
@@ -423,10 +419,22 @@ Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
 Writers press when the previous work is still outstanding at handover.
 Otherwise workers are free to work ahead. A second without
-a new cohort marks it still. An explicit settle also marks it still. With
-no sealed wave left, a still keyspace can fold several stripes totalling
-at most four table budgets into one. It can also refresh a stripe if the
-stored files using a different dictionary fit that bound.
+a new cohort marks it still. An explicit settle also marks it still.
+It drains eligible work without advancing quiet time.
+
+A keyspace can earn at most three bytes of optional folding per raw
+byte flushed. Each ordered extension earns one pass, and while the
+bottom is empty waiting files earn at most their reservation or one
+pass, whichever is smaller. Subsequent waiting input can combine with
+up to twice its size of older data. Workers consolidate affordable
+suffixes when newer stripes add up to half the oldest input. Once still,
+they prefer a full pass, including any dictionary refresh. The planner
+charges the entire input once even if some files can pass through.
+If a pass is unaffordable, one timer pays the shortfall at most one
+table budget per quiet-tail period, rounded up to whole periods.
+The next cohort cancels an unpaid timer. Thus even a very small tail
+eventually merges, while repeated requests to settle earn nothing.
+Folds required for space or the stripe ceiling can proceed independently.
 
 When active tables reach an eighth of the table budget, a worker watches
 for five seconds of silence or growth below a quarter of that threshold in

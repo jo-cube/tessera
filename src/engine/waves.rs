@@ -40,6 +40,7 @@ impl Core {
                 tables: BTreeMap::new(),
                 spaces: BTreeMap::new(),
                 deadlines: std::collections::BTreeSet::new(),
+                tidies: std::collections::BTreeSet::new(),
                 train_check: std::collections::BTreeSet::new(),
                 training: false,
                 tail: None,
@@ -105,6 +106,7 @@ struct State {
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
     deadlines: std::collections::BTreeSet<(Instant, u32)>,
+    tidies: std::collections::BTreeSet<(Instant, u32)>,
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
     tail: Option<TailWatch>,
@@ -124,6 +126,7 @@ pub(super) struct Space {
     live: Arc<AtomicBool>,
     high: Option<Vec<u8>>,
     last: Option<Instant>,
+    tidy: Option<(Instant, u64)>,
 }
 
 impl Space {
@@ -161,6 +164,31 @@ impl State {
             }
             self.deadlines.pop_first();
             self.planner.set_writers(id, Writers::Still);
+            self.schedule_tidy(id);
+        }
+        // Settling may end a wave early. It never advances a paid deadline.
+        while let Some(&(at, id)) = self.tidies.first() {
+            if now.is_none_or(|now| at > now) {
+                break;
+            }
+            self.tidies.pop_first();
+            let (_, bytes) = self.spaces.get_mut(&id).unwrap().tidy.take().unwrap();
+            self.planner.pay_idle(id, bytes);
+            self.schedule_tidy(id);
+        }
+    }
+
+    /// A quiet tail period pays at most one table of additional work.
+    /// Schedule one wakeup for the shortfall, never a periodic poll.
+    fn schedule_tidy(&mut self, id: u32) {
+        if let Some((bytes, tables)) = self.planner.unpaid(id) {
+            let space = self.spaces.get_mut(&id).unwrap();
+            if space.tidy.is_none() {
+                let delay = Duration::from_secs(tables * TAIL_PERIOD.as_secs());
+                let at = Instant::now() + delay;
+                self.tidies.insert((at, id));
+                space.tidy = Some((at, bytes));
+            }
         }
     }
 
@@ -169,13 +197,14 @@ impl State {
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
-        match (
+        [
             self.deadlines.first().map(|&(at, _)| at),
+            self.tidies.first().map(|&(at, _)| at),
             self.tail.as_ref().map(|w| w.next_check),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn refresh_stale(&mut self, id: u32) {
@@ -242,11 +271,15 @@ impl Pool {
                         live: live.live.clone(),
                         high: None,
                         last: None,
+                        tidy: None,
                     },
                 );
             }
             let space = s.spaces.get_mut(&id).unwrap();
             let last = space.last.replace(now);
+            if let Some((at, _)) = space.tidy.take() {
+                s.tidies.remove(&(at, id));
+            }
             if let Some(last) = last {
                 s.deadlines.remove(&(last + SILENCE, id));
             }
@@ -300,6 +333,9 @@ impl Pool {
         self.pictures.lock().unwrap().remove(&id);
         s.planner.drop_space(id);
         s.train_check.remove(&id);
+        if let Some((at, _)) = space.tidy {
+            s.tidies.remove(&(at, id));
+        }
         if let Some(last) = space.last {
             s.deadlines.remove(&(last + SILENCE, id));
         }
@@ -365,7 +401,7 @@ impl Pool {
                     continue;
                 }
             }
-            if !s.deadlines.is_empty() {
+            if !s.deadlines.is_empty() || !s.tidies.is_empty() {
                 s.quiet(Some(Instant::now()));
             }
             if !s.tail_busy
@@ -562,6 +598,7 @@ impl Pool {
         if changed {
             s.refresh_stale(id);
         }
+        s.schedule_tidy(id);
         self.changed(&s);
         Ok(())
     }
@@ -734,6 +771,7 @@ impl Pool {
             if dict_raced {
                 s.refresh_stale(id);
             }
+            s.schedule_tidy(id);
             if s.is_idle() {
                 s.status.passes += 1;
             }
@@ -750,6 +788,11 @@ impl Pool {
     fn changed(&self, s: &State) {
         if s.is_idle() {
             self.done.notify_all();
+            // The last gather may have scheduled an earlier deadline
+            // than the one another worker is sleeping on.
+            if s.timer && !s.tidies.is_empty() {
+                self.work.notify_all();
+            }
         } else if s.planner.ready() || (!s.training && !s.train_check.is_empty()) {
             self.work.notify_all();
         }
@@ -863,6 +906,7 @@ impl Pool {
         }
         for id in refresh {
             s.refresh_stale(id);
+            s.schedule_tidy(id);
         }
         self.changed(&s);
         drop(s);
