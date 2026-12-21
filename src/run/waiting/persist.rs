@@ -191,7 +191,7 @@ impl Files {
             keys: input.bytes()?,
             prefix: input.bytes()?,
         };
-        let (filter, prefix, rule) = filters.decode(0).ok()?;
+        let (filter, prefix, _) = filters.decode(0).ok()?;
         let mut sources = Vec::new();
         let count = input.count()?;
         if count > 1 << 16 {
@@ -276,15 +276,28 @@ impl Files {
             sources,
             charge: pool.ledger().charge(Account::Runs, size),
         });
-        validate(&stream, rule)?;
         self.keys.insert(id, stream);
         Some(())
     }
 }
 
-fn validate(stream: &Stream, rule: Option<crate::PrefixFilter>) -> Option<()> {
-    let mut pos = Position::seek(stream, b"").ok()??;
-    let mut values = Values::scan();
+pub(crate) enum ValidationError {
+    Data,
+    Memory,
+}
+
+pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), ValidationError> {
+    use ValidationError::{Data, Memory};
+    let rule = stream
+        .prefix
+        .as_ref()
+        .and_then(|p| crate::PrefixFilter::from_tag(p.tag()));
+    let mut pos = Position::seek(stream, b"").map_err(|_| Data)?.ok_or(Data)?;
+    let mut values = if available.is_some() {
+        Values::default()
+    } else {
+        Values::scan()
+    };
     let mut previous = Vec::new();
     let mut weight = 0;
     let mut changes = rule.and_then(PrefixChanges::for_validation);
@@ -292,12 +305,12 @@ fn validate(stream: &Stream, rule: Option<crate::PrefixFilter>) -> Option<()> {
         let key = pos.head().0;
         if row.is_multiple_of(keys::INTERVAL) && stream.fence(row / keys::INTERVAL) != (key, weight)
         {
-            return None;
+            return Err(Data);
         }
         if row > 0 && previous.as_slice() >= key
             || stream.filter_matches(&mut None, key) == Some(false)
         {
-            return None;
+            return Err(Data);
         }
         if let (Some(changes), Some(filter)) = (&mut changes, &stream.prefix) {
             let mut missing = false;
@@ -307,16 +320,25 @@ fn validate(stream: &Stream, rule: Option<crate::PrefixFilter>) -> Option<()> {
                 }
             });
             if missing {
-                return None;
+                return Err(Data);
             }
         }
         previous.clear();
         previous.extend_from_slice(key);
         weight += pos.weight();
-        values.load(&pos).ok()?;
-        if pos.advance().ok()? != (row + 1 < stream.n) {
-            return None;
+        if let Some(available) = available {
+            // Small values share a page. Oversized values own theirs.
+            let needed = pos.1.meta.bytes().max(values::TARGET) + 3 * key.len();
+            if needed > available {
+                return Err(Memory);
+            }
+        }
+        values.load(&pos).map_err(|_| Data)?;
+        if pos.advance().map_err(|_| Data)? != (row + 1 < stream.n) {
+            return Err(Data);
         }
     }
-    (weight == stream.weight && previous.as_slice() == stream.last.as_ref()).then_some(())
+    (weight == stream.weight && previous.as_slice() == stream.last.as_ref())
+        .then_some(())
+        .ok_or(Data)
 }

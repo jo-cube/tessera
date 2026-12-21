@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 pub(super) const SLOT_BITS: usize = 6;
 pub(super) const SLOTS: usize = 1 << SLOT_BITS;
-const TARGET: usize = 32 << 10;
+pub(super) const TARGET: usize = 32 << 10;
 const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);
 const SCAN_PAGES: usize = (2 << 20) / TARGET;
 // One page per table in a full wave, plus room for flush slice boundaries.

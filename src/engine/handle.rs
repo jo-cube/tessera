@@ -185,8 +185,10 @@ impl Engine {
     /// the next one.
     ///
     /// # Errors
-    /// [`ErrorKind::Config`] for invalid options, before `dir` is touched;
-    /// [`ErrorKind::MemoryLimit`] if the catalog and recovery buffers exceed the limit;
+    /// [`ErrorKind::Config`] for invalid options (checked before touching
+    /// `dir`) or a checkpoint from a different storage layout.
+    /// Wave recovery can return [`ErrorKind::MemoryLimit`] if the catalog
+    /// and recovery buffers exceed the limit.
     /// [`ErrorKind::Locked`] if another engine or process holds the lock;
     /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks;
     /// [`ErrorKind::Io`] if the directory or a file cannot be read or a

@@ -360,6 +360,7 @@ fn read_manifest(
 fn read_run(
     dir: &Path,
     entry: &RunEntry,
+    options: Option<&Options>,
     pool: &ChunkPool,
     dictionaries: &HashMap<u64, Arc<crate::run::SharedDictionary>>,
 ) -> Result<(Run<Vec<u8>>, u64), OpenError> {
@@ -398,6 +399,14 @@ fn read_run(
     }
     let words = words.to_vec();
     data.truncate(filter_at);
+    if let Some(options) = options {
+        // A tiny compressed file can contain a very large single record.
+        // Check the frame headers before allocating its decode workspace.
+        let largest = crate::run::RunView::open(&data)
+            .and_then(|view| view.largest_block_len())
+            .map_err(|error| corrupt(&file, Damage::Run(error)))?;
+        room(pool, options, data.capacity() + 2 * words.len() + largest)?;
+    }
     let (keys, prefix) = words.split_at(key_filter_len);
     let filters = crate::run::PersistedFilters { keys, prefix, tag };
     Run::recover_persisted(
@@ -470,7 +479,8 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         if waves {
             room(&pool, options, (entry.len as usize).saturating_mul(2))?;
         }
-        read_run(dir, entry, &pool, &dictionaries)
+        let bounded = (waves && options.memory_limit.is_some()).then_some(options);
+        read_run(dir, entry, bounded, &pool, &dictionaries)
     })?
     .into_iter();
     for entry in &manifest.runs {
@@ -558,6 +568,21 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             .restore(&pool, &dictionaries, w.id, w.records as usize, w.sum, bytes)
             .ok_or_else(|| corrupt(&path, Damage::Order))?;
         records += w.records;
+    }
+    // Validate independent streams once their shared value sources are
+    // present. A limited open uses one decoder and no page cache.
+    let streams: Vec<_> = manifest.waiting.iter().filter(|w| w.records != 0).collect();
+    let available = options
+        .memory_limit
+        .map(|limit| limit.saturating_sub(pool.ledger().totals().used()));
+    for result in read_in_order(&streams, threads, &manifest_path, |w| {
+        use crate::run::waiting::persist::{ValidationError, validate};
+        validate(&waiting.keys[&w.id], available).map_err(|e| match e {
+            ValidationError::Memory => OpenError::MemoryLimit(options.memory_limit.unwrap()),
+            ValidationError::Data => corrupt(&dir.join(RUNS).join(run_name(w.id)), Damage::Order),
+        })
+    })? {
+        result.expect("only streams after a failure are skipped")?;
     }
     if records != manifest.records {
         return Err(corrupt(

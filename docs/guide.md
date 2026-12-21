@@ -273,9 +273,9 @@ keyspaces. Charged memory can exceed it as described below.
 - prepared tables for live dictionaries, retired dictionaries held by
   snapshots, and in-flight training workspace.
 
-**In-memory wave admission**
+**Wave admission**
 
-With `TESSERA_KEYS_FIRST=1`, `Engine::in_memory` uses
+With `TESSERA_KEYS_FIRST=1`, both `Engine::in_memory` and `Engine::open` use
 [wave admission](../ARCHITECTURE.md#wave-admission). Leave space above
 the settled runs for the active table, in-flight rewrites, dictionaries
 and any versions still visible to snapshots. More room lets workers run
@@ -289,6 +289,13 @@ and deletes in populated keyspaces can use a small shared reserve.
 Releasing snapshots or dropping a keyspace can make room for another write.
 As with other builds, estimates can be low for very large records or very
 small limits.
+
+Open a checkpoint with the same engine setting that wrote it. A layout
+mismatch returns `ErrorKind::Config`. Recovery checks the space for
+files, decoded blocks and unflushed tables as it loads them. If a
+checkpoint or its temporary buffers cannot fit, open can return
+`ErrorKind::MemoryLimit`. The checkpoint stays intact. A bulk write
+can also be refused while building its runs, before any keys change.
 
 **Default admission shares and states**
 
@@ -359,7 +366,7 @@ Charged memory can exceed `L` by:
   require more workspace than the limit allows;
 - bulk ingestion, whose build workspace and output are charged after initial
   admission without waiting on `B`;
-- checkpoint recovery on `Engine::open`, which loads persisted runs,
+- checkpoint recovery with the default engine, which loads persisted runs,
   dictionaries and unflushed memtables regardless of `L`;
 - newly adopted trained dictionaries (their content and prepared tables),
   immutable directory pages and idle reader buffers.
