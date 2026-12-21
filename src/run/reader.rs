@@ -164,7 +164,7 @@ pub use observer::with_block_observer;
 ///
 /// Holding a `Run` is proof of validity: it comes from
 /// [`RunBuilder::finish`](super::RunBuilder::finish) or from a full check by
-/// [`recover_with_dictionary`](Self::recover_with_dictionary). Reads never repeat
+/// [`recover_persisted`](Self::recover_persisted). Reads never repeat
 /// that check. They still return errors, because a checksum mismatch in
 /// memory is a detectable event and not a programming error. The storage must
 /// keep returning the same bytes from `as_ref`.

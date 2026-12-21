@@ -65,10 +65,9 @@
 //! structural snapshot, but builds no additional copy of an existing run.
 //! Recovered memtables may exceed their budget: they hold what was unflushed
 //! at the ceiling, under the partition count of the opening engine.
-//! Recovery holds at most one contiguous file per validation thread while packing
-//! frames into pool chunks (or one file with a memory limit), plus one merge
-//! workspace per validation thread during parallel copy validation. Application
-//! metadata is bounded at 16 MiB.
+//! Each validator reads one packed file at a time. A memory limit selects
+//! a single validator and disables the waiting page cache during recovery.
+//! Application metadata is bounded at 16 MiB.
 
 use crate::chunk::{ChunkPool, free_reserve};
 

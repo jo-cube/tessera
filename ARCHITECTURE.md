@@ -193,8 +193,12 @@ records stripe order and the high key separately. The manifest also
 lists waiting key files and their shared value backings. Key files carry
 the original restart groups, filters and source offsets. A partial job
 records its cuts, completed intervals, remaining input ranges and output
-row. Recovery restores the open and sealed waves, rebuilds scheduler
-counts and queues only unfinished intervals. Worker claims, memory
+row. Recovery checks that each waiting key file belongs to one row.
+Copies of the same value pages must agree wherever their bytes overlap,
+since scans share decoded pages by directory and page number. The saved
+sizes of complete rows and job outputs must match their files. Recovery
+restores the open and sealed waves, rebuilds scheduler counts and queues
+only unfinished intervals. Worker claims, memory
 reservations and quiet deadlines start fresh. No checkpoint requests
 a flush, gather or fold. With a memory limit, recovery reads one file
 at a time and can refuse if temporary buffers will not fit.
@@ -305,7 +309,8 @@ them, before it answers its callers. A point read takes the newest entry of
 its partition's log. A scan reads the counter and takes from each log the
 newest entry up to that number, waiting for a log only while it is closed, so
 that its cut holds whole groups. It tries again with a newer number if a log
-no longer remembers one so old.
+no longer remembers one so old. When the version counter rolls over,
+the writer preserves the next position in the circular log.
 
 Freezing shows the new tables and advances the publication version before
 anything is written to them. Publishing changed files advances the version
@@ -362,11 +367,14 @@ Publication takes the interval out of each input row: covered files go,
 crossing ones are replaced by views of what is left, and the output enters at
 the inputs' age. Directory entries therefore grow only with unfinished
 intervals. Beginning verifies the original roots. Only a gather or fold
-covering the oldest data can discard deletions. Replaced pictures can be
-released outside publication.
+covering the oldest data can discard deletions. A bottom fold can reuse
+a whole file. It rewrites a partial file so the output counts only the
+remaining records. Replaced pictures can be released outside publication.
 
 Diagnostics put waiting rows at level zero and align packed stripes from
 the bottom across keyspaces. A physical backing counts once within a level.
+Lifetime flush counters wrap. Subtracting two samples modulo the counter
+width gives the work between them if that work fits in the counter.
 The build counters group flushes separately from upper and bottom jobs.
 Input counts once per job and output counts per published piece, including
 data it shares with an input. Use compression counters for encoder work.

@@ -82,7 +82,9 @@ pub(super) struct WaitingEntry {
 /// | 96 | keyspace table: per keyspace, ID `u32`, constant 1 `u32`, active dictionary `u64`, prefix filter tag `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
 /// | | run entries, 80 bytes each: run ID `u128`, keyspace ID `u32`, reserved zero `u32`, flags `u32` (bit 1 bounds), reserved zero `u64`, row `u64`, file length `u64`, run length `u64`, CRC-32 `u32`, bound lengths `u32` twice, dictionary ID `u64`; grouped by keyspace in table order, then by row |
 /// | | table-file entries, 68 bytes each: file ID `u128`, cohort ID `u128`, from `u64`, to `u64`, records `u64`, file length `u64`, CRC-32 `u32`; in sequence order: cohorts oldest first, each cohort's files in one group of adjoining ranges |
-/// | | bounds, then the catalog, then the metadata, then a CRC-32 of everything before it |
+/// | | packed run bounds, in entry order |
+/// | | catalog, starting with a waiting file count `u64` and 36 bytes per file (ID `u128`, length and record count `u64`, CRC-32). Value backings precede the key files that use them and have zero records. Wave state and file references follow. |
+/// | | metadata, then a CRC-32 of everything before it |
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) generation: u64,

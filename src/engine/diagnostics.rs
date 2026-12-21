@@ -403,7 +403,7 @@ pub(super) fn observe_flush(core: &super::Core) {
         observer("flush_after_build", core.stats());
     }
 }
-/// Concurrent-piece memory and writer-backpressure counters.
+/// Background work, memory pressure and lock waits.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Maintenance {
     /// Writer nanoseconds waiting at admission or for frozen tables.
@@ -414,7 +414,7 @@ pub struct Maintenance {
     pub flush_busy_ns: u64,
     /// Compaction worker nanoseconds spent executing merges.
     pub merge_busy_ns: u64,
-    /// Sum of merge worker thread nanoseconds spent building and publishing pieces.
+    /// Total worker time in nanoseconds spent building and publishing intervals.
     pub merge_thread_busy_ns: u64,
     /// Writer nanoseconds waiting on memory-limit admission or reclamation.
     pub memory_wait_ns: u64,
