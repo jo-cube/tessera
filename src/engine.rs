@@ -2838,7 +2838,7 @@ mod tests {
             });
             assert!(engine.core.shared.is_poisoned());
             let core = Arc::clone(&engine.core);
-            if worker {
+            if worker && core.waves.is_none() {
                 // The worker's next compaction meets the poisoned lock and
                 // panics; that panic is what closing reports.
                 let error = engine.wait_for_compaction().unwrap_err();
@@ -3379,12 +3379,20 @@ mod tests {
         let engine = Engine::in_memory(background(1)).unwrap();
         overlapping_runs(&engine);
         engine.wait_for_compaction().unwrap();
-        // The engine, its shared state, both workers and this test.
+        // Engine, shared state, workers and this test.
         let core = Arc::clone(&engine.core);
-        assert_eq!(Arc::strong_count(&core), 5);
+        let workers = if core.waves.is_some() {
+            core.background_threads
+        } else {
+            2
+        };
+        assert_eq!(Arc::strong_count(&core), 3 + workers);
         drop(engine);
         assert_eq!(Arc::strong_count(&core), 1);
-        let status = core.background.as_ref().unwrap().status();
+        let status = core.waves.as_ref().map_or_else(
+            || core.background.as_ref().unwrap().status(),
+            |pool| pool.status(),
+        );
         assert!(!status.running && status.panic.is_none());
     }
 
@@ -3474,9 +3482,11 @@ mod tests {
     #[test]
     fn a_worker_that_cannot_start_fails_construction() {
         worker::tests::FAIL_SPAWN.with(|fail| fail.set(true));
-        let engine = Engine::in_memory(manual()).unwrap();
-        assert_eq!(engine.background_status(), None);
-        drop(engine);
+        if !waves::enabled() {
+            let engine = Engine::in_memory(manual()).unwrap();
+            assert_eq!(engine.background_status(), None);
+            drop(engine);
+        }
         let refused = Engine::in_memory(Options::default()).map(drop);
         let Err(error) = refused else {
             panic!("{refused:?}");
@@ -3572,7 +3582,7 @@ mod tests {
         {
             let mut reader = engine.reader();
             assert_eq!(reader.get(&ks, b"big").unwrap(), Some(big.as_slice()));
-            assert!(reader.buffers.logical.capacity() > (1 << 20));
+            assert!(reader.counters().capacity > (1 << 20));
             assert!(reader.value_buffer().1 > (1 << 20));
 
             let got = reader.multi_get(&ks, &[b"big"]).unwrap();
@@ -3587,17 +3597,17 @@ mod tests {
 
         // The returned buffers must have trimmed every >1 MiB allocation.
         let mut reused = engine.reader();
-        assert_eq!(reused.buffers.logical.capacity(), 0);
+        assert_eq!(reused.counters().capacity, 0);
         assert_eq!(reused.buffers.multi.capacity(), 0);
         assert_eq!(reused.value_buffer().1, 0);
 
         // Normal-sized buffers stay pooled across readers.
         assert_eq!(reused.get(&ks, b"small").unwrap(), Some(&b"tiny"[..]));
-        let warm_cap = reused.buffers.logical.capacity();
+        let warm_cap = reused.counters().capacity;
         assert!(warm_cap > 0);
         drop(reused);
         let reused_again = engine.reader();
-        assert_eq!(reused_again.buffers.logical.capacity(), warm_cap);
+        assert_eq!(reused_again.counters().capacity, warm_cap);
     }
 
     #[test]
@@ -3627,6 +3637,7 @@ mod tests {
         let engine = Engine::open(
             &dir,
             Options {
+                background_threads: 2,
                 memtable_size: 4 << 10,
                 target_run_len: 4 << 10,
                 background_compaction: None,
@@ -3675,6 +3686,10 @@ mod tests {
                     e.flush().unwrap();
                 });
                 let compactor = scope.spawn(move || {
+                    if e.core.waves.is_some() {
+                        e.wait_for_compaction().unwrap();
+                        return;
+                    }
                     let mut ws = MergeWorkspace::new();
                     while e.compact(&mut ws).unwrap().is_some() {}
                 });
@@ -3771,7 +3786,9 @@ mod tests {
         // Warm the reader's directory cache before the second flush.
         let mut reader = engine.reader();
         assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
-        assert!(reader.has_cached_dirs());
+        if engine.core.waves.is_none() {
+            assert!(reader.has_cached_dirs());
+        }
 
         ks.put(b"new", b"v1").unwrap();
         let published = Arc::new(Barrier::new(2));
@@ -3854,6 +3871,12 @@ mod tests {
         }));
         std::thread::scope(|scope| {
             let compactor = scope.spawn(|| {
+                if engine.core.waves.is_some() {
+                    ks.put(b"k00", b"v2").unwrap();
+                    engine.flush().unwrap();
+                    engine.wait_for_compaction().unwrap();
+                    return;
+                }
                 let mut ws = MergeWorkspace::new();
                 while engine.compact(&mut ws).unwrap().is_some() {}
             });

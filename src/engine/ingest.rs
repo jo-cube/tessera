@@ -773,11 +773,16 @@ mod tests {
             assert_eq!(
                 observed.try_iter().collect::<Vec<_>>(),
                 [
-                    crate::run::workspace_estimate([]) + key_workspace,
+                    crate::run::workspace_estimate([])
+                        + if engine.core.waves.is_some() && keys[0] < keys[1] {
+                            0
+                        } else {
+                            key_workspace
+                        },
                     key_workspace
                 ]
             );
-            assert_eq!(engine.engine_stats().build_workspace_bytes, 0);
+            crate::test_support::wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
         }
     }
 

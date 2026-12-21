@@ -618,6 +618,12 @@ impl Pool {
         s.failure.clone().map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
+    pub(super) fn quiet_now(&self) {
+        self.state.lock().unwrap().quiet(None);
+        self.work.notify_all();
+    }
+
     /// Run a quiet catalog through its final paid fold without sleeping.
     #[cfg(test)]
     pub(super) fn tidy(&self, core: &Core) {
@@ -780,26 +786,36 @@ impl Pool {
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
-            let charge = if let Task::Piece(piece) = task {
+            let workspace = |piece: Piece| {
                 let bytes = match piece.kind {
                     Kind::Merge => 128 << 10,
                     _ => scratch_bytes(core),
                 };
-                Some(core.chunks.ledger().charge(Account::BuildWorkspace, bytes))
-            } else {
-                None
+                core.chunks.ledger().charge(Account::BuildWorkspace, bytes)
             };
+            let mut charge = None;
             #[cfg(feature = "diagnostics")]
             let start = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| match task {
                 Task::Piece(piece) => {
                     #[cfg(test)]
                     {
+                        if piece.kind == Kind::Flush && piece.index == 0 {
+                            let select = core.before_flush_select.lock().unwrap().clone();
+                            if let Some(select) = select {
+                                select();
+                            }
+                            let build = core.before_flush_build.lock().unwrap().take();
+                            if let Some(build) = build {
+                                build();
+                            }
+                        }
                         let hook = self.before.lock().unwrap().clone();
                         if let Some(hook) = hook {
                             hook(piece)?;
                         }
                     }
+                    charge = Some(workspace(piece));
                     if piece.kind == Kind::Flush {
                         scratch.release_gather();
                         self.flush(core, piece)
@@ -1048,6 +1064,13 @@ impl Pool {
             .map_err(data_error)?;
         #[cfg(any(test, feature = "diagnostics"))]
         let (input_bytes, output_bytes) = output.work(&core.chunks);
+        #[cfg(test)]
+        {
+            let hook = core.after_build.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut s = self.state.lock().unwrap();
         let size = output.size;
         let replaced = output.replaced;
@@ -1228,6 +1251,13 @@ impl Pool {
         drop(shared);
         if !released.is_empty() {
             core.evict_reader_caches();
+            #[cfg(test)]
+            {
+                let hook = core.after_flush_publish.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
         }
         drop(retired);
         drop(discarded);

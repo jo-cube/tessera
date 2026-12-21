@@ -6,7 +6,8 @@ use std::thread;
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
-        memory_limit: Some(64 << 20),
+        // Limited catalog writes run alone and do not form helper groups.
+        memory_limit: (!crate::engine::waves::enabled()).then_some(64 << 20),
         background_compaction: None,
         ..Options::default()
     })
@@ -266,11 +267,24 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
+        let snap = if engine.core.waves.is_some() {
+            // A catalog snapshot can finish before either writer commits.
+            let pinned = snap.join().unwrap();
+            for key in &keys {
+                assert_eq!(
+                    pinned.reader().get(&ks, key).unwrap(),
+                    Some([1, 15].as_slice())
+                );
+            }
+            None
+        } else {
+            Some(snap)
+        };
         resume.send(()).unwrap();
         resume.send(()).unwrap();
         a.join().unwrap();
         b.join().unwrap();
-        let after = snap.join().unwrap();
+        let after = snap.map_or_else(|| engine.snapshot(), |t| t.join().unwrap());
         for key in &keys {
             assert_eq!(
                 before.reader().get(&ks, key).unwrap(),
@@ -396,7 +410,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
 }
 
 #[test]
-fn wide_late_helper_joins_leaders_own_group_while_snapshot_waits() {
+fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
     let (engine, ks, keys) = setup();
     let (init, first, late_batch) = (
         batch(&ks, &keys, 1),
@@ -442,12 +456,25 @@ fn wide_late_helper_joins_leaders_own_group_while_snapshot_waits() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
+        let snap = if engine.core.waves.is_some() {
+            // A catalog snapshot can finish before either writer commits.
+            let pinned = snap.join().unwrap();
+            for key in &keys {
+                assert_eq!(
+                    pinned.reader().get(&ks, key).unwrap(),
+                    Some([1, 15].as_slice())
+                );
+            }
+            None
+        } else {
+            Some(snap)
+        };
         lgo_tx.send(()).unwrap();
         hgo_tx.send(()).unwrap();
         let leader_seq = leader.join().unwrap();
         let late_seq = late.join().unwrap();
         assert_eq!(late_seq, leader_seq + 64);
-        let after = snap.join().unwrap();
+        let after = snap.map_or_else(|| engine.snapshot(), |t| t.join().unwrap());
         let seen: Vec<_> = keys
             .iter()
             .map(|k| after.reader().get(&ks, k).unwrap().map(<[u8]>::to_vec))

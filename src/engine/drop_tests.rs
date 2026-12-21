@@ -82,6 +82,15 @@ impl Drop for ReleaseOnDrop {
 }
 
 fn retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
+    if let Some(pool) = &engine.core.waves {
+        return pool
+            .picture(id)
+            .unwrap()
+            .packed_runs()
+            .iter()
+            .map(|run| run.retirement())
+            .collect();
+    }
     let shared = engine.core.read_shared();
     let runs = &shared.keyspaces[&id].runs;
     physical_runs(runs)
@@ -148,6 +157,11 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
     let mut cached = engine.reader();
     assert_eq!(cached.get(&doomed, b"a").unwrap(), Some(&b"3"[..]));
     drop(slot);
+    if engine.core.waves.is_some() {
+        // Sealing the overlapping wave starts the gather.
+        let pool = engine.core.waves.as_ref().unwrap();
+        pool.quiet_now();
+    }
     paused.wait();
     assert!(engine.drop_keyspace("doomed").unwrap());
     assert!(
@@ -203,7 +217,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     let shared = engine.core.read_shared();
     let kept_space = &shared.keyspaces[&kept.id()];
     assert_eq!(
-        kept_space.runs.len(),
+        engine.core.storage(kept.id(), kept_space).0,
         1,
         "the flush published the live keyspace"
     );

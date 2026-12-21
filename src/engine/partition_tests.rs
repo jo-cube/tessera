@@ -638,7 +638,14 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
         );
         // Rewrite the runs by flushing and compacting into the bottom level:
         // rewritten runs carry `rule_b` and skip absent `rule_b` prefixes.
-        engine.flush().unwrap();
+        if let Some(pool) = &engine.core.waves {
+            // An append alone would just extend the ordered stripe.
+            ks.put(b"item/00000020:a/0000", b"updated").unwrap();
+            engine.flush().unwrap();
+            pool.tidy(&engine.core);
+        } else {
+            engine.flush().unwrap();
+        }
         let mut ws = MergeWorkspace::new();
         while engine.compact(&mut ws).unwrap().is_some() {}
         assert_eq!(
@@ -673,7 +680,14 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
             .keyspace_with("items", KeyspaceOptions::default().prefix_filter(multi))
             .unwrap();
         ks.put(b"zzzz/loc/0", b"later").unwrap();
-        engine.flush().unwrap();
+        if let Some(pool) = &engine.core.waves {
+            // An append alone would just extend the ordered stripe.
+            ks.put(b"item/00000020:a/0000", b"updated").unwrap();
+            engine.flush().unwrap();
+            pool.tidy(&engine.core);
+        } else {
+            engine.flush().unwrap();
+        }
         let mut ws = MergeWorkspace::new();
         while engine.compact(&mut ws).unwrap().is_some() {}
         assert_eq!(scan_counts(&engine, &ks, b"absent/"), [(0, 0); 2]);
@@ -926,6 +940,22 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
         });
         let g1_t = scope.spawn(move || g1_tx.send(ks_ref.get(k1).unwrap()).unwrap());
         let g2_t = scope.spawn(move || g2_tx.send(ks_ref.get(k2).unwrap()).unwrap());
+
+        if engine.core.waves.is_some() {
+            // A pinned cut can read both old values before commit.
+            let old = (Some(b"100".to_vec()), Some(b"100".to_vec()));
+            let snap = snap_rx.recv_timeout(HANG_GUARD);
+            let multi = mg_rx.recv_timeout(HANG_GUARD);
+            let one = g1_rx.recv_timeout(HANG_GUARD);
+            let two = g2_rx.recv_timeout(HANG_GUARD);
+            release.wait();
+            writer.join().unwrap();
+            assert_eq!(snap.unwrap(), old);
+            assert_eq!(multi.unwrap(), old);
+            assert_eq!(one.unwrap(), old.0);
+            assert_eq!(two.unwrap(), old.1);
+            return;
+        }
 
         // Wait until readers are actually queued behind the locked partitions.
         crate::test_support::wait_until(|| {

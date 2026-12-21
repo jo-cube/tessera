@@ -1276,7 +1276,9 @@ mod tests {
         })
         .unwrap();
         let ks = engine.ks();
-        let writers = 6usize;
+        // Two frozen cohorts fit in the catalog queue, one in this
+        // leveled fixture. Force one more rotation than either can take.
+        let writers = if engine.core.waves.is_some() { 8 } else { 6 };
         let rounds = 4u8;
         let ops_per_batch = 4usize;
 
@@ -1815,9 +1817,13 @@ mod tests {
     /// admitted one by one.
     #[test]
     fn a_panic_writing_a_queued_request_fails_it_and_the_rest_of_its_group() {
+        // A limited catalog admits requests individually, outside the group.
         for at_capacity in [false, true] {
+            if at_capacity && waves::enabled() {
+                continue;
+            }
             let engine = Engine::in_memory(Options {
-                memory_limit: Some(64 << 20),
+                memory_limit: (!waves::enabled()).then_some(64 << 20),
                 ..manual()
             })
             .unwrap();
