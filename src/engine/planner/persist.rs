@@ -30,6 +30,30 @@ impl Planner {
         self.last_id
     }
 
+    /// A cohort can cross spaces and several cohorts can share a merged
+    /// key stream. Neither the largest part nor their sum gives the number
+    /// of cohorts accepted since the wave started.
+    pub(in crate::engine) fn wave_progress(&self) -> (usize, u64) {
+        if self.wave.is_empty() {
+            (0, 0)
+        } else {
+            (self.wave_tables, self.wave_size)
+        }
+    }
+
+    pub(in crate::engine) fn restore_progress(&mut self, tables: usize, bytes: u64) -> Option<()> {
+        if self.wave.is_empty() != (tables == 0)
+            || tables < self.wave_tables
+            || tables > u32::MAX as usize
+            || bytes > i64::MAX as u64 / 4
+        {
+            return None;
+        }
+        self.wave_tables = tables;
+        self.wave_size = bytes;
+        Some(())
+    }
+
     pub(in crate::engine) fn start_at(&mut self, id: Id) -> Option<()> {
         if id > i64::MAX as u64 {
             return None;
@@ -75,7 +99,8 @@ impl Planner {
         let job = &self.jobs[&id];
         out.word(job.output);
         out.word(job.replaced);
-        out.word(job.rate);
+        let tidy = job.kind == Kind::Fold && !self.spaces[&job.space].writers_pay_for(id);
+        out.word(if tidy { 0 } else { job.rate });
     }
 
     /// Logical rows, excluding outputs whose jobs still own the inputs.
@@ -154,7 +179,6 @@ impl Planner {
                 if part.tables > 0 {
                     self.wave.insert(id);
                     self.wave_tables = self.wave_tables.max(part.tables);
-                    self.wave_size = self.wave_size.checked_add(part.size)?;
                     self.open_records = self.open_records.checked_add(part.records)?;
                     self.open_cost = self.open_cost.checked_add(part.cost)?;
                 }
@@ -198,17 +222,23 @@ impl Planner {
                 if s.fold.is_some() || !stripes.iter().map(|t| t.id).eq(r.inputs.iter().copied()) {
                     return None;
                 }
-                let reason = if r.rate == RECLAIM_RATE {
-                    Reason::Space
-                } else {
-                    Reason::Stripes
+                let reason = match r.rate {
+                    0 => Reason::Tidy,
+                    1 => Reason::Stripes,
+                    RECLAIM_RATE => Reason::Space,
+                    _ => return None,
                 };
                 s.fold = Some(Fold {
                     job: id,
                     stripes: range,
                     reason,
                 });
-                self.folds.queue.push_back(id);
+                let lane = if reason == Reason::Tidy {
+                    &mut self.tidy
+                } else {
+                    &mut self.folds
+                };
+                lane.queue.push_back(id);
                 stripes.iter().map(|t| t.size).sum()
             }
             Kind::Gather => {
@@ -245,7 +275,7 @@ impl Planner {
         };
         let of = u32::try_from(done.len()).ok()?;
         let returned: Vec<u32> = (0..of).rev().filter(|i| !done[*i as usize]).collect();
-        if returned.is_empty() || r.output > size || ![1, RECLAIM_RATE].contains(&r.rate) {
+        if returned.is_empty() || r.output > size || (r.kind != Kind::Fold && r.rate != 1) {
             return None;
         }
         let pieces = Pieces {
@@ -261,7 +291,7 @@ impl Planner {
             inputs: r.inputs,
             size,
             bottom: r.bottom,
-            rate: r.rate,
+            rate: r.rate.max(1),
             pieces,
             output: r.output,
             replaced: r.replaced,

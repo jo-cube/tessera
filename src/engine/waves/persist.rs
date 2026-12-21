@@ -12,6 +12,7 @@ struct Pinned {
 pub(in crate::engine) struct Snapshot {
     through: u64,
     watermark: Id,
+    progress: (usize, u64),
     spaces: BTreeMap<u32, Pinned>,
 }
 
@@ -38,6 +39,7 @@ impl Pool {
         Snapshot {
             through: self.published.load(Ordering::Acquire),
             watermark: state.planner.watermark(),
+            progress: state.planner.wave_progress(),
             spaces,
         }
     }
@@ -61,6 +63,8 @@ impl Pool {
         }
         self.published.store(through, Ordering::Release);
         state.planner.start_at(input.word()?)?;
+        let tables = input.number()?;
+        let bytes = input.word()?;
         for (id, runs) in stripes {
             match input.word()? {
                 0 if runs.is_empty() => continue,
@@ -98,6 +102,7 @@ impl Pool {
             );
             state.writing(core, id, live, now, Writers::Light);
         }
+        state.planner.restore_progress(tables, bytes)?;
         if !input.0.is_empty() {
             return None;
         }
@@ -132,6 +137,8 @@ impl Snapshot {
         let mut out = Encoder::default();
         out.word(self.through);
         out.word(self.watermark);
+        out.count(self.progress.0);
+        out.word(self.progress.1);
         for (id, runs, objects) in spaces {
             let Some(pin) = self.spaces.get(&id) else {
                 out.word(0);
