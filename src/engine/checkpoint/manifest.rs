@@ -60,6 +60,15 @@ pub(super) struct RunEntry {
     pub(super) bounds: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+/// A waiting key stream (positive record count) or value backing (zero).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WaitingEntry {
+    pub id: u128,
+    pub len: u64,
+    pub records: u64,
+    pub sum: u32,
+}
+
 /// A checkpoint's manifest, version 5. Little-endian throughout:
 ///
 /// | Offset | Field |
@@ -88,6 +97,7 @@ pub(super) struct Manifest {
     pub(super) keyspaces: Vec<KeyspaceEntry>,
     pub(super) metadata: Option<Vec<u8>>,
     pub(super) catalog: Vec<u8>,
+    pub(super) waiting: Vec<WaitingEntry>,
     pub(super) runs: Vec<RunEntry>,
     pub(super) tables: Vec<TableEntry>,
 }
@@ -127,7 +137,8 @@ impl Lengths {
     /// beyond what the formats allow, checked before anything is allocated.
     pub(super) fn file_len(&self) -> Result<u64, Damage> {
         let max_bounds = self.runs * 2 * crate::block::MAX_KEY_LEN as u64;
-        let max_table = self.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
+        let max_table = self.catalog
+            + self.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
             + (self.runs + self.keyspaces) * 16;
         if self.keyspaces > MAX_KEYSPACES as u64
             || self.table > max_table
@@ -187,13 +198,18 @@ impl Manifest {
             })
             .sum();
         let metadata = self.metadata.as_deref().unwrap_or_default();
+        let catalog_bytes = if self.catalog.is_empty() {
+            0
+        } else {
+            8 + self.waiting.len() * 36 + self.catalog.len()
+        };
         let mut bytes = Vec::with_capacity(
             MANIFEST_HEADER_LEN
                 + table_len
                 + self.runs.len() * MANIFEST_ENTRY_LEN
                 + self.tables.len() * TABLE_ENTRY_LEN
                 + bounds_len
-                + self.catalog.len()
+                + catalog_bytes
                 + metadata.len()
                 + 4,
         );
@@ -225,7 +241,7 @@ impl Manifest {
         bytes.extend_from_slice(&(bounds_len as u64).to_le_bytes());
         bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&table_count.to_le_bytes());
-        let catalog_len = u32::try_from(self.catalog.len())
+        let catalog_len = u32::try_from(catalog_bytes)
             .map_err(|_| io::Error::other("catalog exceeds u32::MAX bytes"))?;
         bytes.extend_from_slice(&catalog_len.to_le_bytes());
         for keyspace in &self.keyspaces {
@@ -274,7 +290,16 @@ impl Manifest {
             bytes.extend_from_slice(min);
             bytes.extend_from_slice(max);
         }
-        bytes.extend_from_slice(&self.catalog);
+        if !self.catalog.is_empty() {
+            bytes.extend_from_slice(&(self.waiting.len() as u64).to_le_bytes());
+            for entry in &self.waiting {
+                bytes.extend_from_slice(&entry.id.to_le_bytes());
+                bytes.extend_from_slice(&entry.len.to_le_bytes());
+                bytes.extend_from_slice(&entry.records.to_le_bytes());
+                bytes.extend_from_slice(&entry.sum.to_le_bytes());
+            }
+            bytes.extend_from_slice(&self.catalog);
+        }
         bytes.extend_from_slice(metadata);
         let sum = crc(&[&bytes]);
         bytes.extend_from_slice(&sum.to_le_bytes());
@@ -318,7 +343,7 @@ impl Manifest {
             &bytes[MANIFEST_HEADER_LEN..MANIFEST_HEADER_LEN + lengths.table as usize],
             lengths.keyspaces as usize,
             next_keyspace,
-            count,
+            count.saturating_add(lengths.catalog as usize / 16),
         )?;
         let entries_at = MANIFEST_HEADER_LEN + lengths.table as usize;
         let mut runs: Vec<RunEntry> = Vec::with_capacity(count);
@@ -440,6 +465,40 @@ impl Manifest {
         if bounds_at != bounds_end {
             return Err(Damage::Order);
         }
+        let mut waiting = Vec::new();
+        let mut catalog = &bytes[bounds_end..body - lengths.metadata as usize];
+        if !catalog.is_empty() {
+            let mut seen = HashSet::new();
+            let mut input = crate::persist::Decoder(catalog);
+            let count = input.count().ok_or(Damage::Order)?;
+            for _ in 0..count {
+                let id = input.id().ok_or(Damage::Order)?;
+                let len = input.word().ok_or(Damage::Order)?;
+                let records = input.word().ok_or(Damage::Order)?;
+                let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::Order)?);
+                input.0 = &input.0[4..];
+                if id as u64 == 0
+                    || id as u64 >= next_run_id
+                    || !seen.insert(id)
+                    || ids.contains_key(&id)
+                    || len < 8
+                    || len > u32::MAX as u64 * 4
+                    || records > len / 7
+                {
+                    return Err(Damage::Order);
+                }
+                waiting.push(WaitingEntry {
+                    id,
+                    len,
+                    records,
+                    sum,
+                });
+            }
+            catalog = input.0;
+            if catalog.len() < 8 {
+                return Err(Damage::Order);
+            }
+        }
         Ok(Self {
             generation: u64_at(16),
             last_seq: u64_at(24),
@@ -448,7 +507,8 @@ impl Manifest {
             previous: u64_at(48),
             next_keyspace,
             keyspaces,
-            catalog: bytes[bounds_end..body - lengths.metadata as usize].to_vec(),
+            catalog: catalog.to_vec(),
+            waiting,
             metadata: has_metadata.then(|| bytes[body - lengths.metadata as usize..body].to_vec()),
             runs,
             tables,

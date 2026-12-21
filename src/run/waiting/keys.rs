@@ -5,7 +5,7 @@ use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, common_prefix_len};
 use crate::run::filter::{KeyHashes, PrefixHashes};
 
-const INTERVAL: usize = 64;
+pub(super) const INTERVAL: usize = 64;
 const TOMBSTONE: u16 = u16::MAX - 1;
 const WIDE: u16 = u16::MAX;
 const INLINE_WORD: u16 = TOMBSTONE - 1;
@@ -162,11 +162,11 @@ impl std::ops::Deref for InlineKey {
 }
 
 pub(super) struct Restart {
-    start: u32,
-    head: std::ops::Range<u32>,
-    crc: u32,
+    pub(super) start: u32,
+    pub(super) head: std::ops::Range<u32>,
+    pub(super) crc: u32,
     /// Raw bytes of the records before this group.
-    before: u64,
+    pub(super) before: u64,
 }
 impl Keys {
     pub(super) fn head(&self, r: &Restart) -> &[u8] {
@@ -306,6 +306,7 @@ impl Encoder {
                 .map_or(0, |f| size_of_val(f) + f.filter().bytes())
             + filter.as_ref().map_or(0, |f| f.bytes());
         Arc::new(Keys {
+            disk: Default::default(),
             n: self.n,
             weight: self.weight,
             #[cfg(test)]

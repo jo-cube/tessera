@@ -186,6 +186,7 @@ impl Engine {
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for invalid options, before `dir` is touched;
+    /// [`ErrorKind::MemoryLimit`] if the catalog and recovery buffers exceed the limit;
     /// [`ErrorKind::Locked`] if another engine or process holds the lock;
     /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks;
     /// [`ErrorKind::Io`] if the directory or a file cannot be read or a
@@ -208,7 +209,12 @@ impl Engine {
             }
         };
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
-            Some((core, metadata)) => (core, metadata),
+            Some((core, metadata)) => {
+                if core.waves.is_some() != waves::enabled() {
+                    return Err(OpenError::Layout.into());
+                }
+                (core, metadata)
+            }
             None => {
                 let mut core = Core::new(&options);
                 if waves::enabled() {

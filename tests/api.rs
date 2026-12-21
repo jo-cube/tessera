@@ -591,6 +591,7 @@ fn stats_cover_each_live_keyspace() {
         .unwrap()
         .is_some()
     {}
+    engine.wait_for_compaction().unwrap();
     let live_a = 2 + 7;
     assert_eq!(a.stats().unwrap().logical_bytes, live_a);
     assert_eq!(engine.stats().logical_bytes, live_a);

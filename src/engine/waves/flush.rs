@@ -168,6 +168,7 @@ pub(super) struct Plan {
 }
 
 struct Target {
+    raised: Option<Vec<u8>>,
     above: bool,
     drop_tombstones: bool,
     bottom: bool,
@@ -246,14 +247,20 @@ impl Bounds {
             };
             let empty = space.high.is_none();
             let above = space.high.as_ref().map_or(ascending, |high| first > *high);
-            if space.high.as_ref().is_none_or(|high| last > *high) {
-                space.high = Some(last);
-            }
+            let raised = space
+                .high
+                .as_ref()
+                .is_none_or(|high| last > *high)
+                .then(|| {
+                    space.high = Some(last.clone());
+                    last
+                });
             let dictionary = space.context.capture();
             let bottom = above && state.planner.is_bottom_extension(id);
             spaces.insert(
                 id,
                 Target {
+                    raised,
                     above,
                     drop_tombstones: empty || above,
                     prefix: space.prefix_rule(),
@@ -302,6 +309,16 @@ impl<'a> Iterator for SpaceRows<'a, '_> {
 }
 
 impl Plan {
+    pub(super) fn publish_bounds(&self, state: &mut State) {
+        for (id, target) in &self.spaces {
+            if let Some(last) = &target.raised
+                && let Some(space) = state.spaces.get_mut(id)
+            {
+                space.published_high = Some(last.clone());
+            }
+        }
+    }
+
     pub(super) fn build(
         &self,
         core: &Core,

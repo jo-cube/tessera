@@ -20,25 +20,27 @@ const SCAN_PAGES: usize = (2 << 20) / TARGET;
 const GATHER_PAGES: usize = (40 << 20) / TARGET;
 const EMPTY_SLOT: u16 = u16::MAX;
 
-struct Backing {
-    data: Chunk,
-    pooled: bool,
-    charge: Charge,
+pub(crate) struct Backing {
+    pub(super) disk: persist::Disk,
+    pub(super) data: Chunk,
+    pub(super) pooled: bool,
+    pub(super) charge: Charge,
 }
-struct Pages {
-    ends: Box<[u32]>,
-    dictionary: Option<Arc<SharedDictionary>>,
-    charge: Charge,
+pub(super) struct Pages {
+    pub(super) disk: std::sync::OnceLock<u128>,
+    pub(super) ends: Box<[u32]>,
+    pub(super) dictionary: Option<Arc<SharedDictionary>>,
+    pub(super) charge: Charge,
 }
 /// Pages as their flush wrote them, or the part of them that one key run
 /// refers to. Page numbers stay those of the flush.
 #[derive(Clone)]
 pub(super) struct Source {
-    pages: Arc<Pages>,
-    backing: Arc<Backing>,
-    start: usize,
+    pub(super) pages: Arc<Pages>,
+    pub(super) backing: Arc<Backing>,
+    pub(super) start: usize,
     /// Bytes of the pages before the first one that is kept.
-    skipped: usize,
+    pub(super) skipped: usize,
 }
 impl Source {
     #[cfg(test)]
@@ -174,6 +176,7 @@ pub(super) fn pool_pages(pool: &ChunkPool, sources: &mut [Source], used: &[Range
             Chunk::exact_parts(&parts)
         };
         let backing = Arc::new(Backing {
+            disk: Default::default(),
             data,
             pooled: true,
             charge: pool
@@ -256,6 +259,7 @@ impl<'d> Flush<'d> {
         let ledger = pool.ledger();
         Source {
             pages: Arc::new(Pages {
+                disk: Default::default(),
                 charge: ledger.charge(Account::Runs, size_of::<Pages>() + ends.len() * 4),
                 ends: ends.into(),
                 dictionary: self.encoder.dictionary.cloned(),
@@ -263,6 +267,7 @@ impl<'d> Flush<'d> {
             start: 0,
             skipped: 0,
             backing: Arc::new(Backing {
+                disk: Default::default(),
                 charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
                 data: Chunk::exact(data),
                 pooled: false,

@@ -976,6 +976,24 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     engine.wait_for_compaction().unwrap();
     let pool = engine.core.waves.as_ref().unwrap();
     assert!(pool.state.lock().unwrap().parked);
+    let scratch = crate::test_support::Scratch::new("parked-wave");
+    let (core, _) = checkpoint_round_trip(&engine, &options, &scratch.0);
+    assert_eq!(
+        core.waves
+            .as_ref()
+            .unwrap()
+            .picture(ks.id())
+            .unwrap()
+            .waiting_rows(),
+        1
+    );
+    assert!(pool.state.lock().unwrap().parked);
+    let recovered = Engine::start(core, &options, None, None).unwrap();
+    assert_eq!(
+        recovered.ks().get(&0u32.to_be_bytes()).unwrap(),
+        Some(vec![1; 256])
+    );
+    recovered.wait_for_compaction().unwrap();
     assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![1; 256]));
     drop(pin);
     engine.wait_for_compaction().unwrap();
@@ -1077,4 +1095,82 @@ fn deletes_reopen_a_full_store_while_readers_and_writers_share_it() {
     assert!(e.stats().memory_used <= limit);
     let peak = e.core.chunks.ledger().peak_used.load(Ordering::SeqCst);
     assert!(peak <= limit + limit / 20, "charged {peak} bytes");
+}
+
+/// Inspect recovery before a worker can replace even one interval.
+fn checkpoint_round_trip(e: &Engine, options: &Options, dir: &std::path::Path) -> (Core, u64) {
+    let blocks = || e.core.chunks.counters().blocks_compressed;
+    let before = blocks();
+    let report = e.checkpoint_to(dir).unwrap();
+    assert_eq!(blocks(), before);
+    let (core, _) = checkpoint::recover(dir, options).unwrap().unwrap();
+    assert_eq!(core.chunks.counters().blocks_compressed, 0);
+    let saved = core
+        .checkpoint_into(dir, checkpoint::Metadata::New(b"same"))
+        .unwrap();
+    assert_eq!(saved.runs_written, 0);
+    assert_eq!(saved.runs_reused, report.runs_written);
+    assert!(saved.bytes_reused > 0);
+    (core, report.last_seq)
+}
+
+#[test]
+fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
+    for kind in [Kind::Gather, Kind::Fold] {
+        let e = engine(1);
+        let ks = e.ks();
+        let mut model = Map::new();
+        if kind == Kind::Gather {
+            for n in 0..14u8 {
+                for i in 0..4u8 {
+                    let k = vec![0, i, n];
+                    let v = vec![n; 1500];
+                    ks.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+                e.flush().unwrap();
+            }
+        } else {
+            for v in [1, 2] {
+                let mut batch = WriteBatch::new();
+                for i in 0..128u8 {
+                    batch.put(&ks, &[i], &[v; 1500]);
+                    model.insert(vec![i], vec![v; 1500]);
+                }
+                e.ingest_sorted(&batch).unwrap();
+            }
+        }
+        let pool = e.core.waves.as_ref().unwrap();
+        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            if piece.kind == kind && piece.index == 1 {
+                Err(CompactionError::Stale)
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(
+            e.wait_for_compaction().is_err(),
+            "{kind:?} needs a second interval"
+        );
+        let snap = e.snapshot();
+        let scratch = crate::test_support::Scratch::new("unfinished-wave");
+        let options = Options {
+            background_threads: 2,
+            memtable_size: 8 << 10,
+            ..Options::default()
+        };
+        let (core, seq) = checkpoint_round_trip(&e, &options, &scratch.0);
+        let resumed = core.waves.as_ref().unwrap();
+        *resumed.before.lock().unwrap() = Some(Arc::new(move |p| {
+            assert!(p.kind != kind || p.index > 0, "repeated completed interval");
+            Ok(())
+        }));
+        let recovered = Engine::start(core, &options, None, None).unwrap();
+        let space = recovered.ks();
+        check(&mut recovered.reader(), &space, &model);
+        recovered.wait_for_compaction().unwrap();
+        check(&mut recovered.reader(), &space, &model);
+        assert_eq!(space.put_seq(b"new", b"after"), Ok(seq + 1));
+        check(&mut snap.reader(), &ks, &model);
+    }
 }

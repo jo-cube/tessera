@@ -289,18 +289,23 @@ impl Model {
             Err(UpdateError::MemoryLimit { used, limit }) => {
                 assert_eq!(after, before, "step {step}: a refusal took a sequence");
                 assert_eq!(limit, self.bound.limit);
+                let input = changes
+                    .iter()
+                    .map(|(_, key, value)| {
+                        key.len() + value.as_ref().map_or(0, |v| v.len()) + ENTRY_OVERHEAD + 5
+                    })
+                    .sum::<usize>();
+                // Sorted bulk writes must also admit a builder before
+                // they can publish any of their output.
+                let reserve = if input >= self.engine.core.bulk_ingest_min {
+                    crate::run::workspace_estimate([]) + input
+                } else {
+                    input
+                };
                 assert!(
                     used >= self.bound.writer_ceiling
                         || self.engine.core.waves.is_some()
-                            && used.saturating_add(
-                                changes
-                                    .iter()
-                                    .map(|(_, key, value)| key.len()
-                                        + value.as_ref().map_or(0, |v| v.len())
-                                        + ENTRY_OVERHEAD
-                                        + 5)
-                                    .sum::<usize>()
-                            ) >= self.bound.writer_ceiling,
+                            && used.saturating_add(reserve) >= self.bound.writer_ceiling,
                     "step {step}: refused at {used}, below the writer ceiling {}",
                     self.bound.writer_ceiling
                 );
@@ -308,7 +313,12 @@ impl Model {
                     self.reached.refused_deletes += 1;
                 } else {
                     self.reached.refused_puts += 1;
-                    self.filling = false;
+                    // A refused builder can leave room for ordinary puts.
+                    if self.engine.core.waves.is_none()
+                        || self.ledger().used() >= self.bound.writer_ceiling
+                    {
+                        self.filling = false;
+                    }
                 }
             }
             Err(error) => panic!("step {step}: {error:?}"),
@@ -426,10 +436,8 @@ impl Model {
             70..74 => Step::Release,
             74..86 => Step::Read,
             86..90 => Step::Scan,
-            // In memory, settle in place of a checkpoint. Keep keyspace
-            // lifetimes the same so the model reaches the writer ceiling.
-            90..92 if self.engine.core.waves.is_none() => Step::Checkpoint,
-            90..99 => Step::Settle,
+            90..92 => Step::Checkpoint,
+            92..99 => Step::Settle,
             _ => Step::Drop,
         };
         let name = NAMES[self.generator.rng.below(NAMES.len())];
@@ -575,11 +583,7 @@ impl Model {
 /// the background share. Returns what it reached, for [`assert_reached`].
 fn memory_model(seed: u64, steps: usize, options: Options, level0_stop: Option<usize>) -> Reached {
     let scratch = Scratch::new(&format!("memory-model-{seed}"));
-    let engine = if super::waves::enabled() {
-        Engine::in_memory(options).unwrap()
-    } else {
-        Engine::open(&scratch.0, options).unwrap()
-    };
+    let engine = Engine::open(&scratch.0, options).unwrap();
     if let Some(stop) = level0_stop {
         engine.core.gates.level0_stop.store(stop, Ordering::Release);
     }
@@ -659,10 +663,8 @@ fn memory_model(seed: u64, steps: usize, options: Options, level0_stop: Option<u
 fn assert_reached(models: &[Reached]) {
     assert!(models.iter().any(|m| m.refused_puts > 0), "{models:?}");
     assert!(models.iter().any(|m| m.reserve_deletes > 0), "{models:?}");
-    if !super::waves::enabled() {
-        assert!(models.iter().any(|m| m.ingested > 0), "{models:?}");
-        assert!(models.iter().any(|m| m.checkpoints > 0), "{models:?}");
-    }
+    assert!(models.iter().any(|m| m.ingested > 0), "{models:?}");
+    assert!(models.iter().any(|m| m.checkpoints > 0), "{models:?}");
 }
 
 #[test]

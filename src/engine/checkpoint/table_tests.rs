@@ -12,7 +12,18 @@ fn live_shape(engine: &Engine) -> (Vec<(u32, Vec<u128>)>, usize, usize) {
         .read_shared()
         .keyspaces
         .iter()
-        .map(|(&id, space)| (id, space.runs.iter().map(|run| run.id).collect()))
+        .map(|(&id, space)| {
+            let ids = if let Some(pool) = &engine.core.waves {
+                pool.picture(id)
+                    .into_iter()
+                    .flat_map(|p| p.packed_runs())
+                    .map(|r| r.checkpoint(new_run_id).0)
+                    .collect()
+            } else {
+                space.runs.iter().map(|run| run.id).collect()
+            };
+            (id, ids)
+        })
         .collect();
     let stats = engine.engine_stats();
     (runs, stats.frozen_tables, stats.memtable_bytes)
@@ -57,7 +68,11 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     a.delete(&2u32.to_be_bytes()).unwrap();
     b.put(b"x", b"frozen").unwrap();
     doomed.put(b"d", b"frozen").unwrap();
-    drop(engine.core.begin_flush().unwrap());
+    if engine.core.waves.is_some() {
+        engine.core.rotate_all(None, 0, true);
+    } else {
+        drop(engine.core.begin_flush().unwrap());
+    }
     a.put(&3u32.to_be_bytes(), b"active").unwrap();
     a.delete(&1u32.to_be_bytes()).unwrap();
     b.delete(b"x").unwrap();

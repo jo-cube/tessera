@@ -195,16 +195,33 @@ pub(super) fn recover_tables(
     dir: &Path,
     manifest: &Manifest,
     directories: &[super::super::directory::RunDirectory],
-    (partitions, partition_key): (usize, crate::PartitionKey),
+    options: &Options,
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>, OpenError> {
+    let (partitions, partition_key) = (options.partition_count(), options.partition_key);
     let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
     let mut cohorts = Vec::new();
     let mut lookup = crate::run::LogicalWorkspace::default();
     // The highest sequence number loaded so far.
-    let mut last = 0;
+    // Wave files discard individual sequences. Every table record
+    // must still be newer than the last published cohort.
+    let mut last = manifest
+        .catalog
+        .first_chunk::<8>()
+        .map_or(0, |b| u64::from_le_bytes(*b));
     // A manifest lists each cohort's files together.
     for entries in manifest.tables.chunk_by(|a, b| a.cohort == b.cohort) {
+        if !manifest.catalog.is_empty() && options.memory_limit.is_some() {
+            // File buffers coexist with partition vectors, sorting scratch
+            // and the new frozen tables. Check before reading any of them.
+            let per_record = 3 * size_of::<Record<'_>>() + crate::memtable::ENTRY_OVERHEAD;
+            let peak = entries.iter().fold(0usize, |total, t| {
+                total
+                    .saturating_add((t.len as usize).saturating_mul(2))
+                    .saturating_add((t.records as usize).saturating_mul(per_record))
+            });
+            room(pool, options, peak)?;
+        }
         let files = (entries.iter())
             .map(|entry| read_bounded(&path(entry), entry.len))
             .collect::<Result<Vec<_>, _>>()?;

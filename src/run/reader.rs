@@ -1082,47 +1082,7 @@ impl Run<Vec<u8>> {
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
     ) -> Result<(Self, u64), CorruptRun> {
-        let decode = |bytes: &[u8]| {
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            KeyFilter::decode(bytes)
-                .map(Some)
-                .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
-        };
-        let filter = decode(filters.keys)?;
-        let (prefix_filter, rule) = if filters.prefix.is_empty() {
-            if filters.tag != 0 {
-                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-            }
-            (None, None)
-        } else {
-            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
-                .filter(|&rule| rule != crate::PrefixFilter::None)
-            else {
-                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-            };
-            let pf = match rule {
-                crate::PrefixFilter::SegmentsUpTo { count, .. } => {
-                    let Some((head, body)) = filters.prefix.split_first_chunk::<8>() else {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    };
-                    let levels = u64::from_le_bytes(*head);
-                    if levels == 0 || (levels & !allowed_levels_mask(count)) != 0 {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    }
-                    let Some(decoded) = decode(body)? else {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    };
-                    RunPrefixFilter::with_levels(decoded, filters.tag, levels)
-                }
-                _ => {
-                    let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
-                    RunPrefixFilter::new(decoded, filters.tag)
-                }
-            };
-            (Some(pf), Some(rule))
-        };
+        let (filter, prefix_filter, rule) = filters.decode(data.len())?;
         let checked = prefix_filter
             .as_ref()
             .zip(rule)
@@ -1177,6 +1137,59 @@ pub(crate) struct PersistedFilters<'a> {
     /// [`PrefixFilter::tag`](crate::PrefixFilter) of the rule that built the
     /// prefix filter (0 when `prefix` is empty).
     pub(crate) tag: u64,
+}
+type DecodedFilters = (
+    Option<KeyFilter>,
+    Option<RunPrefixFilter>,
+    Option<crate::PrefixFilter>,
+);
+impl PersistedFilters<'_> {
+    pub(super) fn decode(self, offset: usize) -> Result<DecodedFilters, CorruptRun> {
+        let filters = self;
+        let decode = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            KeyFilter::decode(bytes)
+                .map(Some)
+                .ok_or(corrupt(offset, RunCorruption::InvalidFilter))
+        };
+        let filter = decode(filters.keys)?;
+        let (prefix_filter, rule) = if filters.prefix.is_empty() {
+            if filters.tag != 0 {
+                return Err(corrupt(offset, RunCorruption::InvalidFilter));
+            }
+            (None, None)
+        } else {
+            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
+                .filter(|&rule| rule != crate::PrefixFilter::None)
+            else {
+                return Err(corrupt(offset, RunCorruption::InvalidFilter));
+            };
+            let pf = match rule {
+                crate::PrefixFilter::SegmentsUpTo { count, .. } => {
+                    let Some((head, body)) = filters.prefix.split_first_chunk::<8>() else {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    };
+                    let levels = u64::from_le_bytes(*head);
+                    if levels == 0 || (levels & !allowed_levels_mask(count)) != 0 {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    }
+                    let Some(decoded) = decode(body)? else {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    };
+                    RunPrefixFilter::with_levels(decoded, filters.tag, levels)
+                }
+                _ => {
+                    let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
+                    RunPrefixFilter::new(decoded, filters.tag)
+                }
+            };
+            (Some(pf), Some(rule))
+        };
+
+        Ok((filter, prefix_filter, rule))
+    }
 }
 
 /// A run's smallest and largest user keys, bytewise.

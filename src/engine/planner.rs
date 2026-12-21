@@ -61,8 +61,10 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
+mod persist;
 #[cfg(test)]
 mod simulation;
+pub(super) use persist::Resume;
 #[cfg(test)]
 mod tests;
 

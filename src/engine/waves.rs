@@ -136,7 +136,7 @@ pub(super) struct Pool {
     relief: Mutex<()>,
     large: Mutex<()>,
     #[cfg(test)]
-    before: Mutex<Option<Hook>>,
+    pub(super) before: Mutex<Option<Hook>>,
     state: Mutex<State>,
     /// Every catalog's current picture, for readers: they never wait for the
     /// scheduler, which plans and publishes under the lock of `state`. This
@@ -203,6 +203,9 @@ pub(super) struct Space {
     prefix: Arc<AtomicU64>,
     live: Arc<AtomicBool>,
     high: Option<Vec<u8>>,
+    // Planning can run ahead of publication. Only this bound belongs
+    // to the pinned picture, including deletes that produced no file.
+    published_high: Option<Vec<u8>>,
     last: Option<Instant>,
     tidy: Option<(Instant, u64)>,
 }
@@ -253,6 +256,7 @@ impl State {
                     prefix: live.prefix_filter.clone(),
                     live: live.live.clone(),
                     high: None,
+                    published_high: None,
                     last: None,
                     tidy: None,
                 },
@@ -458,6 +462,7 @@ impl Pool {
             let above = space.high.as_deref().is_none_or(|high| first > high);
             if space.high.as_deref().is_none_or(|high| last > high) {
                 space.high = Some(last.to_vec());
+                space.published_high = space.high.clone();
             }
             let (table, stripe) = s.planner.ingest(id, batch.report(id).0.size, above);
             let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
@@ -1040,6 +1045,8 @@ impl Pool {
     }
 
     fn flush(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
+        #[cfg(test)]
+        core.cohorts.wait_unpaused();
         let mut s = self.state.lock().unwrap();
         let table = s.tables.get_mut(&piece.job).unwrap();
         let cohort = table.cohort.clone();
@@ -1084,6 +1091,7 @@ impl Pool {
         let mut hold = vec![];
         for published in s.planner.flushed(piece.job, held) {
             let table = s.tables.remove(&published.table).unwrap();
+            table.plan.as_ref().unwrap().publish_bounds(&mut s);
             let claim = core.cohorts.claim(u64::MAX, false).unwrap();
             assert_eq!(table.cohort.epoch, claim.cohort().epoch);
             let mut report = FlushReport {
@@ -1193,6 +1201,10 @@ fn catalog_error(e: catalog::Error) -> CompactionError {
 }
 
 pub(super) fn start(core: Arc<Core>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if worker::tests::FAIL_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::other("injected spawn failure"));
+    }
     std::thread::Builder::new()
         .name("tessera-wave".into())
         .spawn(move || core.waves.as_ref().unwrap().run(&core))

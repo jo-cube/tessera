@@ -322,6 +322,13 @@ impl CohortQueue {
         self.released_cv.notify_all();
     }
     #[cfg(test)]
+    pub(super) fn wait_unpaused(&self) {
+        self.wait_while(&self.work_cv, false, |s| {
+            (!s.worker_paused || s.stop).then_some(true)
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn pause_worker(&self) -> WorkerPause<'_> {
         self.lock().worker_paused = true;
         WorkerPause(self)

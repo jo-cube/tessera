@@ -1,0 +1,322 @@
+//! Key files hold the exact encoded stream, restart index, filters and
+//! source offsets. Source bytes have independent identities: a key merge
+//! that keeps a page in place need not checkpoint its bytes again.
+use super::*;
+use crate::chunk::Chunk;
+use crate::persist::{Decoder as Input, Encoder as Output};
+use crate::run::{PersistedFilters, filter::PrefixChanges};
+use std::sync::OnceLock;
+use values::{Backing, Pages};
+
+#[derive(Default)]
+pub(crate) struct Disk {
+    id: OnceLock<u128>,
+    pub stamp: OnceLock<(u64, u32)>,
+}
+
+impl Disk {
+    fn restored(id: u128, len: usize, sum: u32) -> Self {
+        Self {
+            id: id.into(),
+            stamp: (len as u64, sum).into(),
+        }
+    }
+    pub fn id(&self) -> u128 {
+        *self.id.get().unwrap()
+    }
+}
+
+pub(crate) enum Object {
+    Pages(Arc<Backing>),
+    Keys(Stream),
+}
+
+impl Object {
+    pub fn disk(&self) -> &Disk {
+        match self {
+            Self::Pages(b) => &b.disk,
+            Self::Keys(k) => &k.disk,
+        }
+    }
+    pub fn records(&self) -> usize {
+        match self {
+            Self::Pages(_) => 0,
+            Self::Keys(k) => k.n,
+        }
+    }
+    /// A small header followed by the immutable payload.
+    pub fn parts(&self) -> (Vec<u8>, &[u8]) {
+        let mut out = Output::default();
+        let k = match self {
+            Self::Pages(b) => {
+                out.word(u64::from(b.pooled));
+                return (
+                    out.0,
+                    &b.data.bytes()[..b.charge.bytes() - size_of::<Backing>()],
+                );
+            }
+            Self::Keys(k) => k,
+        };
+        out.word(k.weight);
+        out.bytes(&k.last);
+        out.bytes(&k.heads);
+        for r in &k.index {
+            out.word(u64::from(r.start) | (u64::from(r.crc) << 32));
+            out.word(u64::from(r.head.start) | (u64::from(r.head.end) << 32));
+            out.word(r.before);
+        }
+        out.word(k.prefix.as_ref().map_or(0, |p| p.tag()));
+        out.count(k.filter.as_ref().map_or(0, |f| f.bytes()));
+        if let Some(f) = &k.filter {
+            for w in f.encoded() {
+                out.0.extend_from_slice(&w);
+            }
+        }
+        out.count(k.prefix.as_ref().map_or(0, |p| p.encoded_bytes()));
+        if let Some(p) = &k.prefix {
+            for w in p.encoded() {
+                out.0.extend_from_slice(&w);
+            }
+        }
+        out.count(k.sources.len());
+        for s in &k.sources {
+            out.id(s.backing.disk.id());
+            out.id(*s.pages.disk.get().unwrap());
+            out.count(s.start);
+            out.count(s.skipped);
+            out.word(s.dictionary().map_or(0, |d| d.id));
+            out.count(s.pages.ends.len());
+            for end in &s.pages.ends {
+                out.0.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        (out.0, &k.data)
+    }
+}
+
+impl Keys {
+    pub(crate) fn check_bounds(&self, first: &[u8], last: &[u8], end: usize) -> bool {
+        let at = |key: &[u8]| {
+            Cursor::seek(self, key)
+                .ok()
+                .flatten()
+                .filter(|c| c.key.as_slice() == key)
+                .map(|c| c.row)
+        };
+        at(first).is_some_and(|i| i <= end) && at(last) == Some(end)
+    }
+
+    pub(crate) fn objects(
+        self: &Arc<Self>,
+        objects: &mut std::collections::BTreeMap<u128, Object>,
+        new_id: fn() -> u128,
+    ) -> u128 {
+        let id = *self.disk.id.get_or_init(new_id);
+        if !objects.contains_key(&id) {
+            for s in &self.sources {
+                s.pages.disk.get_or_init(new_id);
+                let backing = *s.backing.disk.id.get_or_init(new_id);
+                objects
+                    .entry(backing)
+                    .or_insert_with(|| Object::Pages(s.backing.clone()));
+            }
+            objects.insert(id, Object::Keys(self.clone()));
+        }
+        id
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Files {
+    pages: HashMap<u128, Arc<Pages>>,
+    data: HashMap<u128, Arc<Backing>>,
+    pub keys: HashMap<u128, Stream>,
+}
+
+impl Files {
+    pub fn restore(
+        &mut self,
+        pool: &ChunkPool,
+        dictionaries: &HashMap<u64, Arc<SharedDictionary>>,
+        id: u128,
+        records: usize,
+        sum: u32,
+        bytes: Vec<u8>,
+    ) -> Option<()> {
+        let disk = Disk::restored(id, bytes.len(), sum);
+        let mut input = Input(&bytes);
+        if records == 0 {
+            let pooled = match input.word()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let len = input.0.len();
+            self.data.insert(
+                id,
+                Arc::new(Backing {
+                    disk,
+                    pooled,
+                    data: Chunk::exact(input.0),
+                    charge: pool
+                        .ledger()
+                        .charge(Account::Runs, len + size_of::<Backing>()),
+                }),
+            );
+            return Some(());
+        }
+        if records > bytes.len() / 7 {
+            return None;
+        }
+        let weight = input.word()?;
+        let last = input.key()?.into_boxed_slice();
+        let heads: Box<[u8]> = input.bytes()?.into();
+        let mut index = Vec::new();
+        for _ in 0..records.div_ceil(keys::INTERVAL) {
+            let pair = input.word()?;
+            let head = input.word()?;
+            let head = head as u32..(head >> 32) as u32;
+            if head.start > head.end || head.end as usize > heads.len() {
+                return None;
+            }
+            index.push(keys::Restart {
+                start: pair as u32,
+                crc: (pair >> 32) as u32,
+                head,
+                before: input.word()?,
+            });
+        }
+        let filters = PersistedFilters {
+            tag: input.word()?,
+            keys: input.bytes()?,
+            prefix: input.bytes()?,
+        };
+        let (filter, prefix, rule) = filters.decode(0).ok()?;
+        let mut sources = Vec::new();
+        let count = input.count()?;
+        if count > 1 << 16 {
+            return None;
+        }
+        for _ in 0..count {
+            let backing = self.data.get(&input.id()?)?.clone();
+            let pages_id = input.id()?;
+            let start = input.number()?;
+            let skipped = input.number()?;
+            let dictionary = match input.word()? {
+                0 => None,
+                n => Some(dictionaries.get(&n)?.clone()),
+            };
+            let n = input.count()?;
+            if !(1..=1024).contains(&n) {
+                return None;
+            }
+            let ends: Box<[u32]> = input
+                .0
+                .split_off(..4 * n)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            if !ends.windows(2).all(|w| w[0] < w[1]) || start >= backing.data.bytes().len() {
+                return None;
+            }
+            let pages = match self.pages.entry(pages_id) {
+                Occupied(p) => {
+                    if p.get().ends != ends
+                        || p.get().dictionary.as_ref().map(|d| d.id)
+                            != dictionary.as_ref().map(|d| d.id)
+                    {
+                        return None;
+                    }
+                    p.get().clone()
+                }
+                Vacant(p) => p
+                    .insert(Arc::new(Pages {
+                        disk: pages_id.into(),
+                        ends,
+                        dictionary,
+                        charge: pool
+                            .ledger()
+                            .charge(Account::Runs, size_of::<Pages>() + n * 4),
+                    }))
+                    .clone(),
+            };
+            sources.push(Source {
+                pages,
+                backing,
+                start,
+                skipped,
+            });
+        }
+        let size = size_of::<Keys>()
+            + input.0.len()
+            + heads.len()
+            + last.len()
+            + index.len() * size_of::<keys::Restart>()
+            + sources.capacity() * size_of::<Source>()
+            + filter.as_ref().map_or(0, |f| f.bytes())
+            + prefix
+                .as_ref()
+                .map_or(0, |p| size_of_val(p) + p.filter().bytes());
+        let stream = Arc::new(Keys {
+            disk,
+            n: records,
+            weight,
+            #[cfg(test)]
+            sequences: vec![0; records],
+            #[cfg(test)]
+            history: false,
+            data: input.0.into(),
+            index: index.into(),
+            heads,
+            last,
+            filter,
+            prefix: prefix.map(Box::new),
+            sources,
+            charge: pool.ledger().charge(Account::Runs, size),
+        });
+        validate(&stream, rule)?;
+        self.keys.insert(id, stream);
+        Some(())
+    }
+}
+
+fn validate(stream: &Stream, rule: Option<crate::PrefixFilter>) -> Option<()> {
+    let mut pos = Position::seek(stream, b"").ok()??;
+    let mut values = Values::scan();
+    let mut previous = Vec::new();
+    let mut weight = 0;
+    let mut changes = rule.and_then(PrefixChanges::for_validation);
+    for row in 0..stream.n {
+        let key = pos.head().0;
+        if row.is_multiple_of(keys::INTERVAL) && stream.fence(row / keys::INTERVAL) != (key, weight)
+        {
+            return None;
+        }
+        if row > 0 && previous.as_slice() >= key
+            || stream.filter_matches(&mut None, key) == Some(false)
+        {
+            return None;
+        }
+        if let (Some(changes), Some(filter)) = (&mut changes, &stream.prefix) {
+            let mut missing = false;
+            changes.for_each_new(key, |entry| {
+                if filter.levels() == 0 || filter.levels() & (1 << entry.level()) != 0 {
+                    missing |= !filter.filter().may_contain(entry.hash());
+                }
+            });
+            if missing {
+                return None;
+            }
+        }
+        previous.clear();
+        previous.extend_from_slice(key);
+        weight += pos.weight();
+        values.load(&pos).ok()?;
+        if pos.advance().ok()? != (row + 1 < stream.n) {
+            return None;
+        }
+    }
+    (weight == stream.weight && previous.as_slice() == stream.last.as_ref()).then_some(())
+}

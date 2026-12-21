@@ -1,78 +1,93 @@
 //! A checkpoint pins the published pictures. Workers may finish more
 //! intervals as soon as those pins have been taken.
 use super::*;
-use std::io;
+use crate::persist::{Decoder, Encoder};
+use waiting::persist::{Files, Object};
 
-type Runs = Vec<(usize, u64, SharedRun)>;
+struct Pinned {
+    picture: Arc<Picture>,
+    schedule: Encoder,
+}
+
 pub(in crate::engine) struct Snapshot {
-    spaces: BTreeMap<u32, (Arc<Picture>, Option<Vec<u8>>)>,
-    busy: bool,
+    through: u64,
+    watermark: Id,
+    spaces: BTreeMap<u32, Pinned>,
 }
 
 impl Pool {
     pub(in crate::engine) fn checkpoint(&self) -> Snapshot {
         let state = self.state.lock().unwrap();
+        let mut spaces = BTreeMap::new();
+        for (&id, s) in &state.spaces {
+            let mut schedule = Encoder::default();
+            schedule.word(u64::from(s.published_high.is_some()));
+            if let Some(high) = &s.published_high {
+                schedule.bytes(high);
+            }
+            state.planner.save_space(id, &mut schedule);
+            s.catalog.save_jobs(&state.planner, &mut schedule);
+            spaces.insert(
+                id,
+                Pinned {
+                    picture: s.catalog.pin(),
+                    schedule,
+                },
+            );
+        }
         Snapshot {
-            spaces: state
-                .spaces
-                .iter()
-                .map(|(&id, s)| (id, (s.catalog.pin(), s.high.clone())))
-                .collect(),
-            busy: state.spaces.values().any(|s| !s.catalog.settled()),
+            through: self.published.load(Ordering::Acquire),
+            watermark: state.planner.watermark(),
+            spaces,
         }
     }
 
     pub(in crate::engine) fn restore(
         &self,
         core: &Core,
-        mut bytes: &[u8],
-        stripes: Vec<(u32, Runs)>,
+        bytes: &[u8],
+        stripes: Vec<(u32, catalog::Runs)>,
+        waiting: Files,
     ) -> Option<()> {
         let parts = core.write_all_partitions();
         core.show_actives(&parts);
         let shared = core.read_shared();
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        if bytes.split_off_first()? != &1 {
+        let mut input = Decoder(bytes);
+        let through = input.word()?;
+        if through > core.current_seq() {
             return None;
         }
+        self.published.store(through, Ordering::Release);
+        state.planner.start_at(input.word()?)?;
         for (id, runs) in stripes {
-            let len = u32::from_le_bytes(bytes.split_off(..4)?.try_into().ok()?) as usize;
-            let high = if len == 0 {
-                None
-            } else {
-                Some(bytes.split_off(..len - 1)?.to_vec())
-            };
-            let mut batches = Vec::new();
-            let mut sizes = Vec::new();
-            for group in runs.chunk_by(|a, b| a.1 == b.1) {
-                if group[0].1 != batches.len() as u64 + 1
-                    || group.iter().any(|(level, _, r)| {
-                        *level != 0
-                            || r.run.max_seq() != 0
-                            || Some(r.run.key_range().unwrap().max) > high.as_deref()
-                    })
-                {
-                    return None;
-                }
-                let batch = catalog::Batch::from_data(
-                    &core.chunks,
-                    group
-                        .iter()
-                        .map(|(_, _, r)| catalog::Data::Packed(r.run.clone())),
-                );
-                sizes.push(batch.report(id).0.size);
-                batches.push(batch);
+            match input.word()? {
+                0 if runs.is_empty() => continue,
+                1 => (),
+                _ => return None,
             }
-            let names = state.planner.add_space(id, &sizes);
-            let catalog =
-                Catalog::from_stripes(&core.chunks, id, names.into_iter().zip(batches).collect());
+            let high = match input.word()? {
+                0 => None,
+                1 => Some(input.key()?),
+                _ => return None,
+            };
+            let catalog = Catalog::restore(
+                &core.chunks,
+                id,
+                &mut state.planner,
+                &mut input,
+                runs,
+                &waiting.keys,
+                high.as_deref(),
+            )?;
             let live = &shared.keyspaces[&id];
             self.show(id, &catalog);
             state.spaces.insert(
                 id,
                 Space {
                     catalog,
+                    published_high: high.clone(),
                     high,
                     context: live.dictionaries.clone(),
                     prefix: live.prefix_filter.clone(),
@@ -82,10 +97,13 @@ impl Pool {
                 },
             );
             state.writing(core, id, live, now, Writers::Light);
-            state.refresh_stale(id);
         }
-        if !bytes.is_empty() {
+        if !input.0.is_empty() {
             return None;
+        }
+        for id in state.spaces.keys().copied().collect::<Vec<_>>() {
+            state.planner.restart(id);
+            state.refresh_stale(id);
         }
         drop(state);
         drop(shared);
@@ -98,7 +116,7 @@ impl Pool {
             let through = if i + 1 == frozen.len() {
                 core.current_seq()
             } else {
-                0
+                through
             };
             self.enqueue_through(core, cohort.clone(), through);
         }
@@ -109,39 +127,20 @@ impl Pool {
 impl Snapshot {
     pub(in crate::engine) fn encode<'a>(
         &self,
-        bytes: &mut Vec<u8>,
-        spaces: impl Iterator<Item = (u32, &'a mut Runs)>,
-    ) -> io::Result<()> {
-        bytes.push(1);
-        for (id, runs) in spaces {
-            let entry = self.spaces.get(&id);
-            let high = entry.and_then(|(_, high)| high.as_deref());
-            bytes.extend_from_slice(&high.map_or(0, |k| k.len() as u32 + 1).to_le_bytes());
-            bytes.extend_from_slice(high.unwrap_or_default());
-            if let Some((picture, _)) = entry {
-                for (depth, file) in picture.files() {
-                    let (Some(depth), catalog::Data::Packed(run)) = (depth, &file.data) else {
-                        return Err(io::Error::other(
-                            "waiting rows have no packed representation",
-                        ));
-                    };
-                    if self.busy || run.slice().is_some() {
-                        return Err(io::Error::other("unfinished catalog interval"));
-                    }
-                    let (id, crc) = run.checkpoint(checkpoint::new_run_id);
-                    runs.push((
-                        0,
-                        depth as u64 + 1,
-                        Arc::new(Published {
-                            id: *id,
-                            checkpoint_crc: crc.clone(),
-                            largest_block: run.largest_block(),
-                            run: run.clone(),
-                        }),
-                    ));
-                }
-            }
+        spaces: impl Iterator<Item = (u32, &'a mut catalog::Runs, &'a mut BTreeMap<u128, Object>)>,
+    ) -> Vec<u8> {
+        let mut out = Encoder::default();
+        out.word(self.through);
+        out.word(self.watermark);
+        for (id, runs, objects) in spaces {
+            let Some(pin) = self.spaces.get(&id) else {
+                out.word(0);
+                continue;
+            };
+            out.word(1);
+            out.0.extend_from_slice(&pin.schedule.0);
+            pin.picture.save_files(&mut out, runs, objects);
         }
-        Ok(())
+        out.0
     }
 }

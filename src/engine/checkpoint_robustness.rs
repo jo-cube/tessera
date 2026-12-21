@@ -283,6 +283,17 @@ fn mutations(iterations: usize, seed: u64) {
                     .is_some()
                 {}
             }
+            if engine.core.waves.is_some() {
+                engine.wait_for_compaction().unwrap();
+            }
+            if engine.core.waves.is_some() && filters {
+                // An upper stripe retains whole-key filters.
+                let mut batch = crate::WriteBatch::new();
+                for key in 16..30u32 {
+                    batch.put(&engine.ks(), &key.to_be_bytes(), &[4; 96]);
+                }
+                engine.ingest_sorted(&batch).unwrap();
+            }
             let expected = contents(&engine);
             engine.checkpoint_to(&scratch.0).unwrap();
             engine.close().unwrap();
@@ -312,7 +323,9 @@ fn mutations(iterations: usize, seed: u64) {
                 // A table's entry holds the CRC-32 its file ends with.
                 entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
             }
-            manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
+            if manifest.waiting.is_empty() {
+                manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
+            }
             fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
             assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
@@ -337,6 +350,7 @@ fn mutations(iterations: usize, seed: u64) {
                 (72, 8),
                 (80, 8),
                 (88, 4),
+                (92, 4),
                 // The keyspace: ID, depth, active dictionary, dictionaries,
                 // name length.
                 (MANIFEST_HEADER_LEN, 4),
@@ -594,6 +608,7 @@ fn recovery_names_each_resealed_inconsistency() {
             tables: manifest.tables.clone(),
             metadata: manifest.metadata.clone(),
             catalog: manifest.catalog.clone(),
+            waiting: manifest.waiting.clone(),
             ..manifest
         };
         change(&mut copy);
@@ -934,8 +949,9 @@ fn recovery_names_each_resealed_inconsistency() {
                 }),
             )
             .unwrap();
-        for i in 0..8u32 {
-            ks.put(format!("item/{i:04}/loc").as_bytes(), b"v").unwrap();
+        for i in 0..256u32 {
+            ks.put(format!("item/{:04}/loc{i:04}", i / 32).as_bytes(), b"v")
+                .unwrap();
         }
         engine.flush().unwrap();
         engine.checkpoint_to(&pf_scratch.0).unwrap();
@@ -953,6 +969,7 @@ fn recovery_names_each_resealed_inconsistency() {
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
                 catalog: pf_manifest.catalog.clone(),
+                waiting: pf_manifest.waiting.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;
@@ -1066,6 +1083,7 @@ fn recovery_names_each_resealed_inconsistency() {
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
                 catalog: pf_manifest.catalog.clone(),
+                waiting: pf_manifest.waiting.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;

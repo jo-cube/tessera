@@ -4,6 +4,7 @@ use super::super::keyspaces::KeyPrefix;
 use super::*;
 use crate::block::Record;
 use crate::memtable::{Key, TableView};
+use crate::run::waiting::persist::Object;
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
 /// once, removing nothing.
@@ -169,6 +170,7 @@ fn reclaim(
     let keep_runs: HashSet<_> = manifests()
         .flat_map(|m| &m.runs)
         .map(|r| run_name(r.id))
+        .chain(manifests().flat_map(|m| &m.waiting).map(|w| run_name(w.id)))
         .collect();
     let keep_tables: HashSet<_> = manifests()
         .flat_map(|m| &m.tables)
@@ -243,6 +245,7 @@ fn reclaim(
 
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
+    waiting: std::collections::BTreeMap<u128, Object>,
     active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
     prefix_filter: crate::PrefixFilter,
     id: u32,
@@ -320,6 +323,7 @@ impl Core {
                 .keyspaces
                 .iter()
                 .map(|(&id, space)| ImageKeyspace {
+                    waiting: Default::default(),
                     active_dictionary: space.dictionaries.active(),
                     prefix_filter: space.prefix_filter(),
                     id,
@@ -393,7 +397,7 @@ impl Written {
             last_seq: self.manifest.last_seq,
             records: self.manifest.records
                 + self.manifest.tables.iter().map(|t| t.records).sum::<u64>(),
-            runs: self.manifest.runs.len(),
+            runs: self.manifest.runs.len() + self.manifest.waiting.len(),
             bytes_written: self.bytes,
             bytes_reused: self.bytes_reused,
             runs_written: self.runs_written,
@@ -493,18 +497,14 @@ fn write_runs(
     previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
-    let mut catalog = Vec::new();
-    if let Some(waves) = &image.waves {
-        waves
-            .encode(
-                &mut catalog,
-                image
-                    .keyspaces
-                    .iter_mut()
-                    .map(|space| (space.id, &mut space.runs)),
-            )
-            .map_err(io_error(dir))?;
-    }
+    let catalog = image.waves.as_ref().map_or_else(Vec::new, |waves| {
+        waves.encode(
+            image
+                .keyspaces
+                .iter_mut()
+                .map(|space| (space.id, &mut space.runs, &mut space.waiting)),
+        )
+    });
     let dicts_dir = dir.join(DICTS);
     fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let runs_dir = dir.join(RUNS);
@@ -520,6 +520,7 @@ fn write_runs(
     let mut written = Written {
         manifest: Manifest {
             catalog,
+            waiting: Vec::new(),
             generation,
             last_seq: image.ceiling,
             records: {
@@ -566,6 +567,16 @@ fn write_runs(
             .active_dictionary
             .iter()
             .chain(space.runs.iter().filter_map(|(_, _, r)| r.run.dictionary()))
+            .chain(
+                space
+                    .waiting
+                    .values()
+                    .filter_map(|obj| match obj {
+                        Object::Keys(k) => Some(k),
+                        _ => None,
+                    })
+                    .flat_map(|k| k.dictionaries()),
+            )
             .map(|d| (d.id, d))
             .collect();
         for dictionary in dictionaries.values() {
@@ -688,6 +699,17 @@ fn write_runs(
             bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
         });
     }
+    // Value backings precede every stream referring to them.
+    for values in [true, false] {
+        for object in image
+            .keyspaces
+            .iter()
+            .flat_map(|s| s.waiting.values())
+            .filter(|o| (o.records() == 0) == values)
+        {
+            write_waiting(&runs_dir, object, &mut written)?;
+        }
+    }
     sync_dir(&runs_dir).map_err(io_error(&runs_dir))?;
     write_tables(image, dir, previous, &mut written)?;
     // Table files take IDs from the same counter as runs, and the counter
@@ -695,6 +717,7 @@ fn write_runs(
     let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
     written.manifest.next_run_id = (written.manifest.tables.iter())
         .map(|table| table.id as u64 + 1)
+        .chain(written.manifest.waiting.iter().map(|w| w.id as u64 + 1))
         .chain([written.manifest.next_run_id, counter])
         .max()
         .unwrap();
@@ -714,6 +737,53 @@ fn write_runs(
     sync_dir(&path).map_err(io_error(&path))?;
     sync_dir(dir).map_err(io_error(dir))?;
     Ok(written)
+}
+
+fn write_waiting(dir: &Path, object: &Object, written: &mut Written) -> Result<(), Failure> {
+    let disk = object.disk();
+    let id = disk.id();
+    let path = dir.join(run_name(id));
+    let stamp = disk.stamp.get().copied();
+    let reuse = match fs::metadata(&path) {
+        Ok(meta) => stamp.filter(|(len, _)| meta.len() == *len),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(&path)(e).into()),
+    };
+    let (len, sum) = if let Some((len, sum)) = reuse {
+        written.runs_reused += 1;
+        written.bytes_reused += len;
+        (len, sum)
+    } else {
+        let (header, data) = object.parts();
+        let tmp = path.with_extension("tmp");
+        match fs::remove_file(&tmp) {
+            Ok(()) => written.files_deleted += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(io_error(&tmp)(e).into()),
+        }
+        let mut file = File::create_new(&tmp).map_err(io_error(&tmp))?;
+        file.write_all(&header).map_err(io_error(&tmp))?;
+        crash_point!(Crash::PartialRun, &tmp);
+        file.write_all(data).map_err(io_error(&tmp))?;
+        file.sync_all().map_err(io_error(&tmp))?;
+        fs::rename(&tmp, &path).map_err(io_error(&path))?;
+        let stamp = ((header.len() + data.len()) as u64, crc(&[&header, data]));
+        let _ = disk.stamp.set(stamp);
+        written.runs_written += 1;
+        written.bytes += stamp.0;
+        crash_point!(Crash::AfterFirstRun, &path);
+        stamp
+    };
+    written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
+    let records = object.records() as u64;
+    written.manifest.records += records;
+    written.manifest.waiting.push(WaitingEntry {
+        id,
+        len,
+        records,
+        sum,
+    });
+    Ok(())
 }
 
 /// The application metadata a checkpoint commits.

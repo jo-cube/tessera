@@ -85,6 +85,7 @@ fn checkpoint(dir: &Path, runs: &[Run<Vec<u8>>]) -> PathBuf {
         }],
         metadata: None,
         catalog: Vec::new(),
+        waiting: Vec::new(),
         tables: Vec::new(),
         runs: entries,
     };

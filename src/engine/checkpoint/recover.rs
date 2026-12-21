@@ -151,6 +151,7 @@ struct LoadedKeyspace {
 pub(super) struct Loaded {
     manifest_path: PathBuf,
     catalog: Vec<u8>,
+    waiting: crate::run::waiting::persist::Files,
     pub(super) ceiling: u64,
     metadata: Option<Vec<u8>>,
     next_run_id: u64,
@@ -233,7 +234,7 @@ impl Loaded {
         }
         if let Some(waves) = &core.waves {
             waves
-                .restore(&core, &self.catalog, stripes)
+                .restore(&core, &self.catalog, stripes, self.waiting)
                 .ok_or_else(|| corrupt(&self.manifest_path, Damage::Order))?;
             room(&core.chunks, options, 0)?;
         }
@@ -241,9 +242,8 @@ impl Loaded {
     }
 }
 
-fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
+pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
     if let Some(limit) = options.memory_limit
-        && crate::engine::waves::enabled()
         && pool.ledger().totals().used().saturating_add(extra) > limit
     {
         return Err(OpenError::MemoryLimit(limit));
@@ -287,6 +287,13 @@ pub(super) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, OpenError> 
 
 /// CURRENT's generation and checked manifest, bounded before allocation.
 pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
+    read_manifest(dir, None)
+}
+
+fn read_manifest(
+    dir: &Path,
+    limit: Option<usize>,
+) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
     let current = dir.join(CURRENT);
     let bytes = read_bounded(&current, CURRENT_LEN as u64)?;
     let generation = decode_current(&bytes).map_err(|damage| corrupt(&current, damage))?;
@@ -317,6 +324,12 @@ pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manife
         .map_err(|damage| corrupt(&manifest_path, damage))?;
     if found != expected {
         return Err(corrupt(&manifest_path, Damage::Length { expected, found }));
+    }
+    if let Some(limit) = limit
+        && Lengths::of(&header).catalog != 0
+        && expected.saturating_mul(3) > limit as u64
+    {
+        return Err(OpenError::MemoryLimit(limit));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(expected).map_err(|_| {
         corrupt(
@@ -406,21 +419,32 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
-    let (_, manifest_path, manifest) = committed_manifest(dir)?;
+    let (_, manifest_path, manifest) = read_manifest(dir, options.memory_limit)?;
     let waves = !manifest.catalog.is_empty();
-    if waves != crate::engine::waves::enabled() {
-        return Err(OpenError::Layout);
-    }
     let pool = ChunkPool::with_slots(
         free_reserve(options.memory_limit),
         options.partition_count() + 1,
     );
+    if waves && let Some(limit) = options.memory_limit {
+        pool.limit_arena(limit, options.partition_count());
+    }
+    let _scratch = (waves && options.memory_limit.is_some()).then(|| {
+        let bytes = manifest.catalog.len()
+            + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<Published>())
+            + manifest.waiting.len() * size_of::<WaitingEntry>()
+            + manifest.metadata.as_ref().map_or(0, Vec::len);
+        pool.ledger()
+            .charge(crate::ledger::Account::BuildWorkspace, bytes)
+    });
     let mut dictionaries = HashMap::new();
     for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
         if dictionaries.contains_key(&entry.id) {
             return Err(corrupt(&manifest_path, Damage::Order));
         }
         let path = dir.join(DICTS).join(format!("{:016x}", entry.id));
+        if waves {
+            room(&pool, options, entry.len as usize * 2)?;
+        }
         let bytes = read_bounded(&path, entry.len as u64)?;
         if bytes.len() != entry.len as usize || crc(&[&bytes]) != entry.sum {
             return Err(corrupt(&path, Damage::Checksum));
@@ -522,6 +546,19 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             }),
         ));
     }
+    let mut waiting = crate::run::waiting::persist::Files::default();
+    for w in &manifest.waiting {
+        let path = dir.join(RUNS).join(run_name(w.id));
+        room(&pool, options, (w.len as usize).saturating_mul(2))?;
+        let bytes = read_bounded(&path, w.len)?;
+        if bytes.len() as u64 != w.len || crc(&[&bytes]) != w.sum {
+            return Err(corrupt(&path, Damage::Checksum));
+        }
+        waiting
+            .restore(&pool, &dictionaries, w.id, w.records as usize, w.sum, bytes)
+            .ok_or_else(|| corrupt(&path, Damage::Order))?;
+        records += w.records;
+    }
     if records != manifest.records {
         return Err(corrupt(
             &manifest_path,
@@ -545,13 +582,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
         directories.push(directory);
     }
-    let tables = recover_tables(
-        dir,
-        &manifest,
-        &directories,
-        (options.partition_count(), options.partition_key),
-        &pool,
-    )?;
+    let tables = recover_tables(dir, &manifest, &directories, options, &pool)?;
     let keyspaces = manifest
         .keyspaces
         .into_iter()
@@ -568,6 +599,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     Ok(Loaded {
         manifest_path,
         catalog: manifest.catalog,
+        waiting,
         ceiling: manifest.last_seq,
         metadata: manifest.metadata,
         next_run_id: manifest.next_run_id,

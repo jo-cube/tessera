@@ -85,6 +85,10 @@ fn checkpoint_dirs(dir: &Path) -> Vec<String> {
 }
 
 fn compact_all(engine: &Engine) {
+    if engine.core.waves.is_some() {
+        engine.wait_for_compaction().unwrap();
+        return;
+    }
     let options = CompactionPolicy {
         max_overlap: 1,
         ..CompactionPolicy::default()
@@ -364,6 +368,10 @@ fn profile(index: u32, version: u32) -> Vec<u8> {
 /// Compacts until one run covers each key, returning the report of every
 /// job that rewrote runs (moves rewrite nothing and are left out).
 fn compact_reports(engine: &Engine) -> Vec<crate::engine::CompactionReport> {
+    if engine.core.waves.is_some() {
+        engine.wait_for_compaction().unwrap();
+        return Vec::new();
+    }
     let options = CompactionPolicy {
         max_overlap: 1,
         ..CompactionPolicy::default()
@@ -441,16 +449,22 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     engine.flush().unwrap();
     let plain_stats = engine.engine_stats();
     let reports = compact_reports(&engine);
-    assert_eq!(reports.len(), 2);
+    if engine.core.waves.is_none() {
+        assert_eq!(reports.len(), 2);
+    }
     assert_eq!(contents(&engine, b""), model);
     assert_eq!(get(&engine, b"user/000003"), Some(profile(3, 1)));
     assert_eq!(get(&engine, b"user/000001"), None);
     let stats = engine.engine_stats();
-    let last_held = reports.last().unwrap().output_held_bytes;
-    // Filters and physical segment metadata are held beside stored bytes.
-    assert!(stats.held_bytes > last_held / 2);
-    assert_eq!(stats.held_bytes, last_held);
-    assert!(stats.run_bytes < plain_stats.run_bytes);
+    if engine.core.waves.is_none() {
+        let last_held = reports.last().unwrap().output_held_bytes;
+        // Filters and physical segment metadata are held beside stored bytes.
+        assert!(stats.held_bytes > last_held / 2);
+        assert_eq!(stats.held_bytes, last_held);
+        assert!(stats.run_bytes < plain_stats.run_bytes);
+    } else {
+        assert!(stats.run_bytes > 0 && stats.held_bytes > 0);
+    }
 
     // Oversized records remain readable and can be compacted.
     for i in (0..14_000).step_by(5) {
@@ -471,7 +485,9 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     }
     engine.flush().unwrap();
     let _reports = compact_reports(&engine);
-    assert!(engine.engine_stats().retained_held_bytes > 0);
+    if engine.core.waves.is_none() {
+        assert!(engine.engine_stats().retained_held_bytes > 0);
+    }
     assert_eq!(snapshot_contents(&snapshot, &engine.ks(), b""), held);
     drop(snapshot);
     assert_eq!(contents(&engine, b""), model);
@@ -544,10 +560,17 @@ fn compressed_sensor_records_round_trip() {
         engine.flush().unwrap();
     }
     let reports = compact_reports(&engine);
-    assert_eq!(
-        engine.engine_stats().held_bytes,
-        reports.last().unwrap().output_held_bytes
-    );
+    if engine.core.waves.is_none() {
+        assert_eq!(
+            engine.engine_stats().held_bytes,
+            reports.last().unwrap().output_held_bytes
+        );
+    } else {
+        let dir = Scratch::new("sensor");
+        engine.checkpoint_to(&dir.0).unwrap();
+        let reopened = Engine::open(&dir.0, manual()).unwrap();
+        assert_eq!(contents(&reopened, b""), contents(&engine, b""));
+    }
     assert_eq!(get(&engine, &7u32.to_be_bytes()), Some(reading(7, 1)));
 }
 
@@ -654,10 +677,23 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
     assert_eq!(checkpoint_dirs(&scratch.0).len(), 6);
 }
 
+fn damage_fixture() -> Engine {
+    let (engine, _) = varied_engine();
+    if engine.core.waves.is_some() {
+        // Ensure two packed files even if the first flush is still waiting.
+        for key in [b"first", b"other"] {
+            let mut batch = crate::WriteBatch::new();
+            batch.put(&engine.ks(), key, &[7; 1024]);
+            engine.ingest_sorted(&batch).unwrap();
+        }
+    }
+    engine
+}
+
 #[test]
 fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine() {
     let scratch = Scratch::new("damage");
-    let (engine, _) = varied_engine();
+    let engine = damage_fixture();
     engine.checkpoint_to(&scratch.0).unwrap();
     let ckpt = scratch.0.join("ckpt-00000000000000000001");
     let pristine: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&ckpt)
@@ -772,7 +808,7 @@ fn a_failed_checkpoint_leaves_the_engine_and_the_previous_checkpoint() {
 #[test]
 fn oversized_files_are_refused_before_they_are_read() {
     let scratch = Scratch::new("oversized");
-    let (engine, _) = varied_engine();
+    let engine = damage_fixture();
     engine.checkpoint_to(&scratch.0).unwrap();
     let generation = scratch.0.join(format!("ckpt-{:020}", 1));
     for path in [

@@ -11,6 +11,7 @@
 
 pub(crate) mod gather;
 mod keys;
+pub(crate) mod persist;
 #[cfg(test)]
 mod tests;
 pub(crate) mod values;
@@ -141,6 +142,7 @@ impl Meta {
 /// Sparse index and immutable backing. The charge excludes separately
 /// reference-counted source storage and prepared dictionaries.
 pub(crate) struct Keys {
+    disk: persist::Disk,
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,

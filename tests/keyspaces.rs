@@ -488,6 +488,17 @@ impl Pause {
     /// Arms the hooks of `engine` that pause the jobs.
     fn install(self: &Arc<Self>, engine: &Engine) {
         let core = &engine.core;
+        if let Some(pool) = &core.waves {
+            let pause = Arc::clone(self);
+            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+                pause.reached(if piece.kind == super::planner::Kind::Flush {
+                    Job::Slices
+                } else {
+                    Job::Pieces
+                });
+                Ok(())
+            }));
+        }
         // Every bottom compaction of more than one run goes in pieces.
         core.piece_budget.store(1, Ordering::Relaxed);
         // Dictionaries are trained by the model's own step.
@@ -792,6 +803,13 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                 copies += 1;
                 let copy = scratch.0.join(copies.to_string());
                 let calls = 1 + rng.below(3);
+                let calls = if engine.core.waves.is_some() {
+                    1
+                } else {
+                    calls
+                };
+                // The ingestion hook is consumed by its first call.
+                pause.install(&engine);
                 let pauses = (&*pause, &paused, &resume);
                 let taken = checkpoint_inside(&engine, &copy, pauses, (job, calls), work);
                 for key in ingested {
@@ -899,7 +917,10 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         inside.iter().all(|&n| n > 0),
         "{inside:?} checkpoints inside jobs"
     );
-    assert!(views > 0, "no checkpoint held a bounded view");
+    // Wave intervals have their own deterministic partial-job tests.
+    if engine.core.waves.is_none() {
+        assert!(views > 0, "no checkpoint held a bounded view");
+    }
     if dictionary {
         assert!(adopted > 0, "no keyspace adopted a dictionary");
         assert!(dictionary_cuts > 0, "no checkpoint held a dictionary run");

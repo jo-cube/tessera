@@ -414,7 +414,15 @@ A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.
 An ordered extension can cross waiting rows only above their highest keys,
 including deletions. A checkpoint names packed files by physical backing and
-records stripe order and the high key separately. A directory uses the
+records stripe order and the high key separately. The manifest also
+lists waiting key files and their shared value backings. Key files carry
+the original restart groups, filters and source offsets. A partial job
+records its cuts, completed intervals, remaining input ranges and output
+row. Recovery restores the open and sealed waves, rebuilds scheduler
+counts and queues only unfinished intervals. Worker claims, memory
+reservations and quiet deadlines start fresh. No checkpoint requests
+a flush, gather or fold. With a memory limit, recovery reads one file
+at a time and can refuse if temporary buffers will not fit. A directory uses the
 storage layout of the engine that wrote its checkpoint.
 
 ### Wave admission

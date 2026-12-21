@@ -743,59 +743,66 @@ mod tests {
             ..manual()
         })
         .unwrap();
-        let runs: Vec<_> = (0..8u16)
-            .map(|group| {
-                let mut builder = crate::run::RunBuilder::in_pool(
-                    crate::run::Codec::Zstd,
-                    128,
-                    &engine.core.chunks,
+        if engine.core.waves.is_some() {
+            for key in (0..256u16).rev() {
+                engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
+            }
+            engine.flush().unwrap();
+        } else {
+            let runs: Vec<_> = (0..8u16)
+                .map(|group| {
+                    let mut builder = crate::run::RunBuilder::in_pool(
+                        crate::run::Codec::Zstd,
+                        128,
+                        &engine.core.chunks,
+                    );
+                    for key in group * 32..(group + 1) * 32 {
+                        builder
+                            .add(&key.to_be_bytes(), 0, crate::block::Value::Bytes(&[0; 128]))
+                            .unwrap();
+                    }
+                    builder.finish()
+                })
+                .collect();
+            engine.ks();
+            {
+                let mut state = engine.core.write_state();
+                let id = state.only_id();
+                let space = state.only_mut();
+                space.runs = super::super::published(runs).collect();
+                let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
+                space.levels = Levels::recovered(&bottom, 1, 10);
+                state.published(
+                    [id],
+                    &engine.core.gates.level0_flushes,
+                    &engine.core.gates.dir_version,
                 );
-                for key in group * 32..(group + 1) * 32 {
-                    builder
-                        .add(&key.to_be_bytes(), 0, crate::block::Value::Bytes(&[0; 128]))
-                        .unwrap();
-                }
-                builder.finish()
-            })
-            .collect();
-        engine.ks();
-        {
-            let mut state = engine.core.write_state();
-            let id = state.only_id();
-            let space = state.only_mut();
-            space.runs = super::super::published(runs).collect();
-            let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
-            space.levels = Levels::recovered(&bottom, 1, 10);
-            state.published(
-                [id],
-                &engine.core.gates.level0_flushes,
-                &engine.core.gates.dir_version,
+                state.split_flushes = false;
+            }
+            for key in 0..256u16 {
+                engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
+            }
+            engine.flush().unwrap();
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            engine.core.piece_budget.store(1, relaxed);
+            engine.core.fail_piece.store(3, relaxed);
+            assert!(
+                engine
+                    .compact(&mut super::super::MergeWorkspace::new())
+                    .is_err()
             );
-            state.split_flushes = false;
+            assert!(
+                engine
+                    .core
+                    .read_state()
+                    .only()
+                    .levels
+                    .checkpoint_runs()
+                    .iter()
+                    .any(|(level, _, run)| *level == 0 && run.run.slice().is_some()),
+                "a bounded level-0 view remains"
+            );
         }
-        for key in 0..256u16 {
-            engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
-        }
-        engine.flush().unwrap();
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        engine.core.piece_budget.store(1, relaxed);
-        engine.core.fail_piece.store(3, relaxed);
-        assert!(
-            engine
-                .compact(&mut super::super::MergeWorkspace::new())
-                .is_err()
-        );
-        assert!(
-            engine
-                .core
-                .read_state()
-                .only()
-                .levels
-                .checkpoint_runs()
-                .iter()
-                .any(|(level, _, run)| *level == 0 && run.run.slice().is_some()),
-            "a bounded level-0 view remains"
-        );
         let other = engine.keyspace("other").unwrap();
         other.put(b"o", b"plain").unwrap();
         let mut batch = crate::engine::WriteBatch::new();
@@ -932,15 +939,24 @@ mod tests {
             engine.ks().put(key, b"later").unwrap();
             engine.flush().unwrap();
         }
-        let ids: Vec<u128> = engine
-            .core
-            .read_state()
-            .only()
-            .levels
-            .checkpoint_runs()
-            .iter()
-            .map(|(_, _, run)| run.id)
-            .collect();
+        let ids: Vec<u128> = if let Some(pool) = &engine.core.waves {
+            pool.picture(engine.ks().id())
+                .unwrap()
+                .packed_runs()
+                .iter()
+                .map(|r| r.checkpoint(new_run_id).0)
+                .collect()
+        } else {
+            engine
+                .core
+                .read_state()
+                .only()
+                .levels
+                .checkpoint_runs()
+                .iter()
+                .map(|(_, _, run)| run.id)
+                .collect()
+        };
         assert_eq!(ids.len(), 3);
         // A directory where the last run's temporary file goes cannot be
         // removed as a file, so writing that run fails.
@@ -975,6 +991,10 @@ mod tests {
     }
 
     fn compact_all(engine: &Engine) {
+        if engine.core.waves.is_some() {
+            engine.wait_for_compaction().unwrap();
+            return;
+        }
         let options = super::super::CompactionPolicy {
             max_overlap: 1,
             ..super::super::CompactionPolicy::default()
@@ -1306,28 +1326,36 @@ mod tests {
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"ingested-later", b"excluded");
         engine.ingest_sorted(&batch).unwrap();
-        let before = engine
-            .core
-            .read_state()
-            .only()
-            .runs
-            .iter()
-            .map(|r| r.id)
-            .collect::<HashSet<_>>();
-        compact_all(&engine);
-        let after = engine
-            .core
-            .read_state()
-            .only()
-            .runs
-            .iter()
-            .map(|r| r.id)
-            .collect::<HashSet<_>>();
-        assert_ne!(
-            before, after,
-            "compaction published while the checkpoint was paused"
-        );
-        assert!(engine.engine_stats().retained_run_bytes > 0);
+        if let Some(pool) = &engine.core.waves {
+            let before = pool.picture(engine.ks().id()).unwrap();
+            compact_all(&engine);
+            let after = pool.picture(engine.ks().id()).unwrap();
+            assert_eq!(after.waiting_rows(), 0);
+            assert!(!Arc::ptr_eq(&before, &after) || before.waiting_rows() == 0);
+        } else {
+            let before = engine
+                .core
+                .read_state()
+                .only()
+                .runs
+                .iter()
+                .map(|r| r.id)
+                .collect::<HashSet<_>>();
+            compact_all(&engine);
+            let after = engine
+                .core
+                .read_state()
+                .only()
+                .runs
+                .iter()
+                .map(|r| r.id)
+                .collect::<HashSet<_>>();
+            assert_ne!(
+                before, after,
+                "compaction published while the checkpoint was paused"
+            );
+            assert!(engine.engine_stats().retained_run_bytes > 0);
+        }
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
@@ -1459,7 +1487,8 @@ mod tests {
         right.checkpoint_to(&dir).unwrap();
         let right_manifest = manifest(&dir);
         assert_eq!(left_manifest.runs[0].id, right_manifest.runs[0].id);
-        assert_ne!(left_manifest.runs[1].id, right_manifest.runs[1].id);
+        let second_id = |m: &Manifest| m.runs.get(1).map_or_else(|| m.waiting[0].id, |r| r.id);
+        assert_ne!(second_id(&left_manifest), second_id(&right_manifest));
         let recovered = Engine::open(&dir, manual()).unwrap();
         assert_eq!(state(&recovered), state(&right));
         fs::remove_dir_all(dir).unwrap();
@@ -1564,7 +1593,11 @@ mod tests {
         engine.flush().unwrap();
         let pause = engine.core.cohorts.pause_worker();
         doomed.put(b"d", b"second run").unwrap();
-        drop(engine.core.begin_flush().unwrap());
+        if engine.core.waves.is_some() {
+            engine.core.rotate_all(None, 0, true);
+        } else {
+            drop(engine.core.begin_flush().unwrap());
+        }
         doomed.put(b"b", b"in memory").unwrap();
         doomed.delete(b"c").unwrap();
         doomed.put(b"e", b"active only").unwrap();
@@ -1595,7 +1628,9 @@ mod tests {
             ErrorKind::KeyspaceDropped
         );
         let at_image = engine.engine_stats();
-        assert!(at_image.retained_run_bytes > 0);
+        if engine.core.waves.is_none() {
+            assert!(at_image.retained_run_bytes > 0);
+        }
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
@@ -1611,34 +1646,39 @@ mod tests {
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();
-        let (groups, doomed_stored, doomed_held) = {
-            let shared = recovered.core.read_shared();
-            let space = &shared.keyspaces[&r_doomed.id()];
-            let groups: Vec<_> = space
-                .levels
-                .checkpoint_runs()
-                .into_iter()
-                .map(|(level, flush, _)| (level, flush))
-                .collect();
-            let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
-            let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
-            (groups, stored, held)
-        };
-        // The frozen and active tables' records are frozen cohorts again.
-        assert_eq!(groups, [(0, 0)]);
-        assert_eq!(recovered.core.cohorts.visible().len(), 2);
-        assert!(
-            at_image.retained_run_bytes >= doomed_stored,
-            "kept runs of dropped keyspace uncharged: retained {} < stored {}",
-            at_image.retained_run_bytes,
-            doomed_stored
-        );
-        assert!(
-            at_image.retained_bytes >= doomed_stored + doomed_held,
-            "kept runs + held of dropped keyspace uncharged: retained {} < {}",
-            at_image.retained_bytes,
-            doomed_stored + doomed_held
-        );
+        if let Some(pool) = &recovered.core.waves {
+            assert!(pool.picture(r_doomed.id()).unwrap().storage().1 > 0);
+            assert_eq!(recovered.core.cohorts.visible().len(), 2);
+        } else {
+            let (groups, doomed_stored, doomed_held) = {
+                let shared = recovered.core.read_shared();
+                let space = &shared.keyspaces[&r_doomed.id()];
+                let groups: Vec<_> = space
+                    .levels
+                    .checkpoint_runs()
+                    .into_iter()
+                    .map(|(level, flush, _)| (level, flush))
+                    .collect();
+                let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
+                let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
+                (groups, stored, held)
+            };
+            // The frozen and active tables' records are frozen cohorts again.
+            assert_eq!(groups, [(0, 0)]);
+            assert_eq!(recovered.core.cohorts.visible().len(), 2);
+            assert!(
+                at_image.retained_run_bytes >= doomed_stored,
+                "kept runs of dropped keyspace uncharged: retained {} < stored {}",
+                at_image.retained_run_bytes,
+                doomed_stored
+            );
+            assert!(
+                at_image.retained_bytes >= doomed_stored + doomed_held,
+                "kept runs + held of dropped keyspace uncharged: retained {} < {}",
+                at_image.retained_bytes,
+                doomed_stored + doomed_held
+            );
+        }
         drop(r_doomed);
         drop(recovered.core.cohorts.pause_worker());
         recovered.close().unwrap();
