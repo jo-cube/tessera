@@ -773,11 +773,11 @@ fn runs_work_over_shared_and_borrowed_storage() {
     }
 }
 
-/// Views own two pointers plus effective sequence and range metadata; storage
-/// type does not enlarge a view because its immutable backing is shared.
+/// A view holds a backing pointer, an optional range pointer, the sequence
+/// bounds and a reclamation flag. Both storage types share the backing.
 #[test]
-fn runtime_descriptor_owns_its_storage_and_an_optional_filter() {
-    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 7]>());
+fn run_views_take_five_words_for_owned_and_borrowed_storage() {
+    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 5]>());
     assert_eq!(size_of::<Run<&[u8]>>(), size_of::<Run<Vec<u8>>>());
 }
 

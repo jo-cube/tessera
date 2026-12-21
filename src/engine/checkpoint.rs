@@ -684,11 +684,8 @@ mod tests {
     }
 
     /// A crash at each boundary of a checkpoint leaves `CURRENT` naming one
-    /// complete generation: the previous one before the rename, the new one
-    /// after, as `checkpoint_committed` reports. The image holds bounded
-    /// views, sequence overrides, several keyspaces and a recreated name;
-    /// recovery opens the old or the new generation whole, with the same
-    /// keyspace IDs, levels, flush groups, bounds and overrides. The next
+    /// complete generation. Recovery must return its exact records, keyspace
+    /// names and IDs, including a dropped and recreated keyspace. The next
     /// checkpoint removes what the crash left and commits normally.
     #[test]
     fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
@@ -702,7 +699,7 @@ mod tests {
         ] {
             let dir = scratch(&format!("rich-{crash:?}"));
             let engine = rich_engine();
-            // Flushed, so that the recovered run shapes are the engine's.
+            // Include the recreated keyspace in the first set of files.
             engine.flush().unwrap();
             engine.checkpoint_to(&dir).unwrap();
             let (old, old_shape) = (every_keyspace(&engine), shape(&engine));
