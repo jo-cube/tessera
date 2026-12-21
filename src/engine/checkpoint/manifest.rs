@@ -60,22 +60,23 @@ pub(super) struct RunEntry {
     pub(super) bounds: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A checkpoint's manifest, version 4. Little-endian throughout:
+/// A checkpoint's manifest, version 5. Little-endian throughout:
 ///
 /// | Offset | Field |
 /// | --- | --- |
 /// | 0 | magic `TSRCKPT\x01` |
-/// | 8 | version `u32`, 4 |
+/// | 8 | version `u32`, 5 |
 /// | 12 | flags `u32`: bit 0, application metadata present |
 /// | 16 | generation, ceiling, run records, next run ID, previous generation, `u64` each |
 /// | 56 | next keyspace ID `u32` |
 /// | 60 | keyspaces `u32`, keyspace table bytes `u32`, runs `u32` |
 /// | 72 | bounds bytes `u64`, metadata bytes `u64` |
 /// | 88 | table files `u32` |
-/// | 92 | keyspace table: per keyspace, ID `u32`, depth `u32`, active dictionary `u64`, prefix filter tag `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
+/// | 92 | catalog bytes `u32` |
+/// | 96 | keyspace table: per keyspace, ID `u32`, depth `u32`, active dictionary `u64`, prefix filter tag `u64`, dictionary count `u32`, name length `u8`, name, dictionary entries (ID `u64`, length and CRC `u32`); ascending IDs |
 /// | | run entries, 80 bytes each: run ID `u128`, keyspace ID `u32`, level `u32`, flags `u32` (bit 0 sequence override, bit 1 bounds), override `u64`, flush `u64`, file length `u64`, run length `u64`, CRC-32 `u32`, bound lengths `u32` twice, dictionary ID `u64`; grouped by keyspace in table order, then by level and flush |
 /// | | table-file entries, 68 bytes each: file ID `u128`, cohort ID `u128`, from `u64`, to `u64`, records `u64`, file length `u64`, CRC-32 `u32`; in sequence order: cohorts oldest first, each cohort's files in one group of adjoining ranges |
-/// | | bounds, then the metadata, then a CRC-32 of everything before it |
+/// | | bounds, then the catalog, then the metadata, then a CRC-32 of everything before it |
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) generation: u64,
@@ -86,6 +87,7 @@ pub(super) struct Manifest {
     pub(super) next_keyspace: u32,
     pub(super) keyspaces: Vec<KeyspaceEntry>,
     pub(super) metadata: Option<Vec<u8>>,
+    pub(super) catalog: Vec<u8>,
     pub(super) runs: Vec<RunEntry>,
     pub(super) tables: Vec<TableEntry>,
 }
@@ -101,6 +103,7 @@ pub(super) struct Lengths {
     pub(super) tables: u64,
     pub(super) bounds: u64,
     pub(super) metadata: u64,
+    pub(super) catalog: u64,
 }
 
 impl Lengths {
@@ -114,6 +117,7 @@ impl Lengths {
             table: u32_at(64),
             runs: u32_at(68),
             tables: u32_at(88),
+            catalog: u32_at(92),
             bounds: u64_at(72),
             metadata: u64_at(80),
         }
@@ -135,6 +139,7 @@ impl Lengths {
             + self.table
             + self.runs * MANIFEST_ENTRY_LEN as u64
             + self.tables * TABLE_ENTRY_LEN as u64
+            + self.catalog
             + self.bounds.min(max_bounds)
             + self.metadata.min(MAX_METADATA_LEN as u64)
             + 4;
@@ -149,7 +154,7 @@ impl Lengths {
 }
 
 /// Refuses a manifest whose first bytes are not this format's: the magic
-/// number, then version 4 with known flags. Needs at least 16 bytes.
+/// number, then version 5 with known flags. Needs at least 16 bytes.
 pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
     if bytes[..8] != MANIFEST_MAGIC {
         return Err(Damage::BadMagic);
@@ -188,6 +193,7 @@ impl Manifest {
                 + self.runs.len() * MANIFEST_ENTRY_LEN
                 + self.tables.len() * TABLE_ENTRY_LEN
                 + bounds_len
+                + self.catalog.len()
                 + metadata.len()
                 + 4,
         );
@@ -219,6 +225,9 @@ impl Manifest {
         bytes.extend_from_slice(&(bounds_len as u64).to_le_bytes());
         bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&table_count.to_le_bytes());
+        let catalog_len = u32::try_from(self.catalog.len())
+            .map_err(|_| io::Error::other("catalog exceeds u32::MAX bytes"))?;
+        bytes.extend_from_slice(&catalog_len.to_le_bytes());
         for keyspace in &self.keyspaces {
             bytes.extend_from_slice(&keyspace.id.to_le_bytes());
             bytes.extend_from_slice(&(keyspace.depth as u32).to_le_bytes());
@@ -265,6 +274,7 @@ impl Manifest {
             bytes.extend_from_slice(min);
             bytes.extend_from_slice(max);
         }
+        bytes.extend_from_slice(&self.catalog);
         bytes.extend_from_slice(metadata);
         let sum = crc(&[&bytes]);
         bytes.extend_from_slice(&sum.to_le_bytes());
@@ -438,7 +448,8 @@ impl Manifest {
             previous: u64_at(48),
             next_keyspace,
             keyspaces,
-            metadata: has_metadata.then(|| bytes[bounds_end..body].to_vec()),
+            catalog: bytes[bounds_end..body - lengths.metadata as usize].to_vec(),
+            metadata: has_metadata.then(|| bytes[body - lengths.metadata as usize..body].to_vec()),
             runs,
             tables,
         })

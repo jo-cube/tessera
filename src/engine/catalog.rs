@@ -892,6 +892,28 @@ impl Catalog {
         }
     }
 
+    pub(super) fn from_stripes(
+        pool: &ChunkPool,
+        space: SpaceId,
+        stripes: Vec<(Id, Batch)>,
+    ) -> Self {
+        let rows = stripes
+            .into_iter()
+            .map(|(id, files)| Row {
+                id,
+                form: Form::Stripe,
+                owner: None,
+                files: files.0,
+                start: 0,
+            })
+            .collect();
+        Self {
+            current: Picture::new(pool.ledger(), space, 0, rows),
+            last_table: 0,
+            jobs: vec![],
+        }
+    }
+
     pub(super) fn pin(&self) -> Arc<Picture> {
         self.current.clone()
     }
@@ -1004,6 +1026,10 @@ impl Catalog {
         );
         self.jobs.push(active);
         Ok(self.publish(rows))
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.jobs.is_empty() && self.current.rows.iter().all(|r| r.form == Form::Stripe)
     }
 
     pub(super) fn active(&self, id: Id) -> bool {

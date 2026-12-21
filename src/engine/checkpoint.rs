@@ -29,7 +29,7 @@
 //! in `run/filter.rs`; recovery validates runs and filter membership (validating each
 //! persisted prefix filter against the rule decoded from its own tag), then
 //! checks copies across runs, without rebuilding filters.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 4; see [`Manifest`])
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 5; see [`Manifest`])
 //! records the keyspaces with their IDs, names, prefix filter rules and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
 //! sequence overrides, the table files, ceiling, next run ID counter and
@@ -112,10 +112,10 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 4;
+const MANIFEST_VERSION: u32 = 5;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
-const MANIFEST_HEADER_LEN: usize = 92;
+const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_ENTRY_LEN: usize = 80;
 const TABLE_ENTRY_LEN: usize = 68;
 const RUNS: &str = "runs";

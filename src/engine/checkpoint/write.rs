@@ -265,6 +265,7 @@ struct ImageCohort {
 }
 
 struct Image {
+    waves: Option<crate::engine::waves::Checkpoint>,
     /// The keyspaces live at the ceiling, by ID.
     keyspaces: Vec<ImageKeyspace>,
     /// The cohorts not yet flushed at the ceiling, oldest first, the active
@@ -314,6 +315,7 @@ impl Core {
             });
         }
         Image {
+            waves: self.waves.as_ref().map(|pool| pool.checkpoint()),
             keyspaces: shared
                 .keyspaces
                 .iter()
@@ -485,12 +487,24 @@ fn write_tables(
 }
 
 fn write_runs(
-    image: &Image,
+    image: &mut Image,
     dir: &Path,
     generation: u64,
     previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
+    let mut catalog = Vec::new();
+    if let Some(waves) = &image.waves {
+        waves
+            .encode(
+                &mut catalog,
+                image
+                    .keyspaces
+                    .iter_mut()
+                    .map(|space| (space.id, &mut space.runs)),
+            )
+            .map_err(io_error(dir))?;
+    }
     let dicts_dir = dir.join(DICTS);
     fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let runs_dir = dir.join(RUNS);
@@ -505,6 +519,7 @@ fn write_runs(
     };
     let mut written = Written {
         manifest: Manifest {
+            catalog,
             generation,
             last_seq: image.ceiling,
             records: {
@@ -655,6 +670,9 @@ fn write_runs(
             crash_point!(Crash::AfterFirstRun, &file);
             sum
         };
+        if image.waves.is_some() {
+            let _ = run.checkpoint(|| published.id).1.set(sum);
+        }
         physical_sums.insert(published.id, sum);
         written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
         written.manifest.runs.push(RunEntry {
@@ -748,14 +766,14 @@ impl Core {
         let _ = fs::remove_file(dir.join(CURRENT_TMP));
         let path = checkpoint_dir(dir, generation);
         fs::create_dir(&path).map_err(io_error(&path))?;
-        let image = self.checkpoint_image();
+        let mut image = self.checkpoint_image();
         #[cfg(test)]
         AFTER_IMAGE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
                 hook();
             }
         });
-        let built = write_runs(&image, dir, generation, previous.as_ref(), metadata);
+        let built = write_runs(&mut image, dir, generation, previous.as_ref(), metadata);
         let written = match built {
             Ok(written) => written,
             Err(Failure::Error(error)) => {

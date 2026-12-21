@@ -190,6 +190,8 @@ pub struct Run<B> {
 
 #[derive(Debug)]
 struct RunBacking<B> {
+    /// All catalog views of this physical file share one disk identity.
+    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
     #[cfg(test)]
     originals: std::collections::BTreeMap<Vec<u8>, u64>,
     cache_id: u64,
@@ -357,6 +359,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         Ok(Self {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
                 #[cfg(test)]
                 originals: Default::default(),
                 charge: None,
@@ -398,6 +401,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         let mut run = Self {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
                 #[cfg(test)]
                 originals: Default::default(),
                 charge: None,
@@ -597,6 +601,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         }
         Run {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
                 #[cfg(test)]
                 originals: Default::default(),
                 charge: None,
@@ -846,6 +851,15 @@ impl<B: AsRef<[u8]>> Run<B> {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn cache_identity(&self) -> u64 {
         self.backing.cache_id
+    }
+
+    pub(crate) fn checkpoint(
+        &self,
+        id: impl FnOnce() -> u128,
+    ) -> &(u128, std::sync::OnceLock<u32>) {
+        self.backing
+            .checkpoint
+            .get_or_init(|| (id(), Default::default()))
     }
 
     pub(crate) fn storage_id(&self) -> usize {

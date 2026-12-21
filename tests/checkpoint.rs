@@ -379,7 +379,7 @@ fn compact_reports(engine: &Engine) -> Vec<crate::engine::CompactionReport> {
 }
 
 /// The manifest's exact run payload boundaries, excluding persisted
-/// filters: the run entries follow the 88-byte header and the keyspace table.
+/// filters: the run entries follow the 96-byte header and the keyspace table.
 fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let current = fs::read(dir.join("CURRENT")).unwrap();
     let generation = u64::from_le_bytes(current[8..16].try_into().unwrap());
@@ -388,7 +388,7 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
         .map(|i| {
-            let at = 92 + table + i * 80;
+            let at = 96 + table + i * 80;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
             let len = u64::from_le_bytes(manifest[at + 52..at + 60].try_into().unwrap()) as usize;
             (dir.join("runs").join(format!("{id:032x}")), len)
@@ -849,11 +849,17 @@ fn a_run_spanning_many_chunks_checkpoints_and_recovers() {
         }
         engine.flush().unwrap();
         let report = engine.checkpoint_to(&scratch.0).unwrap();
-        assert_eq!((report.runs, report.records), (1, 9_000));
-        assert_eq!(run_versions(&scratch.0), vec![6]);
+        let runs = if engine.core.waves.is_some() {
+            engine.engine_stats().runs
+        } else {
+            1
+        };
+        assert!(runs > 0);
+        assert_eq!((report.runs, report.records), (runs, 9_000));
+        assert_eq!(run_versions(&scratch.0), vec![6; runs]);
         let recovered = Engine::open(&scratch.0, options).unwrap();
         let stats = recovered.engine_stats();
-        assert_eq!(stats.runs, 1);
+        assert_eq!(stats.runs, runs);
         if compression == Compression::Uncompressed {
             assert!(stats.pool_in_use_bytes >= 1 << 20);
         }

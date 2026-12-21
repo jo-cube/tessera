@@ -192,12 +192,6 @@ impl Engine {
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
-        if waves::enabled() {
-            return Err(Error::new(
-                ErrorKind::Config,
-                "the keys-first engine cannot open checkpoints",
-            ));
-        }
         let dir = dir.as_ref();
         options.validate()?;
         checkpoint::create_dir(dir)
@@ -215,7 +209,13 @@ impl Engine {
         };
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
             Some((core, metadata)) => (core, metadata),
-            None => (Core::new(&options), None),
+            None => {
+                let mut core = Core::new(&options);
+                if waves::enabled() {
+                    core.enable_waves();
+                }
+                (core, None)
+            }
         };
         Self::start(core, &options, Some((dir.to_owned(), lock)), metadata)
     }

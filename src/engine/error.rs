@@ -241,6 +241,8 @@ impl From<OpenError> for Error {
     fn from(error: OpenError) -> Self {
         let message = error.to_string();
         match error {
+            OpenError::Layout => Self::new(ErrorKind::Config, message),
+            OpenError::MemoryLimit(_) => Self::new(ErrorKind::MemoryLimit, message),
             OpenError::Locked(path) => Self::new(ErrorKind::Locked, message).at(path),
             OpenError::Io { path, error } => {
                 Self::new(ErrorKind::Io, message).at(path).caused_by(error)

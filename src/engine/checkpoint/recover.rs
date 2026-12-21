@@ -121,7 +121,7 @@ pub(in crate::engine) fn recover(
     }
     let mut loaded = load(dir, options)?;
     let metadata = loaded.metadata.take();
-    Ok(Some((loaded.into_core(options), metadata)))
+    Ok(Some((loaded.into_core(options)?, metadata)))
 }
 
 fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
@@ -149,6 +149,8 @@ struct LoadedKeyspace {
 
 /// A committed checkpoint, checked in full before starting any worker.
 pub(super) struct Loaded {
+    manifest_path: PathBuf,
+    catalog: Vec<u8>,
     pub(super) ceiling: u64,
     metadata: Option<Vec<u8>>,
     next_run_id: u64,
@@ -160,12 +162,16 @@ pub(super) struct Loaded {
 }
 
 impl Loaded {
-    pub(super) fn into_core(self, options: &Options) -> Core {
+    pub(super) fn into_core(self, options: &Options) -> Result<Core, OpenError> {
         {
             let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
             ids.1 = ids.1.max(self.next_run_id);
         }
-        let core = Core::with_pool(options, self.pool);
+        let mut core = Core::with_pool(options, self.pool);
+        let mut stripes = Vec::new();
+        if !self.catalog.is_empty() {
+            core.enable_waves();
+        }
         let mut recovered = Vec::with_capacity(self.keyspaces.len());
         for keyspace in self.keyspaces {
             let name: Arc<str> = Arc::from(keyspace.name);
@@ -176,13 +182,18 @@ impl Loaded {
                 keyspace.prefix_filter,
             );
             space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
-            space.runs = keyspace
-                .runs
-                .iter()
-                .map(|(_, _, run)| Arc::clone(run))
-                .collect();
-            space.levels = Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
-            space.directory = Arc::new(RunDirectory::from_levels(&space.levels));
+            if core.waves.is_some() {
+                stripes.push((keyspace.id, keyspace.runs));
+            } else {
+                space.runs = keyspace
+                    .runs
+                    .iter()
+                    .map(|(_, _, run)| Arc::clone(run))
+                    .collect();
+                space.levels =
+                    Levels::recovered(&keyspace.runs, keyspace.depth, options.level_ratio);
+                space.directory = Arc::new(RunDirectory::from_levels(&space.levels));
+            }
             recovered.push((keyspace.id, name, space));
         }
         {
@@ -220,8 +231,24 @@ impl Loaded {
                 );
             }
         }
-        core
+        if let Some(waves) = &core.waves {
+            waves
+                .restore(&core, &self.catalog, stripes)
+                .ok_or_else(|| corrupt(&self.manifest_path, Damage::Order))?;
+            room(&core.chunks, options, 0)?;
+        }
+        Ok(core)
     }
+}
+
+fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
+    if let Some(limit) = options.memory_limit
+        && crate::engine::waves::enabled()
+        && pool.ledger().totals().used().saturating_add(extra) > limit
+    {
+        return Err(OpenError::MemoryLimit(limit));
+    }
+    Ok(())
 }
 
 pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
@@ -380,6 +407,10 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 /// Reads and checks exactly CURRENT's generation under LOCK.
 pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let (_, manifest_path, manifest) = committed_manifest(dir)?;
+    let waves = !manifest.catalog.is_empty();
+    if waves != crate::engine::waves::enabled() {
+        return Err(OpenError::Layout);
+    }
     let pool = ChunkPool::with_slots(
         free_reserve(options.memory_limit),
         options.partition_count() + 1,
@@ -412,6 +443,9 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         .filter(|entry| seen.insert(entry.id))
         .collect();
     let mut read = read_in_order(&files, threads, &manifest_path, |entry| {
+        if waves {
+            room(&pool, options, (entry.len as usize).saturating_mul(2))?;
+        }
         read_run(dir, entry, &pool, &dictionaries)
     })?
     .into_iter();
@@ -473,6 +507,9 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         }) {
             return Err(corrupt(&file, Damage::Order));
         }
+        if waves {
+            let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
+        }
         let largest_block = run.largest_block();
         runs.push((
             entry.level,
@@ -497,6 +534,12 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     let mut directories = Vec::with_capacity(manifest.keyspaces.len());
     let mut workspace = MergeWorkspace::new();
     for runs in &runs_by_keyspace {
+        if waves {
+            // All packed records use sequence zero. Different rows can
+            // legitimately hold different values for the same key.
+            directories.push(RunDirectory::build(&[]));
+            continue;
+        }
         let published: Vec<_> = runs.iter().map(|(_, _, run)| Arc::clone(run)).collect();
         let directory = RunDirectory::build(&published);
         validate_copies(&directory, &mut workspace, &manifest_path, threads)?;
@@ -523,6 +566,8 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         })
         .collect();
     Ok(Loaded {
+        manifest_path,
+        catalog: manifest.catalog,
         ceiling: manifest.last_seq,
         metadata: manifest.metadata,
         next_run_id: manifest.next_run_id,

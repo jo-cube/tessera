@@ -413,7 +413,9 @@ can then leave the current bottom block available for the next key.
 A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.
 An ordered extension can cross waiting rows only above their highest keys,
-including deletions. Waiting runs have no checkpoint representation.
+including deletions. A checkpoint names packed files by physical backing and
+records stripe order and the high key separately. A directory uses the
+storage layout of the engine that wrote its checkpoint.
 
 ### Wave admission
 

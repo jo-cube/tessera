@@ -593,6 +593,7 @@ fn recovery_names_each_resealed_inconsistency() {
             runs: manifest.runs.clone(),
             tables: manifest.tables.clone(),
             metadata: manifest.metadata.clone(),
+            catalog: manifest.catalog.clone(),
             ..manifest
         };
         change(&mut copy);
@@ -951,6 +952,7 @@ fn recovery_names_each_resealed_inconsistency() {
                 runs: pf_manifest.runs.clone(),
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
+                catalog: pf_manifest.catalog.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;
@@ -1063,6 +1065,7 @@ fn recovery_names_each_resealed_inconsistency() {
                 runs: pf_manifest.runs.clone(),
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
+                catalog: pf_manifest.catalog.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;
@@ -1127,7 +1130,7 @@ fn recovery_names_each_resealed_inconsistency() {
 fn recovery_names_an_unsupported_manifest_version() {
     let scratch = Scratch::new("manifest-version");
     let manifest = keyspace_checkpoint(&scratch);
-    for version in [0, 1, 3, 5, u32::MAX] {
+    for version in [0, 1, 3, 4, 6, u32::MAX] {
         let mut bytes = manifest.encode().unwrap();
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
         reseal(&mut bytes);

@@ -12,6 +12,8 @@ use std::sync::Condvar;
 use std::time::{Duration, Instant};
 
 mod flush;
+mod persist;
+pub(super) use persist::Snapshot as Checkpoint;
 #[cfg(test)]
 mod tests;
 
@@ -390,6 +392,10 @@ impl Pool {
     }
 
     pub(super) fn enqueue(&self, core: &Core, cohort: Arc<Cohort>) {
+        self.enqueue_through(core, cohort, core.current_seq());
+    }
+
+    fn enqueue_through(&self, core: &Core, cohort: Arc<Cohort>, through: u64) {
         let shared = core.read_shared();
         let mut s = self.state.lock().unwrap();
         s.parked = false;
@@ -402,7 +408,7 @@ impl Pool {
             .tables()
             .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
             .sum();
-        debug_assert!(s.planner.stop().is_none());
+        // Recovery can also enqueue the active tail after a full queue.
         // Backlog at handover measures whether this machine can keep up.
         let writers = if s.planner.idle() {
             Writers::Light
@@ -421,7 +427,7 @@ impl Pool {
             Table {
                 // Freeze still owns all partition locks. Even a wide write
                 // reserves its sequences under those locks.
-                through: core.current_seq(),
+                through,
                 cohort,
                 plan: None,
                 slices: BTreeMap::new(),

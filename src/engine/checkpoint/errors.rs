@@ -191,6 +191,8 @@ impl fmt::Display for Damage {
 #[derive(Debug)]
 #[non_exhaustive]
 pub(crate) enum OpenError {
+    Layout,
+    MemoryLimit(usize),
     /// Another operation or process holds the directory's `LOCK`.
     Locked(PathBuf),
     /// A file could not be read.
@@ -217,6 +219,11 @@ pub(crate) enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Layout => f.write_str("checkpoint and engine use different storage layouts"),
+            Self::MemoryLimit(limit) => write!(
+                f,
+                "recovery needs more than the memory limit of {limit} bytes"
+            ),
             Self::Locked(path) => write!(
                 f,
                 "{} is locked by another engine or process",
