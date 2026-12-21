@@ -28,7 +28,11 @@
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership (validating each
 //! persisted prefix filter against the rule decoded from its own tag), then
-//! checks copies across runs, without rebuilding filters.
+//! checks copies across levels, without rebuilding filters.
+//! Wave catalogs also name immutable key streams and value backings in
+//! `runs/`. Key files include the encoded keys, restart index, filter
+//! tags and references to the value pages. Recovery validates each key
+//! and its page reference before installing any catalog.
 //! `ckpt-<20-digit generation>/MANIFEST` (manifest format 5; see [`Manifest`])
 //! records the keyspaces with their IDs, names, prefix filter rules and level depths, the next
 //! keyspace ID, each run's keyspace, level and level-0 flush group, effective
@@ -308,6 +312,9 @@ mod robustness;
 
 #[cfg(test)]
 mod table_tests;
+
+#[cfg(test)]
+mod waiting_tests;
 
 #[cfg(test)]
 mod tests {
