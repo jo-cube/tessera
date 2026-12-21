@@ -167,7 +167,7 @@ impl Snapshot {
         Self {
             view: Arc::new(view),
             engine: shared.id,
-            pool: Arc::clone(&shared.pool),
+            pool: Arc::clone(&shared.core.reader_pool),
             blocks: shared.core.blocks.clone(),
         }
     }
@@ -494,6 +494,25 @@ impl Pool {
             .unwrap_or(0)
     }
 
+    /// A writer about to refuse a write can discard idle slots. A
+    /// point lookup borrows its slot in place, so skip locked slots.
+    pub(super) fn reclaim_idle(&self, ceiling: usize) {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            let mut idle = match slot.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if idle.charge.bytes() != 0 {
+                idle.take();
+                if self.ledger.totals().used() < ceiling {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Frees every thread's idle buffers. Under [`Pool::with_buffers`] on this
     /// thread it panics with [`REENTERED`] instead of waiting for the slot
     /// that call holds.
@@ -522,10 +541,12 @@ enum Source<'a> {
 /// snapshot, from [`Snapshot::reader`].
 ///
 /// A reader owns buffers reused from the calling thread and engine. Dropping
-/// it returns one idle set to that thread; engine drop or thread exit frees
-/// idle buffers. Decoding storage, contexts and result vectors are reused
-/// without allocation. Values borrow it until its next call. `Send`, not
-/// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
+/// it returns one idle set to that thread. Memory pressure, engine drop or
+/// thread exit can free idle buffers. The reader reuses decoding storage,
+/// contexts and result vectors without allocation once they have enough
+/// capacity. Values borrow it until its next call. Use one reader per
+/// thread. A moved reader returns buffers on its new thread. A reader
+/// implements `Send` and has no `Sync` implementation.
 /// Point lookups memoize up to two decoded candidate blocks in
 /// their existing buffers, using immutable run identities without owning runs.
 /// Any block up to the retained scratch bound (1 MiB per buffer, at most 2 MiB
@@ -585,7 +606,7 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn latest(shared: &'a handle::Shared) -> Self {
-        Self::new(Source::Latest(shared), &shared.pool)
+        Self::new(Source::Latest(shared), &shared.core.reader_pool)
     }
 
     fn new(source: Source<'a>, pool: &'a Pool) -> Self {
@@ -971,7 +992,7 @@ pub(super) fn get_latest(
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     let partition = shared.core.partition_of(key);
-    shared.pool.with_buffers(|buffers| {
+    shared.core.reader_pool.with_buffers(|buffers| {
         shared
             .core
             .get(shared, partition, keyspace, key, buffers)

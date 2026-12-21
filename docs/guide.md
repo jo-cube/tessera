@@ -276,7 +276,9 @@ readers. Measure peak resident memory separately.
 
 At the ceiling the engine sheds caches, lets workers finish outstanding
 work, seals waiting files and tries to reclaim older versions. A populated
-keyspace can use a shared reserve for deletes. If relief fails, an atomic
+keyspace can use a shared reserve for deletes. Before refusing a write,
+the engine can also discard idle reader buffers. Buffers in use stay
+with their readers. If relief fails, an atomic
 write returns `ErrorKind::MemoryLimit` without changing any key. For
 `write_each`, check the unapplied positions. Reads continue. Release old
 snapshots, drop unneeded keyspaces or allow more memory.

@@ -421,7 +421,12 @@ impl Core {
         if pool.relieve(self, ceiling, reserve_eligible)? {
             return Ok(ceiling);
         }
-        let used = ledger.totals().used();
+        let totals = ledger.totals();
+        let mut used = totals.used();
+        if used >= ceiling && totals.held(Account::Readers) != 0 {
+            self.reader_pool.reclaim_idle(ceiling);
+            used = ledger.totals().used();
+        }
         if used >= ceiling {
             return Err(UpdateError::MemoryLimit { used, limit });
         }

@@ -428,6 +428,8 @@ struct Core {
     active_charge_step: usize,
     /// Active readers' directory caches, cleared after runs are retired.
     reader_caches: Mutex<Vec<Weak<ReaderCache>>>,
+    /// Idle buffers the engine can reclaim under memory pressure.
+    reader_pool: Arc<read::Pool>,
     background_threads: usize,
     /// Routes keys to partitions; see [`Options::partition_key`].
     partition_key: PartitionKey,
@@ -584,6 +586,7 @@ impl Core {
                 flush_totals: FlushReport::default(),
             }),
             reader_caches: Mutex::new(Vec::new()),
+            reader_pool: Arc::new(read::Pool::new(&ledger)),
             background_threads: options.background_threads,
             partition_key: options.partition_key,
             checkpointing: Mutex::new(()),

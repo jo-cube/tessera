@@ -270,7 +270,7 @@ fn multi_get_keeps_input_order_and_reuses_its_result_vector() {
 #[test]
 fn readers_return_their_buffers_to_the_pool() {
     let (engine, ks, _) = layered();
-    let pool = &engine.shared.pool;
+    let pool = &engine.core.reader_pool;
     let free = pool.len();
     let mut reader = engine.reader();
     assert_eq!(pool.len(), free.saturating_sub(1));

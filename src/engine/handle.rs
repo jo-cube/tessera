@@ -55,7 +55,6 @@ pub(super) struct Shared {
     /// Set once every stripe is locked exclusively during [`Engine::close`],
     /// allowing cheap lock-free pre-checks before running caller callbacks.
     closed: std::sync::atomic::AtomicBool,
-    pub(super) pool: Arc<read::Pool>,
     /// The metadata of the latest committed checkpoint.
     metadata: Mutex<Option<Vec<u8>>>,
     #[cfg(feature = "diagnostics")]
@@ -121,7 +120,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.core.stop_writers();
         let _ = self.stop_workers();
-        self.pool.clear();
+        self.core.reader_pool.clear();
         let caches = self
             .core
             .reader_caches
@@ -223,7 +222,6 @@ impl Engine {
             workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
-            pool: Arc::new(read::Pool::new(core.chunks.ledger())),
             metadata: Mutex::new(metadata),
             #[cfg(feature = "diagnostics")]
             last_checkpoint: Mutex::new(None),
