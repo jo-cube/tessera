@@ -5,27 +5,33 @@ maps the repository and states the rules that apply to every change.
 
 ## Where things live
 
-- `src/lib.rs`: crate root and public re-exports.
-- `src/engine.rs`, `src/engine/`: engine core, public handles (`handle.rs`),
-  batches (`batch.rs`, `batch/`: `each.rs`, `wide.rs`), per-partition write
-  queue (`write_queue.rs`), planner (`planner.rs`, `planner/`), catalog
-  (`catalog.rs`, `catalog/`), worker pool (`waves.rs`, `waves/`), frozen cohorts
-  (`cohorts.rs`), bulk ingestion (`ingest.rs`), record cache
-  (`records.rs`), reads (`read.rs`, `multi.rs`), admission (`resources.rs`),
-  checkpoints (`checkpoint.rs`, `checkpoint/`), options (`options.rs`), errors
-  (`error.rs`).
-- `src/memtable.rs`, `src/memtable/`: copy-on-write B+ tree and chunk arena.
-- `src/run/`: sorted runs, adaptive Zstandard blocks, dictionaries, filters.
-- `src/block/`: prefix-compressed block encoder and reader.
-- `src/chunk.rs`: pooled 1 MiB chunk allocator and counters.
-- `tests/`: integration suites (`api`, `batch`, `checkpoint`, `compaction`,
-  `engine`, `keyspaces`, `memory`, `process`, `snapshot`, plus `diagnostics`-gated
-  `lookup_allocations`, `retention`, `ledger` and `workspace`). Most engine
-  unit suites live in `src/engine/*_tests.rs`.
+- `src/lib.rs` exports the library. `src/engine.rs` owns the shared engine
+  state. In `src/engine/`, start at `handle.rs`, `keyspaces.rs`, `options.rs`
+  and `error.rs` for the public contract.
+- Writes enter `write_queue.rs`, `batch.rs`, `batch/{wide,each}.rs` or
+  `ingest.rs`. See `commits.rs` for visibility and `cohorts.rs` for rotation.
+- `planner.rs` schedules jobs. `waves.rs` and `waves/` run the pool and
+  flush frozen tables. `worker.rs` defines pool status and failures.
+  `catalog.rs` and `catalog/` cover file selection, interval cuts, builds,
+  publication and reads.
+- `read.rs`, `pins.rs`, `tables.rs`, `multi.rs` and `records.rs` cover readers,
+  pinned sources, table scans, multi-get and the record cache.
+  `checkpoint.rs` and `checkpoint/` write and recover a generation.
+- `src/memtable.rs` and `src/memtable/` implement the tree and arena.
+  `src/run/` holds packed runs, the block cache, filters, dictionaries
+  and waiting keys with shared value pages. `src/block/` codes block records.
+- `src/chunk.rs` pools chunks. `src/ledger.rs` tracks charges.
+  `src/engine/resources.rs` controls admission and `src/engine/diagnostics.rs`
+  exposes internal counters to tools and tests.
+- `tests/` contains suites included by `src/engine.rs` for private hooks,
+  the standalone `process` test and four `diagnostics` integration targets
+  (`lookup_allocations`, `retention`, `ledger`, `workspace`). Other unit tests
+  live with the modules they exercise.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,
   `hot_reads`, `materialized_view`, `stream_state`).
-- `tools/`: `counters.rs` (`diagnostics` counters), `tools/bench/` (macOS
-  RocksDB and A/B harness), `tools/entropy/`.
+- [`tools/`](tools/README.md) contains counters and memory probes.
+  [`tools/bench/`](tools/bench/README.md) contains the comparison and replay
+  drivers. `tools/entropy/` measures compression.
 - `scripts/`: `validate.sh` (Linux container runner), `repeat.py`,
   `release.py`, `coverage.py`.
 - `docs/`: [guide](docs/guide.md), [options](docs/options.md),
@@ -39,7 +45,7 @@ maps the repository and states the rules that apply to every change.
   See [docs/development.md](docs/development.md#container-validation) for
   commands, limits and how to test a separate source checkout.
 - **Safe Rust, no new dependencies.** Keep `#![forbid(unsafe_code)]`. Do not
-  add crate dependencies beyond `crc32fast` and `zstd-sys` (`zstd-safe`).
+  add crate dependencies beyond `crc32fast` and `zstd-safe` (bundled `zstd-sys`).
 - **Build every feature set.** Check both `cargo check --lib` and
   `cargo check --lib --features diagnostics` (plus `cargo fmt --check`) before
   committing.
