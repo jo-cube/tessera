@@ -175,6 +175,8 @@ impl Pictures {
     }
 
     fn insert(&mut self, id: u32, next: Arc<Picture>) {
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe_catalog(id, self.live.get(&id).map(AsRef::as_ref), Some(&next));
         let old = self.live.insert(id, next);
         self.remember(old);
     }
@@ -563,6 +565,8 @@ impl Pool {
         let space = s.spaces.remove(&id)?;
         let mut pictures = self.pictures.lock().unwrap();
         let old = pictures.live.remove(&id);
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe_catalog(id, old.as_deref(), None);
         pictures.remember(old);
         drop(pictures);
         s.planner.drop_space(id);

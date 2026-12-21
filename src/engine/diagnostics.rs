@@ -819,11 +819,14 @@ mod streaming_tests {
         }
         let mut reader = engine.reader();
         assert!(reader.get(&ks, b"b").unwrap().is_none());
-        assert_eq!(reader.counters().filter_probes, 2);
+        // A packed bottom row has no key filter. Only the newer
+        // waiting row contributes a probe on that layout.
+        let probes = if engine.core.waves.is_some() { 1 } else { 2 };
+        assert_eq!(reader.counters().filter_probes, probes);
         assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"new"[..]));
-        assert_eq!(reader.counters().filter_probes, 3);
+        assert_eq!(reader.counters().filter_probes, probes + 1);
         assert!(reader.get(&ks, b"0").unwrap().is_none());
-        assert_eq!(reader.counters().filter_probes, 3);
+        assert_eq!(reader.counters().filter_probes, probes + 1);
         let shape = streaming_shape(&engine);
         assert_eq!(
             shape.runs_per_level.iter().sum::<usize>(),
@@ -846,7 +849,11 @@ mod streaming_tests {
             engine.flush().unwrap();
         }
         let shape = streaming_shape(&engine);
-        assert_eq!(shape.level0_runs, 3);
+        if engine.core.waves.is_some() {
+            assert_eq!((shape.level0_runs, shape.bottom_runs), (0, 3));
+        } else {
+            assert_eq!(shape.level0_runs, 3);
+        }
         assert_eq!(shape.max_overlap, 1);
         assert_eq!(shape.max_overlap, engine.engine_stats().max_overlap);
     }
@@ -868,7 +875,7 @@ mod streaming_tests {
         assert!(depth >= 1);
         assert_eq!(map.len(), 1);
         let (&run_id, &level) = map.iter().next().unwrap();
-        assert_eq!(level, 0);
+        assert_eq!(level, usize::from(engine.core.waves.is_some()));
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);
@@ -893,9 +900,16 @@ mod streaming_tests {
         let counters = reader.counters();
         assert_eq!(counters.blocks_loaded as usize, events.len());
         assert!(counters.crc_bytes > 0);
-        assert!(counters.filter_probes >= 2_000);
-        assert!(counters.filter_false_positives > 0);
-        assert!(counters.filter_false_positives < 100);
+        if engine.core.waves.is_some() {
+            assert_eq!(
+                (counters.filter_probes, counters.filter_false_positives),
+                (0, 0)
+            );
+        } else {
+            assert!(counters.filter_probes >= 2_000);
+            assert!(counters.filter_false_positives > 0);
+            assert!(counters.filter_false_positives < 100);
+        }
         assert!(maintenance(&engine).write_locks >= 2_000);
     }
 }
@@ -939,6 +953,34 @@ pub(super) fn observe_publication(id: u32, old: &super::RunDirectory, new: &supe
             removed,
         });
     }
+}
+
+pub(super) fn observe_catalog(
+    id: u32,
+    old: Option<&super::catalog::Picture>,
+    new: Option<&super::catalog::Picture>,
+) {
+    let Some(observer) = PUBLICATION_OBSERVER.get() else {
+        return;
+    };
+    let identities = |picture: Option<&super::catalog::Picture>| {
+        picture
+            .into_iter()
+            .flat_map(|p| p.files())
+            .filter_map(|(_, f)| match &f.data {
+                super::catalog::Data::Packed(run) => Some(run.cache_identity()),
+                super::catalog::Data::Waiting(_) => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    observer(Publication {
+        keyspace: id,
+        generation: new.map_or(0, |p| p.generation),
+        removed: identities(old)
+            .difference(&identities(new))
+            .copied()
+            .collect(),
+    });
 }
 
 /// Current directory generations in engine-local keyspace-number order.
@@ -1074,9 +1116,19 @@ mod cache_trace_tests {
             .unwrap();
         assert!(!second.removed.contains(&source));
         drop(events);
-        let mut merge = MergeWorkspace::new();
-        while compact_step(&engine, &mut merge).unwrap() {}
-        engine.wait_for_compaction().unwrap();
+        if let Some(pool) = &engine.core.waves {
+            // An ordered extension needs no rewrite. Overwrite the first
+            // key, then track the fold independently of record invalidation.
+            ks.put(b"a", b"first").unwrap();
+            engine.flush().unwrap();
+            let overwrite = directory_generations(&engine)[0].1;
+            pool.tidy(&engine.core);
+            assert_eq!(directory_generations(&engine)[0].1, overwrite);
+        } else {
+            let mut merge = MergeWorkspace::new();
+            while compact_step(&engine, &mut merge).unwrap() {}
+            engine.wait_for_compaction().unwrap();
+        }
         let generation = directory_generations(&engine)[0].1;
         assert_ne!(generation, second_generation);
         assert!(
