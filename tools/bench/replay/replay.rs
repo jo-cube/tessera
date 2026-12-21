@@ -277,6 +277,7 @@ fn cut(engine: &Engine, phase: &str) {
     report("running", u64::from(status.running));
     report("busy", u64::from(status.busy));
     report("frozen", stats.frozen_tables as u64);
+    report("max_waiting_rows", stats.max_waiting_rows as u64);
     report("waiting_files", stats.waiting_files as u64);
     report("max_stripes", stats.max_stripes as u64);
     report("files", stats.runs as u64);
@@ -501,7 +502,7 @@ pub fn run() {
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
         metric("load_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
-// Watch for quiet work after draining the runnable queue.
+        // Watch for quiet work after draining the runnable queue.
         let mut last = None;
         let mut still = 0;
         let mut stable = false;
@@ -826,6 +827,7 @@ fn footprint(
         ("reader", s.reader_bytes),
         ("build_output", s.build_output_bytes),
         ("build_workspace", s.build_workspace_bytes),
+        ("max_waiting_rows", s.max_waiting_rows),
         ("waiting_files", s.waiting_files),
         ("max_stripes", s.max_stripes),
     ] {

@@ -431,7 +431,6 @@ impl Filter {
         for pair in args.chunks(2) {
             let value = pair.get(1).cloned().expect("a filter needs a value");
             match pair[0].as_str() {
-                "--mode" => assert_eq!(value, "memory", "mode must be memory"),
                 "--dataset" => f.datasets = value,
                 "--engine" => f.engines = value,
                 "--case" => f.cases = value,
