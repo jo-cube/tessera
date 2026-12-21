@@ -1,19 +1,31 @@
 # Diagnostics
 
-`cargo run --release --features diagnostics --example counters` prints work
-and memory counters by stripe for four default scenarios: grouped JSON (`A`) and
+Use the [container runner](../docs/development.md#container-validation).
+For a small run with a second sample after advancing fold deadlines, use
+
+```sh
+scripts/validate.sh exec 300 cargo run --locked --release --features diagnostics \
+  --example counters -- --scale 9 --settle A
+```
+
+Without arguments the counters example runs grouped JSON (`A`) and
 weak locality (`B`), each 2,097,152 keys with 600-byte values; `A-large`,
 4,194,304 keys with 48-byte values; and `small`, 16,777,216 keys (20-byte
 structured keys, ~52-byte compact JSON values). Each loads keys in random order
-with automatic flushes, updates half of them at random, waits for background
-compaction and checks every read path against an independent value oracle.
+with automatic flushes, updates half of them at random, flushes the active
+tail, waits for runnable work and checks sampled gets, multi-get and a full
+scan against an independent value oracle.
 
 CSV rows report work by destination, stored bytes by component, blocks
 and records by stripe, decoded bytes per get, blocks per scan, write
 amplification and writer waits. [wave_state](../docs/guide.md#checking-a-wave-catalog)
-reports pending folds, depth and cumulative cache hits and misses.
+reports drain and tidy flags, frozen tables, waiting files, maximum packed
+depth, pending folds and cumulative cache hits and misses. The `stripe`
+rows label waiting data `waiting`. Packed positions start at 1 with the
+oldest stripe aligned to the last slot (`-bottom`) across keyspaces.
+`packed_slots` includes at least one slot even with no packed files.
 See [catalog accounting](../ARCHITECTURE.md#catalog).
-`--settle` requests eager compaction and measures again.
+`--settle` advances folds and measures again. Check `tidy` for work still parked.
 `--variant LABEL` labels the rows and `--scale SHIFT` runs smaller scenarios;
 name scenarios to run only those. `clustered` (time-ordered load of grouped
 JSON, then updates to the newest 10% of entities) and `grouped-random`
@@ -30,10 +42,10 @@ curve (exact LRU stack distance and S3-FIFO hit rates for N ∈ {16, 64, 256,
 1024, 4096} blocks alongside the decoded bytes those N blocks occupy), followed
 by a scrambled Zipfian update phase (θ = 0.99) and re-measured reads.
 `--read-shapes` measures point gets with 0%, 50% and 100% misses (filter
-probes, false positives, decoded bytes per miss and per-level block decodes),
-absent-prefix scans, and short scans of 1, 5 and 10 records with per-level
-block and decoded-byte breakdowns. `--reuse` settles the oldest stripe, then
-prints work per get (blocks, decoded, CRC bytes, filter probes, per-level mean
+probes, false positives, decoded bytes per miss and per-stripe block decodes),
+absent-prefix scans, and short scans of 1, 5 and 10 records with per-stripe
+block and decoded-byte breakdowns. `--reuse` advances folds, then
+prints work per get (blocks, decoded, CRC bytes, filter probes, per-stripe mean
 raw block length) for uniform hits, uniform in-range misses, Zipfian hits
 (θ = 0.99, 0.80) and Zipfian misses (absent keys drawn over a miss space as
 large as the live set), and byte-capacity cache curves at 0.25, 1, 4, 16 and
@@ -55,15 +67,7 @@ compares no prefix filter, `Segments` and `SegmentsUpTo` by filter bits and
 prefix hashes per record and, with two levels, by blocks decoded per absent
 and present prefix scan.
 
-`--c2` recompresses evenly spaced segments of the oldest stripe (at least
-64 MiB raw) as the builder does, with Zstandard `targetCBlockSize` and
-`maxBlockSize` variants, and prints stored bytes, raw bytes an early-stopping
-point read would decode, and relative decompression time. `--dict-scope`
-settles the oldest stripe, takes consecutive segments and evaluates reusing one
-segment's dictionary across subsequent segments under fixed scope multipliers
-and stopping rules, reporting per-offset frame drift, frames plus dictionaries
-bytes per record and decode time per frame. `--write-only`
-stops after the drain, for profiling. `--worst` also measures reads and
+`--write-only` stops after the drain, for profiling. `--worst` also measures reads and
 memory during a bounded burst of random updates. `--memtable VALUE_LEN` (with `tools-memory`,
 optional `--memtable-key KEY_LEN`, default 16) fills one memtable to its
 budget with random keys and prints its live heap per entry beyond key and
@@ -101,14 +105,20 @@ scripts/validate.sh exec 1200 cargo run --locked --release \
   --manifest-path tools/entropy/Cargo.toml -- A B A-large small
 ```
 
-The harness settles the oldest stripe and samples evenly spaced segments. It
-inspects stored frames, checks that raw-dictionary recompression reproduces
-them and verifies every decoded block in each mode. Timed single-thread
-replays rotate variant order. Build and dictionary-load rows use thread CPU
-time. Build measurements start with encoded raw blocks and sampled dictionary
-content.
+The harness advances folds, then samples evenly spaced physical Zstandard
+runs from the oldest packed stripes. It reconstructs the implied frame
+headers and verifies decoded blocks. `V0` and `V1` decode the original
+frames with dictionary bytes or prepared tables. `V2a` and `V2b` do the
+same after finalizing new tables over the sampled dictionary content.
+`V3` recompresses with raw literals. The experiment charges a dictionary per
+sample, even when several runs share one in the engine.
 
-- `sample` gives sampled segment, frame, raw-byte and record counts.
+Single-thread replays rotate variant order. Build and dictionary-load rows
+use thread CPU time. Builds start with encoded raw blocks. `parity` counts
+frames that differ on recompression. Differences are expected because the
+builder can separate keys and values and use a prepared dictionary.
+
+- `sample` gives sampled run, frame, raw-byte and record counts.
 - `layout` gives frame and Zstandard block counts, then total, header,
   raw-block, RLE-block, literal-section and sequence-section bytes.
 - `mode` gives each literal or sequence mode's section count and explicit
@@ -120,7 +130,7 @@ content.
 - `timing` gives the repeat number, wall nanoseconds to decode the sample,
   thread CPU nanoseconds to build it, and the portions spent finalizing
   dictionaries and digesting DDicts.
-- `proof` gives segment counts sampled, spliced and accepted by zstd, followed
+- `proof` gives run counts sampled, spliced and accepted by zstd, followed
   by verified frames and the counts that reused dictionary Huffman or FSE
   tables.
 
@@ -138,10 +148,10 @@ The CSV stream contains:
   the optional second mutation replay.
 - `write,keyspace,key_hex,value_hash`: original mutation order, including deletes
   (value hash `0`).
-- `publication,keyspace,generation,removed`: a changed directory and semicolon
-  separated backing identities absent from its new run set. A level-only move
-  preserves the generation and emits no event. Removal from the directory does
-  not mean the backing's last reader or snapshot has released it.
+- `publication,keyspace,generation,removed`: a publication and the
+  semicolon-separated packed backing identities absent from the new
+  catalog. A publication can preserve the generation. Readers or snapshots
+  may still hold removed backings.
 - `map,keyspace,key_hex,generation,value_len,probes`: one row per settled live
   key. Each semicolon separated probe is
   `cache_id:block:decoded_len:compressed:buffer:memo_hit`. Compression and memo
@@ -159,8 +169,7 @@ reading ten keys after each mutation (`TESSERA_CACHE_MIXED_MAX` bounds the get
 count; `0` emits only `load` source reads). Reads cycle through the original
 mutation order restricted to settled live keys. These rows use `get` with the
 `realget` schema. Original source reads appear only in the initial `load`
-phase. This mode preserves real flush and compaction publications, rather than
-simulating an invalidation frequency. Scans are not exported.
+phase. This mode observes actual catalog publications. Scans are not exported.
 
 For a real-engine policy check, add `--cache-requests PATH.csv`, optionally
 `--cache-bytes BYTES` (default off) and `--cache-readers COUNT` (1–128). Each

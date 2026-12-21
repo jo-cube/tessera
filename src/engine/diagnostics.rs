@@ -366,9 +366,8 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
 }
 
 pub use crate::run::SegmentSample;
-/// Every `every`-th Zstandard segment of every keyspace's bottom-stripe
-/// physical runs, decoded, with its dictionary and the builder's
-/// block-size hint.
+/// Every `every`-th physical Zstandard run in the oldest packed stripes,
+/// decoded, with its dictionary and an estimated block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let pictures = engine.core.waves.pictures();
     let stripes = aligned_stripes(&pictures);
