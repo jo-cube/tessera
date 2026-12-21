@@ -132,7 +132,7 @@ fn update_customers(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-view-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
 
     let mut options = Options::default();
     options.record_cache_size = 4 << 20;
@@ -171,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     engine.write(&batch)?;
+    drop(batch);
     let rebuilt_offset = u64::from(INITIAL_PER_CUSTOMER) * CUSTOMERS.len() as u64;
     engine.checkpoint_with(&rebuilt_offset.to_be_bytes())?;
 
@@ -220,6 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // All writers have joined: no writes can race with this metadata checkpoint.
     let next_offset = rebuilt_offset + u64::from(EXTRA_PER_CUSTOMER) * CUSTOMERS.len() as u64;
     engine.checkpoint_with(&next_offset.to_be_bytes())?;
+    drop((rows, by_status, agg));
     engine.close()?;
 
     // 3. Reopen: verify expected keyspaces, the recovered view and log offset.

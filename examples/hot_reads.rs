@@ -15,11 +15,8 @@ fn key(i: u32) -> Vec<u8> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Both caches stay off by default here: frequent flushes invalidate
-    // record-cache entries, and scattered keys gain little from the block cache. For
-    // read-heavy workloads, enable `record_cache_size` when hot read keys are
-    // cold for writes, or `block_cache_size` when threads read neighbouring
-    // keys.
+    // Both caches default to off. Try the record cache for repeated reads
+    // of rarely updated keys or the block cache for nearby keys.
     let engine = Engine::in_memory(Options::default())?;
     let items = engine.keyspace("items")?;
     let mut batch = WriteBatch::new();
@@ -31,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     engine.write(&batch)?;
+    drop(batch);
+    // Exercise reads from packed files as well as the writer's active table.
+    engine.flush()?;
+    engine.wait_for_compaction()?;
 
     let stop = AtomicBool::new(false);
     thread::scope(|scope| -> tessera::Result<()> {
