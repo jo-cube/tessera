@@ -151,9 +151,15 @@ pub(super) fn decode_table<'a>(
         return Err(Damage::Table);
     }
     let end = body - 8;
-    let mut records = Vec::with_capacity(entry.records as usize);
+    // Admission budgeted exactly this count. Neither a large claim nor
+    // extra records beyond a small claim may grow the allocation.
+    let count = usize::try_from(entry.records).map_err(|_| Damage::Table)?;
+    if count > (end - HEADER_LEN) / MIN_RECORD {
+        return Err(Damage::Table);
+    }
+    let mut records = Vec::with_capacity(count);
     let mut at = HEADER_LEN;
-    while at < end {
+    for _ in 0..count {
         let fixed = bytes[..end].get(at..at + MIN_RECORD).ok_or(Damage::Table)?;
         let key_word = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let next = u32::from_le_bytes(fixed[4..].try_into().unwrap());
@@ -194,7 +200,7 @@ pub(super) fn decode_table<'a>(
         at += value_len;
         records.push(Record { key, seq, value });
     }
-    if records.len() as u64 != entry.records {
+    if at != end {
         return Err(Damage::Table);
     }
     let mut seqs: Vec<u64> = records.iter().map(|record| record.seq).collect();

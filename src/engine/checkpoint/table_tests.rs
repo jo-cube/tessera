@@ -296,3 +296,37 @@ fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_table_count_must_fit_the_records_before_allocation() {
+    let mut bytes = vec![];
+    let mut entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| {
+        write(crate::block::Record {
+            key: b"\0k",
+            seq: 1,
+            value: crate::block::Value::Tombstone,
+        })
+    })
+    .unwrap();
+    let trailer = bytes.len() - 12;
+    entry.records = u64::MAX;
+    bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
+    entry.sum = crc(&[&bytes[..trailer + 8]]);
+    bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
+    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::Table)));
+}
+
+#[test]
+fn a_table_cannot_have_more_records_than_sequence_numbers() {
+    let dir = scratch("table-count");
+    let engine = Engine::in_memory(partitions(1)).unwrap();
+    engine.ks().put(b"k", &[0; 32]).unwrap();
+    engine.checkpoint_to(&dir).unwrap();
+    let mut image = manifest(&dir);
+    image.tables[0].records = 2;
+    assert!(matches!(
+        Manifest::decode(&image.encode().unwrap()),
+        Err(Damage::Order)
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}

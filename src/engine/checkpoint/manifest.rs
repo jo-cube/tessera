@@ -534,6 +534,7 @@ fn decode_tables(
             || table.from >= table.to
             || table.to > ceiling
             || table.records == 0
+            || table.records > table.to - table.from
             || table.len < min_table_len(table.records)
             || (continues && tables.last().unwrap().to != table.from)
             || (!continues && !cohorts.insert(table.cohort))
