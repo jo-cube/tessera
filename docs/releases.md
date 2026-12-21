@@ -74,8 +74,7 @@ Other Unix platforms are untested.
 - Open snapshots and latest-state scans retain the runs and memtables they see
   until dropped, counting toward writer admission.
 - Keyspace counts are bounded; see [Limits](guide.md#limits).
-- A panicking background worker stops permanently and is reported by
-  `Engine::close`.
+- Worker panics are reported by `Engine::close`. See [retry behaviour](guide.md#errors).
 
 ## Releasing
 

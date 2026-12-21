@@ -602,7 +602,7 @@ impl Engine {
     }
 
     /// Closes the engine: cancels waiting writers, drains operations in progress,
-    /// stops both workers and releases the directory lock. Writes, latest-state reads,
+    /// stops the worker pool and releases the directory lock. Writes, latest-state reads,
     /// keyspace changes and checkpoints through other handles then fail with
     /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
     /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
@@ -850,7 +850,7 @@ pub struct Stats {
     /// and indexes, shared dictionaries and prepared tables, retained snapshot
     /// sources, real build output, admitted workspace (including dictionary
     /// training), unused checked-out pool capacity, record- and block-cache
-    /// entries, directory pages and idle reader buffers, including unused
+    /// entries, catalog pages and idle reader buffers, including unused
     /// active memtable credit. Free pool chunks are not charged: the limit
     /// sets a share aside for them. An admission budget, not a process
     /// memory figure.

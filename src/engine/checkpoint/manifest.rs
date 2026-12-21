@@ -42,7 +42,7 @@ pub(super) struct KeyspaceEntry {
     pub(super) dictionaries: Vec<DictionaryEntry>,
     pub(super) id: u32,
     pub(super) name: String,
-    /// Its levels below level 0.
+    /// Fixed descriptor value in the manifest header of this keyspace.
     pub(super) depth: usize,
 }
 

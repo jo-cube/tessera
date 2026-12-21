@@ -25,8 +25,8 @@ pub struct FlushReport {
     pub filter_build_bytes: usize,
 }
 
-/// A summary of an engine's state. With wave catalogs, level 0 means
-/// waiting rows. Each packed stripe counts as one deeper level. Run
+/// A summary of the engine. Diagnostics index waiting rows at zero
+/// and packed stripes in order from newest to oldest. File
 /// counts include waiting key files, and their encoded keys, restart
 /// index and shared value pages enter stored bytes once. The value
 /// frames contribute their byte length to chunk and frame counts.
@@ -46,12 +46,7 @@ pub struct EngineStats {
     pub index_bytes: usize,
     /// The last sequence number used.
     pub last_seq: u64,
-    /// Total memory charged to writer admission. For a quiescent leveled
-    /// engine this is the sum of `memtable_bytes`,
-    /// `run_bytes`, `held_bytes`, `snapshot_bytes`,
-    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`,
-    /// `directory_bytes`, `reader_bytes` and the record and block caches (if
-    /// enabled). Wave admission uses the allocation ledger. Published
+    /// Total memory charged to writer admission by the ledger. Published
     /// file totals and retained catalog pins are a separate inventory
     /// and can race with publication and the release of worker scratch.
     pub used: usize,
@@ -68,7 +63,7 @@ pub struct EngineStats {
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,
-    /// Shared directory page allocations, including their vector capacity.
+    /// Shared catalog page allocations, including their vector capacity.
     pub directory_bytes: usize,
     /// Rust buffer capacity retained in idle reader slots.
     pub reader_bytes: usize,
@@ -93,14 +88,9 @@ pub struct EngineStats {
     /// by builders, memtables or snapshots. Exact run tails and oversized
     /// allocations are excluded.
     pub pool_in_use_bytes: usize,
-    /// Maximum free reserve: `min(32 MiB, memory_limit / 32)` in whole
-    /// chunks, or 32 MiB without a limit. The pool does not preallocate this
-    /// amount. Reserve bytes are resident engine memory.
+    /// Maximum capacity of free chunks kept for reuse.
     pub pool_reserve_limit: usize,
-    /// The most published runs whose key ranges share one key: the most
-    /// blocks a point read of a key absent from the memtables may decode
-    /// on the leveled path. A waiting row can answer from its keys alone.
-    /// Scans may have one additional lazy input per deeper level.
+    /// Maximum overlap of published file ranges at any one key.
     pub max_overlap: usize,
     /// Live snapshots.
     pub snapshots: usize,
@@ -115,15 +105,11 @@ pub struct EngineStats {
     pub retained_run_bytes: usize,
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
-    /// Flushes whose runs level 0 holds, a tail run counting as the flushes
-    /// merged into it. Writers pace above 12 and stop at 20; pending flushes
-    /// can still publish while they wait. For wave catalogs this is the
-    /// largest waiting row count of any keyspace, without those stops.
+    /// Maximum number of waiting rows across keyspaces.
     pub level0_flushes: usize,
-    /// Runs in level 0.
+    /// Waiting files across all keyspaces.
     pub level0_runs: usize,
-    /// Levels below level 0, including empty ones, which compaction adds
-    /// as the data grows.
+    /// Maximum packed stripe count across keyspaces.
     pub levels: usize,
     /// Memtable partitions, fixed at open.
     pub partitions: usize,
@@ -164,12 +150,11 @@ pub struct KeyspaceDetail {
     pub block_bytes_live: usize,
     /// The most of its runs whose key ranges share one key.
     pub max_overlap: usize,
-    /// Flushes whose runs its level 0 holds, its tail run counting as the
-    /// flushes merged into it.
+    /// Waiting rows in this keyspace.
     pub level0_flushes: usize,
-    /// Runs in its level 0.
+    /// Waiting files in this keyspace.
     pub level0_runs: usize,
-    /// Its levels below level 0.
+    /// Packed stripes in this keyspace.
     pub levels: usize,
 }
 

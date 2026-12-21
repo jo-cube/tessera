@@ -566,8 +566,7 @@ pub fn crash<L: Workload>(
 ) -> (Store, usize) {
     let heap_now = || live_heap().saturating_sub(base);
     let heap_crash = heap_now();
-    // `drain()` waits for `Tail::Level0` only and may leave a level-0 tail run;
-    // it does not wait for the quiet-period promotion to deeper levels.
+// Draining can leave folds scheduled for a later quiet period.
     store.drain();
     amp(row, mark, store.counters(), plan.logical, "drained_");
     row.v("stored_bytes_state", "drained");

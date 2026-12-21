@@ -501,8 +501,7 @@ pub fn run() {
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
         metric("load_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
-        // The engine promotes level-0 residue after 5 idle seconds, so the
-        // state counts as settled only once it has held still for longer.
+// Watch for quiet work after draining the runnable queue.
         let mut last = None;
         let mut still = 0;
         let mut stable = false;

@@ -282,7 +282,6 @@ struct Image {
 impl Core {
     /// The runs and unflushed tables at one sequence ceiling, taken in one
     /// section that writers, flush publication and ingestion cannot enter.
-    /// Level 0 is left as it is.
     fn checkpoint_image(&self) -> Image {
         let parts = self.write_all_partitions();
         let shared = self.read_shared();

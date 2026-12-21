@@ -6,12 +6,9 @@ pub(crate) enum CompactionError {
     /// current piece is unchanged; earlier pieces stay published. Retrying
     /// damaged inputs meets the same corruption.
     Read(ReadError),
-    /// The selected runs do not occupy their expected positions at
-    /// publication. This piece was not published; compactions are serialized,
-    /// so this is a defect, reported rather than published.
+    /// The catalog no longer has the expected inputs at publication.
     Stale,
-    /// A single indivisible range exceeds the job's bounded output allowance.
-    /// Earlier pieces remain published and this piece changes nothing.
+    /// A simulated output refusal for the worker retry test.
     #[non_exhaustive]
     #[cfg(test)]
     OutputLimit {

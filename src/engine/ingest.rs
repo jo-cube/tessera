@@ -1,10 +1,6 @@
-//! Direct run ingestion builds once with placeholder sequences. Publication
-//! assigns one effective sequence to the whole batch, after draining earlier
-//! frozen cohorts, flushing an active cohort whose keys fall inside the
-//! batch's `[lo, hi]` range (and any later table sharing a batch key), and
-//! waiting for room in level 0. Keys rewritten after a drain close a gate on
-//! the batch's keys until publication, so the next drain is the last.
-//! Compaction materializes the override; checkpoints preserve it.
+//! Build private packed files and publish all affected keyspaces together.
+//! Drain earlier cohorts, overlapping active keys and pending extensions.
+//! A gate on keys rewritten during the drain ensures the next drain is final.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;

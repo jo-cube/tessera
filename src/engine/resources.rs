@@ -281,12 +281,8 @@ impl Core {
         }
     }
 
-    /// Admits a writer to partition `p`: the one place a write waits before
-    /// it takes a sequence number. Under the partition lock it checks the
-    /// level-0 stop, the partition's pacing debt and memory, in that order;
-    /// a wait for any of them releases the lock, and all three are checked
-    /// again once it is retaken. The caller checks ingest gates for its own
-    /// keys under the returned lock.
+    /// Checks memory under the partition lock and releases it for relief.
+    /// Callers check their keys against the ingestion gate after admission.
     pub(super) fn admit_at<'s>(
         &'s self,
         mut part: PartWriteGuard<'s>,

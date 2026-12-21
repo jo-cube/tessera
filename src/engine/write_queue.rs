@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 /// Longest time a queued writer polls its ticket reply before parking on the
 /// condvar. A short in-memory group finishes well within this bound, avoiding
-/// kernel park/wake overhead; longer waits (flushes, large batches, level-0
-/// stop, memory waits) park once the bound elapses.
+/// kernel park/wake overhead; longer waits (flushes, large batches,
+/// memory waits) park once the bound elapses.
 const FOLLOWER_POLL_TIME: Duration = Duration::from_micros(20);
 
 /// Spin hints between clock reads while polling for a short group.
@@ -1274,8 +1274,7 @@ mod tests {
         })
         .unwrap();
         let ks = engine.ks();
-        // Two frozen cohorts fit in the catalog queue, one in this
-        // leveled fixture. Force one more rotation than either can take.
+        // Force another rotation after both frozen slots fill.
         let writers = 8;
         let rounds = 4u8;
         let ops_per_batch = 4usize;

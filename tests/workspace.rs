@@ -74,7 +74,7 @@ fn huge_value(len: usize, random: bool) -> Vec<u8> {
     }
 }
 
-/// What a level-0 compaction of eight flushes, one of them holding a
+/// What a merge of eight flushes, one of them holding a
 /// `len`-byte record, allocates beyond its output at its peak, and the most
 /// build workspace charged meanwhile.
 fn merge_with_huge_record(len: usize, random: bool) -> (usize, usize) {

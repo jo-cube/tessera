@@ -16,19 +16,23 @@ use super::*;
 #[non_exhaustive]
 pub struct Options {
     /// Writer admission budget in bytes, at least 2 MiB. `None`
-    /// (the default) is unlimited. See [Memory](crate#memory).
+    /// (the default) is unlimited. Less room can cause earlier rotations and
+    /// longer writer waits. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
     /// Combined charge across partitions that triggers memtable rotation
     /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
     /// keyspace prefix and 80 bytes, so this also bounds the largest record.
+    /// Larger tables combine more writes before flushing. With a memory
+    /// limit the rotation target is at most one twenty-fourth of it.
     pub memtable_size: usize,
-    /// Builder threads, started with the engine, building flush slices,
-    /// compaction pieces and dictionary training attempts in parallel, at
-    /// least 1 (default half the CPUs, at least 1); see `docs/options.md`.
+    /// Workers shared by flushes, key merges, gathers, folds and dictionary
+    /// training. At least one, defaulting to half the CPUs rounded down
+    /// with a minimum of one. More workers can drain writes faster when
+    /// CPU and workspace permit.
     /// Checkpoint recovery uses the greater of this value and the CPU count
     /// capped at 4, or one thread when [`Self::memory_limit`] is set.
     pub background_threads: usize,
-    /// How new runs store their blocks (default [`Compression::Zstd`]).
+    /// How new packed blocks and waiting value pages are stored (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
     /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
@@ -37,7 +41,7 @@ pub struct Options {
     /// [`Compression::Uncompressed`] ignores the target and uses
     /// 16 KiB raw blocks.
     pub block_size: usize,
-    /// Bytes of decoded latest values kept for point reads that miss the
+    /// Bytes of latest values and misses kept for gets and multi-gets that miss the
     /// memtables (default 0, no cache). Publishing new data in a keyspace
     /// invalidates its older entries.
     /// Each entry charges allocator-rounded key and value buffers plus 128
@@ -46,8 +50,8 @@ pub struct Options {
     /// entries first. Worth it when readers' hot keys are not the ones being
     /// written; see the [guide](crate#caches).
     pub record_cache_size: usize,
-    /// Bytes of decoded blocks shared by every reader thread (default 0: no
-    /// cache). A point read that misses its thread's last decoded blocks
+    /// Bytes of decoded packed blocks shared by point readers (default 0).
+    /// Waiting pages, multi-gets and scans bypass this cache. A point read that misses its thread's last decoded blocks
     /// looks here before decompressing; a block enters on its second request.
     /// Entries hold raw blocks (see [`Self::block_size`]) and are
     /// charged toward [`Self::memory_limit`], which caps this cache at a
@@ -176,7 +180,7 @@ impl Options {
             self.background_threads as u64,
             1,
             usize::MAX as u64,
-            "at least one builder is required",
+            "at least one background worker is required",
         )?;
         ConfigError::check(
             "Options::block_size",
@@ -275,7 +279,7 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// How new runs store their blocks. Zstandard trains a shared dictionary per
+/// How new packed blocks and waiting value pages are stored. Zstandard trains a shared dictionary per
 /// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
 /// enough data accumulates, with independently decoded blocks sized to
 /// [`Options::block_size`]. Every decode borrows the run's shared prepared

@@ -135,7 +135,7 @@ fn measure_two_level(
         fixture, rule_name, "settled", &engine, &ks, items, locs, dates,
     );
 
-    // Add 4 scattered level-0 flushes while compaction is held (1 date per
+    // Add four scattered flushes (one date per
     // item-location across 256 random items x 2 locations each).
     let mut rng = Rng(0x5343_4154);
     for round in 1..=4u32 {

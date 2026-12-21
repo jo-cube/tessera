@@ -327,10 +327,10 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
 
         let present_prefix = format!("{lead}00000020/");
         let absent_prefix = format!("{lead}00000021/");
-        // Two level-0 runs, each spanning every item (>= 16 records/item).
+        // Two flushes, each spanning every item (>= 16 records/item).
         put_items(&engine, &ks, lead, (0..64).step_by(2));
         put_items(&engine, &ks, lead, (1..64).step_by(2));
-        // Compact into the bottom level, then verify settled runs skip absent
+        // Compact into one stripe, then verify settled runs skip absent
         // prefixes with 0 block decodes (and present scans return all 64).
         settle(&engine);
         for (records, blocks) in scan_counts(&engine, &ks, present_prefix.as_bytes()) {
@@ -342,7 +342,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             "{rule:?}: settled absent"
         );
 
-        // Beside settled data, add scattered-update level-0 flushes with only
+        // Beside settled data, add scattered-update flushes with only
         // 1 or 2 locations per item (far below the 16-record bottom gate).
         put_items(&engine, &ks, lead, 0..1);
         put_items(&engine, &ks, lead, 1..3);
@@ -352,7 +352,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         assert_eq!(
             scan_counts(&engine, &ks, absent_prefix.as_bytes()),
             [(0, 0); 2],
-            "{rule:?}: scattered L0 absent must load zero blocks"
+            "{rule:?}: scattered updates absent must load zero blocks"
         );
     }
 
@@ -421,23 +421,23 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             "range sharing only L1 must skip"
         );
 
-        // Scattered L0 updates (1 date per item-location) still skip at both levels.
+        // Scattered updates (1 date per item-location) still skip at both levels.
         put_two_level(0..1);
         put_two_level(1..2);
         assert_eq!(
             scan_counts(&engine, &ks, b"00000011/"),
             [(0, 0); 2],
-            "scattered L0 L1 absent"
+            "scattered updates L1 absent"
         );
         assert_eq!(
             scan_counts(&engine, &ks, b"00000011/0002/"),
             [(0, 0); 2],
-            "scattered L0 L2 absent item"
+            "scattered updates L2 absent item"
         );
         assert_eq!(
             scan_counts(&engine, &ks, b"00000010/0003/"),
             [(0, 0); 2],
-            "scattered L0 L2 absent location"
+            "scattered updates L2 absent location"
         );
 
         // Sparse level 2 on a bottom run (4 dates/location < 16, but 32 records/item >= 16):
@@ -623,7 +623,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
                 .iter()
                 .all(|(path, bytes)| files.get(path) == Some(bytes))
         );
-        // Rewrite the runs by flushing and compacting into the bottom level:
+        // Rewrite the runs by flushing and compacting into one stripe:
         // rewritten runs carry `rule_b` and skip absent `rule_b` prefixes.
         let pool = &engine.core.waves;
         // An append alone would just extend the ordered stripe.

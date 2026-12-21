@@ -549,7 +549,6 @@ fn ingestion(seed: u64, rounds: usize) {
         ..Options::default()
     })
     .unwrap();
-    // Waits at the level-0 stop would add drains.
     let ks = engine.ks();
     let oracle = Oracle::default();
     let hooks = Arc::new(Hooks {

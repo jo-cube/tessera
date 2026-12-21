@@ -30,10 +30,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |
 | `just release-prep X.Y.Z` | prepare release commit; see [Releasing](releases.md#releasing) |
 
-The container runs `test`, `examples` and `long` with both storage layouts.
-The second run sets `TESSERA_KEYS_FIRST=1`. Shared tests run once per layout.
-Keep tests of the leveled implementation in the modules listed in
-`layout_filters`, or prefix individual test names with `leveled_`.
+The validator runs each test, example and long campaign once.
 
 `just package` inspects the committed tree, so commit before running it.
 
@@ -131,7 +128,7 @@ The suite documents the engine's contract; each test reads as one behaviour.
 Use two complementary tools before merging performance-sensitive changes:
 
 1. **Work and memory counters (container):** the hidden `diagnostics` feature
-   exposes per-level work, write amplification, erasure, decoded bytes and wait
+   exposes work by destination, write amplification, decoded bytes and wait
    counters. Run `tools/counters.rs` as `--example counters` under container
    limits (add `,tools-memory` on Linux for Rust heap tracking):
    ```sh

@@ -8,149 +8,78 @@ before any worker starts or file is touched; out-of-range values fail with
 | Option | Default | Valid range | Primary trade-off |
 | --- | --- | --- | --- |
 | `memory_limit` | `None` (unlimited) | `>= 2 MiB` | Earlier writer backpressure vs higher peak admitted memory |
-| `memtable_size` | `64 MiB` | `85 B..=usize::MAX / 2` | Fewer bytes written per logical byte vs peak memory and slower loads |
-| `level_ratio` | `10` | `>= 2` | Fewer levels, less memory and faster reads vs more write amplification |
+| `memtable_size` | `64 MiB` | `85 B..=usize::MAX / 2` | More updates combined per flush vs more uncompressed memory |
 | `background_threads` | half of CPUs, at least 1 | `>= 1` | Faster flushes, compaction and recovery vs CPU and transient memory |
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
-| `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Faster bulk loads and smaller runs vs point-read and update work |
+| `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Compression and index size vs point-read decoding |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Lower point-read CPU on cold-write hot keys vs memory and copy cost |
 | `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
 | `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Segments { delim, count }`, `Custom(fn)` | Writes spread evenly vs scans and batches of one key group locking one partition |
 
 ## Field details
 
-With `TESSERA_KEYS_FIRST=1` the engine uses [wave catalogs](../ARCHITECTURE.md#catalog).
-The following sections call out where a setting differs on that path.
-
 ### `memory_limit`
 
-Writer admission budget in bytes across all keyspaces. Charged memory can
-exceed it, and process RSS includes other allocations. The 2 MiB minimum lets
-the active memtable fill at least one 1 MiB pool chunk.
-
-- Governs writer admission across memtables, runs, dictionaries, caches,
-  builds, directory pages and reader buffers. Below the writer ceiling, writers
-  proceed without waiting; at or above it, admission sheds caches, flushes and
-  reclaims, failing with `ErrorKind::MemoryLimit` only when nothing can be
-  reclaimed. See [Memory and admission](guide.md#memory-and-admission) for the
-  charged accounts, shares, states, dictionary training and how far charged
-  memory can exceed `memory_limit`.
-- Also caps `record_cache_size` and `block_cache_size` each at
-  `memory_limit / 16`, caps the [partition count](#partition-count) at one
-  per 8 MiB, caps the default build workspace
-  bound at `memory_limit / 8` (see also [wave admission](../ARCHITECTURE.md#wave-admission)), and controls checkpoint recovery concurrency
-  (see [`background_threads`](#background_threads)).
+A shared budget for admitting writes across all keyspaces. Set it high
+enough for the live files, active writes, worker scratch and any versions
+your readers pin. A smaller budget reduces the size of rotations and can
+make writers wait more often. The engine can temporarily exceed the budget.
+See [memory and admission](guide.md#memory-and-admission) for the charges,
+recovery checks and what to do if a request fails.
 
 ### `memtable_size`
 
-Combined memtable charge across all partitions before the active cohort rotates
-for flushing (up to three cohorts in memory: one active, two frozen). It also
-caps a [single record's charge](guide.md#limits),
-sets the sorted bulk-ingest threshold (`memtable_size / 2`), scales each
-level-0 flush size and caps the [partition count](#partition-count) at one per
-2 MiB.
-
-On the wave path this size also sets the planner's table unit. Under a
-memory limit the rotation budget is capped at `memory_limit / 24`. The
-single-record bound and bulk threshold still use the configured size.
-The bulk threshold is internal.
-
-- **Raising it** writes fewer bytes per logical byte, at the cost of higher
-  peak memory (more buffered cohorts and larger level-0 flushes), slower bulk
-  loads and more stored space while undrained.
-- **Lowering it** holds less unflushed data and caps peaks sooner, at the cost
-  of more frequent flushes and compaction work.
-
-### `level_ratio`
-
-Target size multiplier between adjacent levels below level 0.
-With `TESSERA_KEYS_FIRST=1`, this option is still validated but has no
-effect. The catalog groups files into stripes without a level ratio.
-
-- **Raising it** reduces the number of levels, lowering memory and runs probed
-  per read, at the cost of rewriting more data during compaction.
-- **Lowering it** reduces write amplification, at the cost of more levels to
-  search on reads.
+The combined charge of active partitions triggers rotation. A single record
+must fit this setting, including its key, value, keyspace prefix of 1–5 bytes
+and 80 bytes of overhead. With a memory limit the rotation target falls to
+the smaller of this setting and one twenty-fourth of the limit. A single
+request can exceed that target. Larger tables combine more updates before
+flushing but keep more data uncompressed. This setting also influences the
+[partition count](#partition-count) and the
+[bulk ingestion threshold](guide.md#bulk-loading-and-write-heavy-tuning).
 
 ### `background_threads`
 
-Number of pool threads, started with the engine, that build flush slices,
-compaction pieces and dictionary training attempts, flush slices first. At most this many flush
-slices build at once; see [cohort rotation and flush](../ARCHITECTURE.md#data-flow)
-for how slices are sized. During `Engine::open`, checkpoint validation uses the
-greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
-uses one thread.
-
-On the wave path the [pool](guide.md#threads-and-handles) also handles
-the scheduling and publication of these jobs. Memory reservations can
-reduce the number of pieces it builds concurrently.
-
-- **Raising it** allows more concurrent builds at the cost of CPU and
-  transient memory. Each builder can hold the unpublished output of one
-  piece, about one target bottom run. See [build admission](../ARCHITECTURE.md#data-flow)
-  for workspace bounds and how `memory_limit` affects parallelism.
-- **Lowering it** leaves more CPU for application threads.
+One pool flushes frozen tables, merges waiting keys, gathers values, folds
+packed stripes and trains dictionaries. More workers can clear a backlog
+sooner when enough independent pieces and memory are available. They also
+compete with foreground work for CPU and scratch space. Recovery validates
+files on one thread with a memory limit. Otherwise it uses the greater of
+this setting and the available CPU count capped at four.
 
 ### `compression`
 
-How newly encoded run blocks are stored. Every block records its own encoding,
-so changing this option on reopen works without migrating existing runs;
-compaction re-encodes only rewritten blocks (copied-forward blocks keep their
-existing encoding).
+Selects how builders encode new packed blocks and waiting value pages.
+Waiting keys use their own encoding. Changing the option on reopen leaves
+existing files readable and affects future builds.
 
-On the wave path these block settings apply to packed stripes. Waiting
-keys use their own prefix encoding. Waiting value pages use the selected
-codec and literal policy, with Zstandard level 1 for either compressed
-mode. The pool can train from waiting or packed data and refresh stale
-stripes when the distribution changes.
-
-- `Compression::Zstd` (default): Zstandard level 3 with shared per-keyspace
-  trained dictionaries when useful, and adaptive blocks targeting `block_size`.
-  See [dictionary training and lifetime](../ARCHITECTURE.md#runs).
-- `Compression::ZstdFastDecode`: Zstandard level 3 with uncompressed literals.
-  Trades more stored literal bytes for less decode work. On weakly compressible data, blocks end up larger than
-  `Uncompressed`—use `Uncompressed` there instead.
-- `Compression::Uncompressed`: fixed 16 KiB raw blocks, read in place
-  (`block_size` is ignored). Minimal CPU, memory close to raw data size.
+- `Zstd` compresses blocks and trains per-keyspace dictionaries when a
+  sample shows enough savings.
+- `ZstdFastDecode` favours faster literal decoding at a potential cost in
+  stored bytes. It also supports dictionaries.
+- `Uncompressed` avoids codec work and generally needs more RAM.
 
 ### `block_size`
 
-Target **stored** (compressed) bytes per block, not raw bytes. Raw block length
-adapts from blocks compressed by the real encoder with the captured keyspace dictionary,
-up to a raw cap of 64 × `block_size`: 64 KiB at the default, 32 KiB at 512 B,
-256 KiB at the 4 KiB maximum. The cap binds only on data compressing better
-than 64×, where it bounds each decoded block to the cap plus one record
-(see [Point lookups and multi-get](../ARCHITECTURE.md#reads-and-caches));
-the maximum keeps that cap at 256 KiB. A single oversized record occupies
-its own block.
-The buffered prefix is re-cut using its first encoded block; later blocks
-update the length estimate as they are compressed. Uncompressed block
-encoding ignores the target. Waiting value pages use a separate 32 KiB
-raw target, with larger values stored singly. The wave pool also uses
-the configured block size to estimate scratch space under a memory limit.
-
-- **Raising it** (for example, 2–4 KiB) gives faster bulk loads and smaller
-  stored size, at the cost of point reads and read-modify-write workloads
-  (each lookup decodes more raw bytes).
-- **Lowering it** decodes less per point read, at the cost of larger indexes
-  and worse compression.
+A target for compressed packed blocks. Smaller targets reduce the data a
+random read has to decode. Larger ones can improve compression and amortize
+the index over more records. The raw cap is 64 times the target. An
+oversized record can occupy a block alone. Uncompressed blocks use a fixed
+16 KiB raw target. Waiting value pages have their own size policy.
+The target also affects workspace estimates.
 
 ### `record_cache_size`
 
-Capacity in bytes of the point-read record cache (default `0`, off). Capped at
-`memory_limit / 16` when `memory_limit` is set, and charged to
-`Stats::memory_used`; entries are admitted only below the
-[writer ceiling](guide.md#memory-and-admission). See [Caches](guide.md#caches) for when to
-enable it, how entries invalidate and how charges are estimated.
+Keeps the latest values and misses for repeated exact-key reads, including
+multi-get. Frequent publication of writes can make entries short-lived.
+Snapshots bypass this cache. See [record cache](guide.md#record-cache).
 
 ### `block_cache_size`
 
-Capacity in bytes of the shared decompressed-block cache (default `0`, off).
-Capped at `memory_limit / 16` when `memory_limit` is set, separately from
-`record_cache_size`, charged to `Stats::memory_used`, and admits blocks only
-below the [writer ceiling](guide.md#memory-and-admission). See
-[Caches](guide.md#caches) for admission rules, memory overhead and when to
-enable it.
+Shares decoded packed blocks across point readers, including snapshot
+readers. It helps when threads request nearby keys, at the cost of keeping
+whole blocks. See [block cache](guide.md#block-cache) for admission and
+the independent caps on both caches.
 
 ### `partition_key`
 
@@ -214,15 +143,15 @@ same keyspace (for example both `<item>/` and `<item>/<location>/` over
 `item/<id>/<location>/…`) shifts each level by one and costs about one distinct
 prefix per run without filtering anything.
 
-With a rule enabled, waiting files and upper runs build a prefix Bloom filter
+With a rule enabled, waiting files and packed files above the oldest stripe build a prefix Bloom filter
 for matching keys. The filter uses 10 bits per distinct prefix, rounded up to
-a whole 64-byte block per filter. Bottom runs keep a level when at least 16
+a whole 64-byte block per filter. Files built over the oldest data keep a level when at least 16
 records share each distinct prefix on average (at most 0.625 bits per record
 per kept level before rounding).
-Under `SegmentsUpTo`, each level faces the 16-record bottom-run gate on its own;
+Under `SegmentsUpTo`, each level faces the 16-record density test on its own;
 a run keeps whichever levels are dense enough, and a scan probes the deepest
 kept level contained in its shared prefix (falling back to a coarser kept level
-if a bottom run dropped a finer one). A `Reader::prefix` whose prefix contains a
+if a file dropped a finer one). A `Reader::prefix` whose prefix contains a
 complete filter prefix, or a `Reader::range` whose two bounds share one, skips
 any run whose filter rules it out without decoding a block. Keys the rule does
 not fit add nothing to the filter.

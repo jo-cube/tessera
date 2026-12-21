@@ -3,8 +3,8 @@
 //!
 //! In one section under every partition lock and the shared state lock, a
 //! checkpoint pins the runs, the frozen cohorts not yet published and a
-//! snapshot of each active table, at that section's sequence ceiling. Level
-//! 0 stays as it is. Later writes, flushes and compactions proceed while files
+//! snapshot of each active table at one sequence ceiling. Later writes,
+//! flushes and compactions proceed while checkpoint files
 //! are written, outside those locks.
 //!
 //! Each cohort carries an ID from the run-ID space, taken when its tables
@@ -28,16 +28,13 @@
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership (validating each
 //! persisted prefix filter against the rule decoded from its own tag), then
-//! checks copies across levels, without rebuilding filters.
-//! Wave catalogs also name immutable key streams and value backings in
+//! restores the saved order. The catalog also names key streams and value backings in
 //! `runs/`. Key files include the encoded keys, restart index, filter
 //! tags and references to the value pages. Recovery validates each key
 //! and its page reference before installing any catalog.
 //! `ckpt-<20-digit generation>/MANIFEST` (manifest format 5; see [`Manifest`])
-//! records the keyspaces with their IDs, names, prefix filter rules and level depths, the next
-//! keyspace ID, each run's keyspace, level and level-0 flush group, effective
-//! sequence overrides, the table files, ceiling, next run ID counter and
-//! application metadata.
+//! records keyspaces, dictionary and filter rules, packed and waiting files,
+//! catalog order, unfinished work, tables, sequence ceiling and application metadata.
 //!
 //! Publication uses the LOCK/CURRENT protocol: sync every new run and table
 //! file, their directories, the manifest, its directory and the parent; write

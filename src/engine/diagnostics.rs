@@ -39,22 +39,15 @@ pub trait EngineDiagnostics {
     /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
     /// worker panicked.
     fn flush(&self) -> crate::Result<FlushReport>;
-    /// Requests a complete compaction pass and waits for it. On wave
-    /// catalogs this seals open waves and waits for queued tables and
-    /// training. It leaves future paid folds on their deadlines and can
+    /// Seals open waves and waits for runnable work, including training.
+    /// Leaves future folds on their deadlines and can
     /// return with work parked for lack of memory.
-    ///
-    /// On the leveled path it neither
-    /// flushes active memtables nor waits for frozen cohorts or quiet-tail
-    /// flushes, and returns once no compaction is due, possibly with a
-    /// dictionary training attempt in flight: what that adopts changes only
-    /// later builds.
     ///
     /// # Errors
     /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
     /// a worker panic or the failure that ended the pass.
     fn wait_for_compaction(&self) -> crate::Result<()>;
-    /// What the compaction worker has done.
+    /// What the worker pool has done.
     fn background_status(&self) -> Option<BackgroundStatus>;
     /// The report of the latest checkpoint this engine committed.
     fn last_checkpoint(&self) -> Option<CheckpointReport>;
@@ -115,9 +108,8 @@ pub struct Work {
     pub stored: u64,
 }
 
-/// Work by destination: index 0 is flush; `n` is compaction into level `n`
-/// above the bottom, and `n + 8` into level `n` as the bottom level.
-/// Waves use slots 0 (flush), 1 (upper) and 9 (bottom). Waiting files
+/// Work by destination. Slots 0, 1 and 9 cover flushes, upper jobs and
+/// jobs covering the oldest data respectively. Waiting files
 /// contribute logical weight and referenced storage, including page
 /// references carried forward without decoding. Input counts once per
 /// job when its first interval publishes.
@@ -168,10 +160,8 @@ pub struct LevelMemory {
 type Pictures = std::collections::BTreeMap<u32, std::sync::Arc<super::catalog::Picture>>;
 type Packed = crate::run::Run<Vec<u8>>;
 
-/// Every keyspace's runs by level, level 0 first and the bottom level
-/// last: a keyspace with fewer levels adds its levels below level 0 to the
-/// deepest ones, so that every keyspace's bottom level is the last.
-fn aligned_levels(pictures: &Pictures) -> Vec<Vec<&Packed>> {
+/// Align packed stripes across keyspaces by the oldest stripe.
+fn aligned_stripes(pictures: &Pictures) -> Vec<Vec<&Packed>> {
     let depth = pictures
         .values()
         .map(|p| p.depth())
@@ -196,7 +186,7 @@ fn unique<'a>(runs: &[&'a Packed]) -> impl Iterator<Item = &'a Packed> {
         .filter(move |r| seen.insert(r.storage_id()))
 }
 
-fn waiting_level(
+fn waiting_files(
     pictures: &Pictures,
     dictionaries: &mut std::collections::HashSet<u64>,
 ) -> LevelMemory {
@@ -230,14 +220,13 @@ fn waiting_level(
     level
 }
 
-/// Memory of each level over every keyspace, level 0 first and the bottom
-/// level last, as [`streaming_shape`] aligns them.
+/// Waiting files first, then packed stripes aligned as in [`streaming_shape`].
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
     let state = engine.core.read_shared();
     let pictures = engine.core.waves.pictures();
     let mut dictionaries = std::collections::HashSet::new();
-    let waiting = waiting_level(&pictures, &mut dictionaries);
-    let mut levels: Vec<_> = aligned_levels(&pictures)
+    let waiting = waiting_files(&pictures, &mut dictionaries);
+    let mut levels: Vec<_> = aligned_stripes(&pictures)
         .iter()
         .map(|runs| {
             let mut level = LevelMemory {
@@ -281,11 +270,11 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
 }
 
 /// Maps each physical run's storage identity to its aligned level index
-/// (`0` for level 0 through `depth` for the bottom level), returning
+/// (waiting slot zero through `depth` for the oldest stripe), returning
 /// `(depth, map)`.
 pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_levels(&pictures);
+    let levels = aligned_stripes(&pictures);
     let depth = levels.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
     for (level, runs) in levels.iter().enumerate() {
@@ -296,14 +285,14 @@ pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, u
     (depth, map)
 }
 
-/// Published run shape, aligned at the bottom level.
+/// Published run shape, aligned at the oldest stripe.
 #[derive(Clone, Debug, Default)]
 pub struct StreamingShape {
-    /// Published run counts, level 0 first and bottom level last.
+    /// Published run counts, waiting files first and oldest stripe last.
     pub runs_per_level: Vec<usize>,
     /// Maximum number of runs whose key ranges overlap.
     pub max_overlap: usize,
-    /// Number of level-0 runs or waiting files.
+    /// Number of waiting files.
     pub level0_runs: usize,
     /// Number of physical bottom runs.
     pub bottom_runs: usize,
@@ -320,7 +309,7 @@ pub struct StreamingShape {
 /// [`levels`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_levels(&pictures);
+    let levels = aligned_stripes(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
     // counts once however many views of it are published.
@@ -359,7 +348,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
             .max()
             .unwrap_or(0)
     };
-    let waiting = waiting_level(&pictures, &mut Default::default());
+    let waiting = waiting_files(&pictures, &mut Default::default());
     StreamingShape {
         max_overlap,
         level0_runs: counts[0],
@@ -381,7 +370,7 @@ pub use crate::run::SegmentSample;
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_levels(&pictures);
+    let levels = aligned_stripes(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
     let mut ordinal = 0usize;
@@ -398,7 +387,7 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 /// Raw block bytes of every keyspace's bottom-level physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_levels(&pictures);
+    let levels = aligned_stripes(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     unique(bottom).map(|run| run.raw_len()).sum()
 }
@@ -498,8 +487,7 @@ pub fn cascades(engine: &Engine) -> u64 {
     engine.core.waves.pending_folds()
 }
 
-/// Returns the peak level-0 ticket count (waiting rows in any one wave
-/// catalog), resetting the peak to the current count.
+/// Peak number of waiting rows in any keyspace. Resets to the current count.
 pub fn take_max_level0_flushes(engine: &Engine) -> usize {
     engine.core.waves.take_peak_waiting()
 }
@@ -510,7 +498,7 @@ pub fn take_peak_build_workspace(engine: &Engine) -> usize {
     engine.core.chunks.ledger().take_workspace_peak()
 }
 
-/// Flush groups the deepest keyspace's level 0 holds runs of now.
+/// Maximum number of waiting rows across keyspaces.
 pub fn level0_flushes(engine: &Engine) -> usize {
     engine
         .core
@@ -522,9 +510,7 @@ pub fn level0_flushes(engine: &Engine) -> usize {
         .unwrap_or(0)
 }
 
-/// Performs one eager compaction step with the caller's workspace, and
-/// returns whether one was eligible. Serializes with other compactions.
-/// On wave catalogs drains the pool, advances outstanding final fold
+/// Drains the pool and advances outstanding final fold
 /// deadlines once and reports whether the advance published work. The
 /// pool uses its own workspaces and still respects the memory limit.
 ///
@@ -539,9 +525,7 @@ pub fn compact_step(engine: &Engine, _workspace: &mut MergeWorkspace) -> crate::
     Ok(engine.core.waves.eager(&engine.core)?)
 }
 
-/// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
-/// timing-determined rotations. Wave catalogs have no tags, so the middle
-/// count is zero. Flush job count is `EngineStats::flushes`.
+/// Frozen cohorts, a reserved zero and timing-driven rotations.
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
     let (rotations, timing_rotations) = core.cohorts.counts();

@@ -1,23 +1,18 @@
 # Diagnostics
 
 `cargo run --release --features diagnostics --example counters` prints work
-and memory counters by level for four default scenarios: grouped JSON (`A`) and
+and memory counters by stripe for four default scenarios: grouped JSON (`A`) and
 weak locality (`B`), each 2,097,152 keys with 600-byte values; `A-large`,
 4,194,304 keys with 48-byte values; and `small`, 16,777,216 keys (20-byte
 structured keys, ~52-byte compact JSON values). Each loads keys in random order
 with automatic flushes, updates half of them at random, waits for background
 compaction and checks every read path against an independent value oracle.
 
-Long-format CSV rows report raw bytes decoded and compressed and stored bytes
-written by flush and by compaction into each level; stored bytes by component
-(frames, dictionaries, segment table, index, filters, footer, physical),
-blocks and records per level, plus per-record component breakdown (`per_record`); records
-written into the bottom level, how many had their sequence erased, the filter
-probes that took and why the rest kept theirs; decoded bytes per get, blocks
-per scan, write amplification and writer wait / lock counters (`waits`).
-With `TESSERA_KEYS_FIRST=1`, [wave_state](../docs/guide.md#checking-a-wave-catalog)
-also reports pending folds, depth and cumulative cache hits and misses.
-For wave work, see [catalog accounting](../ARCHITECTURE.md#catalog).
+CSV rows report work by destination, stored bytes by component, blocks
+and records by stripe, decoded bytes per get, blocks per scan, write
+amplification and writer waits. [wave_state](../docs/guide.md#checking-a-wave-catalog)
+reports pending folds, depth and cumulative cache hits and misses.
+See [catalog accounting](../ARCHITECTURE.md#catalog).
 `--settle` requests eager compaction and measures again.
 `--variant LABEL` labels the rows and `--scale SHIFT` runs smaller scenarios;
 name scenarios to run only those. `clustered` (time-ordered load of grouped
@@ -37,7 +32,7 @@ by a scrambled Zipfian update phase (θ = 0.99) and re-measured reads.
 `--read-shapes` measures point gets with 0%, 50% and 100% misses (filter
 probes, false positives, decoded bytes per miss and per-level block decodes),
 absent-prefix scans, and short scans of 1, 5 and 10 records with per-level
-block and decoded-byte breakdowns. `--reuse` settles the bottom level, then
+block and decoded-byte breakdowns. `--reuse` settles the oldest stripe, then
 prints work per get (blocks, decoded, CRC bytes, filter probes, per-level mean
 raw block length) for uniform hits, uniform in-range misses, Zipfian hits
 (θ = 0.99, 0.80) and Zipfian misses (absent keys drawn over a miss space as
@@ -60,20 +55,16 @@ compares no prefix filter, `Segments` and `SegmentsUpTo` by filter bits and
 prefix hashes per record and, with two levels, by blocks decoded per absent
 and present prefix scan.
 
-Audit flags: `--copy-audit` prints, per bottom input segment of every level-0
-→ bottom merge, how many blocks could be copied verbatim (no other input's key
-in range, all sequences 0, no tombstone), and the level-0 block bytes those
-merges decoded. `--c2` recompresses evenly spaced bottom segments (at least
+`--c2` recompresses evenly spaced segments of the oldest stripe (at least
 64 MiB raw) as the builder does, with Zstandard `targetCBlockSize` and
 `maxBlockSize` variants, and prints stored bytes, raw bytes an early-stopping
 point read would decode, and relative decompression time. `--dict-scope`
-settles the bottom level, takes consecutive segments and evaluates reusing one
+settles the oldest stripe, takes consecutive segments and evaluates reusing one
 segment's dictionary across subsequent segments under fixed scope multipliers
 and stopping rules, reporting per-offset frame drift, frames plus dictionaries
 bytes per record and decode time per frame. `--write-only`
 stops after the drain, for profiling. `--worst` also measures reads and
-memory with leveled compactions held off while random updates fill
-level 0 to the writer stop. See the wave variant in the guide above. `--memtable VALUE_LEN` (with `tools-memory`,
+memory during a bounded burst of random updates. `--memtable VALUE_LEN` (with `tools-memory`,
 optional `--memtable-key KEY_LEN`, default 16) fills one memtable to its
 budget with random keys and prints its live heap per entry beyond key and
 value. `--keyspaces N` spreads the same records over N keyspaces, record `i` in
@@ -90,7 +81,7 @@ On Linux, add `--features diagnostics,tools-memory` to count current and peak
 Rust allocation bytes and sample `/proc/self/status` plus engine memory
 components every second and at phase ends. Run one named scenario per process.
 Native Zstandard allocations are outside the Rust counter. `--threads COUNT`
-sets builders; `--threads default` uses the engine default (otherwise one).
+sets worker count; `--threads default` uses the engine default (otherwise one).
 `TESSERA_COUNTERS_MEMTABLE_MIB` sets `Options::memtable_size` in MiB for
 every scenario and variant. `TESSERA_COUNTERS_BLOCK_BYTES`,
 `TESSERA_COUNTERS_RECORD_CACHE_BYTES` and `TESSERA_COUNTERS_BLOCK_CACHE_BYTES`
@@ -110,7 +101,7 @@ scripts/validate.sh exec 1200 cargo run --locked --release \
   --manifest-path tools/entropy/Cargo.toml -- A B A-large small
 ```
 
-The harness settles the bottom level and samples evenly spaced segments. It
+The harness settles the oldest stripe and samples evenly spaced segments. It
 inspects stored frames, checks that raw-dictionary recompression reproduces
 them and verifies every decoded block in each mode. Timed single-thread
 replays rotate variant order. Build and dictionary-load rows use thread CPU
@@ -189,5 +180,5 @@ position in keyspace and key order after settling. Each case starts from an
 empty block cache and fresh readers, runs serially like `--cache-requests`, and
 prints `kids,LABEL,READERS,gets,blocks_loaded,decoded_bytes,block_hits,block_misses`
 after a `kids_keys,COUNT` row.
-`--threads` sets builders and `--compression` sets compression in both modes.
+`--threads` sets worker count and `--compression` sets compression in both modes.
 Standalone block-map export requires the record cache to be off so it cannot hide probes.

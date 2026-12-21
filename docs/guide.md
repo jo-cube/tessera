@@ -122,23 +122,17 @@ engine.checkpoint()?;
   keyspace prefix, then key) and whose charge is at least `memtable_size / 2`
   (or any batch charged over `memtable_size`) is built into runs outside
   partition locks, skipping the memtable and first flush while remaining atomic;
-  before publishing it waits on earlier frozen cohorts, any overlapping active
-  cohort and room in level 0. A wave catalog drains outstanding stripe
-  extensions, including disjoint ones, and can hold off new rotations
-  during that drain. If writers rewrite its keys meanwhile, later
-  writes of those keys wait until it publishes, while other writes proceed (see
-  [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
+  before publishing it waits for earlier frozen cohorts, overlapping active
+  keys and outstanding extensions of packed stripes. It can hold back new
+  rotations during that drain. See [data flow](../ARCHITECTURE.md#data-flow).
 - **After ingestion** you can read or checkpoint as soon as the write
   returns. If runs arrive before the keyspace has a trained dictionary,
-  background compaction rewrites them using the dictionary once available.
-  This rewrite accounts for most of the space saving. Until it finishes,
-  allow extra memory and expect reads to do more work. Loaders need no
-  `wait_for_compaction` call. On the leveled path this diagnostics method
-  can return while training is still in progress. See also
+  a later fold can rewrite them with one. Allow space for both the inputs
+  and their replacements during this work. For measurement, see
   [checking a wave catalog](#checking-a-wave-catalog).
 - **Option levers:** see [docs/options.md](options.md) and
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
-  `memtable_size`, `level_ratio`, `background_threads` and `compression`
+  `memtable_size`, `background_threads` and `compression`
   trade-offs.
 - **Many writers of independent updates:** first group updates into larger
   batches if you can. Batches of hundreds of operations are
@@ -152,8 +146,8 @@ engine.checkpoint()?;
   - **When it does not:** two writers can be somewhat slower than with
     `write`, for example on separate, interleaved keys: they no longer move
     in step, so each memtable covers more scattered keys and flushing costs
-    more. A lone writer, or a batch of 32 operations or more, may take
-    `write`'s path and then performs the same. Measure with your own workload.
+    more. Calls confined to one partition and batches qualifying for bulk
+    ingestion take the atomic path. Measure with your own workload.
   - **What must stay on `write`:** anything that must apply whole, such as
     rows with their indexes or state with its source offsets. A checkpoint
     taken during a `write_each` call may hold only part of it, so write a
@@ -170,9 +164,6 @@ engine.checkpoint()?;
       return Err(e);
   }
   ```
-- **Level-0 peak:** heavy updates consume compaction credits before the
-  [level-0 backstop](#waits). Budget peak RAM for the backstop plus at most 2
-  pending frozen cohorts finishing their flush.
 
 ## Behaviour reference
 
@@ -242,8 +233,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   internal ID. Creations and drops become durable at the next checkpoint that
   starts after they return (a checkpoint already past its cut keeps the
   catalog at that cut).
-- **Overhead:** each keyspace owns its own levels and runs, so a flush touching
-  *k* keyspaces publishes at least *k* runs (each with index and filter).
+- **Overhead.** Each keyspace has its own files, indexes and filters.
   Useful trained dictionaries are shared across each keyspace's runs; see
   [dictionary lifetime](../ARCHITECTURE.md#runs). Prefer key prefixes over thousands of tiny keyspaces.
 
@@ -261,7 +251,7 @@ keyspaces. Charged memory can exceed it as described below.
   dictionaries (`Stats::stored_bytes` covers compressed runs and live keyspace
   dictionary bytes; prepared dictionary tables and retired dictionaries are
   charged separately below);
-- immutable directory pages, counted once across shared versions until final drop;
+- immutable catalog pages, counted once across shared versions until final drop;
 - retired runs and memtables (`Stats::snapshot_bytes`), including those held by
   snapshots, scans, dropped keyspaces and transient publication cleanup
   (excluding retired dictionaries, which are charged in their own account);
@@ -276,150 +266,35 @@ keyspaces. Charged memory can exceed it as described below.
 - prepared tables for live dictionaries, retired dictionaries held by
   snapshots, and in-flight training workspace.
 
-**Wave admission**
+Leave room above the settled files for new writes, concurrent builds and
+versions pinned by snapshots. Memory pressure can shorten rotations and
+limit worker concurrency. See [wave admission](../ARCHITECTURE.md#wave-admission)
+for the reservations. Very large records, unevenly distributed keys and
+concurrent writes can cause temporary overshoot. Process memory also
+includes allocator overhead, free chunks, stacks, caller buffers and active
+readers. Measure peak resident memory separately.
 
-With `TESSERA_KEYS_FIRST=1`, both `Engine::in_memory` and `Engine::open` use
-[wave admission](../ARCHITECTURE.md#wave-admission). Leave space above
-the settled runs for the active table, in-flight rewrites, dictionaries
-and any versions still visible to snapshots. More room lets workers run
-in parallel. Small limits can mean more rotations and slower reads during
-a load. A single large request also needs space for its own flush.
+At the ceiling the engine sheds caches, lets workers finish outstanding
+work, seals waiting files and tries to reclaim older versions. A populated
+keyspace can use a shared reserve for deletes. If relief fails, an atomic
+write returns `ErrorKind::MemoryLimit` without changing any key. For
+`write_each`, check the unapplied positions. Reads continue. Release old
+snapshots, drop unneeded keyspaces or allow more memory.
 
-At the ceiling the engine sheds caches, finishes work that fits, seals
-waiting files and tries to reclaim older versions. If that fails, a write
-returns `ErrorKind::MemoryLimit` without changing any key. Reads continue
-and deletes in populated keyspaces can use a small shared reserve.
-Releasing snapshots or dropping a keyspace can make room for another write.
-As with other builds, estimates can be low for very large records or very
-small limits.
-
-Open a checkpoint with the same engine setting that wrote it. A layout
-mismatch returns `ErrorKind::Config`. Recovery checks the space for
-files, decoded blocks and unflushed tables as it loads them. If a
-checkpoint or its temporary buffers cannot fit, open can return
-`ErrorKind::MemoryLimit`. The checkpoint stays intact. A bulk write
-can also be refused while building its runs, before any keys change.
-
-**Default admission shares and states**
-
-When `memory_limit` (`L`) is set, it is split into four shares:
-
-- **Background share (`B`):** `min(64 MiB × background_threads, L / 8)` for
-  the workspace of parallel builds.
-- **Delete reserve (`D`):** `min(memtable_size / 8, L / 16)`, shared engine-wide
-  and used only above the writer ceiling.
-- **Free chunk reserve (`R`):** `min(32 MiB, L / 32)` in whole 1 MiB chunks:
-  free pool chunks kept for reuse. They are not charged, so they never hold
-  writers back; writers stop up to `R` below `L − B − D` instead (8 MiB at a
-  256 MiB limit, 32 MiB from 1 GiB). Without a limit the pool keeps up to
-  32 MiB.
-- **Writer ceiling (`W`):** `L − B − D − R`.
-
-Admission evaluates three states from ledger totals at grant time:
-
-- **Open (`used < W`):** writers proceed without waiting on memory.
-- **Full (`used >= W`):** a put or mixed batch evicts cache entries above its
-  ceiling, then waits once, on the ledger, until usage falls below the ceiling
-  or relief answers. Relief runs on the compaction worker before its next
-  step (or in the writer when no worker runs), and one relief answers every
-  writer waiting when it starts. It frees memory one step at a time until
-  `used < W`: a compaction that lowers level 0 at its stop, waiting for a
-  pending flush or for in-flight flush, compaction, dictionary training or
-  ingestion builds, rotating active memtables, or a reclaiming compaction. A
-  delete (or a batch whose entries are all deletes) targeting keyspaces that
-  hold data may spend the delete reserve while `used < W + D`; a delete in an
-  empty keyspace at the ceiling is not eligible for the reserve.
-- **Refused:** relief finds no frozen cohort, no in-flight build, no active
-  memtable worth rotating and nothing reclaimable in any keyspace; each
-  writer it answers that is still over its ceiling fails with
-  `ErrorKind::MemoryLimit` without consuming a sequence number. Active
-  memtables whose entries hold less than `min(W / 32, memtable_size / 8)`
-  are not worth rotating: a rotation also returns their credit and unused
-  chunk capacity, but the next writes take that straight back, so it nets no
-  more than the entries. Puts therefore stop once runs and other charges
-  come within that margin of `W`. For a waiting delete eligible for the
-  delete reserve, relief rotates any non-empty active memtable.
-
-Caches admit a new entry only while the total charge stays at or below `W`
-with the entry and any growth of the cache's own charge added; otherwise the
-read returns its result without caching it. Cached entries therefore never take memory
-writers need and are not among the overshoots below.
-
-Flushes and compactions share `B`. Dictionary training sizes its sample
-to fit the compaction share where possible, but keeps a minimum sample.
-Its workspace counts toward `L` without consuming `B`. See
-[build admission](../ARCHITECTURE.md#data-flow) for priority and concurrency.
-
-Charged memory can exceed `L` by:
-
-- one 64 KiB credit step per active partition (or one larger record, up to
-  `memtable_size`), plus one 1 MiB chunk per partition and per running build
-  when the free chunk reserve is empty;
-- build output, which is charged as it is written and stays beside the build's
-  inputs until publication retires them. `B` covers workspace, not output, so
-  a build can add up to its inputs' stored size: a flush up to its cohort, a
-  bottom-level piece about one run, another compaction its source runs
-  (at most `L / 8`) and what they overlap;
-- a record longer than the raw cap, whose block a builder charges as it
-  reaches it, without waiting, until the block is written;
-- workspace for a flush, compaction or training attempt admitted when
-  no flush or compaction workspace is charged. This can happen even with
-  ingestion or training in flight. A wide merge needs about 1 MiB plus the
-  largest block per input run, and even the minimum training sample can
-  require more workspace than the limit allows;
-- bulk ingestion, whose build workspace and output are charged after initial
-  admission without waiting on `B`;
-- checkpoint recovery with the default engine, which loads persisted runs,
-  dictionaries and unflushed memtables regardless of `L`;
-- newly adopted trained dictionaries (their content and prepared tables),
-  immutable directory pages and idle reader buffers.
+Recovery checks room for files, decoded blocks and unflushed tables.
+`Engine::open` can return `ErrorKind::MemoryLimit` even if the stored
+files alone fit. The checkpoint stays intact. A bulk write can also fail
+while building private files, before publication.
 
 ### Waits
 
-Reads, snapshots, checkpoints and background maintenance never wait on the
-writer budget. Regardless of `memory_limit`, writers wait while 2 frozen
-cohorts await flush.
-
-Wave writers wait for room when the pool falls behind. The following
-level-0 pacing rules apply only to the leveled engine.
-
-Writer grants cost a quarter of their logical input at 13–15 level-0 flushes
-and twice their input from 16, using a shared bucket capped at one memtable
-budget and a hard stop at 20 flushes.
-
-Input is paid in grants of up to 64 KiB per partition; an operation, batch
-or write group can finish before its successor pays its input. Direct
-ingestion pays before building. The
-grant is also bounded to half the bucket so its double cost fits.
-Each published compaction piece returns the logical level-0 input it
-consumed, including versions it discarded. Logical input counts key and
-value bytes plus 16 bytes per record. A notification alone grants no work;
-falling back to 12 flushes clears pending pacing input. Pacing uses no clock.
-
-A write that waits at the level-0 stop, for credit or for memory is admitted
-again for all three before it lands, so no wait lets it past the writer
-ceiling.
-
-If compaction stalls, the finite credits run out and writers wait for drain.
-At the hard backstop (`LEVEL0_STOP`), at most 2 already frozen cohorts may
-still publish. If the worker fails or stops, waiting writers try synchronous
-compaction and report its error if that fails.
-
-`Stats::keyspaces` reports each keyspace's `stored_bytes` (summing to
-`Stats::stored_bytes`) and `logical_bytes` (summing to
-`Stats::logical_bytes`: uncompressed key and value bytes of the records held
-in its runs, including retained versions and tombstones, excluding
-memtables); memtable bytes are shared and not split per keyspace.
-A write group admitted together can land up to one group (at most 1 MiB of
-payload) past the writer ceiling `W`. Checked-out reader buffers, copies of
-batches being queued or combined (up to 1 MiB of payload per writer), one
-small batch buffer kept per writing thread, allocator overhead and native
-Zstandard contexts sit outside the budget.
-See [reader buffers](../ARCHITECTURE.md#reads-and-caches) for retained
-capacity and ownership. Readers only charge retained capacity; they never wait
-on the budget. On Linux with glibc,
-freed buffers may remain resident; see
-[Linux resident memory](performance.md#linux-resident-memory).
+Writers can wait for a partition, for earlier sequence numbers to commit,
+for room in the frozen queue, for an overlapping ingestion or for memory
+relief. Workers publish complete cohorts in order. A slow early job can
+therefore hold back later ones. Writers release partition locks before
+waiting for background progress. Readers can keep using the published
+inputs while workers build replacements. Snapshots and scans that outlive
+a rewrite keep their original sources charged.
 
 ### Caches
 
@@ -450,9 +325,8 @@ miss.
 
 - **Invalidation.** An entry is valid only for the generation from which it
   was read. Publishing new values or deletions in a keyspace invalidates its
-  older entries. A run-directory compaction changes the generation when it
-  replaces runs. [Catalog compactions](../ARCHITECTURE.md#catalog) preserve
-  it. Snapshots skip the record cache.
+  older entries. Rewriting the same logical data preserves the generation.
+  Snapshots skip this cache.
 - **When to use it:** enable when readers repeatedly query keys that writers
   rarely update (for example, a materialized view). Recently written keys are
   already answered by memtables, so read-modify-write traffic seldom benefits.
@@ -468,8 +342,8 @@ miss.
 
 `Options::block_cache_size` (default `0`, off) shares decompressed blocks
 between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
-and snapshot gets. Multi-gets bypass it. On wave catalogs it covers
-packed blocks. Waiting value pages bypass this cache.
+and snapshot gets. It covers packed blocks. Multi-gets and waiting value
+pages bypass this cache.
 
 - **Lookup:** a get whose block is not one of its thread's last two decoded
   blocks looks it up here before decompressing. A hit borrows the cached block
@@ -509,7 +383,7 @@ packed blocks. Waiting value pages bypass this cache.
 
 ### Checking a wave catalog
 
-With `TESSERA_KEYS_FIRST=1` and the `diagnostics` feature, stop writes and
+With the `diagnostics` feature, stop writes and
 use `EngineDiagnostics::flush` followed by `wait_for_compaction`. The first
 publishes active tables. The second seals open waves and waits for runnable
 work, including dictionary training. Check both results before sampling.
@@ -523,9 +397,9 @@ work, including dictionary training. Check both results before sampling.
   work after draining. `diagnostics::compact_step` can request it early.
 
 The counters example prints both observations in `wave_state`. Its
-`--settle` control requests eager compaction. Its `--worst` probe samples
-a bounded update burst because this pool has no level-0 stop. The leveled
-copy, sequence-erasure and bottom-job observers do not measure wave work.
+`--settle` flag requests eager compaction and `--worst` samples a bounded
+update burst.
+
 
 ### Threads and handles
 
@@ -537,9 +411,7 @@ copy, sequence-erasure and bottom-job observers do not measure wave work.
   lifetime (use a second reader on the same snapshot to look up keys while
   scanning).
 - No public call holds an internal lock after returning.
-- A leveled engine runs a flush worker and a compaction worker, which build
-  slices and pieces on a pool of `background_threads` builder threads. With
-  `TESSERA_KEYS_FIRST=1` the pool handles all jobs directly.
+- The [worker pool](options.md#background_threads) handles all background jobs.
   `Engine::close` or dropping the last `Engine` and `Keyspace` handle
   joins the workers and releases `LOCK` without writing to
   disk. Closing wakes waiting writers with `Stopped` without waiting for
@@ -582,19 +454,18 @@ checkpoint.
   before starting workers. Invalid data gives `ErrorKind::Corruption`.
   File access and thread startup failures give `ErrorKind::Io`.
   Table records return to memtables that flush in the background after opening.
-  Reopen a checkpoint with the layout that wrote it. A layout mismatch
-  returns `ErrorKind::Config`. Wave checkpoints keep waiting keys and
-  values in separate files under `runs/` and record the catalog in the
-  manifest.
+  The manifest must include a catalog. A missing catalog or unsupported
+  manifest version gives `ErrorKind::Corruption` with the reason. Waiting keys
+  and values occupy separate files under `runs/`.
 
 ```text
 dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
-  runs/<32 hex digits>         immutable run image + filters + CRC-32
+  runs/<32 hex digits>         packed files, waiting keys and value pages
   tables/<32 hex digits>       unflushed memtable records + CRC-32
   dicts/<16 hex digits>        immutable trained dictionary + CRC-32
-  ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, runs by level, metadata
+  ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, file catalog, metadata
 ```
 
 The accepted [format versions](../ARCHITECTURE.md#checkpoints) are explicit;
@@ -627,16 +498,10 @@ a failed `write_each` did not apply, `source()` returns the underlying
 
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panic during a background build is reported by `Engine::close`
-as `ErrorKind::Background`. With `TESSERA_KEYS_FIRST=1` a failed piece stays
-queued and readable from its inputs. The next writer restarts the pool.
-It reports `MemoryLimit` for an output refusal, `Corruption` for a damaged
-input and `Background` for a repeated panic. A full frozen queue waits for
-room. The leveled engine falls back to synchronous work where needed.
-If a writer waiting at the level-0 stop or at `memory_limit` then compacts
-itself and that fails, the write returns the compaction's error: `Corruption` for damaged or
-conflicting inputs, `MemoryLimit` for a range over the compaction's output
-allowance. The refused write, or the refused part of a `write_each` call,
-used no sequence number.
+as `ErrorKind::Background`. A failed piece stays queued and readable through
+its inputs. The next writer restarts the pool. A repeated panic returns
+`Background`, a damaged input returns `Corruption` and a refused allocation
+can return `MemoryLimit`. A refused atomic write uses no sequence number.
 
 ### Limits
 

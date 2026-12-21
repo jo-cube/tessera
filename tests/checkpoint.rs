@@ -911,7 +911,7 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         );
         assert_eq!(get(&recovered, b"c").unwrap(), b"new");
         assert_eq!(get(&recovered, b"b"), None);
-        // A new level-0 flush still receives a filter beside an unfiltered bottom.
+        // A new waiting file still receives a filter beside an unfiltered stripe.
         recovered.ks().put(b"c", b"latest").unwrap();
         recovered.flush().unwrap();
         assert!(recovered.engine_stats().filter_bytes > 0);

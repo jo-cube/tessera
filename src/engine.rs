@@ -109,7 +109,7 @@ const BULK_INGEST_DIVISOR: usize = 2; // Sorted ingestion at half a memtable.
 const COMPACTION_WORKSPACE_BYTES: usize = 64 << 20; // Parallel builder allowance.
 /// Fraction of the memtable budget the active table must reach before a quiet
 /// period flushes it. Below one eighth, the saving is under an eighth of one
-/// memtable while promoting the flushed run can rewrite a full bottom run, so
+/// memtable while folding the resulting stripe can rewrite older data, so
 /// a trickle of small writes never causes a rewrite every quiet period.
 const QUIET_TAIL_DIVISOR: usize = 8;
 /// Coarse step for rolling per-partition active memtable charges into the
@@ -909,7 +909,7 @@ impl Core {
     }
 
     /// Freezes every non-empty active table together as one cohort, respecting
-    /// level-0 and frozen-cohort backpressure.
+    /// the frozen queue capacity.
     fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool) {
         loop {
             if seen.is_some_and(|epoch| self.cohorts.current_epoch() != epoch) {

@@ -255,7 +255,7 @@ Additional selectable cases:
   batches, without drains between passes. Prepared updates are used where
   available on the first and third pass, original values on the second.
   Reports write-window and drain-inclusive timing, CPU per record, stored
-  write amplification and exact compaction bytes, writer level-0 and flush
+  write amplification and exact compaction bytes, writer memory and flush
   waits, and live heap sampled every 10 ms through the drain and quiet wait.
   Quiet rows include final heap, stored bytes and physical footprint;
   `update_heavy_settled` includes quiet maintenance in write amplification.
@@ -305,7 +305,7 @@ Additional selectable cases:
   progress. The scanner cycles through the bins and `miss_out`. Rows
   report writer records/s, scan rate and latency per bin, and on Tessera
   blocks per scan per bin, and the frozen
-  tables and level-0 runs sampled before every eighth scan, plus each
+  tables and waiting files sampled before every eighth scan, plus each
   phase's lock acquisitions and waits, writer waits and flushes.
   `TESSERA_BENCH_ITEM_RULE=hashed|until|filter` selects `WholeKey` with no
   prefix filter (default), `Segments { delim: b'/', count: 1 }` routing with
