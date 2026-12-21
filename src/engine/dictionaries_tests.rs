@@ -523,7 +523,7 @@ fn sparse_large_blocks_sample_multiple_chunks_for_training() {
     for bytes in sample.as_chunks_mut::<8>().0 {
         *bytes = rng.next().to_le_bytes();
     }
-    let noise = |s| crate::run::incompressible_sample(s, &[chunk; 16], Default::default());
+    let noise = |s: &[u8]| crate::run::incompressible_sample(s, &[chunk; 16], Default::default());
     assert!(noise(&sample));
     sample.copy_within(0..chunk, chunk);
     assert!(!noise(&sample));
