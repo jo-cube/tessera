@@ -23,7 +23,7 @@ impl SeqLock {
     #[inline]
     pub(crate) fn end(&self) {
         let version = self.0.load(Ordering::Relaxed);
-        self.0.store(version + 1, Ordering::Release);
+        self.0.store(version.wrapping_add(1), Ordering::Release);
     }
 
     /// The version as the writer left it, odd during a change.
@@ -69,4 +69,15 @@ impl SeqLock {
         fence(Ordering::Acquire);
         self.0.load(Ordering::Relaxed) == version
     }
+}
+
+#[test]
+fn readers_notice_a_change_across_version_rollover() {
+    let lock = SeqLock(AtomicU64::new(u64::MAX - 1));
+    let before = lock.stable();
+    lock.begin();
+    assert!(!lock.unchanged(before));
+    lock.end();
+    assert_eq!(lock.stable(), 0);
+    assert!(!lock.unchanged(before));
 }
