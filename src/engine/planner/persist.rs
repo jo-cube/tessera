@@ -42,7 +42,17 @@ impl Planner {
     }
 
     pub(in crate::engine) fn restore_progress(&mut self, tables: usize, bytes: u64) -> Option<()> {
-        if self.wave.is_empty() != (tables == 0)
+        // Gathers that finished out of order join the packed total only
+        // when their predecessors finish. Include them in the bound now.
+        let mut packed = self.packed;
+        for part in self.spaces.values().flat_map(|s| &s.sealed) {
+            if let Stage::Gathered { stripe, .. } = part.stage {
+                packed = packed.checked_add(stripe.size)?;
+            }
+        }
+        if packed > i64::MAX as u64 / 4
+            || self.wave.is_empty() != (tables == 0)
+            || tables == 0 && bytes != 0
             || tables < self.wave_tables
             || tables > u32::MAX as usize
             || bytes > i64::MAX as u64 / 4
@@ -152,14 +162,15 @@ impl Planner {
                             size: input.word()?,
                             merge: None,
                         };
-                        if run.level > MERGE_LEVELS {
+                        if run.level > MERGE_LEVELS || run.size == 0 {
                             return None;
                         }
                         rows.push((run.id, true));
                         part.size = part.size.checked_add(run.size)?;
                         part.runs.push(run);
                     }
-                    if part.runs.is_empty() && !open
+                    if part.runs.is_empty() && (!open || part.cost != 0 || part.records != 0)
+                        || part.records < part.tables as u64
                         || part.tables
                             != part
                                 .runs
@@ -242,11 +253,13 @@ impl Planner {
                 stripes.iter().map(|t| t.size).sum()
             }
             Kind::Gather => {
-                let part = s
+                let (at, part) = s
                     .sealed
                     .iter_mut()
-                    .find(|p| p.runs.iter().map(|r| r.id).eq(r.inputs.iter().copied()))?;
-                if part.stage != Stage::Collecting
+                    .enumerate()
+                    .find(|(_, p)| p.runs.iter().map(|r| r.id).eq(r.inputs.iter().copied()))?;
+                if r.bottom && at != 0
+                    || part.stage != Stage::Collecting
                     || part.runs.iter().any(|run| run.merge.is_some())
                 {
                     return None;
@@ -256,7 +269,7 @@ impl Planner {
                 part.size
             }
             Kind::Merge => {
-                if r.inputs.len() != MERGE_WIDTH {
+                if r.bottom || r.inputs.len() != MERGE_WIDTH {
                     return None;
                 }
                 let runs = s.sealed.iter_mut().chain([&mut s.open]).find_map(|p| {
@@ -264,8 +277,12 @@ impl Planner {
                     (p.stage == Stage::Collecting).then_some(())?;
                     p.runs.get_mut(at..at + MERGE_WIDTH)
                 })?;
+                let level = runs[0].level;
+                if level >= MERGE_LEVELS {
+                    return None;
+                }
                 for (run, &name) in runs.iter_mut().zip(&r.inputs) {
-                    if run.id != name || run.merge.replace(id).is_some() {
+                    if run.level != level || run.id != name || run.merge.replace(id).is_some() {
                         return None;
                     }
                 }
@@ -305,5 +322,129 @@ impl Planner {
 
     pub(in crate::engine) fn restart(&mut self, id: SpaceId) {
         self.review(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn restored(space: Space) -> Option<Planner> {
+        let mut planner = Planner::new(Limits::new(4096, 1));
+        planner.spaces.insert(1, space);
+        let mut saved = Encoder::default();
+        planner.save_space(1, &mut saved);
+        let mut reader = Planner::new(Limits::new(4096, 1));
+        reader.start_at(100)?;
+        reader.restore_space(1, &mut Decoder(&saved.0))?;
+        let (tables, bytes) = reader.wave_progress();
+        reader.restore_progress(tables, bytes)?;
+        Some(reader)
+    }
+
+    fn waiting(id: Id, level: u8) -> Run {
+        Run {
+            id,
+            level,
+            size: 100,
+            merge: None,
+        }
+    }
+
+    #[test]
+    fn a_finished_gather_cannot_overflow_the_packed_total() {
+        let mut space = Space::default();
+        space.stripes.push(Stripe {
+            id: 1,
+            size: 100,
+            stale: 0,
+        });
+        space.sealed.push_back(Part {
+            tables: 1,
+            size: 100,
+            cost: 20,
+            records: 1,
+            runs: vec![waiting(2, 0)],
+            ..Part::default()
+        });
+        space.sealed.push_back(Part {
+            stage: Stage::Gathered {
+                stripe: Stripe {
+                    id: 3,
+                    size: u64::MAX,
+                    stale: 0,
+                },
+                replaced: 0,
+            },
+            ..Part::default()
+        });
+        assert!(restored(space).is_none());
+    }
+
+    #[test]
+    fn an_empty_wave_cannot_charge_records_to_the_next_table() {
+        let mut space = Space::default();
+        space.open.records = 1;
+        assert!(restored(space).is_none());
+    }
+
+    #[test]
+    fn a_resumed_gather_cannot_drop_deletions_above_older_waiting_keys() {
+        let mut space = Space::default();
+        for id in 1..=2 {
+            space.sealed.push_back(Part {
+                tables: 1,
+                size: 100,
+                cost: 20,
+                records: 1,
+                runs: vec![waiting(id, 0)],
+                ..Part::default()
+            });
+        }
+        let request = Resume {
+            id: 3,
+            kind: Kind::Gather,
+            bottom: true,
+            inputs: vec![2],
+            output: 0,
+            replaced: 0,
+            rate: 1,
+        };
+        assert!(
+            restored(space)
+                .unwrap()
+                .resume(1, request, &[false])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_resumed_merge_must_leave_the_table_count_unchanged() {
+        for (first, others, valid) in [
+            (0, 0, true),
+            (1, 0, false),
+            (MERGE_LEVELS, MERGE_LEVELS, false),
+        ] {
+            let mut space = Space::default();
+            let inputs: Vec<_> = (1..=MERGE_WIDTH as u64).collect();
+            for &id in &inputs {
+                let level = if id == 1 { first } else { others };
+                space.open.runs.push(waiting(id, level));
+                space.open.tables += MERGE_WIDTH.pow(level.into());
+            }
+            space.open.cost = 100;
+            space.open.records = space.open.tables as u64;
+            let mut planner = restored(space).unwrap();
+            let request = Resume {
+                id: 20,
+                kind: Kind::Merge,
+                inputs,
+                bottom: false,
+                output: 0,
+                replaced: 0,
+                rate: 1,
+            };
+            assert_eq!(planner.resume(1, request, &[false]).is_some(), valid);
+        }
     }
 }
