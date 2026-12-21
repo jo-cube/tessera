@@ -65,7 +65,7 @@ existing files readable and affects future builds.
 A target for compressed packed blocks. Smaller targets reduce the data a
 random read has to decode. Larger ones can improve compression and amortize
 the index over more records. The normal raw cap is 64 times the target.
-[Workers building prefix-filtered files](../ARCHITECTURE.md#waiting-runs)
+[Workers building prefix-filtered files](../ARCHITECTURE.md#packed-files-and-filters)
 use a tighter bound. A single oversized record can occupy a block alone.
 Uncompressed blocks target 16 KiB raw. Waiting value pages have their own
 size policy. The target also affects workspace estimates.

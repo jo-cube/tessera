@@ -37,6 +37,8 @@
 //! assert_eq!(values[..], [None, Some(&b"grace"[..])]);
 //! drop(values);
 //! drop(reader);
+//! drop(snapshot);
+//! drop(users);
 //!
 //! engine.checkpoint_with(b"offset=42")?;
 //! engine.close()?;
@@ -73,8 +75,8 @@
 //!
 //! # Snapshots
 //!
-//! [`Engine::snapshot`] briefly takes shared partition locks to capture
-//! every keyspace at one moment. The snapshot holds no locks and remains
+//! [`Engine::snapshot`] pins the published files and any tables needed to
+//! read all keyspaces at one moment. It holds no locks and remains
 //! readable after [`Engine::close`]. It keeps alive the
 //! memtables and runs it sees ([`Stats::snapshot_bytes`]), so drop it once
 //! read.

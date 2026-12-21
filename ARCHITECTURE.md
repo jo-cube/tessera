@@ -1,6 +1,6 @@
 # Architecture
 
-Tessera stores the latest value of each key in memory. Writes enter
+Tessera serves the latest value of each key from memory. Small writes enter
 partitioned tables. Background workers turn those tables into immutable
 files, first combining overlapping keys and then packing their values.
 A checkpoint saves the current state without forcing this work to finish.
@@ -22,6 +22,9 @@ The [catalog](src/engine/catalog.rs) owns the ordered files and publishes
 immutable views called pictures. Each keyspace has one picture. A row
 contains files with disjoint key ranges. A packed row is a stripe.
 A wave groups waiting rows for a gather. A fold merges packed stripes.
+The rows in a picture carry the order of updates. A point lookup can stop
+at the first match, including a deletion, even while workers are replacing
+intervals of older rows.
 
 ## Keyspaces
 
@@ -86,6 +89,8 @@ Disjoint appends extend the newest free stripe.
 An overlapping batch seals earlier waiting rows and takes its place
 above them as an already completed gather.
 
+### Dictionary training
+
 One worker at a time can train a dictionary in the background. It samples
 packed blocks when enough are available. Before that, it can try once with
 sampled waiting rows encoded into the packed block layout. For a target
@@ -97,6 +102,8 @@ workers first try compressing adjacent chunks together. If no 128 KiB
 window or final partial window shrinks, they skip training and keep the
 usual retry and drift checks. Later attempts use the packed data and track
 changes in compression and dictionary benefit.
+
+### Waiting files and value pages
 
 A waiting flush produces a prefix-compressed key stream with a filter and
 checksummed restart groups. Neither the stream nor its value pages store
@@ -122,6 +129,8 @@ of encoding tables for them, falling back to the ordinary level 3 tables
 if preparation fails. Both encodings share the same decoding tables.
 Merges and gathers read a span of keys out of whole files.
 
+### Sealing and gathering a wave
+
 A wave seals when its waiting reservation reaches an eighth of the raw
 bytes in stripes and waiting rows together, with a floor of one table
 budget. Cheap waiting pages therefore need fewer gathers. The ceilings
@@ -135,8 +144,8 @@ budget limits the number of winners a gather may need to process.
 The reservation remains with a part until its gather completes or its
 keyspace is dropped. At twice either the byte or record allowance, workers finish
 sealed work before claiming new flushes. An open wave alone cannot block
-flushes if dropping a keyspace shrinks the allowance. Already started cohorts can finish;
-merges, decoded-page workspace and snapshots have their own allocations.
+flushes if dropping a keyspace shrinks the allowance. Cohorts already in
+progress can finish. Merges, decoded-page workspace and snapshots have their own allocations.
 
 On an unlimited store, when initial dictionary training releases two
 sealed parts before either has started gathering, they can share the
@@ -160,13 +169,15 @@ retain only their current decoded page.
 
 A gather streams winners directly into the ordinary run builder. It keeps
 up to 40 MiB of ordinary pages in the same rotating cache, reused across
-consecutive gather pieces and released when leaving gathers or going idle,
+consecutive gather intervals and released when leaving gathers or going idle,
 enough for a page per table in a full wave plus some overlap between slices.
 Packed stripes store zero sequences. Their groups enter scans and folds
 newest first. A fold into the bottom can copy a winning singleton larger
 than the raw block cap after checking its checksum, if the dictionary
 matches and no prefix hashes are needed. The key can still require a
 decode to establish the winner.
+### Packed files and filters
+
 New bottom files omit the whole-key Bloom filter, saving
 about ten bits per key. A miss inside their bounds can therefore require
 a block read. Waiting files keep whole-key filters.
@@ -188,20 +199,7 @@ can then leave the current bottom block available for the next key.
 A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.
 An ordered extension can cross waiting rows only above their highest keys,
-including deletions. A checkpoint names packed files by physical backing and
-records stripe order and the high key separately. The manifest also
-lists waiting key files and their shared value backings. Key files carry
-the original restart groups, filters and source offsets. A partial job
-records its cuts, completed intervals, remaining input ranges and output
-row. Recovery checks that each waiting key file belongs to one row.
-Copies of the same value pages must agree wherever their bytes overlap,
-since scans share decoded pages by directory and page number. The saved
-sizes of complete rows and job outputs must match their files. Recovery
-restores the open and sealed waves, rebuilds scheduler counts and queues
-only unfinished intervals. Worker claims, memory
-reservations and quiet deadlines start fresh. No checkpoint requests
-a flush, gather or fold. With a memory limit, recovery reads one file
-at a time and can refuse if temporary buffers will not fit.
+including deletions. See [checkpoints](#checkpoints) for how this order survives recovery.
 
 ### Wave admission
 
@@ -213,17 +211,17 @@ most every `L / 24` charged bytes, except for a larger single request.
 Shorter arena pages reduce the unused space at the end of each partition.
 Waiting files can reserve at most half the usable memory per wave.
 
-Before each piece, subtract live charges and the reservations of other
+Before each interval, subtract live charges and the reservations of other
 workers. Allow two mean intervals of raw output, an open chunk, codec
 scratch and a gather cache. The mean interval is at most `min(L / 48,
 64 MiB)`. The cache holds at most `min(L / 32, 40 MiB)` and is released
-between pieces. Each cohort in a wave needs one ordinary page slot.
+between intervals in a memory-limited engine. Each cohort in a wave needs one ordinary page slot.
 For inputs averaging more than half a page per 64 waiting records, the
 planner limits wave width to the slots in `L / 64` (at least one).
 Smaller records may use the entire cache to combine short rotations. The last worker can shrink its cache and count the
 open chunk towards one mean interval of output. The ledger tracks
 allocations as work progresses. No decision assumes inputs will disappear
-when a piece publishes.
+when an interval publishes.
 
 If space runs out, finish frozen tables one slice at a time. With no
 tables left, park rewrites until another request. Writers wait outside
@@ -297,8 +295,7 @@ must fall within one publication version. Otherwise a disjoint bulk write
 could appear without an earlier put still in an active table. When tables
 are needed a point checks them first.
 
-Pinning the latest state takes no partition lock and writes nothing shared
-(`src/engine/pins.rs`). A reader keeps the list of all tables, active and
+[Pinning the latest state](src/engine/pins.rs) takes no partition lock. A reader keeps the list of all tables, active and
 frozen, and pictures of the keyspaces it touched, for as long as the
 publication version stays the same. A read then only finds out how far each
 table is committed, which is its cut. Each partition has a small log of its
@@ -333,14 +330,11 @@ lookup. Only the newest older value counts. An older deletion already
 counted as a marker stops the search. At an estimated third dead, a
 full fold costs at most three input bytes per estimated byte reclaimed.
 This is an estimate, especially for uneven records or concurrent gathers.
-A failed build returns its claim and parks the pool until an explicit settle.
-A panic stops progress and is reported at close. Oversized outputs split
-between distinct keys within the same claim.
+Oversized outputs split between distinct keys within the same claim.
 
 Each keyspace has one immutable picture of rows below
 the tables. Each row is a sequence of disjoint files indexed by shared B+
-pages. A point lookup searches from newest to oldest, stopping at the first
-hit including a deletion. A scan compares waiting and packed heap heads
+pages. A scan compares waiting and packed heap heads
 before requesting the winner's value. Waiting files and packed runs build
 the [keyspace prefix filter](docs/options.md#keyspaceoptionsprefix_filter)
 as keys pass the encoder, including deletions. A matching rule may reject
@@ -359,7 +353,8 @@ with page addresses valid only within a pinned read. The
 
 Starting a job only chooses weighted key boundaries. Both kinds of index
 know the raw bytes before each fence, exactly or by share of the stored bytes,
-so the samples grow with pieces times rows, not with data. Every piece stays
+so sample count scales with the number of intervals times the number of
+rows. Each interval stays
 below twice the mean unless single fences or records weigh more. The input
 rows stay as they are. A worker reads its interval out of the files that reach
 into it and looks up the keys next to it in those that cross its ends.
@@ -371,12 +366,16 @@ covering the oldest data can discard deletions. A bottom fold can reuse
 a whole file. It rewrites a partial file so the output counts only the
 remaining records. Replaced pictures can be released outside publication.
 
-Diagnostics put waiting rows at level zero and align packed stripes from
-the bottom across keyspaces. A physical backing counts once within a level.
+### Measuring work
+
+[`diagnostics::stripes`](src/engine/diagnostics.rs) reserves slot zero for
+waiting files. Packed stripes align across keyspaces at the oldest stripe.
+Within a slot the memory breakdown counts a physical backing once, even
+if several views refer to it. See [drain and fold checks](docs/guide.md#checking-a-wave-catalog).
 Lifetime flush counters wrap. Subtracting two samples modulo the counter
 width gives the work between them if that work fits in the counter.
 The build counters group flushes separately from upper and bottom jobs.
-Input counts once per job and output counts per published piece, including
+Input counts once per job and output counts per published interval, including
 data it shares with an input. Use compression counters for encoder work.
 Sealing a backing transfers its charge to runs, so stored files do not
 remain in build output after settling.
@@ -406,34 +405,47 @@ See [wave admission](#wave-admission) for the worker reservations.
 ## Checkpoints
 
 The [manifest](src/engine/checkpoint/manifest.rs) uses version 6 with a
-required catalog. Packed files use [run format](src/run/mod.rs) 7.
-A different manifest or packed run version, or a missing catalog, fails
-recovery. A keyspace's catalog records
-file order and unfinished intervals. The physical files can therefore be
-reused when only the visible ranges change.
+required catalog. Packed files use [run format](src/run/mod.rs) 7 and
+[table files](src/engine/checkpoint/tables.rs) use version 2. Recovery
+rejects unsupported versions and missing catalogs.
+
+Each keyspace records its high key, row order and visible ranges. A
+partial job saves its cuts, completed intervals, remaining inputs and
+output row. Recovery rebuilds scheduler counts from open and sealed waves
+and queues only unfinished intervals. Worker claims, reservations and
+quiet deadlines start fresh.
+
+The catalog names waiting key files and their shared value backings.
+Recovery checks the restart groups, filters and page references, and
+requires each waiting key file to belong to one row. Copies of the same
+value pages must agree where their bytes overlap, since scans share
+decoded pages by directory and page number. Saved sizes of complete
+rows and job outputs must match their files. With a memory limit,
+recovery validates one file at a time and can refuse if scratch will
+not fit.
 
 A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
 and a view of each active table at one sequence ceiling, then writes
-files outside those locks. Each run is written once
-under a stable `u128` ID (exact run bytes, key and prefix filter words — with
-an 8-byte kept-levels mask prepended to the prefix filter words for
-`SegmentsUpTo` — the prefix filter rule's tag, the key filter length and a
-CRC-32) and reused by later
-checkpoints. Memtable records go to table files. Each cohort has a `u128` ID
+files outside those locks. Packed files have stable `u128` IDs, so later
+checkpoints can reuse the same backing even when visible ranges change.
+Each file holds run bytes, key and prefix filter words, the prefix rule's
+tag, the key filter length and a CRC-32. A `SegmentsUpTo` filter starts
+with an eight-byte mask of retained prefix depths. Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that
 cohort (if all are present at their lengths; otherwise it writes the cohort
 in full) and adds one file with the cohort's records whose sequence numbers
 lie above them. Small records use an eight-byte header with both lengths
 and the distance back from the file's sequence ceiling. Larger lengths or
-distances use a full sixteen-byte header. A checkpoint writes the records changed since the previous
-one. A cohort published since is in the runs and leaves the manifest; its
-files are collected like runs. Commit protocol: sync new run, table and
-dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation
-directory and parent; write and sync `CURRENT.tmp`, rename over `CURRENT`,
-sync parent; then GC files outside the union of the new and previous
-manifests. Recovery reads the generation selected by `CURRENT`.
+distances use a full sixteen-byte header. Once the cohort publishes, the
+next checkpoint references its runs and omits its table files.
+
+The [writer](src/engine/checkpoint/write.rs) syncs new data files and
+their directories, then the manifest, generation directory and parent.
+It writes and syncs `CURRENT.tmp`, renames it over `CURRENT` and syncs the
+parent again. Only then can it collect files outside the union of the
+new and previous manifests. Recovery follows `CURRENT` exclusively.
 
 For validation and failure handling see [recovery](src/engine/checkpoint/recover.rs)
 and the [durability guide](docs/guide.md#durability-checkpoints-and-recovery).
@@ -450,6 +462,8 @@ affected picture together.
 
 A worker chooses intervals under the planner lock and builds outside it.
 See [catalog](#catalog) for publication order. A failed build leaves its
-inputs readable. Retrying starts at unfinished intervals. On shutdown
+inputs readable and returns its claim. [Writer admission](src/engine/waves.rs)
+can restart the pool at unfinished intervals. See [errors](docs/guide.md#errors)
+for failure reporting. On shutdown
 the engine wakes waiters and joins the workers before releasing the
 directory lock. A snapshot owns the sources it needs after close.
