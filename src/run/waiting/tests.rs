@@ -258,6 +258,15 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
         .collect();
     let merged = merge(&pool, &streams, ALL, u64::MAX, PrefixFilter::None, |_| true).unwrap();
     assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
+    let mut memory = Memory::default();
+    for stream in &merged {
+        stream.measure(&mut memory);
+    }
+    assert!(pool.accounting().3 > 0);
+    assert_eq!(
+        memory.frames,
+        48 * (data.len() + crate::run::frame::HEADER_LEN)
+    );
     let snapshot = merged.clone();
     let (packed, loads) = gather(&pool, &merged, ALL, None, |_| false).unwrap();
     assert_eq!(loads, 48);

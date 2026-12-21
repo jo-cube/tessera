@@ -54,7 +54,7 @@ impl Source {
     ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
         (
             Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
-            self.backing.charge.bytes() - size_of::<Backing>(),
+            self.backing_bytes(),
             self.offset(page + 1) - self.offset(page),
         )
     }
@@ -68,7 +68,9 @@ impl Source {
         self.backing.charge.bytes()
     }
     pub(super) fn backing_bytes(&self) -> usize {
-        self.backing.data.bytes().len()
+        // A pooled backing can end short of a full chunk. The unused
+        // tail is already accounted for as pool slack.
+        self.backing_charge() - size_of::<Backing>()
     }
     fn bytes(&self) -> usize {
         self.pages.ends.last().copied().unwrap_or(0) as usize
