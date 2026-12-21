@@ -804,12 +804,17 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                 let copy = scratch.0.join(copies.to_string());
                 let calls = 1 + rng.below(3);
                 let calls = if engine.core.waves.is_some() {
+                    // A wave job can consist of a single interval. The
+                    // ingestion hook is consumed by its first call.
+                    if let Job::Ingestion = job {
+                        let pause = Arc::clone(&pause);
+                        *engine.core.after_ingest_build.lock().unwrap() =
+                            Some(Arc::new(move || pause.reached(Job::Ingestion)));
+                    }
                     1
                 } else {
                     calls
                 };
-                // The ingestion hook is consumed by its first call.
-                pause.install(&engine);
                 let pauses = (&*pause, &paused, &resume);
                 let taken = checkpoint_inside(&engine, &copy, pauses, (job, calls), work);
                 for key in ingested {
