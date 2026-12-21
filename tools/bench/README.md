@@ -32,7 +32,7 @@ TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 
 Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
 `update_heavy`, `reader_scale`, `writer_scale`, `zipf`, `scan_write`,
-`stream_state`, `view` and `items` when named via `--case`. Datasets
+`stream_state`, `view`, `items` and `items_levels` when named via `--case`. Datasets
 are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
 cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
 updated state first; `writer_scale` opens a fresh store per configuration.
@@ -43,8 +43,8 @@ for the regular suite.
 
 ## Real operation-log replay
 
-`replay` is a separate, portable Tessera-only case. It needs Rust, Python 3
-and the `zstd` CLI, without RocksDB or a RAM disk. Run it through `run.sh`:
+The default `replay` case runs Tessera using Rust, Python 3 and the `zstd`
+CLI. The portable runner needs neither RocksDB nor a RAM disk. For example
 
 ```sh
 TESSERA_BENCH_OPLOG="$OPLOG" tools/bench/run.sh --case replay --oracle
@@ -70,7 +70,7 @@ operation for a key to one writer; its complete history stays in file order.
 Different keys may run ahead independently, including across time windows.
 The decompressed log and operation queues stay in RAM; the oracle adds a
 final-state map. Provision memory for this input baseline as well as the store.
-Scale selects whole key histories by hash, rather than truncating the log.
+Scale selects whole key histories by hash.
 `TESSERA_BENCH_REPLAY_CYCLES` (default 1) repeats each writer's complete
 history without duplicating input in memory. This is a storage stress horizon:
 timestamps wrap, and keys can advance across cycles independently. Since
@@ -84,7 +84,7 @@ Plain sets `Options::partition_key` to `prefix:0`, which routes every key to
 one partition; partitioned uses `whole` unless `--rules` supplies a JSON object
 mapping workload names to a rule: `whole`, `prefix:N` or `until:BYTE` (decimal
 byte; `Segments` routing on that byte with `count: 1`). Choose prefixes for the application's access pattern; a low-cardinality
-prefix can concentrate work. All engine options otherwise remain defaults.
+prefix can concentrate work. See [configuration](#configuration) for replay overrides.
 For each partition configuration, tight first calibrates with one unlimited
 writer, then fixes `memory_limit` to ceil(1.5 × drained stored bytes), with
 the public minimum of 2 MiB. Refusals remain failed cells; limits never rise
@@ -104,17 +104,20 @@ stability wait), write p50/p99/p99.9/max, longest write-call stall,
 summed write-call wall time, diagnostic wait causes and state-lock counts
 and acquisition times. Write latency includes the read in read-then-put;
 write-call wall and stall exclude that read. One-second samples include
-completed operations, interval throughput, run count, L0 flush depth, charged
+completed operations, interval throughput, run count, maximum waiting rows, charged
 memory, stored bytes and Rust heap through replay and drain. Progress updates
 once per 1,024 operations per writer; final totals are exact. Drain flushes
 and waits for runnable work. The replay then samples until run and memtable
-accounting hold still for seven seconds or sixty seconds elapse. `stored`
+and build accounting hold still with idle workers for seven seconds or
+sixty seconds elapse. `stored`
 records the size at that point. A stable interval can precede a final fold.
 
 Metrics prefixed with `accepted_`, `drain_` and `settled_` describe the end of
 writes, explicit drain and end of sampling. They include the worker state,
-file counts, depth, stored run bytes and cumulative input, encoding and
-copy-forward counters. A worker can publish between observations. Check `drained`, `pending_folds` and `tidy` at each phase as described in
+file counts, `max_waiting_rows`, `waiting_files`, `max_stripes`, stored run
+bytes and cumulative input, encoding and frame reuse counters. A worker
+can publish between observations. Check `drained`, `pending_folds` and
+`tidy` at each phase as described in
 [Checking a wave catalog](../../docs/guide.md#checking-a-wave-catalog).
 `dictionary_trainings` and `dictionary_adoptions` count the
 training attempts that compared a candidate, and those that adopted it, up to
@@ -142,12 +145,10 @@ and records whether deleting an existing key succeeds at refusal.
 with the input hash in the dataset identity. With `ab.py`, pass replay
 `--reps 1` after `--` and let the outer harness interleave the replicates.
 
-`TESSERA_BENCH_OUT` names the output directory instead; it must not exist.
-
 Settled rows also split the footprint: `rss` (resident set growth since
 before the engine opened), the engine's accounting (`held`, `memtable`,
 `pool_reserve`, `chunk_bytes_held`, `index_bytes`, `filter_bytes`,
-`directory` and others), one `level` line per level (runs, records, raw,
+`directory` and others), one `stripe` line per [slot](../README.md) (runs, records, raw,
 frames, dictionaries, index, filters, footer, physical metadata, blocks)
 and the live logical data from a full scan (`live_keys`, `live_key_bytes`,
 `live_value_bytes`). The one-second series adds memtable, held and RSS
@@ -164,15 +165,16 @@ above and runs on a RAM disk, which `run.sh` attaches (4 GiB, or
 `TESSERA_BENCH_DISK_GIB`); the decompressed oplog is staged there too, as it
 is for any replay given `TESSERA_BENCH_DISK_GIB`. RocksDB runs one writer
 without a limit and with one column family per keyspace, using
-Zstandard level 3 at every level with a trained
+Zstandard at strength 3 throughout with a trained
 dictionary (`TESSERA_BENCH_ROCKS_DICT`, default 64 KiB), 10-bit Bloom
-filters except on the bottom level, index and filters held in table readers,
+filters except at the bottom, index and filters held in table readers,
 no block cache, 64 MiB write buffers. `TESSERA_BENCH_ROCKS_BLOCK` sets its
 raw block size (default 16 KiB).
 After draining it waits the same 7 seconds and reports SST, data, index,
 filter, raw and uncompressed bytes, table-reader memory, RSS, native heap
 and physical footprint growth; `TESSERA_BENCH_ROCKS_FULL=1` then compacts
-everything into the bottom level and reports the same with a `full_` prefix.
+the entire range and reports the same with a `full_` prefix.
+`rocksdb_files_at_level_0` comes from RocksDB's own file count.
 
 ## A/B comparisons
 
@@ -237,17 +239,19 @@ amplification includes maintenance drains. `r-large`
 skips bulk and mixed. Load and update report batch latency separately from
 the maintenance drain.
 
-For Tessera steady-state comparisons, set `TESSERA_BENCH_QUIET_MS` to keep the
-active memtable unrotated at drain and delay the samples after each regular
-load and update drain. Use a delay longer
-than the engine's quiet period, and use the same delay on both sides of a
-comparison. The `load_quiet` and `update_quiet` rows include stored bytes,
-heap, peak heap during the wait, and CPU and compaction bytes spent after the
-ordinary drain. The timed
-load and update rows exclude the delay and its extra maintenance. Leave the
-variable unset to run without these pauses. `TESSERA_BENCH_LEVEL_DIAG=1` adds level
-and memtable accounting, including charged active and frozen bytes at the
-end of writes and after each sample.
+The regular Tessera drain flushes active tables and waits for runnable
+work. Set `TESSERA_BENCH_QUIET_MS` to leave the active tail in place at
+drain and sample again after a delay. The extra sample waits for idle
+workers and no frozen tables. Future folds can still be pending. Use the
+same delay on both sides. The `load_quiet` and `update_quiet` rows report
+stored bytes, heap, peak heap during the wait, and CPU and compaction
+bytes since drain. The timed load and update rows exclude this wait.
+
+`TESSERA_BENCH_STRIPE_DIAG=1` adds active and frozen byte charges and
+`stripe_{i}_*` metrics. Slot 0 holds waiting data. Packed stripes end at
+`bottom_stripe_index`, aligned as in the [counters tool](../README.md).
+Stored bytes exclude filters, reported separately. `max_waiting_rows`
+describes a sample and `peak_waiting_rows` records a high-water mark.
 
 Additional selectable cases:
 
@@ -293,7 +297,7 @@ Additional selectable cases:
   items of 100–110, 495–505 and 1,990–2,000 records report latency and, on
   Tessera, blocks and decoded
   bytes per scan, decoded per returned byte, and runs decoded and blocks per
-  level (block observer, outside the timed scans). Stored item ids are even;
+  stripe (block observer, outside the timed scans). Stored item ids are even;
   `miss_in` scans an absent odd id inside the key range and `miss_out` one
   above every key. Then one writer rewrites random whole items in phases:
   alone, beside a closed-loop scanner that keeps its `Reader` (`scan_hold`),
@@ -320,8 +324,11 @@ Additional selectable cases:
   batches and those that ran while the scanner or pinner held a view
   (`viewed_batches`, a lower bound; `viewed_batches_hi`, an upper one).
   `TESSERA_BENCH_ITEM_SAMPLE` sets the scanner's sampling interval (default
-  8; 0 turns it off, since a sample holds every partition lock while the
-  previous view is still alive).
+  8). Set it to 0 to skip the engine locks taken by sampling.
+- `items_levels` runs alone with `--engine tessera` and one dataset label.
+  It measures scans of item and item/location prefixes. Select the prefix
+  filter with `TESSERA_BENCH_ITEM_RULE=none|segments1|segments2|upto2`
+  (default `segments2`).
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks. Each mix runs 16 operations per
@@ -404,8 +411,8 @@ Additional selectable cases:
 
 Tessera uses default options and, outside `stream_state` and `view`, one keyspace,
 and reads through one `Reader` per thread. RocksDB disables WAL and syncs, uses four
-background jobs, dynamic leveled compaction, two 64 MiB write buffers, LZ4
-upper levels, Zstandard at the bottom, 16 KiB blocks and Bloom filters.
+background jobs, dynamic compaction targets, two 64 MiB write buffers,
+LZ4 above the bottom, Zstandard at the bottom, 16 KiB blocks and Bloom filters.
 `r-small` has a 128 MiB block cache; `r-large` uses 1.25 times the raw dataset.
 
 Memory is live allocated heap relative to the measurement taken after input
@@ -426,15 +433,17 @@ same process.
 
 `TESSERA_BENCH_SCALE` divides dataset sizes; `TESSERA_BENCH_DISK_GIB` sets
 RAM-disk capacity, including for `stream_state` and `view`.
-`TESSERA_BENCH_BACKGROUND_THREADS` sets the worker count, including for replay. `TESSERA_BENCH_MEMTABLE_MIB`
-sets `Options::memtable_size` in MiB for every Tessera store. Use the same
+`TESSERA_BENCH_BACKGROUND_THREADS` sets the worker count for both
+Tessera runners. Set `Options::memtable_size` in MiB with
+`TESSERA_BENCH_MEMTABLE_MIB` for regular cases and
+`TESSERA_BENCH_REPLAY_MEMTABLE_MIB` for replay. Use the same
 value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets
 `Options::compression` (`Zstd`, the default; `ZstdFastDecode`;
-`Uncompressed`) for every Tessera store; `environment.txt` records it.
+`Uncompressed`) for regular cases. `environment.txt` records it.
 `TESSERA_BENCH_BLOCK_CACHE_MIB` sets `Options::block_cache_size` in MiB
 (default zero) for Tessera stores and Tessera replay.
-`TESSERA_BENCH_RECORD_CACHE_MIB` sets `Options::record_cache_size` in MiB
+`TESSERA_BENCH_RECORD_CACHE_MIB` sets `Options::record_cache_size` in MiB for regular cases
 (unset: 0, no cache); `stream_state` and `view` rows then report the
 cache's hit rate over the steady phase (`record_cache_hit_pct`) and its
 charged MiB at the end of it (`record_cache_mib`).
