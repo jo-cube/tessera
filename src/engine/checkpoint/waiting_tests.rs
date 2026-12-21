@@ -184,3 +184,22 @@ fn a_small_file_cannot_exceed_the_recovery_budget_when_decoded() {
         Err(OpenError::MemoryLimit(_))
     ));
 }
+
+#[test]
+fn a_catalog_must_reference_every_waiting_key_file() {
+    let dir = Scratch::new("waiting-orphan");
+    let e = waiting_store(&dir.0);
+    e.checkpoint_to(&dir.0).unwrap();
+    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    assert_eq!(image.keyspaces.len(), 1);
+    assert!(image.waiting.iter().any(|w| w.records > 0));
+    // Keep the publication and watermark, but describe an empty wave and
+    // a keyspace with no catalog. All files and their checksums are intact.
+    image.catalog.truncate(16);
+    image.catalog.extend_from_slice(&[0; 24]);
+    fs::write(&path, image.encode().unwrap()).unwrap();
+    assert!(matches!(
+        recover(&dir.0, &Options::default()),
+        Err(OpenError::Corrupt { path: found, damage: Damage::Order }) if found == path
+    ));
+}

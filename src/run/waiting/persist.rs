@@ -95,6 +95,10 @@ impl Object {
 }
 
 impl Keys {
+    pub(crate) fn file_id(&self) -> u128 {
+        self.disk.id()
+    }
+
     pub(crate) fn check_bounds(&self, first: &[u8], last: &[u8], end: usize) -> bool {
         let at = |key: &[u8]| {
             Cursor::seek(self, key)

@@ -49,7 +49,7 @@ impl Pool {
         core: &Core,
         bytes: &[u8],
         stripes: Vec<(u32, catalog::Runs)>,
-        waiting: Files,
+        mut waiting: Files,
     ) -> Option<()> {
         let parts = core.write_all_partitions();
         core.show_actives(&parts);
@@ -82,7 +82,7 @@ impl Pool {
                 &mut state.planner,
                 &mut input,
                 runs,
-                &waiting.keys,
+                &mut waiting.keys,
                 high.as_deref(),
             )?;
             let live = &shared.keyspaces[&id];
@@ -103,7 +103,7 @@ impl Pool {
             state.writing(core, id, live, now, Writers::Light);
         }
         state.planner.restore_progress(tables, bytes)?;
-        if !input.0.is_empty() {
+        if !input.0.is_empty() || !waiting.keys.is_empty() {
             return None;
         }
         for id in state.spaces.keys().copied().collect::<Vec<_>>() {

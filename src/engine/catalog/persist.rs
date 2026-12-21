@@ -45,7 +45,7 @@ impl Catalog {
         planner: &mut Planner,
         input: &mut Decoder<'_>,
         runs: Runs,
-        keys: &HashMap<u128, Stream>,
+        keys: &mut HashMap<u128, Stream>,
         high: Option<&[u8]>,
     ) -> Option<Self> {
         let logical = planner.restore_space(space, input)?;
@@ -181,6 +181,13 @@ impl Catalog {
                     return None;
                 }
                 files.push(file);
+            }
+            // A partially merged row can retain several disjoint slices
+            // of one key file. No other row may claim that file.
+            if form == Form::Waiting {
+                for file in &files {
+                    keys.remove(&file.keys().file_id());
+                }
             }
             rows.push(Row {
                 id,
