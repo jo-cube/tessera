@@ -112,6 +112,21 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     let long_keys = |i| [&key(i)[..], &digits(i)].concat();
     assert!(!split(with_keys(&long_keys, false)));
     assert!(split(with_keys(&long_keys, true)));
+    // A dense block just over the ordinary key budget can still
+    // answer a capped bottom miss from its keys alone.
+    let dense = |chunks, capped| {
+        let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
+        if capped {
+            builder.split_bottom_keys();
+        }
+        builder.set_dictionary(Some(&dictionary));
+        let key: Vec<_> = (0..chunks).flat_map(noise).collect();
+        builder.add(&key, 0, Value::Bytes(&[7; 12 << 10])).unwrap();
+        builder.finish()
+    };
+    assert!(!split(dense(9, false)));
+    assert!(split(dense(9, true)));
+    assert!(!split(dense(12, true)));
     // Fresh flushes ignore the compressed-keys share limit so scans over
     // unmerged runs still decode keys alone.
     let mut table = crate::memtable::Memtable::new(usize::MAX, None);

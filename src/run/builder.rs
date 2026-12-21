@@ -187,6 +187,12 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn split_any_keys(&mut self) {
         self.compressor.keys_limit = KeysPart::MAX_LEN;
     }
+    /// Leave at least two thirds of the target for values while
+    /// accommodating a larger key section on unfiltered bottom misses.
+    pub(crate) fn split_bottom_keys(&mut self) {
+        self.compressor.keys_limit = self.target / 3;
+    }
+
     /// Leave less work for a short prefix seek on very dense data.
     /// Apply the bound both to calibration and to later adaptive cuts.
     pub(crate) fn bound_prefix_blocks(&mut self) {

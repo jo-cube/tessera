@@ -644,9 +644,10 @@ remain in build output after settling.
   flushed between the two, so the lengths and keys decode alone; values may
   still refer back to the keys and decode with them. In compacted runs, a block
   stays whole if its compressed keys exceed a quarter of the target stored
-  length, where the flush costs more bytes and saves less; fresh flushes and
-  packed wave runs lift that share limit up to the frame header's 1023-byte
-  bound. Any block longer
+  length, where the flush costs more bytes and saves less. Fresh leveled
+  flushes and capped upper wave files allow up to the frame header's
+  1023-byte bound. Capped bottom wave files allow a third of the target
+  to reduce full decodes on misses without a whole-key filter. Any block longer
   than 128 KiB stays whole, which bounds the encoder's copy of its input
   (`src/run/codec.rs`). Readers
   decode the keys first where a value may not be needed, and both parts at

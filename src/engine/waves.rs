@@ -1409,6 +1409,9 @@ fn packed<'a>(
     }
     if bottom {
         builder.limit_filter_build_bytes(0);
+        if core.memory_limit.is_some() {
+            builder.split_bottom_keys();
+        }
     } else if let Some(limit) = core.memory_limit {
         // Even a small upper file can span the bottom. Let a merge
         // compare heads without decoding values when its compressed
