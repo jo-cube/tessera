@@ -593,6 +593,20 @@ fn stripes(planner: &Planner) -> Vec<u64> {
 }
 
 #[test]
+fn a_large_table_budget_keeps_small_flushes_in_one_wave() {
+    // The configured budget fits, even when two waves of it would not.
+    let mut p = Planner::new(Limits::new(1 << 53, 1));
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Light);
+    for _ in 0..2 {
+        flush_cost(&mut p, 1024, false, 64);
+    }
+    assert!(work(&mut p).is_empty());
+    p.set_writers(0, Writers::Still);
+    assert_eq!(work(&mut p)[&Kind::Gather], 2048);
+}
+
+#[test]
 fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
     let table = 1600;
     for writers in [Writers::Pressing, Writers::Light] {

@@ -148,7 +148,9 @@ impl Limits {
 
     /// Raw input bytes that may wait for a gather before flushes pause.
     fn most_waiting(&self) -> u64 {
-        2 * self.wave as u64 * self.table
+        // A valid table budget can exceed the addressable space for a
+        // whole wave. The ceiling must never wrap below a small flush.
+        (2 * self.wave as u64).saturating_mul(self.table)
     }
 
     /// Up to one record per byte of table budget, independent of compression.
