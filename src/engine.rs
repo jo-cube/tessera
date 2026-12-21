@@ -75,7 +75,6 @@ use crate::run::{LiveRecord, LiveValue, ReadError, Run};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -162,10 +161,8 @@ mod lock_order {
 pub(super) struct LockGuard<G> {
     guard: G,
     #[cfg(any(test, debug_assertions))]
-    _order: Option<lock_order::Token>,
+    _order: lock_order::Token,
 }
-
-impl<G> LockGuard<G> {}
 
 impl<G: std::ops::Deref> std::ops::Deref for LockGuard<G> {
     type Target = G::Target;
@@ -845,8 +842,7 @@ impl Core {
             1,
         );
         #[cfg(any(test, debug_assertions))]
-        let _order = Some(lock_order::enter(self, level));
-        let _ = level;
+        let _order = lock_order::enter(self, level);
         LockGuard {
             guard: acquire(),
             #[cfg(any(test, debug_assertions))]
@@ -1377,17 +1373,7 @@ impl Core {
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {
-        self.read_partition_or(slot, || None::<()>)
-            .continue_value()
-            .unwrap()
-    }
-
-    fn read_partition_or<T>(
-        &self,
-        slot: usize,
-        alternate: impl FnOnce() -> Option<T>,
-    ) -> ControlFlow<T, PartReadGuard<'_>> {
-        let locked = self.lock(lock_partition_level(slot), || {
+        self.lock(lock_partition_level(slot), || {
             let part = self.partition_at(slot);
             // A free lock costs one addition to the thread's own stripe; the
             // clock and the shared wait total are for acquisitions that wait.
@@ -1407,23 +1393,13 @@ impl Core {
                 Err(std::sync::TryLockError::WouldBlock) => {
                     #[cfg(any(test, feature = "diagnostics"))]
                     waiting.get_or_insert_with(std::time::Instant::now);
-                    if let Some(answer) = alternate() {
-                        #[cfg(any(test, feature = "diagnostics"))]
-                        self.resources.note_read_wait(waiting);
-                        return ControlFlow::Break(answer);
-                    }
                     part.state.read().expect(LOCK)
                 }
                 result => result.expect(LOCK),
             };
             #[cfg(any(test, feature = "diagnostics"))]
             self.resources.note_read_wait(waiting);
-            ControlFlow::Continue(LockedPart(guard))
-        });
-        ControlFlow::Continue(LockGuard {
-            guard: locked.guard?,
-            #[cfg(any(test, debug_assertions))]
-            _order: locked._order,
+            LockedPart(guard)
         })
     }
 
