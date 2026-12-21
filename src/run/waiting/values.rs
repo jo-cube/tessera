@@ -95,7 +95,7 @@ impl Source {
         (self.id(), Arc::as_ptr(&self.backing) as usize)
     }
 
-    fn encoded(&self, page: usize) -> Result<(usize, &[u8]), CorruptRun> {
+    pub(super) fn encoded(&self, page: usize) -> Result<(usize, &[u8]), CorruptRun> {
         let invalid = || damaged(page);
         let pages = &self.pages;
         let end = *pages.ends.get(page).ok_or_else(invalid)? as usize;
@@ -657,6 +657,13 @@ impl Decoder {
                 .as_ref()
                 .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
     }
+    /// Keep a limited recovery from doubling its buffer on the next resize.
+    pub(super) fn reserve_page(&mut self, len: usize) {
+        if self.raw.capacity() < len {
+            self.raw.reserve_exact(len - self.raw.len());
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         self.last = None;
     }

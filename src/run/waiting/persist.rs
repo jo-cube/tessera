@@ -309,7 +309,52 @@ pub(crate) enum ValidationError {
     Memory,
 }
 
-pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), ValidationError> {
+/// Bytes retained from an original page directory, up to the last
+/// referenced page. A pooled copy may cover only part of the directory.
+pub(crate) struct Extent<'a> {
+    id: usize,
+    skipped: usize,
+    bytes: &'a [u8],
+}
+
+/// Scans and gathers cache a page by its directory and page number.
+/// Within each directory, compare every overlap to the farthest end so far.
+pub(crate) fn consistent(extents: &mut [Extent<'_>]) -> bool {
+    extents.sort_unstable_by_key(|e| (e.id, e.skipped));
+    let Some(mut previous) = extents.first() else {
+        return true;
+    };
+    for next in &extents[1..] {
+        if previous.id == next.id {
+            let offset = next.skipped - previous.skipped;
+            if let Some(tail) = previous.bytes.get(offset..) {
+                let n = tail.len().min(next.bytes.len());
+                if tail[..n] != next.bytes[..n] {
+                    return false;
+                }
+                if n == next.bytes.len() {
+                    continue;
+                }
+            }
+        }
+        previous = next;
+    }
+    true
+}
+
+impl Files {
+    /// Worker results and the combined list briefly coexist.
+    pub(crate) fn validation_space(&self) -> (usize, usize) {
+        let sources = self.keys.values().map(|k| k.sources.len()).sum::<usize>();
+        let per_source = 2 * size_of::<Extent<'_>>() + size_of::<Option<Meta>>();
+        (sources, sources * per_source)
+    }
+}
+
+pub(crate) fn validate(
+    stream: &Stream,
+    available: Option<usize>,
+) -> Result<Vec<Extent<'_>>, ValidationError> {
     use ValidationError::{Data, Memory};
     let rule = stream
         .prefix
@@ -321,6 +366,7 @@ pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), 
     } else {
         Values::scan()
     };
+    let mut last = vec![None::<Meta>; stream.sources.len()];
     let mut previous = Vec::new();
     let mut weight = 0;
     let mut changes = rule.and_then(PrefixChanges::for_validation);
@@ -349,11 +395,33 @@ pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), 
         previous.clear();
         previous.extend_from_slice(key);
         weight += pos.weight();
-        if let Some(available) = available {
-            // Small values share a page. Oversized values own theirs.
-            let needed = pos.1.meta.bytes().max(values::TARGET) + 3 * key.len();
-            if needed > available {
-                return Err(Memory);
+        let m = pos.1.meta;
+        if m.has_page() {
+            let prior = last[m.source()].replace(m);
+            if prior.is_some_and(|p| p.addr >= m.addr) {
+                return Err(Data);
+            }
+            if prior.is_none_or(|p| p.page() != m.page()) {
+                // A cached page can hide a second, invalid address. Check
+                // the physical frame before using the cache or allocating.
+                let source = &stream.sources[m.source()];
+                let (start, bytes) = source.encoded(m.page()).map_err(|_| Data)?;
+                let (header, stored) = bytes.split_first_chunk().ok_or(Data)?;
+                let frame =
+                    crate::run::frame::Frame::parse(start, header, stored).map_err(|_| Data)?;
+                let len = frame.decoded_len;
+                if frame.layout.keys.is_some()
+                    || len < m.bytes()
+                    || len > values::TARGET && (m.slot() != 0 || m.bytes() != len)
+                {
+                    return Err(Data);
+                }
+                if let Some(available) = available {
+                    if len + 3 * key.len() > available {
+                        return Err(Memory);
+                    }
+                    values.0.reserve_page(len);
+                }
             }
         }
         values.load(&pos).map_err(|_| Data)?;
@@ -361,9 +429,26 @@ pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), 
             return Err(Data);
         }
     }
-    (weight == stream.weight && previous.as_slice() == stream.last.as_ref())
-        .then_some(())
-        .ok_or(Data)
+    if weight != stream.weight || previous.as_slice() != stream.last.as_ref() {
+        return Err(Data);
+    }
+    let mut extents = Vec::with_capacity(stream.sources.len());
+    for (source, last) in stream.sources.iter().zip(last) {
+        let end = source.pages.ends[last.ok_or(Data)?.page()] as usize;
+        let bytes = source
+            .backing
+            .data
+            .bytes()
+            .get(source.start..)
+            .and_then(|b| b.get(..end.checked_sub(source.skipped)?))
+            .ok_or(Data)?;
+        extents.push(Extent {
+            id: source.id(),
+            skipped: source.skipped,
+            bytes,
+        });
+    }
+    Ok(extents)
 }
 
 #[cfg(test)]
@@ -371,6 +456,10 @@ mod tests {
     use super::*;
 
     fn page(pool: &ChunkPool, value: &[u8]) -> Source {
+        copy(pool, value, 1)
+    }
+
+    fn copy(pool: &ChunkPool, value: &[u8], id: u128) -> Source {
         let stream = values::Flush::new(Codec::None, None)
             .flush(
                 pool,
@@ -382,23 +471,24 @@ mod tests {
             )
             .unwrap();
         let source = stream.sources[0].clone();
-        source.backing.disk.id.set(1).unwrap();
+        source.backing.disk.id.set(id).unwrap();
         source.pages.disk.set(2).unwrap();
         source
     }
 
     fn restore(pool: &ChunkPool, stream: Stream, padding: usize) -> Option<Stream> {
         let mut files = Files::default();
-        let mut data = vec![0; 8 + padding];
-        data.extend_from_slice(stream.sources[0].backing.data.bytes());
-        files.restore(pool, &HashMap::new(), 1, 0, 0, data)?;
+        for source in &stream.sources {
+            let mut data = vec![0; 8 + padding];
+            data.extend_from_slice(source.backing.data.bytes());
+            files.restore(pool, &HashMap::new(), source.backing.disk.id(), 0, 0, data)?;
+        }
         let object = Object::Keys(stream);
         let (mut bytes, keys) = object.parts();
         bytes.extend_from_slice(keys);
         files.restore(pool, &HashMap::new(), 3, object.records(), 0, bytes)?;
         let stream = files.keys.remove(&3)?;
-        validate(&stream, None).ok()?;
-        Some(stream)
+        consistent(&mut validate(&stream, None).ok()?).then_some(stream)
     }
 
     fn stream(pool: &ChunkPool, source: Source, len: usize, keys: &[&[u8]]) -> Stream {
@@ -432,5 +522,48 @@ mod tests {
         keys.index[0].start = 1;
         keys.data = [b"x".as_slice(), &keys.data].concat().into();
         assert!(restore(&pool, stream, 0).is_none());
+    }
+
+    #[test]
+    fn shared_page_ids_cannot_disagree_on_the_bytes_in_a_scan() {
+        let pool = ChunkPool::new(0);
+        let mut keys = Encoder::new(2, crate::PrefixFilter::None);
+        for (addr, key) in [(0, b"a"), (1 << 16, b"b")] {
+            keys.push(
+                key,
+                Meta {
+                    addr,
+                    len: 5,
+                    ..Meta::default()
+                },
+            )
+            .unwrap();
+        }
+        let sources = vec![page(&pool, b"first"), copy(&pool, b"other", 4)];
+        let stream = keys.finish(&pool, sources);
+        assert!(restore(&pool, stream, 0).is_none());
+    }
+
+    #[test]
+    fn two_keys_cannot_claim_the_same_value_slot() {
+        let pool = ChunkPool::new(0);
+        let stream = stream(&pool, page(&pool, b"value"), 5, &[b"a", b"b"]);
+        assert!(restore(&pool, stream, 0).is_none());
+    }
+
+    #[test]
+    fn a_large_value_must_match_its_page_before_reserving_space() {
+        let pool = ChunkPool::new(0);
+        let large = values::TARGET + 1024;
+        for (claimed, actual) in [(large, 5), (5, large), (large, large)] {
+            let source = page(&pool, &vec![9; actual]);
+            let stream = stream(&pool, source, claimed, &[b"a"]);
+            let result = validate(&stream, Some(values::TARGET + 128));
+            if claimed == actual {
+                assert!(matches!(result, Err(ValidationError::Memory)));
+            } else {
+                assert!(matches!(result, Err(ValidationError::Data)));
+            }
+        }
     }
 }

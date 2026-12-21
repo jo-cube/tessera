@@ -513,19 +513,28 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     }
     // Validate independent streams once their shared value sources are
     // present. A limited open uses one decoder and no page cache.
+    use crate::run::waiting::persist::{ValidationError, consistent, validate};
+    let (sources, scratch) = waiting.validation_space();
+    room(&pool, options, scratch)?;
+    let mut extents = Vec::with_capacity(sources);
     let streams: Vec<_> = manifest.waiting.iter().filter(|w| w.records != 0).collect();
-    let available = options
-        .memory_limit
-        .map(|limit| limit.saturating_sub(pool.ledger().totals().used()));
+    let available = options.memory_limit.map(|limit| {
+        limit
+            .saturating_sub(pool.ledger().totals().used())
+            .saturating_sub(scratch)
+    });
     for result in read_in_order(&streams, threads, &manifest_path, |w| {
-        use crate::run::waiting::persist::{ValidationError, validate};
         validate(&waiting.keys[&w.id], available).map_err(|e| match e {
             ValidationError::Memory => OpenError::MemoryLimit(options.memory_limit.unwrap()),
             ValidationError::Data => corrupt(&dir.join(RUNS).join(run_name(w.id)), Damage::Order),
         })
     })? {
-        result.expect("only streams after a failure are skipped")?;
+        extents.extend(result.expect("only streams after a failure are skipped")?);
     }
+    if !consistent(&mut extents) {
+        return Err(corrupt(&manifest_path, Damage::Order));
+    }
+    drop(extents);
     if records != manifest.records {
         return Err(corrupt(
             &manifest_path,
