@@ -223,6 +223,7 @@ impl<'d> Flush<'d> {
         data: &mut Vec<u8>,
         ends: &mut Vec<u32>,
         slots: usize,
+        singleton: Option<&[u8]>,
     ) -> Result<(), BuildError> {
         // Singletons need no directory: their length is in the key stream.
         // Otherwise the directory contains one end offset per occupied slot,
@@ -231,7 +232,8 @@ impl<'d> Flush<'d> {
             self.raw.extend_from_slice(&self.offsets[..slots * 2]);
             self.raw.extend_from_slice(&(slots as u16).to_le_bytes());
         }
-        let raw = &self.raw;
+        // A value that fills a page can be encoded from the table itself.
+        let raw = singleton.unwrap_or(&self.raw);
         let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
         if self.encoder.codec() == Codec::Zstd {
             self.compressed_raw += raw.len();
@@ -243,7 +245,7 @@ impl<'d> Flush<'d> {
         self.raw.clear();
         Ok(())
     }
-    fn source(&mut self, pool: &ChunkPool, data: &[u8], ends: Vec<u32>) -> Source {
+    fn source(&mut self, pool: &ChunkPool, data: Vec<u8>, ends: Vec<u32>) -> Source {
         pool.compressed_many(
             ends.len() as u64,
             std::mem::take(&mut self.compressed_raw),
@@ -259,9 +261,9 @@ impl<'d> Flush<'d> {
             start: 0,
             skipped: 0,
             backing: Arc::new(Backing {
+                charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
                 data: Chunk::exact(data),
                 pooled: false,
-                charge: ledger.charge(Account::Runs, size_of::<Backing>() + data.len()),
             }),
         }
     }
@@ -306,7 +308,12 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
-        let limited = pool.ledger().writer_limits().0 != usize::MAX;
+        // Limit the bytes pinned by a reference to one surviving page.
+        let backing = if pool.ledger().writer_limits().0 == usize::MAX {
+            CHUNK_BYTES
+        } else {
+            TARGET * 2
+        };
         let mut large = None::<Charge>;
         let mut keys = Encoder::new(0, prefix);
         let mut sources = Vec::new();
@@ -343,12 +350,15 @@ impl<'d> Flush<'d> {
 
             if !keys.is_empty() && (keys.would_overflow(key) || sources.len() >= 65535) {
                 if slot > 0 {
-                    self.seal(&mut data, &mut ends, slot)?;
+                    self.seal(&mut data, &mut ends, slot, None)?;
                     slot = 0;
                 }
                 if !ends.is_empty() {
-                    sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
-                    data.clear();
+                    sources.push(self.source(
+                        pool,
+                        std::mem::take(&mut data),
+                        std::mem::take(&mut ends),
+                    ));
                 }
                 out.push(keys.finish(pool, std::mem::take(&mut sources)));
                 keys = Encoder::new(0, prefix);
@@ -366,32 +376,33 @@ impl<'d> Flush<'d> {
                     if slot == SLOTS
                         || slot > 0 && self.raw.len() + v.len() + (slot + 2) * 2 > TARGET
                     {
-                        self.seal(&mut data, &mut ends, slot)?;
+                        self.seal(&mut data, &mut ends, slot, None)?;
                         slot = 0;
                     }
                     if ends.len() == MAX_PAGES
-                        || data.len() >= crate::run::MAX_TARGET_RUN_LEN
-                        || !ends.is_empty()
-                            && (data.len() > TARGET * 2 || v.len() > TARGET)
-                            && limited
+                        || data.len() >= backing
+                        || !ends.is_empty() && v.len() > TARGET
                     {
-                        sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
-                        data.clear();
+                        sources.push(self.source(
+                            pool,
+                            std::mem::take(&mut data),
+                            std::mem::take(&mut ends),
+                        ));
                     }
                     if sources.len() >= 65536 {
                         return Err(BuildError::RunFull.into());
                     }
                     m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
-                    if v.len() > TARGET && large.as_ref().is_none_or(|c| c.bytes() < 3 * v.len()) {
-                        // Raw, encoded and staged buffers live together.
+                    if v.len() > TARGET && large.as_ref().is_none_or(|c| c.bytes() < 2 * v.len()) {
+                        // The encoded and staged buffers live together.
                         large
                             .get_or_insert_with(|| pool.ledger().charge(Account::BuildWorkspace, 0))
-                            .resize(3 * v.len());
+                            .resize(2 * v.len());
                     }
-                    self.raw.extend_from_slice(v);
                     if v.len() > TARGET - 4 {
-                        self.seal(&mut data, &mut ends, 1)?;
+                        self.seal(&mut data, &mut ends, 1, Some(v))?;
                     } else {
+                        self.raw.extend_from_slice(v);
                         let end = self.raw.len() as u16;
                         self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
                         slot += 1;
@@ -402,10 +413,10 @@ impl<'d> Flush<'d> {
         }
         std::hint::black_box(touch);
         if slot > 0 {
-            self.seal(&mut data, &mut ends, slot)?;
+            self.seal(&mut data, &mut ends, slot, None)?;
         }
         if !ends.is_empty() {
-            sources.push(self.source(pool, &data, ends));
+            sources.push(self.source(pool, data, ends));
         }
         if !keys.is_empty() {
             out.push(keys.finish(pool, sources));
@@ -453,21 +464,24 @@ impl<'d> Flush<'d> {
                     if slot == SLOTS
                         || slot > 0 && self.raw.len() + v.len() + (slot + 2) * 2 > TARGET
                     {
-                        self.seal(&mut data, &mut ends, slot)?;
+                        self.seal(&mut data, &mut ends, slot, None)?;
                         slot = 0;
                     }
                     if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
-                        sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
-                        data.clear();
+                        sources.push(self.source(
+                            pool,
+                            std::mem::take(&mut data),
+                            std::mem::take(&mut ends),
+                        ));
                     }
                     if sources.len() >= 65536 {
                         return Err(BuildError::RunFull.into());
                     }
                     m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
-                    self.raw.extend_from_slice(v);
                     if v.len() > TARGET - 4 {
-                        self.seal(&mut data, &mut ends, 1)?;
+                        self.seal(&mut data, &mut ends, 1, Some(v))?;
                     } else {
+                        self.raw.extend_from_slice(v);
                         let end = self.raw.len() as u16;
                         self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
                         slot += 1;
@@ -477,10 +491,10 @@ impl<'d> Flush<'d> {
             keys.push(key, m)?;
         }
         if slot > 0 {
-            self.seal(&mut data, &mut ends, slot)?;
+            self.seal(&mut data, &mut ends, slot, None)?;
         }
         if !ends.is_empty() {
-            sources.push(self.source(pool, &data, ends));
+            sources.push(self.source(pool, data, ends));
         }
         Ok(keys.finish(pool, sources))
     }

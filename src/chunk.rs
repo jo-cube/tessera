@@ -442,7 +442,7 @@ pub(crate) struct Chunk {
 }
 
 impl Chunk {
-    pub(crate) fn exact(bytes: &[u8]) -> Self {
+    pub(crate) fn exact(bytes: impl Into<Box<[u8]>>) -> Self {
         Self {
             bytes: bytes.into(),
             pool: Weak::new(),
@@ -511,7 +511,7 @@ impl Clone for Chunk {
             copy.set_used_in(&pool, self.used);
             copy
         } else {
-            Self::exact(&self.bytes)
+            Self::exact(self.bytes.clone())
         }
     }
 }
@@ -611,7 +611,7 @@ mod tests {
     fn exact_allocations_do_not_raise_or_fill_the_reserve() {
         let pool = ChunkPool::new(CHUNK_BYTES);
         let chunks = [pool.take(), pool.take(), pool.take()];
-        let oversized = Chunk::exact(&vec![4; CHUNK_BYTES + 1]);
+        let oversized = Chunk::exact(vec![4; CHUNK_BYTES + 1]);
         drop(chunks);
         assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
         drop(oversized);
