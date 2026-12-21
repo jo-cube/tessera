@@ -26,7 +26,7 @@ need a block decode in each overlapping stripe. Scans merge ordered streams
 and fetch values for winning keys. Seeking to the first result can dominate
 a short scan.
 
-## What to tune
+## Tuning trade-offs
 
 | Symptom | What to try | What to measure |
 | --- | --- | --- |
