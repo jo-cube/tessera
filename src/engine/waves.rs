@@ -94,6 +94,7 @@ impl Core {
             // Keep one decoded page per contributing table affordable.
             let pages = b.cache / (32 << 10);
             limits.wave = limits.wave.min(pages.max(1));
+            limits.full_pages = (limit / 64 / (32 << 10)).max(1);
             limits.reservation = (b.usable / 2) as u64;
             limits.slices = limits.slices.max(limits.table.div_ceil(limits.piece));
             b

@@ -883,6 +883,21 @@ fn wide_folds_bound_active_stripes_even_without_a_pause() {
 
 #[test]
 fn cheap_records_hit_a_separate_gather_limit() {
+    let page_limit = Limits {
+        wave: 4,
+        full_pages: 2,
+        ..Limits::new(1600, 2)
+    };
+    for (rows, tables) in [(1, 2), (8, 4)] {
+        let mut planner = Planner::new(page_limit);
+        planner.add_space(0, &[]);
+        planner.set_writers(0, Writers::Light);
+        for n in 1..=tables {
+            flush_records(&mut planner, 1024, false, 64, rows);
+            assert_eq!(planner.open_records == 0, n == tables);
+        }
+    }
+
     let limits = Limits::new(1600, 2);
     let records = limits.wave_records();
     let mut p = Planner::new(limits);

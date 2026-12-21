@@ -466,10 +466,11 @@ Waiting files can reserve at most half the usable memory per wave.
 Before each piece, subtract live charges and the reservations of other
 workers. Allow two mean intervals of raw output, an open chunk, codec
 scratch and a gather cache. The mean interval is at most `min(L / 48,
-64 MiB)`. One ordinary page slot per cohort limits the
-number of short rotations that may share a wave. The cache holds at
-most `min(L / 32, 40 MiB)` and is released
-between pieces. The last worker can shrink its cache and count the
+64 MiB)`. The cache holds at most `min(L / 32, 40 MiB)` and is released
+between pieces. Each cohort in a wave needs one ordinary page slot.
+For inputs averaging more than half a page per 64 waiting records, the
+planner limits wave width to the slots in `L / 64` (at least one).
+Smaller records may use the entire cache to combine short rotations. The last worker can shrink its cache and count the
 open chunk towards one mean interval of output. The ledger tracks
 allocations as work progresses. No decision assumes inputs will disappear
 when a piece publishes.

@@ -118,6 +118,8 @@ pub(super) struct Limits {
     pub(super) reservation: u64,
     /// Tables in a full wave. Flushes pause while two waves wait.
     pub(super) wave: usize,
+    /// Earlier cut for cohorts whose records can fill ordinary pages.
+    pub(super) full_pages: usize,
     /// Key runs in a keyspace's part of the open wave at which flushes pause.
     pub(super) runs: usize,
     /// Newer stripes needed to fold an older one under sustained pressure.
@@ -136,6 +138,7 @@ impl Limits {
             piece: u64::MAX,
             reservation: u64::MAX,
             wave: 1024,
+            full_pages: usize::MAX,
             // A wave at rest has 30, and more are in merges the faster
             // tables come.
             runs: 48 + workers / 2,
@@ -1122,7 +1125,13 @@ impl Planner {
         }
         self.wave_tables += 1;
         self.wave_size += table.size;
+        // Reserve the extra width for small records. Use the whole
+        // input against just the waiting rows, so ordered extensions
+        // and parts already sealed make the estimate conservative.
+        let small = crate::run::waiting::values::HALF_PAGE_RECORD;
         if self.wave_tables >= self.limits.wave
+            || (self.wave_tables >= self.limits.full_pages
+                && self.wave_size > self.open_records.saturating_mul(small))
             || self.wave_size >= self.limits.most_waiting() / 2
             || self.open_cost >= self.reservation()
             || self.open_records >= self.limits.wave_records()
