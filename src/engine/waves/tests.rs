@@ -789,7 +789,23 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         ks.get(&sample_key).unwrap(),
         Some(0u32.to_be_bytes().to_vec())
     );
+    drop(ks);
+    let dir = crate::test_support::Scratch::new("bounded-dictionary");
+    e.checkpoint_to(&dir.0).unwrap();
     e.close().unwrap();
+
+    // A bounded open inspects compressed frame headers before decoding.
+    let limited = Options {
+        memory_limit: Some(64 << 20),
+        ..options
+    };
+    let (core, _) = checkpoint::recover(&dir.0, &limited).unwrap().unwrap();
+    let reopened = Engine::start(core, &limited, None, None).unwrap();
+    let views = reopened.existing_keyspace("views").unwrap().unwrap();
+    assert_eq!(
+        views.get(&sample_key).unwrap(),
+        Some(0u32.to_be_bytes().to_vec())
+    );
 }
 
 #[test]

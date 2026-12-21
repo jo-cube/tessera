@@ -399,23 +399,22 @@ fn read_run(
     }
     let words = words.to_vec();
     data.truncate(filter_at);
+    let dictionary = dictionaries.get(&entry.dictionary);
     if let Some(options) = options {
         // A tiny compressed file can contain a very large single record.
-        // Check the frame headers before allocating its decode workspace.
+        // Checking frame headers also checks the dictionary ID.
         let largest = crate::run::RunView::open(&data)
-            .and_then(|view| view.largest_block_len())
+            .and_then(|mut view| {
+                view.dictionary = dictionary.map(Arc::as_ref);
+                view.largest_block_len()
+            })
             .map_err(|error| corrupt(&file, Damage::Run(error)))?;
         room(pool, options, data.capacity() + 2 * words.len() + largest)?;
     }
     let (keys, prefix) = words.split_at(key_filter_len);
     let filters = crate::run::PersistedFilters { keys, prefix, tag };
-    Run::recover_persisted(
-        data,
-        filters,
-        pool,
-        dictionaries.get(&entry.dictionary).cloned(),
-    )
-    .map_err(|error| corrupt(&file, Damage::Run(error)))
+    Run::recover_persisted(data, filters, pool, dictionary.cloned())
+        .map_err(|error| corrupt(&file, Damage::Run(error)))
 }
 
 fn validation_threads(options: &Options, cpus: usize) -> usize {
