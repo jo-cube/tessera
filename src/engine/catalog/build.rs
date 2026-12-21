@@ -42,6 +42,10 @@ pub(in crate::engine) struct Scratch {
 }
 
 impl Scratch {
+    pub(in crate::engine) fn limit_gather(&mut self, bytes: usize) {
+        self.gather.limit_gather(bytes);
+    }
+
     /// Drops cached gather pages and large fold buffers when a worker goes idle.
     pub(in crate::engine) fn release(&mut self) {
         self.gather.release_cache(&mut self.gather_charge);

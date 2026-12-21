@@ -954,3 +954,31 @@ fn waiting_and_packed_files_account_for_their_storage_and_work() {
     let work = diagnostics::work(&e);
     assert!(work[0].raw_out > 0 && work[9].raw_in > 0 && work[9].raw_out > 0);
 }
+
+#[test]
+fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
+    let options = Options {
+        background_threads: 2,
+        memory_limit: Some(32 << 20),
+        memtable_size: 1 << 20,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.keyspace("test").unwrap();
+    for i in (0..100u32).rev() {
+        ks.put(&i.to_be_bytes(), &[1; 256]).unwrap();
+    }
+    let ledger = engine.core.chunks.ledger();
+    let pin = ledger.charge(Account::Retained, (31 << 20) - ledger.used());
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let pool = engine.core.waves.as_ref().unwrap();
+    assert!(pool.state.lock().unwrap().parked);
+    assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![1; 256]));
+    drop(pin);
+    engine.wait_for_compaction().unwrap();
+    assert!(!pool.state.lock().unwrap().parked);
+    assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 0);
+}

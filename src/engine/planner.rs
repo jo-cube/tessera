@@ -111,6 +111,9 @@ pub(super) struct Limits {
     pub(super) tables: usize,
     /// Pieces a full table is flushed in.
     pub(super) slices: u64,
+    /// Maximum raw piece and waiting-file reservation with a memory budget.
+    pub(super) piece: u64,
+    pub(super) reservation: u64,
     /// Tables in a full wave. Flushes pause while two waves wait.
     pub(super) wave: usize,
     /// Key runs in a keyspace's part of the open wave at which flushes pause.
@@ -128,6 +131,8 @@ impl Limits {
             tables: 2,
             // Every worker finds a slice while the oldest table is finished.
             slices: workers.max(16) as u64,
+            piece: u64::MAX,
+            reservation: u64::MAX,
             wave: 1024,
             // A wave at rest has 30, and more are in merges the faster
             // tables come.
@@ -720,7 +725,7 @@ impl Planner {
             .claim(jobs)
             .or_else(|| self.gathers.claim_owed(jobs))
             .or_else(|| self.folds.claim_owed(jobs))
-            .or_else(|| self.claim_slice())
+            .or_else(|| self.claim_slice(false))
             .or_else(|| self.claim_unowed());
         self.running += usize::from(piece.is_some());
         piece
@@ -931,6 +936,7 @@ impl Planner {
         ((self.packed + self.waiting) / WAVE_SHARE)
             .max(self.limits.table)
             .min(self.limits.wave_cost())
+            .min(self.limits.reservation)
     }
 
     /// The ceiling that keeps a table from being flushed.
@@ -954,8 +960,16 @@ impl Planner {
         }
     }
 
-    fn claim_slice(&mut self) -> Option<Piece> {
-        let stop = self.flush_stop().is_some();
+    /// Only when even a single rewrite cannot fit. Finish already frozen
+    /// tables before parking, so no writer can be stranded on the queue.
+    pub(super) fn drain_table(&mut self) -> Option<Piece> {
+        let piece = self.claim_slice(true)?;
+        self.running += 1;
+        Some(piece)
+    }
+
+    fn claim_slice(&mut self, drain: bool) -> Option<Piece> {
+        let stop = !drain && self.flush_stop().is_some();
         let table = self
             .tables
             .iter_mut()
@@ -1166,8 +1180,11 @@ impl Planner {
             // several intervals per worker even in a large pool.
             pieces: Pieces::new(
                 size,
-                (PIECE_TABLES * self.limits.table)
-                    .min(128 * self.limits.table / self.limits.workers as u64),
+                self.limits
+                    .table
+                    .saturating_mul(PIECE_TABLES)
+                    .min(self.limits.table.saturating_mul(128) / self.limits.workers as u64)
+                    .min(self.limits.piece),
             ),
             output: 0,
             replaced: 0,

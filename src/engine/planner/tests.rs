@@ -66,13 +66,11 @@ const KEYS: Key = 1500;
 /// Ceilings as low as they go, so that some are reached at every wave size.
 fn low_limits(wave: usize) -> Limits {
     Limits {
-        workers: 8,
-        table: 192,
-        tables: 2,
         slices: 4,
         wave,
         runs: 2 * MERGE_WIDTH,
         stripes: FOLD_WIDTH,
+        ..Limits::new(192, 8)
     }
 }
 

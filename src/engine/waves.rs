@@ -2,6 +2,7 @@
 //! pool, cohort queue. A worker never holds the pool while choosing cuts,
 //! building a file, training a dictionary or releasing a replaced picture.
 use super::*;
+use crate::ledger::Account;
 use crate::run::{CapturedDictionary, DictionaryContext, RunBuilder, waiting};
 use catalog::{Catalog, Picture};
 use cohorts::Cohort;
@@ -18,14 +19,55 @@ pub(super) fn enabled() -> bool {
     std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Reserve for what a worker can add, without counting on the inputs
+/// going away. The ledger already charges files, cached pages and builder
+/// output as they appear. Reservations only gate dispatch.
+#[derive(Clone, Copy)]
+struct Budget {
+    usable: usize,
+    piece: usize,
+    cache: usize,
+    slot: usize,
+}
+
+impl Budget {
+    fn new(core: &Core, limit: usize) -> Self {
+        let piece = (limit / 64).min(16 << 20);
+        let cache = (limit / 64).min(40 << 20);
+        let usable = limit - crate::chunk::free_reserve(Some(limit));
+        // The weighted cuts aim for less than twice the mean. Include
+        // an open output chunk and scratch before starting any sibling.
+        let slot = 2 * piece + cache + crate::chunk::CHUNK_BYTES + scratch_bytes(core);
+        Self {
+            usable,
+            piece,
+            cache,
+            slot,
+        }
+    }
+}
+
+fn scratch_bytes(core: &Core) -> usize {
+    // Block builder, frame and codec scratch. Oversized blocks and
+    // the gather cache have their own charges.
+    (512 << 10) + 6 * crate::run::raw_block_cap(core.target_block_compressed)
+}
+
 impl Core {
     pub(super) fn enable_waves(&mut self) {
-        let limits = Limits::new(self.memtable_budget as u64, self.background_threads);
+        let mut limits = Limits::new(self.memtable_budget as u64, self.background_threads);
+        let budget = self.memory_limit.map(|limit| Budget::new(self, limit));
+        if let Some(b) = budget {
+            limits.piece = b.piece as u64;
+            limits.reservation = (b.usable / 2) as u64;
+            limits.slices = limits.slices.max(limits.table.div_ceil(limits.piece));
+        }
         self.background = None;
         self.wide.park = true;
         self.bulk_ingest_min = usize::MAX;
         self.cohorts = cohorts::CohortQueue::new(limits.tables);
         self.waves = Some(Box::new(Pool {
+            budget,
             work: Condvar::new(),
             done: Condvar::new(),
             failed: AtomicBool::new(false),
@@ -43,6 +85,8 @@ impl Core {
                 tidies: std::collections::BTreeSet::new(),
                 train_check: std::collections::BTreeSet::new(),
                 training: false,
+                reserved: 0,
+                parked: false,
                 tail: None,
                 tail_busy: false,
                 timer: false,
@@ -61,6 +105,7 @@ impl Core {
 type Hook = Arc<dyn Fn(Piece) -> Result<(), CompactionError> + Send + Sync>;
 
 pub(super) struct Pool {
+    budget: Option<Budget>,
     #[cfg(test)]
     before: Mutex<Option<Hook>>,
     state: Mutex<State>,
@@ -109,6 +154,10 @@ struct State {
     tidies: std::collections::BTreeSet<(Instant, u32)>,
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
+    /// Kept until retired pictures and the worker's scratch have dropped.
+    reserved: usize,
+    /// Even one rewrite would crowd out the remaining memory.
+    parked: bool,
     tail: Option<TailWatch>,
     tail_busy: bool,
     timer: bool,
@@ -193,7 +242,9 @@ impl State {
     }
 
     fn is_idle(&self) -> bool {
-        self.planner.idle() && !self.training && self.train_check.is_empty() && !self.tail_busy
+        self.reserved == 0
+            && !self.tail_busy
+            && (self.parked || self.planner.idle() && !self.training && self.train_check.is_empty())
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
@@ -240,6 +291,7 @@ impl Pool {
     pub(super) fn enqueue(&self, core: &Core, cohort: Arc<Cohort>) {
         let shared = core.read_shared();
         let mut s = self.state.lock().unwrap();
+        s.parked = false;
         s.tail = None;
         if !s.tail_busy {
             self.tail_armed.store(false, Ordering::Release);
@@ -375,6 +427,7 @@ impl Pool {
             core.cohorts.resume();
             self.failed.store(false, Ordering::Release);
         }
+        s.parked = false;
         s.quiet(None);
         self.work.notify_all();
         while !s.is_idle() && s.failure.is_none() && !s.stop {
@@ -413,18 +466,51 @@ impl Pool {
                 s.tail_busy = true;
                 return Some(Task::Tail(watch));
             }
+            let mut drain = false;
+            if let Some(b) = self.budget {
+                let used = core.chunks.ledger().totals().used();
+                let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
+                if left < b.slot && (s.planner.ready() || !s.train_check.is_empty()) {
+                    // Only wait for work already in flight, never for
+                    // writers or for a reader to release a picture.
+                    if s.reserved != 0 {
+                        s = self.work.wait(s).unwrap();
+                        continue;
+                    }
+                    if s.tables.is_empty() {
+                        s.parked = true;
+                        self.done.notify_all();
+                        s = self.work.wait(s).unwrap();
+                        continue;
+                    }
+                    drain = true;
+                }
+                s.parked = false;
+            }
             // At most one worker runs dictionary training asynchronously while
             // other workers remain free for flushes and merges.
-            if !s.training
+            if !drain
+                && !s.training
                 && !s.train_check.is_empty()
                 && s.planner.stop().is_none()
                 && s.planner.running() + 1 < core.background_threads
                 && let Some(id) = s.train_check.pop_first()
             {
                 s.training = true;
+                if let Some(b) = self.budget {
+                    s.reserved += b.slot;
+                }
                 return Some(Task::Train(id));
             }
-            if let Some(piece) = s.planner.claim() {
+            let piece = if drain {
+                s.planner.drain_table()
+            } else {
+                s.planner.claim()
+            };
+            if let Some(piece) = piece {
+                if let Some(b) = self.budget {
+                    s.reserved += b.slot;
+                }
                 let prepare = match s.planner.job_space(piece.job) {
                     Some(id) => !s.spaces[&id].catalog.active(piece.job),
                     None => s.tables[&piece.job].plan.is_none(),
@@ -438,6 +524,9 @@ impl Pool {
                 && let Some(id) = s.train_check.pop_first()
             {
                 s.training = true;
+                if let Some(b) = self.budget {
+                    s.reserved += b.slot;
+                }
                 return Some(Task::Train(id));
             }
             #[cfg(any(test, feature = "diagnostics"))]
@@ -489,7 +578,19 @@ impl Pool {
 
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
+        if let Some(b) = self.budget {
+            scratch.limit_gather(b.cache);
+        }
         while let Some(task) = self.next(core, &mut scratch) {
+            let charge = if let Task::Piece(piece) = task {
+                let bytes = match piece.kind {
+                    Kind::Merge => 128 << 10,
+                    _ => scratch_bytes(core),
+                };
+                Some(core.chunks.ledger().charge(Account::BuildWorkspace, bytes))
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let start = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| match task {
@@ -530,6 +631,16 @@ impl Pool {
                         .merge_thread_busy_ns
                         .fetch_add(elapsed, Ordering::Relaxed);
                 }
+            }
+            if let Some(b) = self.budget
+                && !matches!(task, Task::Tail(_))
+            {
+                scratch.release();
+                drop(charge);
+                let mut s = self.state.lock().unwrap();
+                s.reserved -= b.slot;
+                self.work.notify_all();
+                self.changed(&s);
             }
             let error = match outcome {
                 Ok(Ok(())) => continue,

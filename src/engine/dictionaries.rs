@@ -216,7 +216,20 @@ impl Core {
             return None;
         }
         let min_sample = MIN_DICTIONARY * SAMPLE_MULTIPLE;
-        let cap = self.resources.piece_bound();
+        let cap = self.memory_limit.map_or_else(
+            || self.resources.piece_bound(),
+            |limit| {
+                let usable = limit - crate::chunk::free_reserve(Some(limit));
+                self.resources
+                    .piece_bound()
+                    .max(
+                        TRAINER_WORKSPACE
+                            + 2 * min_sample
+                            + crate::run::raw_block_cap(self.target_block_compressed),
+                    )
+                    .min(usable.saturating_sub(self.chunks.ledger().totals().used()))
+            },
+        );
         let mut runs = picture.packed_runs();
         let packed_stored: usize = runs.iter().map(Run::stored_len).sum();
         if packed_stored >= MIN_STORED {
@@ -227,6 +240,9 @@ impl Core {
             let fixed = largest.saturating_add(TRAINER_WORKSPACE);
             let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
             let allowance = sample.saturating_mul(2).saturating_add(fixed);
+            if self.memory_limit.is_some() && allowance > cap {
+                return None;
+            }
             let observed = context.observation();
             let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
             #[cfg(test)]
@@ -316,6 +332,9 @@ impl Core {
         let fixed = crate::run::SAMPLE_CHUNK.saturating_add(TRAINER_WORKSPACE);
         let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
         let allowance = sample.saturating_mul(2).saturating_add(fixed);
+        if self.memory_limit.is_some() && allowance > cap {
+            return None;
+        }
         let observed = context.observation();
         let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.last_attempt.is_some() {

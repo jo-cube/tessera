@@ -682,6 +682,10 @@ pub(crate) struct PageWork {
 #[derive(Default)]
 pub(crate) struct Values(Decoder);
 impl Values {
+    pub(crate) fn limit_gather(&mut self, bytes: usize) {
+        self.0.gather_bytes = Some(bytes);
+    }
+
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn work(&self) -> &PageWork {
         &self.0.work

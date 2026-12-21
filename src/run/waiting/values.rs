@@ -500,6 +500,7 @@ pub(super) struct Decoder {
     raw_len: usize,
     last: Option<(usize, u32)>,
     cache: Option<Cache>,
+    pub(super) gather_bytes: Option<usize>,
     pub(super) loads: usize,
 }
 impl Decoder {
@@ -523,7 +524,10 @@ impl Decoder {
         charge: &mut Option<Charge>,
     ) {
         let total_sources: usize = inputs.iter().map(|r| r.sources.len()).sum();
-        let limit = total_sources.min(GATHER_PAGES);
+        let pages = self
+            .gather_bytes
+            .map_or(GATHER_PAGES, |b| (b / TARGET).clamp(1, GATHER_PAGES));
+        let limit = total_sources.min(pages);
         let bytes = limit * (TARGET + size_of::<DecodedPage>()) + TARGET;
         match charge {
             Some(existing) => existing.resize(bytes),

@@ -125,13 +125,12 @@ impl Model {
     fn new(seed: u64) -> Self {
         let pool = ChunkPool::new(0);
         let limits = Limits {
-            workers: WORKERS,
-            table: TABLE,
             tables: 4,
             slices: 2,
             wave: 14,
             runs: 24,
             stripes: 16,
+            ..Limits::new(TABLE, WORKERS)
         };
         let mut planner = Planner::new(limits);
         planner.add_space(1, &[]);
