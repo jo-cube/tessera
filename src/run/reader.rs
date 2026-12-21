@@ -2919,7 +2919,7 @@ mod storage_tests;
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Debug)]
 pub struct SegmentSample {
-    /// The raw-content dictionary stored for the segment.
+    /// The shared dictionary bytes, empty if the run uses no dictionary.
     pub dictionary: Vec<u8>,
     /// Raw length predicted from the first stored block at the default target.
     pub hint: usize,
@@ -2928,7 +2928,7 @@ pub struct SegmentSample {
     /// Magicless Zstandard frames in the same order as the decoded blocks,
     /// with the headers their stored payloads imply.
     pub frames: Vec<Vec<u8>>,
-    /// Dictionary-free encoding of the first block, for diagnostic comparisons.
+    /// Dictionary-free payload of the first block, with implied headers stripped.
     pub probe: Vec<u8>,
 }
 
@@ -2970,8 +2970,8 @@ impl<B: AsRef<[u8]>> Run<B> {
             .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
             .sum()
     }
-    /// Each segment's raw blocks, its dictionary and the block-size hint its
-    /// builder used, for segments `keep` accepts by their ordinal.
+    /// Raw blocks, dictionary and estimated block-size hint for each
+    /// Zstandard run that `keep` accepts.
     pub(crate) fn segment_samples(
         &self,
         keep: &mut dyn FnMut() -> bool,

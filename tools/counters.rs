@@ -5,9 +5,9 @@
 //! long-format CSV rows. See tools/README.md.
 //!
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT]
-//! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
+//! [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [--shared-writes] [--tree] [SCENARIO...]`
+//! [--shared-writes] [--segment-levels] [SCENARIO...]`
 //!
 //! `--cache-trace OPLOG` exports settled live-key block probes and publication
 //! events; `--cache-mixed` also replays writes with ten read-back gets each.
@@ -26,7 +26,6 @@ use std::time::Instant;
 use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics, SegmentSample};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
-pub(crate) mod c2;
 mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
@@ -196,8 +195,6 @@ const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 type SampleProbe = fn(&str, &[SegmentSample]);
 
 struct Flags {
-    c2: bool,
-    dict_scope: bool,
     sample_probe: Option<SampleProbe>,
     write_only: bool,
     worst: bool,
@@ -211,8 +208,6 @@ struct Flags {
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            c2: false,
-            dict_scope: false,
             sample_probe: None,
             write_only: false,
             worst: false,
@@ -336,11 +331,12 @@ fn probe_reads(
     let stripes = diagnostics::stripes(engine);
     let stored_records: usize = stripes.iter().map(|m| m.records).sum();
     let waiting = stripes[0];
-    let waiting_stored = waiting.frames
+    let waiting_bytes = waiting.frames
         + waiting.dictionaries
         + waiting.segment_table
         + waiting.index
         + waiting.filters
+        + waiting.prefix_filters
         + waiting.footer
         + waiting.physical;
     let per = |n: u64, d: usize| n as f64 / d as f64;
@@ -358,7 +354,7 @@ fn probe_reads(
         diagnostics::max_waiting_rows(engine),
         waiting.runs,
         stats.run_bytes,
-        waiting_stored,
+        waiting_bytes,
         stored_records,
         if stored_records == 0 {
             0.0
@@ -885,16 +881,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         return;
     }
 
-    if flags.dict_scope {
-        settle_bottom(&engine);
-        let samples = diagnostics::bottom_segments(&engine, 1);
-        #[cfg(all(feature = "tools-memory", target_os = "linux"))]
-        sampler.stop();
-        std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
-        c2::run_dict_scope(name, &samples);
-        return;
-    }
-
     if let Some(probe) = flags.sample_probe {
         settle_bottom(&engine);
         let samples = sample_bottom(&engine);
@@ -998,9 +984,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         );
     }
     emit_per_record(name, variant, &stripes);
-    if flags.c2 {
-        c2::run(name, &sample_bottom(&engine));
-    }
     let flush_raw = work[0].raw_out;
     let raw: u64 = work.iter().map(|w| w.raw_out).sum();
     let stored: u64 = work.iter().map(|w| w.stored).sum();
@@ -1404,8 +1387,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
                 };
             }
             "--scale" => scale = args.next().expect("SHIFT").parse().unwrap(),
-            "--c2" => flags.c2 = true,
-            "--dict-scope" => flags.dict_scope = true,
             "--write-only" => flags.write_only = true,
             "--worst" => flags.worst = true,
             "--zipf" => flags.zipf = true,
@@ -1433,6 +1414,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
                     other => panic!("--compression zstd|fast-decode|uncompressed, not {other:?}"),
                 }
             }
+            _ if arg.starts_with('-') => panic!("unknown option {arg}"),
             _ => names.push(arg),
         }
     }
@@ -1523,19 +1505,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         memtable_overhead(memtable_key, len);
         return;
     }
-    if flags.c2 {
-        println!(
-            "c2,scenario,setting,stored,stored_ratio,decoded_per_record,zstd_blocks_per_frame,decompress_time_ratio,raw_per_record"
-        );
-    }
-    if flags.dict_scope {
-        println!(
-            "scope_offset,scenario,offset,segs_measured,base_payload,recomp_payload,drift_pct"
-        );
-        println!(
-            "scope_spike,scenario,rule,segments,blocks,records,raw_bytes,scopes,mean_segs,max_segs,frames_payload,frames_hdr,dicts,total_bytes,b_per_rec,delta_pct,frame_drift_pct,decode_ns_per_frame"
-        );
-    }
     println!(
         "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,max_stripes,pending_folds,record_hits,record_misses,block_hits,block_misses"
     );
@@ -1547,13 +1516,13 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         "per_record,scenario,variant,records,raw_per_rec,stored_per_rec,frames_per_rec,dicts_per_rec,seg_table_per_rec,index_per_rec,filters_per_rec,footer_per_rec,physical_per_rec,total_per_rec"
     );
     println!(
-        "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,max_stripes,load_seconds,total_seconds"
+        "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,packed_slots,load_seconds,total_seconds"
     );
     println!(
         "waits,scenario,variant,writer_wait_s,compactions,flush_wait_s,memory_wait_s,gate_waits,write_locks"
     );
     println!(
-        "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,max_waiting_rows,waiting_files,run_bytes,stripe0_stored,stored_records,superseded_record_share"
+        "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,max_waiting_rows,waiting_files,run_bytes,waiting_bytes,stored_records,superseded_record_share"
     );
     if flags.read_shapes {
         println!(
