@@ -123,7 +123,9 @@ engine.checkpoint()?;
   (or any batch charged over `memtable_size`) is built into runs outside
   partition locks, skipping the memtable and first flush while remaining atomic;
   before publishing it waits on earlier frozen cohorts, any overlapping active
-  cohort and room in level 0; if writers rewrite its keys meanwhile, later
+  cohort and room in level 0. A wave catalog drains outstanding stripe
+  extensions, including disjoint ones, and can hold off new rotations
+  during that drain. If writers rewrite its keys meanwhile, later
   writes of those keys wait until it publishes, while other writes proceed (see
   [ARCHITECTURE.md](../ARCHITECTURE.md#data-flow)).
 - **After ingestion** you can read or checkpoint as soon as the write
@@ -131,8 +133,9 @@ engine.checkpoint()?;
   background compaction rewrites them using the dictionary once available.
   This rewrite accounts for most of the space saving. Until it finishes,
   allow extra memory and expect reads to do more work. Loaders need no
-  `wait_for_compaction` call. That diagnostics method waits for a compaction
-  pass, which can finish while training is still in progress.
+  `wait_for_compaction` call. On the leveled path this diagnostics method
+  can return while training is still in progress. See also
+  [checking a wave catalog](#checking-a-wave-catalog).
 - **Option levers:** see [docs/options.md](options.md) and
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `level_ratio`, `background_threads` and `compression`
@@ -377,6 +380,9 @@ Reads, snapshots, checkpoints and background maintenance never wait on the
 writer budget. Regardless of `memory_limit`, writers wait while 2 frozen
 cohorts await flush.
 
+Wave writers wait for room when the pool falls behind. The following
+level-0 pacing rules apply only to the leveled engine.
+
 Writer grants cost a quarter of their logical input at 13–15 level-0 flushes
 and twice their input from 16, using a shared bucket capped at one memtable
 budget and a hard stop at 20 flushes.
@@ -462,7 +468,8 @@ miss.
 
 `Options::block_cache_size` (default `0`, off) shares decompressed blocks
 between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
-and snapshot gets. Multi-gets bypass it.
+and snapshot gets. Multi-gets bypass it. On wave catalogs it covers
+packed blocks. Waiting value pages bypass this cache.
 
 - **Lookup:** a get whose block is not one of its thread's last two decoded
   blocks looks it up here before decompressing. A hit borrows the cached block
@@ -575,6 +582,10 @@ checkpoint.
   before starting workers. Invalid data gives `ErrorKind::Corruption`.
   File access and thread startup failures give `ErrorKind::Io`.
   Table records return to memtables that flush in the background after opening.
+  Reopen a checkpoint with the layout that wrote it. A layout mismatch
+  returns `ErrorKind::Config`. Wave checkpoints keep waiting keys and
+  values in separate files under `runs/` and record the catalog in the
+  manifest.
 
 ```text
 dir/

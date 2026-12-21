@@ -23,6 +23,7 @@ pub struct Options {
     /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     pub memtable_size: usize,
     /// The size ratio between adjacent levels, at least 2 (default 10).
+    /// Validated but unused with `TESSERA_KEYS_FIRST=1`.
     pub level_ratio: usize,
     /// Builder threads, started with the engine, building flush slices,
     /// compaction pieces and dictionary training attempts in parallel, at

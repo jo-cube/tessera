@@ -15,7 +15,10 @@ blocks and records per level, plus per-record component breakdown (`per_record`)
 written into the bottom level, how many had their sequence erased, the filter
 probes that took and why the rest kept theirs; decoded bytes per get, blocks
 per scan, write amplification and writer wait / lock counters (`waits`).
-`--settle` then compacts everything into the bottom level and measures again,
+With `TESSERA_KEYS_FIRST=1`, [wave_state](../docs/guide.md#checking-a-wave-catalog)
+also reports pending folds, depth and cumulative cache hits and misses.
+For wave work, see [catalog accounting](../ARCHITECTURE.md#catalog).
+`--settle` requests eager compaction and measures again.
 `--variant LABEL` labels the rows and `--scale SHIFT` runs smaller scenarios;
 name scenarios to run only those. `clustered` (time-ordered load of grouped
 JSON, then updates to the newest 10% of entities) and `grouped-random`
@@ -69,8 +72,8 @@ segment's dictionary across subsequent segments under fixed scope multipliers
 and stopping rules, reporting per-offset frame drift, frames plus dictionaries
 bytes per record and decode time per frame. `--write-only`
 stops after the drain, for profiling. `--worst` also measures reads and
-memory with level 0 at its fullest: new jobs are held off while random updates
-fill it to the writer stop. `--memtable VALUE_LEN` (with `tools-memory`,
+memory with leveled compactions held off while random updates fill
+level 0 to the writer stop. See the wave variant in the guide above. `--memtable VALUE_LEN` (with `tools-memory`,
 optional `--memtable-key KEY_LEN`, default 16) fills one memtable to its
 budget with random keys and prints its live heap per entry beyond key and
 value. `--keyspaces N` spreads the same records over N keyspaces, record `i` in
@@ -89,7 +92,10 @@ components every second and at phase ends. Run one named scenario per process.
 Native Zstandard allocations are outside the Rust counter. `--threads COUNT`
 sets builders; `--threads default` uses the engine default (otherwise one).
 `TESSERA_COUNTERS_MEMTABLE_MIB` sets `Options::memtable_size` in MiB for
-every scenario and variant. Use the same value on both sides of a comparison.
+every scenario and variant. `TESSERA_COUNTERS_BLOCK_BYTES`,
+`TESSERA_COUNTERS_RECORD_CACHE_BYTES` and `TESSERA_COUNTERS_BLOCK_CACHE_BYTES`
+set the block target and each cache capacity in bytes for these scenarios.
+Use the same settings on both sides of a comparison.
 `--compression zstd|fast-decode|uncompressed` sets `Options::compression`
 (`Zstd`, the default; `ZstdFastDecode`; `Uncompressed`); the `config` line
 records it.

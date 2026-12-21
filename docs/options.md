@@ -19,6 +19,9 @@ before any worker starts or file is touched; out-of-range values fail with
 
 ## Field details
 
+With `TESSERA_KEYS_FIRST=1` the engine uses [wave catalogs](../ARCHITECTURE.md#catalog).
+The following sections call out where a setting differs on that path.
+
 ### `memory_limit`
 
 Writer admission budget in bytes across all keyspaces. Charged memory can
@@ -47,6 +50,11 @@ sets the sorted bulk-ingest threshold (`memtable_size / 2`), scales each
 level-0 flush size and caps the [partition count](#partition-count) at one per
 2 MiB.
 
+On the wave path this size also sets the planner's table unit. Under a
+memory limit the rotation budget is capped at `memory_limit / 24`. The
+single-record bound and bulk threshold still use the configured size.
+The bulk threshold is internal.
+
 - **Raising it** writes fewer bytes per logical byte, at the cost of higher
   peak memory (more buffered cohorts and larger level-0 flushes), slower bulk
   loads and more stored space while undrained.
@@ -73,6 +81,10 @@ for how slices are sized. During `Engine::open`, checkpoint validation uses the
 greater of this value and `min(4, available CPUs)`; with `memory_limit` set, it
 uses one thread.
 
+On the wave path the [pool](guide.md#threads-and-handles) also handles
+the scheduling and publication of these jobs. Memory reservations can
+reduce the number of pieces it builds concurrently.
+
 - **Raising it** allows more concurrent builds at the cost of CPU and
   transient memory. Each builder can hold the unpublished output of one
   piece, about one target bottom run. See [build admission](../ARCHITECTURE.md#data-flow)
@@ -85,6 +97,12 @@ How newly encoded run blocks are stored. Every block records its own encoding,
 so changing this option on reopen works without migrating existing runs;
 compaction re-encodes only rewritten blocks (copied-forward blocks keep their
 existing encoding).
+
+On the wave path these block settings apply to packed stripes. Waiting
+keys use their own prefix encoding. Waiting value pages use the selected
+codec and literal policy, with Zstandard level 1 for either compressed
+mode. The pool can train from waiting or packed data and refresh stale
+stripes when the distribution changes.
 
 - `Compression::Zstd` (default): Zstandard level 3 with shared per-keyspace
   trained dictionaries when useful, and adaptive blocks targeting `block_size`.
@@ -106,8 +124,10 @@ than 64×, where it bounds each decoded block to the cap plus one record
 the maximum keeps that cap at 256 KiB. A single oversized record occupies
 its own block.
 The buffered prefix is re-cut using its first encoded block; later blocks
-update the length estimate as they are compressed. Ignored when
-`compression` is `Compression::Uncompressed`.
+update the length estimate as they are compressed. Uncompressed block
+encoding ignores the target. Waiting value pages use a separate 32 KiB
+raw target, with larger values stored singly. The wave pool also uses
+the configured block size to estimate scratch space under a memory limit.
 
 - **Raising it** (for example, 2–4 KiB) gives faster bulk loads and smaller
   stored size, at the cost of point reads and read-modify-write workloads
