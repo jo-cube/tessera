@@ -423,9 +423,9 @@ Before each piece, subtract live charges and the reservations of other
 workers. Allow two mean intervals of raw output, an open chunk, codec
 scratch and a gather cache. The mean interval is at most `min(L / 48,
 64 MiB)`. The cache holds at most `min(L / 64, 40 MiB)` and is released
-between pieces. The last worker can shrink its cache and start
-with one mean interval free beside scratch and the output chunk. Actual allocations replace estimates in
-the ledger as work progresses. No decision assumes inputs will disappear
+between pieces. The last worker can shrink its cache and count the
+open chunk towards one mean interval of output. The ledger tracks
+allocations as work progresses. No decision assumes inputs will disappear
 when a piece publishes.
 
 If space runs out, finish frozen tables one slice at a time. With no

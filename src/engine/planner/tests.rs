@@ -1015,3 +1015,39 @@ fn silence_waits_for_the_last_gather_before_folding_the_load() {
     p.finish(last, 1024, 0);
     assert_eq!(work(&mut p)[&Kind::Fold], (FOLD_WIDTH as u64 + 2) * 1024);
 }
+
+#[test]
+fn pressure_can_refresh_a_stale_bottom_but_leaves_live_stripes_alone() {
+    let mut p = Planner::new(Limits::new(1024, 2));
+    let id = p.add_space(0, &[10_000])[0];
+    p.set_writers(0, Writers::Pressing);
+    p.set_stale(0, &[(id, 9_000)]);
+    p.reclaim();
+    assert_eq!(work(&mut p)[&Kind::Fold], 10_000);
+    p.reclaim();
+    assert!(p.idle());
+    p.add_space(1, &[10_000, 10]);
+    p.reclaim();
+    assert!(p.idle());
+}
+
+#[test]
+fn bounded_waves_seal_and_split_even_below_one_table() {
+    let mut p = Planner::new(Limits {
+        reservation: 400,
+        piece: 200,
+        ..Limits::new(1600, 2)
+    });
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Pressing);
+    flush_cost(&mut p, 800, false, 400);
+    for i in 0..4 {
+        let piece = p.claim().unwrap();
+        assert_eq!((piece.kind, piece.index, piece.of), (Kind::Gather, i, 4));
+        assert_eq!(p.waiting_cost, 400);
+        assert!(p.finish(piece, 200, 0));
+        assert_eq!(p.idle(), i == 3);
+    }
+    assert_eq!(p.waiting_cost, 0);
+    assert!(p.idle());
+}

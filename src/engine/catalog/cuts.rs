@@ -126,7 +126,8 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
 /// half a step at each cut, so a piece differs from the mean by less than the
 /// mean, whatever the rows look like. Fences further apart than that will do
 /// while all rows together are off by at most half of the mean. A row with
-/// fewer fences yet is small, and is read.
+/// fewer fences yet is small, and is read. Under a tight budget we
+/// sample more sparsely, so the balance is only an estimate.
 pub(super) fn choose(
     pool: &ChunkPool,
     rows: &[Row],
@@ -142,6 +143,9 @@ pub(super) fn choose(
     let budget = pool.ledger().writer_limits().0 / 48;
     let wanted = count * (16 + rows.len());
     let n = wanted.min((budget / 96).max(2 * count));
+    // Small sorts share the worker's scratch allowance.
+    let extra = (n * 96).saturating_sub(128 << 10);
+    let _scratch = (extra > 0).then(|| pool.ledger().charge(Account::BuildWorkspace, extra));
     let step = (total / n as u64).max(1);
     let apart = (total / (2 * count * rows.len()) as u64).max(step);
     let mut samples = Vec::<Sample>::with_capacity(n + rows.len());

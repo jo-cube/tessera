@@ -708,21 +708,26 @@ impl Planner {
     }
 
     /// On a drained keyspace, spend one pass before refusal if there is
-    /// evidence of hidden data. Rewriting a live bottom for every tiny
+    /// hidden data or an old dictionary. Rewriting a live bottom for every tiny
     /// addition to a full store can give back only rounding differences.
     pub(super) fn reclaim(&mut self) {
         let ids: Vec<_> = self
             .spaces
             .iter()
             .filter_map(|(&id, space)| {
-                (space.dead > 0 && space.stripes.len() > 1 && space.fold.is_none()).then_some(id)
+                let hidden = space.dead > 0 && space.stripes.len() > 1;
+                let stale = space.stripes.iter().any(|s| s.stale > 0);
+                ((hidden || stale) && space.fold.is_none()).then_some(id)
             })
             .collect();
         for id in ids {
             let space = self.spaces.get_mut(&id).unwrap();
             space.credit = space.credit.max(space.packed());
-            self.set_writers(id, Writers::Still);
-            self.review(id);
+            if space.writers == Writers::Still {
+                self.review(id);
+            } else {
+                self.set_writers(id, Writers::Still);
+            }
         }
     }
 

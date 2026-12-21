@@ -544,9 +544,10 @@ impl Pool {
                         s = self.work.wait(s).unwrap();
                         continue;
                     }
-                    // The last worker can trim its cache. Leave room
-                    // for one mean interval and the open output chunk.
-                    let fixed = b.piece + scratch_bytes(core) + crate::chunk::CHUNK_BYTES;
+                    // With no sibling, let the output occupy the open
+                    // chunk and trim the cache before parking. Only a
+                    // partially filled last chunk can add more slack.
+                    let fixed = b.piece.max(crate::chunk::CHUNK_BYTES) + scratch_bytes(core);
                     if s.tables.is_empty() && left < fixed {
                         s.parked = true;
                         self.done.notify_all();
