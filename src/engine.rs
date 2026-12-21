@@ -927,7 +927,7 @@ impl Core {
                 }
                 continue;
             }
-            self.freeze_cohort(&mut parts, seen.is_none(), false);
+            self.freeze_cohort(&mut parts, seen.is_none());
             return;
         }
     }
@@ -952,7 +952,7 @@ impl Core {
         }
         let room = self.cohorts.has_room();
         if room {
-            self.freeze_cohort(&mut parts, true, false);
+            self.freeze_cohort(&mut parts, true);
         }
         Some(room)
     }
@@ -1001,15 +1001,9 @@ impl Core {
         })
     }
 
-    /// Freezes every non-empty partition together into one cohort and enqueues
-    /// it in [`CohortQueue`], consuming any reserved checkpoint `slot`.
-    /// Returns the new cohort's epoch, or `None` if every partition is empty.
-    fn freeze_cohort(
-        &self,
-        parts: &mut [PartWriteGuard<'_>],
-        timing: bool,
-        claim_now: bool,
-    ) -> Option<(u64, Option<cohorts::FlushClaim<'_>>)> {
+    /// Freeze all nonempty partitions together. Return the epoch that
+    /// writers can wait for, or none if all tables were empty.
+    fn freeze_cohort(&self, parts: &mut [PartWriteGuard<'_>], timing: bool) -> Option<u64> {
         let mut tables: Vec<Option<Arc<FrozenMemtable>>> = Vec::with_capacity(parts.len());
         let mut accepted: BTreeMap<u32, usize> = BTreeMap::new();
         let mut any = false;
@@ -1033,7 +1027,7 @@ impl Core {
         }
         let frozen = self
             .cohorts
-            .freeze(tables.into_boxed_slice(), accepted, timing, claim_now);
+            .freeze(tables.into_boxed_slice(), accepted, timing);
         shared_writes::note(Scope::Global, 1);
         self.writes.active_charged.store(0, Ordering::Release);
         let pool = &self.waves;
@@ -1197,7 +1191,7 @@ impl Core {
                 continue;
             }
             break if has_active {
-                self.freeze_cohort(&mut parts, false, false).unwrap().0
+                self.freeze_cohort(&mut parts, false).unwrap()
             } else {
                 self.cohorts.current_epoch()
             };

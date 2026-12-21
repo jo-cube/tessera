@@ -1134,7 +1134,7 @@ impl Pool {
                 !s.stop && s.failure.is_none() && s.planner.stop().is_none()
             };
         if should_freeze {
-            core.freeze_cohort(&mut parts, false, false);
+            core.freeze_cohort(&mut parts, false);
             drop(parts);
             let mut s = self.state.lock().unwrap();
             s.tail_busy = false;
@@ -1335,8 +1335,10 @@ impl Pool {
         for published in s.planner.flushed(piece.job, held) {
             let table = s.tables.remove(&published.table).unwrap();
             table.plan.as_ref().unwrap().publish_bounds(&mut s);
-            let claim = core.cohorts.claim(u64::MAX, false).unwrap();
-            assert_eq!(table.cohort.epoch, claim.cohort().epoch);
+            let claim = core
+                .cohorts
+                .claim(table.cohort.epoch)
+                .expect("publish oldest cohort");
             let mut report = FlushReport {
                 tables: table.cohort.tables().count(),
                 records: table.cohort.tables().map(|t| t.len()).sum(),

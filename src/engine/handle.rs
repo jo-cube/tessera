@@ -108,6 +108,7 @@ impl Shared {
         for handle in workers.pool.drain(..) {
             let _ = handle.join();
         }
+        #[cfg(test)]
         self.core.cohorts.stop();
         if let Some(message) = self.core.waves.panic_message() {
             return Err(BackgroundError::Panicked(message));
@@ -1210,7 +1211,7 @@ mod close_tests {
         }));
         {
             let mut parts = engine.core.write_all_partitions();
-            engine.core.freeze_cohort(&mut parts, false, false);
+            engine.core.freeze_cohort(&mut parts, false);
         }
         flush_started_rx.recv().unwrap();
 

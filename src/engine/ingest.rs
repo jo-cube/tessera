@@ -291,9 +291,8 @@ impl Core {
             let mut all = self.write_all_partitions();
             let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
                 && self.cohorts.has_room())
-            .then(|| self.freeze_cohort(&mut all, false, false))
-            .flatten()
-            .map(|(epoch, _)| epoch);
+            .then(|| self.freeze_cohort(&mut all, false))
+            .flatten();
             drop(all);
             if let Some(epoch) = frozen_epoch {
                 self.wait_for_cohort(epoch)?;
