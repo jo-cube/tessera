@@ -443,18 +443,25 @@ impl Hooks {
                     });
                 }
                 // The flusher cannot wait for room it makes itself.
-                Act::Rotate if stage == Stage::Flushing && !core.cohorts.has_room() => {}
+                Act::Rotate if stage == Stage::Flushing => {
+                    // Test room and rotate under the same partition locks.
+                    core.freeze_if(|_| true);
+                }
                 Act::Rotate => {
                     core.rotate_all(Some(core.cohorts.current_epoch()), 0, true);
                 }
                 Act::Snapshot => self.snapshots.lock().unwrap().push(engine.snapshot()),
                 Act::Settle => {
                     engine.flush().unwrap();
-                    while engine
-                        .compact(&mut MergeWorkspace::new())
-                        .unwrap()
-                        .is_some()
-                    {}
+                    if core.waves.is_some() {
+                        engine.wait_for_compaction().unwrap();
+                    } else {
+                        while engine
+                            .compact(&mut MergeWorkspace::new())
+                            .unwrap()
+                            .is_some()
+                        {}
+                    }
                     self.settles.fetch_add(1, Ordering::SeqCst);
                 }
             }

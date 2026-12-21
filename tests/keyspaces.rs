@@ -559,6 +559,23 @@ fn checkpoint_inside(
 /// Whether a recovered engine holds a bounded view, and a run that a
 /// dictionary encodes.
 fn recovered_shapes(engine: &Engine) -> (bool, bool) {
+    if let Some(pool) = &engine.core.waves {
+        let pictures = pool.pictures();
+        let mut bounded = false;
+        let mut dictionary = false;
+        for (_, file) in pictures.values().flat_map(|p| p.files()) {
+            match &file.data {
+                super::catalog::Data::Packed(run) => {
+                    bounded |= run.slice().is_some();
+                    dictionary |= run.dictionary().is_some();
+                }
+                super::catalog::Data::Waiting(keys) => {
+                    dictionary |= keys.dictionaries().next().is_some();
+                }
+            }
+        }
+        return (bounded, dictionary);
+    }
     let state = engine.core.read_state();
     let spaces = || state.keyspaces.values();
     let bounded = spaces().any(|space| {
@@ -874,7 +891,11 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                         let shared = engine.core.read_shared();
                         shared.keyspaces[&docs.id()].dictionaries.active().is_some()
                     };
-                    while round == 0 && !active() && engine.core.train_dictionary().unwrap() {}
+                    if engine.core.waves.is_some() {
+                        engine.wait_for_compaction().unwrap();
+                    } else {
+                        while round == 0 && !active() && engine.core.train_dictionary().unwrap() {}
+                    }
                     adopted += usize::from(round == 0 && active());
                 }
                 engine.checkpoint().unwrap();
