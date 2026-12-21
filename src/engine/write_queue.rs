@@ -1535,6 +1535,55 @@ mod tests {
     }
 
     #[test]
+    fn a_flush_failure_during_the_first_put_reaches_the_writer_needing_rotation() {
+        let engine = Engine::in_memory(Options {
+            memtable_size: 16 << 10,
+            background_threads: 1,
+            ..one_partition()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let core = &engine.core;
+        let (fail, proceed) = mpsc::channel();
+        let proceed = Mutex::new(Some(proceed));
+        *core.waves.before.lock().unwrap() = Some(Arc::new(move |_| {
+            if let Some(rx) = proceed.lock().unwrap().take() {
+                rx.recv().unwrap();
+                return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+            }
+            Ok(())
+        }));
+        ks.put(b"earlier", b"safe").unwrap();
+        core.rotate_all(None, 0, true);
+
+        let (entered, resume) = pause_before_drain(core);
+        let weak = Arc::downgrade(core);
+        *core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
+            let core = weak.upgrade().unwrap();
+            if fail.send(()).is_ok() {
+                crate::test_support::wait_until(|| core.cohorts.failure().is_some());
+            }
+        }));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| ks.put(b"first", &[1; 10000]));
+            entered.recv().unwrap();
+            let next = scope.spawn(|| ks.put(b"next", &[2; 10000]));
+            wait_for_queued(core, 1);
+            resume.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            assert_eq!(
+                next.join().unwrap().unwrap_err().kind(),
+                ErrorKind::MemoryLimit
+            );
+        });
+        assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
+        assert_eq!(ks.get(b"first").unwrap().unwrap(), [1; 10000]);
+        assert_eq!(ks.get(b"next").unwrap(), None);
+        assert_eq!(ks.put_seq(b"next", b"retry").unwrap(), 3);
+        engine.flush().unwrap();
+    }
+
+    #[test]
     fn group_hitting_memtable_full_mid_group_rotates_and_loses_nothing() {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),

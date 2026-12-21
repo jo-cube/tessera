@@ -904,8 +904,9 @@ impl Core {
             if seen.is_some_and(|epoch| self.cohorts.current_epoch() != epoch) {
                 return;
             }
-            // The caller's next admission reports shutdown or a failed wait.
-            if self.check_writing().is_err() {
+            // Leave the failure for the caller's next admission or cohort
+            // wait. Restarting here would discard the writer's error.
+            if self.is_closing() || self.waves.failed() {
                 return;
             }
             let mut parts = self.write_all_partitions();

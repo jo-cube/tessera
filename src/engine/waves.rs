@@ -493,8 +493,12 @@ impl Pool {
         Some(error)
     }
 
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub(super) fn check_writing(&self, core: &Core) -> Result<(), UpdateError> {
-        if !self.failed.load(Ordering::Acquire) {
+        if !self.failed() {
             return Ok(());
         }
         let mut s = self.state.lock().unwrap();
