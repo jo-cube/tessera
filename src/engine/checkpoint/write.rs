@@ -658,9 +658,8 @@ fn write_runs(
                 fs::rename(&tmp, &file).map_err(io_error(&file))?;
                 written.bytes += len;
                 written.runs_written += 1;
-                let sum = sum.finalize();
                 crash_point!(Crash::AfterFirstRun, &file);
-                sum
+                sum.finalize()
             };
             let _ = checksum.set(sum);
             physical_sums.insert(*id, sum);
