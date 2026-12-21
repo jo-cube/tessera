@@ -115,6 +115,8 @@ impl Pool {
                 tail_armed: AtomicBool::new(false),
                 #[cfg(test)]
                 before: Mutex::new(None),
+                #[cfg(test)]
+                on_memory_wait: Mutex::new(None),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
                     tables: BTreeMap::new(),
@@ -150,6 +152,8 @@ pub(super) struct Pool {
     large: Mutex<()>,
     #[cfg(test)]
     pub(super) before: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    pub(super) on_memory_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     state: Mutex<State>,
     /// Every catalog's current picture, for readers: they never wait for the
     /// scheduler, which plans and publishes under the lock of `state`. This
@@ -412,14 +416,14 @@ impl State {
 
 impl Pool {
     /// The caller holds no partition locks. Let already admitted work
-    /// finish before spending a rotation or an extra pass. A parked pool
-    /// answers immediately, even when only dropping a snapshot can help.
+    /// finish before spending a rotation or an extra pass. Return the
+    /// charge at refusal, or `None` to retry admission under partition locks.
     pub(super) fn relieve(
         &self,
         core: &Core,
         ceiling: usize,
         delete: bool,
-    ) -> Result<bool, UpdateError> {
+    ) -> Result<Option<usize>, UpdateError> {
         let _turn = self.relief.lock().unwrap();
         let used = || core.chunks.ledger().totals().used();
         let drain = |seal, reclaim| {
@@ -439,22 +443,35 @@ impl Pool {
                 && used() >= ceiling
             {
                 #[cfg(test)]
-                crate::ledger::Ledger::note_wait();
+                {
+                    crate::ledger::Ledger::note_wait();
+                    if let Some(tx) = self.on_memory_wait.lock().unwrap().take() {
+                        tx.send(()).unwrap();
+                    }
+                }
                 s = self.done.wait(s).unwrap();
             }
-            let progress = used() < ceiling || !s.is_idle();
+            // Sample while the scheduler still excludes new claims. A
+            // later sample could include a build we never waited for.
+            let charge = used();
+            let blocked = (charge >= ceiling && s.is_idle()).then_some(charge);
             drop(s);
             core.check_writing()?;
-            Ok::<_, UpdateError>(progress)
+            Ok::<_, UpdateError>(blocked)
         };
-        if used() < ceiling || drain(false, false)? || drain(true, false)? {
-            return Ok(true);
+        let made_room = || -> Result<bool, UpdateError> {
+            Ok(drain(false, false)?.is_none() || drain(true, false)?.is_none())
+        };
+        if used() < ceiling || made_room()? {
+            return Ok(None);
         }
         let floor = core.rotation_budget().div_ceil(16);
-        if core.freeze_if(|bytes| delete || bytes >= floor).is_some()
-            && (drain(false, false)? || drain(true, false)?)
-        {
-            return Ok(true);
+        if core.freeze_if(|bytes| delete || bytes >= floor).is_some() && made_room()? {
+            return Ok(None);
+        }
+        core.reclaim_buffers(ceiling);
+        if used() < ceiling {
+            return Ok(None);
         }
         drain(true, true)
     }

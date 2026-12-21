@@ -10,11 +10,11 @@
 //! - concurrent writers stay within the writer ceiling by a credit step per
 //!   partition: `resources::admitted_charge_respects_ceiling_reserve_and_credit_step_bound`;
 //! - below the ceiling writers never wait: `resources::writer_below_ceiling_never_waits_on_memory`;
-//! - at the ceiling a writer waits for relief and resumes, and is refused
-//!   only when nothing is left to free, one relief answering every waiting
-//!   writer: `resources::a_writer_at_the_limit_waits_for_stale_versions_and_resumes`,
-//!   `resources::a_full_writer_with_only_a_small_table_to_flush_is_refused`,
-//!   `resources::one_relief_answers_every_writer_waiting_at_the_ceiling`;
+//! - at the ceiling a writer waits for publication cleanup and can recover
+//!   unused credit without flushing a small table. See
+//!   `resources::a_published_flush_counts_its_tables_until_they_are_freed`,
+//!   [`a_small_tail_returns_unused_credit_before_refusal`] and
+//!   `resources::a_full_writer_with_only_a_small_table_to_flush_is_refused`;
 //! - the delete reserve takes deletes of held data only:
 //!   [`the_delete_reserve_takes_deletes_of_held_data_only`];
 //! - reads, snapshots and checkpoints finish beside writers at the limit:

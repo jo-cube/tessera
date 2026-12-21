@@ -336,6 +336,8 @@ impl Core {
         let Some(excess) = used.checked_sub(ceiling) else {
             return 0;
         };
+        // Admission requires usage strictly below the ceiling.
+        let excess = excess.saturating_add(1);
         let records = self.records.as_ref().map_or(0, |cache| cache.charged());
         let blocks = self.blocks.as_ref().map_or(0, |cache| cache.stats().bytes);
         let total = records + blocks;
@@ -355,6 +357,25 @@ impl Core {
             freed += cache.shed(excess - from_records);
         }
         freed
+    }
+
+    /// Proportional eviction can leave a partially occupied shard charged
+    /// for a whole step. Recover the remaining optional buffers before the
+    /// last attempt to dispatch work that may have parked for lack of room.
+    pub(super) fn reclaim_buffers(&self, ceiling: usize) {
+        let ledger = self.chunks.ledger();
+        let totals = ledger.totals();
+        if totals.used() >= ceiling && totals.held(Account::Cache) != 0 {
+            if let Some(cache) = &self.records {
+                cache.shed(usize::MAX);
+            }
+            if let Some(cache) = &self.blocks {
+                cache.shed(usize::MAX);
+            }
+        }
+        if totals.held(Account::Readers) != 0 && ledger.totals().used() >= ceiling {
+            self.reader_pool.reclaim_idle(ceiling);
+        }
     }
 
     /// Admits a writer for memory outside partition locks, returning the
@@ -418,16 +439,7 @@ impl Core {
         let pool = &self.waves;
         #[cfg(feature = "diagnostics")]
         let _wait = (self.resources.waiting(), self.resources.memory_waiting());
-        if pool.relieve(self, ceiling, reserve_eligible)? {
-            return Ok(ceiling);
-        }
-        let totals = ledger.totals();
-        let mut used = totals.used();
-        if used >= ceiling && totals.held(Account::Readers) != 0 {
-            self.reader_pool.reclaim_idle(ceiling);
-            used = ledger.totals().used();
-        }
-        if used >= ceiling {
+        if let Some(used) = pool.relieve(self, ceiling, reserve_eligible)? {
             return Err(UpdateError::MemoryLimit { used, limit });
         }
         Ok(ceiling)
@@ -844,8 +856,17 @@ mod tests {
             let publisher = scope.spawn(|| core.flush().unwrap());
             park.recv().unwrap();
             let usage = core.usage_all();
-            resume.send(()).unwrap();
+            // The table has left the queue but the publisher still owns it.
+            // Release it only once a writer waits on that last reservation.
+            let ledger = core.chunks.ledger();
+            let _pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - usage.used);
+            *core.waves.on_memory_wait.lock().unwrap() = Some(resume.clone());
+            let waits = Ledger::thread_waits();
+            let result = core.put(b"next", b"value");
+            let _ = resume.send(()); // also unblock cleanup on a premature return
             publisher.join().unwrap();
+            assert!(Ledger::thread_waits() > waits);
+            assert_eq!(result, Ok(2));
             usage
         });
         assert_eq!(

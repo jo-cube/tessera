@@ -278,14 +278,23 @@ With a memory limit, idle reader slots together can keep up to one
 sixteenth of the writer ceiling. A returning buffer set that would
 exceed that budget is freed. Its next lookup may allocate again.
 
+The writer ceiling leaves room for background work, free chunks and
+deletes in populated keyspaces. A request can run out of room below
+`memory_limit`, especially if it needs to admit a large batch at once.
+
 At the ceiling the engine sheds caches, lets workers finish outstanding
-work, seals waiting files and tries to reclaim older versions. A populated
-keyspace can use a shared reserve for deletes. Before refusing a write,
-the engine can also discard idle reader buffers. Buffers in use stay
-with their readers. If relief fails, an atomic
-write returns `ErrorKind::MemoryLimit` without changing any key. For
-`write_each`, check the unapplied positions. Reads continue. Release old
-snapshots, drop unneeded keyspaces or allow more memory.
+work and seals waiting files. It can flush active tables to make room.
+For a put with less than one sixteenth of a rotation in active tables,
+it returns unused table credit instead of forcing a tiny flush. It can
+discard remaining caches and idle reader buffers, reclaim older versions
+and fold live stripes if writes have already paid for the pass.
+
+Admission does not wait for snapshots or busy readers to release memory,
+for a future maintenance timer or for a rewrite that lacks room to start.
+If the request still cannot fit, an atomic write returns
+`ErrorKind::MemoryLimit` without changing any key. For `write_each`, check
+the unapplied positions. Reads continue. Release old snapshots, drop
+unneeded keyspaces or allow more memory.
 
 Recovery checks room for files, decoded blocks and unflushed tables.
 `Engine::open` can return `ErrorKind::MemoryLimit` even if the stored
@@ -493,7 +502,7 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
 | `InvalidInput` | key, value, record, metadata or keyspace name over limit; invalid keyspace options; keyspace limit exceeded | reject or fix the input |
-| `MemoryLimit` | admission found nothing reclaimable | drop snapshots, delete keys or raise `memory_limit` |
+| `MemoryLimit` | [admission](#memory-and-admission) could not free enough room | drop snapshots, delete keys or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
 | `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |

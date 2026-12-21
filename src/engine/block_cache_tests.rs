@@ -130,6 +130,19 @@ fn admission_at_capacity_keeps_shed_doorkeepers_empty() {
     }
     let _ = cache.get(1, 0);
     assert!(cache_charge(&engine) > 0);
+
+    // Two entries in the same shard can share a ledger step. Evicting
+    // only one can leave the entire step charged.
+    for excess in [0, 1] {
+        cache.admit(1, 0, b"first");
+        cache.admit(1, 1, b"second");
+        let _held = ledger.charge(Account::Runs, ceiling + excess - ledger.used());
+        assert_eq!(
+            engine.core.admit_unlocked(resources::WriteKind::Put),
+            Ok(ceiling)
+        );
+        assert!(ledger.used() < ceiling);
+    }
 }
 
 #[test]
