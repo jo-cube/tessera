@@ -442,8 +442,9 @@ impl Hooks {
                         outcome,
                     });
                 }
-                // The flusher cannot wait for room it makes itself.
-                Act::Rotate if stage == Stage::Flushing => {
+                // Neither the flusher nor an ingest holding off rotations
+                // can wait for room it makes itself.
+                Act::Rotate if stage == Stage::Flushing || core.waves.is_some() => {
                     // Test room and rotate under the same partition locks.
                     core.freeze_if(|_| true);
                 }
