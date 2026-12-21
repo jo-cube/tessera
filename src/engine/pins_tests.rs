@@ -348,3 +348,42 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
         }
     });
 }
+
+#[test]
+fn a_bulk_publication_cannot_overtake_an_active_put_in_a_read() {
+    read_during_bulk_publication(false);
+}
+
+#[test]
+fn a_bulk_publication_cannot_overtake_an_active_put_in_a_snapshot() {
+    read_during_bulk_publication(true);
+}
+
+fn read_during_bulk_publication(snapshot: bool) {
+    let engine = Engine::in_memory(Options {
+        bulk_ingest_min: Some(1),
+        partitions: Some(1),
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    let writer = engine.clone();
+    let target = ks.clone();
+    *engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
+        writer.core.during_pin.lock().unwrap().take();
+        target.put(b"a", b"first").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(&target, b"b", b"second");
+        writer.write(&batch).unwrap();
+    }));
+
+    let found = if snapshot {
+        all(&mut engine.snapshot().reader(), &ks)
+    } else {
+        all(&mut engine.reader(), &ks)
+    };
+    assert!(
+        !found.contains_key(&b"b"[..]) || found.contains_key(&b"a"[..]),
+        "snapshot={snapshot}, {found:?}"
+    );
+}

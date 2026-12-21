@@ -288,8 +288,10 @@ progress.
 A snapshot pins all catalogs and tables the same way a scan does.
 For latest reads, each cohort carries the sequence reached under all partition
 locks at freeze. After publication, equality with the write counter means
-there are no newer tables to consult. Otherwise a point checks the tables
-first.
+there are no newer tables to consult. This check and the choice of picture
+must fall within one publication version. Otherwise a disjoint bulk write
+could appear without an earlier put still in an active table. When tables
+are needed a point checks them first.
 
 Pinning the latest state takes no partition lock and writes nothing shared
 (`src/engine/pins.rs`). A reader keeps the list of all tables, active and

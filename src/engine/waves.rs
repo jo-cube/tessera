@@ -624,8 +624,9 @@ impl Pool {
     /// Equality means the picture suffices at the second load. A racing
     /// write either changes last_seq or can follow this read. A later
     /// picture also represents a complete cut, at a subsequent freeze.
-    pub(super) fn covers_tables(&self, core: &Core) -> bool {
-        self.published.load(Ordering::Acquire) == core.current_seq()
+    pub(super) fn covered_through(&self, core: &Core) -> Option<u64> {
+        let published = self.published.load(Ordering::Acquire);
+        (published == core.current_seq()).then_some(published)
     }
 
     #[cfg(feature = "diagnostics")]

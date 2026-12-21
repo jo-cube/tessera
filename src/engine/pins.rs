@@ -72,9 +72,10 @@ impl Pins {
         slots: Range<usize>,
     ) -> Self {
         loop {
-            // Before the version: pictures this new or newer hold every write.
-            self.covered = pool.covers_tables(core);
+            // Bracket both the coverage check and the picture with the version.
+            // A disjoint bulk write can publish while an earlier put is active.
             let version = core.dir_version();
+            self.covered = pool.covered_through(core).is_some();
             if self.version != version {
                 self = Self {
                     version,
@@ -84,13 +85,12 @@ impl Pins {
             }
             pause(core);
             self.spaces.entry(id).or_insert_with(|| pool.picture(id));
-            if self.covered {
-                return self;
+            if !self.covered {
+                self.load_tables(core);
+                pause(core);
+                self.cut(core, slots.clone());
+                pause(core);
             }
-            self.load_tables(core);
-            pause(core);
-            self.cut(core, slots.clone());
-            pause(core);
             if core.dir_version() == version {
                 return self;
             }
@@ -159,15 +159,15 @@ impl Pins {
     /// The state of every keyspace.
     pub(super) fn snapshot(core: &Core, pool: &waves::Pool) -> View {
         loop {
-            #[cfg(test)]
-            let started_at = core.current_seq();
-            let covered = pool.covers_tables(core);
+            let version = core.dir_version();
+            let published = pool.covered_through(core);
+            let covered = published.is_some();
+            pause(core);
             let mut pins = Self {
-                version: core.dir_version(),
+                version,
                 covered,
                 ..Self::default()
             };
-            pause(core);
             let pictures = pool.pictures();
             pause(core);
             if covered {
@@ -188,16 +188,12 @@ impl Pins {
             }
             // The last write in the cut, for tests that know each one's.
             #[cfg(test)]
-            let last_seq = if covered {
-                started_at
+            let last_seq = if let Some(seq) = published {
+                seq
             } else {
                 let actives = pins.ranges.iter().map(|range| &pins.tables[range.start]);
                 actives.map(TableView::bound).max().unwrap()
             };
-            #[cfg(test)]
-            if covered && core.current_seq() != started_at {
-                continue;
-            }
             shared_writes::note(Scope::Global, 2);
             return View {
                 tables: pins.tables,
