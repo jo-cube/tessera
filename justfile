@@ -19,7 +19,7 @@ clippy:
 layout_filters := if env("TESSERA_KEYS_FIRST", "0") == "1" {
     "--skip ::leveled_ --skip engine::directory:: --skip engine::pieces:: " +
     "--skip engine::ballast_tests:: --skip engine::compaction_model_tests:: " +
-    "--skip engine::flush_ticket_tests:: --skip engine::generation_planner_tests:: " +
+    "--skip engine::generation_planner_tests:: " +
     "--skip engine::level_invariants_tests:: --skip engine::staged_tests:: " +
     "--skip engine::sliced_flush_tests:: --skip engine::worker:: --skip engine::pacing::"
 } else { "" }

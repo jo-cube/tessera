@@ -195,7 +195,7 @@ fn replay(threads: usize, pattern: usize, ingestion: bool) -> Tickets {
 /// Flushes, and ingests between them, publish the same runs and tickets at
 /// any builder count and flusher delay.
 #[test]
-fn flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
+fn leveled_flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
     for ingestion in [false, true] {
         let reference = replay(1, 0, ingestion);
         for threads in [1, 2, 4] {
@@ -211,7 +211,7 @@ fn flushes_are_the_same_at_any_builder_count_and_flusher_delay() {
 }
 
 #[test]
-fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
+fn leveled_disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
     fn trace(delayed: bool, pending: u64) -> Tickets {
         let engine = Engine::in_memory(Options {
             memtable_size: ENTRY_OVERHEAD + 1 + 1 + 100,
@@ -277,7 +277,7 @@ fn disjoint_ingestion_keeps_ticket_order_with_flusher_delay() {
 }
 
 #[test]
-fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
+fn leveled_memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
     let engine = Engine::in_memory(Options {
         memtable_size: 512,
         memory_limit: Some(2 << 20),
@@ -316,7 +316,7 @@ fn memory_limited_ingestion_publishes_while_writers_wait_for_build_memory() {
 /// ceiling meanwhile waits for that charge to shrink or return rather than
 /// failing.
 #[test]
-fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
+fn leveled_a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
     let engine = Engine::in_memory(Options {
         memtable_size: 512,
         memory_limit: Some(2 << 20),
@@ -357,9 +357,9 @@ fn a_full_writer_waits_for_an_ingestion_between_build_and_publication() {
     assert_eq!(ks.get(b"later").unwrap(), Some(b"admitted".to_vec()));
 }
 
-/// An ingest waits only for the cohorts frozen before it was accepted, so it
-/// publishes while writers keep freezing later ones, with or without a
-/// memory limit.
+/// An ingest publishes despite continuous disjoint writes. The leveled
+/// scheduler need only wait for the accepted epoch. A catalog can have
+/// later stripe extensions to drain, but closes rotations during that drain.
 #[test]
 fn disjoint_ingestion_bounds_its_epoch_with_continuous_writers() {
     for memory_limit in [None, Some(64 << 20)] {
@@ -383,15 +383,27 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
             let (ready_tx, ready_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let release_rx = Mutex::new(release_rx);
-            *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
-                ready_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
-            }));
+            let drains = Arc::new(AtomicUsize::new(0));
+            let pause = if engine.core.waves.is_some() {
+                let count = drains.clone();
+                *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }));
+                Some(engine.core.cohorts.pause_worker())
+            } else {
+                *engine.core.before_flush_select.lock().unwrap() = Some(Arc::new(move || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                }));
+                None
+            };
             for cohort in 0..pending {
                 ks.put(b"z-earlier", &[cohort as u8; 300]).unwrap();
                 engine.core.rotate_all(Some(cohort), 0, true);
             }
-            ready_rx.recv().unwrap();
+            if pause.is_none() {
+                ready_rx.recv().unwrap();
+            }
             let accepted = engine.core.cohorts.current_epoch();
             let mut batch = WriteBatch::new();
             for key in 0..32u8 {
@@ -430,29 +442,40 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                 start.wait();
                 // This write completes while an accepted cohort is still held.
                 written_rx.recv().unwrap();
-                for _ in 1..pending {
+                if let Some(pause) = pause {
+                    crate::test_support::wait_until(|| !engine.core.cohorts.has_room());
+                    drop(pause);
+                    ingestion.join().unwrap();
+                    assert!(engine.engine_stats().flushes >= accepted);
+                    assert!(drains.load(Ordering::SeqCst) <= 1);
+                    stop.store(true, Ordering::Release);
+                } else {
+                    for _ in 1..pending {
+                        release_tx.send(()).unwrap();
+                        ready_rx.recv().unwrap();
+                    }
+                    crate::test_support::wait_until(|| {
+                        engine.core.cohorts.current_epoch() > accepted
+                    });
                     release_tx.send(()).unwrap();
+                    // Hold the first later cohort: ingestion must finish without it.
                     ready_rx.recv().unwrap();
+                    ingestion.join().unwrap();
+                    let later = engine.core.cohorts.current_epoch() - accepted;
+                    assert!(later > 0);
+                    assert_eq!(engine.engine_stats().flushes, accepted);
+                    assert!(
+                        engine
+                            .core
+                            .cohorts
+                            .visible()
+                            .iter()
+                            .any(|cohort| cohort.epoch > accepted)
+                    );
+                    stop.store(true, Ordering::Release);
+                    *engine.core.before_flush_select.lock().unwrap() = None;
+                    release_tx.send(()).unwrap();
                 }
-                crate::test_support::wait_until(|| engine.core.cohorts.current_epoch() > accepted);
-                release_tx.send(()).unwrap();
-                // Hold the first later cohort: ingestion must finish without it.
-                ready_rx.recv().unwrap();
-                ingestion.join().unwrap();
-                let later = engine.core.cohorts.current_epoch() - accepted;
-                assert!(later > 0);
-                assert_eq!(engine.engine_stats().flushes, accepted);
-                assert!(
-                    engine
-                        .core
-                        .cohorts
-                        .visible()
-                        .iter()
-                        .any(|cohort| cohort.epoch > accepted)
-                );
-                stop.store(true, Ordering::Release);
-                *engine.core.before_flush_select.lock().unwrap() = None;
-                release_tx.send(()).unwrap();
                 let writes: u64 = writers
                     .into_iter()
                     .map(|writer| {
@@ -462,10 +485,6 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
                     })
                     .sum();
                 assert!(writes > 0);
-                eprintln!(
-                    "memory_limit={}, threads={threads}, accepted={accepted}: waited {accepted} cohorts, later frozen={later}, later waited=0, writer completions={writes}",
-                    memory_limit.is_some()
-                );
             });
             engine.flush().unwrap();
             for key in 0..32u8 {
