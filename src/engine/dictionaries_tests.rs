@@ -62,7 +62,19 @@ fn context_of(engine: &Engine, space: &Keyspace) -> Arc<DictionaryContext> {
         .clone()
 }
 
+fn finish_training(engine: &Engine) {
+    if let Some(pool) = &engine.core.waves {
+        pool.tidy(&engine.core);
+    } else {
+        assert!(engine.core.train_dictionary().unwrap());
+    }
+}
+
 fn compact(engine: &Engine) {
+    if let Some(pool) = &engine.core.waves {
+        pool.tidy(&engine.core);
+        return;
+    }
     let policy = CompactionPolicy {
         max_overlap: 1,
         ..CompactionPolicy::default()
@@ -84,18 +96,41 @@ fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
     let small = engine.keyspace("small").unwrap();
     small.put(b"key", b"value").unwrap();
     engine.flush().unwrap();
-    assert!(!engine.core.train_dictionary().unwrap());
+    engine.wait_for_compaction().unwrap();
+    assert!(context_of(&engine, &small).active().is_none());
+    if engine.core.waves.is_some() {
+        assert!(
+            context_of(&engine, &small)
+                .state
+                .lock()
+                .unwrap()
+                .last_attempt
+                .is_none()
+        );
+    } else {
+        assert!(!engine.core.train_dictionary().unwrap());
+    }
     fill(&engine, &data, 1, false);
-    assert!(engine.core.train_dictionary().unwrap());
+    finish_training(&engine);
     assert!(context_of(&engine, &data).active().is_some());
     fill(&engine, &noise, 2, true);
-    assert!(engine.core.train_dictionary().unwrap());
+    finish_training(&engine);
     assert!(context_of(&engine, &noise).active().is_none());
     assert!(context_of(&engine, &small).active().is_none());
-    assert!(
-        !engine.core.train_dictionary().unwrap(),
-        "rejections wait for another byte window"
-    );
+    if let Some(pool) = &engine.core.waves {
+        let context = context_of(&engine, &noise);
+        let attempt = context.state.lock().unwrap().last_attempt;
+        assert!(attempt.is_some());
+        noise.put(b"z", b"tiny").unwrap();
+        engine.flush().unwrap();
+        pool.tidy(&engine.core);
+        assert_eq!(context.state.lock().unwrap().last_attempt, attempt);
+    } else {
+        assert!(
+            !engine.core.train_dictionary().unwrap(),
+            "rejections wait for another byte window"
+        );
+    }
 }
 
 #[test]
@@ -104,18 +139,28 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("data").unwrap();
     fill(&engine, &space, 1, false);
-    engine.core.train_dictionary().unwrap();
+    finish_training(&engine);
     let context = context_of(&engine, &space);
     let first = context.active().expect("adopted dictionary");
     // A normal flush captures the active immutable dictionary.
     space.put(b"z", b"first generation").unwrap();
     engine.flush().unwrap();
-    assert!(
-        engine.core.read_shared().keyspaces[&space.id()]
-            .runs
-            .iter()
-            .any(|r| r.run.dictionary().is_some_and(|d| d.id == first.id))
-    );
+    if let Some(pool) = &engine.core.waves {
+        assert!(
+            pool.picture(space.id())
+                .unwrap()
+                .packed_runs()
+                .iter()
+                .any(|run| run.dictionary().is_some_and(|d| d.id == first.id))
+        );
+    } else {
+        assert!(
+            engine.core.read_shared().keyspaces[&space.id()]
+                .runs
+                .iter()
+                .any(|r| r.run.dictionary().is_some_and(|d| d.id == first.id))
+        );
+    }
     let snapshot = engine.snapshot();
     let weak = Arc::downgrade(&first);
     // A new schema expands stored data until the adoption's wait has been
@@ -128,7 +173,7 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     while context.observation().raw < due {
         engine.ingest_sorted(&schema).unwrap();
     }
-    engine.core.train_dictionary().unwrap();
+    finish_training(&engine);
     let second = context.active().expect("replacement dictionary");
     assert_ne!(first.id, second.id);
     space.put(b"zz", b"second generation").unwrap();
@@ -142,6 +187,7 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
         context_of(&reopened, &recovered).active().unwrap().id,
         second.id
     );
+    drop(recovered);
     drop(reopened);
     compact(&engine);
     drop(first);
@@ -170,7 +216,6 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
     use std::sync::mpsc::sync_channel;
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("doomed").unwrap();
-    fill(&engine, &space, 3, false);
     let context = context_of(&engine, &space);
     let (entered, ready) = sync_channel(0);
     let (release, resume) = sync_channel(0);
@@ -180,13 +225,14 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
         resume.lock().unwrap().recv().unwrap();
     }));
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| engine.core.train_dictionary().unwrap());
+        fill(&engine, &space, 3, false);
+        let task = scope.spawn(|| finish_training(&engine));
         ready.recv().unwrap();
         engine.drop_keyspace("doomed").unwrap();
         let recreated = engine.keyspace("doomed").unwrap();
         recreated.put(b"key", b"new keyspace").unwrap();
         release.send(()).unwrap();
-        assert!(task.join().unwrap());
+        task.join().unwrap();
         assert!(context_of(&engine, &recreated).active().is_none());
     });
     assert!(context.active().is_none());
@@ -255,7 +301,7 @@ fn recovery_rejects_dictionary_file_corruption() {
     let scratch = Scratch::new("dictionary-corruption");
     let engine = Engine::in_memory(manual()).unwrap();
     fill(&engine, &engine.ks(), 4, false);
-    engine.core.train_dictionary().unwrap();
+    finish_training(&engine);
     let dictionary = context_of(&engine, &engine.ks())
         .active()
         .expect("adopted dictionary");
@@ -406,7 +452,7 @@ fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("data").unwrap();
     fill(&engine, &space, 1, false);
-    assert!(engine.core.train_dictionary().unwrap());
+    finish_training(&engine);
     let dict = context_of(&engine, &space).active().expect("dictionary");
     assert!(!dict.bytes.is_empty());
     let public = engine.stats();
@@ -463,10 +509,10 @@ fn sparse_large_blocks_sample_multiple_chunks_for_training() {
     engine.ingest_sorted(&batch).unwrap();
     engine.flush().unwrap();
     assert!(
-        engine.core.read_shared().keyspaces[&space.id()].run_bytes >= crate::run::MIN_STORED,
+        space.stats().unwrap().stored_bytes >= crate::run::MIN_STORED,
         "test fixture must exceed MIN_STORED"
     );
-    assert!(engine.core.train_dictionary().unwrap());
+    finish_training(&engine);
     assert!(
         context_of(&engine, &space).active().is_some(),
         "multi-chunk sampling must train and adopt a dictionary from one large block"
@@ -540,7 +586,7 @@ fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
         compact(&engine);
     };
     rewrite(0);
-    assert!(engine.core.train_dictionary().unwrap());
+    finish_training(&engine);
     let context = context_of(&engine, &space);
     let first = context.active().expect("initial dictionary");
     // Each rewrite moves one more field to its newer vocabulary: the stored
@@ -549,7 +595,9 @@ fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
     // bytes the last one sampled.
     for shifted in 1..=24 {
         rewrite(shifted);
-        engine.core.train_dictionary().unwrap();
+        if engine.core.waves.is_none() {
+            engine.core.train_dictionary().unwrap();
+        }
         if context.active().is_some_and(|active| active.id != first.id) {
             break;
         }
