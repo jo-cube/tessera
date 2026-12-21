@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 thread_local! { static THREAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-/// What a charge pays for.
+/// What a charge pays for. Sample the source before the destination of
+/// each transfer so a concurrent move cannot disappear from both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Account {
     /// Real output of builders in flight.
@@ -27,14 +28,14 @@ pub(crate) enum Account {
     PoolSlack,
     /// Immutable run backing, including metadata.
     Runs,
-    /// Run backing removed from the live catalog but still referenced.
+    /// Active credit and visible frozen tables, including replaced values.
+    Memtables,
+    /// Retired tables still held by readers or publication cleanup.
     Retained,
     /// Immutable directory pages, shared by catalog versions.
     Directory,
     /// Retained Rust buffer capacity in thread-local reader slots.
     Readers,
-    /// Active credit and visible frozen tables, including replaced values.
-    Memtables,
 }
 
 impl Account {
@@ -200,7 +201,11 @@ impl Ledger {
 
     /// The bytes charged to every account, each read once.
     pub(crate) fn totals(&self) -> Totals {
-        let mut totals = self.held.each_ref().map(|held| held.0.load(SeqCst));
+        self.sample(|held| held.0.load(SeqCst))
+    }
+
+    fn sample(&self, load: impl FnMut(&Held) -> usize) -> Totals {
+        let mut totals = self.held.each_ref().map(load);
         totals[Account::PoolSlack as usize] = self.pool_slack();
         Totals(totals)
     }
@@ -355,6 +360,30 @@ impl fmt::Debug for Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_never_loses_a_live_charge_during_publication() {
+        for (from, to) in [
+            (Account::Memtables, Account::Retained),
+            (Account::BuildOutput, Account::Runs),
+        ] {
+            let ledger = Ledger::new();
+            for after in 1..Account::COUNT {
+                let charge = ledger.charge(from, 4096);
+                let mut read = 0;
+                let totals = ledger.sample(|held| {
+                    let bytes = held.0.load(SeqCst);
+                    read += 1;
+                    if read == after {
+                        charge.move_to(to);
+                    }
+                    bytes
+                });
+                assert!(totals.used() >= 4096, "{from:?} to {to:?} after {after}");
+                assert_eq!(ledger.used(), 4096);
+            }
+        }
+    }
 
     #[test]
     fn charges_add_up_per_account_and_return_on_drop() {

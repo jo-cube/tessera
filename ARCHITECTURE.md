@@ -388,7 +388,9 @@ charge, so crossing the old step boundary costs no extra step.
 Frozen tables carry exact charges; publication moves them to the retained
 account. A view retains its entire table until the final reference drops.
 The [ledger](src/ledger.rs) also tracks worker outputs, dictionaries,
-cache entries and reusable reader buffers. A writer checks memory with
+cache entries and reusable reader buffers. It samples build output before
+runs and memtables before retained tables. A transfer during the sample
+can count a charge twice, but cannot hide it. A writer checks memory with
 the relevant partitions locked. To make room it releases those locks
 and requests relief from the pool, then reacquires them and rechecks.
 See [wave admission](#wave-admission) for the worker reservations.
