@@ -336,7 +336,7 @@ fn mutations(iterations: usize, seed: u64) {
                 (80, 8),
                 (88, 4),
                 (92, 4),
-                // The keyspace: ID, depth, active dictionary, dictionaries,
+                // The keyspace: ID, marker, active dictionary, dictionaries,
                 // name length.
                 (MANIFEST_HEADER_LEN, 4),
                 (MANIFEST_HEADER_LEN + 4, 4),
@@ -577,7 +577,7 @@ fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
 }
 
 /// The message of [`Damage::Order`].
-const ORDER: &str = "run IDs, levels, flush groups, level order or copies of one update disagree";
+const ORDER: &str = "inconsistent file IDs, row order or catalog contents";
 
 /// Checkpoint files whose checksums match but whose fields disagree, one
 /// chosen field per case, each fail recovery as corruption naming why.
@@ -639,17 +639,25 @@ fn recovery_names_each_resealed_inconsistency() {
         &damaged(&|m| m.next_keyspace = 3),
         "keyspace ID 3 is not below the next keyspace ID 3",
     );
-    // A malformed table: an invalid name, a zero depth, IDs out of order.
+    // A malformed table: an invalid name, a bad marker, IDs out of order.
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces[0].name = "a b".into()),
         "malformed keyspace table",
     );
-    rejected(
-        &scratch,
-        &damaged(&|m| m.keyspaces[0].depth = 0),
-        "malformed keyspace table",
-    );
+    for marker in [0u32, 2, 65] {
+        let mut bytes = manifest.encode().unwrap();
+        bytes[100..104].copy_from_slice(&marker.to_le_bytes());
+        reseal(&mut bytes);
+        rejected(&scratch, &bytes, "malformed keyspace table");
+    }
+    for field in [20, 24, 28] {
+        let mut bytes = manifest.encode().unwrap();
+        let entries = MANIFEST_HEADER_LEN + manifest::Lengths::of(&bytes).table as usize;
+        bytes[entries + field] |= 1;
+        reseal(&mut bytes);
+        rejected(&scratch, &bytes, ORDER);
+    }
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces.swap(0, 1)),
@@ -1119,12 +1127,6 @@ fn recovery_names_each_resealed_inconsistency() {
             );
         }
     }
-    // A keyspace level depth above 64 is corruption regardless of run count.
-    rejected_files(
-        &scratch,
-        &[(manifest_path, damaged(&|m| m.keyspaces[0].depth = 65))],
-        "malformed keyspace table",
-    );
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);

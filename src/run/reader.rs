@@ -183,7 +183,6 @@ pub struct Run<B> {
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
     seqs: Seqs,
-    seq_override: Option<u64>,
     reclaimable: bool,
 }
 
@@ -276,7 +275,6 @@ impl RunLayout {
             keys,
             min_key: &keys[..self.min_key_len],
             record_count: self.record_count,
-            seq_override: None,
             restart_heads: None,
             largest_block: None,
             settled: None,
@@ -380,7 +378,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: None,
             seqs,
-            seq_override: None,
             reclaimable,
         })
     }
@@ -422,7 +419,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: None,
             seqs,
-            seq_override: None,
             reclaimable,
         };
         charge.resize(run.stored_len() + run.held_bytes());
@@ -490,21 +486,14 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Returns the largest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is newer.
     pub fn max_seq(&self) -> u64 {
-        self.seq_override.unwrap_or(self.seqs.max)
+        self.seqs.max
     }
 
     /// Returns the smallest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is older.
     #[cfg(test)]
     pub(crate) fn min_seq(&self) -> u64 {
-        self.seq_override.unwrap_or(self.seqs.min)
-    }
-
-    /// Assigns the effective sequence once, before a placeholder run is shared.
-    /// A valid run whose stored sequences are all zero has unique user keys.
-    pub(crate) fn set_seq_override(&mut self, seq: u64) {
-        assert!(self.seq_override.is_none() && self.seqs.max == 0);
-        self.seq_override = Some(seq);
+        self.seqs.min
     }
 
     /// Returns the bytes of the run's key filter, held beside the stored
@@ -623,7 +612,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: self.slice.clone(),
             seqs: self.seqs,
-            seq_override: self.seq_override,
             reclaimable: self.reclaimable,
         }
     }
@@ -733,14 +721,12 @@ impl<B: AsRef<[u8]>> Run<B> {
         workspace.load(&self.view().frame(block)?)
     }
 
-    /// Returns a view with this run's effective sequences.
     pub fn view(&self) -> RunView<'_> {
         RunView {
             cache_id: self.backing.cache_id,
             residency: Some(&self.backing.residency),
             filtered: self.backing.filter.is_some(),
             dictionary: self.backing.dictionary.as_deref(),
-            seq_override: self.seq_override,
             restart_heads: Some(&self.backing.restart_heads),
             largest_block: Some(self.backing.largest_block),
             settled: self.backing.settled.as_ref(),
@@ -912,10 +898,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Regions in checkpoint file order, without materializing a whole run.
     pub(crate) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.backing.data.chunks()
-    }
-
-    pub(crate) fn seq_override(&self) -> Option<u64> {
-        self.seq_override
     }
 
     pub(crate) fn filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
@@ -1829,7 +1811,7 @@ impl<'a> RunCursor<'a> {
             && self.view.slice.is_none_or(|range| key <= range.max)
         {
             self.head = Some(Head {
-                seq: self.view.seq_override.unwrap_or(head.seq),
+                seq: head.seq,
                 ..head
             });
         } else {
@@ -2015,7 +1997,6 @@ pub struct RunView<'a> {
     keys: &'a [u8],
     min_key: &'a [u8],
     record_count: usize,
-    seq_override: Option<u64>,
     // Raw borrowed views used during validation allocate nothing. Owned runs
     // attach their once-built heads to every view used for reads.
     restart_heads: Option<&'a [u64]>,
@@ -2088,7 +2069,6 @@ impl<'a> RunView<'a> {
             keys,
             min_key,
             record_count,
-            seq_override: None,
             restart_heads: None,
             largest_block: None,
             settled: None,
@@ -2148,7 +2128,7 @@ impl<'a> RunView<'a> {
     /// output: it shows the whole run with its stored sequences, and some
     /// block is settled.
     pub(super) fn copies_forward(self) -> bool {
-        self.settled.is_some() && self.slice.is_none() && self.seq_override.is_none_or(|s| s == 0)
+        self.settled.is_some() && self.slice.is_none()
     }
 
     /// Returns the decoded length of the largest block, which is the most a
@@ -2359,7 +2339,7 @@ impl<'a> RunView<'a> {
                         .get(key, &mut gathered)
                         .map_err(|error| frame.block_error(error))?;
                     absent &= version.is_none();
-                    found(index, version.map(|version| self.effective(version)));
+                    found(index, version);
                 }
             } else {
                 let layout = workspace.open(&frame, true)?.layout();
@@ -2379,10 +2359,10 @@ impl<'a> RunView<'a> {
                             absent = false;
                             found(
                                 index,
-                                Some(self.effective(Version {
+                                Some(Version {
                                     seq,
                                     value: Value::Tombstone,
-                                })),
+                                }),
                             );
                         }
                         Some((seq, value)) => {
@@ -2412,7 +2392,7 @@ impl<'a> RunView<'a> {
                             Value::Bytes(gathered.as_slice(len))
                         }
                     };
-                    found(index, Some(self.effective(Version { seq, value })));
+                    found(index, Some(Version { seq, value }));
                     for &index in &probes[offset + 1..] {
                         let key = keys[index].as_ref();
                         if self.slice.is_some_and(|r| key < r.min || key > r.max) {
@@ -2422,7 +2402,7 @@ impl<'a> RunView<'a> {
                         let version = view
                             .get(key, &mut gathered)
                             .map_err(|error| frame.block_error(error))?;
-                        found(index, version.map(|version| self.effective(version)));
+                        found(index, version);
                     }
                 }
             }
@@ -2522,7 +2502,6 @@ impl<'a> RunView<'a> {
                 .locate(target)
                 .map_err(|error| frame.block_error(error))?;
             return Ok(found.map(|(seq, value)| {
-                let seq = self.seq_override.unwrap_or(seq);
                 let located = match value {
                     LocatedValue::Tombstone => Located::Tombstone,
                     LocatedValue::Bytes(bytes) => Located::Stored(bytes),
@@ -2583,7 +2562,6 @@ impl<'a> RunView<'a> {
         else {
             return Ok(None);
         };
-        let seq = self.seq_override.unwrap_or(seq);
         if !keys_only {
             let located = match value {
                 LocatedValue::Tombstone => Located::Tombstone,
@@ -2616,13 +2594,6 @@ impl<'a> RunView<'a> {
             Located::Gathered(view.gather_plane(index, gathered) as u8)
         });
         Ok(Some((seq, located)))
-    }
-
-    fn effective(self, version: Version<'_>) -> Version<'_> {
-        Version {
-            seq: self.seq_override.unwrap_or(version.seq),
-            ..version
-        }
     }
 
     /// Returns a cursor positioned before the first record.

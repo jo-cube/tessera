@@ -141,7 +141,7 @@ struct LoadedKeyspace {
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: String,
-    runs: Vec<(usize, u64, SharedRun)>,
+    runs: catalog::Runs,
 }
 
 /// A committed checkpoint, checked in full before starting any worker.
@@ -410,7 +410,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     }
     let _scratch = (options.memory_limit.is_some()).then(|| {
         let bytes = manifest.catalog.len()
-            + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<Published>())
+            + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run<Vec<u8>>)>())
             + manifest.waiting.len() * size_of::<WaitingEntry>()
             + manifest.metadata.as_ref().map_or(0, Vec::len);
         pool.ledger()
@@ -431,15 +431,14 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
         dictionaries.insert(entry.id, dictionary);
     }
-    let mut runs_by_keyspace =
-        vec![Vec::<(usize, u64, SharedRun)>::new(); manifest.keyspaces.len()];
+    let mut runs_by_keyspace = vec![catalog::Runs::new(); manifest.keyspaces.len()];
     let mut records = 0u64;
     let mut backings: HashMap<u128, Run<Vec<u8>>> = HashMap::new();
     let threads = validation_threads(
         options,
         std::thread::available_parallelism().map_or(1, usize::from),
     );
-    // Slices of one flush share a file: each file is read once, in parallel.
+    // Slices of one packed run share a file: each file is read once, in parallel.
     let mut seen = HashSet::new();
     let files: Vec<&RunEntry> = (manifest.runs.iter())
         .filter(|entry| seen.insert(entry.id))
@@ -475,24 +474,14 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
             backings.insert(entry.id, run.clone());
             (run, max_seq)
         };
-        if max_seq > manifest.last_seq
-            || entry
-                .seq_override
-                .is_some_and(|seq| seq > manifest.last_seq)
-        {
+        if max_seq > manifest.last_seq {
             return Err(corrupt(
                 &file,
                 Damage::Sequence {
-                    seq: max_seq.max(entry.seq_override.unwrap_or(0)),
+                    seq: max_seq,
                     ceiling: manifest.last_seq,
                 },
             ));
-        }
-        if let Some(seq) = entry.seq_override {
-            if max_seq != 0 {
-                return Err(corrupt(&file, Damage::Order));
-            }
-            run.set_seq_override(seq);
         }
         if let Some((min, max)) = &entry.bounds {
             run.restore_slice(min.clone(), max.clone())
@@ -501,23 +490,13 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
         let Some(range) = run.key_range() else {
             return Err(corrupt(&file, Damage::Order));
         };
-        if runs.last().is_some_and(|(level, tag, previous)| {
-            *level == entry.level
-                && (entry.level > 0 || *tag == entry.flush)
-                && previous.run.key_range().unwrap().max >= range.min
+        if runs.last().is_some_and(|(row, previous)| {
+            *row == entry.row && previous.key_range().unwrap().max >= range.min
         }) {
             return Err(corrupt(&file, Damage::Order));
         }
         let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
-        runs.push((
-            entry.level,
-            entry.flush,
-            Arc::new(Published {
-                id: entry.id,
-                checkpoint_crc: OnceLock::from(entry.sum),
-                run,
-            }),
-        ));
+        runs.push((entry.row, run));
     }
     let mut waiting = crate::run::waiting::persist::Files::default();
     for w in &manifest.waiting {

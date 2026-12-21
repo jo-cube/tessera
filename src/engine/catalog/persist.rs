@@ -2,14 +2,14 @@
 //! already exchanged by a job. A partial output is itself a visible row.
 use super::*;
 use crate::engine::{
-    Published, SharedRun, checkpoint,
+    checkpoint,
     planner::{Planner, Resume},
 };
 use crate::persist::{Decoder, Encoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use waiting::persist::Object;
 
-pub(in crate::engine) type Runs = Vec<(usize, u64, SharedRun)>;
+pub(in crate::engine) type Runs = Vec<(u64, crate::run::Run<Vec<u8>>)>;
 
 impl Catalog {
     pub(in crate::engine) fn save_jobs(&self, planner: &Planner, out: &mut Encoder) {
@@ -169,11 +169,11 @@ impl Catalog {
                     };
                     File::part(pool.ledger(), Data::Waiting(stream), rest)
                 } else {
-                    let (level, group, run) = runs.next()?;
-                    if level != 0 || group != at as u64 + 1 || run.run.max_seq() != 0 {
+                    let (group, run) = runs.next()?;
+                    if group != at as u64 + 1 || run.max_seq() != 0 {
                         return None;
                     }
-                    File::new(pool.ledger(), Data::Packed(run.run.clone()))
+                    File::new(pool.ledger(), Data::Packed(run))
                 };
                 if high.is_none_or(|h| h < file.max_key())
                     || files.last().is_some_and(|p| p.max_key() >= file.bounds().0)
@@ -254,16 +254,7 @@ impl Picture {
             for file in row.files.iter() {
                 match &file.data {
                     Data::Packed(run) => {
-                        let (id, crc) = run.checkpoint(checkpoint::new_run_id);
-                        runs.push((
-                            0,
-                            i as u64 + 1,
-                            Arc::new(Published {
-                                id: *id,
-                                checkpoint_crc: crc.clone(),
-                                run: run.clone(),
-                            }),
-                        ));
+                        runs.push((i as u64 + 1, run.clone()));
                     }
                     Data::Waiting(stream) => {
                         out.id(stream.objects(objects, checkpoint::new_run_id));

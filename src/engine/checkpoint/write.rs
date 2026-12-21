@@ -250,8 +250,7 @@ struct ImageKeyspace {
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
-    depth: usize,
-    runs: Vec<(usize, u64, SharedRun)>,
+    runs: catalog::Runs,
 }
 
 /// A table of a checkpoint image and the last sequence number in it.
@@ -327,7 +326,6 @@ impl Core {
                     prefix_filter: space.prefix_filter(),
                     id,
                     name: Arc::clone(&space.name),
-                    depth: 1,
                     runs: Vec::new(),
                 })
                 .collect(),
@@ -511,7 +509,7 @@ fn write_runs(
             space
                 .runs
                 .iter()
-                .map(move |(level, flush, run)| (space.id, *level, *flush, run))
+                .map(move |(row, run)| (space.id, *row, run))
         })
     };
     let mut written = Written {
@@ -523,12 +521,12 @@ fn write_runs(
             records: {
                 let mut seen = HashSet::new();
                 image_runs()
-                    .filter(|(_, _, _, r)| seen.insert(r.id))
-                    .map(|(_, _, _, r)| r.run.len() as u64)
+                    .filter(|(_, _, r)| seen.insert(r.checkpoint(new_run_id).0))
+                    .map(|(_, _, r)| r.len() as u64)
                     .sum()
             },
             next_run_id: image_runs()
-                .map(|(_, _, _, run)| (run.id as u64) + 1)
+                .map(|(_, _, run)| (run.checkpoint(new_run_id).0 as u64) + 1)
                 .chain(std::iter::once(
                     RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1,
                 ))
@@ -545,7 +543,6 @@ fn write_runs(
                     dictionaries: Vec::new(),
                     id: space.id,
                     name: space.name.to_string(),
-                    depth: space.depth,
                 })
                 .collect(),
             metadata: metadata.map(<[u8]>::to_vec),
@@ -563,7 +560,7 @@ fn write_runs(
         let dictionaries: std::collections::BTreeMap<_, _> = space
             .active_dictionary
             .iter()
-            .chain(space.runs.iter().filter_map(|(_, _, r)| r.run.dictionary()))
+            .chain(space.runs.iter().filter_map(|(_, r)| r.dictionary()))
             .chain(
                 space
                     .waiting
@@ -606,88 +603,75 @@ fn write_runs(
     }
     sync_dir(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let mut physical_sums = HashMap::new();
-    for (keyspace, level, flush, published) in image_runs() {
-        let run = &published.run;
+    for (keyspace, row, run) in image_runs() {
+        let (id, checksum) = run.checkpoint(new_run_id);
         let len = run_file_len(run);
-        if let Some(&sum) = physical_sums.get(&published.id) {
-            written.manifest.runs.push(RunEntry {
-                dictionary: run.dictionary().map_or(0, |d| d.id),
-                id: published.id,
-                keyspace,
-                level,
-                flush,
-                seq_override: run.seq_override(),
-                len,
-                run_len: run.stored_len() as u64,
-                sum,
-                bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
-            });
-            continue;
-        }
-        let file = runs_dir.join(run_name(published.id));
-        let exists = match fs::metadata(&file) {
-            Ok(found) if found.len() == len => true,
-            // Memory holds the exact bytes, so a damaged file is replaced
-            // through a temporary file and a rename, like a missing one.
-            Ok(_) => false,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io_error(&file)(e).into()),
-        };
-        let sum = if exists {
-            written.bytes_reused += len;
-            written.runs_reused += 1;
-            *published.checkpoint_crc.get_or_init(|| {
+        let sum = if let Some(&sum) = physical_sums.get(id) {
+            sum
+        } else {
+            let file = runs_dir.join(run_name(*id));
+            let exists = match fs::metadata(&file) {
+                Ok(found) if found.len() == len => true,
+                // Memory holds the exact bytes, so a damaged file is replaced
+                // through a temporary file and a rename, like a missing one.
+                Ok(_) => false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io_error(&file)(e).into()),
+            };
+            let sum = if exists {
+                written.bytes_reused += len;
+                written.runs_reused += 1;
+                *checksum.get_or_init(|| {
+                    let mut sum = Hasher::new();
+                    run_parts(run, |bytes| {
+                        sum.update(bytes);
+                        Ok(())
+                    })
+                    .expect("hashing cannot fail");
+                    sum.finalize()
+                })
+            } else {
+                let tmp = runs_dir.join(format!("{}.tmp", run_name(*id)));
+                // An interrupted temporary file is never a reusable final file.
+                match fs::remove_file(&tmp) {
+                    Ok(()) => written.files_deleted += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&tmp)(e).into()),
+                }
+                let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
+                #[cfg(test)]
+                if crash(Crash::PartialRun) {
+                    output
+                        .write_all(&run.chunks().next().unwrap()[..1])
+                        .map_err(io_error(&tmp))?;
+                    return Err(Failure::Crashed(crashed(&tmp, None)));
+                }
                 let mut sum = Hasher::new();
                 run_parts(run, |bytes| {
+                    output.write_all(bytes)?;
                     sum.update(bytes);
                     Ok(())
                 })
-                .expect("hashing cannot fail");
-                sum.finalize()
-            })
-        } else {
-            let tmp = runs_dir.join(format!("{}.tmp", run_name(published.id)));
-            // An interrupted temporary file is never a reusable final file.
-            match fs::remove_file(&tmp) {
-                Ok(()) => written.files_deleted += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(&tmp)(e).into()),
-            }
-            let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
-            #[cfg(test)]
-            if crash(Crash::PartialRun) {
-                output
-                    .write_all(&run.chunks().next().unwrap()[..1])
-                    .map_err(io_error(&tmp))?;
-                return Err(Failure::Crashed(crashed(&tmp, None)));
-            }
-            let mut sum = Hasher::new();
-            run_parts(run, |bytes| {
-                output.write_all(bytes)?;
-                sum.update(bytes);
-                Ok(())
-            })
-            .map_err(io_error(&tmp))?;
-            output.flush().map_err(io_error(&tmp))?;
-            output.get_ref().sync_all().map_err(io_error(&tmp))?;
-            fs::rename(&tmp, &file).map_err(io_error(&file))?;
-            written.bytes += len;
-            written.runs_written += 1;
-            let sum = sum.finalize();
-            let _ = published.checkpoint_crc.set(sum);
-            crash_point!(Crash::AfterFirstRun, &file);
+                .map_err(io_error(&tmp))?;
+                output.flush().map_err(io_error(&tmp))?;
+                output.get_ref().sync_all().map_err(io_error(&tmp))?;
+                fs::rename(&tmp, &file).map_err(io_error(&file))?;
+                written.bytes += len;
+                written.runs_written += 1;
+                let sum = sum.finalize();
+                crash_point!(Crash::AfterFirstRun, &file);
+                sum
+            };
+            let _ = checksum.set(sum);
+            physical_sums.insert(*id, sum);
+            written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
             sum
         };
-        let _ = run.checkpoint(|| published.id).1.set(sum);
-        physical_sums.insert(published.id, sum);
-        written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
         written.manifest.runs.push(RunEntry {
             dictionary: run.dictionary().map_or(0, |d| d.id),
-            id: published.id,
+            id: *id,
             keyspace,
-            level,
-            flush,
-            seq_override: run.seq_override(),
+            row,
             len,
             run_len: run.stored_len() as u64,
             sum,

@@ -12,7 +12,7 @@ fn run(value: &[u8], records: u32) -> Run<Vec<u8>> {
 }
 
 #[test]
-fn memo_keys_distinguish_backings_blocks_and_effective_sequences() {
+fn memo_keys_distinguish_backings_blocks_and_clones() {
     let first = run(&[1; 1024], 256);
     let second = run(&[2; 1024], 256);
     let mut workspace = LookupWorkspace::default();
@@ -20,15 +20,14 @@ fn memo_keys_distinguish_backings_blocks_and_effective_sequences() {
     let (_, found) = workspace.get(first.view(), &key, 0, None).unwrap().unwrap();
     assert_eq!(workspace.value(found), Value::Bytes(&[1; 1024]));
     let loaded = workspace.blocks_loaded;
-    let mut copy = first.clone();
-    copy.set_seq_override(42);
+    let copy = first.clone();
     assert_eq!(
         workspace
             .get(copy.view(), &key, 0, None)
             .unwrap()
             .unwrap()
             .0,
-        42
+        0
     );
     assert_eq!(workspace.blocks_loaded, loaded);
     workspace

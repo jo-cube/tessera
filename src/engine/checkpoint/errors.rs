@@ -96,9 +96,9 @@ pub(crate) enum Damage {
     },
     /// A run is not a valid run.
     Run(CorruptRun),
-    /// Run IDs, levels, flush groups, level ordering or copies of one update disagree.
+    /// Inconsistent file IDs, row order or catalog contents.
     Order,
-    /// The manifest's keyspace table is malformed: a bad name, depth or
+    /// The manifest's keyspace table is malformed: a bad name, marker or
     /// length, IDs out of order, or more than the live keyspace limit.
     Keyspaces,
     /// Two keyspaces of the manifest share a name or an ID.
@@ -161,9 +161,7 @@ impl fmt::Display for Damage {
                 "the manifest is of generation {found}, CURRENT names {expected}"
             ),
             Self::Run(error) => write!(f, "invalid run: {error}"),
-            Self::Order => f.write_str(
-                "run IDs, levels, flush groups, level order or copies of one update disagree",
-            ),
+            Self::Order => f.write_str("inconsistent file IDs, row order or catalog contents"),
             Self::Keyspaces => f.write_str("malformed keyspace table"),
             Self::DuplicateKeyspace => f.write_str("two keyspaces share a name or an ID"),
             Self::KeyspaceId { id, next } => write!(

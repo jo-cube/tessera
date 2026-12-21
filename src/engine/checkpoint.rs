@@ -83,10 +83,9 @@ use crc32fast::Hasher;
 use crate::run::{CorruptRun, Run};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
-use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Published, SharedRun};
+use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, catalog};
 
 mod errors;
 mod manifest;
@@ -383,7 +382,7 @@ mod tests {
         fs::write(dir.join(LOCK), []).unwrap();
         for assembly_error in [false, true] {
             if assembly_error {
-                manifest.runs[0].seq_override = Some(manifest.last_seq + 1);
+                manifest.runs[0].bounds = Some((vec![255], vec![255]));
             }
             fs::write(&path, manifest.encode().unwrap()).unwrap();
             let before = files(&dir);

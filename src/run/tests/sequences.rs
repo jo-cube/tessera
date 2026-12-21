@@ -1,4 +1,4 @@
-//! In-memory publication sequences must survive every read and rewrite path.
+//! Sequence numbers across run reads, merges and recovery.
 use crate::block::Value;
 use crate::run::{
     Codec, LogicalWorkspace, MergeCursor, MergeWorkspace, ReadError, ReadWorkspace, Run,
@@ -14,19 +14,18 @@ fn build(codec: Codec, records: &[(&[u8], u64, Value<'_>)]) -> Run<Vec<u8>> {
 }
 
 #[test]
-fn effective_sequences_reach_point_batch_and_seek_readers_without_changing_bytes() {
+fn sequences_reach_point_batch_and_seek_readers() {
     for codec in [Codec::None, Codec::Zstd] {
-        let mut run = build(
+        let run = build(
             codec,
             &[
-                (b"a", 0, Value::Bytes(b"one")),
-                (b"b", 0, Value::Tombstone),
-                (b"c", 0, Value::Bytes(b"three")),
+                (b"a", u64::MAX, Value::Bytes(b"one")),
+                (b"b", u64::MAX, Value::Tombstone),
+                (b"c", u64::MAX, Value::Bytes(b"three")),
             ],
         );
         let bytes = run.as_bytes().to_vec();
         let seq = u64::MAX;
-        run.set_seq_override(seq);
         assert_eq!(run.as_bytes(), bytes);
         assert_eq!(run.max_seq(), seq);
         assert_eq!(run.damaged_at(0).max_seq(), seq);
@@ -63,14 +62,14 @@ fn effective_sequences_reach_point_batch_and_seek_readers_without_changing_bytes
                 .unwrap()
                 .unwrap()
                 .seq,
-            0
+            seq
         );
-        assert_eq!(Run::recover(bytes).unwrap().1, 0);
+        assert_eq!(Run::recover(bytes).unwrap().1, seq);
     }
 }
 
 #[test]
-fn effective_sequences_order_merges_and_pruning() {
+fn sequences_order_merges_and_pruning() {
     for codec in [Codec::None, Codec::Zstd] {
         let older = build(
             codec,
@@ -79,11 +78,10 @@ fn effective_sequences_order_merges_and_pruning() {
                 (b"b", 5, Value::Bytes(b"live")),
             ],
         );
-        let mut ingested = build(
+        let ingested = build(
             codec,
-            &[(b"a", 0, Value::Bytes(b"new")), (b"b", 0, Value::Tombstone)],
+            &[(b"a", 9, Value::Bytes(b"new")), (b"b", 9, Value::Tombstone)],
         );
-        ingested.set_seq_override(9);
         let mut logical = LogicalWorkspace::new();
         let found = latest_in([&older, &ingested], b"a", &mut logical)
             .unwrap()
@@ -114,15 +112,14 @@ fn effective_sequences_order_merges_and_pruning() {
 }
 
 #[test]
-fn effective_sequences_detect_conflicting_copies() {
-    let mut first = build(Codec::None, &[(b"key", 0, Value::Bytes(b"one"))]);
-    first.set_seq_override(17);
+fn sequences_detect_conflicting_copies() {
+    let first = build(Codec::None, &[(b"key", 17, Value::Bytes(b"one"))]);
     let other = build(Codec::Zstd, &[(b"key", 17, Value::Bytes(b"two"))]);
     let views = [first.view(), other.view()];
     let mut logical = LogicalWorkspace::new();
     let Err(ReadError::ConflictingCopies(error)) = RunSet::new(&views).get(b"key", &mut logical)
     else {
-        panic!("expected effective-sequence conflict")
+        panic!("expected sequence conflict")
     };
     assert_eq!(error.seq, 17);
     let mut scan = RunSet::new(&views).cursor(&mut logical);
@@ -131,7 +128,7 @@ fn effective_sequences_detect_conflicting_copies() {
     );
 }
 #[test]
-fn min_seq_follows_the_builder_overrides_and_recovery() {
+fn min_seq_survives_recovery() {
     let run = build(
         Codec::Zstd,
         &[
@@ -143,7 +140,7 @@ fn min_seq_follows_the_builder_overrides_and_recovery() {
     assert_eq!((run.min_seq(), run.max_seq()), (3, 9));
     let (recovered, max) = Run::recover(run.as_bytes().to_vec()).unwrap();
     assert_eq!((recovered.min_seq(), recovered.max_seq(), max), (3, 9, 9));
-    let mut ingested = build(
+    let ingested = build(
         Codec::Zstd,
         &[
             (b"b", 0, Value::Bytes(b"new")),
@@ -151,6 +148,4 @@ fn min_seq_follows_the_builder_overrides_and_recovery() {
         ],
     );
     assert_eq!((ingested.min_seq(), ingested.max_seq()), (0, 0));
-    ingested.set_seq_override(12);
-    assert_eq!((ingested.min_seq(), ingested.max_seq()), (12, 12));
 }

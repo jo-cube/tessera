@@ -71,7 +71,7 @@ use worker::BackgroundStatus;
 pub use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN};
 pub(crate) use crate::chunk::BuildCounters;
 pub(crate) use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
-use crate::run::{LiveRecord, LiveValue, ReadError};
+use crate::run::{LiveRecord, LiveValue, ReadError, Run};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -85,23 +85,13 @@ use crate::block::{Record, Value, Version};
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{FrozenMemtable, Key, Memtable, TableView};
 use crate::run::{
-    BlockCache, Codec, Encoding, LogicalWorkspace, MAX_BLOCK_SIZE, Run, TARGET_BLOCK_COMPRESSED,
+    BlockCache, Codec, Encoding, LogicalWorkspace, MAX_BLOCK_SIZE, TARGET_BLOCK_COMPRESSED,
 };
 
 #[cfg(test)]
 pub(crate) use keyspaces::segments_slice;
 use keyspaces::{KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
 pub use keyspaces::{KeyspaceOptions, PartitionKey, PrefixFilter};
-
-type SharedRun = Arc<Published>;
-
-/// A published run.
-#[derive(Debug)]
-struct Published {
-    id: u128,
-    checkpoint_crc: std::sync::OnceLock<u32>,
-    run: Run<Vec<u8>>,
-}
 
 // Internal scheduling defaults. None is an admission/refusal limit.
 const TARGET_RUN_LEN: usize = crate::memtable::TARGET_RUN_LEN; // 64 MiB logical input per run.
