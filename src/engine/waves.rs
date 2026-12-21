@@ -35,7 +35,10 @@ struct Budget {
 impl Budget {
     fn new(core: &Core, limit: usize) -> Self {
         let piece = (limit / 48).min(64 << 20);
-        let cache = (limit / 64).min(40 << 20);
+        // Each page slot also buys one more short rotation before a
+        // gather. Give the cache room for repeated updates to meet while
+        // still reserving it in full beside every concurrent output.
+        let cache = (limit / 32).min(40 << 20);
         let usable = limit - core.chunks.accounting().2;
         // The weighted cuts aim for less than twice the mean. Include
         // an open output chunk and scratch before starting any sibling.

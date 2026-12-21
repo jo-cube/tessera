@@ -1319,6 +1319,9 @@ fn a_full_store_refuses_atomically_and_a_dropped_space_releases_only_unpinned_da
 fn deletes_reopen_a_full_store_while_readers_and_writers_share_it() {
     let limit = 32 << 20;
     let e = limited_engine(limit);
+    let budget = e.core.waves.as_ref().unwrap().budget.unwrap();
+    assert_eq!(budget.cache / (32 << 10), 32);
+    assert!(budget.slot >= 2 * budget.piece + budget.cache + crate::chunk::CHUNK_BYTES);
     let k = e.keyspace("rows").unwrap();
     let value = vec![19; 32 << 10];
     let mut count = 0u32;
