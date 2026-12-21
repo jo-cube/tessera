@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::block::{
     Block, BlockBuilder, BlockPosition, BlockView, BuildError, CorruptBlock, Corruption,
-    MAX_KEY_LEN, MAX_VALUE_LEN, PlaneBuffer, RESTART_INTERVAL, Record, Value, Version,
+    MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, Record, Value, ValueBuffer, Version,
 };
 
 type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
@@ -68,7 +68,7 @@ fn empty_block_is_valid_and_has_no_records() {
     let block = Block::new(bytes).unwrap();
     assert!(block.is_empty());
     assert_eq!(block.len(), 0);
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     assert_eq!(block.get(b"", &mut scratch), None);
     assert_eq!(block.get(b"anything", &mut scratch), None);
     assert_eq!(block.cursor().next_record(), None);
@@ -146,7 +146,7 @@ fn block_works_over_any_byte_storage() {
         value: Value::Bytes(b"v"),
     });
 
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     assert_eq!(
         Block::new(&bytes[..]).unwrap().get(b"k", &mut scratch),
         expected
@@ -181,7 +181,7 @@ fn walk(view: BlockView<'_>) -> Result<Vec<Owned>, CorruptBlock> {
 /// Any bytes `Block::new` accepts must then be fully readable, and a view must
 /// be panic free and terminate whether or not the bytes are valid.
 fn assert_reads_are_safe(bytes: &[u8], probes: &[&[u8]]) {
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     if let Ok(block) = Block::new(bytes) {
         assert_eq!(collect(&block).len(), block.len());
         for probe in probes {
@@ -399,7 +399,7 @@ fn assert_reads_like(bytes: &[u8], records: &[Owned], position: &mut BlockPositi
     let mut probes: Vec<Vec<u8>> = newest.keys().cloned().collect();
     let keys = probes.clone();
     probes.extend((0..100).map(|_| crate::test_support::near(rng, &keys)));
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     for probe in &probes {
         let expected = newest
             .get(probe)
@@ -477,7 +477,7 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             builder.add(&key, 0, Value::Bytes(&value)).unwrap();
             records.push((key, 0, Some(value)));
         }
-        builder.seal_packed();
+        builder.seal_packed(false);
         let bytes = builder.sealed();
         assert_ne!(bytes[0] & super::SERIES, 0);
         assert_eq!(bytes[0] & super::SERIES_VALUES != 0, rising);
@@ -497,6 +497,49 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             assert!(Block::new(&changed).is_err(), "byte {at}");
             assert_reads_are_safe(&changed, &probes);
         }
+        builder.clear_sealed();
+    }
+}
+
+#[test]
+fn shared_value_suffixes_reconstruct_only_the_requested_rows() {
+    let mut builder = BlockBuilder::new();
+    let mut pos = BlockPosition::new();
+    let mut rng = Rng(0x7461696c);
+    for (width, front) in [(65, 1), (512, 256), (4096, 1024), (512, 257), (4097, 100)] {
+        let mut records = Vec::new();
+        for i in 0..48u32 {
+            let mut value = vec![9u8; width];
+            value[0] = i as u8;
+            if width == 512 {
+                value[511] = 42;
+            }
+            if i == 47 {
+                value[front - 1] = 11;
+            }
+            let mut key = vec![1; if width == 512 { 1024 } else { 4 }];
+            key.extend_from_slice(&i.to_be_bytes());
+            builder
+                .add(&key, u64::from(i), Value::Bytes(&value))
+                .unwrap();
+            records.push((key, u64::from(i), Some(value)));
+        }
+        let original = builder.encoded_len();
+        builder.seal_packed(width == 512);
+        let bytes = builder.sealed();
+        let shared = front <= width / 2 && width <= super::MAX_SHARED_WIDTH;
+        assert_eq!(bytes[0] & super::SHARED_SUFFIX != 0, shared);
+        if shared {
+            assert_eq!(original - bytes.len(), 47 * (width - front));
+            let mut walk = super::RecordWalk::default();
+            walk.validate_block(bytes).unwrap();
+            assert_eq!(walk.payload_bytes, 48 * (records[0].0.len() + width));
+            assert!(Block::new(&bytes[..bytes.len() - 1]).is_err());
+            let mut damaged = bytes.to_vec();
+            damaged[0] |= super::BYTE_PLANES;
+            assert!(Block::new(&damaged).is_err());
+        }
+        assert_reads_like(bytes, &records, &mut pos, &mut rng);
         builder.clear_sealed();
     }
 }

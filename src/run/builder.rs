@@ -592,7 +592,7 @@ impl<'d> RunBuilder<'d> {
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
         let projected = self.block.encoded_len();
-        self.block.seal_packed();
+        self.block.seal_packed(self.compressor.dictionary.is_some());
         let layout = self.compressor.encode(
             self.block.sealed(),
             self.block.sealed_keys_len(),
@@ -734,7 +734,7 @@ impl<'d> RunBuilder<'d> {
         self.pending_key_bytes = 0;
         let projected = self.block.encoded_len();
         if self.compressor.codec() == Codec::Zstd {
-            self.block.seal_packed();
+            self.block.seal_packed(self.compressor.dictionary.is_some());
         } else {
             self.block.seal();
         }

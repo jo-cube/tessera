@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use crate::block::{
-    BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, PlaneBuffer,
-    RESTART_INTERVAL, Record, RecordWalk, Value, Version, common_prefix_len,
+    BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
+    Record, RecordWalk, Value, ValueBuffer, Version, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -1117,8 +1117,7 @@ pub struct ReadWorkspace {
     scratch: Vec<u8>,
     decompressor: Decompressor,
     position: BlockPosition,
-    #[cfg(test)]
-    gathered: PlaneBuffer,
+    gathered: ValueBuffer,
     prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     end: Vec<u8>,
@@ -1137,6 +1136,7 @@ impl ReadWorkspace {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.scratch.capacity()
             + self.position.retained_bytes()
+            + self.gathered.capacity()
             + self.prefix.capacity()
             + self.end.capacity()
     }
@@ -1368,7 +1368,7 @@ pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
     pub(super) candidates: super::logical::LookupQueue,
     buffers: [DecodeSlot; 2],
-    gathered: [PlaneBuffer; 2],
+    gathered: [ValueBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
     memo: [Option<Memo>; 2],
@@ -1459,8 +1459,8 @@ enum Located<'a> {
     Stored(&'a [u8]),
     /// At these offsets in the buffer.
     Decoded(usize, usize),
-    /// Gathered into the slot's inline plane buffer.
-    Gathered(u8),
+    /// Assembled in the slot's value buffer.
+    Gathered(u16),
 }
 
 impl LookupWorkspace {
@@ -1470,7 +1470,12 @@ impl LookupWorkspace {
 
     /// Returns owned decoding capacity; shared block bytes are excluded.
     pub(crate) fn capacity(&self) -> usize {
-        self.buffers.iter().map(DecodeSlot::capacity).sum()
+        self.buffers.iter().map(DecodeSlot::capacity).sum::<usize>()
+            + self
+                .gathered
+                .iter()
+                .map(ValueBuffer::capacity)
+                .sum::<usize>()
     }
 
     /// Returns the bytes held by the decompression context, outside the Rust
@@ -2323,6 +2328,7 @@ impl<'a> RunView<'a> {
         workspace: &mut ReadWorkspace,
         mut found: impl FnMut(usize, Option<Version<'_>>),
     ) -> Result<(), CorruptRun> {
+        let mut gathered = std::mem::take(&mut workspace.gathered);
         let mut next = 0;
         while next < indices.len() {
             let key = keys[indices[next]].as_ref();
@@ -2353,7 +2359,6 @@ impl<'a> RunView<'a> {
                 && workspace.absent_streak >= ABSENT_STREAK
                 && !self.filtered
                 && frame.layout.is_split();
-            let mut gathered = PlaneBuffer::default();
             let mut absent = true;
             if !keys_only {
                 let view = workspace.open(&frame, raw_values.is_some())?;
@@ -2442,6 +2447,7 @@ impl<'a> RunView<'a> {
                 }
             }
         }
+        workspace.gathered = gathered;
         Ok(())
     }
 
@@ -2453,7 +2459,7 @@ impl<'a> RunView<'a> {
         self,
         target: &[u8],
         scratch: &mut DecodeSlot,
-        gathered: &mut PlaneBuffer,
+        gathered: &mut ValueBuffer,
         memo: &mut Option<Memo>,
         expects_absent: bool,
         cache: Option<&BlockCache>,
@@ -2535,7 +2541,7 @@ impl<'a> RunView<'a> {
                     LocatedValue::Bytes(bytes) => Located::Stored(bytes),
                     LocatedValue::Gather(index) => {
                         let len = view.gather_value(index, gathered);
-                        Located::Gathered(len as u8)
+                        Located::Gathered(len as u16)
                     }
                 };
                 (seq, located)
@@ -2605,7 +2611,7 @@ impl<'a> RunView<'a> {
                 }
                 LocatedValue::Gather(index) => {
                     let len = view.gather_value(index, gathered);
-                    Located::Gathered(len as u8)
+                    Located::Gathered(len as u16)
                 }
             };
             return Ok(Some((seq, located)));
@@ -2625,7 +2631,7 @@ impl<'a> RunView<'a> {
         *memo = retained.then_some(whole);
         let located = located.unwrap_or_else(|index| {
             let view = layout.view(&scratch.bytes()[..frame.decoded_len]);
-            Located::Gathered(view.gather_value(index, gathered) as u8)
+            Located::Gathered(view.gather_value(index, gathered) as u16)
         });
         Ok(Some((seq, located)))
     }

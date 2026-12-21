@@ -3,8 +3,8 @@ mod series;
 
 use super::{
     BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
-    MAX_VALUE_LEN, RESTART_INTERVAL, SERIES, SERIES_VALUES, U8_META, Value, ZERO_SEQ, cmp_internal,
-    common_prefix_len, plane_width, varint,
+    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, SERIES, SERIES_VALUES, SHARED_SUFFIX,
+    U8_META, Value, ZERO_SEQ, cmp_internal, common_prefix_len, plane_width, varint,
 };
 use std::cmp::Ordering;
 use std::fmt;
@@ -32,7 +32,7 @@ impl<B: AsRef<[u8]>> Block<B> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn get<'b>(&'b self, key: &[u8], scratch: &'b mut PlaneBuffer) -> Option<Version<'b>> {
+    pub fn get<'b>(&'b self, key: &[u8], scratch: &'b mut ValueBuffer) -> Option<Version<'b>> {
         self.view().get(key, scratch).expect("validated block")
     }
     pub fn view(&self) -> BlockView<'_> {
@@ -81,20 +81,34 @@ impl Cursor<'_> {
     }
 }
 
-/// Inline buffer for gathering one fixed-width value from a byte-planed block.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PlaneBuffer([u8; MAX_PLANE_WIDTH]);
+/// Inline storage for byte planes and reusable space for a wider value.
+#[derive(Clone, Debug)]
+pub(crate) struct ValueBuffer {
+    small: [u8; MAX_PLANE_WIDTH],
+    wide: Vec<u8>,
+}
 
-impl Default for PlaneBuffer {
+impl Default for ValueBuffer {
     fn default() -> Self {
-        Self([0; MAX_PLANE_WIDTH])
+        Self {
+            small: [0; MAX_PLANE_WIDTH],
+            wide: Vec::new(),
+        }
     }
 }
 
-impl PlaneBuffer {
+impl ValueBuffer {
     #[inline]
     pub(crate) fn as_slice(&self, len: usize) -> &[u8] {
-        &self.0[..len]
+        if len > MAX_PLANE_WIDTH {
+            &self.wide[..len]
+        } else {
+            &self.small[..len]
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.wide.capacity()
     }
 }
 
@@ -121,12 +135,12 @@ pub struct BlockPosition {
     state: State,
     key: Vec<u8>,
     value: Range<usize>,
-    value_buf: PlaneBuffer,
-    gathered_len: u8,
+    value_buf: ValueBuffer,
+    gathered_len: u16,
 }
 impl BlockPosition {
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.key.capacity()
+        self.key.capacity() + self.value_buf.capacity()
     }
 
     pub fn new() -> Self {
@@ -215,7 +229,7 @@ impl BlockPosition {
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
         let tombstone = record.tag == 0;
-        self.value = if tombstone || block.is_byte_planed() {
+        self.value = if tombstone || block.needs_gather() {
             0..0
         } else {
             self.state.value..next.value
@@ -227,11 +241,11 @@ impl BlockPosition {
             tombstone,
         }))
     }
-    /// Gathers the value of the record last passed if `block` stores byte
-    /// planes. Other values are read in place.
+    /// Reconstructs the current value when it cannot be borrowed.
     pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) {
-        if block.flags & (BYTE_PLANES | SERIES_VALUES) != 0 && self.state.index > 0 {
-            self.gathered_len = block.gather_value(self.state.index - 1, &mut self.value_buf) as u8;
+        if block.needs_gather() && self.state.index > 0 {
+            self.gathered_len =
+                block.gather_value(self.state.index - 1, &mut self.value_buf) as u16;
         }
     }
     pub fn next_record<'p>(
@@ -340,14 +354,14 @@ impl<'a> BlockView<'a> {
         if flags & SERIES != 0 {
             return Self::open_series(bytes);
         }
-        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META | BYTE_PLANES) != 0 {
+        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META | BYTE_PLANES | SHARED_SUFFIX) != 0 {
             return Err(corrupt(0, Corruption::InvalidRestarts));
         }
         let count = number(header, 1)?;
         let meta_len = number(header, 5)?;
         let suffix_len = number(header, 9)?;
         let mut rest = &bytes[HEADER_LEN..];
-        let common_tag = if flags & FIXED_VALUE != 0 {
+        let mut common_tag = if flags & FIXED_VALUE != 0 {
             Some(varint::read(&mut rest).map_err(|kind| corrupt(HEADER_LEN, kind))?)
         } else {
             None
@@ -370,6 +384,23 @@ impl<'a> BlockView<'a> {
         let metadata = take(&mut rest, meta_len)?;
         let suffixes = take(&mut rest, suffix_len)?;
         let values_start = bytes.len() - rest.len();
+        if flags & SHARED_SUFFIX != 0 {
+            let invalid = || corrupt(values_start, Corruption::InvalidRestarts);
+            let width = common_tag.ok_or_else(invalid)?.saturating_sub(1) as usize;
+            if flags & BYTE_PLANES != 0
+                || count < 4
+                || !(MAX_PLANE_WIDTH + 1..=MAX_SHARED_WIDTH).contains(&width)
+            {
+                return Err(invalid());
+            }
+            let extra = rest.len().checked_sub(width).ok_or_else(invalid)?;
+            let front = extra / (count - 1);
+            if front == 0 || front > width / 2 || !extra.is_multiple_of(count - 1) {
+                return Err(invalid());
+            }
+            // Restarts and metadata address the physical fronts only.
+            common_tag = Some(front as u64 + 1);
+        }
         if flags & BYTE_PLANES != 0 {
             let Some(width) = plane_width(common_tag, count) else {
                 return Err(corrupt(0, Corruption::InvalidRestarts));
@@ -478,20 +509,35 @@ impl<'a> BlockView<'a> {
         )
     }
     #[inline]
-    fn is_byte_planed(self) -> bool {
-        self.flags & BYTE_PLANES != 0
+    fn needs_gather(self) -> bool {
+        self.flags & (BYTE_PLANES | SERIES_VALUES | SHARED_SUFFIX) != 0
+    }
+    fn shared_len(self) -> usize {
+        if self.flags & SHARED_SUFFIX == 0 {
+            return 0;
+        }
+        self.values.len() - (self.common_tag.expect("fixed width") as usize - 1) * self.count
     }
     /// Reconstructs record `index`'s fixed-width value in `out`,
     /// returning its byte width.
-    pub(crate) fn gather_value(self, index: usize, out: &mut PlaneBuffer) -> usize {
+    pub(crate) fn gather_value(self, index: usize, out: &mut ValueBuffer) -> usize {
         if self.flags & SERIES_VALUES != 0 {
             return self.gather_series(index, out);
         }
-        debug_assert!(self.is_byte_planed());
-        let width = self.common_tag.expect("plane block has common tag") as usize - 1;
+        let width = self.common_tag.expect("fixed width") as usize - 1;
+        if self.flags & SHARED_SUFFIX != 0 {
+            out.wide.clear();
+            let tail = &self.values[self.count * width..];
+            out.wide.reserve_exact(width + tail.len());
+            out.wide
+                .extend_from_slice(&self.values[index * width..(index + 1) * width]);
+            out.wide.extend_from_slice(tail);
+            return out.wide.len();
+        }
+        debug_assert!(self.flags & BYTE_PLANES != 0);
         let count = self.count;
         assert!(index < count);
-        for (byte, plane) in out.0[..width]
+        for (byte, plane) in out.small[..width]
             .iter_mut()
             .zip(self.values.chunks_exact(count))
         {
@@ -605,7 +651,7 @@ impl<'a> BlockView<'a> {
                 Ordering::Equal => {
                     let value = if r.tag == 0 {
                         LocatedValue::Tombstone
-                    } else if self.is_byte_planed() {
+                    } else if self.needs_gather() {
                         LocatedValue::Gather(index)
                     } else {
                         LocatedValue::Bytes(&self.values[value_start..state.value])
@@ -616,12 +662,12 @@ impl<'a> BlockView<'a> {
         }
         Ok(None)
     }
-    /// Returns the newest matching version without allocating or rebuilding
-    /// keys, gathering a byte-planed value into `scratch`.
+    /// Returns the newest matching version without rebuilding keys.
+    /// Values that cannot be borrowed are assembled in `scratch`.
     pub(crate) fn get<'b>(
         self,
         target: &[u8],
-        scratch: &'b mut PlaneBuffer,
+        scratch: &'b mut ValueBuffer,
     ) -> Result<Option<Version<'b>>, CorruptBlock>
     where
         'a: 'b,
@@ -766,7 +812,7 @@ impl RecordWalk {
             self.key.extend_from_slice(record.suffix);
             visit(&self.key);
             let value_bytes = record.tag.saturating_sub(1) as usize;
-            let payload = self.key.len() + value_bytes;
+            let payload = self.key.len() + value_bytes + block.shared_len();
             self.payload_bytes = self.payload_bytes.saturating_add(payload);
             self.seq = record.seq;
             self.min_seq = if self.record_count == 0 {
@@ -780,7 +826,7 @@ impl RecordWalk {
 
         if state.meta != block.metadata.len()
             || state.suffix != block.suffixes.len()
-            || state.value != block.values.len()
+            || state.value + block.shared_len() != block.values.len()
         {
             return Err(corrupt(state.meta, Corruption::InvalidRestarts));
         }

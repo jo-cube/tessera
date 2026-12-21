@@ -30,6 +30,11 @@ fn value(i: u32) -> Vec<u8> {
     [text.as_bytes(), &planed(i)].concat()
 }
 
+fn common_ending(i: u32) -> Vec<u8> {
+    let ending = "dictionary vocabulary and reusable metadata ".repeat(12);
+    [noise(i).as_slice(), ending.as_bytes()].concat()
+}
+
 /// Values of one short length, which a block stores as byte planes.
 fn planed(i: u32) -> Vec<u8> {
     [noise(i), noise(!i)].concat()
@@ -59,7 +64,7 @@ fn assert_split(run: &Run<Vec<u8>>) {
 #[test]
 fn the_first_part_of_a_split_block_holds_its_lengths_and_keys_alone() {
     let dictionary = dictionary();
-    for value in [value as fn(u32) -> Vec<u8>, planed] {
+    for value in [value as fn(u32) -> Vec<u8>, planed, common_ending] {
         let run = build(&dictionary, 0..3000, 0, value);
         assert_split(&run);
         for block in 0..run.block_count() - 1 {
@@ -234,6 +239,7 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
     for (value, literal) in [
         (value as fn(u32) -> Vec<u8>, false),
         (compressed_planes, false),
+        (common_ending, false),
         (planed, true),
     ] {
         let loads = u64::from(!literal);

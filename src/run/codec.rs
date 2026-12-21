@@ -155,13 +155,19 @@ impl<'d> Compressor<'d> {
             return Layout::default();
         };
         out.reserve(zstd_safe::compress_bound(block.len()));
-        // A series directory can be much smaller than the planes.
-        // A separate raw last block lets readers borrow those planes.
-        let planes = keys_len < block.len()
-            && block[0] == crate::block::SERIES | crate::block::BYTE_PLANES
-            && block.len() <= BLOCK_SIZE_MAX;
-        let split = if planes || (self.dictionary.is_some() && splits(block.len(), keys_len)) {
-            compress_split(ctx, block, keys_len, self.keys_limit, out)
+        let split = if keys_len < block.len() && block.len() <= BLOCK_SIZE_MAX {
+            // Series planes may become a raw final block, readable in
+            // place. Wide shared values keep the key-only miss path even
+            // when the compacted values fall below the usual split size.
+            let planes = block[0] == crate::block::SERIES | crate::block::BYTE_PLANES;
+            let shared = block[0] & crate::block::SHARED_SUFFIX != 0;
+            if self.dictionary.is_some() && shared {
+                compress_split(ctx, block, keys_len, KeysPart::MAX_LEN, out)
+            } else if planes || (self.dictionary.is_some() && splits(block.len(), keys_len)) {
+                compress_split(ctx, block, keys_len, self.keys_limit, out)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -283,13 +289,10 @@ const MIN_SPLIT_VALUES: usize = 8 << 10;
 /// saves less decoding.
 pub(super) const SPLIT_SHARE: usize = 4;
 
-/// Whether a block of `len` bytes, `keys_len` of them lengths and keys, may be
-/// encoded so that its keys decode alone. Streaming copies the block, which
-/// the length limit bounds.
+/// Whether an ordinary dictionary block has enough values to split off
+/// the keys. The caller bounds streaming input to one codec block.
 fn splits(len: usize, keys_len: usize) -> bool {
-    len <= BLOCK_SIZE_MAX
-        && keys_len.saturating_mul(2 * SPLIT_SHARE) <= len
-        && len - keys_len >= MIN_SPLIT_VALUES
+    keys_len.saturating_mul(2 * SPLIT_SHARE) <= len && len - keys_len >= MIN_SPLIT_VALUES
 }
 
 /// Compresses `block` into one frame with a Zstandard block boundary after

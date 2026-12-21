@@ -118,7 +118,7 @@ impl<'a> BlockView<'a> {
         ))
     }
 
-    pub(super) fn gather_series(self, index: usize, out: &mut PlaneBuffer) -> usize {
+    pub(super) fn gather_series(self, index: usize, out: &mut ValueBuffer) -> usize {
         let (mut lo, mut hi) = (0, self.bases());
         while lo + 1 < hi {
             let mid = (lo + hi) / 2;
@@ -130,9 +130,9 @@ impl<'a> BlockView<'a> {
         }
         let width = self.width();
         let v = &self.values[lo * width..(lo + 1) * width];
-        out.0[..width].copy_from_slice(v);
+        out.small[..width].copy_from_slice(v);
         let n = low_word(v).wrapping_add((index - self.ordinal(lo)) as u32);
-        out.0[width - 4..width].copy_from_slice(&n.to_be_bytes());
+        out.small[width - 4..width].copy_from_slice(&n.to_be_bytes());
         width
     }
 }

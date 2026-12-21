@@ -34,6 +34,11 @@
 //! plane dimensions, restart placement and key order.
 
 //!
+//! With a shared value suffix, the common tag still describes a whole
+//! value. The values section stores each distinct front followed by the
+//! common ending once. Removing one full width leaves one front for
+//! each remaining record, so no extra length is stored.
+//!
 //! A series block holds fixed-width, sequence-zero rows in consecutive
 //! ranges. Its header is a flag byte, row count, key width and range count
 //! (three u32s), then one byte of value width. Each range starts with a
@@ -55,7 +60,7 @@ pub use builder::{BlockBuilder, BuildError};
 pub use reader::Block;
 #[cfg(test)]
 pub(crate) use reader::opens as block_view_opens;
-pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, PlaneBuffer, RecordWalk};
+pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record, Version};
 
 /// Number of records between restart points written by [`BlockBuilder`].
@@ -78,6 +83,9 @@ pub const MAX_BLOCK_LEN: usize = 1 << 27;
 const HEADER_LEN: usize = 13;
 pub(crate) const SERIES: u8 = 16;
 const SERIES_VALUES: u8 = 32;
+pub(crate) const SHARED_SUFFIX: u8 = 64;
+/// Bound each reader's scratch for assembling one value.
+const MAX_SHARED_WIDTH: usize = 4096;
 const ZERO_SEQ: u8 = 1;
 
 /// The low word of a fixed-width, big-endian counter.

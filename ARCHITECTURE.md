@@ -40,13 +40,18 @@ sequence. Restart points bound reconstruction of prefix-compressed keys.
 For dense series of fixed-width records, the block stores each consecutive
 range's first key and ordinal. When values increase with the keys it stores
 one value per range too. A lookup reconstructs just the requested row.
+Wide fixed-width values can store a common ending once if it covers at
+least half the width. Without a dictionary only uniform padding qualifies,
+leaving repeated text available for training.
+The reader assembles one value at a time in reusable scratch. The ordinary
+prefix layout still sets the limit on how many records enter a block.
 The [run builder](src/run/builder.rs) measures the first compressed block,
 cuts it again if necessary and adjusts later block sizes from the observed
 ratio. The index uses shortened separators and periodic full keys.
 Checksummed frames can split off the keys so a merge can compare candidates
 before decoding the winning value. If the final Zstandard block holds
-literal values, reads borrow it directly after the checksum and length checks. See the [run format](src/run/mod.rs)
-for the byte layout.
+raw values, reads borrow them after the checksum and length checks.
+See the [run format](src/run/mod.rs) for the byte layout.
 
 Each builder captures its keyspace's dictionary and prefix rule. A new
 dictionary applies to future builds. Files and readers retain the decoding
@@ -372,8 +377,9 @@ See [wave admission](#wave-admission) for the worker reservations.
 ## Checkpoints
 
 The [manifest](src/engine/checkpoint/manifest.rs) uses version 5 with a
-required catalog. Packed files use run format 4. A different manifest
-version or a missing catalog fails recovery. A keyspace's catalog records
+required catalog. Packed files use [run format](src/run/mod.rs) 7.
+A different manifest or packed run version, or a missing catalog, fails
+recovery. A keyspace's catalog records
 file order and unfinished intervals. The physical files can therefore be
 reused when only the visible ranges change.
 

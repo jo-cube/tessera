@@ -1,9 +1,9 @@
 //! Split block construction with flags accumulated while records arrive.
 
 use super::{
-    BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN,
-    RESTART_INTERVAL, SERIES, SERIES_VALUES, U8_META, Value, ZERO_SEQ, common_prefix_len, low_word,
-    plane_width, varint,
+    BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
+    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, SERIES, SERIES_VALUES, SHARED_SUFFIX,
+    U8_META, Value, ZERO_SEQ, common_prefix_len, low_word, plane_width, varint,
 };
 use std::fmt;
 
@@ -260,10 +260,58 @@ impl BlockBuilder {
     }
     /// Use the ordinary prefix layout to project cuts, even if the final
     /// representation is smaller. This also bounds the open builder.
-    pub(crate) fn seal_packed(&mut self) {
-        if !self.try_series() {
-            self.seal();
+    pub(crate) fn seal_packed(&mut self, dictionary: bool) {
+        if self.try_series() {
+            return;
         }
+        let tail = self.shared_suffix(dictionary);
+        if tail > 0 {
+            let width = self.shape.values / self.shape.count;
+            let front = width - tail;
+            let values = &mut self.values[HEADROOM..];
+            for i in 1..self.shape.count {
+                values.copy_within(i * width..i * width + front, i * front);
+            }
+            values.copy_within(self.shape.values - tail.., self.shape.count * front);
+            self.values
+                .truncate(HEADROOM + self.shape.count * front + tail);
+        }
+        self.seal_with_suffix(tail > 0);
+    }
+
+    /// Shrink the common ending as new rows differ. Stop as soon as
+    /// less than half the row would be shared.
+    fn shared_suffix(&self, dictionary: bool) -> usize {
+        let Some(tag) = self.shape.common_tag else {
+            return 0;
+        };
+        let width = tag.saturating_sub(1) as usize;
+        if self.shape.count < 4 || !(MAX_PLANE_WIDTH + 1..=MAX_SHARED_WIDTH).contains(&width) {
+            return 0;
+        }
+        let mut rows = self.values[HEADROOM..].chunks_exact(width);
+        let first = rows.next().expect("multiple rows");
+        let mut front = 0;
+        for row in rows {
+            if first[front..] != row[front..] {
+                let half = width / 2;
+                if first[half..] != row[half..] {
+                    return 0;
+                }
+                front = first[..half]
+                    .iter()
+                    .zip(&row[..half])
+                    .rposition(|(a, b)| a != b)
+                    .expect("rows differ in their first half")
+                    + 1;
+            }
+        }
+        // Until a dictionary is available keep repeated text in the
+        // samples. A run of padding needs no dictionary to compress.
+        if front == 0 || (!dictionary && !first[front..].iter().all(|&b| b == first[front])) {
+            return 0;
+        }
+        width - front
     }
 
     fn try_series(&mut self) -> bool {
@@ -351,13 +399,16 @@ impl BlockBuilder {
 
     /// Seals the open block, keeping its last key.
     pub(crate) fn seal(&mut self) {
+        self.seal_with_suffix(false);
+    }
+    fn seal_with_suffix(&mut self, shared_suffix: bool) {
         let s = self.shape;
         let keys_len = s.len() - s.values;
         let in_place = s.values > 0 && s.plane_width().is_none() && keys_len <= HEADROOM;
         let out = &mut self.sealed;
         out.clear();
         out.reserve(if in_place { keys_len } else { s.len() });
-        out.push(s.flags());
+        out.push(s.flags() | if shared_suffix { SHARED_SUFFIX } else { 0 });
         for n in [s.count, s.meta_len(), s.suffixes] {
             out.extend_from_slice(&(n as u32).to_le_bytes());
         }

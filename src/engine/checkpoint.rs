@@ -19,7 +19,7 @@
 //! worker publishes once it starts; records of keyspaces dropped before the
 //! ceiling are left out.
 //!
-//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
+//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks, followed
 //! by the little-endian Bloom words of the key filter, then of the prefix filter, the
 //! prefix filter rule's tag (`u64`, 0 for none),
 //! the key filter's length in bytes (`u32`) and a CRC-32 of everything after the run;
