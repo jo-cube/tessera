@@ -464,7 +464,12 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
     let mut builder = BlockBuilder::new();
     let mut pos = BlockPosition::new();
     let mut rng = Rng(0x72616e6765);
-    for (width, rising) in [(4, true), (8, false), (64, true)] {
+    for (width, rising, change_prefix) in [
+        (4, true, false),
+        (8, false, false),
+        (64, true, false),
+        (8, false, true),
+    ] {
         let mut records = Vec::new();
         for key in (240..272u32)
             .chain(600..670)
@@ -473,7 +478,11 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             let mut value = vec![0; width];
             value[width - 4..]
                 .copy_from_slice(&key.wrapping_mul(if rising { 1 } else { 3 }).to_be_bytes());
-            let prefix = if key >= 600 { b"second" } else { b"prefix" };
+            let prefix = if change_prefix && key >= 600 {
+                b"second"
+            } else {
+                b"prefix"
+            };
             let key = [prefix.as_slice(), &key.to_be_bytes()].concat();
             builder.add(&key, 0, Value::Bytes(&value)).unwrap();
             records.push((key, 0, Some(value)));
@@ -492,6 +501,16 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             }
         }
         let probes = [records[0].0.as_slice(), b"prefix", &records[41].0];
+        // The first base can be read, but its successor cannot wrap.
+        let mut overflow = bytes.to_vec();
+        let end = super::HEADER_LEN + 1 + 2 + records[0].0.len();
+        overflow[end - 4..end].copy_from_slice(&u32::MAX.to_be_bytes());
+        let view = BlockView::open(&overflow).unwrap();
+        pos.reset();
+        assert!(pos.next_record(view).unwrap().is_some());
+        assert!(pos.next_record(view).is_err());
+        assert!(Block::new(&overflow).is_err());
+        assert_reads_are_safe(&overflow, &probes);
         for (at, byte) in [
             (1, 0),
             (5, 3),
