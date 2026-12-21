@@ -27,6 +27,7 @@ LOCKFILES = ('Cargo.lock', 'tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.l
              'tools/entropy/Cargo.lock')
 STABLE_SEMVER = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 SEMVER = STABLE_SEMVER + r'(?:-rc\.([1-9][0-9]*))?'
+CURATED = '<!-- curated -->'
 GROUPS = ('Features', 'Fixes', 'Performance', 'API', 'Other')
 # Commit types left out of the changelog unless scoped `api`.
 SKIPPED = {'test', 'ci', 'chore', 'docs'}
@@ -149,6 +150,10 @@ def entry(commit, subject):
 
 
 def changelog_entries(commits, version, date, unreleased=''):
+    if unreleased.startswith(CURATED):
+        body = unreleased[len(CURATED):].strip()
+        require(body, 'curated release notes are empty')
+        return f'## {version} - {date}\n\n{body}\n'
     grouped = {group: [] for group in GROUPS}
     for commit, subject in commits:
         group = group_of(subject)

@@ -194,6 +194,13 @@ class Changelog(unittest.TestCase):
             '### Other', '', '- run: split the builder (b1)', '- Initial commit (b2)', '- deps: bump zstd (b3)', '',
         ]))
 
+    def test_curated_notes_replace_the_generated_list(self):
+        notes = '<!-- curated -->\n\nSummary.\n\n### Compatibility\n\n- Changes.'
+        section = release.changelog_entries([('a1', 'feat: x')], '0.2.0', 'd', notes)
+        self.assertEqual(section, '## 0.2.0 - d\n\nSummary.\n\n### Compatibility\n\n- Changes.\n')
+        with self.assertRaisesRegex(ValueError, 'empty'):
+            release.changelog_entries([], '0.2.0', 'd', '<!-- curated -->')
+
     def test_nothing_to_release_fails(self):
         with self.assertRaisesRegex(ValueError, 'no changes'):
             release.changelog_entries([('a1', 'test: more'), ('a2', 'ci: faster')], '0.2.0', 'today')
