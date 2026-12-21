@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+<!-- curated -->
+
+Tessera 0.7.0 replaces leveled compaction with an engine that merges keys
+first and packs surviving values together. **Rebuild existing stores in a
+fresh directory before upgrading.**
+
+### Highlights
+
+- Overlapping writes can share value pages while workers merge keys.
+  Ordered loads can go straight to packed files. In paired runs with
+  three writers adding new receipts (9-byte keys and 1,000-byte JSON
+  values), the encoder processed about half as many bytes through the
+  final fold as with the previous engine.
+- Point reads can often resolve a key without decoding all the values in
+  its block. After one writer loaded new ordered 8-byte keys with 8-byte
+  counters, hits decoded a small fraction of the previous bytes. During
+  a burst of overwrites by one writer on 9-byte keys with 256-byte values,
+  a concurrent reader decoded less than half as many bytes per hit.
+- Checkpoints preserve pending merges and gathers. Recovery checks the
+  files, value references and completed ranges before resuming work.
+  A writer can restart the pool after a worker panic.
+
+### Compatibility
+
+- Remove assignments to `Options::level_ratio`. The engine schedules folds
+  automatically. There is no replacement setting. Rust 1.89 remains the
+  minimum supported version.
+- Checkpoints use manifest 6, packed run format 7 and table file version 2.
+  A 0.6.0 checkpoint returns `ErrorKind::Corruption` with the reason
+  `unsupported manifest version 4`. There is no converter. Follow the
+  [migration procedure](docs/releases.md#moving-to-a-new-format).
+- In the hidden `diagnostics` feature, `EngineStats` replaces
+  `level0_flushes`, `level0_runs` and `levels` with `max_waiting_rows`,
+  `waiting_files` and `max_stripes`. Use `pending_folds` for `cascades`,
+  `advance_folds` without a workspace for `compact_step`, and the
+  `rotation_counts` pair for `flush_ticket_counts`. `background_status()`
+  returns the status directly. See [catalog checks](docs/guide.md#checking-a-wave-catalog).
+
+### Known costs
+
+- Overwrites can leave more stored bytes until workers discard older
+  versions. With one writer repeatedly replacing 8-byte counters under
+  9-byte keys and a memory limit, files held several times more bytes
+  when writes stopped than after draining.
+- Some settled hits decoded slightly more bytes than before. With one
+  writer per load, this affected mostly new secondary index entries
+  (about 24 bytes per operation), frequently overwritten page views
+  (38 bytes) and a mix of new and updated reports (about 22 kB).
+  Sizes include keys and values.
+- The timing of a second dictionary training can change store size.
+  With one writer inserting shuffled new 9-byte keys and 1,000-byte
+  values under a memory limit, one run with a second dictionary used
+  about a fifth more space. The difference disappeared on repeat.
+
+[Full change list](https://github.com/jo-cube/tessera/compare/v0.6.0...v0.7.0)
+
 ## 0.6.0 - 2026-12-15
 
 Tessera 0.6.0 makes writing from several threads faster and adds a batch mode
