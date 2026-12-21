@@ -95,7 +95,7 @@ impl Counter {
             let oldest = log.entry(log.changes.version() - 1, KEPT - 1);
             oldest[0].store(number, Ordering::Relaxed);
             oldest[1].store(seq, Ordering::Relaxed);
-            log.changes.end();
+            log.changes.end_cycle(KEPT);
         }
     }
 
@@ -128,6 +128,22 @@ mod tests {
         let mut seqs = vec![0; logs.len()];
         counter.cut(logs.iter(), |i, seq| seqs[i] = seq);
         seqs
+    }
+
+    #[test]
+    fn the_latest_commit_stays_visible_across_version_rollover() {
+        let log = Log {
+            changes: SeqLock::at(u64::MAX - 1 - 2 * KEPT),
+            ..Log::default()
+        };
+        let counter = Counter::default();
+        for n in 1..=3 * KEPT {
+            counter.commit([(&log, n)].into_iter());
+            assert_eq!(log.latest(), n);
+            for age in 0..KEPT.min(n) {
+                assert_eq!(log.at(n - age), Some(n - age));
+            }
+        }
     }
 
     #[test]

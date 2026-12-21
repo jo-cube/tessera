@@ -9,6 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 pub(crate) struct SeqLock(AtomicU64);
 
 impl SeqLock {
+    #[cfg(test)]
+    pub(crate) fn at(version: u64) -> Self {
+        Self(AtomicU64::new(version))
+    }
+
     /// Begins a change. Changes must not overlap: the caller is the only
     /// writer of the data.
     #[inline]
@@ -22,8 +27,18 @@ impl SeqLock {
 
     #[inline]
     pub(crate) fn end(&self) {
+        self.end_cycle(1);
+    }
+
+    /// When the change number also selects a circular log entry, keep
+    /// the next slot in order even if the counter wraps mid-cycle.
+    #[inline]
+    pub(crate) fn end_cycle(&self, slots: u64) {
         let version = self.0.load(Ordering::Relaxed);
-        self.0.store(version.wrapping_add(1), Ordering::Release);
+        let next = version.wrapping_add(1);
+        let wrapped = 2 * ((1u64 << 63) % slots);
+        self.0
+            .store(if next == 0 { wrapped } else { next }, Ordering::Release);
     }
 
     /// The version as the writer left it, odd during a change.
@@ -73,7 +88,7 @@ impl SeqLock {
 
 #[test]
 fn readers_notice_a_change_across_version_rollover() {
-    let lock = SeqLock(AtomicU64::new(u64::MAX - 1));
+    let lock = SeqLock::at(u64::MAX - 1);
     let before = lock.stable();
     lock.begin();
     assert!(!lock.unchanged(before));
