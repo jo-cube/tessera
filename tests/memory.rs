@@ -294,7 +294,7 @@ impl Model {
                 // Sorted bulk writes must also admit a builder before
                 // they can publish any of their output.
                 let reserve = if input >= self.engine.core.bulk_ingest_min {
-                    crate::run::workspace_estimate([]) + input
+                    crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED) + input
                 } else {
                     input
                 };

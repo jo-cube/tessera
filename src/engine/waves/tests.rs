@@ -1433,7 +1433,7 @@ fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
         *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
             assert_eq!(
                 building.engine_stats().build_workspace_bytes,
-                crate::run::workspace_estimate([])
+                crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED)
             );
         }));
         e.write(&batch).unwrap();

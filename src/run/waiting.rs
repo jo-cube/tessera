@@ -226,9 +226,6 @@ impl Keys {
         (self.charge.bytes() + pages) as u64
     }
 
-    pub(crate) fn sources(&self) -> usize {
-        self.sources.len()
-    }
     pub(crate) fn range(&self) -> Option<(&[u8], &[u8])> {
         Some((self.head(self.index.first()?), &self.last))
     }
@@ -716,6 +713,7 @@ impl Values {
     pub(crate) fn reset(&mut self) {
         self.0.reset();
     }
+    #[cfg(test)]
     pub(crate) fn loads(&self) -> usize {
         self.0.loads
     }

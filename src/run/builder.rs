@@ -23,6 +23,19 @@ use crate::ledger::{Account, Charge, Ledger};
 use std::fmt;
 use std::sync::Arc;
 
+/// Reserve space for a streaming builder and its compression context.
+pub(crate) fn builder_workspace(block_size: usize) -> usize {
+    const CONTEXT_ALLOWANCE: usize = 2 << 20;
+    let raw_cap = raw_block_cap(block_size);
+    // Streaming single-block builder: open block, sealed/re-cut scratch and
+    // frame buffer sized from the configured raw cap, plus open-block
+    // metadata entries. A block holding one record longer than the raw cap
+    // is charged by its builder while it holds it.
+    (CONTEXT_ALLOWANCE + super::codec::CDICT_ALLOWANCE)
+        .saturating_add(raw_cap.saturating_mul(6))
+        .saturating_add(BlockBuilder::metadata_allowance(raw_cap))
+}
+
 /// Encodes sorted records with bounded single-block buffering. Rejected records
 /// leave the builder unchanged. A single oversized record is stored in its own
 /// block.

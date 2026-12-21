@@ -99,8 +99,6 @@
 mod builder;
 mod cache;
 mod codec;
-mod compact;
-
 mod dictionary;
 mod filter;
 mod frame;
@@ -108,14 +106,9 @@ mod group;
 mod index;
 mod logical;
 mod merge;
-
 mod reader;
 mod settled;
 mod storage;
-#[expect(
-    dead_code,
-    reason = "waiting runs are built independently of the directory"
-)]
 pub(crate) mod waiting;
 
 #[cfg(test)]
@@ -126,12 +119,10 @@ use std::fmt;
 use crate::block::Corruption;
 
 pub use builder::RunBuilder;
+pub(crate) use builder::builder_workspace;
 pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
 
-#[cfg(test)]
-pub use compact::workspace_estimate;
-pub(crate) use compact::workspace_estimate_for;
 pub(crate) use filter::hash as key_hash;
 #[cfg(feature = "diagnostics")]
 pub(crate) use filter::take_prefix_hashes_built;
@@ -206,6 +197,7 @@ pub(crate) const RETAINED_BUFFER_BYTES: usize = 1 << 20;
 /// The largest input per output run accepted when flushing or compacting. It
 /// keeps every run far enough inside the format's 32-bit index limits that
 /// building one cannot fail.
+#[cfg(test)]
 pub const MAX_TARGET_RUN_LEN: usize = 1 << 30;
 
 /// Input counted per record beyond its key and value when splitting output

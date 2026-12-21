@@ -357,7 +357,7 @@ impl Core {
         // A sorted batch is already in builder order. Delay copying its
         // keys until there really is an active or frozen table to check.
         let direct = sorted;
-        let workspace = crate::run::workspace_estimate_for([], self.target_block_compressed)
+        let workspace = crate::run::builder_workspace(self.target_block_compressed)
             .saturating_add(if direct { 0 } else { key_workspace });
         self.ingest_room(workspace)?;
         let mut charge = self
@@ -529,7 +529,7 @@ mod tests {
             assert_eq!(
                 observed.try_iter().collect::<Vec<_>>(),
                 [
-                    crate::run::workspace_estimate([])
+                    crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED)
                         + if keys[0] < keys[1] { 0 } else { key_workspace },
                     key_workspace
                 ]

@@ -296,16 +296,6 @@ impl<'d> Flush<'d> {
             }),
         }
     }
-    /// Input order is key ascending. The table has already resolved ties.
-    pub(crate) fn flush<'a>(
-        &mut self,
-        pool: &ChunkPool,
-        rows: impl Iterator<Item = Record<'a>>,
-    ) -> Result<Stream, Error> {
-        let hint = rows.size_hint().0.min(1 << 20);
-        self.flush_inner(pool, hint, rows)
-    }
-
     /// Streams records into one or more waiting streams without buffering the
     /// whole slice, splitting only if a stream reaches its encoding capacity.
     /// Keeps a fixed lookahead ring to overlap random memtable-arena fetches.
@@ -452,12 +442,14 @@ impl<'d> Flush<'d> {
         Ok(())
     }
 
-    fn flush_inner<'a>(
+    /// Produce one stream for fixtures that need a single backing.
+    #[cfg(test)]
+    pub(crate) fn flush<'a>(
         &mut self,
         pool: &ChunkPool,
-        n: usize,
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
+        let n = rows.size_hint().0.min(1 << 20);
         self.raw.clear();
         self.short_pages = self.encoder.codec() == Codec::Zstd;
         let mut keys = Encoder::new(n, crate::PrefixFilter::None);

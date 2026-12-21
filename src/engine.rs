@@ -540,7 +540,7 @@ impl Core {
             })
             .collect();
         let ledger = Arc::clone(chunks.ledger());
-        let flush_reserve = crate::run::workspace_estimate_for([], options.block_size);
+        let flush_reserve = crate::run::builder_workspace(options.block_size);
         if options.memory_limit.is_none() {
             ledger.configure_limits(
                 COMPACTION_WORKSPACE_BYTES.saturating_mul(options.background_threads),
