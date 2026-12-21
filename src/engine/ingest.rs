@@ -175,12 +175,23 @@ impl Core {
         }
     }
 
+    fn ingest_room(&self, extra: usize) -> Result<(), UpdateError> {
+        if let (Some(limit), Some(_)) = (self.memory_limit, &self.waves) {
+            let ledger = self.chunks.ledger();
+            let used = ledger.totals().used();
+            if used.saturating_add(extra) > ledger.writer_limits().0 {
+                return Err(UpdateError::MemoryLimit { used, limit });
+            }
+        }
+        Ok(())
+    }
+
     /// Builds sorted, unique records into runs of their own keyspace, with
     /// placeholder sequences.
     fn build_ingestion<'a>(
         &self,
         records: impl Iterator<Item = (u32, &'a [u8], Value<'a>)>,
-    ) -> Vec<Ingested> {
+    ) -> Result<Vec<Ingested>, UpdateError> {
         let mut built: Vec<Ingested> = Vec::new();
         let mut records = records.peekable();
         // Each pass builds one run, with the dictionary and prefix filter in
@@ -197,13 +208,24 @@ impl Core {
                 builder.set_captured(dictionary);
                 builder.prefix_filter(*prefix_filter, false);
             }
+            let mut target = self.target_run_len;
+            if self.waves.is_some()
+                && let Some(limit) = self.memory_limit
+            {
+                builder.limit_filter_build_bytes(0);
+                target = target.min(limit / 64);
+            }
             let mut bytes = 0;
             while let Some((_, key, value)) = records.next_if(|record| record.0 == keyspace) {
+                let record = crate::run::input_len(key, value);
+                if bytes == 0 || record > target {
+                    self.ingest_room(target.saturating_add(record.saturating_mul(3)))?;
+                }
                 builder
                     .add(key, 0, value)
                     .expect("validated unique sorted records");
-                bytes += crate::run::input_len(key, value);
-                if bytes >= self.target_run_len {
+                bytes += record;
+                if bytes >= target {
                     break;
                 }
             }
@@ -217,7 +239,8 @@ impl Core {
             let space = built.last_mut().expect("a keyspace was begun");
             space.runs.push(builder.finish());
         }
-        built
+        self.ingest_room(0)?;
+        Ok(built)
     }
 
     pub(super) fn ingest_batch(
@@ -226,9 +249,7 @@ impl Core {
         sorted: bool,
         size: BatchSize,
     ) -> Result<u64, UpdateError> {
-        if self.waves.is_some() {
-            return Err(UpdateError::BulkIngest);
-        }
+        let _turn = self.large_write(usize::MAX);
         // Memory is admitted after the pacing wait, against usage at the
         // time the batch is built.
         let input = batch.records().fold(0usize, |sum, (_, key, value)| {
@@ -243,11 +264,13 @@ impl Core {
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
         // Charged as build workspace, which a full writer waits for: the
         // key scratch keeps it above zero until publication.
-        let mut charge = self.chunks.ledger().charge(
-            crate::ledger::Account::BuildWorkspace,
-            crate::run::workspace_estimate_for([], self.target_block_compressed)
-                .saturating_add(key_workspace),
-        );
+        let workspace = crate::run::workspace_estimate_for([], self.target_block_compressed)
+            .saturating_add(key_workspace);
+        self.ingest_room(workspace)?;
+        let mut charge = self
+            .chunks
+            .ledger()
+            .charge(crate::ledger::Account::BuildWorkspace, workspace);
         // Sort the keys once for both run building and memtable overlap
         // checks. Keep the position of the last operation for each key so
         // the builder can borrow values directly from the batch.
@@ -285,7 +308,7 @@ impl Core {
                 .indexed
                 .iter()
                 .map(|entry| batch.record(entry.operation)),
-        );
+        )?;
         for space in &mut built {
             space.logical = logical.get(&space.keyspace).copied().unwrap_or(0);
         }
@@ -311,6 +334,20 @@ impl Core {
             .sum();
         // Overlap checks still use the key scratch after the builders finish.
         charge.resize(key_workspace);
+        let batches = self.waves.as_ref().map(|_| {
+            built
+                .drain(..)
+                .map(|space| {
+                    (
+                        space.keyspace,
+                        catalog::Batch::from_data(
+                            &self.chunks,
+                            space.runs.into_iter().map(catalog::Data::Packed),
+                        ),
+                    )
+                })
+                .collect()
+        });
         let mut built: Vec<(u32, usize, Vec<SharedRun>)> = built
             .into_iter()
             .map(|space| {
@@ -383,6 +420,13 @@ impl Core {
                 let active = guards
                     .iter()
                     .any(|part| overlaps(&part.active.latest(), lo, keys()));
+                // Even disjoint frozen keys may already be encoded as a
+                // stripe extension. Publish those plans before raising high.
+                let frozen_epoch = if self.waves.is_some() {
+                    visible.last().map(|cohort| cohort.epoch)
+                } else {
+                    frozen_epoch
+                };
                 if frozen_epoch.is_none() && !active {
                     break;
                 }
@@ -408,25 +452,36 @@ impl Core {
         }
         // A keyspace dropped while the runs were built fails the batch.
         batch.check_live()?;
+        self.ingest_room(0)?;
         let mut shared = self.write_shared();
         let seq = self.alloc_seqs(1);
-        for (keyspace, logical, runs) in &mut built {
-            for run in runs.iter_mut() {
-                Arc::get_mut(run)
-                    .expect("unpublished run is private")
-                    .run
-                    .set_seq_override(seq);
+        let retired = if let (Some(pool), Some(batches)) = (&self.waves, batches) {
+            let retired = pool.ingest(self, &shared, batches);
+            for part in &mut guards {
+                part.last_seq = seq;
             }
-            let space = shared.space_mut(*keyspace);
-            space.levels.push_flush(runs, *logical);
-            space.levels.record_ticket(accepted[keyspace], false);
-            space.runs.extend(runs.drain(..));
-        }
-        shared.published(
-            built.iter().map(|(keyspace, _, _)| *keyspace),
-            &self.gates.level0_flushes,
-            &self.gates.dir_version,
-        );
+            self.commit_parts(&touched, &guards);
+            retired
+        } else {
+            for (keyspace, logical, runs) in &mut built {
+                for run in runs.iter_mut() {
+                    Arc::get_mut(run)
+                        .expect("unpublished run is private")
+                        .run
+                        .set_seq_override(seq);
+                }
+                let space = shared.space_mut(*keyspace);
+                space.levels.push_flush(runs, *logical);
+                space.levels.record_ticket(accepted[keyspace], false);
+                space.runs.extend(runs.drain(..));
+            }
+            shared.published(
+                built.iter().map(|(keyspace, _, _)| *keyspace),
+                &self.gates.level0_flushes,
+                &self.gates.dir_version,
+            );
+            Vec::new()
+        };
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
@@ -437,6 +492,10 @@ impl Core {
         drop(charge);
         drop(shared);
         drop(guards);
+        if !retired.is_empty() {
+            self.evict_reader_caches();
+            drop(retired);
+        }
         if gated {
             self.ingest_gate.notify();
         }

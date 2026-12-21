@@ -206,7 +206,6 @@ impl From<UpdateError> for Error {
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
             UpdateError::Keyspaces => ErrorKind::InvalidInput,
             UpdateError::Stopped => ErrorKind::Stopped,
-            UpdateError::BulkIngest => ErrorKind::Config,
             UpdateError::Worker | UpdateError::ApplierPanicked => ErrorKind::Background,
         };
         Self::new(kind, error.to_string())

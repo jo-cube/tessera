@@ -88,7 +88,6 @@ impl Core {
         });
         self.background = None;
         self.wide.park = true;
-        self.bulk_ingest_min = usize::MAX;
         self.cohorts = cohorts::CohortQueue::new(limits.tables);
         self.waves = Some(Box::new(Pool {
             budget,
@@ -234,6 +233,41 @@ const SILENCE: Duration = Duration::from_secs(1);
 const TAIL_PERIOD: Duration = Duration::from_secs(5);
 
 impl State {
+    fn writing(
+        &mut self,
+        core: &Core,
+        id: u32,
+        live: &KeyspaceState,
+        now: Instant,
+        writers: Writers,
+    ) {
+        if !self.spaces.contains_key(&id) {
+            self.planner.add_space(id, &[]);
+            self.spaces.insert(
+                id,
+                Space {
+                    catalog: Catalog::new(&core.chunks, id),
+                    context: live.dictionaries.clone(),
+                    prefix: live.prefix_filter.clone(),
+                    live: live.live.clone(),
+                    high: None,
+                    last: None,
+                    tidy: None,
+                },
+            );
+        }
+        let space = self.spaces.get_mut(&id).unwrap();
+        let last = space.last.replace(now);
+        if let Some((at, _)) = space.tidy.take() {
+            self.tidies.remove(&(at, id));
+        }
+        if let Some(last) = last {
+            self.deadlines.remove(&(last + SILENCE, id));
+        }
+        self.deadlines.insert((now + SILENCE, id));
+        self.planner.set_writers(id, writers);
+    }
+
     fn quiet(&mut self, now: Option<Instant>) {
         while let Some(&(deadline, id)) = self.deadlines.first() {
             if now.is_some_and(|now| deadline > now) {
@@ -379,31 +413,7 @@ impl Pool {
             let Some(live) = shared.keyspaces.get(&id) else {
                 continue;
             };
-            if !s.spaces.contains_key(&id) {
-                s.planner.add_space(id, &[]);
-                s.spaces.insert(
-                    id,
-                    Space {
-                        catalog: Catalog::new(&core.chunks, id),
-                        context: live.dictionaries.clone(),
-                        prefix: live.prefix_filter.clone(),
-                        live: live.live.clone(),
-                        high: None,
-                        last: None,
-                        tidy: None,
-                    },
-                );
-            }
-            let space = s.spaces.get_mut(&id).unwrap();
-            let last = space.last.replace(now);
-            if let Some((at, _)) = space.tidy.take() {
-                s.tidies.remove(&(at, id));
-            }
-            if let Some(last) = last {
-                s.deadlines.remove(&(last + SILENCE, id));
-            }
-            s.deadlines.insert((now + SILENCE, id));
-            s.planner.set_writers(id, writers);
+            s.writing(core, id, live, now, writers);
         }
         let job = s.planner.add_table(size);
         s.tables.insert(
@@ -420,6 +430,48 @@ impl Pool {
         );
         drop(s);
         self.work.notify_all();
+    }
+
+    /// The caller holds the touched partitions and shared metadata and
+    /// has drained all older cohorts. Swap the pictures under a single
+    /// lock so even a lock-free cut sees the entire batch or none of it.
+    pub(super) fn ingest(
+        &self,
+        core: &Core,
+        shared: &SharedState,
+        batches: Vec<(u32, catalog::Batch)>,
+    ) -> Vec<Arc<Picture>> {
+        let mut s = self.state.lock().unwrap();
+        let mut retired = Vec::with_capacity(batches.len());
+        let mut next = Vec::with_capacity(batches.len());
+        let now = Instant::now();
+        for (id, batch) in batches {
+            s.writing(core, id, &shared.keyspaces[&id], now, Writers::Light);
+            let (first, last) = batch.bounds();
+            let space = s.spaces.get_mut(&id).unwrap();
+            let above = space.high.as_deref().is_none_or(|high| first > high);
+            if space.high.as_deref().is_none_or(|high| last > high) {
+                space.high = Some(last.to_vec());
+            }
+            let (table, stripe) = s.planner.ingest(id, batch.report(id).0.size, above);
+            let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
+            retired.push(
+                catalog
+                    .flush(id, table, stripe, batch)
+                    .expect("ordered ingestion"),
+            );
+            next.push((id, catalog.pin()));
+            if core.encoding.codec == Codec::Zstd {
+                s.train_check.insert(id);
+            }
+        }
+        let mut pictures = self.pictures.lock().unwrap();
+        pictures.extend(next);
+        core.gates.dir_version.fetch_add(1, Ordering::Release);
+        drop(pictures);
+        s.parked = false;
+        self.work.notify_all();
+        retired
     }
 
     /// Equality means the picture suffices at the second load. A racing

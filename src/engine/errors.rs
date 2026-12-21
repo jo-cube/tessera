@@ -77,7 +77,6 @@ pub(crate) enum UpdateError {
     Stopped,
     /// The write-queue applier panicked before completing this request.
     ApplierPanicked,
-    BulkIngest,
     Worker,
     /// The writer's own compaction of a full level 0 or under memory
     /// pressure, after the background worker failed or stopped, failed too.
@@ -101,9 +100,6 @@ impl fmt::Display for UpdateError {
                 keyspaces::MAX_KEYSPACES
             ),
             Self::Stopped => f.write_str("the engine was closed"),
-            Self::BulkIngest => {
-                f.write_str("the keys-first engine does not support bulk ingestion")
-            }
             Self::Worker => f.write_str("a keys-first worker failed"),
             Self::ApplierPanicked => f.write_str("a write-queue applier panicked"),
             Self::Compaction(error) => write!(f, "level-0 compaction failed: {error}"),

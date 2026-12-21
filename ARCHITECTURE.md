@@ -338,6 +338,12 @@ sequences. If they do, it predicts an append and writes packed data.
 Otherwise the first table joins the waiting runs, avoiding a separate
 stripe for the start of a random load.
 
+Bulk ingestion builds packed files directly and drains earlier frozen
+cohorts and overlapping active keys before publishing all affected
+pictures together. Disjoint appends extend the newest free stripe.
+An overlapping batch seals earlier waiting rows and takes its place
+above them as an already completed gather.
+
 One worker at a time can train a dictionary in the background. It samples
 packed blocks when enough are available. Before that, it can try once with
 sampled waiting rows encoded into the packed block layout. Training reserves

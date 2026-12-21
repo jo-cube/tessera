@@ -1019,6 +1019,45 @@ impl Planner {
         })
     }
 
+    /// A direct batch already has its values packed. Unless it extends
+    /// disjoint data, keep it above every earlier gather, including an
+    /// open wave, just like a gather that finished out of order.
+    pub(super) fn ingest(&mut self, id: SpaceId, size: u64, above: bool) -> (Id, Option<Id>) {
+        let table = self.new_id();
+        let space = self.spaces.get_mut(&id).unwrap();
+        let extension = if above {
+            self.packed += size;
+            space.credit = space.credit.saturating_add(size);
+            Some(space.extend(table, size))
+        } else {
+            if space.open.tables != 0 {
+                self.seal(id);
+            }
+            let space = self.spaces.get_mut(&id).unwrap();
+            space.earn(size);
+            let stripe = Stripe {
+                id: table,
+                size,
+                stale: 0,
+            };
+            if space.sealed.is_empty() {
+                space.stripes.push(stripe);
+                self.packed += size;
+            } else {
+                space.sealed.push_back(Part {
+                    stage: Stage::Gathered {
+                        stripe,
+                        replaced: 0,
+                    },
+                    ..Part::default()
+                });
+            }
+            None
+        };
+        self.review(id);
+        (table, extension)
+    }
+
     /// Adds a flushed table to the open wave, and seals the wave if full.
     fn publish(&mut self, table: Table) -> Published {
         let mut extended = Vec::new();

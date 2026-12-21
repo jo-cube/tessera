@@ -159,6 +159,13 @@ impl Entry for File {
 pub(super) struct Batch(Pages<File>);
 
 impl Batch {
+    pub(super) fn bounds(&self) -> (&[u8], &[u8]) {
+        (
+            self.0.first().unwrap().bounds().0,
+            self.0.last().unwrap().bounds().1,
+        )
+    }
+
     pub(super) fn report(&self, space: SpaceId) -> (super::planner::Flushed, super::FlushReport) {
         let mut size = 0;
         let mut waiting_cost = 0;
@@ -948,12 +955,13 @@ impl Catalog {
                 }
             }
         } else {
-            if !matches!(batch.0.first().unwrap().data, Data::Waiting(_)) {
-                return Err(Error::Stale);
-            }
+            let form = match batch.0.first().unwrap().data {
+                Data::Waiting(_) => Form::Waiting,
+                Data::Packed(_) => Form::Gathered,
+            };
             rows.push(Row {
                 id: table,
-                form: Form::Waiting,
+                form,
                 owner: None,
                 files: batch.0,
                 start: 0,

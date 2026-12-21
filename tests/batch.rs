@@ -866,7 +866,7 @@ mod write_each {
     }
 
     #[test]
-    fn a_call_alone_takes_the_atomic_path_and_both_paths_agree_with_write() {
+    fn lone_and_concurrent_calls_agree_with_write() {
         let mut results = Vec::new();
         for how in ["write", "alone", "sliced"] {
             let engine = engine();
@@ -892,7 +892,8 @@ mod write_each {
                 }
             }
             let applies = applies.load(Ordering::SeqCst);
-            assert_eq!(applies == 0, how != "sliced", "{how}: {applies}");
+            let sliced = how == "sliced" || (how == "alone" && engine.core.waves.is_some());
+            assert_eq!(applies > 0, sliced, "{how}: {applies}");
             let contents: Vec<_> = (0..9)
                 .map(|i| (a.get(&key(i)).unwrap(), b.get(&key(i)).unwrap()))
                 .collect();
@@ -930,7 +931,7 @@ mod write_each {
     }
 
     #[test]
-    fn a_batch_too_large_to_slice_takes_the_atomic_path_under_contention() {
+    fn a_batch_at_the_slicing_boundary_respects_the_partition_policy() {
         let engine = engine();
         let ks = engine.ks();
         let _other = engine.core.each_caller();
@@ -941,7 +942,11 @@ mod write_each {
                 batch.put(&ks, &key(i), format!("{ops}").as_bytes());
             }
             engine.write_each(&batch).unwrap();
-            assert_eq!(applies.swap(0, Ordering::SeqCst) > 0, sliced, "{ops}");
+            assert_eq!(
+                applies.swap(0, Ordering::SeqCst) > 0,
+                sliced || engine.core.waves.is_some(),
+                "{ops}"
+            );
             for i in 0..ops {
                 let value = format!("{ops}").into_bytes();
                 assert_eq!(ks.get(&key(i)).unwrap(), Some(value), "{ops}: {i}");
