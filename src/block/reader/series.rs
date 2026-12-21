@@ -188,6 +188,21 @@ impl RecordWalk {
     ) -> Result<usize, CorruptBlock> {
         let mut position = BlockPosition::new();
         self.block_settled = true;
+        // A rising value shares its base for the whole range. Check
+        // its last offset once, before any lookup can use the fast path.
+        if block.flags & SERIES_VALUES != 0 {
+            for (range, base) in block.values.chunks_exact(block.width()).enumerate() {
+                let start = block.ordinal(range);
+                let end = block.ordinal(range + 1);
+                if start >= end
+                    || low_word(base)
+                        .checked_add((end - start - 1) as u32)
+                        .is_none()
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         while position.next_head(block)?.is_some() {
             if self.record_count > 0 {
                 match cmp_internal(&self.key, self.seq, position.key(), 0) {

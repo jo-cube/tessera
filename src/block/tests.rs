@@ -501,7 +501,14 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             }
         }
         let probes = [records[0].0.as_slice(), b"prefix", &records[41].0];
-        // The first base can be read, but its successor cannot wrap.
+        // Neither a rising value nor a key may wrap inside its range.
+        if rising {
+            let mut overflow = bytes.to_vec();
+            let last = overflow.last_chunk_mut::<4>().unwrap();
+            *last = (u32::MAX - 17).to_be_bytes();
+            assert!(Block::new(&overflow).is_err());
+            assert_reads_are_safe(&overflow, &probes);
+        }
         let mut overflow = bytes.to_vec();
         let end = super::HEADER_LEN + 1 + 2 + records[0].0.len();
         overflow[end - 4..end].copy_from_slice(&u32::MAX.to_be_bytes());
