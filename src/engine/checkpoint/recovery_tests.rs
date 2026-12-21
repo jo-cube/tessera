@@ -94,7 +94,7 @@ fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
         partitions: Some(1),
         ..Options::default()
     };
-    let e = Engine::in_memory(options.clone()).unwrap();
+    let e = Engine::in_memory(options).unwrap();
     for key in [b"a", b"b", b"c"] {
         e.ks().put(key, b"value").unwrap();
     }
