@@ -753,6 +753,14 @@ impl Core {
         can_group: bool,
         to_owned: impl Fn() -> Request,
     ) -> Result<u64, UpdateError> {
+        // A waiting caller already owns its input. At a memory limit
+        // hand it the turn without copying its batch into a ticket.
+        let can_group = can_group && !(self.memory_limit.is_some() && self.waves.is_some());
+        let _turn = if can_group {
+            None
+        } else {
+            self.large_write(op.base_charge())
+        };
         let queue = &self.partition_at(p).write_queue;
         loop {
             match queue.submit(can_group, &to_owned) {
@@ -867,10 +875,12 @@ impl Core {
             let mem = part.active.memory();
             let est = self.est_active_charged(&part);
             let local_room = mem.budget.saturating_sub(mem.charged);
-            let global_room = if est <= mem.charged {
+            let global_room = if est == 0
+                || est <= mem.charged && self.rotation_budget() == self.memtable_budget
+            {
                 usize::MAX
             } else {
-                self.memtable_budget.saturating_sub(est)
+                self.rotation_budget().saturating_sub(est)
             };
             let room = local_room.min(global_room);
 
@@ -975,7 +985,7 @@ impl Core {
             &guard.pending,
             &mut ks_buf,
         );
-        let mut error = match self.admit_at(part, p, kind) {
+        let mut error = match self.admit_at(part, p, kind, first.base_charge()) {
             Ok(admitted) => return Some(admitted),
             Err(error) => error,
         };
@@ -1003,7 +1013,7 @@ impl Core {
                 &guard.pending,
                 &mut ks_buf,
             );
-            error = match self.admit_at(self.write_partition_at(p), p, deletes) {
+            error = match self.admit_at(self.write_partition_at(p), p, deletes, 0) {
                 Ok(admitted) => return Some(admitted),
                 Err(error) => error,
             };
@@ -1039,7 +1049,12 @@ impl Core {
     }
 
     fn apply_single_admitted_delete(&self, p: usize, op: OpRef<'_>) -> Outcome {
-        let mut part = match self.admit_at(self.write_partition_at(p), p, op.write_kind()) {
+        let mut part = match self.admit_at(
+            self.write_partition_at(p),
+            p,
+            op.write_kind(),
+            op.base_charge(),
+        ) {
             Ok(admitted) => admitted,
             Err(error) => return Outcome::Done(Err(error)),
         };
@@ -1055,10 +1070,12 @@ impl Core {
             let mem = part.active.memory();
             let est = self.est_active_charged(&part);
             let local_room = mem.budget.saturating_sub(mem.charged);
-            let global_room = if est <= mem.charged {
+            let global_room = if est == 0
+                || est <= mem.charged && self.rotation_budget() == self.memtable_budget
+            {
                 usize::MAX
             } else {
-                self.memtable_budget.saturating_sub(est)
+                self.rotation_budget().saturating_sub(est)
             };
             let room = local_room.min(global_room);
             let needed = op.base_charge();
@@ -1074,7 +1091,12 @@ impl Core {
             let seen = self.cohorts.current_epoch();
             drop(part);
             self.rotate_all(Some(seen), needed, force);
-            part = match self.admit_at(self.write_partition_at(p), p, op.write_kind()) {
+            part = match self.admit_at(
+                self.write_partition_at(p),
+                p,
+                op.write_kind(),
+                op.base_charge(),
+            ) {
                 Ok(admitted) => admitted,
                 Err(error) => return Outcome::Done(Err(error)),
             };

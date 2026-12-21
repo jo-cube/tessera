@@ -982,3 +982,99 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     assert!(!pool.state.lock().unwrap().parked);
     assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 0);
 }
+
+fn limited_engine(limit: usize) -> Engine {
+    let options = Options {
+        memory_limit: Some(limit),
+        compression: Compression::Uncompressed,
+        partitions: Some(2),
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    Engine::start(core, &options, None, None).unwrap()
+}
+
+#[test]
+fn a_full_store_refuses_atomically_and_a_dropped_space_releases_only_unpinned_data() {
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    let value = vec![42; 32 << 10];
+    let mut end = 0u32;
+    loop {
+        if let Err(error) = a.put(&end.to_be_bytes(), &value) {
+            assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+            break;
+        }
+        end += 1;
+        assert!(end < 1024);
+    }
+    assert!(end > 512);
+    let seq = e.core.current_seq();
+    let mut batch = WriteBatch::new();
+    batch.delete(&a, &0u32.to_be_bytes());
+    batch.put(&b, b"extra", &value);
+    assert_eq!(e.write(&batch).unwrap_err().kind(), ErrorKind::MemoryLimit);
+    assert_eq!(e.core.current_seq(), seq);
+    assert_eq!(b.get(b"extra").unwrap(), None);
+    let snap = e.snapshot();
+    a.delete(&0u32.to_be_bytes()).unwrap();
+    assert_eq!(a.get(&0u32.to_be_bytes()).unwrap(), None);
+    assert!(e.drop_keyspace("a").unwrap());
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    assert_eq!(
+        b.put(b"x", &vec![0; 8 << 20]).unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert_eq!(
+        snap.reader().get(&a, &0u32.to_be_bytes()).unwrap(),
+        Some(&value[..])
+    );
+    assert_eq!(snap.reader().get(&a, &end.to_be_bytes()).unwrap(), None);
+    drop(snap);
+    b.put(b"x", &vec![0; 8 << 20]).unwrap();
+    assert!(e.stats().memory_used < limit);
+}
+
+#[test]
+fn deletes_reopen_a_full_store_while_readers_and_writers_share_it() {
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let k = e.keyspace("rows").unwrap();
+    let value = vec![19; 32 << 10];
+    let mut count = 0u32;
+    while k.put(&count.to_be_bytes(), &value).is_ok() {
+        count += 1;
+        assert!(count < 1024);
+    }
+    assert!(count > 512);
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for lane in 0..2 {
+            let (keyspace, start) = (&k, &barrier);
+            scope.spawn(move || {
+                start.wait();
+                for i in (lane..count / 2).step_by(2) {
+                    keyspace.delete(&i.to_be_bytes()).unwrap();
+                }
+            });
+        }
+        barrier.wait();
+        let mut reader = e.reader();
+        for i in count / 2..count {
+            assert_eq!(reader.get(&k, &i.to_be_bytes()).unwrap(), Some(&value[..]));
+        }
+    });
+    // Trigger relief without forcing a manual flush or compaction.
+    k.put(b"extra", &vec![1; 1 << 20]).unwrap();
+    for i in 0..count / 2 {
+        assert_eq!(k.get(&i.to_be_bytes()).unwrap(), None);
+    }
+    assert!(e.stats().memory_used <= limit);
+    let peak = e.core.chunks.ledger().peak_used.load(Ordering::SeqCst);
+    assert!(peak <= limit + limit / 20, "charged {peak} bytes");
+}

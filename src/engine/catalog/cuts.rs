@@ -127,14 +127,24 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
 /// mean, whatever the rows look like. Fences further apart than that will do
 /// while all rows together are off by at most half of the mean. A row with
 /// fewer fences yet is small, and is read.
-pub(super) fn choose(rows: &[Row], count: usize) -> Result<(Vec<Vec<u8>>, u64), waiting::Error> {
+pub(super) fn choose(
+    pool: &ChunkPool,
+    rows: &[Row],
+    count: usize,
+) -> Result<(Vec<Vec<u8>>, u64), waiting::Error> {
     let total: u64 = rows.iter().flat_map(|r| r.files.iter()).map(weight).sum();
     if count == 1 {
         return Ok((Vec::new(), total));
     }
-    let step = (total / (count * (16 + rows.len())) as u64).max(1);
+    // Very dense stripes can have thousands of intervals even under a
+    // small limit. Trade some balance for a bounded sort, keeping two
+    // candidates per cut. Include key storage and sorting scratch.
+    let budget = pool.ledger().writer_limits().0 / 48;
+    let wanted = count * (16 + rows.len());
+    let n = wanted.min((budget / 96).max(2 * count));
+    let step = (total / n as u64).max(1);
     let apart = (total / (2 * count * rows.len()) as u64).max(step);
-    let mut samples = Vec::<Sample>::new();
+    let mut samples = Vec::<Sample>::with_capacity(n + rows.len());
     let mut twice = 0;
     for row in rows {
         let sum = |part: fn(&File) -> u64| row.files.iter().map(part).sum::<u64>();

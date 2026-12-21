@@ -1348,6 +1348,18 @@ impl Core {
         );
     }
 
+    /// Keep complete cohort output small beside a limited store. The
+    /// configured table budget still applies to an individual request.
+    fn rotation_budget(&self) -> usize {
+        if let Some(limit) = self.memory_limit
+            && self.waves.is_some()
+        {
+            self.memtable_budget.min(limit / 24)
+        } else {
+            self.memtable_budget
+        }
+    }
+
     /// Freezes every non-empty active table together as one cohort, respecting
     /// level-0 and frozen-cohort backpressure.
     fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool) {
@@ -1367,7 +1379,7 @@ impl Core {
             if total_active == 0 {
                 return;
             }
-            if !force && total_active.saturating_add(need) <= self.memtable_budget {
+            if !force && total_active.saturating_add(need) <= self.rotation_budget() {
                 return;
             }
             if !self.cohorts.has_room() {

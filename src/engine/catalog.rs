@@ -733,7 +733,7 @@ impl Picture {
         {
             return Err(Error::Stale);
         }
-        let (cuts, size) = cuts::choose(inputs, piece.of as usize)?;
+        let (cuts, size) = cuts::choose(pool, inputs, piece.of as usize)?;
         let bytes = size_of::<Job>()
             + size_of::<Active>()
             + size_of_val(ids)

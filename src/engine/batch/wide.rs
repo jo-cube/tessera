@@ -421,7 +421,10 @@ impl Core {
     pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         self.check_writing()?;
         let max_bytes = self.wide_group_max_bytes();
-        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes {
+        if batch.len() > MAX_OPS
+            || batch.payload_bytes() > max_bytes
+            || self.memory_limit.is_some() && self.waves.is_some()
+        {
             return self.wide_alone(batch);
         }
         let mut state = self.wide.lock();
@@ -713,6 +716,12 @@ impl Core {
     ) -> Result<Option<u64>, UpdateError> {
         let mut ceiling = None;
         let parts = &order.parts;
+        let need = if self.memory_limit.is_some() && self.waves.is_some() {
+            parts.iter().map(|&p| order.buckets[p].charge).sum()
+        } else {
+            0
+        };
+        let _turn = self.large_write(need);
         loop {
             self.check_writing()?;
             self.wide.before_group();
@@ -736,14 +745,20 @@ impl Core {
             }
             if self.memory_limit.is_some()
                 && batches.iter().any(|batch| {
-                    !self.memory_admits(&guards, resources::WriteKind::for_batch(batch), ceiling)
+                    !self.memory_admits(
+                        &guards,
+                        resources::WriteKind::for_batch(batch),
+                        ceiling,
+                        need,
+                    )
                 })
             {
                 if !wait {
                     return Ok(None);
                 }
                 drop(guards);
-                ceiling = Some(self.admit_unlocked(resources::WriteKind::for_batch(batches[0]))?);
+                ceiling =
+                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
                 continue;
             }
             if parts.iter().zip(&guards).any(|(&p, part)| {
@@ -767,7 +782,7 @@ impl Core {
             }
             let est = self.est_active_charged_multi(&guards);
             if let Err((total, local_full)) =
-                order.check_room(batches, &guards, est, self.memtable_budget)
+                order.check_room(batches, &guards, est, self.rotation_budget())
             {
                 if !wait {
                     return Ok(None);

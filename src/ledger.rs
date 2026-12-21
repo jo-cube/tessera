@@ -186,6 +186,8 @@ pub(crate) struct Ledger {
     /// Highest [`Ledger::within_shares`] seen after any charge grew.
     #[cfg(test)]
     peak: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) peak_used: AtomicUsize,
     /// Background share `B`, for [`Ledger::take_peak`].
     #[cfg(test)]
     background_share: AtomicUsize,
@@ -215,8 +217,8 @@ impl Ledger {
         self.pool_slots.set(slots).expect("one pool per ledger");
     }
 
-    pub(crate) fn return_chunk(&self, slot: usize, used: usize) {
-        self.pool_slots.get().expect("pool is registered")[slot].returned(used);
+    pub(crate) fn return_chunk(&self, slot: usize, used: usize, capacity: usize) {
+        self.pool_slots.get().expect("pool is registered")[slot].returned(used, capacity);
     }
 
     fn pool_slack(&self) -> usize {
@@ -542,7 +544,10 @@ impl Ledger {
     fn grow(&self, account: usize, bytes: usize) {
         self.add(account, bytes);
         #[cfg(test)]
-        self.peak.fetch_max(self.within_shares(), SeqCst);
+        {
+            self.peak.fetch_max(self.within_shares(), SeqCst);
+            self.peak_used.fetch_max(self.totals().used(), SeqCst);
+        }
     }
 
     /// The total charge less build charge above the background share.

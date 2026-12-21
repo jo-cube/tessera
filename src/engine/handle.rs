@@ -229,12 +229,6 @@ impl Engine {
     pub fn in_memory(options: Options) -> Result<Engine> {
         options.validate()?;
         let enabled = waves::enabled();
-        if enabled && options.memory_limit.is_some() {
-            return Err(Error::new(
-                ErrorKind::Config,
-                "the keys-first engine does not support memory_limit",
-            ));
-        }
         let mut core = Core::new(&options);
         if enabled {
             core.enable_waves();

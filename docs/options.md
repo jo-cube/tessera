@@ -34,8 +34,8 @@ the active memtable fill at least one 1 MiB pool chunk.
   memory can exceed `memory_limit`.
 - Also caps `record_cache_size` and `block_cache_size` each at
   `memory_limit / 16`, caps the [partition count](#partition-count) at one
-  per 8 MiB, caps the build workspace
-  bound at `memory_limit / 8`, and controls checkpoint recovery concurrency
+  per 8 MiB, caps the default build workspace
+  bound at `memory_limit / 8` (see also [wave admission](../ARCHITECTURE.md#wave-admission)), and controls checkpoint recovery concurrency
   (see [`background_threads`](#background_threads)).
 
 ### `memtable_size`

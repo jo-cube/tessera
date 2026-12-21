@@ -273,7 +273,24 @@ keyspaces. Charged memory can exceed it as described below.
 - prepared tables for live dictionaries, retired dictionaries held by
   snapshots, and in-flight training workspace.
 
-**Admission shares and states:**
+**In-memory wave admission**
+
+With `TESSERA_KEYS_FIRST=1`, `Engine::in_memory` uses
+[wave admission](../ARCHITECTURE.md#wave-admission). Leave space above
+the settled runs for the active table, in-flight rewrites, dictionaries
+and any versions still visible to snapshots. More room lets workers run
+in parallel. Small limits can mean more rotations and slower reads during
+a load. A single large request also needs space for its own flush.
+
+At the ceiling the engine sheds caches, finishes work that fits, seals
+waiting files and tries to reclaim older versions. If that fails, a write
+returns `ErrorKind::MemoryLimit` without changing any key. Reads continue
+and deletes in populated keyspaces can use a small shared reserve.
+Releasing snapshots or dropping a keyspace can make room for another write.
+As with other builds, estimates can be low for very large records or very
+small limits.
+
+**Default admission shares and states**
 
 When `memory_limit` (`L`) is set, it is split into four shares:
 

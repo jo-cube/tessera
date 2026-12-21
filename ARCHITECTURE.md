@@ -398,7 +398,8 @@ enough for a page per table in a full wave plus some overlap between slices.
 Packed stripes store zero sequences. Their groups enter scans and folds
 newest first. New bottom files omit the whole-key Bloom filter, saving
 about ten bits per key. A miss inside their bounds can therefore require
-a block read. Waiting files and upper stripes keep whole-key filters.
+a block read. Waiting files keep whole-key filters.
+Upper stripes keep them when running without a memory limit.
 Prefix filters are independent of that choice. Point reads reserve one
 of their two decode buffers for the oldest row. A hit in a newer stripe
 can then leave the current bottom block available for the next key.
@@ -407,6 +408,32 @@ A waiting row wins a tie with a packed file exactly when that file precedes
 the row in the picture, even during out-of-order gather completion.
 An ordered extension can cross waiting rows only above their highest keys,
 including deletions. Waiting runs have no checkpoint representation.
+
+### Wave admission
+
+Given a limit `L`, leave `min(L / 12, 320 MiB)` for background work,
+`min(L / 128, 32 MiB)` in whole free chunks and `L / 64` for deletes
+(clamped to 512 KiB through 8 MiB and at most `L / 16`). Writers share
+the remainder with all live and pinned data. Active cohorts rotate at
+most every `L / 24` charged bytes, except for a larger single request.
+Shorter arena pages reduce the unused space at the end of each partition.
+Waiting files can reserve at most half the usable memory per wave.
+
+Before each piece, subtract live charges and the reservations of other
+workers. Allow two mean intervals of raw output, an open chunk, codec
+scratch and a gather cache. The mean interval is at most `min(L / 48,
+64 MiB)`. The cache holds at most `min(L / 64, 40 MiB)` and is released
+between pieces. The last worker can shrink its cache and start
+with one mean interval free beside scratch and the output chunk. Actual allocations replace estimates in
+the ledger as work progresses. No decision assumes inputs will disappear
+when a piece publishes.
+
+If space runs out, finish frozen tables one slice at a time. With no
+tables left, park rewrites until another request. Writers wait outside
+partition locks and never wait for a parked worker. Work can overshoot
+by a skewed interval, a large record or the last increments of concurrent
+writers. The [guide](docs/guide.md#memory-and-admission) describes refusal
+and recovery.
 
 ### Catalog
 

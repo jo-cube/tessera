@@ -25,6 +25,7 @@ pub(crate) fn free_reserve(memory_limit: Option<usize>) -> usize {
 #[derive(Debug)]
 struct State {
     free: Vec<Box<[u8]>>,
+    /// Bytes checked out, including short arena pages.
     in_use: usize,
     limit: usize,
 }
@@ -49,15 +50,16 @@ impl UsageSlot {
             .saturating_sub(self.used.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn returned(&self, used: usize) {
+    pub(crate) fn returned(&self, used: usize, capacity: usize) {
         self.used.fetch_sub(used, Ordering::Relaxed);
-        self.capacity.fetch_sub(CHUNK_BYTES, Ordering::Relaxed);
+        self.capacity.fetch_sub(capacity, Ordering::Relaxed);
     }
 }
 
 #[derive(Debug)]
 struct Pool {
     state: Mutex<State>,
+    arena_bytes: AtomicUsize,
     /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
     slots: Arc<[UsageSlot]>,
     counters: Counters,
@@ -177,6 +179,7 @@ impl ChunkPool {
         let slots = (0..count).map(|_| UsageSlot::default()).collect();
         ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
+            arena_bytes: AtomicUsize::new(CHUNK_BYTES),
             state: Mutex::new(State {
                 free: Vec::new(),
                 in_use: 0,
@@ -339,25 +342,46 @@ impl ChunkPool {
             .each_ref()
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
+    /// Set once before the first write. A sparse table can otherwise
+    /// leave one full chunk per partition pinned by every snapshot.
+    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) -> usize {
+        let size = (limit / (256 * partitions)).clamp(32 << 10, CHUNK_BYTES);
+        self.0.arena_bytes.store(size, Ordering::Relaxed);
+        let mut state = self.0.state.lock().unwrap();
+        state.limit = state.limit.min(limit / 128 / CHUNK_BYTES);
+        state.limit * CHUNK_BYTES
+    }
+
+    pub(crate) fn arena_bytes(&self) -> usize {
+        self.0.arena_bytes.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn take(&self) -> Chunk {
         self.take_in(self.default_slot())
     }
 
     pub(crate) fn take_in(&self, slot: usize) -> Chunk {
         let slot = self.slot_index(slot);
+        let capacity = if slot == self.default_slot() {
+            CHUNK_BYTES
+        } else {
+            self.arena_bytes()
+        };
         let bytes = {
             let mut state = self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.in_use += 1;
+            state.in_use += capacity;
             self.0.slots[slot]
                 .capacity
-                .fetch_add(CHUNK_BYTES, Ordering::Relaxed);
-            state.free.pop()
+                .fetch_add(capacity, Ordering::Relaxed);
+            (capacity == CHUNK_BYTES)
+                .then(|| state.free.pop())
+                .flatten()
         }
-        .unwrap_or_else(|| vec![0; CHUNK_BYTES].into_boxed_slice());
+        .unwrap_or_else(|| vec![0; capacity].into_boxed_slice());
         Chunk {
             bytes,
             used: 0,
@@ -388,9 +412,9 @@ impl ChunkPool {
             .sum();
         (
             state.free.len() * CHUNK_BYTES,
-            state.in_use * CHUNK_BYTES,
+            state.in_use,
             state.limit * CHUNK_BYTES,
-            (state.in_use * CHUNK_BYTES).saturating_sub(used),
+            state.in_use.saturating_sub(used),
         )
     }
     #[cfg(test)]
@@ -496,13 +520,14 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
             let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.ledger.return_chunk(self.slot, self.used);
-            state.in_use -= 1;
-            if state.free.len() < state.limit {
+            pool.ledger
+                .return_chunk(self.slot, self.used, self.bytes.len());
+            state.in_use -= self.bytes.len();
+            if self.bytes.len() == CHUNK_BYTES && state.free.len() < state.limit {
                 state.free.push(std::mem::take(&mut self.bytes));
             }
         } else if let Some(ledger) = &self.ledger {
-            ledger.return_chunk(self.slot, self.used);
+            ledger.return_chunk(self.slot, self.used, self.bytes.len());
         }
         if let Some(ledger) = &self.ledger {
             ledger.notify();

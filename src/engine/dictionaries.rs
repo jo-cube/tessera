@@ -219,15 +219,12 @@ impl Core {
         let cap = self.memory_limit.map_or_else(
             || self.resources.piece_bound(),
             |limit| {
-                let usable = limit - crate::chunk::free_reserve(Some(limit));
-                self.resources
-                    .piece_bound()
-                    .max(
-                        TRAINER_WORKSPACE
-                            + 2 * min_sample
-                            + crate::run::raw_block_cap(self.target_block_compressed),
-                    )
-                    .min(usable.saturating_sub(self.chunks.ledger().totals().used()))
+                let usable = limit - self.chunks.accounting().2;
+                // Training competes with working memory only while it
+                // runs. Use spare writer room before the store fills.
+                usable
+                    .saturating_sub(self.chunks.ledger().totals().used())
+                    .saturating_sub((limit / 8).min(64 << 20))
             },
         );
         let mut runs = picture.packed_runs();
@@ -326,9 +323,21 @@ impl Core {
         if waiting_stored < MIN_STORED {
             return None;
         }
-        let target = (waiting_stored / crate::run::DICTIONARY_MULTIPLE)
-            .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        let desired = (target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
+        // Short rotations can present a small fraction of a representative
+        // sample. Price the first dictionary from raw bytes in that case.
+        let basis = if self.memory_limit.is_some() {
+            if waiting_raw < (MAX_DICTIONARY * crate::run::DICTIONARY_MULTIPLE) as u64 {
+                return None;
+            }
+            waiting_raw as usize
+        } else {
+            waiting_stored
+        };
+        let target =
+            (basis / crate::run::DICTIONARY_MULTIPLE).clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+        let desired = (target * SAMPLE_MULTIPLE)
+            .min(MAX_SAMPLE)
+            .min(waiting_raw as usize);
         let fixed = crate::run::SAMPLE_CHUNK.saturating_add(TRAINER_WORKSPACE);
         let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
         let allowance = sample.saturating_mul(2).saturating_add(fixed);

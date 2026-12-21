@@ -306,6 +306,8 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
+        let limited = pool.ledger().writer_limits().0 != usize::MAX;
+        let mut large = None::<Charge>;
         let mut keys = Encoder::new(0, prefix);
         let mut sources = Vec::new();
         let mut data = Vec::new();
@@ -367,7 +369,12 @@ impl<'d> Flush<'d> {
                         self.seal(&mut data, &mut ends, slot)?;
                         slot = 0;
                     }
-                    if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
+                    if ends.len() == MAX_PAGES
+                        || data.len() >= crate::run::MAX_TARGET_RUN_LEN
+                        || !ends.is_empty()
+                            && (data.len() > TARGET * 2 || v.len() > TARGET)
+                            && limited
+                    {
                         sources.push(self.source(pool, &data, std::mem::take(&mut ends)));
                         data.clear();
                     }
@@ -375,6 +382,12 @@ impl<'d> Flush<'d> {
                         return Err(BuildError::RunFull.into());
                     }
                     m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
+                    if v.len() > TARGET && large.as_ref().is_none_or(|c| c.bytes() < 3 * v.len()) {
+                        // Raw, encoded and staged buffers live together.
+                        large
+                            .get_or_insert_with(|| pool.ledger().charge(Account::BuildWorkspace, 0))
+                            .resize(3 * v.len());
+                    }
                     self.raw.extend_from_slice(v);
                     if v.len() > TARGET - 4 {
                         self.seal(&mut data, &mut ends, 1)?;

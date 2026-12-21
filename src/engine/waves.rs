@@ -32,9 +32,9 @@ struct Budget {
 
 impl Budget {
     fn new(core: &Core, limit: usize) -> Self {
-        let piece = (limit / 64).min(16 << 20);
+        let piece = (limit / 48).min(64 << 20);
         let cache = (limit / 64).min(40 << 20);
-        let usable = limit - crate::chunk::free_reserve(Some(limit));
+        let usable = limit - core.chunks.accounting().2;
         // The weighted cuts aim for less than twice the mean. Include
         // an open output chunk and scratch before starting any sibling.
         let slot = 2 * piece + cache + crate::chunk::CHUNK_BYTES + scratch_bytes(core);
@@ -54,20 +54,46 @@ fn scratch_bytes(core: &Core) -> usize {
 }
 
 impl Core {
+    /// Large requests on disjoint partitions must not all spend the same
+    /// headroom. Take this turn before queuing or locking any partition.
+    pub(super) fn large_write(&self, bytes: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let pool = self.waves.as_ref()?;
+        let budget = pool.budget?;
+        let threshold =
+            (budget.usable / (64 * self.partitions.len())).max(crate::memtable::credit::STEP);
+        (bytes > threshold).then(|| pool.large.lock().unwrap())
+    }
+
     pub(super) fn enable_waves(&mut self) {
         let mut limits = Limits::new(self.memtable_budget as u64, self.background_threads);
-        let budget = self.memory_limit.map(|limit| Budget::new(self, limit));
-        if let Some(b) = budget {
+        let budget = self.memory_limit.map(|limit| {
+            let share = (limit / 12).min(320 << 20);
+            let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
+            let free = self.chunks.limit_arena(limit, self.partitions.len());
+            self.chunks
+                .ledger()
+                .configure_limits(share, 0, Some(limit), deletes, free);
+            self.active_charge_step = self
+                .active_charge_step
+                .min((limit / (384 * self.partitions.len())).max(1));
+            let b = Budget::new(self, limit);
+            limits.table = limits.table.min(limit as u64);
             limits.piece = b.piece as u64;
+            // Keep one decoded page per contributing table affordable.
+            let pages = b.cache / (32 << 10);
+            limits.wave = limits.wave.min(pages.max(1));
             limits.reservation = (b.usable / 2) as u64;
             limits.slices = limits.slices.max(limits.table.div_ceil(limits.piece));
-        }
+            b
+        });
         self.background = None;
         self.wide.park = true;
         self.bulk_ingest_min = usize::MAX;
         self.cohorts = cohorts::CohortQueue::new(limits.tables);
         self.waves = Some(Box::new(Pool {
             budget,
+            relief: Mutex::new(()),
+            large: Mutex::new(()),
             work: Condvar::new(),
             done: Condvar::new(),
             failed: AtomicBool::new(false),
@@ -106,6 +132,8 @@ type Hook = Arc<dyn Fn(Piece) -> Result<(), CompactionError> + Send + Sync>;
 
 pub(super) struct Pool {
     budget: Option<Budget>,
+    relief: Mutex<()>,
+    large: Mutex<()>,
     #[cfg(test)]
     before: Mutex<Option<Hook>>,
     state: Mutex<State>,
@@ -269,6 +297,45 @@ impl State {
 }
 
 impl Pool {
+    /// The caller holds no partition locks. Let already admitted work
+    /// finish before spending a rotation or an extra pass. A parked pool
+    /// answers immediately, even when only dropping a snapshot can help.
+    pub(super) fn relieve(
+        &self,
+        core: &Core,
+        ceiling: usize,
+        delete: bool,
+    ) -> Result<bool, UpdateError> {
+        let _turn = self.relief.lock().unwrap();
+        let used = || core.chunks.ledger().totals().used();
+        let drain = |seal, reclaim| {
+            let mut s = self.state.lock().unwrap();
+            s.parked = false;
+            if seal {
+                s.planner.seal_wave();
+            }
+            if reclaim {
+                s.planner.reclaim();
+            }
+            self.work.notify_all();
+            while !s.is_idle() && !s.stop && s.failure.is_none() && used() >= ceiling {
+                s = self.done.wait(s).unwrap();
+            }
+            core.check_writing()?;
+            Ok::<_, UpdateError>(used() < ceiling || !s.is_idle())
+        };
+        if used() < ceiling || drain(false, false)? || drain(true, false)? {
+            return Ok(true);
+        }
+        let floor = core.rotation_budget().div_ceil(16);
+        if core.freeze_if(|bytes| delete || bytes >= floor).is_some()
+            && (drain(false, false)? || drain(true, false)?)
+        {
+            return Ok(true);
+        }
+        drain(true, true)
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -477,13 +544,19 @@ impl Pool {
                         s = self.work.wait(s).unwrap();
                         continue;
                     }
-                    if s.tables.is_empty() {
+                    // The last worker can trim its cache. Leave room
+                    // for one mean interval and the open output chunk.
+                    let fixed = b.piece + scratch_bytes(core) + crate::chunk::CHUNK_BYTES;
+                    if s.tables.is_empty() && left < fixed {
                         s.parked = true;
                         self.done.notify_all();
                         s = self.work.wait(s).unwrap();
                         continue;
                     }
-                    drain = true;
+                    drain = !s.tables.is_empty();
+                    scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
+                } else {
+                    scratch.limit_gather(b.cache);
                 }
                 s.parked = false;
             }
@@ -578,9 +651,6 @@ impl Pool {
 
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
-        if let Some(b) = self.budget {
-            scratch.limit_gather(b.cache);
-        }
         while let Some(task) = self.next(core, &mut scratch) {
             let charge = if let Task::Piece(piece) = task {
                 let bytes = match piece.kind {
@@ -639,6 +709,7 @@ impl Pool {
                 drop(charge);
                 let mut s = self.state.lock().unwrap();
                 s.reserved -= b.slot;
+                self.done.notify_all();
                 self.work.notify_all();
                 self.changed(&s);
             }
@@ -1043,7 +1114,7 @@ fn packed<'a>(
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_captured(captured);
     builder.prefix_filter(prefix, bottom);
-    if bottom {
+    if bottom || core.memory_limit.is_some() {
         builder.limit_filter_build_bytes(0);
     }
     builder

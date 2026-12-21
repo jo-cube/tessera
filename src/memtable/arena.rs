@@ -16,7 +16,9 @@ use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use super::Key;
 use super::slots::Slots;
 use crate::block::{Record, Value};
-use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
+#[cfg(test)]
+use crate::chunk::CHUNK_BYTES;
+use crate::chunk::{Chunk, ChunkPool};
 
 /// A record's place: its page, counted from 1, and its offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,18 +203,15 @@ impl Arena {
         let len = parts.iter().map(|part| part.len()).sum();
         let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
         let open = &mut *open;
-        if len > CHUNK_BYTES {
+        let capacity = self.pool.arena_bytes();
+        if len > capacity {
             let number = open.pages;
             open.pages += 1;
             let chunk = Chunk::exact_parts(parts);
             self.keep(number, Page { chunk, used: len });
             return Row::new(number, 0);
         }
-        if open
-            .page
-            .as_ref()
-            .is_none_or(|p| p.used + len > CHUNK_BYTES)
-        {
+        if open.page.as_ref().is_none_or(|p| p.used + len > capacity) {
             self.close(open);
             open.number = open.pages;
             open.pages += 1;

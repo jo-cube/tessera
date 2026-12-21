@@ -391,6 +391,12 @@ impl Core {
                     return true;
                 }
             }
+            if let Some(pool) = &self.waves {
+                return missing.into_iter().all(|id| {
+                    pool.picture(id)
+                        .is_some_and(|pic| pic.newest().any(|row| row.at_or_after(&[]).is_some()))
+                });
+            }
             let shared = self.read_shared();
             missing
                 .into_iter()
@@ -415,6 +421,7 @@ impl Core {
         mut part: PartWriteGuard<'s>,
         p: usize,
         kind: WriteKind<'_>,
+        need: usize,
     ) -> Result<PartWriteGuard<'s>, UpdateError> {
         let mut ceiling = None;
         loop {
@@ -427,9 +434,9 @@ impl Core {
             if let Some(hold) = hold {
                 drop(part);
                 self.wait_for_progress(hold)?;
-            } else if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling) {
+            } else if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling, need) {
                 drop(part);
-                ceiling = Some(self.admit_unlocked(kind)?);
+                ceiling = Some(self.admit_sized(kind, need)?);
             } else {
                 return Ok(part);
             }
@@ -445,6 +452,7 @@ impl Core {
         parts: &[G],
         kind: WriteKind<'_>,
         ceiling: Option<usize>,
+        need: usize,
     ) -> bool {
         if self.memory_limit.is_none() {
             return true;
@@ -455,6 +463,7 @@ impl Core {
             return used < ceiling;
         }
         let (writer_ceiling, delete_reserve) = ledger.writer_limits();
+        let used = used.saturating_add(self.request_bytes(need));
         used < writer_ceiling
             || kind.is_delete()
                 && used < writer_ceiling.saturating_add(delete_reserve)
@@ -498,6 +507,29 @@ impl Core {
     /// relief; without a running worker the writer runs it itself. It is
     /// refused only when relief finds nothing more to free.
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
+        self.admit_sized(kind, 0)
+    }
+
+    fn request_bytes(&self, need: usize) -> usize {
+        if self.waves.is_some() {
+            // The last credit step may already cover a small write.
+            // An atomic request can exceed a rotation on its own. Leave
+            // room for a flush and an oversized compression buffer.
+            need.saturating_sub(crate::memtable::credit::STEP)
+                .saturating_add(
+                    need.saturating_sub(self.rotation_budget())
+                        .saturating_mul(2),
+                )
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn admit_sized(
+        &self,
+        kind: WriteKind<'_>,
+        need: usize,
+    ) -> Result<usize, UpdateError> {
         self.check_writing()?;
         let Some(limit) = self.memory_limit else {
             return Ok(usize::MAX);
@@ -523,11 +555,24 @@ impl Core {
             } else {
                 writer_ceiling
             };
+            let ceiling = ceiling.saturating_sub(self.request_bytes(need));
             // Cache charges can grow between the sample and eviction. A
             // drain can return more than we sampled, so check current usage.
             if used < ceiling
                 || self.shed_caches(used, ceiling) != 0 && ledger.totals().used() < ceiling
             {
+                return Ok(ceiling);
+            }
+            if let Some(pool) = &self.waves {
+                #[cfg(feature = "diagnostics")]
+                let _wait = (self.resources.waiting(), self.resources.memory_waiting());
+                if pool.relieve(self, ceiling, reserve_eligible)? {
+                    return Ok(ceiling);
+                }
+                let used = ledger.totals().used();
+                if used >= ceiling {
+                    return Err(UpdateError::MemoryLimit { used, limit });
+                }
                 return Ok(ceiling);
             }
             let relief = match self.background.as_deref() {
