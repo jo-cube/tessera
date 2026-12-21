@@ -6,6 +6,14 @@ memory, threading, checkpoints, errors and limits. Every option's default,
 range and trade-off lives in [docs/options.md](options.md); API method
 contracts live in rustdoc (`cargo doc --open`).
 
+Writes normally enter shared memtables. The engine freezes them in groups
+called cohorts. Overlapping keys can wait in sorted files while workers
+combine updates, then gather the winning values into packed files.
+A stripe is a set of packed files with disjoint key ranges. A fold merges
+stripes. Ordered appends and [bulk loads](#bulk-loading-and-write-heavy-tuning)
+can go straight to packed files. Reads and checkpoints see committed writes
+throughout this process. See [data flow](../ARCHITECTURE.md#data-flow).
+
 ## Recipes
 
 ### Materialized view rebuilt from a log
@@ -134,24 +142,15 @@ engine.checkpoint()?;
   [docs/performance.md](performance.md#tuning-trade-offs) for `block_size`,
   `memtable_size`, `background_threads` and `compression`
   trade-offs.
-- **Many writers of independent updates:** first group updates into larger
-  batches if you can. Batches of hundreds of operations are
-  faster than small ones, and with `Engine::write` stay atomic. If batches
-  must stay small and their records are independent, `Engine::write_each` lets them
-  proceed in parallel on different partitions, where `write` makes
-  overlapping batches spanning partitions take turns; see
-  [its guarantees](#operations-and-consistency).
-  - **When it pays:** three or more threads writing at full speed. Point
-    reads beside them also wait much less than beside small `write` batches.
-  - **When it does not:** two writers can be somewhat slower than with
-    `write`, for example on separate, interleaved keys: they no longer move
-    in step, so each memtable covers more scattered keys and flushing costs
-    more. Calls confined to one partition and batches qualifying for bulk
-    ingestion take the atomic path. Measure with your own workload.
-  - **What must stay on `write`:** anything that must apply whole, such as
-    rows with their indexes or state with its source offsets. A checkpoint
-    taken during a `write_each` call may hold only part of it, so write a
-    durable source offset with `write`, after the call returns.
+- **Independent updates from several writers.** Batch updates to amortize
+  coordination. When a batch spans partitions, `write_each` can let other
+  writers make progress between parts. Calls confined to one partition
+  and batches qualifying for bulk ingestion take the atomic path. Measure
+  with your own key distribution and batch sizes.
+- **Related writes.** Keep rows and indexes, or state and source offsets,
+  together with `write`. A checkpoint during `write_each` can capture
+  only some operations. Advance a durable offset after all operations
+  succeed, and allow for replay if the process stops before that advance.
 
   Retry the unapplied positions only when that is safe against writes in
   between, as in an idempotent replay where each key has one writer:
@@ -177,7 +176,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   keyspaces of the same engine; later operations on a key win, and a failed
   batch applies nothing. A batch referencing a dropped keyspace fails whole
   with `ErrorKind::KeyspaceDropped`. `Engine::write_each` applies a batch in
-  parts, each the operations that share a partition.
+  parts. Each contains operations that share a partition.
   Each part is atomic and admitted like a write of its own; operations on one
   key apply in batch order; other writes may apply between parts; reads,
   snapshots and checkpoints taken during the call may hold any parts applied
@@ -216,17 +215,17 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   `Engine::keyspace_with`. For `<item>/<location>/<date>` keys, use
   `PrefixFilter::Segments { delim: b'/', count: 2 }` when scans only query
   `<item>/<location>/`, or `PrefixFilter::SegmentsUpTo { delim: b'/', count: 2 }`
-  when they query both `<item>/` and `<item>/<location>/`. A scan prefix uses a
-  level only if it includes that level's trailing delimiter: `b"42/7/"` uses
-  level 2, while `b"42/7"` uses level 1 under `SegmentsUpTo` and nothing under
-  `Segments`.
+  when they query both `<item>/` and `<item>/<location>/`. The trailing delimiter
+  completes a segment. With `SegmentsUpTo`, `b"42/7/"` can use the first
+  two segments and `b"42/7"` only the first. The two-segment rule alone
+  cannot filter the latter scan.
 - **Batches:** a `WriteBatch` whose keys share a partition key locks one
   partition through its write queue; one spanning partitions locks each in
   ascending order.
 - `Engine::existing_keyspace(name)` opens a keyspace only if it exists
   (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
   order.
-- Names are 1–64 bytes of ASCII `[A-Za-z0-9_.-]`.
+- Check [limits](#limits) for valid names and keyspace counts.
 - `Engine::drop_keyspace(name)` removes a keyspace and retires its runs at once
   (snapshots taken before keep reading it); its handles and batches fail with
   `KeyspaceDropped`. Recreating the name starts an empty keyspace with a new
@@ -304,8 +303,7 @@ each check. If relief fails, it discards the private files.
 
 ### Waits
 
-Writers can wait for a partition, for earlier sequence numbers to commit,
-for room in the frozen queue, for an overlapping ingestion or for memory
+Writers can wait for a partition or a batch leader, for room in the frozen queue, for an overlapping ingestion or for memory
 relief. Workers publish complete cohorts in order. A slow early job can
 therefore hold back later ones. Writers release partition locks before
 waiting for background progress. Readers can keep using the published
@@ -327,9 +325,8 @@ proportion to what each holds, before anything else.
 | Hot keys scattered over the key space | Record cache, not the block cache |
 | Point lookups through snapshots | Block cache (the record cache skips snapshots) |
 
-With both on, the record cache answers first; a read that misses it then
-looks in the block cache, so a miss pays both lookups. Each reader thread
-keeps its last two decoded blocks.
+For a latest-state get, the record cache can answer first. A miss may
+lead to a packed block lookup. Each reader has two decode buffers.
 The shared block cache helps when other threads request those blocks too.
 
 #### Record cache
@@ -399,23 +396,34 @@ pages bypass this cache.
 
 ### Checking a wave catalog
 
-With the `diagnostics` feature, stop writes and
-use `EngineDiagnostics::flush` followed by `wait_for_compaction`. The first
-publishes active tables. The second seals open waves and waits for runnable
-work, including dictionary training. Check both results before sampling.
+For measurements with the hidden `diagnostics` feature, stop writing and
+check both calls below. The first publishes active tables. The second seals
+open waves and waits for runnable work, including dictionary training.
+It leaves future folds on their deadlines.
 
-- **Drained** means `background_status()` reports a running pool with
-  `busy == false`, and `engine_stats()` shows zero `frozen_tables` and
-  `level0_runs`. A job parked for memory still counts as busy.
-- **Fully tidied** also requires `levels <= 1` and
-  `diagnostics::cascades(&engine) == 0`. This last count includes a single
-  stripe due for a dictionary rewrite. A quiet store can still owe this
-  work after draining. `diagnostics::compact_step` can request it early.
+```rust,ignore
+use tessera::diagnostics::{self, EngineDiagnostics};
 
-The counters example prints both observations in `wave_state`. Its
-`--settle` flag requests eager compaction and `--worst` samples a bounded
-update burst.
+engine.flush()?;
+engine.wait_for_compaction()?;
+let status = engine.background_status();
+let stats = engine.engine_stats();
+let drained = status.running && !status.busy
+    && stats.frozen_tables == 0 && stats.waiting_files == 0;
+let tidy = drained && stats.max_stripes <= 1
+    && diagnostics::pending_folds(&engine) == 0;
+```
 
+A job parked for memory still counts as busy. After draining, even a
+single stripe can be due for a dictionary rewrite. To advance those
+deadlines, use `while diagnostics::advance_folds(&engine)? {}` and sample
+again. The loop can finish with work still parked.
+
+`stats.max_waiting_rows` and `stats.max_stripes` are maxima across keyspaces.
+`stats.waiting_files` is a total. Use `engine.keyspace_stats()` for each
+keyspace's `waiting_rows`, `waiting_files` and `stripes`. The
+[counters example](../tools/README.md) reports `drained` and `tidy` in
+`wave_state`.
 
 ### Threads and handles
 
@@ -469,7 +477,7 @@ checkpoint.
   records, Bloom filter membership, sequence bounds and cross-run consistency
   before starting workers. Invalid data gives `ErrorKind::Corruption`.
   File access and thread startup failures give `ErrorKind::Io`.
-  Table records return to memtables that flush in the background after opening.
+  Table records return as frozen cohorts for background flushing.
   The manifest must include a catalog. A missing catalog or unsupported
   manifest version gives `ErrorKind::Corruption` with the reason. Waiting keys
   and values occupy separate files under `runs/`.
@@ -487,7 +495,7 @@ dir/
 The accepted [format versions](../ARCHITECTURE.md#checkpoints) are explicit;
 an incompatible manifest fails with
 `"unsupported manifest version N"`. See
-[Versioning and compatibility](releases.md#versioning-and-compatibility).
+[Moving to a new format](releases.md#moving-to-a-new-format).
 Durability requires a local POSIX filesystem with working file/directory
 `fsync` and atomic rename; network filesystems and external writers are
 unsupported, and CRC-32 detects accidental corruption rather than tampering.
@@ -508,16 +516,16 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
 | `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |
 | `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
-| `Corruption` | stored data failed integrity checks or conflicting copies exist | restore from backup |
+| `Corruption` | unsupported format or failed integrity check | check the reason, then migrate or restore a backup |
 | `Stopped` | engine was closed | stop using the handle |
 | `Background` | a worker failed or the writer applying a group panicked | report a bug |
 
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panic during a background build is reported by `Engine::close`
 as `ErrorKind::Background`. The inputs of a failed build stay readable.
-The next writer restarts the pool. A repeated panic returns
-`Background`, a damaged input returns `Corruption` and a refused allocation
-can return `MemoryLimit`. A refused atomic write uses no sequence number.
+The next writer can resume the pool. A repeated panic can reach that
+writer as `Background`. A damaged input gives `Corruption`. A refused
+atomic write uses no sequence number.
 
 ### Limits
 
