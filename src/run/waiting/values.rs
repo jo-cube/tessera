@@ -14,7 +14,7 @@ use std::collections::HashMap;
 pub(super) const SLOT_BITS: usize = 6;
 pub(super) const SLOTS: usize = 1 << SLOT_BITS;
 pub(super) const TARGET: usize = 32 << 10;
-const SHORT_PAGE: usize = 2 << 10;
+const SHORT_PAGE: usize = 1 << 10;
 const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);
 const SCAN_PAGES: usize = (2 << 20) / TARGET;
 // One page per table in a full wave, plus room for flush slice boundaries.
@@ -226,16 +226,16 @@ impl<'d> Flush<'d> {
             short_pages: false,
         }
     }
-    fn full(&self, slots: usize, next: usize) -> bool {
-        // If slots fill before bytes and compression is modest, a lookup
-        // otherwise decodes dozens of neighbours. Keep large values together
-        // and let dense pages use the full window.
-        let target = if self.short_pages && next <= TARGET / SLOTS {
-            SHORT_PAGE
-        } else {
-            TARGET
-        };
-        slots == SLOTS || slots > 0 && self.raw.len() + next + (slots + 2) * 2 > target
+    fn full(&mut self, slots: usize, next: usize) -> bool {
+        // Short fixed-width values can fill all the slots before bytes
+        // become scarce. Keep at least four together to amortize the
+        // frame. Variable-length records benefit from a wider window.
+        if next > TARGET / SLOTS || self.raw.len() != slots * next {
+            self.short_pages = false;
+        }
+        slots == SLOTS
+            || slots > 0 && self.raw.len() + next + (slots + 2) * 2 > TARGET
+            || self.short_pages && slots >= 4 && self.raw.len() + next > SHORT_PAGE
     }
     fn seal(
         &mut self,
@@ -256,9 +256,7 @@ impl<'d> Flush<'d> {
         let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
         if self.encoder.codec() == Codec::Zstd {
             self.compressed_raw += raw.len();
-            self.short_pages = (slots == SLOTS || self.short_pages)
-                && raw.len() <= slots * (TARGET / SLOTS + 2) + 2
-                && self.compressed.len() * 8 > raw.len();
+            self.short_pages &= self.compressed.len() * 8 > raw.len();
         }
         let hdr = frame::header(self.encoder.codec(), layout, raw.len(), &self.compressed);
         data.extend_from_slice(&hdr);
@@ -332,7 +330,7 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
-        self.short_pages = false;
+        self.short_pages = self.encoder.codec() == Codec::Zstd;
         // Limit the bytes pinned by a reference to one surviving page.
         let backing = if pool.ledger().writer_limits().0 == usize::MAX {
             CHUNK_BYTES
@@ -454,7 +452,7 @@ impl<'d> Flush<'d> {
         rows: impl Iterator<Item = Record<'a>>,
     ) -> Result<Stream, Error> {
         self.raw.clear();
-        self.short_pages = false;
+        self.short_pages = self.encoder.codec() == Codec::Zstd;
         let mut keys = Encoder::new(n, crate::PrefixFilter::None);
         let mut sources = Vec::new();
         let mut data = Vec::new();

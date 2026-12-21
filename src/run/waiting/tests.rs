@@ -787,8 +787,26 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
         );
     }
     let page = |i: usize| Position::seek(&files[0], &keys[i]).unwrap().unwrap().page();
+    assert_ne!(page(0), page(4));
     assert_ne!(page(values::SLOTS), page(values::SLOTS + 8));
     assert_eq!(page(3 * values::SLOTS - 16), page(3 * values::SLOTS - 1));
+    let varied = keys
+        .iter()
+        .zip(&short)
+        .enumerate()
+        .map(|(i, (key, value))| Record {
+            key,
+            seq: 1,
+            value: Value::Bytes(&value[..256 - i % 2]),
+        });
+    let stream = Flush::new(Codec::Zstd, None).flush(&pool, varied).unwrap();
+    assert_eq!(
+        Position::seek(&stream, &keys[0]).unwrap().unwrap().page(),
+        Position::seek(&stream, &keys[values::SLOTS - 1])
+            .unwrap()
+            .unwrap()
+            .page()
+    );
     for codec in [Codec::None, Codec::Zstd] {
         let mut flush = Flush::new(codec, None);
         let lengths: Vec<_> = std::iter::repeat_n(8, values::SLOTS + 1)
