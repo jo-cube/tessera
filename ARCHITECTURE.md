@@ -481,8 +481,12 @@ the scheduler.
 Writers waiting for a slot sleep on the queue. Workers sleep on planner
 changes, with one worker tracking the next keyspace silence deadline.
 Writers press when the previous work is still outstanding at handover.
-Otherwise workers are free to work ahead. A second without
-a new cohort marks it still. An explicit settle also marks it still.
+Otherwise workers are free to work ahead. After a second without a new
+cohort the keyspace becomes still. If the active-tail watch is armed and
+writes continued since the last check, workers check again a second later,
+up to five seconds from handover. The watch covers the store, so writes in
+another keyspace can also cause this bounded delay. An explicit settle
+marks the keyspace still immediately.
 It drains eligible work without advancing quiet time.
 
 A keyspace folds the widest suffix in which the newer stripes together

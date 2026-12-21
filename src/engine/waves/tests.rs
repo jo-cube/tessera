@@ -974,9 +974,9 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
     {
         let mut state = pool.state.lock().unwrap();
         assert_eq!(state.tidies.len(), 1);
-        state.quiet(Some(at - Duration::from_nanos(1)));
+        state.quiet(Some(at - Duration::from_nanos(1)), None);
         assert!(state.planner.idle());
-        state.quiet(Some(at));
+        state.quiet(Some(at), None);
         assert!(!state.planner.idle());
         assert!(state.tidies.is_empty());
     }
@@ -990,6 +990,24 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
         Some([0; 128].as_slice())
     );
     assert_eq!(ks.get(&key).unwrap().unwrap(), [3]);
+    {
+        let shared = e.core.read_shared();
+        let mut state = pool.state.lock().unwrap();
+        let start = Instant::now();
+        let seq = e.core.current_seq();
+        let live = &shared.keyspaces[&id];
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(Some(start + SILENCE), Some(seq + 1));
+        assert_eq!(state.earliest_deadline(), Some(start + 2 * SILENCE));
+        state.quiet(Some(start + 2 * SILENCE), Some(seq + 1));
+        assert!(state.deadlines.is_empty());
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(Some(start + TAIL_PERIOD), Some(seq + 2));
+        assert!(state.deadlines.is_empty());
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(None, None);
+        assert!(state.deadlines.is_empty());
+    }
     e.close().unwrap();
 }
 

@@ -96,7 +96,7 @@ impl Pool {
                     context: live.dictionaries.clone(),
                     prefix: live.prefix_filter.clone(),
                     live: live.live.clone(),
-                    last: None,
+                    silence: None,
                     tidy: None,
                 },
             );

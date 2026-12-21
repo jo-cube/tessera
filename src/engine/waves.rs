@@ -249,8 +249,16 @@ pub(super) struct Space {
     // Planning can run ahead of publication. Only this bound belongs
     // to the pinned picture, including deletes that produced no file.
     published_high: Option<Vec<u8>>,
-    last: Option<Instant>,
+    silence: Option<Silence>,
     tidy: Option<(Instant, u64)>,
+}
+
+/// A new cohort restarts the watch. Activity in other keyspaces can
+/// postpone a quiet space only until this watch expires.
+struct Silence {
+    at: Instant,
+    until: Instant,
+    through: u64,
 }
 
 impl Space {
@@ -300,29 +308,47 @@ impl State {
                     live: live.live.clone(),
                     high: None,
                     published_high: None,
-                    last: None,
+                    silence: None,
                     tidy: None,
                 },
             );
         }
         let space = self.spaces.get_mut(&id).unwrap();
-        let last = space.last.replace(now);
+        let previous = space.silence.replace(Silence {
+            at: now + SILENCE,
+            until: now + TAIL_PERIOD,
+            through: core.current_seq(),
+        });
         if let Some((at, _)) = space.tidy.take() {
             self.tidies.remove(&(at, id));
         }
-        if let Some(last) = last {
-            self.deadlines.remove(&(last + SILENCE, id));
+        if let Some(previous) = previous {
+            self.deadlines.remove(&(previous.at, id));
         }
         self.deadlines.insert((now + SILENCE, id));
         self.planner.set_writers(id, writers);
     }
 
-    fn quiet(&mut self, now: Option<Instant>) {
+    fn quiet(&mut self, now: Option<Instant>, growing: Option<u64>) {
         while let Some(&(deadline, id)) = self.deadlines.first() {
             if now.is_some_and(|now| deadline > now) {
                 break;
             }
             self.deadlines.pop_first();
+            let space = self.spaces.get_mut(&id).unwrap();
+            let mut watch = space.silence.take().unwrap();
+            // A slow stream can fill the next table over several checks.
+            // Require both a substantial active tail and fresh writes.
+            if let (Some(now), Some(through)) = (now, growing)
+                && now < watch.until
+                && through != watch.through
+            {
+                watch.through = through;
+                watch.at = (now + SILENCE).min(watch.until);
+                self.deadlines.insert((watch.at, id));
+                space.silence = Some(watch);
+                continue;
+            }
             self.planner.set_writers(id, Writers::Still);
             self.schedule_tidy(id);
         }
@@ -639,8 +665,8 @@ impl Pool {
         if let Some((at, _)) = space.tidy {
             s.tidies.remove(&(at, id));
         }
-        if let Some(last) = space.last {
-            s.deadlines.remove(&(last + SILENCE, id));
+        if let Some(watch) = &space.silence {
+            s.deadlines.remove(&(watch.at, id));
         }
         self.work.notify_all();
         self.done.notify_all();
@@ -681,7 +707,7 @@ impl Pool {
             self.resume(core, &mut s);
         }
         s.parked = false;
-        s.quiet(None);
+        s.quiet(None, None);
         self.work.notify_all();
         while !s.is_idle() && s.failure.is_none() && !s.stop {
             s = self.done.wait(s).unwrap();
@@ -694,7 +720,7 @@ impl Pool {
 
     #[cfg(test)]
     pub(super) fn quiet_now(&self) {
-        self.state.lock().unwrap().quiet(None);
+        self.state.lock().unwrap().quiet(None, None);
         self.work.notify_all();
     }
 
@@ -711,7 +737,7 @@ impl Pool {
             return Ok(false);
         }
         let before = s.status.compactions;
-        s.quiet(Some(at));
+        s.quiet(Some(at), None);
         drop(s);
         self.settle(core)?;
         Ok(self.state.lock().unwrap().status.compactions > before)
@@ -741,7 +767,8 @@ impl Pool {
                 }
             }
             if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-                s.quiet(Some(Instant::now()));
+                let growing = (s.tail.is_some() || s.tail_busy).then(|| core.current_seq());
+                s.quiet(Some(Instant::now()), growing);
             }
             if !s.tail_busy
                 && s.tail
