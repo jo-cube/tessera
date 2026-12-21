@@ -1241,6 +1241,14 @@ impl Pool {
             .map_err(data_error)?;
         drop(cohort);
         let mut s = self.state.lock().unwrap();
+        #[cfg(feature = "diagnostics")]
+        if s.tables[&piece.job].slices.len() + 1 == piece.of as usize {
+            // Observers can unwind. Keep this slice claimed and its peers
+            // intact until the last fallible callback has returned.
+            drop(s);
+            diagnostics::observe_flush(core);
+            s = self.state.lock().unwrap();
+        }
         let last = s.planner.finish_slice(piece);
         let table = s.tables.get_mut(&piece.job).unwrap();
         table.slices.insert(piece.index, slice);
@@ -1252,8 +1260,6 @@ impl Pool {
         let slices = std::mem::take(&mut table.slices);
         drop(s);
         let (held, batches) = flush::assemble(&core.chunks, slices);
-        #[cfg(feature = "diagnostics")]
-        diagnostics::observe_flush(core);
         let mut shared = core.write_shared();
         let mut s = self.state.lock().unwrap();
         s.tables.get_mut(&piece.job).unwrap().batches = batches;
