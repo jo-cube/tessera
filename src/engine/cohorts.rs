@@ -51,6 +51,7 @@ struct QueueState {
     visible: Arc<[Arc<Cohort>]>,
     frozen_epoch: u64,
     timing_rotations: u64,
+    draining: usize,
     published_epoch: u64,
     in_release: Vec<u64>,
     released_epoch: u64,
@@ -80,7 +81,23 @@ pub(super) struct CohortQueue {
     pub(super) waits: AtomicUsize,
 }
 
+/// Once the ingest gate excludes every conflicting key, new freezes
+/// must not keep extending the set of plans the ingest has to drain.
+pub(super) struct Drain<'a>(&'a CohortQueue);
+
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        self.0.lock().draining -= 1;
+        self.0.room_cv.notify_all();
+    }
+}
+
 impl CohortQueue {
+    pub(super) fn drain(&self) -> Drain<'_> {
+        self.lock().draining += 1;
+        Drain(self)
+    }
+
     pub(super) fn new(max_frozen: usize) -> Self {
         Self {
             has_frozen: AtomicBool::new(false),
@@ -157,7 +174,8 @@ impl CohortQueue {
         self.lock().active_id
     }
     pub(super) fn has_room(&self) -> bool {
-        self.lock().entries.len() < self.max_frozen
+        let s = self.lock();
+        s.draining == 0 && s.entries.len() < self.max_frozen
     }
     pub(super) fn failure(&self) -> Option<BackgroundError> {
         self.lock().failure.clone()
@@ -260,7 +278,7 @@ impl CohortQueue {
     /// if the worker failed with a frozen cohort still queued.
     pub(super) fn wait_room(&self, seen: Option<u64>, cancelled: impl Fn() -> bool) -> bool {
         self.wait_while(&self.room_cv, true, |s| {
-            let room = s.entries.len() < self.max_frozen;
+            let room = s.draining == 0 && s.entries.len() < self.max_frozen;
             if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {

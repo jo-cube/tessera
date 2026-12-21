@@ -450,6 +450,7 @@ impl Pool {
         core: &Core,
         shared: &SharedState,
         batches: Vec<(u32, catalog::Batch)>,
+        commit: impl FnOnce(),
     ) -> Vec<Arc<Picture>> {
         let mut s = self.state.lock().unwrap();
         let mut retired = Vec::with_capacity(batches.len());
@@ -478,6 +479,7 @@ impl Pool {
         }
         let mut pictures = self.pictures.lock().unwrap();
         pictures.extend(next);
+        commit();
         core.gates.dir_version.fetch_add(1, Ordering::Release);
         drop(pictures);
         s.parked = false;

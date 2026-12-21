@@ -1174,3 +1174,58 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
         check(&mut snap.reader(), &ks, &model);
     }
 }
+
+#[test]
+fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
+    let e = engine(1);
+    let ks = e.ks();
+    let pool = e.core.waves.as_ref().unwrap();
+    let before = e.snapshot();
+    for turn in 0..3u32 {
+        let mut batch = WriteBatch::new();
+        for i in 0..256u32 {
+            batch.put(&ks, &(turn * 256 + i).to_be_bytes(), &[42; 256]);
+        }
+        let building = e.clone();
+        *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+            assert_eq!(
+                building.engine_stats().build_workspace_bytes,
+                crate::run::workspace_estimate([])
+            );
+        }));
+        e.write(&batch).unwrap();
+        let picture = pool.picture(ks.id()).unwrap();
+        assert_eq!(picture.depth(), 1);
+        assert_eq!(picture.waiting_rows(), 0);
+        assert_eq!(
+            picture.packed_runs().iter().map(Run::len).sum::<usize>(),
+            (turn as usize + 1) * 256
+        );
+    }
+    let blocks = || e.core.chunks.counters().blocks_compressed;
+    let built = blocks();
+    assert_ne!(built, 0);
+    e.wait_for_compaction().unwrap();
+    assert_eq!(blocks(), built);
+    assert_eq!(before.reader().get(&ks, &0u32.to_be_bytes()).unwrap(), None);
+    assert_eq!(ks.get(&767u32.to_be_bytes()).unwrap(), Some(vec![42; 256]));
+}
+
+#[test]
+fn refusing_a_bulk_build_releases_all_its_unpublished_runs() {
+    let limit = 8 << 20;
+    let e = limited_engine(limit);
+    let ks = e.ks();
+    let mut batch = WriteBatch::new();
+    for i in 0..256u32 {
+        batch.put(&ks, &i.to_be_bytes(), &[9; 32 << 10]);
+    }
+    let err = e.ingest_sorted(&batch).unwrap_err();
+    assert!(matches!(err, UpdateError::MemoryLimit { .. }));
+    assert_eq!(e.core.current_seq(), 0);
+    assert!(ks.get(&0u32.to_be_bytes()).unwrap().is_none());
+    assert_eq!(e.engine_stats().build_workspace_bytes, 0);
+    let peak = e.core.chunks.ledger().peak_used.load(Ordering::SeqCst);
+    assert!(peak <= limit + limit / 20, "charged {peak} bytes");
+    assert_eq!(ks.put_seq(b"k", b"ok"), Ok(1));
+}

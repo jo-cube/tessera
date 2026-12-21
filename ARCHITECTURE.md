@@ -340,7 +340,10 @@ stripe for the start of a random load.
 
 Bulk ingestion builds packed files directly and drains earlier frozen
 cohorts and overlapping active keys before publishing all affected
-pictures together. Disjoint appends extend the newest free stripe.
+pictures together. A sorted batch borrows the caller's keys unless
+a table needs checking. Once the key gate excludes active overlap, the
+last drain holds back new freezes so unrelated writes cannot prolong it.
+Disjoint appends extend the newest free stripe.
 An overlapping batch seals earlier waiting rows and takes its place
 above them as an already completed gather.
 

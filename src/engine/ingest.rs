@@ -83,6 +83,33 @@ pub(super) struct BatchKeys {
 }
 
 impl BatchKeys {
+    fn stage(batch: &WriteBatch, sorted: bool, key_bytes: usize) -> Arc<Self> {
+        let mut stored = Vec::with_capacity(key_bytes);
+        let mut indexed_keys = Vec::with_capacity(batch.len());
+        for (index, (keyspace, key, _)) in batch.records().enumerate() {
+            let start = stored.len();
+            stored.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
+            stored.extend_from_slice(key);
+            indexed_keys.push(IndexedKey {
+                operation: index,
+                span: start..stored.len(),
+            });
+        }
+        if !sorted {
+            let stored_key = |entry: &IndexedKey| &stored[entry.span.clone()];
+            indexed_keys.sort_unstable_by(|a, b| {
+                stored_key(a)
+                    .cmp(stored_key(b))
+                    .then_with(|| b.operation.cmp(&a.operation))
+            });
+            indexed_keys.dedup_by(|a, b| stored_key(a) == stored_key(b));
+        }
+        Arc::new(Self {
+            stored,
+            indexed: indexed_keys,
+        })
+    }
+
     fn key(&self, entry: &IndexedKey) -> &[u8] {
         &self.stored[entry.span.clone()]
     }
@@ -243,6 +270,102 @@ impl Core {
         Ok(built)
     }
 
+    fn drain_ingest<'a>(
+        &'a self,
+        gate: &mut IngestGate<'_>,
+        mut guards: Vec<PartWriteGuard<'a>>,
+        accepted_epoch: u64,
+    ) -> Result<Vec<PartWriteGuard<'a>>, UpdateError> {
+        let touched = gate.touched;
+        let batch_keys = gate.keys;
+        let keys = || batch_keys.keys();
+        let lo = keys().next().expect("a nonempty batch");
+        let hi = keys().last().expect("a nonempty batch");
+        // Freeze the accepted active cohort before waiting without its locks.
+        // A later rotation leaves only exact overlap checks to do below.
+        let may_overlap = guards.iter().any(|part| {
+            let first = |record: Record<'_>| Some(record.key <= hi);
+            part.active.latest().find_from(Key::plain(lo), first) == Some(true)
+        });
+        let mut drained = false;
+        let mut drain = None;
+        if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
+            drop(guards);
+            let mut all = self.write_all_partitions();
+            let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
+                && self.cohorts.has_room())
+            .then(|| self.freeze_cohort(&mut all, false, false))
+            .flatten()
+            .map(|(epoch, _)| epoch);
+            drop(all);
+            if let Some(epoch) = frozen_epoch {
+                self.wait_for_cohort(epoch)?;
+                drained = true;
+                #[cfg(test)]
+                self.after_ingest_drain();
+            }
+            guards = self.write_partitions(touched);
+        }
+        // Each drain freezes any active copy of a batch key and flushes every
+        // cohort frozen so far. Batch keys found again after a drain were
+        // rewritten meanwhile, so the gate holds back writes of the batch
+        // keys and the next drain is the last.
+        loop {
+            self.check_writing()?;
+            if self.level0_full() {
+                drop(guards);
+                self.wait_for_progress(Hold::Stop)?;
+            } else {
+                let visible = self.cohorts.visible();
+                let active = guards
+                    .iter()
+                    .any(|part| overlaps(&part.active.latest(), lo, keys()));
+                let frozen_epoch = if self.waves.is_some() {
+                    // Even disjoint keys can already be encoded as a stripe extension.
+                    visible.last().map(|cohort| cohort.epoch)
+                } else {
+                    visible
+                        .iter()
+                        .rev()
+                        .find(|cohort| {
+                            touched.iter().any(|&p| {
+                                cohort
+                                    .table(p)
+                                    .is_some_and(|table| overlaps(&table.view(), lo, keys()))
+                            })
+                        })
+                        .map(|cohort| cohort.epoch)
+                };
+                drop(visible);
+                if frozen_epoch.is_none() && !active {
+                    break;
+                }
+                if self.waves.is_some() && !active {
+                    drain.get_or_insert_with(|| self.cohorts.drain());
+                }
+                if (drained || drain.is_some()) && !gate.held {
+                    gate.close(&mut guards);
+                }
+                let seen = self.cohorts.current_epoch();
+                drop(guards);
+                if active {
+                    self.rotate_all(Some(seen), 0, true);
+                }
+                let target = if active {
+                    self.cohorts.current_epoch()
+                } else {
+                    frozen_epoch.unwrap_or(seen)
+                };
+                self.wait_for_cohort(target)?;
+                drained = true;
+            }
+            #[cfg(test)]
+            self.after_ingest_drain();
+            guards = self.write_partitions(touched);
+        }
+        Ok(guards)
+    }
+
     pub(super) fn ingest_batch(
         &self,
         batch: &WriteBatch,
@@ -262,57 +385,37 @@ impl Core {
         let key_workspace = size
             .key_bytes
             .saturating_add(batch.len().saturating_mul(size_of::<IndexedKey>()));
-        // Charged as build workspace, which a full writer waits for: the
-        // key scratch keeps it above zero until publication.
+        // A sorted batch is already in builder order. Delay copying its
+        // keys until there really is an active or frozen table to check.
+        let direct = self.waves.is_some() && sorted;
         let workspace = crate::run::workspace_estimate_for([], self.target_block_compressed)
-            .saturating_add(key_workspace);
+            .saturating_add(if direct { 0 } else { key_workspace });
         self.ingest_room(workspace)?;
         let mut charge = self
             .chunks
             .ledger()
             .charge(crate::ledger::Account::BuildWorkspace, workspace);
-        // Sort the keys once for both run building and memtable overlap
-        // checks. Keep the position of the last operation for each key so
-        // the builder can borrow values directly from the batch.
-        let mut stored = Vec::with_capacity(size.key_bytes);
-        let mut indexed_keys = Vec::with_capacity(batch.len());
-        let mut logical: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut batch_keys = (!direct).then(|| BatchKeys::stage(batch, sorted, size.key_bytes));
+        let mut built = if let Some(keys) = &batch_keys {
+            self.build_ingestion(
+                keys.indexed
+                    .iter()
+                    .map(|entry| batch.record(entry.operation)),
+            )?
+        } else {
+            self.build_ingestion(batch.records())?
+        };
         let mut accepted: BTreeMap<u32, usize> = BTreeMap::new();
-        for (index, (keyspace, key, value)) in batch.records().enumerate() {
-            *accepted.entry(keyspace).or_default() += accepted_bytes(keyspace, key, value);
-            let start = stored.len();
-            stored.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
-            stored.extend_from_slice(key);
-            indexed_keys.push(IndexedKey {
-                operation: index,
-                span: start..stored.len(),
-            });
-            *logical.entry(keyspace).or_default() += crate::run::input_len(key, value);
+        if self.waves.is_none() {
+            let mut logical: BTreeMap<u32, usize> = BTreeMap::new();
+            for (keyspace, key, value) in batch.records() {
+                *accepted.entry(keyspace).or_default() += accepted_bytes(keyspace, key, value);
+                *logical.entry(keyspace).or_default() += crate::run::input_len(key, value);
+            }
+            for space in &mut built {
+                space.logical = logical[&space.keyspace];
+            }
         }
-        if !sorted {
-            let stored_key = |entry: &IndexedKey| &stored[entry.span.clone()];
-            indexed_keys.sort_unstable_by(|a, b| {
-                stored_key(a)
-                    .cmp(stored_key(b))
-                    .then_with(|| b.operation.cmp(&a.operation))
-            });
-            indexed_keys.dedup_by(|a, b| stored_key(a) == stored_key(b));
-        }
-        // A closed gate shares the key scratch with writers, still charged.
-        let batch_keys = Arc::new(BatchKeys {
-            stored,
-            indexed: indexed_keys,
-        });
-        let mut built = self.build_ingestion(
-            batch_keys
-                .indexed
-                .iter()
-                .map(|entry| batch.record(entry.operation)),
-        )?;
-        for space in &mut built {
-            space.logical = logical.get(&space.keyspace).copied().unwrap_or(0);
-        }
-        drop(logical);
         #[cfg(test)]
         {
             let hook = self.after_ingest_build.lock().unwrap().take();
@@ -333,7 +436,7 @@ impl Core {
             .map(Run::raw_len)
             .sum();
         // Overlap checks still use the key scratch after the builders finish.
-        charge.resize(key_workspace);
+        charge.resize(if direct { 0 } else { key_workspace });
         let batches = self.waves.as_ref().map(|_| {
             built
                 .drain(..)
@@ -359,109 +462,40 @@ impl Core {
             })
             .collect();
         self.wait_for_cohort(accepted_epoch)?;
-        let keys = || batch_keys.keys();
-        let lo = keys().next().expect("a nonempty batch");
-        let hi = keys().last().expect("a nonempty batch");
         let touched = batch.partitions();
-        let mut gate = IngestGate {
-            core: self,
-            touched: &touched,
-            keys: &batch_keys,
-            held: false,
-        };
+        let mut gate = None;
         let mut guards = self.write_partitions(&touched);
         batch.check_live()?;
-        // Freeze the accepted active cohort before waiting without its locks.
-        // A later rotation leaves only exact overlap checks to do below.
-        let may_overlap = guards.iter().any(|part| {
-            let first = |record: Record<'_>| Some(record.key <= hi);
-            part.active.latest().find_from(Key::plain(lo), first) == Some(true)
-        });
-        let mut drained = false;
-        if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
-            drop(guards);
-            let mut all = self.write_all_partitions();
-            let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
-                && self.cohorts.has_room())
-            .then(|| self.freeze_cohort(&mut all, false, false))
-            .flatten()
-            .map(|(epoch, _)| epoch);
-            drop(all);
-            if let Some(epoch) = frozen_epoch {
-                self.wait_for_cohort(epoch)?;
-                drained = true;
-                #[cfg(test)]
-                self.after_ingest_drain();
-            }
-            guards = self.write_partitions(&touched);
-        }
-        // Each drain freezes any active copy of a batch key and flushes every
-        // cohort frozen so far. Batch keys found again after a drain were
-        // rewritten meanwhile, so the gate holds back writes of the batch
-        // keys and the next drain is the last.
-        loop {
-            self.check_writing()?;
-            if self.level0_full() {
+        if !direct || self.cohorts.has_frozen() || guards.iter().any(|part| !part.active.is_empty())
+        {
+            if batch_keys.is_none() {
                 drop(guards);
-                self.wait_for_progress(Hold::Stop)?;
-            } else {
-                let visible = self.cohorts.visible();
-                let frozen_epoch = visible
-                    .iter()
-                    .rev()
-                    .find(|cohort| {
-                        touched.iter().any(|&p| {
-                            cohort
-                                .table(p)
-                                .is_some_and(|table| overlaps(&table.view(), lo, keys()))
-                        })
-                    })
-                    .map(|cohort| cohort.epoch);
-                let active = guards
-                    .iter()
-                    .any(|part| overlaps(&part.active.latest(), lo, keys()));
-                // Even disjoint frozen keys may already be encoded as a
-                // stripe extension. Publish those plans before raising high.
-                let frozen_epoch = if self.waves.is_some() {
-                    visible.last().map(|cohort| cohort.epoch)
-                } else {
-                    frozen_epoch
-                };
-                if frozen_epoch.is_none() && !active {
-                    break;
-                }
-                if drained && !gate.held {
-                    gate.close(&mut guards);
-                }
-                let seen = self.cohorts.current_epoch();
-                drop(guards);
-                if active {
-                    self.rotate_all(Some(seen), 0, true);
-                }
-                let target = if active {
-                    self.cohorts.current_epoch()
-                } else {
-                    frozen_epoch.unwrap_or(seen)
-                };
-                self.wait_for_cohort(target)?;
-                drained = true;
+                self.ingest_room(key_workspace)?;
+                charge.resize(key_workspace);
+                batch_keys = Some(BatchKeys::stage(batch, true, size.key_bytes));
+                guards = self.write_partitions(&touched);
             }
-            #[cfg(test)]
-            self.after_ingest_drain();
-            guards = self.write_partitions(&touched);
+            let drain = gate.insert(IngestGate {
+                core: self,
+                touched: &touched,
+                keys: batch_keys.as_ref().unwrap(),
+                held: false,
+            });
+            guards = self.drain_ingest(drain, guards, accepted_epoch)?;
         }
+        self.check_writing()?;
         // A keyspace dropped while the runs were built fails the batch.
         batch.check_live()?;
         self.ingest_room(0)?;
         let mut shared = self.write_shared();
         let seq = self.alloc_seqs(1);
         let retired = if let (Some(pool), Some(batches)) = (&self.waves, batches) {
-            let retired = pool.ingest(self, &shared, batches);
-            for part in &mut guards {
-                part.last_seq = seq;
-            }
-            self.commit_parts(&touched, &guards);
-            retired
+            pool.ingest(self, &shared, batches, || {
+                for part in &mut guards {
+                    part.last_seq = seq;
+                }
+                self.commit_parts(&touched, &guards);
+            })
         } else {
             for (keyspace, logical, runs) in &mut built {
                 for run in runs.iter_mut() {
@@ -486,7 +520,7 @@ impl Core {
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
         // The gate's partitions release the key scratch before its charge.
-        let gated = gate.open(&mut guards);
+        let gated = gate.as_mut().is_some_and(|gate| gate.open(&mut guards));
         drop(gate);
         drop(batch_keys);
         drop(charge);
