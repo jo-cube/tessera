@@ -848,7 +848,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(())
     }
 
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn cache_identity(&self) -> u64 {
         self.backing.cache_id
     }

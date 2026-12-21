@@ -963,9 +963,6 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
     engine.close().unwrap();
 }
 
-/// Drops every keyspace while a snapshot holds them all. Their cached
-/// records are forgotten at once; their cached blocks stay while the
-/// snapshot still reads them and leave once nothing holds their runs.
 /// Compares each live keyspace's `logical_bytes` against an independent decode
 /// of every unique physical run backing it holds.
 fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
@@ -1016,6 +1013,9 @@ fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
     }
 }
 
+/// Drops every keyspace while a snapshot holds them all. Cached records
+/// are forgotten at once. Cached blocks stay while the snapshot still
+/// reads them and leave once nothing holds their runs.
 fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
     let spaces: Vec<_> = engine
         .keyspaces()
@@ -1025,6 +1025,23 @@ fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
     let blocks = engine.core.blocks.as_deref();
     let held = engine.snapshot();
     let cached = blocks.map_or(0, |blocks| {
+        if let Some(pictures) = &held.view.pictures {
+            // Publication precedes release of the worker's old inputs.
+            // Keep every byte pinned by this snapshot while those retire.
+            let pinned: std::collections::HashSet<_> = pictures
+                .values()
+                .flat_map(|picture| picture.packed_runs())
+                .map(|run| run.cache_identity())
+                .collect();
+            let pinned_bytes = || blocks.held_blocks_for(|id| pinned.contains(&id));
+            let bytes = pinned_bytes();
+            crate::test_support::wait_until(|| {
+                blocks.drain_retired();
+                assert_eq!(pinned_bytes(), bytes);
+                blocks.held_blocks() == bytes
+            });
+            return bytes;
+        }
         blocks.drain_retired();
         blocks.held_blocks()
     });

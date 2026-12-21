@@ -502,11 +502,21 @@ impl BlockCache {
     /// Decoded bytes held, without overheads.
     #[cfg(test)]
     pub(crate) fn held_blocks(&self) -> usize {
+        self.held_blocks_for(|_| true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
         self.shards
             .iter()
             .map(|shard| {
                 let shard = lock(&shard.0);
-                shard.entries.iter().map(|e| e.block.len()).sum::<usize>()
+                shard
+                    .entries
+                    .iter()
+                    .filter(|e| include(e.key.0))
+                    .map(|e| e.block.len())
+                    .sum::<usize>()
             })
             .sum()
     }
