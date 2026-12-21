@@ -239,7 +239,12 @@ fn the_option_is_validated() {
 #[test]
 fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     use std::sync::mpsc::channel;
-    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
+    // A second worker can finish the training check while the publisher pauses.
+    let engine = Engine::in_memory(Options {
+        background_threads: 2,
+        ..cached(1 << 20)
+    })
+    .unwrap();
     let retiring = engine.keyspace("retiring").unwrap();
     load(&engine, &retiring, 2000);
     read_twice(&engine, &retiring, 2000);
@@ -252,13 +257,28 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     load(&engine, &other, 2000);
     read_twice(&engine, &other, 2000);
     engine.drop_keyspace("other").unwrap();
+    let pool = &engine.core.waves;
+    let old: Vec<_> = pool
+        .picture(ks.id())
+        .unwrap()
+        .packed_runs()
+        .iter()
+        .map(|run| (run.cache_identity(), run.retirement()))
+        .collect();
+    assert!(!old.is_empty());
+    let (published, folded) = channel();
+    let (finish, paused) = channel::<()>();
+    *pool.after_fold_publish.lock().unwrap() = Some(Box::new(move || {
+        published.send(()).unwrap();
+        let _ = paused.recv();
+    }));
     let (entered, received) = channel();
-    let (release, resume) = channel();
-    blocks(&engine).on_drain(move || {
-        entered.send(()).unwrap();
-        resume.recv().unwrap();
-    });
     thread::scope(|scope| {
+        let (release, resume) = channel::<()>();
+        blocks(&engine).on_drain(move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv();
+        });
         let drain = scope.spawn(|| blocks(&engine).drain_retired());
         received.recv().unwrap();
         if !blocks(&engine).retirement_queue_available() {
@@ -270,11 +290,21 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
         // the cache's consumer is paused outside the queue lock.
         load(&engine, &ks, 2000);
         engine.wait_for_compaction().unwrap();
+        folded
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        let current = pool.picture(ks.id()).unwrap().packed_runs();
+        assert!(old.iter().all(|(id, backing)| {
+            backing.strong_count() > 0 && current.iter().all(|run| run.cache_identity() != *id)
+        }));
         release.send(()).unwrap();
         drain.join().unwrap();
     });
     blocks(&engine).drain_retired();
+    let cached = blocks(&engine).held_blocks_for(|id| old.iter().any(|(old, _)| *old == id));
+    eprintln!("published replacement, worker still holds old backings with {cached} cached bytes");
     assert_eq!(blocks(&engine).held_blocks(), 0);
+    finish.send(()).unwrap();
 }
 
 #[test]

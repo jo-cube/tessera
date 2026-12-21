@@ -116,6 +116,8 @@ impl Pool {
                 #[cfg(test)]
                 before: Mutex::new(None),
                 #[cfg(test)]
+                after_fold_publish: Mutex::new(None),
+                #[cfg(test)]
                 on_memory_wait: Mutex::new(None),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
@@ -152,6 +154,8 @@ pub(super) struct Pool {
     large: Mutex<()>,
     #[cfg(test)]
     pub(super) before: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    pub(super) after_fold_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(super) on_memory_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     state: Mutex<State>,
@@ -1257,6 +1261,13 @@ impl Pool {
         drop(s);
         if retired.is_some() {
             core.evict_reader_caches();
+            #[cfg(test)]
+            if piece.kind == Kind::Fold {
+                let hook = self.after_fold_publish.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
         }
         drop(retired);
         Ok(())
