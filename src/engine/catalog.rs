@@ -898,6 +898,32 @@ impl Catalog {
         self.current.clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn damage_largest_run(&mut self) {
+        let mut rows = self.current.rows.clone();
+        let (len, row, at) = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(row, r)| {
+                r.files
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(at, file)| match &file.data {
+                        Data::Packed(run) => Some((run.stored_len(), row, at)),
+                        Data::Waiting(_) => None,
+                    })
+            })
+            .max()
+            .expect("a packed run");
+        let files = &mut rows[row].files;
+        let damaged = files[at].run().damaged_at(len / 2);
+        files.set(
+            at,
+            File::new(self.current._charge.ledger(), Data::Packed(damaged)),
+        );
+        self.publish(rows);
+    }
+
     fn publish(&mut self, rows: Vec<Row>) -> Arc<Picture> {
         let next = Picture::new(
             self.current._charge.ledger(),

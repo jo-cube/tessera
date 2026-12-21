@@ -511,6 +511,14 @@ impl Pool {
         drop(old);
     }
 
+    #[cfg(test)]
+    pub(super) fn damage_largest_run(&self, id: u32) {
+        let mut s = self.state.lock().unwrap();
+        let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
+        catalog.damage_largest_run();
+        self.show(id, catalog);
+    }
+
     pub(super) fn remove(&self, id: u32) -> Option<Space> {
         let mut s = self.state.lock().unwrap();
         let space = s.spaces.remove(&id)?;

@@ -2770,6 +2770,12 @@ impl Engine {
     /// stored byte at half its length is inverted, as memory damaged after
     /// publication would read.
     pub(crate) fn damage_largest_run(&self, keyspace: &Keyspace) {
+        if let Some(pool) = &self.core.waves {
+            self.wait_for_compaction().unwrap();
+            pool.damage_largest_run(keyspace.id());
+            self.core.gates.dir_version.fetch_add(1, Ordering::Release);
+            return;
+        }
         let mut state = self.core.write_state();
         let space = state.space_mut(keyspace.id());
         let (level, clean) = space

@@ -402,7 +402,15 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let full_tables = total * charge / BUDGET as u64;
     assert!(stats.flushes >= full_tables.div_ceil(2), "{stats:?}");
     assert!(stats.flushes <= 2 * full_tables + 2, "{stats:?}");
-    assert_eq!(stats.runs as u64, stats.flushes);
+    if engine.core.waves.is_some() {
+        // A wave can split or gather files. Count published records
+        // before gathering and verify the entire unique key set after it.
+        assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
+        engine.wait_for_compaction().unwrap();
+        assert_eq!(engine.stats().logical_bytes as u64, total * 105);
+    } else {
+        assert_eq!(stats.runs as u64, stats.flushes);
+    }
     for writer in 0..WRITERS {
         for at in [0, EACH / 2, EACH - 1] {
             let found = engine.ks().get(&key(writer, at)).unwrap().unwrap();

@@ -377,7 +377,8 @@ fn many_keyspaces_survive_a_checkpoint_with_their_ids() {
 }
 
 /// One hot keyspace takes most writes while cold ones get a few records per
-/// flush: every cold keyspace's level 0 is compacted, and writers finish.
+/// flush. Give each cold catalog overlapping keys so that its worker
+/// must gather them even when ordered appends would need no compaction.
 #[test]
 fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
     let engine = Engine::in_memory(small()).unwrap();
@@ -391,7 +392,12 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
                 .unwrap();
         }
         for ks in &cold {
-            ks.put(&round.to_be_bytes(), &[1; 16]).unwrap();
+            let key = if engine.core.waves.is_some() {
+                59 - round
+            } else {
+                round
+            };
+            ks.put(&key.to_be_bytes(), &[1; 16]).unwrap();
         }
         engine.flush().unwrap();
     }
@@ -399,6 +405,9 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
     let details = engine.core.keyspace_stats();
     assert_eq!(details.len(), 7);
     for detail in &details {
+        if engine.core.waves.is_some() {
+            assert_eq!(detail.level0_runs, 0, "{detail:?}");
+        }
         let trigger = crate::engine::COMPACTION_TRIGGER;
         assert!(detail.level0_flushes < trigger, "{detail:?}");
         assert!(detail.runs > 0, "{detail:?}");
