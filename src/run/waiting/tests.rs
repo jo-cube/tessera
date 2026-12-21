@@ -741,6 +741,37 @@ fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
 #[test]
 fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     let pool = ChunkPool::new(0);
+    let mut rng = crate::test_support::Rng(754);
+    let mut short = vec![[0; 256]; 3 * values::SLOTS];
+    for value in &mut short[..2 * values::SLOTS] {
+        for bytes in value.as_chunks_mut::<8>().0 {
+            *bytes = rng.next().to_le_bytes();
+        }
+    }
+    let keys: Vec<_> = (0..short.len() as u32).map(u32::to_be_bytes).collect();
+    let mut files = Vec::new();
+    Flush::new(Codec::Zstd, None)
+        .flush_streams(
+            &pool,
+            PrefixFilter::None,
+            keys.iter().zip(&short).map(|(key, value)| Record {
+                key,
+                seq: 1,
+                value: Value::Bytes(value),
+            }),
+            &mut files,
+        )
+        .unwrap();
+    let mut reader = Reader::default();
+    for (key, value) in keys.iter().zip(&short) {
+        assert_eq!(
+            reader.get(&files, key, 1).unwrap().unwrap().value,
+            Value::Bytes(value)
+        );
+    }
+    let page = |i: usize| Position::seek(&files[0], &keys[i]).unwrap().unwrap().page();
+    assert_ne!(page(values::SLOTS), page(values::SLOTS + 8));
+    assert_eq!(page(3 * values::SLOTS - 16), page(3 * values::SLOTS - 1));
     for codec in [Codec::None, Codec::Zstd] {
         let mut flush = Flush::new(codec, None);
         let lengths: Vec<_> = std::iter::repeat_n(8, values::SLOTS + 1)
