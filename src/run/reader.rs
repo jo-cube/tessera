@@ -1986,6 +1986,19 @@ impl<'a> RunCursor<'a> {
         (self.next_block == 0).then_some(self.view.slice.map_or(self.view.min_key, |r| r.min))
     }
 
+    /// The held record must occupy the entire physical block. A seek
+    /// into the last record of a larger block does not suffice.
+    pub(super) fn oversized_singleton(&self, cap: usize) -> Option<(Frame<'a>, usize)> {
+        let frame = self.loaded?.frame;
+        if frame.decoded_len <= cap || !self.view.copies_forward() {
+            return None;
+        }
+        let (1, payload) = self.view.settled_block(self.next_block - 1)? else {
+            return None;
+        };
+        Some((frame, payload))
+    }
+
     /// Whether the head is the last record of the loaded block and another
     /// block follows it.
     pub(super) fn head_ends_block(&self) -> bool {

@@ -413,7 +413,11 @@ up to 40 MiB of ordinary pages in the same rotating cache, reused across
 consecutive gather pieces and released when leaving gathers or going idle,
 enough for a page per table in a full wave plus some overlap between slices.
 Packed stripes store zero sequences. Their groups enter scans and folds
-newest first. New bottom files omit the whole-key Bloom filter, saving
+newest first. A fold into the bottom can copy a winning singleton larger
+than the raw block cap after checking its checksum, if the dictionary
+matches and no prefix hashes are needed. The key can still require a
+decode to establish the winner.
+New bottom files omit the whole-key Bloom filter, saving
 about ten bits per key. A miss inside their bounds can therefore require
 a block read. Waiting files keep whole-key filters.
 Upper stripes built by workers keep them when the hashes fit. Under a

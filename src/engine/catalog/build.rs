@@ -250,6 +250,17 @@ impl Work {
             let original = stripes.run(cursor.current_input().unwrap()).original(key);
             #[cfg(not(test))]
             let original = 0;
+            if self.job.bottom
+                && let Some(weight) = out.copy_large_winner(
+                    &cursor,
+                    original,
+                    super::super::TARGET_RUN_LEN.saturating_sub(bytes),
+                )?
+            {
+                size += weight as u64;
+                bytes += weight;
+                continue;
+            }
             let r = cursor.current()?.unwrap();
             let weight = input_len(r.key, r.value);
             if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {

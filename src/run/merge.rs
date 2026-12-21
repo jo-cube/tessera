@@ -487,6 +487,10 @@ impl<'a> MergeCursor<'a> {
         })
     }
 
+    pub(super) fn current_run(&self) -> &RunCursor<'a> {
+        self.cursors[self.heap[0]].current_run()
+    }
+
     /// The input position holding the current record.
     pub(crate) fn current_input(&self) -> Option<usize> {
         Some(self.cursors[*self.heap.first()?].position())

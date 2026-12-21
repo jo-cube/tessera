@@ -651,6 +651,11 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
         } else {
             data(0..96, id)
         };
+        if id <= 3 {
+            for k in [0, 1] {
+                rows.insert(k, (id, Some(vec![id as u8; 100_000])));
+            }
+        }
         if id == 2 || id == 3 {
             for (&key, (_, value)) in &mut rows {
                 if key % if id == 2 { 2 } else { 3 } == 0 {
@@ -684,10 +689,32 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
         let job = piece(id, kind, 4);
         start(&mut c, &pool, job, inputs, bottom);
         for index in [2, 0, 3, 1] {
-            finish(&mut c, &pool, Piece { index, ..job });
+            let part = Piece { index, ..job };
+            if bottom {
+                let out = c
+                    .take(part)
+                    .unwrap()
+                    .build_with(
+                        &pool,
+                        &mut Scratch::default(),
+                        crate::PrefixFilter::None,
+                        || {
+                            let mut b =
+                                RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, &pool);
+                            b.limit_filter_build_bytes(0);
+                            b
+                        },
+                    )
+                    .unwrap();
+                c.apply(out).unwrap();
+            } else {
+                finish(&mut c, &pool, part);
+            }
             check(&c.current, &oracle, 0);
         }
     }
+    // Only the newest value of key 1 survives. Key 0 was deleted.
+    assert_eq!(pool.counters().blocks_reused, 1);
     for (pin, expected) in pins {
         check(&pin, &expected, 0);
     }

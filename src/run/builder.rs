@@ -397,6 +397,31 @@ impl<'d> RunBuilder<'d> {
             && self.compressor.dictionary.map(|d| d.id) == frame.dictionary.map(|d| d.id)
     }
 
+    /// After the fold has resolved age and deletions, an oversized
+    /// singleton would form a block of its own again. Keep its frame.
+    pub(crate) fn copy_large_winner(
+        &mut self,
+        merge: &super::MergeCursor<'_>,
+        original: u64,
+        room: usize,
+    ) -> Result<Option<usize>, CorruptRun> {
+        if self.prefix_hashes.is_some() {
+            return Ok(None);
+        }
+        let Some((frame, payload)) = merge.current_run().oversized_singleton(self.raw_cap) else {
+            return Ok(None);
+        };
+        let weight = payload + super::RECORD_INPUT_OVERHEAD;
+        let (key, _, _) = merge.current_key().unwrap();
+        if weight > room || !self.copy_frame(&frame, key, 1, payload, Some(key), &[])? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        self.originals.insert(key.to_vec(), original);
+        let _ = original;
+        Ok(Some(weight))
+    }
+
     /// Builds a prefix filter over the key prefixes `rule` finds, as
     /// [`PrefixHashes`] does. Set before the first record.
     pub(crate) fn prefix_filter(&mut self, rule: crate::PrefixFilter, bottom: bool) {

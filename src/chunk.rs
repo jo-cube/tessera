@@ -73,7 +73,7 @@ struct Pool {
 #[non_exhaustive]
 pub struct BuildCounters {
     /// Settled blocks a merge into the bottom level copied forward without
-    /// decoding them.
+    /// encoding them again.
     pub blocks_reused: u64,
     /// Their frame bytes, including headers.
     pub bytes_reused: u64,

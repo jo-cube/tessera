@@ -218,6 +218,10 @@ impl<'a> GroupCursor<'a> {
         self.cursor.load_value()
     }
 
+    pub(super) fn current_run(&self) -> &RunCursor<'a> {
+        &self.cursor
+    }
+
     /// The cursor of a run given alone, for copying its blocks forward.
     pub(super) fn single(&mut self) -> Option<&mut RunCursor<'a>> {
         self.runs.is_none().then_some(&mut self.cursor)
