@@ -171,17 +171,12 @@ fn grouped_random(i: usize, version: u8) -> Vec<u8> {
 fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 { 0.0 } else { a as f64 / b as f64 }
 }
-fn waves() -> bool {
-    std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
-
 fn slot_name(slot: usize) -> String {
     match slot {
         0 => "flush".into(),
-        1 if waves() => "upper".into(),
-        9 if waves() => "bottom".into(),
-        1..=7 => format!("L{slot}"),
-        _ => format!("L{}-bottom", slot - 8),
+        1 => "upper".into(),
+        9 => "bottom".into(),
+        _ => unreachable!("unused work slot"),
     }
 }
 
@@ -792,9 +787,6 @@ fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
 }
 
 fn wave_state(engine: &Engine, name: &str, variant: &str, phase: &str) {
-    if !waves() {
-        return;
-    }
     let status = engine.background_status().unwrap();
     let stats = engine.engine_stats();
     let pending = diagnostics::cascades(engine);
@@ -1220,7 +1212,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         );
     }
     if flags.worst && single {
-        worst_point(&engine, ks, s, variant, &version);
+        burst_point(&engine, ks, s, variant, &version);
     }
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     {
@@ -1242,61 +1234,30 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
 }
 
-/// The engine's writer stop at level 0, in flush groups.
-const LEVEL0_STOP: usize = 12;
-
-/// Level 0 at its fullest before a job: with new jobs held off, update
-/// random keys until level 0 holds `LEVEL0_STOP` flush groups, staying below
-/// the stop (a writer at the stop would wait for the held compaction), then
-/// measure reads and memory.
-fn worst_point(
+/// Sample a burst of random updates while workers run.
+fn burst_point(
     engine: &Engine,
     ks: &Keyspace,
     s: &Scenario,
     variant: &str,
     initial_version: &[u8],
 ) {
-    let stop = LEVEL0_STOP;
     let (name, kind, records, len) = (s.name, s.kind, s.records, s.value_len);
     let mut version: Vec<u8> = initial_version.to_vec();
-    // There is no level-0 stop on the wave path. Sample one bounded
-    // burst of updates with the pool running instead of waiting for it.
-    let wave = waves();
-    let held = (!wave).then(|| diagnostics::hold_compaction(engine));
     let mut rng = Rng(0xfeed_face_cafe_f00d);
-    let mut written = 0usize;
-    loop {
-        let frozen = engine.engine_stats().frozen_tables;
-        let flushes = diagnostics::level0_flushes(engine);
-        let reached = if wave {
-            written >= stop * 256
-        } else {
-            flushes >= stop
-        };
-        if reached {
-            break;
-        }
-        if !wave && flushes + frozen >= stop {
-            // Let the frozen tables publish, then look again.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            continue;
-        }
-        // At most one rotation between checks: a memtable holds far more.
-        for _ in 0..256 {
-            let i = rng.next() as usize % records;
-            ks.put(&key_bytes(i, kind), &value(i, 3, kind, len))
-                .unwrap();
-            version[i] = 3;
-            written += 1;
-        }
+    let written = 12 * 256;
+    for _ in 0..written {
+        let i = rng.next() as usize % records;
+        ks.put(&key_bytes(i, kind), &value(i, 3, kind, len))
+            .unwrap();
+        version[i] = 3;
     }
     let expect = |i: usize| value(i, version[i], kind, len);
-    let point = if wave { "burst" } else { "worst" };
+    let point = "burst";
     probe_reads(engine, ks, s, variant, point, &expect);
     eprintln!("{point},{name},{variant},written={written}");
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     memory::sample_stats(point, engine.engine_stats());
-    drop(held);
 }
 
 /// Active-table operations with structured keys and grouped item batches.
@@ -1657,11 +1618,9 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "scope_spike,scenario,rule,segments,blocks,records,raw_bytes,scopes,mean_segs,max_segs,frames_payload,frames_hdr,dicts,total_bytes,b_per_rec,delta_pct,frame_drift_pct,decode_ns_per_frame"
         );
     }
-    if waves() {
-        println!(
-            "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,packed_depth,pending_folds,record_hits,record_misses,block_hits,block_misses"
-        );
-    }
+    println!(
+        "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,packed_depth,pending_folds,record_hits,record_misses,block_hits,block_misses"
+    );
     println!("work,scenario,variant,destination,raw_in,raw_out,stored");
     println!(
         "copy,scenario,variant,blocks,raw,stored,segments,inherited,input_blocks,input_raw,input_segments"

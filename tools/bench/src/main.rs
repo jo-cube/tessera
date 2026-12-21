@@ -907,12 +907,11 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             out.emit("load", "forced_compaction_bytes", m.forced_compaction_bytes);
             out.emit("load", "tail_compaction_bytes", m.tail_compaction_bytes);
             out.emit("load", "neighbour_merges", m.neighbour_merges);
-            let metric = if std::env::var("TESSERA_KEYS_FIRST").as_deref() == Ok("1") {
-                "pending_folds"
-            } else {
-                "cascades"
-            };
-            out.emit("load", metric, tessera::diagnostics::cascades(engine));
+            out.emit(
+                "load",
+                "pending_folds",
+                tessera::diagnostics::cascades(engine),
+            );
         }
         set_piece_phase(2);
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
@@ -1421,12 +1420,10 @@ fn update_heavy(
             .and_then(|e| e.background_status())
             .map(|s| s.compactions);
         let forced_before = wait_before.map(|m| {
-            let cascades = store.engine().map_or(0, tessera::diagnostics::cascades);
             (
                 m.forced_compaction_bytes,
                 m.tail_compaction_bytes,
                 m.neighbour_merges,
-                cascades,
             )
         });
         if let Some(e) = store.engine() {
@@ -1529,7 +1526,7 @@ fn update_heavy(
             if let (Some(b0), Some(bg)) = (bg_before, e.background_status()) {
                 out.emit("update_heavy", "compactions", bg.compactions - b0);
             }
-            if let (Some((f0, t0, n0, c0)), Some(m)) = (forced_before, store.maintenance()) {
+            if let (Some((f0, t0, n0)), Some(m)) = (forced_before, store.maintenance()) {
                 out.emit(
                     "update_heavy",
                     "forced_compaction_bytes",
@@ -1542,11 +1539,7 @@ fn update_heavy(
                 );
                 out.emit("update_heavy", "neighbour_merges", m.neighbour_merges - n0);
                 let cascades = tessera::diagnostics::cascades(e);
-                if std::env::var("TESSERA_KEYS_FIRST").as_deref() == Ok("1") {
-                    out.emit("update_heavy", "pending_folds", cascades);
-                } else {
-                    out.emit("update_heavy", "cascades", cascades - c0);
-                }
+                out.emit("update_heavy", "pending_folds", cascades);
             }
         }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {

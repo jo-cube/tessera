@@ -114,16 +114,13 @@ records the size at that point. A stable interval can precede a final fold.
 Metrics prefixed with `accepted_`, `drain_` and `settled_` describe the end of
 writes, explicit drain and end of sampling. They include the worker state,
 file counts, depth, stored run bytes and cumulative input, encoding and
-copy-forward counters. A worker can publish between observations. On waves,
-check `drained`, `pending_folds` and `tidy` at each phase as described in
+copy-forward counters. A worker can publish between observations. Check `drained`, `pending_folds` and `tidy` at each phase as described in
 [Checking a wave catalog](../../docs/guide.md#checking-a-wave-catalog).
 `dictionary_trainings` and `dictionary_adoptions` count the
 training attempts that compared a candidate, and those that adopted it, up to
 that point.
 
-Use `--keys-first both --memory off` to compare the write paths in the same
-replay. `--reference-binary` adds a previously built Tessera replay executable
-with keys-first enabled between the two current-path cells. With
+Use `--reference-binary` to interleave a second Tessera replay executable. With
 `TESSERA_BENCH_REPLAY_READS=1`, `TESSERA_BENCH_REPLAY_SHORT_SCANS=1` probes
 points and ten-record range scans. `TESSERA_BENCH_REPLAY_STEADY=1` repeats
 these probes beside replacements of sampled live values at a fixed offered
@@ -429,8 +426,7 @@ same process.
 
 `TESSERA_BENCH_SCALE` divides dataset sizes; `TESSERA_BENCH_DISK_GIB` sets
 RAM-disk capacity, including for `stream_state` and `view`.
-`TESSERA_BENCH_LEVEL_RATIO` and `TESSERA_BENCH_BACKGROUND_THREADS` override
-Tessera options for controlled comparisons; `replay` reads the latter too. `TESSERA_BENCH_MEMTABLE_MIB`
+`TESSERA_BENCH_BACKGROUND_THREADS` sets the worker count, including for replay. `TESSERA_BENCH_MEMTABLE_MIB`
 sets `Options::memtable_size` in MiB for every Tessera store. Use the same
 value on both sides of a comparison.
 `TESSERA_BENCH_COMPRESSION=zstd|fast-decode|uncompressed` sets

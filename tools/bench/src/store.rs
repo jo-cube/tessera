@@ -179,9 +179,6 @@ impl Store {
                 .checked_mul(1 << 20)
                 .expect("memtable size fits usize");
         }
-        if let Ok(ratio) = std::env::var("TESSERA_BENCH_LEVEL_RATIO") {
-            options.level_ratio = ratio.parse().expect("integer level ratio");
-        }
         if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
             options.background_threads = threads.parse().expect("integer builder count");
         }
@@ -214,11 +211,8 @@ impl Store {
     pub fn tessera() -> Self {
         let options = Self::tessera_options();
         eprintln!(
-            "Tessera: level_ratio={}, background_threads={}, compression={:?}, record_cache_size={}",
-            options.level_ratio,
-            options.background_threads,
-            options.compression,
-            options.record_cache_size
+            "Tessera: background_threads={}, compression={:?}, record_cache_size={}",
+            options.background_threads, options.compression, options.record_cache_size
         );
         let engine = Engine::in_memory(options).unwrap();
         let ks = engine.keyspace("bench").unwrap();

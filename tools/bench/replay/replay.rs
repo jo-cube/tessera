@@ -286,17 +286,15 @@ fn cut(engine: &Engine, phase: &str) {
     report("encoded_raw_bytes", build.raw_bytes_compressed);
     report("encoded_frame_bytes", build.bytes_compressed);
     report("reused_frame_bytes", build.bytes_reused);
-    if std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let pending = diagnostics::cascades(engine);
-        let drained =
-            status.running && !status.busy && stats.frozen_tables == 0 && stats.level0_runs == 0;
-        report("pending_folds", pending);
-        report("drained", u64::from(drained));
-        report(
-            "tidy",
-            u64::from(drained && stats.levels <= 1 && pending == 0),
-        );
-    }
+    let pending = diagnostics::cascades(engine);
+    let drained =
+        status.running && !status.busy && stats.frozen_tables == 0 && stats.level0_runs == 0;
+    report("pending_folds", pending);
+    report("drained", u64::from(drained));
+    report(
+        "tidy",
+        u64::from(drained && stats.levels <= 1 && pending == 0),
+    );
 }
 
 pub fn run() {
