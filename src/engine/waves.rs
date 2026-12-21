@@ -141,7 +141,7 @@ pub(super) struct Pool {
     /// Every catalog's current picture, for readers: they never wait for the
     /// scheduler, which plans and publishes under the lock of `state`. This
     /// one is held for a few pointers, and may be taken with that one held.
-    pictures: Mutex<BTreeMap<u32, Arc<Picture>>>,
+    pictures: Mutex<Pictures>,
     work: Condvar,
     done: Condvar,
     failed: AtomicBool,
@@ -151,6 +151,33 @@ pub(super) struct Pool {
     /// Mirrors whether a tail watch is currently armed or running, so writers
     /// above the quiet-tail floor avoid taking the pool mutex.
     tail_armed: AtomicBool,
+}
+
+/// Earlier pictures may still be pinned by scans, snapshots and reader
+/// caches. Keep only weak references, and bound cleanup per publication.
+#[derive(Default)]
+struct Pictures {
+    live: BTreeMap<u32, Arc<Picture>>,
+    past: std::collections::VecDeque<Weak<Picture>>,
+}
+
+impl Pictures {
+    fn remember(&mut self, old: Option<Arc<Picture>>) {
+        for _ in 0..self.past.len().min(8) {
+            let pin = self.past.pop_front().unwrap();
+            if pin.strong_count() != 0 {
+                self.past.push_back(pin);
+            }
+        }
+        if let Some(old) = old {
+            self.past.push_back(Arc::downgrade(&old));
+        }
+    }
+
+    fn insert(&mut self, id: u32, next: Arc<Picture>) {
+        let old = self.live.insert(id, next);
+        self.remember(old);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,7 +505,9 @@ impl Pool {
             }
         }
         let mut pictures = self.pictures.lock().unwrap();
-        pictures.extend(next);
+        for (id, picture) in next {
+            pictures.insert(id, picture);
+        }
         commit();
         core.gates.dir_version.fetch_add(1, Ordering::Release);
         drop(pictures);
@@ -496,19 +525,29 @@ impl Pool {
 
     pub(super) fn pictures(&self) -> BTreeMap<u32, Arc<Picture>> {
         shared_writes::note(Scope::Global, 1);
-        self.pictures.lock().unwrap().clone()
+        self.pictures.lock().unwrap().live.clone()
     }
 
     pub(super) fn picture(&self, id: u32) -> Option<Arc<Picture>> {
         shared_writes::note(Scope::Global, 1);
-        self.pictures.lock().unwrap().get(&id).cloned()
+        self.pictures.lock().unwrap().live.get(&id).cloned()
     }
 
     /// Shows readers the catalog of keyspace `id` as it is now. A change of
     /// its keys or files must do so before it moves the directory version.
     fn show(&self, id: u32, catalog: &Catalog) {
-        let old = self.pictures.lock().unwrap().insert(id, catalog.pin());
-        drop(old);
+        self.pictures.lock().unwrap().insert(id, catalog.pin());
+    }
+
+    pub(super) fn retained(&self) -> Retained {
+        let pictures = self.pictures.lock().unwrap();
+        let past: Vec<_> = pictures.past.iter().filter_map(Weak::upgrade).collect();
+        if past.is_empty() {
+            return Retained::default();
+        }
+        let live = pictures.live.clone();
+        drop(pictures);
+        Picture::retained(live.values(), &past)
     }
 
     #[cfg(test)]
@@ -522,7 +561,10 @@ impl Pool {
     pub(super) fn remove(&self, id: u32) -> Option<Space> {
         let mut s = self.state.lock().unwrap();
         let space = s.spaces.remove(&id)?;
-        self.pictures.lock().unwrap().remove(&id);
+        let mut pictures = self.pictures.lock().unwrap();
+        let old = pictures.live.remove(&id);
+        pictures.remember(old);
+        drop(pictures);
         s.planner.drop_space(id);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {
@@ -574,6 +616,18 @@ impl Pool {
             s = self.done.wait(s).unwrap();
         }
         s.failure.clone().map_or(Ok(()), Err)
+    }
+
+    /// Run a quiet catalog through its final paid fold without sleeping.
+    #[cfg(test)]
+    pub(super) fn tidy(&self, core: &Core) {
+        self.settle(core).unwrap();
+        let mut s = self.state.lock().unwrap();
+        if let Some(&(at, _)) = s.tidies.last() {
+            s.quiet(Some(at));
+            drop(s);
+            self.settle(core).unwrap();
+        }
     }
 
     fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
@@ -1091,6 +1145,8 @@ impl Pool {
         let slices = std::mem::take(&mut table.slices);
         drop(s);
         let (held, batches) = flush::assemble(&core.chunks, slices);
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe_flush(core);
         let mut shared = core.write_shared();
         let mut s = self.state.lock().unwrap();
         s.tables.get_mut(&piece.job).unwrap().batches = batches;

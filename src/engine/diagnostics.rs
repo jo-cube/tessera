@@ -469,6 +469,11 @@ static MEMORY_OBSERVER: std::sync::OnceLock<fn(&str, EngineStats)> = std::sync::
 pub fn set_memory_observer(observer: fn(&str, EngineStats)) {
     assert!(MEMORY_OBSERVER.set(observer).is_ok());
 }
+pub(super) fn observe_flush(core: &super::Core) {
+    if let Some(observer) = MEMORY_OBSERVER.get() {
+        observer("flush_after_build", core.stats());
+    }
+}
 pub(super) fn observe(reason: &str, stats: EngineStats) {
     if let Some(observer) = MEMORY_OBSERVER.get() {
         observer(reason, stats);

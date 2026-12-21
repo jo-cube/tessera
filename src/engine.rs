@@ -2381,7 +2381,16 @@ impl Core {
     fn stats(&self) -> EngineStats {
         let parts = self.read_all_partitions();
         let shared = self.read_shared();
-        let retained = shared.retained();
+        let mut retained = shared.retained();
+        // Catalog backings remain charged in Runs until final drop.
+        // Classify pins for reporting without charging the ledger twice.
+        let pins = self
+            .waves
+            .as_ref()
+            .map_or_else(Retained::default, |pool| pool.retained());
+        retained.sources += pins.sources;
+        retained.run_bytes += pins.run_bytes;
+        retained.held_bytes += pins.held_bytes;
         let usage = self.usage_stats(&shared);
         let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
         let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
@@ -2423,7 +2432,7 @@ impl Core {
             used: usage.used,
             memory_limit: self.memory_limit,
             memtable_bytes: usage.memtables,
-            snapshot_bytes: usage.snapshots,
+            snapshot_bytes: usage.snapshots + pins.bytes,
             pool_unaccounted_bytes: usage.pool_unaccounted,
             build_output_bytes: usage.build_output,
             build_workspace_bytes: usage.build_workspace,
@@ -2450,7 +2459,7 @@ impl Core {
             max_overlap: most(|space| space.max_overlap),
             snapshots: Arc::strong_count(&self.snapshots) - 1,
             retained_sources: retained.sources,
-            retained_bytes: usage.snapshots,
+            retained_bytes: usage.snapshots + pins.bytes,
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
             level0_flushes: if self.waves.is_some() {

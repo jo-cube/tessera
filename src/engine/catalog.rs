@@ -444,6 +444,45 @@ impl Picture {
         detail
     }
 
+    /// Count physical allocations reachable only through replaced pictures.
+    /// A merge can reuse value pages even after replacing all the key files.
+    pub(super) fn retained<'a>(
+        live: impl Iterator<Item = &'a Arc<Self>>,
+        past: &[Arc<Self>],
+    ) -> super::Retained {
+        let mut files = std::collections::HashSet::new();
+        let mut memory = waiting::Memory::default();
+        let mut total = super::Retained::default();
+        for (old, picture) in live
+            .map(|p| (false, p))
+            .chain(past.iter().map(|p| (true, p)))
+        {
+            for (_, file) in picture.files() {
+                match &file.data {
+                    Data::Waiting(keys) if files.insert((true, Arc::as_ptr(keys) as usize)) => {
+                        let before = memory.index + memory.encoded + memory.frames;
+                        let held = memory.held;
+                        keys.measure(&mut memory);
+                        if old {
+                            total.sources += 1;
+                            total.run_bytes +=
+                                memory.index + memory.encoded + memory.frames - before;
+                            total.held_bytes += memory.held - held;
+                        }
+                    }
+                    Data::Packed(run) if files.insert((false, run.storage_id())) && old => {
+                        total.sources += 1;
+                        total.run_bytes += run.stored_len();
+                        total.held_bytes += run.held_bytes();
+                    }
+                    _ => (),
+                }
+            }
+        }
+        total.bytes = total.run_bytes + total.held_bytes;
+        total
+    }
+
     /// Count physical files once even while a piece has split their views.
     pub(super) fn storage(&self) -> (usize, usize, usize) {
         Self::inventory(self.rows.iter().flat_map(|r| r.files.iter()))

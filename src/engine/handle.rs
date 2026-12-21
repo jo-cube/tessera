@@ -653,7 +653,12 @@ impl Engine {
             memory_limit: self.core.memory_limit,
             stored_bytes,
             logical_bytes,
-            snapshot_bytes: usage.snapshots,
+            snapshot_bytes: usage.snapshots
+                + self
+                    .core
+                    .waves
+                    .as_ref()
+                    .map_or(0, |pool| pool.retained().bytes),
             block_cache_hits: blocks.map_or(0, |b| b.hits),
             block_cache_misses: blocks.map_or(0, |b| b.misses),
             block_cache_bytes: blocks.map_or(0, |b| b.bytes),
