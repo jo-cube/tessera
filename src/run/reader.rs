@@ -1318,13 +1318,18 @@ fn decode(
 /// `bytes`: all of it, or its lengths and keys, which must then end where its
 /// values start, so that no stale byte is read as a length or key.
 fn open_decoded<'r>(
-    frame: &Frame<'_>,
+    frame: &Frame<'r>,
     bytes: &'r [u8],
     decoded: usize,
 ) -> Result<BlockView<'r>, CorruptRun> {
-    let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+    let mut view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
     if decoded < bytes.len() && view.values_start() != decoded {
         return Err(frame.error(RunCorruption::CorruptPayload));
+    }
+    if let Some(raw) = frame.layout.raw_values(frame.stored) {
+        view = view
+            .with_values(raw)
+            .ok_or_else(|| frame.error(RunCorruption::CorruptPayload))?;
     }
     Ok(view)
 }
@@ -1611,6 +1616,20 @@ struct LoadedBlock<'a> {
     entries_len: usize,
     /// Whether only its lengths and keys have been decoded.
     keys_only: bool,
+    raw_values: Option<&'a [u8]>,
+}
+
+impl<'a> LoadedBlock<'a> {
+    fn view<'r>(self, scratch: &'r [u8]) -> BlockView<'r>
+    where
+        'a: 'r,
+    {
+        let view = self.layout.view(loaded_bytes(scratch, &self.frame));
+        match self.raw_values {
+            Some(values) => view.with_values(values).expect("checked on load"),
+            None => view,
+        }
+    }
 }
 
 impl<'a> RunCursor<'a> {
@@ -1717,9 +1736,7 @@ impl<'a> RunCursor<'a> {
             _ => self.load_block(index)?,
         };
         let workspace = &mut *self.workspace;
-        let view = block
-            .layout
-            .view(loaded_bytes(&workspace.scratch, &block.frame));
+        let view = block.view(&workspace.scratch);
         workspace
             .position
             .seek(view, target)
@@ -1793,9 +1810,7 @@ impl<'a> RunCursor<'a> {
             return Ok(());
         };
         let workspace = &mut *self.workspace;
-        let view = block
-            .layout
-            .view(loaded_bytes(&workspace.scratch, &block.frame));
+        let view = block.view(&workspace.scratch);
         let Some(head) = workspace
             .position
             .next_head(view)
@@ -1896,12 +1911,16 @@ impl<'a> RunCursor<'a> {
             .loaded
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
         let value = if head.tombstone {
             Value::Tombstone
         } else {
             assert!(!block.keys_only, "a value is loaded before it is read");
-            Value::Bytes(workspace.position.value_bytes(bytes))
+            let values = block.raw_values.unwrap_or_else(|| {
+                block
+                    .layout
+                    .values(loaded_bytes(&workspace.scratch, &block.frame))
+            });
+            Value::Bytes(workspace.position.value_bytes(values))
         };
         Record {
             key: workspace.position.key(),
@@ -1946,13 +1965,20 @@ impl<'a> RunCursor<'a> {
             frame.stored.len(),
             frame.codec != Codec::None,
         );
-        let keys_only = frame.layout.is_split() && !self.expects_values && self.view.filtered;
-        let view = self.workspace.open(&frame, keys_only)?;
+        let raw_values = frame.layout.raw_values(frame.stored);
+        let keys_only = raw_values.is_none()
+            && frame.layout.is_split()
+            && !self.expects_values
+            && self.view.filtered;
+        let view = self
+            .workspace
+            .open(&frame, keys_only || raw_values.is_some())?;
         let block = LoadedBlock {
             frame,
             layout: view.layout(),
             entries_len: view.entries_len(),
             keys_only,
+            raw_values,
         };
         self.expects_values = false;
         self.next_block = index + 1;
@@ -2322,13 +2348,15 @@ impl<'a> RunView<'a> {
                 frame.stored.len(),
                 frame.codec != Codec::None,
             );
-            let keys_only = workspace.absent_streak >= ABSENT_STREAK
+            let raw_values = frame.layout.raw_values(frame.stored);
+            let keys_only = raw_values.is_none()
+                && workspace.absent_streak >= ABSENT_STREAK
                 && !self.filtered
                 && frame.layout.is_split();
             let mut gathered = PlaneBuffer::default();
             let mut absent = true;
             if !keys_only {
-                let view = workspace.open(&frame, false)?;
+                let view = workspace.open(&frame, raw_values.is_some())?;
                 for &index in &indices[start..next] {
                     let key = keys[index].as_ref();
                     if self.slice.is_some_and(|r| key < r.min || key > r.max) {
@@ -2529,14 +2557,16 @@ impl<'a> RunView<'a> {
             Ok::<_, CorruptRun>(decoded)
         };
         let retained = self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES;
+        let raw_values = frame.layout.raw_values(frame.stored);
         let mut decoded = frame.decoded_len;
         let keys_only = match held {
             Some(memo) => memo.keys_only,
             None => {
                 // A filter's answer is nearly always right, and the cache
                 // takes whole blocks.
-                let keys_only =
-                    expects_absent && !self.filtered && admit.is_none() && frame.layout.is_split();
+                let keys_only = admit.is_none()
+                    && (raw_values.is_some()
+                        || (expects_absent && !self.filtered && frame.layout.is_split()));
                 decoded = load(scratch, keys_only, false)?;
                 if let Some(cache) = admit {
                     cache.admit_run(
@@ -2562,12 +2592,16 @@ impl<'a> RunView<'a> {
         else {
             return Ok(None);
         };
-        if !keys_only {
+        if !keys_only || raw_values.is_some() {
             let located = match value {
                 LocatedValue::Tombstone => Located::Tombstone,
                 LocatedValue::Bytes(value) => {
-                    let range = subslice(bytes, value).expect("a value lies in its block");
-                    Located::Decoded(range.start, range.end)
+                    if let Some(raw) = raw_values {
+                        Located::Stored(&raw[subslice(raw, value).expect("value in raw section")])
+                    } else {
+                        let range = subslice(bytes, value).expect("a value lies in its block");
+                        Located::Decoded(range.start, range.end)
+                    }
                 }
                 LocatedValue::Gather(index) => {
                     let len = view.gather_value(index, gathered);

@@ -76,7 +76,7 @@ pub const MAX_VALUE_LEN: usize = 1 << 26;
 pub const MAX_BLOCK_LEN: usize = 1 << 27;
 
 const HEADER_LEN: usize = 13;
-const SERIES: u8 = 16;
+pub(crate) const SERIES: u8 = 16;
 const SERIES_VALUES: u8 = 32;
 const ZERO_SEQ: u8 = 1;
 

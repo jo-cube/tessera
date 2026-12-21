@@ -155,7 +155,12 @@ impl<'d> Compressor<'d> {
             return Layout::default();
         };
         out.reserve(zstd_safe::compress_bound(block.len()));
-        let split = if self.dictionary.is_some() && splits(block.len(), keys_len) {
+        // A series directory can be much smaller than the planes.
+        // A separate raw last block lets readers borrow those planes.
+        let planes = keys_len < block.len()
+            && block[0] == crate::block::SERIES | crate::block::BYTE_PLANES
+            && block.len() <= BLOCK_SIZE_MAX;
+        let split = if planes || (self.dictionary.is_some() && splits(block.len(), keys_len)) {
             compress_split(ctx, block, keys_len, self.keys_limit, out)
         } else {
             None
@@ -229,6 +234,17 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// A terminal raw block is already in decoded form. Borrow it only
+    /// when it accounts for the entire section after the keys.
+    pub(super) fn raw_values(self, stored: &[u8]) -> Option<&[u8]> {
+        if self.single {
+            return None;
+        }
+        let (last, data) = BlockHeader::read(stored.get(self.keys?.len()..)?)?;
+        (last.last && last.kind == RAW && last.size == data.len() && last.size <= BLOCK_SIZE_MAX)
+            .then_some(data)
+    }
+
     pub(super) fn is_split(self) -> bool {
         self.keys.is_some()
     }

@@ -149,11 +149,11 @@ impl BlockPosition {
     pub(crate) fn offset(&self) -> usize {
         self.state.index
     }
-    pub(crate) fn value_bytes<'p>(&'p self, block_bytes: &'p [u8]) -> &'p [u8] {
+    pub(crate) fn value_bytes<'p>(&'p self, values: &'p [u8]) -> &'p [u8] {
         if self.gathered_len != 0 {
             self.value_buf.as_slice(usize::from(self.gathered_len))
         } else {
-            &block_bytes[self.value.clone()]
+            &values[self.value.clone()]
         }
     }
     #[cfg(test)]
@@ -218,7 +218,7 @@ impl BlockPosition {
         self.value = if tombstone || block.is_byte_planed() {
             0..0
         } else {
-            block.values_start + self.state.value..block.values_start + next.value
+            self.state.value..next.value
         };
         self.gathered_len = 0;
         self.state = next;
@@ -247,8 +247,7 @@ impl BlockPosition {
         } else if self.gathered_len != 0 {
             Value::Bytes(self.value_buf.as_slice(usize::from(self.gathered_len)))
         } else {
-            let start = block.values_start;
-            Value::Bytes(&block.values[self.value.start - start..self.value.end - start])
+            Value::Bytes(&block.values[self.value.clone()])
         };
         Ok(Some(Record {
             key: &self.key,
@@ -293,6 +292,10 @@ pub(crate) struct BlockLayout {
 }
 
 impl BlockLayout {
+    pub(crate) fn values(self, bytes: &[u8]) -> &[u8] {
+        &bytes[self.values_start..self.len]
+    }
+
     /// The view of `bytes`, which must be the bytes the layout was taken
     /// from.
     pub(crate) fn view(self, bytes: &[u8]) -> BlockView<'_> {
@@ -404,6 +407,15 @@ impl<'a> BlockView<'a> {
         OPENS.with(|opens| opens.set(opens.get() + 1));
         Ok(block)
     }
+    /// Use the frame's raw final block in place of the undecoded tail.
+    pub(crate) fn with_values(mut self, values: &'a [u8]) -> Option<Self> {
+        if self.values.len() != values.len() {
+            return None;
+        }
+        self.values = values;
+        Some(self)
+    }
+
     /// Where this view's sections lie in the bytes it was opened from.
     pub(crate) fn layout(self) -> BlockLayout {
         let suffixes_start = self.values_start - self.suffixes.len();

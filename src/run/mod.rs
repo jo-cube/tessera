@@ -70,7 +70,9 @@
 //! A split payload's first Zstandard block decodes to exactly the block's
 //! lengths and keys, everything before its values, and is readable alone as a
 //! frame of one block. The values follow in the same Zstandard frame and may
-//! refer back to the keys, so reading them decodes the whole frame. The first
+//! refer back to the keys, so decoding them needs the whole frame.
+//! If the final block is raw, reads can borrow it after verifying the CRC
+//! and checking its length against the decoded directory. The first
 //! block's header is omitted too: a split frame keeps its decoded length, at
 //! most 128 KiB, in 18 bits, whether that block is compressed or raw in the
 //! next bit, and its stored length in the upper 10. `codec.rs` decides which

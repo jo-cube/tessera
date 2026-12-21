@@ -230,7 +230,13 @@ fn a_scan_decodes_no_value_of_a_replaced_version() {
 #[test]
 fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
     let dictionary = dictionary();
-    for value in [value as fn(u32) -> Vec<u8>, planed] {
+    let compressed_planes = |i| [noise(i), noise(i)].concat();
+    for (value, literal) in [
+        (value as fn(u32) -> Vec<u8>, false),
+        (compressed_planes, false),
+        (planed, true),
+    ] {
+        let loads = u64::from(!literal);
         let run = build(&dictionary, (0..3000).map(|i| i * 2), 0, value);
         assert_split(&run);
         // As a bottom run, which carries no key filter.
@@ -248,14 +254,21 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         };
         let work =
             |workspace: &LookupWorkspace| (workspace.blocks_loaded(), workspace.values_loaded());
-        // Nothing is known yet, so the first block is decoded whole.
+        let decode_len = |block| {
+            let frame = view.frame(block).unwrap();
+            let raw = frame.layout.raw_values(frame.stored);
+            assert_eq!(raw.is_some(), literal);
+            (frame.decoded_len - raw.map_or(0, |v| v.len())) as u64
+        };
+        // A raw value section is available without a second decode.
+        // Otherwise, the first block is decoded whole.
         absent(&mut workspace, 5001);
-        assert_eq!(work(&workspace), (1, 1));
+        assert_eq!(work(&workspace), (1, loads));
         // A single stray miss does not switch to keys-only: the next present
         // key decodes its block whole once instead of decoding keys twice.
         let decoded = workspace.decoded_bytes();
         present(&mut workspace, 2);
-        let first = view.frame(0).unwrap().decoded_len as u64;
+        let first = decode_len(0);
         assert_eq!(workspace.decoded_bytes() - decoded, first);
         // After three consecutive misses, further misses decode keys alone.
         absent(&mut workspace, 5001);
@@ -269,13 +282,13 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         present(&mut workspace, 2);
         present(&mut workspace, 4);
         absent(&mut workspace, 5);
-        assert_eq!(work(&workspace), (before.0 + 1, before.1 + 1));
+        assert_eq!(work(&workspace), (before.0 + 1, before.1 + loads));
         // After a present key, blocks are decoded whole at once.
         present(&mut workspace, 2);
         let decoded = workspace.decoded_bytes();
         present(&mut workspace, 5000);
         let block = view.locate(&key(5000)).unwrap().unwrap();
-        let len = view.frame(block).unwrap().decoded_len as u64;
+        let len = decode_len(block);
         assert_eq!(workspace.decoded_bytes() - decoded, len);
 
         // A filter that let the key through makes it all but certainly there.
@@ -289,7 +302,7 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         };
         let decoded = workspace.decoded_bytes();
         workspace.get(likely, &key(2), 0, None).unwrap().unwrap();
-        let first = view.frame(0).unwrap().decoded_len as u64;
+        let first = decode_len(0);
         assert_eq!(workspace.decoded_bytes() - decoded, first);
 
         // The keys of one call that share a block are found in one load, and
@@ -305,9 +318,9 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         ];
         let mut workspace = ReadWorkspace::new();
         for (probes, expected) in [
-            (&[4, 5, 6][..], (3, 3)),
-            (&[0, 2], (4, 3)),
-            (&[0, 1, 2, 3], (5, 4)),
+            (&[4, 5, 6][..], (3, 3 * loads)),
+            (&[0, 2], (4, 3 * loads)),
+            (&[0, 1, 2, 3], (5, 4 * loads)),
         ] {
             let mut seen = Vec::new();
             view.get_many(&keys, probes, &mut workspace, |at, version| {
@@ -324,6 +337,58 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
             );
         }
     }
+}
+
+#[test]
+fn literal_planes_are_checked_and_read_in_place() {
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    for i in 0..512u32 {
+        builder
+            .add(&i.to_be_bytes(), 0, Value::Bytes(&noise(i)))
+            .unwrap();
+    }
+    let built = builder.finish();
+    let run = Run::new(built.as_bytes().into_owned()).unwrap();
+    let view = run.view();
+    let frame = view.frame(0).unwrap();
+    let raw = frame.layout.raw_values(frame.stored).unwrap();
+    let keys = frame.decoded_len - raw.len();
+    let mut lookup = LookupWorkspace::default();
+    let probes = [0u32.to_be_bytes(), 2u32.to_be_bytes(), 2u32.to_be_bytes()];
+    for key in probes {
+        let (_, found) = lookup.get(view, &key, 0, None).unwrap().unwrap();
+        assert_eq!(
+            lookup.value(found),
+            Value::Bytes(&noise(u32::from_be_bytes(key)))
+        );
+    }
+    assert_eq!(lookup.decoded_bytes(), keys as u64);
+    let mut workspace = ReadWorkspace::new();
+    view.get_many(&probes, &[0, 1, 2], &mut workspace, |i, v| {
+        assert_eq!(
+            v.unwrap().value,
+            Value::Bytes(&noise(u32::from_be_bytes(probes[i])))
+        );
+    })
+    .unwrap();
+    assert_eq!(workspace.decoded_bytes(), keys as u64);
+    let mut scan = view.cursor(&mut workspace);
+    scan.seek(&probes[1]).unwrap();
+    for i in 2..6 {
+        assert_eq!(
+            scan.next_record().unwrap().unwrap().value,
+            Value::Bytes(&noise(i))
+        );
+    }
+    assert_eq!(workspace.decoded_bytes(), 2 * keys as u64);
+    let damaged = run.damaged_at(frame::HEADER_LEN + frame.stored.len() - 1);
+    assert_eq!(
+        lookup
+            .get(damaged.view(), &probes[0], 0, None)
+            .unwrap_err()
+            .kind,
+        RunCorruption::ChecksumMismatch
+    );
 }
 
 /// The bytes of one-block `run` with its payload replaced, under a valid

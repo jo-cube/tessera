@@ -44,7 +44,8 @@ The [run builder](src/run/builder.rs) measures the first compressed block,
 cuts it again if necessary and adjusts later block sizes from the observed
 ratio. The index uses shortened separators and periodic full keys.
 Checksummed frames can split off the keys so a merge can compare candidates
-before decoding the winning value. See the [run format](src/run/mod.rs)
+before decoding the winning value. If the final Zstandard block holds
+literal values, reads borrow it directly after the checksum and length checks. See the [run format](src/run/mod.rs)
 for the byte layout.
 
 Each builder captures its keyspace's dictionary and prefix rule. A new
