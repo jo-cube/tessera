@@ -641,6 +641,11 @@ mod start;
 
 #[test]
 fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
+    overlapping_folds(false);
+    overlapping_folds(true);
+}
+
+fn overlapping_folds(oversized: bool) {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
     let mut oracle = Records::new();
@@ -651,7 +656,7 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
         } else {
             data(0..96, id)
         };
-        if id <= 3 {
+        if oversized && id <= 3 {
             for k in [0, 1] {
                 rows.insert(k, (id, Some(vec![id as u8; 100_000])));
             }
@@ -686,11 +691,15 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
         (7, Kind::Fold, &[6, 5], false),
         (8, Kind::Fold, &[1, 7], true),
     ] {
-        let job = piece(id, kind, 4);
+        // A preceding piece can leave a sliced view. Use a single
+        // bottom piece to exercise copying from whole input files.
+        let copy = oversized && bottom;
+        let order = if copy { &[0][..] } else { &[2, 0, 3, 1][..] };
+        let job = piece(id, kind, order.len() as u32);
         start(&mut c, &pool, job, inputs, bottom);
-        for index in [2, 0, 3, 1] {
+        for &index in order {
             let part = Piece { index, ..job };
-            if bottom {
+            if copy {
                 let out = c
                     .take(part)
                     .unwrap()
@@ -713,8 +722,10 @@ fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
             check(&c.current, &oracle, 0);
         }
     }
-    // Only the newest value of key 1 survives. Key 0 was deleted.
-    assert_eq!(pool.counters().blocks_reused, 1);
+    if oversized {
+        // Only the newest value of key 1 survives. Key 0 was deleted.
+        assert_eq!(pool.counters().blocks_reused, 1);
+    }
     for (pin, expected) in pins {
         check(&pin, &expected, 0);
     }
