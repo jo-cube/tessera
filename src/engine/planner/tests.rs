@@ -778,6 +778,37 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 }
 
 #[test]
+fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
+    let limits = Limits::new(1024, 2);
+    for (cap, rows, expected) in [(u64::MAX, 100, 1), (u64::MAX, 600, 2), (1024, 100, 2)] {
+        let mut p = Planner::new(Limits {
+            reservation: cap,
+            ..limits
+        });
+        p.add_space(0, &[]);
+        p.set_writers(0, Writers::Light);
+        p.set_hold_gather(0, true);
+        let first = flush_records(&mut p, 1024, false, 1024, rows);
+        let second = flush_records(&mut p, 1024, false, 512, rows);
+        p.set_writers(0, Writers::Still);
+        assert!(p.claim().is_none());
+        p.set_hold_gather(0, false);
+        assert_eq!(p.waiting_cost, 1536);
+        assert_eq!(p.waiting_records, 2 * rows);
+        assert_eq!(p.gathers.queue.len(), expected);
+        if expected == 1 {
+            let piece = p.claim().unwrap();
+            let job = &p.jobs[&piece.job];
+            assert!(job.bottom);
+            assert_eq!(job.inputs, [first.table, second.table]);
+            p.give_back(piece);
+        }
+        work(&mut p);
+        assert_eq!((p.waiting_cost, p.waiting_records, p.waiting), (0, 0, 0));
+    }
+}
+
+#[test]
 fn refreshing_a_dictionary_charges_the_whole_stripe_once() {
     let mut p = Planner::new(Limits::new(1000, 2));
     let id = p.add_space(0, &[10_000])[0];

@@ -829,10 +829,38 @@ impl Planner {
     }
 
     pub(super) fn set_hold_gather(&mut self, space: SpaceId, hold: bool) {
+        let allowance = self.reservation().saturating_mul(2);
         if let Some(state) = self.spaces.get_mut(&space)
             && state.hold_gather != hold
         {
             state.hold_gather = hold;
+            // Training can outlast two sealed waves. Their rows are
+            // already adjacent in the catalog and fully charged. Read
+            // them together before either gather owns any intervals.
+            if !hold
+                && self.limits.reservation == u64::MAX
+                && state.stripes.is_empty()
+                && state.sealed.len() == 2
+                && state.sealed.iter().all(|p| {
+                    p.stage == Stage::Collecting && p.runs.iter().all(|r| r.merge.is_none())
+                })
+            {
+                let a = &state.sealed[0];
+                let b = &state.sealed[1];
+                if a.tables + b.tables <= self.limits.wave
+                    && a.records + b.records <= self.limits.wave_records()
+                    && a.size + b.size <= self.limits.most_waiting() / 2
+                    && a.cost + b.cost <= allowance
+                {
+                    let newer = state.sealed.pop_back().unwrap();
+                    let first = &mut state.sealed[0];
+                    first.runs.extend(newer.runs);
+                    first.tables += newer.tables;
+                    first.size += newer.size;
+                    first.records += newer.records;
+                    first.cost += newer.cost;
+                }
+            }
             self.review(space);
         }
     }

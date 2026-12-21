@@ -130,6 +130,12 @@ sealed work before claiming new flushes. An open wave alone cannot block
 flushes if dropping a keyspace shrinks the allowance. Already started cohorts can finish;
 merges, decoded-page workspace and snapshots have their own allocations.
 
+On an unlimited store, when initial dictionary training releases two
+sealed parts before either has started gathering, they can share the
+first gather. Together they must fit the two-wave reservation and one
+wave's table, record and raw byte ceilings. This spends no extra time
+waiting for another table.
+
 A key run is written in about 16 files or more, unless they would be very small.
 A file is the unit in which keys and values are freed, so a later job that
 works in key order holds back about a file's width of each run. A merge
