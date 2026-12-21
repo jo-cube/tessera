@@ -701,6 +701,35 @@ fn long_memory_model_seeds_3_through_8() {
     assert_reached(&models.collect::<Vec<_>>());
 }
 
+/// A tail too small to flush can give back unused credit. The next record
+/// crosses the old step boundary but must still buy at most one new step.
+#[test]
+fn a_small_tail_returns_unused_credit_before_refusal() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(32 << 20),
+        partitions: Some(1),
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("rows").unwrap();
+    let ledger = engine.core.chunks.ledger();
+    let ceiling = ledger.writer_limits().0;
+    assert_eq!(ks.put_seq(b"a", &[7; 61 << 10]), Ok(1));
+    let active = engine.engine_stats().active.charged;
+    assert!(active < STEP);
+    assert_eq!(ledger.held(Account::Memtables), STEP);
+    let _held = ledger.charge(Account::Retained, ceiling + 1 - ledger.used());
+
+    assert_eq!(ks.put_seq(b"b", &[8; 4096]), Ok(2));
+    let stats = engine.engine_stats();
+    assert_eq!(stats.flushes, 0);
+    assert!(stats.active.charged > STEP);
+    assert!((stats.active.charged..=active + STEP).contains(&stats.memtable_bytes));
+    assert!(stats.used <= ceiling + STEP);
+    assert_eq!(ks.get(b"a").unwrap(), Some(vec![7; 61 << 10]));
+    assert_eq!(ks.get(b"b").unwrap(), Some(vec![8; 4096]));
+}
+
 /// Deletes may spend the delete reserve above the writer ceiling only in
 /// keyspaces that hold data: there a delete or a delete-only batch
 /// succeeds, while a mixed batch, a delete in an empty keyspace and a batch

@@ -23,9 +23,13 @@ impl Credit {
     /// Charges whole steps for `used` bytes and returns how many bytes that
     /// allows.
     pub(super) fn grow(&self, used: usize) -> usize {
-        let bytes = used.div_ceil(STEP).saturating_mul(STEP);
-        self.with(|charge| charge.resize(bytes));
-        bytes
+        self.with(|charge| {
+            // Relief can leave the previous grant between step boundaries.
+            let steps = (used - charge.bytes()).div_ceil(STEP);
+            let bytes = charge.bytes().saturating_add(steps.saturating_mul(STEP));
+            charge.resize(bytes);
+            bytes
+        })
     }
 
     /// Charges exactly `used` bytes.

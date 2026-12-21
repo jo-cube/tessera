@@ -379,7 +379,10 @@ partition's existing used-byte counter. Chunks keep those counters alive through
 final drop, including when they outlive the pool.
 An active table reserves credit in 64 KiB
 steps before insertion and spends it under its existing partition lock. Unused
-credit is less than one step per active partition and is returned at freeze.
+credit is less than one step per active partition. Freezing returns it.
+When a put under pressure leaves a small table active, admission returns
+its unused credit under the same lock. The next grant starts at the exact
+charge, so crossing the old step boundary costs no extra step.
 Frozen tables carry exact charges; publication moves them to the retained
 account. A view retains its entire table until the final reference drops.
 The [ledger](src/ledger.rs) also tracks worker outputs, dictionaries,

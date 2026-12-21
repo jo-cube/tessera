@@ -469,11 +469,16 @@ impl Memtable {
         }
     }
 
+    /// Return unused credit and make the next insertion buy its own.
+    pub(crate) fn return_unused_credit(&mut self) {
+        self.0.granted = self.0.charged();
+        self.0.tree.0.credit().settle(self.0.granted);
+    }
+
     /// Ends the table's mutable life, without copying.
-    pub fn freeze(self) -> FrozenMemtable {
-        let tree = &self.0.tree.0;
-        tree.arena().seal();
-        tree.credit().settle(self.0.charged());
+    pub fn freeze(mut self) -> FrozenMemtable {
+        self.0.tree.0.arena().seal();
+        self.return_unused_credit();
         FrozenMemtable { table: self.0 }
     }
 }

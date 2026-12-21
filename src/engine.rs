@@ -936,12 +936,21 @@ impl Core {
     }
 
     /// Freezes every non-empty active table together as one cohort if
-    /// `worth` holds for their charge. Returns `None` if it does not, else
-    /// whether the frozen-cohort queue had room. Never waits.
+    /// `worth` holds for their charge. Otherwise return unused credit and
+    /// leave the tables active. Returns whether the queue had room for a
+    /// requested freeze, or `None` if none was needed. Never waits for room.
     fn freeze_if(&self, worth: impl FnOnce(usize) -> bool) -> Option<bool> {
         let mut parts = self.write_all_partitions();
         let active = self.sync_all_active_charged(&mut parts);
-        if active == 0 || !worth(active) {
+        if active == 0 {
+            return None;
+        }
+        if !worth(active) {
+            for part in &mut parts {
+                if !part.active.is_empty() {
+                    part.active.return_unused_credit();
+                }
+            }
             return None;
         }
         let room = self.cohorts.has_room();
