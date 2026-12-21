@@ -33,17 +33,30 @@ part of the public API.
 Accepted format versions are listed in
 [Checkpoints](../ARCHITECTURE.md#checkpoints), and the directory layout in
 [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery).
-No cross-version checkpoint compatibility is promised before 1.0.
+Patch releases retain the same layout. A minor release that changes an
+existing file layout bumps its version. An older reader may also reject
+files written with a new option. See the [changelog](../CHANGELOG.md) before
+upgrading or rolling back.
 
-- Patch releases read and write the exact format of their minor release.
-- A minor release that changes the layout of existing files bumps their
-  version and notes it in `CHANGELOG.md`; files written with a newly added
-  option may be rejected by older releases without a version change. Recovery
-  rejects unsupported file versions with `ErrorKind::Corruption` without
-  altering the directory.
-- There is no in-place converter: to cross a format change, open the directory
-  with the older release, read every keyspace into an engine on the target
-  release, and checkpoint to a fresh directory.
+### Moving to a new format
+
+There is no converter. Opening a 0.6.0 checkpoint with 0.7.0 returns
+`ErrorKind::Corruption` with the reason `unsupported manifest version 4`.
+That reason identifies a version mismatch. Keep the old directory intact.
+
+1. Pause writes. Checkpoint with the old release and record the matching
+   input position. Keep a backup and the old executable.
+2. Rebuild from the source log, or export with the old executable. For an
+   export, enumerate `engine.keyspaces()`, open each with `existing_keyspace`
+   and stream a snapshot's full ranges. Preserve names (including empty
+   keyspaces), arbitrary key and value bytes, and `engine.metadata()`.
+3. With the new release, create a **fresh directory**. Reapply the intended
+   [keyspace options](options.md#keyspace-options) and import in bounded
+   batches. Use `checkpoint_with` for matching metadata or `checkpoint` if
+   there was none. Close the engine.
+4. Reopen and compare the names, contents and resume position with the
+   source before switching traffic. Keep the old checkpoint until you can
+   recover the new one and replay any later writes.
 
 ## Supported platforms
 
@@ -74,22 +87,22 @@ Other Unix platforms are untested.
 - Open snapshots and latest-state scans retain the runs and memtables they see
   until dropped, counting toward writer admission.
 - Keyspace counts are bounded; see [Limits](guide.md#limits).
-- Worker panics are reported by `Engine::close`. See [retry behaviour](guide.md#errors).
+- After a background build fails, its inputs stay readable. A writer can
+  restart the pool. `Engine::close` still reports a worker panic. See
+  [error handling](guide.md#errors).
 
 ## Releasing
 
-1. On a clean, CI-green `dev`, run `just release-prep X.Y.Z`. It rejects older
-   versions or existing tags/sections, updates `Cargo.toml`, `Cargo.lock` and
-   the lockfiles under `tools/`, prepends a `CHANGELOG.md` section from
-   conventional commits since the previous tag (folding `## Unreleased`), and
-   commits `chore: release X.Y.Z`. Review the generated list and update the
-   [installation tag](../README.md#install) in the release commit. The script
-   leaves the README unchanged.
-   (`--dry-run FILE` previews the changelog without modifying files.)
-2. Run the container gates: `scripts/validate.sh verify`,
-   `scripts/validate.sh full` and `scripts/validate.sh msrv`
-   ([docs/development.md](development.md#container-validation)). Merge to
-   `main` via PR.
+1. On a clean, CI-green `dev`, preview with
+   `just release-prep X.Y.Z --dry-run /tmp/tessera-notes.md`. Check the
+   [notes](development.md#commits) and run `just release-prep X.Y.Z`.
+   This updates the manifest, four lockfiles and README install tag,
+   moves the notes into a dated section of `CHANGELOG.md` and commits
+   `chore(ci): release X.Y.Z`. A missing or ambiguous install line stops
+   preparation before any of these files change.
+2. Review the commit. Run the [container gates](development.md#container-validation)
+   (`msrv`, `full`, `verify`). Push the release commit on `dev`, wait for CI
+   and merge the PR into `main`.
 3. In the [GitHub Releases UI](https://github.com/jo-cube/tessera/releases/new),
    create tag `vX.Y.Z` on `main`, write release notes and publish. The
    **release** workflow runs three jobs on the same resolved commit:
@@ -103,9 +116,9 @@ Other Unix platforms are untested.
      overwrites existing assets.
 
 **Release candidates** use the form `X.Y.Z-rc.N` (tag `vX.Y.Z-rc.N`, `N >= 1`)
-with SemVer precedence (`0.3.0 < 0.4.0-rc.1 < 0.4.0`). Both release candidates
-and the final `X.Y.Z` release list commits since the previous stable `vX.Y.Z`
-tag (RC sections stay in `CHANGELOG.md` as history). Tick **Set as a
+with SemVer precedence (`0.3.0 < 0.4.0-rc.1 < 0.4.0`). Generated lists for candidates
+and the final release both start at the previous stable tag. Candidate
+sections remain in the changelog. Tick **Set as a
 pre-release** in the Releases UI; the **publish** job also enforces
 `prerelease: true` and never marks an RC as latest.
 
