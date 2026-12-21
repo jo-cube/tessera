@@ -363,10 +363,10 @@ zero fit directly in the key stream's four-byte address field. A length
 tag selects the reconstruction. Other nonempty values have a local source,
 frame and slot. A page fills up to
 32 KiB or 64 values, with only the occupied slots in its offset directory.
-For fixed-width values up to 512 bytes a Zstandard flush starts with
+For fixed-width values of 32 to 512 bytes a Zstandard flush starts with
 1 KiB of payload per page, keeping at least four values together when
 available. It returns to the full window for the rest of the slice when
-the width varies within a page, a larger value arrives, or a page
+the width varies within a page, a value outside that range arrives, or a page
 compresses to an eighth of its input or less.
 A singleton can exceed the byte limit and needs no directory. Empty values
 and deletions need no page. Each source retains its dictionary.

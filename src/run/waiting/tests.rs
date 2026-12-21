@@ -807,6 +807,13 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
             .unwrap()
             .page()
     );
+    let tiny = keys.iter().zip(&short).map(|(key, value)| Record {
+        key,
+        seq: 1,
+        value: Value::Bytes(&value[..24]),
+    });
+    let stream = Flush::new(Codec::Zstd, None).flush(&pool, tiny).unwrap();
+    assert_eq!(stream.sources[0].page_index().1, 3);
     for codec in [Codec::None, Codec::Zstd] {
         let mut flush = Flush::new(codec, None);
         let lengths: Vec<_> = std::iter::repeat_n(8, values::SLOTS + 1)

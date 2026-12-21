@@ -230,7 +230,11 @@ impl<'d> Flush<'d> {
         // Short fixed-width values can fill all the slots before bytes
         // become scarce. Keep at least four together to amortize the
         // frame. Variable-length records benefit from a wider window.
-        if next > TARGET / SLOTS || self.raw.len() != slots * next {
+        // Leave the usual slot limit alone if shortening a full page
+        // would save less than half of its payload.
+        if !(2 * SHORT_PAGE / SLOTS..=TARGET / SLOTS).contains(&next)
+            || self.raw.len() != slots * next
+        {
             self.short_pages = false;
         }
         slots == SLOTS
