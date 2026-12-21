@@ -798,3 +798,55 @@ fn a_fold_counts_only_the_keys_left_after_the_first_interval() {
     }
     assert_eq!(output, input);
 }
+
+#[test]
+fn recovery_checks_stripe_sizes_and_partial_output_against_the_files() {
+    use crate::persist::{Decoder, Encoder};
+    for (fold, wrong) in [(true, false), (true, true), (false, false), (false, true)] {
+        let pool = ChunkPool::new(0);
+        let mut catalog = Catalog::new(&pool, 1);
+        let run = packed(&pool, &data(0..128, 1));
+        let size = run.logical_len() as u64;
+        let mut planner = Planner::new(Limits::new(4096, 1));
+        let sizes = if fold {
+            vec![size, size]
+        } else {
+            vec![size - u64::from(wrong)]
+        };
+        let ids = planner.add_space(1, &sizes);
+        for &id in &ids {
+            catalog
+                .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+                .unwrap();
+        }
+        if fold {
+            planner.set_writers(1, Writers::Still);
+            let p = planner.claim().unwrap();
+            assert!(p.of > 1);
+            start(&mut catalog, &pool, p, &ids, true);
+            let built = catalog.take(p).unwrap().build(&pool).unwrap();
+            assert!(built.size > 0);
+            planner.finish(p, built.size - u64::from(wrong), 0);
+            catalog.apply(built).unwrap();
+        }
+        let mut saved = Encoder::default();
+        planner.save_space(1, &mut saved);
+        catalog.save_jobs(&planner, &mut saved);
+        let mut runs = vec![];
+        catalog
+            .current
+            .save_files(&mut saved, &mut runs, &mut BTreeMap::new());
+        let mut reader = Planner::new(Limits::new(4096, 1));
+        reader.start_at(planner.watermark()).unwrap();
+        let restored = Catalog::restore(
+            &pool,
+            1,
+            &mut reader,
+            &mut Decoder(&saved.0),
+            runs,
+            &mut Default::default(),
+            Some(&[255]),
+        );
+        assert_eq!(restored.is_some(), !wrong, "fold {fold}, wrong {wrong}");
+    }
+}

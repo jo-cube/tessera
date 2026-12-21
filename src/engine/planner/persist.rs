@@ -119,7 +119,7 @@ impl Planner {
         &mut self,
         id: SpaceId,
         input: &mut Decoder<'_>,
-    ) -> Option<Vec<(Id, bool)>> {
+    ) -> Option<Vec<(Id, bool, u64)>> {
         let mut space = Space {
             writers: Writers::Light,
             credit: input.word()?,
@@ -130,7 +130,7 @@ impl Planner {
         for _ in 0..input.count()? {
             let s = read_stripe(input)?;
             self.packed = self.packed.checked_add(s.size)?;
-            rows.push((s.id, false));
+            rows.push((s.id, false, s.size));
             space.stripes.push(s);
         }
         let parts = input.count()?;
@@ -144,7 +144,7 @@ impl Planner {
                 1 if !open && i != 0 => {
                     let stripe = read_stripe(input)?;
                     if stripe.size > 0 {
-                        rows.push((stripe.id, false));
+                        rows.push((stripe.id, false, stripe.size));
                     }
                     part.stage = Stage::Gathered {
                         stripe,
@@ -165,7 +165,7 @@ impl Planner {
                         if run.level > MERGE_LEVELS || run.size == 0 {
                             return None;
                         }
-                        rows.push((run.id, true));
+                        rows.push((run.id, true, run.size));
                         part.size = part.size.checked_add(run.size)?;
                         part.runs.push(run);
                     }
@@ -218,7 +218,7 @@ impl Planner {
         space: SpaceId,
         r: Resume,
         done: &[bool],
-    ) -> Option<()> {
+    ) -> Option<u64> {
         let id = r.id;
         if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || r.inputs.is_empty() {
             return None;
@@ -317,7 +317,7 @@ impl Planner {
             self.waiting -= size - job.left();
         }
         self.jobs.insert(id, job);
-        Some(())
+        Some(size)
     }
 
     pub(in crate::engine) fn restart(&mut self, id: SpaceId) {

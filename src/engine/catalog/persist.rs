@@ -48,10 +48,10 @@ impl Catalog {
         keys: &mut HashMap<u128, Stream>,
         high: Option<&[u8]>,
     ) -> Option<Self> {
-        let logical = planner.restore_space(space, input)?;
+        let mut logical = planner.restore_space(space, input)?.into_iter();
         let mut jobs = vec![];
         let mut owner = HashMap::new();
-        let mut outputs = HashSet::new();
+        let mut outputs = HashMap::new();
         for _ in 0..input.count()? {
             let id = input.word()?;
             let kind = match input.word()? {
@@ -94,8 +94,8 @@ impl Catalog {
                     return None;
                 }
             }
-            outputs.insert(id);
-            planner.resume(
+            outputs.insert(id, output);
+            let input_size = planner.resume(
                 space,
                 Resume {
                     id,
@@ -108,6 +108,11 @@ impl Catalog {
                 },
                 &done,
             )?;
+            // Waiting jobs choose cuts by logical input size. Folds use
+            // raw block bytes instead.
+            if kind != Kind::Fold && size != input_size {
+                return None;
+            }
             let bytes = size_of::<Job>()
                 + size_of::<Active>()
                 + size_of_val(ids.as_slice())
@@ -148,6 +153,18 @@ impl Catalog {
                 2 => Form::Gathered,
                 _ => return None,
             };
+            let output = outputs.get(&id);
+            let job_input = owner.contains_key(&id) && output.is_none();
+            let expected = if let Some(&size) = output {
+                size
+            } else {
+                let (name, waiting, size) = logical.next()?;
+                if name != id || waiting != (form == Form::Waiting) {
+                    return None;
+                }
+                size
+            };
+            let mut actual = 0u64;
             let mut files: Vec<File> = vec![];
             // Packed entries are in the manifest run table.
             for _ in 0..input.number()? {
@@ -159,7 +176,8 @@ impl Catalog {
                     } else {
                         let first = input.key()?;
                         let last = input.key()?;
-                        if end > stream.n
+                        if !job_input
+                            || end > stream.n
                             || first > last
                             || !stream.check_bounds(&first, &last, end)
                         {
@@ -167,10 +185,18 @@ impl Catalog {
                         }
                         Some(Rest { first, last, end })
                     };
+                    if rest.is_none() {
+                        actual = actual.checked_add(stream.weight)?;
+                    }
                     File::part(pool.ledger(), Data::Waiting(stream), rest)
                 } else {
                     let (group, run) = runs.next()?;
                     if group != at as u64 + 1 || run.max_seq() != 0 {
+                        return None;
+                    }
+                    if run.slice().is_none() {
+                        actual = actual.checked_add(run.logical_len() as u64)?;
+                    } else if !job_input {
                         return None;
                     }
                     File::new(pool.ledger(), Data::Packed(run))
@@ -181,6 +207,11 @@ impl Catalog {
                     return None;
                 }
                 files.push(file);
+            }
+            // Only a job input may have lost files or parts of files.
+            // Its surviving whole files give a lower bound on its size.
+            if actual > expected || !job_input && actual != expected {
+                return None;
             }
             // A partially merged row can retain several disjoint slices
             // of one key file. No other row may claim that file.
@@ -197,13 +228,7 @@ impl Catalog {
                 start: 0,
             });
         }
-        if runs.next().is_some()
-            || !rows
-                .iter()
-                .filter(|r| !outputs.contains(&r.id))
-                .map(|r| (r.id, r.form == Form::Waiting))
-                .eq(logical)
-        {
+        if runs.next().is_some() || logical.next().is_some() {
             return None;
         }
         let current = Picture::new(pool.ledger(), space, 0, rows);
@@ -217,6 +242,22 @@ impl Catalog {
                 || (out.form == Form::Waiting) != (job.kind == Kind::Merge)
             {
                 return None;
+            }
+            // A packed extension installed below an already started
+            // bottom gather must be strictly above all its keys.
+            if job.bottom && at != 0 {
+                let highest = current.rows[at..=end]
+                    .iter()
+                    .filter_map(|r| r.files.last().map(File::max_key))
+                    .max();
+                if current.rows[..at].iter().any(|r| {
+                    r.form != Form::Stripe
+                        || r.files
+                            .first()
+                            .is_some_and(|f| highest.is_some_and(|h| f.bounds().0 <= h))
+                }) {
+                    return None;
+                }
             }
             // Every visible endpoint must be on the proper side of the
             // frontier. A retained file may cross several unfinished cuts.

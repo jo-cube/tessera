@@ -86,3 +86,27 @@ fn spawn_failure_during_recovery_returns_io_without_panicking() {
     drop(ks);
     engine.close().unwrap();
 }
+
+#[test]
+fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
+    let dir = Scratch::new("missing-stripe-key");
+    let options = Options {
+        partitions: Some(1),
+        ..Options::default()
+    };
+    let e = Engine::in_memory(options.clone()).unwrap();
+    for key in [b"a", b"b", b"c"] {
+        e.ks().put(key, b"value").unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    e.checkpoint_to(&dir.0).unwrap();
+    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    assert_eq!(image.runs.len(), 1);
+    image.runs[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
+    fs::write(&path, image.encode().unwrap()).unwrap();
+    assert!(matches!(
+        recover(&dir.0, &options),
+        Err(OpenError::Corrupt { .. })
+    ));
+}
