@@ -5,12 +5,21 @@ use crate::run::{ReadWorkspace, waiting};
 use records::RecordCache;
 use std::ops::Range;
 
+/// The first answer wins, even when the value is a tombstone. Only a
+/// catalog answer or a miss belongs in the record cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Source {
+    #[default]
+    Pending,
+    Duplicate(usize),
+    TableOrCache,
+    Catalog,
+}
+
 #[derive(Debug, Default, Clone)]
 struct Hit {
-    memory: bool,
-    seq: Option<u64>,
+    source: Source,
     value: Option<Range<usize>>,
-    input: usize,
     hash: Option<u64>,
 }
 
@@ -83,7 +92,7 @@ impl Workspace {
     }
 
     pub(super) fn prepare<K: AsRef<[u8]>>(&mut self, keys: &[K]) {
-        self.order.clear();
+        self.prepare_empty(keys.len());
         self.order.extend(0..keys.len());
         if !keys
             .windows(2)
@@ -92,10 +101,6 @@ impl Workspace {
             self.order
                 .sort_unstable_by(|&a, &b| keys[a].as_ref().cmp(keys[b].as_ref()));
         }
-        self.hits.clear();
-        self.hits.resize_with(keys.len(), Hit::default);
-        self.values.clear();
-        self.unresolved = keys.len();
     }
 
     pub(super) fn route_keys<K: AsRef<[u8]>>(
@@ -123,10 +128,9 @@ impl Workspace {
 }
 
 impl Hit {
-    fn set(&mut self, version: Version<'_>, input: usize, values: &mut Vec<u8>) {
-        self.seq = Some(version.seq);
-        self.input = input;
-        self.value = match version.value {
+    fn set(&mut self, value: Value<'_>, source: Source, values: &mut Vec<u8>) {
+        self.source = source;
+        self.value = match value {
             Value::Tombstone => None,
             Value::Bytes(bytes) => {
                 let start = values.len();
@@ -160,10 +164,7 @@ impl Workspace {
             if let Some(j) = previous
                 && keys[i].as_ref() == keys[j].as_ref()
             {
-                // The directory uses input for run ranks. In a cut its
-                // only nonzero use is the one-based index of a duplicate's owner.
-                self.hits[i].input = j + 1;
-                self.hits[i].memory = true;
+                self.hits[i].source = Source::Duplicate(j);
                 self.unresolved -= 1;
                 return false;
             }
@@ -176,10 +177,11 @@ impl Workspace {
             let hit = &mut self.hits[i];
             for table in tables(p) {
                 if table
-                    .read(prefix.key(key), |v| hit.set(v, 0, &mut self.values))
+                    .read(prefix.key(key), |v| {
+                        hit.set(v.value, Source::TableOrCache, &mut self.values)
+                    })
                     .is_some()
                 {
-                    hit.memory = true;
                     self.unresolved -= 1;
                     break;
                 }
@@ -198,9 +200,8 @@ impl Workspace {
         }
         if self.order.len() != keys.len() {
             for i in 0..keys.len() {
-                let hit = &self.hits[i];
-                if hit.input != 0 {
-                    self.hits[i].value = self.hits[hit.input - 1].value.clone();
+                if let Source::Duplicate(owner) = self.hits[i].source {
+                    self.hits[i].value = self.hits[owner].value.clone();
                 }
             }
         }
@@ -225,7 +226,7 @@ impl Workspace {
             let mut next = 0;
             while next < self.order.len() {
                 let i = self.order[next];
-                if self.hits[i].memory || self.hits[i].seq.is_some() {
+                if self.hits[i].source != Source::Pending {
                     next += 1;
                     continue;
                 }
@@ -243,7 +244,7 @@ impl Workspace {
                     }
                     next += 1;
                     let hit = &mut self.hits[index];
-                    if key < first || hit.memory || hit.seq.is_some() {
+                    if key < first || hit.source != Source::Pending {
                         continue;
                     }
                     match data {
@@ -262,14 +263,7 @@ impl Workspace {
                                 self.key = pos.take_key();
                                 if self.key == key {
                                     let value = self.waiting.get_or_insert_default().load(&pos)?;
-                                    hit.set(
-                                        Version {
-                                            seq: pos.head().1,
-                                            value,
-                                        },
-                                        0,
-                                        &mut self.values,
-                                    );
+                                    hit.set(value, Source::Catalog, &mut self.values);
                                     self.unresolved -= 1;
                                 }
                             }
@@ -282,7 +276,7 @@ impl Workspace {
                     run.view()
                         .get_many(keys, &self.probes, &mut self.read, |i, found| {
                             if let Some(version) = found {
-                                self.hits[i].set(version, 0, &mut self.values);
+                                self.hits[i].set(version.value, Source::Catalog, &mut self.values);
                                 self.unresolved -= 1;
                             }
                         })?;
@@ -321,7 +315,7 @@ impl Workspace {
         records: &RecordCache,
     ) {
         for (key, hit) in keys.iter().zip(&mut self.hits) {
-            if hit.memory {
+            if hit.source != Source::Pending {
                 continue;
             }
             let start = self.values.len();
@@ -329,7 +323,7 @@ impl Workspace {
             self.values.extend_from_slice(key.as_ref());
             match records.get(&mut self.values, start, generation) {
                 Some(present) => {
-                    hit.memory = true;
+                    hit.source = Source::TableOrCache;
                     hit.value = present.then_some(start..self.values.len());
                     self.unresolved -= 1;
                 }
@@ -349,7 +343,7 @@ impl Workspace {
     ) {
         let Self { hits, values, .. } = self;
         for (key, hit) in keys.iter().zip(hits.iter()) {
-            if hit.memory {
+            if !matches!(hit.source, Source::Pending | Source::Catalog) {
                 continue;
             }
             let start = values.len();
