@@ -1625,7 +1625,7 @@ struct LoadedBlock<'a> {
 }
 
 impl<'a> LoadedBlock<'a> {
-    fn view<'r>(self, scratch: &'r [u8]) -> BlockView<'r>
+    fn view<'r>(&self, scratch: &'r [u8]) -> BlockView<'r>
     where
         'a: 'r,
     {
@@ -1736,10 +1736,10 @@ impl<'a> RunCursor<'a> {
             self.finish();
             return Ok(());
         };
-        let block = match self.loaded {
-            Some(block) if self.next_block == index + 1 => block,
-            _ => self.load_block(index)?,
-        };
+        if self.loaded.is_none() || self.next_block != index + 1 {
+            self.load_block(index)?;
+        }
+        let block = self.loaded.as_ref().expect("block at seek target");
         let workspace = &mut *self.workspace;
         let view = block.view(&workspace.scratch);
         workspace
@@ -1811,7 +1811,14 @@ impl<'a> RunCursor<'a> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        let Some(block) = self.block_with_records()? else {
+        if self
+            .loaded
+            .as_ref()
+            .is_none_or(|b| self.workspace.position.offset() == b.entries_len)
+        {
+            self.next_nonempty_block()?;
+        }
+        let Some(block) = &self.loaded else {
             return Ok(());
         };
         let workspace = &mut *self.workspace;
@@ -1914,6 +1921,7 @@ impl<'a> RunCursor<'a> {
     fn record_of(&self, head: Head) -> Record<'_> {
         let block = self
             .loaded
+            .as_ref()
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
         let value = if head.tombstone {
@@ -1934,23 +1942,23 @@ impl<'a> RunCursor<'a> {
         }
     }
 
-    /// Returns the block holding the next record, decoding blocks as needed.
-    fn block_with_records(&mut self) -> Result<Option<LoadedBlock<'a>>, CorruptRun> {
+    /// Leave a block with an unread row in place, or none at end of run.
+    fn next_nonempty_block(&mut self) -> Result<(), CorruptRun> {
         if self.next_block == 0
             && let Some(range) = self.view.slice.filter(|r| r.min > self.view.min_key)
         {
             self.position_at(range.min)?;
         }
         loop {
-            if let Some(block) = self.loaded {
+            if let Some(block) = &self.loaded {
                 if self.workspace.position.offset() < block.entries_len {
-                    return Ok(Some(block));
+                    return Ok(());
                 }
                 self.loaded = None;
                 self.workspace.position.reset();
             }
             if self.next_block >= self.view.table.len() {
-                return Ok(None);
+                return Ok(());
             }
             self.load_block(self.next_block)?;
         }
@@ -1959,7 +1967,7 @@ impl<'a> RunCursor<'a> {
     /// Decodes block `index`, or its keys alone for a filtered run unless a
     /// value is expected of it, and makes it the one being walked. The
     /// previous block is forgotten first, because decoding overwrites it.
-    fn load_block(&mut self, index: usize) -> Result<LoadedBlock<'a>, CorruptRun> {
+    fn load_block(&mut self, index: usize) -> Result<(), CorruptRun> {
         self.loaded = None;
         let frame = self.view.frame(index)?;
         #[cfg(feature = "diagnostics")]
@@ -1988,7 +1996,7 @@ impl<'a> RunCursor<'a> {
         self.expects_values = false;
         self.next_block = index + 1;
         self.loaded = Some(block);
-        Ok(block)
+        Ok(())
     }
 }
 

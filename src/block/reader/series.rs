@@ -144,24 +144,35 @@ impl BlockPosition {
     ) -> Result<Option<Head>, CorruptBlock> {
         let range = self.state.meta;
         let index = self.state.index;
-        if range >= block.bases() {
-            return Err(invalid());
+        // A series has no suffix stream. Use its offset for the exclusive
+        // end of the current range. A seek or reset clears it.
+        if index < self.state.suffix {
+            let tail = self.key.last_chunk_mut::<4>().ok_or_else(invalid)?;
+            let word = u32::from_be_bytes(*tail)
+                .checked_add(1)
+                .ok_or_else(invalid)?;
+            *tail = word.to_be_bytes();
+        } else {
+            if range >= block.bases() {
+                return Err(invalid());
+            }
+            let start = block.ordinal(range);
+            let end = block.ordinal(range + 1);
+            if !(start..end).contains(&index) || end > block.count {
+                return Err(invalid());
+            }
+            let base = block.base(range);
+            let word = low_word(base)
+                .checked_add((index - start) as u32)
+                .ok_or_else(invalid)?;
+            self.key.clear();
+            self.key.extend_from_slice(&base[..base.len() - 4]);
+            self.key.extend_from_slice(&word.to_be_bytes());
+            self.state.suffix = end;
         }
-        let start = block.ordinal(range);
-        let end = block.ordinal(range + 1);
-        if !(start..end).contains(&index) || end > block.count {
-            return Err(invalid());
-        }
-        let base = block.base(range);
-        let word = low_word(base)
-            .checked_add((index - start) as u32)
-            .ok_or_else(invalid)?;
-        self.key.clear();
-        self.key.extend_from_slice(&base[..base.len() - 4]);
-        self.key.extend_from_slice(&word.to_be_bytes());
         self.gathered_len = 0;
         self.state.index += 1;
-        self.state.meta += usize::from(self.state.index == end);
+        self.state.meta += usize::from(self.state.index == self.state.suffix);
         Ok(Some(Head {
             seq: 0,
             tombstone: false,
@@ -186,7 +197,7 @@ impl RecordWalk {
                 }
                 self.reclaimable |= self.key == position.key();
             }
-            std::mem::swap(&mut self.key, &mut position.key);
+            self.key.clone_from(&position.key);
             visit(&self.key);
             self.payload_bytes = self
                 .payload_bytes

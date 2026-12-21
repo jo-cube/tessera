@@ -473,7 +473,8 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
             let mut value = vec![0; width];
             value[width - 4..]
                 .copy_from_slice(&key.wrapping_mul(if rising { 1 } else { 3 }).to_be_bytes());
-            let key = [b"prefix".as_slice(), &key.to_be_bytes()].concat();
+            let prefix = if key >= 600 { b"second" } else { b"prefix" };
+            let key = [prefix.as_slice(), &key.to_be_bytes()].concat();
             builder.add(&key, 0, Value::Bytes(&value)).unwrap();
             records.push((key, 0, Some(value)));
         }
@@ -482,6 +483,14 @@ fn consecutive_ranges_seek_across_gaps_and_carries() {
         assert_ne!(bytes[0] & super::SERIES, 0);
         assert_eq!(bytes[0] & super::SERIES_VALUES != 0, rising);
         assert_reads_like(bytes, &records, &mut pos, &mut rng);
+        // Move off a partially consumed range, then across a prefix change.
+        let view = BlockView::open(bytes).unwrap();
+        for start in [44, 12, 31, 0] {
+            pos.seek(view, &records[start].0).unwrap();
+            for (key, _, _) in records.iter().skip(start).take(22) {
+                assert_eq!(pos.next_record(view).unwrap().unwrap().key, key);
+            }
+        }
         let probes = [records[0].0.as_slice(), b"prefix", &records[41].0];
         for (at, byte) in [
             (1, 0),
