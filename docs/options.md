@@ -56,6 +56,8 @@ level-0 flush size and caps the [partition count](#partition-count) at one per
 ### `level_ratio`
 
 Target size multiplier between adjacent levels below level 0.
+With `TESSERA_KEYS_FIRST=1`, this option is still validated but has no
+effect. The catalog groups files into stripes without a level ratio.
 
 - **Raising it** reduces the number of levels, lowering memory and runs probed
   per read, at the cost of rewriting more data during compaction.
