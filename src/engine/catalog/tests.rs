@@ -766,3 +766,35 @@ fn scan_bounds_stop_both_kinds_of_rows_before_later_damage() {
         assert!(scan.head().is_none());
     }
 }
+
+#[test]
+fn a_fold_counts_only_the_keys_left_after_the_first_interval() {
+    let pool = ChunkPool::new(0);
+    let mut catalog = Catalog::new(&pool, 1);
+    let rows = data(0..128, 1);
+    let mut builder = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, &pool);
+    builder.limit_filter_build_bytes(0);
+    for (key, seq, value) in records(&rows) {
+        builder.add_catalog(&key, seq, value).unwrap();
+    }
+    let run = builder.finish();
+    let input = run.logical_len() as u64;
+    catalog
+        .flush(1, 1, Some(1), Batch::packed(&pool, vec![run]))
+        .unwrap();
+    let p = piece(2, Kind::Fold, 2);
+    start(&mut catalog, &pool, p, &[1], true);
+    let mut output = 0;
+    for index in 0..2 {
+        let built = catalog
+            .take(Piece { index, ..p })
+            .unwrap()
+            .build(&pool)
+            .unwrap();
+        assert!(built.size > 0);
+        output += built.size;
+        catalog.apply(built).unwrap();
+        check(&catalog.current, &rows, 0);
+    }
+    assert_eq!(output, input);
+}

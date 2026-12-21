@@ -479,8 +479,10 @@ impl<B: AsRef<[u8]>> Run<B> {
         total
     }
 
+    /// A slice still holds the records outside its bounds. Passing it
+    /// through a bottom fold would count the entire file again.
     pub(crate) fn reclaimable(&self) -> bool {
-        self.reclaimable
+        self.reclaimable || self.slice.is_some()
     }
 
     /// Returns the largest sequence number of any record in the run, or 0
