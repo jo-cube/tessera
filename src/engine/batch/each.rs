@@ -1,27 +1,11 @@
-//! Batches written without atomicity across partitions. A small batch is
-//! split by partition, and each partition's share, a slice, commits on its
-//! own through that partition's write queue with the ordinary admission. On
-//! the keys-first path every batch is split; otherwise a call alone, or on a
-//! larger batch, takes the atomic path instead.
+//! Split independent writes by partition. Each slice preserves input order
+//! and commits through its partition's ordinary write queue.
 
 use super::*;
 use crate::engine::options::MAX_PARTITIONS;
 
-/// The most operations of a batch that slices outside the keys-first path.
-/// A larger batch takes the atomic path, which already spreads it over
-/// partitions with helpers and commits concurrent callers together: slicing
-/// it gains little there, and lets callers drift apart, so that each memtable
-/// holds more scattered keys, which makes merges of whole runs cost more.
-pub(in crate::engine) const MAX_SLICED_OPS: usize = wide::PARALLEL_OPS - 1;
-
-/// Counts a call in [`WriteCounters::each_callers`] until it returns.
-pub(in crate::engine) struct Entered<'a>(&'a AtomicUsize);
-
-impl Drop for Entered<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
+/// Number of partition indices stored inline before allocating a vector.
+pub(in crate::engine) const INLINE_OPS: usize = wide::PARALLEL_OPS - 1;
 
 /// The operations of a batch that route to one partition, in input order,
 /// borrowed from the batch.
@@ -179,36 +163,7 @@ fn visit_order(k: usize) -> [u8; MAX_PARTITIONS] {
     order
 }
 
-/// How a `write_each` call applies its batch.
-pub(in crate::engine) enum Route<'a> {
-    /// Atomically, by `write`; counted in flight if it could have sliced.
-    Atomic(Option<Entered<'a>>),
-    /// Slice by slice, counted in flight if that decides anything.
-    Sliced(Option<Entered<'a>>),
-}
-
 impl Core {
-    /// Routes a `write_each` call on `batch`. On the keys-first path a batch
-    /// on several partitions slices. Otherwise one of at most
-    /// [`MAX_SLICED_OPS`] operations is counted in flight, and slices if
-    /// another such call is.
-    pub(in crate::engine) fn each_route(&self, batch: &WriteBatch) -> Route<'_> {
-        if batch.multi_partition {
-            return Route::Sliced(None);
-        }
-        if !batch.multi_partition || batch.len() > MAX_SLICED_OPS {
-            return Route::Atomic(None);
-        }
-        let callers = &self.writes.each_callers;
-        let others = callers.fetch_add(1, Ordering::Relaxed);
-        let entered = Entered(callers);
-        if others > 0 {
-            Route::Sliced(Some(entered))
-        } else {
-            Route::Atomic(Some(entered))
-        }
-    }
-
     /// Checks `batch` as `write` does, then applies it slice by slice. On
     /// failure, the error and the positions not applied. `None`, with
     /// nothing applied, for a batch large enough that `write` may build it
@@ -235,8 +190,8 @@ impl Core {
         let k = self.partitions.len();
         assert!(k <= MAX_PARTITIONS);
         let order = visit_order(k);
-        let (mut few, mut many) = ([0usize; MAX_SLICED_OPS], Vec::new());
-        let indices = if batch.len() <= MAX_SLICED_OPS {
+        let (mut few, mut many) = ([0usize; INLINE_OPS], Vec::new());
+        let indices = if batch.len() <= INLINE_OPS {
             &mut few[..]
         } else {
             many.resize(batch.len(), 0);
@@ -308,15 +263,5 @@ impl Core {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Core {
-    /// Counts a `write_each` call in flight until the guard drops, so that
-    /// calls meanwhile split their batches.
-    pub(in crate::engine) fn each_caller(&self) -> impl Sized + '_ {
-        self.writes.each_callers.fetch_add(1, Ordering::Relaxed);
-        Entered(&self.writes.each_callers)
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 use crate::test_support::HANG_GUARD;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
@@ -457,7 +458,7 @@ fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
     thread::scope(|s| {
-        let waiter = s.spawn(|| slot.recv(&Queue::default()));
+        let waiter = s.spawn(|| slot.recv());
         let deadline = Instant::now() + HANG_GUARD;
         while !slot.state.lock().unwrap().parked {
             assert!(Instant::now() < deadline, "waiter failed to park");

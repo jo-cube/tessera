@@ -144,7 +144,7 @@ impl Progress {
     }
 
     /// Shared state-lock acquisitions so far, over all stripes.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     pub(super) fn read_locks(&self) -> u64 {
         self.read_locks
             .iter()

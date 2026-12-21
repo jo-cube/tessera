@@ -436,7 +436,7 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
 
 mod write_each {
     use super::*;
-    use crate::engine::each::MAX_SLICED_OPS;
+    use crate::engine::each::INLINE_OPS;
     use crate::engine::{Error, MAX_KEY_LEN};
     use crate::test_support::{HANG_GUARD, Scratch};
     use std::collections::BTreeMap;
@@ -452,16 +452,6 @@ mod write_each {
             ..Options::default()
         })
         .unwrap()
-    }
-
-    /// The same on the keys-first path, which splits batches of every size.
-    fn keys_first_engine() -> Engine {
-        let options = Options {
-            partitions: Some(4),
-            ..Options::default()
-        };
-        let core = crate::engine::Core::new(&options);
-        Engine::start(core, &options, None, None).unwrap()
     }
 
     fn key(i: usize) -> [u8; 4] {
@@ -506,11 +496,10 @@ mod write_each {
     fn operations_on_one_key_apply_in_input_order_across_writers() {
         let engine = engine();
         let ks = engine.ks();
-        let _other = engine.core.each_caller();
         // Alone: every key is put and deleted several times in one batch.
         let mut batch = WriteBatch::new();
         let mut model = BTreeMap::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             let k = key(i * 7 % 10);
             if i % 5 == 4 {
                 batch.delete(&ks, &k);
@@ -531,7 +520,7 @@ mod write_each {
         // last operation on it of one writer's last batch.
         const KEYS: usize = 12;
         const ROUNDS: usize = 40;
-        const OPS: usize = MAX_SLICED_OPS;
+        const OPS: usize = INLINE_OPS;
         let position = |w: usize, i: usize| (i * 7 + w) % KEYS;
         thread::scope(|scope| {
             for w in 0..4 {
@@ -563,8 +552,8 @@ mod write_each {
 
     #[test]
     fn a_keyspace_dropped_mid_call_stops_it_with_the_exact_unapplied_positions() {
-        drop_mid_call(engine(), MAX_SLICED_OPS);
-        drop_mid_call(keys_first_engine(), 1_000);
+        drop_mid_call(engine(), INLINE_OPS);
+        drop_mid_call(engine(), 1_000);
     }
 
     fn drop_mid_call(engine: Engine, operations: usize) {
@@ -575,7 +564,6 @@ mod write_each {
             let ks = if i % 2 == 0 { &kept } else { &doomed };
             batch.put(ks, &key(i), b"value");
         }
-        let _other = engine.core.each_caller();
         let (entered, release) = pause_at_apply(&engine, 2);
         let error = thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write_each(&batch));
@@ -602,7 +590,7 @@ mod write_each {
     /// of them is dropped while it waits, not at all.
     #[test]
     fn a_queued_slice_of_mixed_operations_applies_whole_or_is_reported_unapplied() {
-        const KEYS: usize = MAX_SLICED_OPS.div_ceil(4);
+        const KEYS: usize = INLINE_OPS.div_ceil(4);
         for drop_one in [false, true] {
             let engine = engine();
             let kept = engine.keyspace("kept").unwrap();
@@ -616,7 +604,7 @@ mod write_each {
                 }
             }
             // Each key is changed twice in both keyspaces.
-            let ops: Vec<_> = (0..MAX_SLICED_OPS)
+            let ops: Vec<_> = (0..INLINE_OPS)
                 .map(|i| {
                     let value = (i % 3 != 2).then(|| format!("new/{i}").into_bytes());
                     (i % 2, key(i / 4), value)
@@ -641,7 +629,6 @@ mod write_each {
             *engine.core.after_queue_enqueue.lock().unwrap() = Some(Arc::new(move || {
                 queued_tx.send(()).unwrap();
             }));
-            let _other = engine.core.each_caller();
             let result = thread::scope(|scope| {
                 let holder = scope.spawn(|| kept.put(&blocker, b"blocker"));
                 entered.recv_timeout(HANG_GUARD).unwrap();
@@ -678,7 +665,7 @@ mod write_each {
             }
             // Positions of the dropped keyspace cannot be read back, but
             // they share their slice's fate with the kept keyspace's.
-            for i in (0..MAX_SLICED_OPS - 1).step_by(2) {
+            for i in (0..INLINE_OPS - 1).step_by(2) {
                 assert_eq!(unapplied.contains(&i), unapplied.contains(&(i + 1)), "{i}");
             }
             assert_eq!(kept.get(&blocker).unwrap().unwrap(), b"blocker");
@@ -701,10 +688,9 @@ mod write_each {
         .unwrap();
         let ks = engine.ks();
         let mut batch = WriteBatch::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             batch.put(&ks, &key(i), b"value");
         }
-        let _other = engine.core.each_caller();
         // From the second slice on, usage sits above every writer limit.
         let ledger = Arc::clone(engine.core.chunks.ledger());
         let pin = Arc::new(Mutex::new(None));
@@ -722,10 +708,10 @@ mod write_each {
         drop(pin.lock().unwrap().take());
         let unapplied = unapplied(&error);
         assert!(
-            !unapplied.is_empty() && unapplied.len() < MAX_SLICED_OPS,
+            !unapplied.is_empty() && unapplied.len() < INLINE_OPS,
             "{unapplied:?}"
         );
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             let applied = ks.get(&key(i)).unwrap().is_some();
             assert_eq!(applied, !unapplied.contains(&i), "position {i}");
         }
@@ -738,11 +724,10 @@ mod write_each {
         let doomed = engine.keyspace("doomed").unwrap();
         let other = Engine::in_memory(Options::default()).unwrap();
         let foreign = other.keyspace("foreign").unwrap();
-        let _other = engine.core.each_caller();
         let before = engine.engine_stats().last_seq;
         let with_last = |last: &dyn Fn(&mut WriteBatch)| {
             let mut batch = WriteBatch::new();
-            for i in 0..MAX_SLICED_OPS - 1 {
+            for i in 0..INLINE_OPS - 1 {
                 batch.put(&ks, &key(i), b"value");
             }
             last(&mut batch);
@@ -759,10 +744,10 @@ mod write_each {
         ] {
             let error = engine.write_each(batch).unwrap_err();
             assert_eq!(error.kind(), kind);
-            assert_eq!(unapplied(&error), (0..MAX_SLICED_OPS).collect::<Vec<_>>());
+            assert_eq!(unapplied(&error), (0..INLINE_OPS).collect::<Vec<_>>());
         }
         assert_eq!(engine.engine_stats().last_seq, before);
-        for i in 0..MAX_SLICED_OPS - 1 {
+        for i in 0..INLINE_OPS - 1 {
             assert!(ks.get(&key(i)).unwrap().is_none());
         }
         // Errors of other calls name no positions.
@@ -775,15 +760,14 @@ mod write_each {
         let engine = engine();
         let ks = engine.ks();
         let mut batch = WriteBatch::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             batch.put(&ks, &key(i), b"old");
         }
         engine.write(&batch).unwrap();
         batch.clear();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             batch.put(&ks, &key(i), b"new");
         }
-        let _other = engine.core.each_caller();
         let (entered, release) = pause_at_apply(&engine, 3);
         let snapshot = thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write_each(&batch));
@@ -794,7 +778,7 @@ mod write_each {
             snapshot
         });
         let mut by_partition = BTreeMap::<usize, Vec<bool>>::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             let new = value(&snapshot, &ks, &key(i)).unwrap() == b"new";
             by_partition
                 .entry(engine.core.partition_of(&key(i)))
@@ -810,7 +794,7 @@ mod write_each {
             })
             .collect();
         assert_eq!(whole.iter().filter(|&&new| new).count(), 2, "{whole:?}");
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             assert_eq!(ks.get(&key(i)).unwrap().as_deref(), Some(&b"new"[..]));
         }
     }
@@ -821,12 +805,11 @@ mod write_each {
         let a = engine.keyspace("a").unwrap();
         let b = engine.keyspace("b").unwrap();
         let mut batch = WriteBatch::new();
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             let ks = if i % 3 == 0 { &a } else { &b };
             batch.put(ks, &key(i), format!("v{i}").as_bytes());
         }
         {
-            let _other = engine.core.each_caller();
             engine.write_each(&batch).unwrap();
         }
         let scratch = Scratch::new("write-each");
@@ -837,7 +820,7 @@ mod write_each {
             reopened.keyspace("a").unwrap(),
             reopened.keyspace("b").unwrap(),
         );
-        for i in 0..MAX_SLICED_OPS {
+        for i in 0..INLINE_OPS {
             let ks = if i % 3 == 0 { &a } else { &b };
             assert_eq!(
                 ks.get(&key(i)).unwrap(),
@@ -850,21 +833,20 @@ mod write_each {
     #[test]
     fn an_empty_batch_changes_nothing() {
         let engine = engine();
-        let _other = engine.core.each_caller();
         let before = engine.engine_stats().last_seq;
         engine.write_each(&WriteBatch::new()).unwrap();
         assert_eq!(engine.engine_stats().last_seq, before);
     }
 
     #[test]
-    fn lone_and_concurrent_calls_agree_with_write() {
+    fn sliced_writes_agree_with_atomic_writes() {
         let mut results = Vec::new();
-        for how in ["write", "alone", "sliced"] {
+        for how in ["write", "sliced"] {
             let engine = engine();
             let a = engine.keyspace("a").unwrap();
             let b = engine.keyspace("b").unwrap();
             let mut batch = WriteBatch::new();
-            for i in 0..MAX_SLICED_OPS {
+            for i in 0..INLINE_OPS {
                 let ks = if i % 2 == 0 { &a } else { &b };
                 let k = key(i % 9);
                 if i % 7 == 3 {
@@ -874,16 +856,13 @@ mod write_each {
                 }
             }
             let applies = count_applies(&engine);
-            match how {
-                "write" => engine.write(&batch).unwrap(),
-                "alone" => engine.write_each(&batch).unwrap(),
-                _ => {
-                    let _other = engine.core.each_caller();
-                    engine.write_each(&batch).unwrap();
-                }
+            let sliced = how == "sliced";
+            if sliced {
+                engine.write_each(&batch).unwrap();
+            } else {
+                engine.write(&batch).unwrap();
             }
             let applies = applies.load(Ordering::SeqCst);
-            let sliced = how == "sliced" || (how == "alone");
             assert_eq!(applies > 0, sliced, "{how}: {applies}");
             let contents: Vec<_> = (0..9)
                 .map(|i| (a.get(&key(i)).unwrap(), b.get(&key(i)).unwrap()))
@@ -891,14 +870,11 @@ mod write_each {
             results.push((engine.engine_stats().last_seq, contents));
         }
         assert_eq!(results[0], results[1]);
-        assert_eq!(results[0], results[2]);
     }
 
-    /// On the keys-first path a lone call splits its batch too, whatever its
-    /// size, and the result is that of the operations in order.
     #[test]
     fn a_large_batch_is_split_without_another_caller() {
-        let engine = keys_first_engine();
+        let engine = engine();
         let ks = engine.ks();
         let mut model = BTreeMap::new();
         let mut batch = WriteBatch::new();
@@ -922,12 +898,11 @@ mod write_each {
     }
 
     #[test]
-    fn a_batch_at_the_slicing_boundary_respects_the_partition_policy() {
+    fn a_batch_at_the_inline_storage_boundary_respects_the_partition_policy() {
         let engine = engine();
         let ks = engine.ks();
-        let _other = engine.core.each_caller();
         let applies = count_applies(&engine);
-        for ops in [MAX_SLICED_OPS, MAX_SLICED_OPS + 1] {
+        for ops in [INLINE_OPS, INLINE_OPS + 1] {
             let mut batch = WriteBatch::new();
             for i in 0..ops {
                 batch.put(&ks, &key(i), format!("{ops}").as_bytes());

@@ -405,9 +405,6 @@ struct WriteCounters {
     /// Coarse sum of active memtable charges across partitions, folded in
     /// once a partition's charge moves by `active_charge_step`.
     active_charged: AtomicUsize,
-    /// The `write_each` calls in flight on batches small enough to slice.
-    /// Each slice allocates sequences on this line anyway.
-    each_callers: AtomicUsize,
 }
 
 /// Invalidates cached reader pins after a change of tables or files.
@@ -577,7 +574,6 @@ impl Core {
             writes: WriteCounters {
                 last_seq: AtomicU64::new(last_seq),
                 active_charged: AtomicUsize::new(0),
-                each_callers: AtomicUsize::new(0),
             },
             commits: commits::Counter::default(),
             actives: Mutex::new(Arc::new([])),
@@ -1413,11 +1409,7 @@ impl Core {
                         self.resources.note_read_wait(waiting);
                         return ControlFlow::Break(answer);
                     }
-                    #[cfg(test)]
-                    self.wide.notify(wide::Event::ReadBlocked);
-                    self.wide
-                        .with_waiting_reader(|| part.state.read())
-                        .expect(LOCK)
+                    part.state.read().expect(LOCK)
                 }
                 result => result.expect(LOCK),
             };

@@ -19,16 +19,6 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
-
-/// Longest time a queued writer polls its ticket reply before parking on the
-/// condvar. A short in-memory group finishes well within this bound, avoiding
-/// kernel park/wake overhead; longer waits (flushes, large batches,
-/// memory waits) park once the bound elapses.
-const FOLLOWER_POLL_TIME: Duration = Duration::from_micros(20);
-
-/// Spin hints between clock reads while polling for a short group.
-const FOLLOWER_POLL_SPINS: u32 = 32;
 
 /// Maximum requests applied in one combined group (applier plus drained
 /// tickets). Bounds exclusive state-lock hold time for waiting readers and
@@ -161,7 +151,6 @@ struct WaiterState {
 }
 
 struct Waiter {
-    ready_flag: AtomicBool,
     state: Mutex<WaiterState>,
     ready: Condvar,
 }
@@ -169,7 +158,6 @@ struct Waiter {
 impl Waiter {
     fn new() -> Self {
         Self {
-            ready_flag: AtomicBool::new(false),
             state: Mutex::new(WaiterState {
                 reply: Reply::Waiting,
                 parked: false,
@@ -178,24 +166,7 @@ impl Waiter {
         }
     }
 
-    fn wait(&self, poll: bool) -> Reply {
-        if self.ready_flag.load(Ordering::Acquire) {
-            return self.take_reply();
-        }
-        if poll {
-            let start = Instant::now();
-            loop {
-                for _ in 0..FOLLOWER_POLL_SPINS {
-                    if self.ready_flag.load(Ordering::Acquire) {
-                        return self.take_reply();
-                    }
-                    std::hint::spin_loop();
-                }
-                if start.elapsed() >= FOLLOWER_POLL_TIME {
-                    break;
-                }
-            }
-        }
+    fn wait(&self) -> Reply {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match std::mem::replace(&mut guard.reply, Reply::Waiting) {
@@ -211,14 +182,6 @@ impl Waiter {
         }
     }
 
-    fn take_reply(&self) -> Reply {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut guard.reply, Reply::Waiting) {
-            Reply::Waiting => unreachable!("ready_flag is set only after writing reply"),
-            reply => reply,
-        }
-    }
-
     fn complete(&self, reply: Reply) {
         let parked = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -227,7 +190,6 @@ impl Waiter {
                 "ticket reply written more than once"
             );
             guard.reply = reply;
-            self.ready_flag.store(true, Ordering::Release);
             guard.parked
         };
         if parked {
@@ -777,7 +739,7 @@ impl Core {
                             hook();
                         }
                     }
-                    match waiter.wait(false) {
+                    match waiter.wait() {
                         Reply::Done(result) => return result,
                         Reply::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                         Reply::Lead => match self.apply_group(p, op, can_group, true) {

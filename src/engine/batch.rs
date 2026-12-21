@@ -51,7 +51,7 @@ pub struct WriteBatch {
     /// Partition of the first operation, if any.
     first_partition: Option<u16>,
     /// Whether operations target more than one partition.
-    multi_partition: bool,
+    pub(super) multi_partition: bool,
     /// Whether any operation in this batch is a put.
     has_put: bool,
 }

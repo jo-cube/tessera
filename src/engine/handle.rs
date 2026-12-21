@@ -406,7 +406,7 @@ impl Engine {
     /// between parts, and a read, [`Snapshot`] or checkpoint taken during
     /// the call may hold any parts applied so far: a later operation without
     /// an earlier one. Do not rely on a batch of any size applying whole; some
-    /// do, where the engine finds [`Engine::write`]'s path cheaper. An empty
+    /// do, including single-partition batches. An empty
     /// batch changes nothing.
     ///
     /// Larger batches are faster than smaller ones here too.
@@ -438,11 +438,7 @@ impl Engine {
     /// ```
     pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
         let all = |error: Error| error.with_unapplied((0..batch.len()).collect());
-        let _entered = match self.core.each_route(batch) {
-            each::Route::Atomic(_entered) => return self.write(batch).map_err(all),
-            each::Route::Sliced(entered) => entered,
-        };
-        {
+        if batch.multi_partition {
             let _open = self.shared.enter().map_err(all)?;
             batch.check_engine(self.shared.id).map_err(all)?;
             if let Some(result) = self.core.write_each(batch) {

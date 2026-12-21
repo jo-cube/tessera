@@ -5,15 +5,11 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Condvar;
 use std::sync::atomic::AtomicU8;
-use std::time::{Duration, Instant};
 
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
 pub(in crate::engine) const PARALLEL_OPS: usize = 32;
-// Spin briefly while waiting off-lock for a short group to finish, then park.
-const SPIN_BUDGET: Duration = Duration::from_micros(20);
-const SPIN_POLLS: usize = 32;
 
 const OUTCOME_PENDING: u8 = 0;
 const OUTCOME_COMMITTED: u8 = 1;
@@ -161,29 +157,8 @@ fn recycle_batch(batch: WriteBatch) {
     }
 }
 
-fn spin_until(ready: impl Fn() -> bool) {
-    if ready() {
-        return;
-    }
-    let start = Instant::now();
-    loop {
-        for _ in 0..SPIN_POLLS {
-            if ready() {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        if start.elapsed() >= SPIN_BUDGET {
-            return;
-        }
-    }
-}
-
 impl WaitSlot {
-    fn recv(&self, queue: &Queue) -> Result<Reply, ()> {
-        if !queue.skip_poll() {
-            spin_until(|| self.ready.load(Ordering::Acquire));
-        }
+    fn recv(&self) -> Result<Reply, ()> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(reply) = s.reply.take() {
@@ -258,16 +233,9 @@ struct State {
     current: Option<(Weak<Group>, u64)>,
 }
 
-// A scheduling hint only. Any contended reader making progress clears it,
-// even if other readers are still waiting. No lock or reply depends on it.
-const NO_READER: u8 = 0;
-const READER_WAITING: u8 = 1;
-const BACK_OFF: u8 = 2;
-
 #[repr(align(128))]
 #[derive(Default)]
 pub(in crate::engine) struct Queue {
-    reader: AtomicU8,
     state: Mutex<State>,
     spares: Arc<Mutex<Vec<WriteBatch>>>,
     #[cfg(test)]
@@ -275,29 +243,6 @@ pub(in crate::engine) struct Queue {
 }
 
 impl Queue {
-    pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
-        self.reader.store(READER_WAITING, Ordering::Relaxed);
-        let result = acquire();
-        self.reader.store(NO_READER, Ordering::Relaxed);
-        result
-    }
-
-    // Only back off if another wide write starts while a reader is blocked.
-    fn before_group(&self) {
-        if self.reader.load(Ordering::Relaxed) == READER_WAITING {
-            let _ = self.reader.compare_exchange(
-                READER_WAITING,
-                BACK_OFF,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    fn skip_poll(&self) -> bool {
-        true
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         shared_writes::note(Scope::Global, 1);
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -410,7 +355,7 @@ impl Core {
                         self,
                     );
                 }
-                let received = slot.recv(&self.wide);
+                let received = slot.recv();
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
                     Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
@@ -420,7 +365,7 @@ impl Core {
                             #[cfg(test)]
                             self,
                         );
-                        group.wait_committed(end, false)
+                        group.wait_committed(end)
                     }
                     Reply::Done(result, recycled) => {
                         if let Some(recycled) = recycled {
@@ -684,7 +629,6 @@ impl Core {
         let _turn = self.large_write(need);
         loop {
             self.check_writing()?;
-            self.wide.before_group();
             let mut guards = self.write_partitions(parts);
             self.check_writing()?;
             if self.memory_limit.is_some()
@@ -889,10 +833,7 @@ impl Group {
         }
     }
 
-    fn wait_committed(&self, end: u64, poll: bool) -> Result<u64, UpdateError> {
-        if poll {
-            spin_until(|| self.outcome.load(Ordering::Acquire) != OUTCOME_PENDING);
-        }
+    fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
         let mut outcome = self.outcome.load(Ordering::Acquire);
         if outcome == OUTCOME_PENDING {
             let mut g = self
@@ -1010,7 +951,6 @@ impl Group {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::engine) enum Event {
-    ReadBlocked,
     Between,
     Leading,
     Queued,

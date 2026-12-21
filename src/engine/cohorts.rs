@@ -179,7 +179,7 @@ impl CohortQueue {
     pub(super) fn failure(&self) -> Option<BackgroundError> {
         self.lock().failure.clone()
     }
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     pub(super) fn counts(&self) -> (u64, u64) {
         let s = self.lock();
         (s.frozen_epoch, s.timing_rotations)
