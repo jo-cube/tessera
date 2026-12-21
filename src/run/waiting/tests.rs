@@ -632,6 +632,7 @@ fn merge_orders_short_long_and_all_ff_prefix_keys() {
         [&[0xff; 8][..], &[0xfe][..]].concat(),
         vec![0xff; 32],
     ];
+    keys.extend((0..200u8).map(|i| [vec![0x80; 30], vec![i, 0]].concat()));
     keys.sort();
     keys.dedup();
     let mut runs = Vec::new();
@@ -664,6 +665,22 @@ fn merge_orders_short_long_and_all_ff_prefix_keys() {
         got.push(r.key.to_vec());
     }
     assert_eq!(got, keys);
+    for key in &keys {
+        for probe in [key.clone(), [key.as_slice(), &[1]].concat()] {
+            let i = keys.partition_point(|k| k < &probe);
+            let mut pos = Position::seek(&merged[0], &probe).unwrap();
+            assert_eq!(
+                pos.as_ref().map(|p| p.head().0),
+                keys.get(i).map(Vec::as_slice)
+            );
+            if let Some(p) = &mut pos {
+                assert_eq!(
+                    p.advance().unwrap().then(|| p.head().0),
+                    keys.get(i + 1).map(Vec::as_slice)
+                );
+            }
+        }
+    }
 }
 
 #[test]

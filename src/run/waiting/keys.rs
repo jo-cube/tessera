@@ -364,10 +364,25 @@ impl<'a> Cursor<'a> {
             .saturating_sub(1);
         let mut c = Self::at(run, page * INTERVAL);
         c.key.adopt_spare(spare);
-        while c.step()? {
-            if c.key.as_slice() >= key {
+        // Only reconstruct the first key at or above the target. If a
+        // suffix keeps the previous key's first differing byte, it is
+        // still below the target. Otherwise the entire shared prefix
+        // can be borrowed from the target itself.
+        let mut matched = 0;
+        let mut previous = 0;
+        while let Some((shared, suffix)) = c.entry(previous)? {
+            previous = shared + suffix.len();
+            if shared > matched {
+                continue;
+            }
+            let rest = &key[shared..];
+            let same = common_prefix_len(suffix, rest);
+            if suffix.get(same) >= rest.get(same) {
+                c.key.set_slice(&key[..shared]);
+                c.key.truncate_and_append(shared, suffix);
                 return Ok(Some(c));
             }
+            matched = shared + same;
         }
         c.key.return_spare(spare);
         Ok(None)
@@ -397,11 +412,21 @@ impl<'a> Cursor<'a> {
     }
     #[inline]
     pub(super) fn step(&mut self) -> Result<bool, CorruptRun> {
-        if self.row == self.end {
+        let Some((shared, suffix)) = self.entry(self.key.len())? else {
             return Ok(false);
+        };
+        self.key.truncate_and_append(shared, suffix);
+        Ok(true)
+    }
+
+    #[inline]
+    fn entry(&mut self, mut previous: usize) -> Result<Option<(usize, &'a [u8])>, CorruptRun> {
+        if self.row == self.end {
+            return Ok(None);
         }
         if self.row.is_multiple_of(INTERVAL) {
             self.open()?;
+            previous = 0;
         }
         let invalid = || damaged(self.run.data.len() - self.data.len());
         let (&tag, mut bytes) = self.data.split_first().ok_or_else(invalid)?;
@@ -439,7 +464,7 @@ impl<'a> Cursor<'a> {
             addr,
             len: len_value,
         };
-        if shared > self.key.len()
+        if shared > previous
             || len > MAX_KEY_LEN - shared
             || m.bytes() > MAX_VALUE_LEN
             || (m.has_page() && m.source() >= self.run.sources.len())
@@ -447,14 +472,13 @@ impl<'a> Cursor<'a> {
             return Err(invalid());
         }
         let (suffix, rest) = bytes.split_at_checked(len).ok_or_else(invalid)?;
-        self.key.truncate_and_append(shared, suffix);
         self.meta = m;
         self.row += 1;
         if (self.row.is_multiple_of(INTERVAL) || self.row == self.run.n) && !rest.is_empty() {
             return Err(invalid());
         }
         self.data = rest;
-        Ok(true)
+        Ok(Some((shared, suffix)))
     }
 }
 
