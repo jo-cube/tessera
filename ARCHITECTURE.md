@@ -424,18 +424,20 @@ Otherwise workers are free to work ahead. A second without
 a new cohort marks it still. An explicit settle also marks it still.
 It drains eligible work without advancing quiet time.
 
-A keyspace folds the widest suffix in which at least sixteen newer
-stripes together weigh at least as much as the oldest. Writers
-pay for this work as they flush. New flushes wait if one keyspace
-has more than sixteen stripes above a running fold, more than sixteen
-sealed parts awaiting publication or more than 32 stripes in a fold.
+A keyspace folds the widest suffix in which the newer stripes together
+weigh at least as much as the oldest. It waits for 64 newer stripes
+while writers press or the last gathers drain after a load, and sixteen
+during light writing. Writers pay for this work as they flush. New flushes
+wait if one keyspace has more than that many stripes above a running
+fold, more than sixteen sealed parts awaiting publication or more than
+twice the current width threshold in a fold.
 A slow first gather can release many younger stripes at once. A queued
 fold can grow until its first claim. Jobs in flight may finish. Once still
 and gathered, four stripes suffice for the same rule. With that work
 drained, each stripe beyond the newest three outweighs all newer ones
 together. For packed size P and smallest stripe m this leaves at most
 3 + floor(log2(P/m)) stripes while the final pass waits. During writes
-the corresponding allowance is sixteen instead of three, plus work
+the corresponding allowance is sixteen or 64, plus work
 in flight.
 
 Size alone permits these folds. The next such fold taking a result

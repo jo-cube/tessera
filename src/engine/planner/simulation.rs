@@ -642,10 +642,8 @@ fn scenarios() -> Vec<Scenario> {
         new("random 64M", 0, 1, Keys::New, 2.1, load(64)),
         new("random 200M", 0, 1, Keys::New, 3.1, load(200)),
         new("random 1B", 0, 1, Keys::New, 3.1, load(1000)),
-        // These cross one or two doublings of a full group of waves
-        // before the final pass. Pay for those folds even under load.
-        new("random 3B", 0, 1, Keys::New, 4.1, load(3000)),
-        new("random 6B", 0, 1, Keys::New, 5.1, load(6000)),
+        new("random 3B", 0, 1, Keys::New, 3.1, load(3000)),
+        new("random 6B", 0, 1, Keys::New, 4.1, load(6000)),
         new("ordered 200M", 0, 1, Keys::Ordered, 1.1, load(200)),
         new("64M in 2000 keyspaces", 0, 2000, Keys::New, 2.1, load(64)),
         new("500M in 2000 keyspaces", 0, 2000, Keys::New, 3.1, load(500)),
@@ -656,7 +654,7 @@ fn scenarios() -> Vec<Scenario> {
         new("32M at 100K/s on 64M", 64, 1, Keys::New, 7.0, trickle(1e5)),
         new("1B, 2 s pause every 20M", 0, 1, Keys::New, 4.1, pauses),
         // Two growing groups can cross the pause before the final pass.
-        new("2.5B twice, 30 s between", 0, 1, Keys::New, 4.3, resumed),
+        new("2.5B twice, 30 s between", 0, 1, Keys::New, 4.1, resumed),
         new("1B updates of 64M keys", 64, 1, some, 4.1, load(1000)),
     ]
 }

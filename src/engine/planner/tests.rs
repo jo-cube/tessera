@@ -869,13 +869,14 @@ fn wide_folds_bound_active_stripes_even_without_a_pause() {
         p.add_space(0, &[1600 * 1024]);
         p.set_writers(0, writers);
         let mut folded = 0;
+        let width = p.spaces[&0].fold_width(&p.limits);
         for n in 1..=3000u64 {
             flush(&mut p, 1024, false);
             folded += work(&mut p).get(&Kind::Fold).copied().unwrap_or(0);
             let count = p.spaces[&0].stripes.len();
-            assert!(count <= FOLD_WIDTH + (1600 + n).ilog2() as usize);
+            assert!(count <= width + (1600 + n).ilog2() as usize);
             assert!(folded <= (1 + u64::from(n.ilog2())) * n * 1024);
-            if n <= FOLD_WIDTH as u64 {
+            if n <= width as u64 {
                 assert_eq!(folded, 0);
             }
         }
@@ -941,6 +942,7 @@ fn a_delayed_gather_bounds_the_stripes_that_can_appear_together() {
     assert!(p.finish(slow, 1600, 0));
     assert_eq!(p.flush_stop(), None);
     let total = (FOLD_WIDTH as u64 + 2) * 1600;
+    p.set_writers(0, Writers::Light);
     assert_eq!(work(&mut p)[&Kind::Fold], total);
     assert_eq!(stripes(&p), [total]);
 }
@@ -954,7 +956,7 @@ fn a_queued_fold_cannot_keep_taking_new_stripes_while_other_work_runs() {
     });
     p.add_space(0, &[]);
     p.set_writers(0, Writers::Light);
-    p.add_space(1, &[table; FOLD_WIDTH + 1]);
+    p.add_space(1, &[table; PRESSING_WIDTH + 1]);
     p.set_writers(1, Writers::Pressing);
     // A piece claimed ahead in the other keyspace covers many tiny
     // arrivals. Each gather goes first and enlarges the unclaimed fold.
@@ -973,4 +975,45 @@ fn a_queued_fold_cannot_keep_taking_new_stripes_while_other_work_runs() {
     work(&mut p);
     assert_eq!(p.flush_stop(), None);
     assert_eq!(stripes(&p), [32 * (2 * FOLD_WIDTH as u64 + 1)]);
+}
+
+#[test]
+fn easing_pressure_folds_the_backlog_at_most_once() {
+    let mut p = Planner::new(Limits {
+        wave: 1,
+        ..Limits::new(1024, 4)
+    });
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Pressing);
+    for _ in 0..PRESSING_WIDTH {
+        flush(&mut p, 1024, false);
+        assert!(!work(&mut p).contains_key(&Kind::Fold));
+    }
+    p.set_writers(0, Writers::Light);
+    assert_eq!(work(&mut p)[&Kind::Fold], PRESSING_WIDTH as u64 * 1024);
+    for _ in 0..FOLD_WIDTH {
+        flush(&mut p, 1024, false);
+        assert!(!work(&mut p).contains_key(&Kind::Fold));
+    }
+}
+
+#[test]
+fn silence_waits_for_the_last_gather_before_folding_the_load() {
+    let mut p = Planner::new(Limits {
+        wave: 1,
+        ..Limits::new(1024, 4)
+    });
+    p.add_space(0, &[]);
+    p.set_writers(0, Writers::Pressing);
+    for _ in 0..FOLD_WIDTH + 1 {
+        flush(&mut p, 1024, false);
+        work(&mut p);
+    }
+    flush(&mut p, 1024, false);
+    let last = p.claim().unwrap();
+    assert_eq!(last.kind, Kind::Gather);
+    p.set_writers(0, Writers::Still);
+    assert_eq!(p.claim(), None);
+    p.finish(last, 1024, 0);
+    assert_eq!(work(&mut p)[&Kind::Fold], (FOLD_WIDTH as u64 + 2) * 1024);
 }

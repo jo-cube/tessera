@@ -96,6 +96,7 @@ const SURCHARGE: u64 = 16;
 const RECLAIM_RATE: u64 = 3;
 
 /// Wait for a wide fold during writes. At rest trade some width for reads.
+const PRESSING_WIDTH: usize = 64;
 const FOLD_WIDTH: usize = 16;
 const QUIET_WIDTH: usize = 4;
 
@@ -114,7 +115,7 @@ pub(super) struct Limits {
     pub(super) wave: usize,
     /// Key runs in a keyspace's part of the open wave at which flushes pause.
     pub(super) runs: usize,
-    /// Newer stripes needed before writers pay to fold an older one.
+    /// Newer stripes needed to fold an older one under sustained pressure.
     pub(super) stripes: usize,
 }
 
@@ -131,7 +132,7 @@ impl Limits {
             // A wave at rest has 30, and more are in merges the faster
             // tables come.
             runs: 48 + workers / 2,
-            stripes: FOLD_WIDTH,
+            stripes: PRESSING_WIDTH,
         }
     }
 
@@ -475,6 +476,15 @@ impl Space {
         self.stripes.iter().map(|stripe| stripe.size).sum()
     }
 
+    fn fold_width(&self, limits: &Limits) -> usize {
+        match self.writers {
+            Writers::Pressing => limits.stripes,
+            // Let the last gathers join the same pass as the backlog.
+            Writers::Still if !self.sealed.is_empty() => limits.stripes,
+            Writers::Light | Writers::Still => FOLD_WIDTH,
+        }
+    }
+
     /// Take the widest qualifying suffix. Before a size-triggered fold,
     /// the preceding stripe (if any) outweighs the entire suffix. The next
     /// size-triggered fold involving its output must at least double it,
@@ -493,7 +503,7 @@ impl Space {
         for (at, stripe) in self.stripes.iter().enumerate() {
             let newer = suffix - stripe.size;
             let width = count - at;
-            if width > limits.stripes && newer >= stripe.size {
+            if width > self.fold_width(limits) && newer >= stripe.size {
                 return Some((at..count, Reason::Stripes));
             }
             // At rest accept narrower folds, spending credit for any
@@ -513,12 +523,12 @@ impl Space {
         // A running fold can accumulate one more group above it. Until
         // claimed, the fold itself keeps growing as its suffix is repicked.
         let full = self.fold.as_ref().is_some_and(|fold| {
-            self.stripes.len() - fold.stripes.end > limits.stripes
-                || fold.stripes.len() > 2 * limits.stripes
+            self.stripes.len() - fold.stripes.end > self.fold_width(limits)
+                || fold.stripes.len() > 2 * self.fold_width(limits)
         });
         if self.open.runs.len() >= limits.runs {
             Some(Stop::Runs)
-        } else if full || self.sealed.len() > limits.stripes {
+        } else if full || self.sealed.len() > FOLD_WIDTH {
             // A late first gather can hold back many completed stripes.
             // Those no longer reserve waiting bytes, but all appear at once.
             Some(Stop::Stripes)
@@ -1152,7 +1162,13 @@ impl Planner {
             size,
             bottom,
             rate,
-            pieces: Pieces::new(size, PIECE_TABLES * self.limits.table),
+            // A long last interval holds the whole reservation. Leave
+            // several intervals per worker even in a large pool.
+            pieces: Pieces::new(
+                size,
+                (PIECE_TABLES * self.limits.table)
+                    .min(128 * self.limits.table / self.limits.workers as u64),
+            ),
             output: 0,
             replaced: 0,
         };
