@@ -95,6 +95,8 @@ fn check(pic: &Picture, model: &Records, start: u32) {
         }
     }
     assert!(want.next().is_none());
+    assert!(!scan.advance().unwrap());
+    assert!(scan.head().is_none());
 }
 
 const TABLE: u64 = 384;

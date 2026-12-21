@@ -337,6 +337,12 @@ impl<'a> Scan<'a> {
     }
 
     fn step(&mut self) -> Result<bool, CorruptRun> {
+        // Files in one packed row are disjoint and all sequences are
+        // zero. Once no waiting input remains, each key occurs once.
+        // There is no need to copy it to suppress older versions.
+        if self.scratch.groups.len() == 1 && self.waiting.is_empty() {
+            return self.packed.advance();
+        }
         if self.started {
             let key = &self.scratch.previous;
             while self.waiting.peek().is_some_and(|h| h.pos.head().0 == key) {
