@@ -946,7 +946,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // truncated trailer or cleared prefix-filter bit is detected at recovery.
     {
         let pf_scratch = Scratch::new("prefix-filter-damage");
-        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine
             .keyspace_with(
                 "items",
@@ -1041,7 +1041,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // level bit claimed, and cleared filter bits are all caught at recovery.
     {
         let pf_scratch = Scratch::new("segments-up-to-damage");
-        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine
             .keyspace_with(
                 "items",

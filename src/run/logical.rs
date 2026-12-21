@@ -59,8 +59,8 @@ pub struct LogicalWorkspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LiveValue<'a> {
-    /// The deciding version's sequence, or 0 when bottom-level compaction
-    /// erased it from settled data. This is not a stable update identifier.
+    /// The deciding version's sequence, or 0 for settled data.
+    /// This is not a stable update identifier.
     pub seq: u64,
     /// The value, borrowed from a decoded block or the run itself.
     pub value: &'a [u8],
@@ -72,8 +72,8 @@ pub struct LiveValue<'a> {
 pub struct LiveRecord<'a> {
     /// The user key.
     pub key: &'a [u8],
-    /// The deciding version's sequence, or 0 when bottom-level compaction
-    /// erased it from settled data. This is not a stable update identifier.
+    /// The deciding version's sequence, or 0 for settled data.
+    /// This is not a stable update identifier.
     pub seq: u64,
     /// The value, borrowed from a decoded block or the run itself.
     pub value: &'a [u8],

@@ -1163,7 +1163,7 @@ mod tests {
     use std::sync::mpsc;
 
     /// One partition, so every key meets the one write queue these tests watch.
-    fn manual() -> Options {
+    fn one_partition() -> Options {
         Options {
             partitions: Some(1),
             ..Options::default()
@@ -1195,7 +1195,7 @@ mod tests {
 
     #[test]
     fn uncontended_writes_take_no_queue() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         for i in 0..200u32 {
             ks.put(&i.to_be_bytes(), b"value").unwrap();
@@ -1232,7 +1232,7 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 2048,
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let ks = engine.ks();
@@ -1383,7 +1383,7 @@ mod tests {
     fn admission_at_capacity_reserves_deletes_per_request() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let live = engine.keyspace("live").unwrap();
@@ -1415,7 +1415,7 @@ mod tests {
 
     #[test]
     fn dropped_keyspace_error_inside_group_affects_only_that_writer() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let live = engine.keyspace("live").unwrap();
         let doomed = engine.keyspace("doomed").unwrap();
         assert!(engine.drop_keyspace("doomed").unwrap());
@@ -1459,7 +1459,7 @@ mod tests {
     /// before the ingest publishes.
     #[test]
     fn a_gated_write_waits_for_the_ingest_while_other_keys_proceed() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         engine.ks().put(b"k", b"old").unwrap();
         let gated_writer = Arc::new(Mutex::new(None));
         let ungated_seqs = Arc::new(Mutex::new(Vec::new()));
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[test]
     fn close_wakes_waiting_followers_with_stopped() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         ks.put(b"acknowledged", b"before").unwrap();
         let (entered_rx, release_tx) = pause_before_drain(&engine.core);
@@ -1691,7 +1691,7 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             last_seq: u64::MAX - 1,
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let ks = engine.ks();
@@ -1717,7 +1717,7 @@ mod tests {
 
         // A panic after draining fails only its drained group and promotes
         // later arrivals without stranding or poisoning the queue.
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
         let (apply_tx, apply_rx) = mpsc::channel();
@@ -1783,7 +1783,7 @@ mod tests {
             }
             let engine = Engine::in_memory(Options {
                 memory_limit: None,
-                ..manual()
+                ..one_partition()
             })
             .unwrap();
             let live = engine.keyspace("live").unwrap();

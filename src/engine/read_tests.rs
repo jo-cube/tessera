@@ -2,10 +2,7 @@ use super::*;
 use std::sync::mpsc;
 
 fn engine() -> Engine {
-    Engine::in_memory(Options {
-        ..Options::default()
-    })
-    .unwrap()
+    Engine::in_memory(Options::default()).unwrap()
 }
 
 fn slot() -> Weak<BufferSlot> {

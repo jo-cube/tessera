@@ -29,7 +29,7 @@ pub fn wide_leader_wakes() -> u64 {
 pub trait EngineDiagnostics {
     /// Detailed statistics, totalled over keyspaces.
     fn engine_stats(&self) -> EngineStats;
-    /// Each live keyspace's runs and levels, in name order.
+    /// Each live keyspace's files and stripes, in name order.
     fn keyspace_stats(&self) -> Vec<KeyspaceDetail>;
     /// Waits until everything written before the call is in runs, and
     /// reports what the flushes it waited for published.
@@ -261,7 +261,7 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
         if let Some(dictionary) = space.dictionaries.active()
             && dictionaries.insert(dictionary.id)
         {
-            let level = levels.last_mut().expect("a bottom level");
+            let level = levels.last_mut().expect("a slot for waiting files");
             level.dictionaries += dictionary.bytes.len();
             level.physical += dictionary.memory() - dictionary.bytes.len();
         }
@@ -365,7 +365,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
 }
 
 pub use crate::run::SegmentSample;
-/// Every `every`-th Zstandard segment of every keyspace's bottom-level
+/// Every `every`-th Zstandard segment of every keyspace's bottom-stripe
 /// physical runs, decoded, with its dictionary and the builder's
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
@@ -384,7 +384,7 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     out
 }
 
-/// Raw block bytes of every keyspace's bottom-level physical runs.
+/// Raw block bytes of every keyspace's bottom-stripe physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
     let pictures = engine.core.waves.pictures();
     let levels = aligned_stripes(&pictures);
@@ -481,8 +481,7 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
     }
 }
 
-/// Number of keyspaces that owe a final
-/// fold, including single stripes due for a dictionary rewrite.
+/// Keyspaces awaiting a final fold, including dictionary rewrites.
 pub fn cascades(engine: &Engine) -> u64 {
     engine.core.waves.pending_folds()
 }
@@ -510,9 +509,9 @@ pub fn level0_flushes(engine: &Engine) -> usize {
         .unwrap_or(0)
 }
 
-/// Drains the pool and advances outstanding final fold
-/// deadlines once and reports whether the advance published work. The
-/// pool uses its own workspaces and still respects the memory limit.
+/// Drains the pool and advances final fold deadlines once. Returns whether
+/// the advance published work. The pool uses its own workspaces and
+/// respects the memory limit.
 ///
 /// # Errors
 /// [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for a read
@@ -539,10 +538,7 @@ mod streaming_tests {
 
     #[test]
     fn point_filter_probes_exclude_range_and_sequence_pruning() {
-        let engine = Engine::in_memory(Options {
-            ..Options::default()
-        })
-        .unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine.test_keyspace();
         for value in [b"old", b"new"] {
             ks.put(b"a", value).unwrap();
@@ -570,10 +566,7 @@ mod streaming_tests {
 
     #[test]
     fn streaming_shape_reports_key_overlap_not_flush_count() {
-        let engine = Engine::in_memory(Options {
-            ..Options::default()
-        })
-        .unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine.test_keyspace();
         for key in [b"a", b"m", b"z"] {
             ks.put(key, b"value").unwrap();
@@ -586,11 +579,8 @@ mod streaming_tests {
     }
 
     #[test]
-    fn block_observer_reports_run_levels_crc_and_false_positives() {
-        let engine = Engine::in_memory(Options {
-            ..Options::default()
-        })
-        .unwrap();
+    fn block_observer_tracks_a_packed_run_without_filter_probes() {
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine.test_keyspace();
         for i in 0..2_000u32 {
             let k = (i * 2).to_be_bytes();
@@ -601,7 +591,7 @@ mod streaming_tests {
         assert!(depth >= 1);
         assert_eq!(map.len(), 1);
         let (&run_id, &level) = map.iter().next().unwrap();
-        assert_eq!(level, usize::from(true));
+        assert_eq!(level, 1);
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);
@@ -783,10 +773,7 @@ mod cache_trace_tests {
     fn publications_report_removed_backings_and_preserve_unchanged_ones() {
         static EVENTS: Mutex<Vec<Publication>> = Mutex::new(Vec::new());
         set_publication_observer(|p| EVENTS.lock().unwrap().push(p));
-        let engine = Engine::in_memory(Options {
-            ..Options::default()
-        })
-        .unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine.keyspace("data").unwrap();
         ks.put(b"a", b"first").unwrap();
         engine.flush().unwrap();

@@ -1,6 +1,6 @@
 //! Checkpoints of unflushed memtables through table files.
 
-use super::tests::{every_keyspace, manifest, manual, scratch, state};
+use super::tests::{every_keyspace, manifest, scratch, state};
 use super::*;
 use crate::engine::Engine;
 
@@ -40,7 +40,7 @@ fn table_files(dir: &Path) -> Vec<String> {
 fn partitions(count: usize) -> Options {
     Options {
         partitions: Some(count),
-        ..manual()
+        ..Options::default()
     }
 }
 
@@ -106,7 +106,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     recovered.checkpoint_to(&dir).unwrap();
     assert!(manifest(&dir).tables.is_empty());
     recovered.close().unwrap();
-    let reopened = Engine::open(&dir, manual()).unwrap();
+    let reopened = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(every_keyspace(&reopened), expected);
     reopened.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -117,7 +117,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
 #[test]
 fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     let dir = scratch("tables-incremental");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..200u32 {
         engine.ks().put(&i.to_be_bytes(), &[7; 100]).unwrap();
     }
@@ -145,7 +145,7 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     assert_eq!(table_files(&dir).len(), 2);
 
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -156,7 +156,7 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
 #[test]
 fn table_files_are_collected_once_their_cohort_is_flushed() {
     let dir = scratch("tables-collected");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..10u32 {
         engine.ks().put(&i.to_be_bytes(), b"value").unwrap();
     }
@@ -171,7 +171,7 @@ fn table_files_are_collected_once_their_cohort_is_flushed() {
     engine.checkpoint_to(&dir).unwrap();
     assert!(table_files(&dir).is_empty());
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -190,7 +190,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         (Crash::BeforeReclaim, true),
     ] {
         let dir = scratch(&format!("tables-{crash:?}"));
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..100u32 {
             engine.ks().put(&i.to_be_bytes(), b"old").unwrap();
         }
@@ -206,7 +206,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         CRASH_AT.with(|at| at.set(None));
         assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
 
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         let expected = if committed { &new } else { &old };
         assert_eq!(&state(&recovered), expected, "{crash:?}");
         recovered.ks().put(b"after", b"reopen").unwrap();
@@ -226,7 +226,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         final_state.push((b"after".to_vec(), b"reopen".to_vec()));
         final_state.sort();
         recovered.close().unwrap();
-        let reopened = Engine::open(&dir, manual()).unwrap();
+        let reopened = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&reopened), final_state, "{crash:?}");
         reopened.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -244,7 +244,7 @@ fn previous_manifest(dir: &Path, current: &Manifest) -> Manifest {
 #[test]
 fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
     let dir = scratch("tables-rollover");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"a", b"before").unwrap();
     {
         // Far ahead of the fresh namespace's first IDs.
@@ -264,7 +264,7 @@ fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
         "{manifest:?}"
     );
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();

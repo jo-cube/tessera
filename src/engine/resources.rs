@@ -361,10 +361,8 @@ impl Core {
     /// ceiling to check again under the partition lock: `W`, or `W + D` for
     /// a delete of data the engine holds, or `usize::MAX` without a limit.
     ///
-    /// A writer over its ceiling sheds caches, then waits once: until usage
-    /// falls below its ceiling or relief answers its round. The worker runs
-    /// relief; without a running worker the writer runs it itself. It is
-    /// refused only when relief finds nothing more to free.
+    /// A writer over its ceiling sheds caches, then asks the pool to
+    /// reclaim memory. Check current usage again before refusing it.
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
         self.admit_sized(kind, 0)
     }

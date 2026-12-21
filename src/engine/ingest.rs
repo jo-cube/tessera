@@ -569,10 +569,7 @@ mod tests {
 
     #[test]
     fn ingestion_finishes_earlier_cohorts_after_a_flush_worker_failure() {
-        let engine = Engine::in_memory(Options {
-            ..Options::default()
-        })
-        .unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         *engine.core.before_flush_build.lock().unwrap() =
             Some(Arc::new(|| panic!("flush build failed")));
         engine.ks().put(b"z", b"earlier").unwrap();

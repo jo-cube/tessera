@@ -67,7 +67,7 @@ pub(crate) struct Ledger {
     /// Writer admission ceiling (`W = L - B - D - R`), or `usize::MAX`
     /// without a limit.
     writer_ceiling: AtomicUsize,
-    /// Engine-wide delete reserve (`D = min(memtable_size / 8, L / 16)`), used only above `W`.
+    /// Engine-wide delete reserve, used only above the writer ceiling.
     delete_reserve: AtomicUsize,
     training_cap: AtomicUsize,
 }

@@ -271,13 +271,7 @@ mod diagnostics_tests {
             "tessera-committed-rename-report-{:032x}",
             new_run_id()
         ));
-        let engine = Engine::open(
-            &dir,
-            Options {
-                ..Options::default()
-            },
-        )
-        .unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         let ks = engine.keyspace("data").unwrap();
         ks.put(b"k", b"old").unwrap();
         engine.checkpoint_with(b"one").unwrap();
@@ -321,7 +315,7 @@ mod tests {
     #[test]
     fn recovery_gives_the_same_engine_at_any_thread_count() {
         let dir = scratch("recovery-threads");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let named = engine.keyspace("named").unwrap();
         for i in 0..8u8 {
             engine.ks().put(&[i], &[i; 256]).unwrap();
@@ -342,7 +336,7 @@ mod tests {
                     Options {
                         background_threads,
                         memory_limit,
-                        ..manual()
+                        ..Options::default()
                     },
                 )
                 .unwrap();
@@ -363,7 +357,7 @@ mod tests {
     #[test]
     fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
         let dir = scratch("recovery-error-order");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..5u8 {
             let mut batch = crate::engine::WriteBatch::new();
             batch.put(&engine.ks(), &[i], &[i; 1024]);
@@ -397,7 +391,7 @@ mod tests {
                     &dir,
                     Options {
                         background_threads,
-                        ..manual()
+                        ..Options::default()
                     },
                 )
                 .unwrap_err();
@@ -414,14 +408,14 @@ mod tests {
     #[test]
     fn recovery_with_an_exhausted_run_counter_can_flush_and_checkpoint() {
         let dir = scratch("exhausted-run-counter");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"old").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         engine.close().unwrap();
         let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
         manifest.next_run_id = u64::MAX;
         fs::write(path, manifest.encode().unwrap()).unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         for key in [b"b", b"c"] {
             recovered.ks().put(key, b"new").unwrap();
             recovered.flush().unwrap();
@@ -429,18 +423,10 @@ mod tests {
         let expected = state(&recovered);
         recovered.checkpoint().unwrap();
         recovered.close().unwrap();
-        let again = Engine::open(&dir, manual()).unwrap();
+        let again = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&again), expected);
         again.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// The defaults without the background worker: these tests flush and
-    /// compact by hand and count what each step leaves.
-    pub(super) fn manual() -> Options {
-        Options {
-            ..Options::default()
-        }
     }
 
     /// Every file under `dir` with its length and contents, to show that a
@@ -537,7 +523,7 @@ mod tests {
             (RenameFault::FailsUnread, false, true),
         ] {
             let dir = scratch(&format!("{fault:?}"));
-            let engine = Engine::in_memory(manual()).unwrap();
+            let engine = Engine::in_memory(Options::default()).unwrap();
             engine.ks().put(b"a", b"old").unwrap();
             engine.checkpoint_to(&dir).unwrap();
             let old = state(&engine);
@@ -554,7 +540,7 @@ mod tests {
             assert!(checkpoint_dir(&dir, 1).exists(), "{fault:?}");
             assert_eq!(checkpoint_dir(&dir, 2).exists(), kept, "{fault:?}");
             assert!(!dir.join(CURRENT_TMP).exists(), "{fault:?}");
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             let expected = if committed { &new } else { &old };
             assert_eq!(&state(&recovered), expected, "{fault:?}");
             drop(recovered);
@@ -568,7 +554,7 @@ mod tests {
                 let stale = if committed { 1 } else { 2 };
                 assert!(!checkpoint_dir(&dir, stale).exists(), "{fault:?}");
             }
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(state(&recovered), new, "{fault:?}");
             drop(recovered);
             fs::remove_dir_all(&dir).unwrap();
@@ -586,7 +572,7 @@ mod tests {
         let synced = || SYNCED_PARENTS.with(|synced| std::mem::take(&mut *synced.borrow_mut()));
         synced();
 
-        let engine = Engine::open(&opened, manual()).unwrap();
+        let engine = Engine::open(&opened, Options::default()).unwrap();
         assert_eq!(synced(), [root.join("open")]);
         engine.ks().put(b"key", b"value").unwrap();
         engine.checkpoint().unwrap();
@@ -595,7 +581,7 @@ mod tests {
         engine.checkpoint_to(&copied).unwrap();
         drop(engine);
         for dir in [&opened, &copied] {
-            let recovered = Engine::open(dir, manual()).unwrap();
+            let recovered = Engine::open(dir, Options::default()).unwrap();
             assert_eq!(state(&recovered), [(b"key".to_vec(), b"value".to_vec())]);
         }
         assert_eq!(synced(), Vec::<PathBuf>::new());
@@ -607,7 +593,7 @@ mod tests {
     #[test]
     fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
         let dir = scratch("wrong-length");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for key in [b"a", b"b"] {
             engine.ks().put(key, b"value").unwrap();
             engine.flush().unwrap();
@@ -619,7 +605,7 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&damaged).unwrap();
         file.set_len(runs[0].len - 1).unwrap();
         drop(file);
-        assert!(Engine::open(&dir, manual()).is_err());
+        assert!(Engine::open(&dir, Options::default()).is_err());
 
         engine.ks().put(b"c", b"later").unwrap();
         let report = engine.checkpoint_to(&dir).unwrap();
@@ -632,7 +618,7 @@ mod tests {
                 .exists()
         );
         let expected = state(&engine);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -669,7 +655,7 @@ mod tests {
             memtable_size: 1 << 20,
             target_run_len: 64 << 10,
             background_threads: 1,
-            ..manual()
+            ..Options::default()
         })
         .unwrap();
         for key in (0..256u16).rev() {
@@ -742,7 +728,7 @@ mod tests {
             } else {
                 (&old, &old_shape)
             };
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(&every_keyspace(&recovered), expected, "{crash:?}");
             assert_eq!(&shape(&recovered), expected_shape, "{crash:?}");
             drop(recovered);
@@ -761,7 +747,7 @@ mod tests {
                 ],
                 "{crash:?}"
             );
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(every_keyspace(&recovered), new, "{crash:?}");
             assert_eq!(shape(&recovered), shape(&engine), "{crash:?}");
             drop(recovered);
@@ -774,26 +760,26 @@ mod tests {
     #[test]
     fn the_lock_keeps_a_second_user_out() {
         let dir = scratch("lock");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         // A lock taken through another open file description conflicts like
         // another process's.
         let held = lock(&dir).unwrap().unwrap();
-        let error = Engine::open(&dir, manual()).unwrap_err();
+        let error = Engine::open(&dir, Options::default()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Locked);
         assert_eq!(error.path(), Some(dir.as_path()));
         drop(held);
-        let first = Engine::open(&dir, manual()).unwrap();
+        let first = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(
-            Engine::open(&dir, manual()).unwrap_err().kind(),
+            Engine::open(&dir, Options::default()).unwrap_err().kind(),
             ErrorKind::Locked
         );
         assert_eq!(lock(&dir).unwrap().map(drop), Err(()));
         first.close().unwrap();
-        let second = Engine::open(&dir, manual()).unwrap();
+        let second = Engine::open(&dir, Options::default()).unwrap();
         drop(second);
-        Engine::open(&dir, manual()).unwrap();
+        Engine::open(&dir, Options::default()).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -803,7 +789,7 @@ mod tests {
     #[test]
     fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
         let dir = scratch("error-between-runs");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"committed").unwrap();
         engine.flush().unwrap();
         engine.checkpoint_to(&dir).unwrap();
@@ -836,7 +822,7 @@ mod tests {
         assert!(!dir.join(RUNS).join(run_name(ids[2])).exists());
         let expected = state(&engine);
         assert_ne!(expected, old);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), old);
         drop(recovered);
 
@@ -844,7 +830,7 @@ mod tests {
         let report = engine.checkpoint_to(&dir).unwrap();
         assert_eq!(report.generation, 2);
         assert_eq!((report.runs_written, report.runs_reused), (1, 2));
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -864,7 +850,7 @@ mod tests {
         let options = Options {
             compression: super::super::Compression::Uncompressed,
             target_run_len: 1 << 20,
-            ..manual()
+            ..Options::default()
         };
         let engine = Engine::in_memory(options).unwrap();
         for i in 0..1_000u32 {
@@ -1027,7 +1013,7 @@ mod tests {
     #[test]
     fn a_failed_reclaim_is_retried_after_the_next_commit() {
         let dir = scratch("reclaim-retry");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         let stale = dir.join(RUNS).join("f".repeat(32));
@@ -1045,7 +1031,7 @@ mod tests {
         let report = engine.checkpoint_to(&dir).unwrap();
         assert_eq!(report.unreclaimed, 0);
         assert!(!stale.exists());
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), state(&engine));
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -1056,7 +1042,7 @@ mod tests {
     #[test]
     fn a_damaged_current_fails_the_next_checkpoint_as_corruption() {
         let dir = scratch("damaged-current");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         fs::write(dir.join(CURRENT), b"not a CURRENT file").unwrap();
@@ -1070,7 +1056,7 @@ mod tests {
     #[test]
     fn metadata_commits_with_its_checkpoint_and_carries_forward() {
         let dir = scratch("metadata");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(engine.metadata(), None);
         engine.ks().put(b"offset", b"value").unwrap();
         let metadata = b"kafka/partition-7=12345\0\xff";
@@ -1079,7 +1065,7 @@ mod tests {
         let expected = state(&engine);
         let ceiling = engine.engine_stats().last_seq;
         engine.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&metadata[..]));
         assert_eq!(recovered.engine_stats().last_seq, ceiling);
         assert_eq!(state(&recovered), expected);
@@ -1087,7 +1073,7 @@ mod tests {
         recovered.ks().put(b"more", b"value").unwrap();
         recovered.checkpoint().unwrap();
         recovered.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&metadata[..]));
         recovered.checkpoint_with(b"").unwrap();
         let generation = manifest(&dir).generation;
@@ -1099,7 +1085,7 @@ mod tests {
         assert_eq!(manifest(&dir).generation, generation);
         assert_eq!(recovered.metadata().as_deref(), Some(&b""[..]));
         recovered.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&b""[..]));
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -1135,7 +1121,7 @@ mod tests {
             ),
         ] {
             let dir = scratch(&format!("metadata-{fault:?}"));
-            let engine = Engine::open(&dir, manual()).unwrap();
+            let engine = Engine::open(&dir, Options::default()).unwrap();
             engine.ks().put(b"a", b"one").unwrap();
             engine.checkpoint_with(b"one").unwrap();
             engine.ks().put(b"b", b"two").unwrap();
@@ -1157,7 +1143,7 @@ mod tests {
             assert_eq!(engine.metadata().as_deref(), Some(expected), "{fault:?}");
             let contents = state(&engine);
             engine.close().unwrap();
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(recovered.metadata().as_deref(), Some(expected), "{fault:?}");
             assert_eq!(state(&recovered), contents, "{fault:?}");
             recovered.close().unwrap();
@@ -1168,7 +1154,7 @@ mod tests {
     #[test]
     fn a_paused_checkpoint_retains_its_ceiling_while_writes_ingestion_and_compaction_continue() {
         let dir = scratch("paused-image");
-        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
         for i in 0..1_000u32 {
             engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
         }
@@ -1207,7 +1193,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         assert_eq!(recovered.metadata().as_deref(), Some(&b"offset=1010"[..]));
         assert_eq!(snapshot_state(&pin, &engine.ks()), expected);
@@ -1251,7 +1237,7 @@ mod tests {
     #[test]
     fn concurrent_checkpoints_commit_one_after_the_other() {
         let dir = scratch("concurrent-checkpoints");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         engine.ks().put(b"a", b"first").unwrap();
         let (first, ready, resume) = paused_checkpoint(&engine, Some(&b"first"[..]));
         ready.recv().unwrap();
@@ -1269,13 +1255,13 @@ mod tests {
         assert_eq!(engine.metadata().as_deref(), Some(&b"second"[..]));
         let expected = state(&engine);
         engine.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         assert_eq!(recovered.metadata().as_deref(), Some(&b"second"[..]));
         recovered.close().unwrap();
         // The first generation, still kept, holds only what preceded its image.
         fs::write(dir.join(CURRENT), encode_current(1)).unwrap();
-        let first = Engine::open(&dir, manual()).unwrap();
+        let first = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&first), vec![(b"a".to_vec(), b"first".to_vec())]);
         assert_eq!(first.metadata().as_deref(), Some(&b"first"[..]));
         first.close().unwrap();
@@ -1287,7 +1273,7 @@ mod tests {
     #[test]
     fn close_waits_for_a_checkpoint_in_flight() {
         let dir = scratch("close-during-checkpoint");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         engine.ks().put(b"a", b"kept").unwrap();
         let (checkpoint, ready, resume) = paused_checkpoint(&engine, None);
         ready.recv().unwrap();
@@ -1303,7 +1289,7 @@ mod tests {
         closer.join().unwrap().unwrap();
         assert_eq!(engine.checkpoint().unwrap_err().kind(), ErrorKind::Stopped);
         drop(engine);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), vec![(b"a".to_vec(), b"kept".to_vec())]);
         assert_eq!(manifest(&dir).generation, 1);
         recovered.close().unwrap();
@@ -1313,14 +1299,14 @@ mod tests {
     /// Recovers `dir` without its lock, as another process holding a
     /// copy of the directory would.
     fn branch(dir: &Path) -> Engine {
-        let (core, _) = recover(dir, &manual()).unwrap().unwrap();
-        Engine::start(core, &manual(), None, None).unwrap()
+        let (core, _) = recover(dir, &Options::default()).unwrap().unwrap();
+        Engine::start(core, &Options::default(), None, None).unwrap()
     }
 
     #[test]
     fn independently_recovered_branches_never_reuse_ids_for_different_outputs() {
         let dir = scratch("recovery-branches");
-        let seed = Engine::in_memory(manual()).unwrap();
+        let seed = Engine::in_memory(Options::default()).unwrap();
         seed.ks().put(b"shared", b"base").unwrap();
         seed.flush().unwrap();
         seed.checkpoint_to(&dir).unwrap();
@@ -1337,7 +1323,7 @@ mod tests {
         assert_eq!(left_manifest.runs[0].id, right_manifest.runs[0].id);
         let second_id = |m: &Manifest| m.runs.get(1).map_or_else(|| m.waiting[0].id, |r| r.id);
         assert_ne!(second_id(&left_manifest), second_id(&right_manifest));
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), state(&right));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1349,7 +1335,7 @@ mod tests {
     #[test]
     fn a_drop_and_recreate_during_a_paused_checkpoint_stays_after_its_cut() {
         let dir = scratch("drop-during-checkpoint");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let named = engine.keyspace("named").unwrap();
         named.put(b"k", b"old").unwrap();
         engine.flush().unwrap();
@@ -1386,7 +1372,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         checkpoint.join().unwrap().unwrap();
 
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.keyspaces(), ["named"]);
         assert_eq!(id_of(&recovered, "named"), old_id);
         let ks = recovered.keyspace("named").unwrap();
@@ -1398,7 +1384,7 @@ mod tests {
         drop(recovered);
 
         engine.checkpoint_to(&dir).unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.keyspaces(), ["later", "named"]);
         assert_eq!(id_of(&recovered, "named"), new_id);
         let ks = recovered.keyspace("named").unwrap();
@@ -1410,7 +1396,7 @@ mod tests {
     #[test]
     fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
         let dir = scratch("drop-during-checkpoint-writes");
-        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
         let kept = engine.keyspace("kept").unwrap();
         kept.put(b"k", b"kept").unwrap();
         kept.put(b"k2", b"kept2").unwrap();
@@ -1479,10 +1465,10 @@ mod tests {
         drop(pause);
         engine.flush().unwrap();
         crate::test_support::wait_until(|| accounting() == baseline);
-        let (core, _) = recover(&dir, &manual()).unwrap().unwrap();
+        let (core, _) = recover(&dir, &Options::default()).unwrap().unwrap();
         // Held until the end, so the recovered cohorts stay unflushed.
         std::mem::forget(core.cohorts.pause_worker());
-        let recovered = Engine::start(core, &manual(), None, None).unwrap();
+        let recovered = Engine::start(core, &Options::default(), None, None).unwrap();
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();

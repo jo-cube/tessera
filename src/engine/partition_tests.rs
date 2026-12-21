@@ -1442,8 +1442,7 @@ fn skewed_single_partition_flushes_at_memtable_size() {
     }
     assert_eq!(engine.core.cohorts.current_epoch(), 3);
     engine.flush().unwrap();
-    // The flusher may take two frozen tables in one job, so count tables:
-    // three rotated at `memtable_size`, then the tail.
+    // Count the three tables rotated at `memtable_size` and the tail.
     assert_eq!(engine.core.read_shared().flush_totals.tables, 4);
     for i in 0..200u32 {
         let key = format!("hot:k{i:04}");
@@ -1468,7 +1467,7 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
     let groups = distinct_partition_keys(&ks, 8, |i| format!("g{i:02}:").into_bytes());
     // Write 3 rounds of just over 1 * memtable_size each, spread evenly across
     // all 8 partitions (~2 KiB per partition per round, well below each
-    // partition's 16 KiB local cap). Letting the flusher drain between rounds
+    // partition's 16 KiB local cap). Draining between rounds
     // proves each memtable_size of total data produces exactly one flush, not K.
     let val = vec![b'x'; 165]; // 1 prefix + 9 key + 165 val + 80 overhead = 255 B
     let per_round = 66u32; // ~16.8 KiB > 16 KiB budget
@@ -1516,7 +1515,7 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
 }
 
 #[test]
-fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
+fn paused_flush_stops_writers_at_max_frozen_cohorts() {
     let budget = 4 << 10;
     let engine = Engine::in_memory(Options {
         partition_key: seg(b':', 1),
@@ -1546,7 +1545,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
         next_id += 1;
     };
 
-    // Fill until cohort 1 freezes; flusher pauses inside `before_flush_build`.
+    // Fill until cohort 1 freezes. The worker pauses inside `before_flush_build`.
     while engine.core.cohorts.current_epoch() < 1 {
         put_next(&ks);
     }

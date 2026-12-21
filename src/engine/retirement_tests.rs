@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn retirement_sweeps_are_bounded_and_retained_totals_filter_dead_sources() {
-    let engine = Engine::in_memory(Options {
-        ..Options::default()
-    })
-    .unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let source = || {
         let mut table = Memtable::new(1024, None);
         table.put(b"key", 1, b"v").unwrap();

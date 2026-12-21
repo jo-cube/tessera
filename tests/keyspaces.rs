@@ -14,12 +14,6 @@ use crate::test_support::{Rng, campaign_seed};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 /// Small memtables and runs, so that a few hundred records flush and
 /// compact, with the background worker.
 fn small() -> Options {
@@ -87,7 +81,7 @@ fn scan(reader: &mut crate::Reader<'_>, ks: &Keyspace, prefix: &[u8]) -> Vec<Vec
 /// dropping one leaves the others' data and figures alone.
 #[test]
 fn keyspaces_hold_the_same_keys_apart() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let all: Vec<Keyspace> = (0..130)
         .map(|i| engine.keyspace(&format!("ks{i:03}")).unwrap())
         .collect();
@@ -228,7 +222,7 @@ fn a_batch_across_keyspaces_is_atomic_under_concurrent_snapshots() {
 /// changes nothing in the others.
 #[test]
 fn a_batch_naming_a_dropped_keyspace_fails_whole() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (a, gone) = (
         engine.keyspace("a").unwrap(),
         engine.keyspace("gone").unwrap(),
@@ -255,7 +249,7 @@ fn a_batch_naming_a_dropped_keyspace_fails_whole() {
 /// the next flush leaves the dropped records out, so memory falls.
 #[test]
 fn a_dropped_keyspace_is_recreated_empty_and_its_records_are_freed() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (keep, dropped) = (
         engine.keyspace("keep").unwrap(),
         engine.keyspace("users").unwrap(),
@@ -410,7 +404,7 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
 /// rules, and a refused name creates nothing.
 #[test]
 fn the_live_keyspace_limit_and_the_name_rules_hold() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..4096 {
         engine.keyspace(&format!("k{i}")).unwrap();
     }
@@ -422,7 +416,7 @@ fn the_live_keyspace_limit_and_the_name_rules_hold() {
     assert!(engine.drop_keyspace("k0").unwrap());
     assert_eq!(engine.keyspace("one-more").unwrap().id(), 4096);
     assert_eq!(engine.stats().keyspaces.len(), 4096);
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for name in ["A-z_0.9", "-", ".", "_", &"x".repeat(64)] {
         engine.keyspace(name).unwrap();
     }

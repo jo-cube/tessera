@@ -1,8 +1,6 @@
-//! Which blocks of a run are settled: every record has sequence 0 and a
-//! value. A settled block can be copied forward by a merge into the bottom
-//! level, and its record and payload counts let the copy keep the output's
-//! counts exact without decoding it. Held beside the run's bytes, not part
-//! of the format.
+//! A block is settled when every record has sequence zero and a value.
+//! A fold can copy it into the bottom stripe without decoding. Counts
+//! beside the run keep the output totals exact and stay out of the format.
 
 /// Records and uncompressed key-plus-value bytes per block, 0 records for a
 /// block that is not settled. Each column uses the narrower width that fits

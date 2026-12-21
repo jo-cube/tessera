@@ -14,18 +14,10 @@ use crate::engine::{
     Snapshot,
 };
 
-/// The defaults without the background worker: these tests flush and
-/// compact by hand and count what each step leaves.
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 type Live = (Vec<u8>, u64, Vec<u8>);
 
 fn engine() -> Engine {
-    Engine::in_memory(manual()).unwrap()
+    Engine::in_memory(Options::default()).unwrap()
 }
 
 fn value_of(engine: &Engine, key: &[u8]) -> Option<(u64, Vec<u8>)> {
@@ -111,7 +103,7 @@ fn a_reused_reader_returns_each_value_alone() {
 fn sequence_numbers_start_after_the_configured_value_and_increase() {
     let engine = Engine::in_memory(Options {
         last_seq: 41,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(42));
@@ -135,7 +127,7 @@ fn sequence_numbers_continue_across_flushes() {
 fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
     let engine = Engine::in_memory(Options {
         memtable_size: 200,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -164,7 +156,7 @@ fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
 fn the_last_sequence_number_is_used_once() {
     let engine = Engine::in_memory(Options {
         last_seq: u64::MAX - 1,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(u64::MAX));
@@ -178,7 +170,7 @@ fn the_last_sequence_number_is_used_once() {
 fn a_write_after_the_largest_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
         last_seq: u64::MAX,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let _ = engine.ks().put(b"a", b"v");
@@ -269,7 +261,7 @@ fn a_repeated_flush_adds_nothing() {
 fn a_flush_splits_output_at_the_configured_run_length() {
     let engine = Engine::in_memory(Options {
         target_run_len: 1,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -283,7 +275,7 @@ fn a_report_describes_what_was_published() {
     // One partition: both keys in one table.
     let engine = Engine::in_memory(Options {
         partitions: Some(1),
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -303,7 +295,7 @@ fn a_write_to_a_full_table_flushes_it_and_lands_in_the_next() {
     let budget = 1 + 1 + 3 + ENTRY_OVERHEAD;
     let engine = Engine::in_memory(Options {
         memtable_size: budget,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let a = engine.ks().put_seq(b"a", b"vvv").unwrap();
@@ -333,7 +325,7 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
         target_run_len: 1 << 30,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let key = |writer: u8, at: u32| [&[writer][..], &at.to_be_bytes()].concat();
@@ -388,8 +380,7 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let mut sorted = seqs.clone();
     sorted.sort_unstable();
     assert_eq!(sorted, (1..=total).collect::<Vec<_>>());
-    // Drain before counting publications: writers may leave frozen tables,
-    // and one background flush can coalesce up to two of them.
+    // Drain the frozen tables writers may have left before counting publications.
     engine.flush().unwrap();
     let stats = engine.engine_stats();
     assert_eq!(stats.last_seq, total);
@@ -590,7 +581,10 @@ fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
     const WRITES: u64 = 3000;
     const FLUSHES: usize = 25;
 
-    let engine = Engine::in_memory(Options { ..manual() }).unwrap();
+    let engine = Engine::in_memory(Options {
+        ..Options::default()
+    })
+    .unwrap();
     for writer in 0..WRITERS {
         engine
             .ks()
@@ -898,7 +892,7 @@ fn the_defaults_compact_in_the_background() {
 fn the_smallest_budget_admits_the_smallest_record() {
     let engine = Engine::in_memory(Options {
         memtable_size: ENTRY_OVERHEAD + 5,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().delete(b"").unwrap();
@@ -916,7 +910,7 @@ fn adaptive_compression_accepts_every_compressed_target() {
         let engine = Engine::in_memory(Options {
             compression: Compression::Zstd,
             block_size,
-            ..manual()
+            ..Options::default()
         })
         .unwrap();
         for round in 0..6u32 {
@@ -938,14 +932,11 @@ fn adaptive_compression_accepts_every_compressed_target() {
 
 // Lifecycle.
 
-/// Closing an idle engine succeeds, with or without a worker.
 #[test]
 fn closing_an_idle_engine_succeeds() {
-    for options in [Options::default(), manual()] {
-        let engine = Engine::in_memory(options).unwrap();
-        engine.ks().put(b"k", b"v").unwrap();
-        engine.close().unwrap();
-    }
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    engine.ks().put(b"k", b"v").unwrap();
+    engine.close().unwrap();
 }
 
 /// Snapshots outlive the engine: readers on other threads keep reading

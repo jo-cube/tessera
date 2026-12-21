@@ -12,14 +12,6 @@ use std::thread;
 
 use crate::engine::{Engine, Options, Snapshot};
 
-/// The defaults without the background worker: these tests flush and
-/// compact by hand and count what each step leaves.
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 fn pairs(items: &[(&[u8], &[u8])]) -> Pairs {
@@ -60,7 +52,7 @@ fn compact_all(engine: &Engine) -> usize {
 
 #[test]
 fn a_snapshot_keeps_its_state_through_writes_flushes_and_compactions() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for key in [&b"a"[..], b"b", b"c", b"\xff\x00"] {
         engine.ks().put(key, b"1").unwrap();
     }
@@ -128,7 +120,7 @@ fn a_snapshot_keeps_its_state_through_writes_flushes_and_compactions() {
 fn a_long_scan_lets_writes_flushes_and_compactions_publish() {
     const KEYS: usize = 200;
     let key = |i: usize| format!("k{i:03}").into_bytes();
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for round in [b"0", b"1"] {
         for i in 0..KEYS {
             engine.ks().put(&key(i), round).unwrap();
@@ -174,7 +166,7 @@ fn a_long_scan_lets_writes_flushes_and_compactions_publish() {
 
 #[test]
 fn released_sources_are_freed_after_the_last_snapshot_holding_them() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"a", b"1").unwrap();
     engine.flush().unwrap();
     engine.ks().put(b"a", b"2").unwrap();
@@ -228,7 +220,7 @@ fn a_released_table_is_charged_whole_until_its_last_snapshot_goes() {
     const BUDGET: usize = 256 << 10;
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"seen", b"1").unwrap();
@@ -268,7 +260,7 @@ fn a_released_table_is_charged_whole_until_its_last_snapshot_goes() {
 /// flushed for them, and they add nothing to the table's charge.
 #[test]
 fn frequent_snapshots_freeze_and_flush_nothing() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let key = |i: usize| format!("k{i:05}").into_bytes();
     for i in 0..2_000 {
         engine.ks().put(&key(i), b"0").unwrap();
@@ -303,7 +295,7 @@ fn replaced_values_are_charged_the_same_with_and_without_a_snapshot() {
         let engine = Engine::in_memory(Options {
             memtable_size: BUDGET,
             partitions: Some(1),
-            ..manual()
+            ..Options::default()
         })
         .unwrap();
         for i in 0..200 {
@@ -343,7 +335,10 @@ fn replaced_values_are_charged_the_same_with_and_without_a_snapshot() {
 fn concurrent_snapshots_see_a_prefix_of_the_writes() {
     const WRITES: usize = 3_000;
     let key = |i: usize| format!("k{i:05}").into_bytes();
-    let engine = Engine::in_memory(Options { ..manual() }).unwrap();
+    let engine = Engine::in_memory(Options {
+        ..Options::default()
+    })
+    .unwrap();
     // Snapshots taken before the first write read the keyspace too.
     engine.ks();
     let start = Barrier::new(2);
@@ -387,7 +382,7 @@ fn snapshots_are_shared_across_threads_and_outlive_the_engine() {
     let key = |i: usize| format!("k{i:03}").into_bytes();
     let engine = Engine::in_memory(Options {
         target_run_len: 1 << 10,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     for round in 0..3u8 {
@@ -428,7 +423,7 @@ fn snapshots_are_shared_across_threads_and_outlive_the_engine() {
 /// compaction has replaced.
 #[test]
 fn a_point_read_keeps_no_replaced_run_alive_after_it_returns() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     // Overlapping ranges, so that compaction replaces both runs.
     for keys in [[b"a", b"z"], [b"b", b"y"]] {
         for key in keys {
@@ -458,7 +453,7 @@ fn a_point_read_keeps_no_replaced_run_alive_after_it_returns() {
 /// refused write each leave every new snapshot exactly at its cut.
 #[test]
 fn a_reused_active_view_is_never_stale_across_rotation_ingestion_and_refusal() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
     let extra = engine.keyspace("extra").unwrap();
     let value = |snapshot: &Snapshot, key: &[u8]| {

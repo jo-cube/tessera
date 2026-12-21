@@ -17,12 +17,6 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// What a scan found, and the bounds the oracle applies.
 type Case<'a> = (Model, Bound<&'a [u8]>, Bound<&'a [u8]>);
 
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -82,7 +76,7 @@ fn layered() -> (Engine, Keyspace, Model) {
     let engine = Engine::in_memory(Options {
         block_size: 64,
         target_run_len: 64,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("data").unwrap();
@@ -186,7 +180,7 @@ fn empty_inverted_and_owned_ranges() {
     assert_eq!(scan.next().unwrap(), None);
     drop(scan);
     // An empty keyspace scans empty.
-    let other = Engine::in_memory(manual()).unwrap();
+    let other = Engine::in_memory(Options::default()).unwrap();
     let empty = other.keyspace("empty").unwrap();
     assert!(collect(other.reader().range(&empty, ..)).is_empty());
 }
@@ -198,7 +192,7 @@ fn empty_inverted_and_owned_ranges() {
 fn a_latest_state_scan_pins_one_state_while_writers_run() {
     let engine = Engine::in_memory(Options {
         memtable_size: 64 << 10,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("pairs").unwrap();
@@ -306,7 +300,7 @@ fn readers_return_their_buffers_to_the_pool() {
 
 #[test]
 fn error_kinds_by_failure() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.keyspace("one").unwrap();
     let kind = |result: crate::Result<()>| result.unwrap_err().kind();
 
@@ -350,7 +344,7 @@ fn error_kinds_by_failure() {
     assert_eq!(ks.get(b"fine").unwrap(), None);
 
     // A keyspace of another engine.
-    let other = Engine::in_memory(manual()).unwrap();
+    let other = Engine::in_memory(Options::default()).unwrap();
     let foreign = other.keyspace("one").unwrap();
     let mut reader = engine.reader();
     assert_eq!(
@@ -379,11 +373,11 @@ fn error_kinds_by_failure() {
     for options in [
         Options {
             block_size: 0,
-            ..manual()
+            ..Options::default()
         },
         Options {
             background_threads: 0,
-            ..manual()
+            ..Options::default()
         },
     ] {
         assert_eq!(
@@ -397,7 +391,7 @@ fn error_kinds_by_failure() {
     assert_eq!(kind(engine.checkpoint_with(b"m")), ErrorKind::Config);
     assert_eq!(engine.path(), None);
     let scratch = Scratch::new("errors");
-    let on_disk = Engine::open(&scratch.0, manual()).unwrap();
+    let on_disk = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(
         kind(on_disk.checkpoint_with(&vec![0; MAX_METADATA_LEN + 1])),
         ErrorKind::InvalidInput
@@ -407,7 +401,7 @@ fn error_kinds_by_failure() {
 
 #[test]
 fn a_dropped_keyspace_refuses_its_handles_and_its_name_can_be_reused() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let users = engine.keyspace("users").unwrap();
     users.put(b"k", b"v1").unwrap();
     assert_eq!(
@@ -457,7 +451,7 @@ fn a_dropped_keyspace_refuses_its_handles_and_its_name_can_be_reused() {
 
 #[test]
 fn existing_keyspace_finds_a_keyspace_and_never_creates_one() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     assert!(engine.existing_keyspace("users").unwrap().is_none());
     assert!(engine.keyspaces().is_empty());
 
@@ -483,7 +477,7 @@ fn existing_keyspace_finds_a_keyspace_and_never_creates_one() {
 
 #[test]
 fn existing_keyspace_misses_a_dropped_keyspace_until_it_is_recreated() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let users = engine.keyspace("users").unwrap();
     users.put(b"k", b"v1").unwrap();
     assert!(engine.drop_keyspace("users").unwrap());
@@ -502,14 +496,14 @@ fn existing_keyspace_misses_a_dropped_keyspace_until_it_is_recreated() {
 #[test]
 fn existing_keyspace_finds_checkpointed_keyspaces_after_reopening() {
     let scratch = Scratch::new("existing");
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     engine.keyspace("kept").unwrap().put(b"k", b"v").unwrap();
     engine.keyspace("empty").unwrap();
     engine.checkpoint().unwrap();
     engine.keyspace("unsaved").unwrap();
     engine.close().unwrap();
 
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let kept = engine.existing_keyspace("kept").unwrap().unwrap();
     assert_eq!(kept.get(b"k").unwrap(), Some(b"v".to_vec()));
     assert!(engine.existing_keyspace("empty").unwrap().is_some());
@@ -520,7 +514,7 @@ fn existing_keyspace_finds_checkpointed_keyspaces_after_reopening() {
 
 #[test]
 fn existing_keyspace_returns_a_keyspace_an_older_snapshot_reads_as_empty() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let before = engine.snapshot();
     engine.keyspace("late").unwrap().put(b"k", b"v").unwrap();
 
@@ -621,7 +615,7 @@ fn stats_cover_each_live_keyspace() {
 
 #[test]
 fn a_snapshot_clone_reads_the_same_state_after_the_original_is_dropped() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     ks.put(b"k", b"old").unwrap();
     let snapshot = engine.snapshot();
@@ -638,29 +632,34 @@ fn a_snapshot_clone_reads_the_same_state_after_the_original_is_dropped() {
 #[test]
 fn open_takes_the_directory_lock_until_close() {
     let scratch = Scratch::new("lock");
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.path(), Some(scratch.0.as_path()));
-    let locked = Engine::open(&scratch.0, manual()).unwrap_err();
+    let locked = Engine::open(&scratch.0, Options::default()).unwrap_err();
     assert_eq!(locked.kind(), ErrorKind::Locked, "{locked}");
     assert_eq!(locked.path(), Some(scratch.0.as_path()));
     // Another handle keeps the lock; closing any handle releases it.
     let clone = engine.clone();
     drop(engine);
     assert_eq!(
-        Engine::open(&scratch.0, manual()).unwrap_err().kind(),
+        Engine::open(&scratch.0, Options::default())
+            .unwrap_err()
+            .kind(),
         ErrorKind::Locked
     );
     clone.close().unwrap();
-    Engine::open(&scratch.0, manual()).unwrap().close().unwrap();
+    Engine::open(&scratch.0, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
     // Dropping the last handle releases it as well.
-    drop(Engine::open(&scratch.0, manual()).unwrap());
-    Engine::open(&scratch.0, manual()).unwrap();
+    drop(Engine::open(&scratch.0, Options::default()).unwrap());
+    Engine::open(&scratch.0, Options::default()).unwrap();
 }
 
 #[test]
 fn plain_checkpoints_carry_metadata_forward() {
     let scratch = Scratch::new("metadata");
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     ks.put(b"a", b"1").unwrap();
     engine.checkpoint().unwrap();
@@ -671,21 +670,21 @@ fn plain_checkpoints_carry_metadata_forward() {
     assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
     engine.close().unwrap();
 
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
     assert_eq!(engine.keyspaces(), ["data"]);
     let ks = engine.keyspace("data").unwrap();
     assert_eq!(ks.get(b"b").unwrap(), Some(b"2".to_vec()));
     engine.checkpoint_with(b"").unwrap();
     engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.metadata(), Some(Vec::new()));
 }
 
 #[test]
 fn close_stops_every_handle_but_snapshots_keep_reading() {
     let scratch = Scratch::new("close");
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     ks.put(b"k", b"v").unwrap();
     let other = engine.clone();
@@ -747,7 +746,7 @@ fn close_stops_every_handle_but_snapshots_keep_reading() {
     assert_eq!(late.reader().get(&ks, b"k").unwrap(), Some(&b"v"[..]));
     // Closing again does nothing; the lock is free.
     other.close().unwrap();
-    drop(Engine::open(&scratch.0, manual()).unwrap());
+    drop(Engine::open(&scratch.0, Options::default()).unwrap());
 }
 
 #[test]
@@ -785,7 +784,7 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     std::fs::create_dir_all(&scratch.0).unwrap();
     let file = scratch.0.join("file");
     std::fs::write(&file, b"not a directory").unwrap();
-    let failed = Engine::open(file.join("engine"), manual()).unwrap_err();
+    let failed = Engine::open(file.join("engine"), Options::default()).unwrap_err();
     assert_eq!(failed.kind(), ErrorKind::Io);
     let underlying = std::error::Error::source(&failed)
         .and_then(|source| source.downcast_ref::<io::Error>())
@@ -794,9 +793,9 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     check(failed, underlying);
 
     let dir = scratch.0.join("engine");
-    let engine = Engine::open(&dir, manual()).unwrap();
+    let engine = Engine::open(&dir, Options::default()).unwrap();
     check(
-        Engine::open(&dir, manual()).unwrap_err(),
+        Engine::open(&dir, Options::default()).unwrap_err(),
         io::ErrorKind::ResourceBusy,
     );
     let ks = engine.keyspace("data").unwrap();
@@ -804,7 +803,7 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
         ks.put(&vec![0; MAX_KEY_LEN + 1], b"").unwrap_err(),
         io::ErrorKind::InvalidInput,
     );
-    let foreign = Engine::in_memory(manual())
+    let foreign = Engine::in_memory(Options::default())
         .unwrap()
         .keyspace("data")
         .unwrap();
@@ -814,7 +813,7 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     );
     let zero_blocks = Options {
         block_size: 0,
-        ..manual()
+        ..Options::default()
     };
     check(
         Engine::in_memory(zero_blocks).unwrap_err(),
@@ -842,7 +841,7 @@ fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
     let options = Options {
         partitions: Some(4),
         partition_key: crate::PartitionKey::Custom(tenant),
-        ..manual()
+        ..Options::default()
     };
     let engine = Engine::open(&scratch.0, options).unwrap();
     let ks = engine.keyspace("data").unwrap();
@@ -882,7 +881,7 @@ fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
         &scratch.0,
         Options {
             partitions: Some(2),
-            ..manual()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -916,7 +915,7 @@ fn an_engine_reads_runs_built_under_every_compression_setting() {
         let options = Options {
             compression,
             block_size: 256,
-            ..manual()
+            ..Options::default()
         };
         let engine = Engine::open(&scratch.0, options).unwrap();
         let ks = engine.keyspace("data").unwrap();
@@ -954,7 +953,7 @@ fn an_engine_reads_runs_built_under_every_compression_setting() {
 fn damage_fails_only_the_reads_that_touch_it() {
     let engine = Engine::in_memory(Options {
         block_size: 256,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("data").unwrap();

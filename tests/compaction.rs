@@ -183,9 +183,9 @@ fn waiting_for_compaction_returns_once_none_is_due() {
         assert_eq!(count, 200);
     }
 
-    let manual = Engine::in_memory(Options::default()).unwrap();
-    manual.ks().put(b"k", b"v").unwrap();
-    manual.flush().unwrap();
-    manual.wait_for_compaction().unwrap();
-    assert_eq!(manual.engine_stats().runs, 1);
+    let single = Engine::in_memory(Options::default()).unwrap();
+    single.ks().put(b"k", b"v").unwrap();
+    single.flush().unwrap();
+    single.wait_for_compaction().unwrap();
+    assert_eq!(single.engine_stats().runs, 1);
 }

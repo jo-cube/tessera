@@ -1,4 +1,4 @@
-use super::tests::{manifest, manual, state};
+use super::tests::{manifest, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -6,7 +6,7 @@ use crate::test_support::Scratch;
 /// Stop immediately before the gather so the checkpoint can only write
 /// waiting files, even when the quiet timer has elapsed.
 fn waiting_store(dir: &Path) -> Engine {
-    let options = manual();
+    let options = Options::default();
     let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     e.checkpoint_to_with(dir, Some(b"empty")).unwrap();
@@ -43,14 +43,14 @@ fn a_crash_while_saving_a_waiting_wave_never_mixes_generations() {
         let failure = e.checkpoint_to_with(&dir.0, Some(b"full")).unwrap_err();
         CRASH_AT.with(|at| at.set(None));
         assert_eq!(failure.checkpoint_committed(), committed);
-        let (core, offset) = recover(&dir.0, &manual()).unwrap().unwrap();
+        let (core, offset) = recover(&dir.0, &Options::default()).unwrap().unwrap();
         let expected = if committed {
             b"full".as_slice()
         } else {
             b"empty".as_slice()
         };
         assert_eq!(offset.as_deref(), Some(expected));
-        let opened = Engine::start(core, &manual(), None, None).unwrap();
+        let opened = Engine::start(core, &Options::default(), None, None).unwrap();
         if committed {
             assert_eq!(state(&opened), state(&e));
         } else {
@@ -58,8 +58,8 @@ fn a_crash_while_saving_a_waiting_wave_never_mixes_generations() {
         }
         opened.close().unwrap();
         e.checkpoint_to(&dir.0).unwrap();
-        let (core, _) = recover(&dir.0, &manual()).unwrap().unwrap();
-        let reopened = Engine::start(core, &manual(), None, None).unwrap();
+        let (core, _) = recover(&dir.0, &Options::default()).unwrap().unwrap();
+        let reopened = Engine::start(core, &Options::default(), None, None).unwrap();
         assert_eq!(state(&reopened), state(&e));
     }
 }
@@ -87,14 +87,14 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
                 None => fs::remove_file(&file).unwrap(),
             }
             assert!(matches!(
-                recover(&dir.0, &manual()),
+                recover(&dir.0, &Options::default()),
                 Err(OpenError::Corrupt { path, .. }) if path == file
             ));
         }
         fs::write(&file, bytes).unwrap();
         files.push(file);
     }
-    let (core, _) = recover(&dir.0, &manual()).unwrap().unwrap();
+    let (core, _) = recover(&dir.0, &Options::default()).unwrap().unwrap();
     let again = core
         .checkpoint_into(&dir.0, Metadata::New(b"unchanged"))
         .unwrap();
@@ -104,7 +104,7 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
         again.bytes_reused,
         current.waiting.iter().map(|w| w.len).sum::<u64>()
     );
-    let opened = Engine::start(core, &manual(), None, None).unwrap();
+    let opened = Engine::start(core, &Options::default(), None, None).unwrap();
     opened.wait_for_compaction().unwrap();
     assert_eq!(state(&opened), state(&e));
     opened.checkpoint_to(&dir.0).unwrap();
@@ -123,7 +123,7 @@ fn a_resealed_catalog_cannot_claim_a_future_publication() {
     image.catalog[..8].copy_from_slice(&(image.last_seq + 1).to_le_bytes());
     fs::write(&path, image.encode().unwrap()).unwrap();
     assert!(matches!(
-        recover(&dir.0, &manual()),
+        recover(&dir.0, &Options::default()),
         Err(OpenError::Corrupt { .. })
     ));
 }
@@ -134,7 +134,7 @@ fn reopening_with_too_little_room_for_a_table_or_stripe_leaves_the_commit_intact
     let options = Options {
         compression: crate::Compression::Uncompressed,
         memtable_size: 8 << 20,
-        ..manual()
+        ..Options::default()
     };
     let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
@@ -167,7 +167,7 @@ fn a_small_file_cannot_exceed_the_recovery_budget_when_decoded() {
     let dir = Scratch::new("large-frame");
     let options = Options {
         memtable_size: 8 << 20,
-        ..manual()
+        ..Options::default()
     };
     let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();

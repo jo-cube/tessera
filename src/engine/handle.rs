@@ -1198,13 +1198,7 @@ mod close_tests {
             "tessera-concurrent-close-{:032x}",
             checkpoint::new_run_id()
         ));
-        let engine = Engine::open(
-            &dir,
-            Options {
-                ..Options::default()
-            },
-        )
-        .unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"v").unwrap();
         drop(ks);
@@ -1259,12 +1253,7 @@ mod close_tests {
                     }
                 })?;
                 let _ = c2_returned_tx.send(());
-                let reopened = Engine::open(
-                    &reopen_dir,
-                    Options {
-                        ..Options::default()
-                    },
-                )?;
+                let reopened = Engine::open(&reopen_dir, Options::default())?;
                 reopened.close()
             });
 

@@ -13,14 +13,6 @@ use std::thread;
 use crate::engine::checkpoint::{Damage, OpenError, recover};
 use crate::engine::{Compression, Engine, ErrorKind, Options};
 
-/// The defaults without the background worker: these tests flush and
-/// compact by hand and count what each step leaves.
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 struct Scratch(PathBuf);
@@ -60,10 +52,10 @@ fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
 /// The damage recovery finds in `dir`, which [`Engine::open`] refuses as
 /// corrupt at `path`.
 fn damage_at(dir: &Path, path: &Path) -> Damage {
-    let error = Engine::open(dir, manual()).unwrap_err();
+    let error = Engine::open(dir, Options::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
     assert_eq!(error.path(), Some(path), "{error}");
-    match recover(dir, &manual()) {
+    match recover(dir, &Options::default()) {
         Err(OpenError::Corrupt { path: at, damage }) => {
             assert_eq!(at, path);
             damage
@@ -93,7 +85,7 @@ fn compact_all(engine: &Engine) {
 fn varied_engine() -> (Engine, Model) {
     let engine = Engine::in_memory(Options {
         target_run_len: 4096,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let mut model = Model::new();
@@ -142,7 +134,7 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
         ]
     );
 
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(contents(&recovered, b""), model);
     assert_eq!(
         contents(&recovered, &[0, 0, 3]),
@@ -199,7 +191,7 @@ fn recovery_reproduces_the_checkpointed_state_and_continues_its_sequence() {
     );
     let expected = contents(&recovered, b"");
     drop(recovered);
-    let again = Engine::open(&scratch.0, manual()).unwrap();
+    let again = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(contents(&again, b""), expected);
     assert_eq!(get(&again, &4u32.to_be_bytes()), None);
 }
@@ -214,7 +206,7 @@ fn runs_of_any_block_length_recover_mix_and_are_rewritten() {
     let with = |block_size| Options {
         target_run_len: 1 << 20,
         block_size,
-        ..manual()
+        ..Options::default()
     };
     // The decoded block one lookup leaves in a fresh reader.
     let block_of = |engine: &Engine, key: u32| {
@@ -388,7 +380,7 @@ fn dictionary_runs_recover_mix_and_are_rewritten() {
     let with = |compression| Options {
         block_size: 4 << 10,
         compression,
-        ..manual()
+        ..Options::default()
     };
     let engine = Engine::in_memory(with(Compression::Zstd)).unwrap();
     let mut model = Model::new();
@@ -483,7 +475,7 @@ fn compressed_sensor_records_round_trip() {
     let engine = Engine::in_memory(Options {
         block_size: 4 << 10,
         compression: Compression::Zstd,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let reading = |i: u32, version: u32| {
@@ -511,7 +503,7 @@ fn compressed_sensor_records_round_trip() {
     compact_all(&engine);
     let dir = Scratch::new("sensor");
     engine.checkpoint_to(&dir.0).unwrap();
-    let reopened = Engine::open(&dir.0, manual()).unwrap();
+    let reopened = Engine::open(&dir.0, Options::default()).unwrap();
     assert_eq!(contents(&reopened, b""), contents(&engine, b""));
     assert_eq!(get(&engine, &7u32.to_be_bytes()), Some(reading(7, 1)));
 }
@@ -520,23 +512,23 @@ fn compressed_sensor_records_round_trip() {
 fn opening_a_directory_without_a_checkpoint_starts_empty_and_an_empty_engine_recovers() {
     let scratch = Scratch::new("empty");
     // A missing directory is created; nothing is written until a checkpoint.
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert!(engine.keyspaces().is_empty());
     assert_eq!(engine.metadata(), None);
     engine.ks().put(b"a", b"1").unwrap();
     engine.close().unwrap();
     assert_eq!(checkpoint_dirs(&scratch.0), Vec::<String>::new());
-    let engine = Engine::open(&scratch.0, manual()).unwrap();
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert!(engine.keyspaces().is_empty());
     engine.close().unwrap();
     let engine = Engine::in_memory(Options {
         last_seq: 41,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let report = engine.checkpoint_to(&scratch.0).unwrap();
     assert_eq!((report.records, report.runs, report.last_seq), (0, 0, 41));
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     assert!(recovered.keyspaces().is_empty());
     assert_eq!(recovered.ks().put_seq(b"a", b"1").unwrap(), 42);
 }
@@ -554,7 +546,7 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
     let engine = Engine::in_memory(Options {
         memtable_size: 256 << 10,
         target_run_len: 64 << 10,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let done = AtomicBool::new(false);
@@ -607,7 +599,7 @@ fn a_checkpoint_beside_writes_flushes_and_compactions_holds_one_state() {
             None => model.remove(key),
         };
     }
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(contents(&recovered, b""), model);
     assert_eq!(recovered.engine_stats().last_seq, last.last_seq);
     assert!(
@@ -704,7 +696,7 @@ fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine()
     restore();
 
     // Recovery changed nothing, and the restored checkpoint recovers.
-    Engine::open(&scratch.0, manual()).unwrap();
+    Engine::open(&scratch.0, Options::default()).unwrap();
 }
 
 #[test]
@@ -727,7 +719,7 @@ fn a_failed_checkpoint_leaves_the_engine_and_the_previous_checkpoint() {
     fs::rename(&aside, &runs).unwrap();
     assert_eq!(engine.engine_stats().last_seq, before.last_seq);
     assert_eq!(get(&engine, b"later"), Some(b"x".to_vec()));
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(contents(&recovered, b""), model);
     assert_eq!(recovered.engine_stats().last_seq, first.last_seq);
     drop(recovered);
@@ -736,7 +728,10 @@ fn a_failed_checkpoint_leaves_the_engine_and_the_previous_checkpoint() {
     let next = engine.checkpoint_to(&scratch.0).unwrap();
     assert!(next.generation > first.generation);
     assert_eq!(
-        get(&Engine::open(&scratch.0, manual()).unwrap(), b"later"),
+        get(
+            &Engine::open(&scratch.0, Options::default()).unwrap(),
+            b"later"
+        ),
         Some(b"x".to_vec())
     );
 }
@@ -776,7 +771,7 @@ fn oversized_files_are_refused_before_they_are_read() {
         );
         fs::write(&path, original).unwrap();
     }
-    Engine::open(&scratch.0, manual()).unwrap();
+    Engine::open(&scratch.0, Options::default()).unwrap();
 }
 
 /// Nothing but a checkpoint writes: closing or dropping an engine, also one
@@ -812,7 +807,7 @@ fn a_run_spanning_many_chunks_checkpoints_and_recovers() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let options = Options {
             compression,
-            ..manual()
+            ..Options::default()
         };
         let scratch = Scratch::new(&format!("multi-segment-{compression:?}"));
         let engine = Engine::in_memory(options).unwrap();
@@ -862,7 +857,7 @@ fn checkpoints_preserve_bottom_runs_without_filters() {
         let dir = Scratch::new(&format!("bottom-no-filter-{compression:?}"));
         let options = Options {
             compression,
-            ..manual()
+            ..Options::default()
         };
         let engine = Engine::in_memory(options).unwrap();
         for version in [b"old", b"new"] {
@@ -932,7 +927,7 @@ fn a_tree_of_every_encoding_reads_compacts_and_recovers_alike() {
     let with = |compression| Options {
         target_run_len: 1 << 20,
         compression,
-        ..manual()
+        ..Options::default()
     };
     let round = |engine: &Engine, model: &mut Model, round: u32| {
         for i in 0..3_000u32 {

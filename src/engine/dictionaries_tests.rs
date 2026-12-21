@@ -1,12 +1,6 @@
 use super::*;
 use crate::test_support::Scratch;
 
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 fn value(i: u32, seed: u32, noise: bool) -> Vec<u8> {
     let mut random = crate::test_support::Rng(u64::from(i) + (u64::from(seed) << 32));
     if noise {
@@ -63,7 +57,7 @@ fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
         waiting_sample(MAX_DICTIONARY, 4 << 20, 32 << 20),
         MAX_SAMPLE
     );
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let data = engine.keyspace("data").unwrap();
     let noise = engine.keyspace("noise").unwrap();
     let small = engine.keyspace("small").unwrap();
@@ -99,7 +93,7 @@ fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
 #[test]
 fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     let scratch = Scratch::new("shared-dictionaries");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("data").unwrap();
     fill(&engine, &space, 1, false);
     finish_training(&engine);
@@ -134,7 +128,7 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     space.put(b"zz", b"second generation").unwrap();
     engine.flush().unwrap();
     engine.checkpoint_to(&scratch.0).unwrap();
-    let reopened = Engine::open(&scratch.0, manual()).unwrap();
+    let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
     let recovered = reopened.keyspace("data").unwrap();
     assert_eq!(recovered.get(b"z").unwrap().unwrap(), b"first generation");
     assert_eq!(recovered.get(b"zz").unwrap().unwrap(), b"second generation");
@@ -169,7 +163,7 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
 #[test]
 fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
     use std::sync::mpsc::sync_channel;
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("doomed").unwrap();
     let context = context_of(&engine, &space);
     let (entered, ready) = sync_channel(0);
@@ -195,7 +189,7 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
 
 #[test]
 fn closing_during_dictionary_training_joins_the_trainer() {
-    let options = manual();
+    let options = Options::default();
     let core = Core::new(&options);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let core = engine.core.clone();
@@ -219,7 +213,7 @@ fn closing_during_dictionary_training_joins_the_trainer() {
 #[test]
 fn recovery_rejects_dictionary_file_corruption() {
     let scratch = Scratch::new("dictionary-corruption");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     fill(&engine, &engine.ks(), 4, false);
     finish_training(&engine);
     let dictionary = context_of(&engine, &engine.ks())
@@ -236,14 +230,16 @@ fn recovery_rejects_dictionary_file_corruption() {
     bytes[24] ^= 1;
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(
-        Engine::open(&scratch.0, manual()).unwrap_err().kind(),
+        Engine::open(&scratch.0, Options::default())
+            .unwrap_err()
+            .kind(),
         ErrorKind::Corruption
     );
 }
 
 #[test]
 fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("data").unwrap();
     fill(&engine, &space, 1, false);
     finish_training(&engine);
@@ -290,7 +286,7 @@ fn sparse_large_blocks_sample_multiple_chunks_for_training() {
     sample.copy_within(0..chunk, chunk);
     assert!(!noise(&sample));
 
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("large").unwrap();
     // A single oversized compressible record (> MIN_STORED compressed) produces
     // one block. Without multi-chunk sampling, only one chunk is taken and
@@ -340,7 +336,7 @@ fn drifted(i: u32, shifted: usize) -> Vec<u8> {
 
 #[test]
 fn gradually_changing_data_retrains_and_adopts_a_better_dictionary() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("data").unwrap();
     let rewrite = |shifted| {
         let mut batch = WriteBatch::new();

@@ -398,9 +398,7 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
     use crate::engine::MAX_KEY_LEN;
     // A limit of 0, below the minimum option, set on the core: every write
     // and ingestion is refused.
-    let options = Options {
-        ..Options::default()
-    };
+    let options = Options::default();
     let mut core = crate::engine::Core::new(&options);
     core.memory_limit = Some(0);
     core.chunks.ledger().configure_limits(0, 0, Some(0), 0, 0);
@@ -444,8 +442,7 @@ mod write_each {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
 
-    /// Four partitions and no background work, so a batch spans partitions
-    /// and only the calls under test write.
+    /// Four partitions let a batch span several write queues.
     fn engine() -> Engine {
         Engine::in_memory(Options {
             partitions: Some(4),

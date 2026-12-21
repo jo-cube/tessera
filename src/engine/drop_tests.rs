@@ -6,12 +6,6 @@ use crate::test_support::{Scratch, wait_until};
 use std::sync::Barrier;
 use std::sync::atomic::Ordering;
 
-fn manual() -> Options {
-    Options {
-        ..Options::default()
-    }
-}
-
 fn fill_runs(engine: &Engine) -> (Keyspace, Keyspace) {
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();
@@ -83,7 +77,7 @@ fn assert_gone(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>) {
     assert_invisible(engine, handle, cached);
     let scratch = Scratch::new("drop-during-job");
     engine.checkpoint_to(&scratch.0).unwrap();
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     let names = engine.keyspaces();
     assert_eq!(recovered.keyspaces(), names);
     // Only a keyspace re-created under the name is there, with its own data.
@@ -145,7 +139,7 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
 
 #[test]
 fn a_drop_returns_while_a_flush_build_is_paused() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();
     doomed.put(b"a", b"flushed").unwrap();
@@ -189,7 +183,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
 /// A scan that cannot start returns its error at every step, never an end.
 #[test]
 fn a_scan_of_a_dropped_keyspace_fails_at_every_step() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (doomed, _kept) = fill_runs(&engine);
     let snapshot = engine.snapshot();
     assert!(engine.drop_keyspace("doomed").unwrap());
@@ -214,7 +208,7 @@ fn a_scan_of_a_dropped_keyspace_fails_at_every_step() {
 /// idle reader does not keep sources the engine has since replaced.
 #[test]
 fn a_failed_scan_pins_nothing() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (doomed, kept) = fill_runs(&engine);
     kept.put(b"m", &[7; 4096]).unwrap();
     let mut reader = engine.reader();

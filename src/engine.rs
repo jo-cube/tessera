@@ -1537,8 +1537,7 @@ mod tests {
     /// panic if the poison reached it, and releases the core.
     #[test]
     fn closing_with_a_poisoned_state_lock_still_releases_the_core() {
-        for worker in [false, true] {
-            let options = if worker { Options::default() } else { manual() };
+        for options in [one_partition(), Options::default()] {
             let engine = Engine::in_memory(options).unwrap();
             engine.ks().put(b"k", b"v").unwrap();
             std::thread::scope(|scope| {
@@ -1557,7 +1556,7 @@ mod tests {
     }
 
     /// One partition, so every key meets the partition these tests lock.
-    fn manual() -> Options {
+    fn one_partition() -> Options {
         Options {
             partitions: Some(1),
             ..Options::default()
@@ -1566,7 +1565,7 @@ mod tests {
 
     #[test]
     fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         ks.put(b"a", b"old").unwrap();
         ks.put(b"b", b"deleted").unwrap();
@@ -1607,7 +1606,7 @@ mod tests {
 
     #[test]
     fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         let extra = engine.keyspace("extra").unwrap();
         let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
@@ -1685,7 +1684,7 @@ mod tests {
 
     #[test]
     fn dropping_an_idle_engine_joins_the_worker_and_frees_the_core() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         overlapping_runs(&engine);
         engine.wait_for_compaction().unwrap();
         // Engine, shared state, workers and this test.
@@ -1726,7 +1725,7 @@ mod tests {
         let engine = Engine::in_memory(Options {
             memtable_size: 4 << 20,
             compression: Compression::Zstd,
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let ks = engine.ks();
@@ -1769,7 +1768,7 @@ mod tests {
 
     #[test]
     fn debug_format_engine_does_not_block_or_double_panic() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let _ks = engine.ks();
         assert!(format!("{engine:?}").contains("test"));
 
@@ -1914,7 +1913,7 @@ mod tests {
         }
         drop(ks);
         engine.close().unwrap();
-        let reopened = Engine::open(&dir, manual()).unwrap();
+        let reopened = Engine::open(&dir, one_partition()).unwrap();
         assert!(
             reopened
                 .keyspace("main")
@@ -1929,7 +1928,7 @@ mod tests {
 
     #[test]
     fn reader_created_before_flush_sees_flushed_data_after_frozen_is_gone() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.keyspace("ks").unwrap();
         ks.put(b"old", b"v0").unwrap();
         engine.flush().unwrap();
@@ -1961,7 +1960,7 @@ mod tests {
 
     #[test]
     fn concurrent_gets_across_flush_compaction_and_drop_keyspace() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.keyspace("live").unwrap();
         let temp = engine.keyspace("dropme").unwrap();
         for i in 0..32u32 {
