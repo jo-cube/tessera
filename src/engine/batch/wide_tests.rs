@@ -202,6 +202,39 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
 }
 
 #[test]
+fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
+    let (engine, ks, keys) = setup();
+    ks.put(b"earlier", b"safe").unwrap();
+    let (leader, follower) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
+    let (rx, release) = pause(&engine, |_| {});
+    thread::scope(|scope| {
+        let first = scope.spawn(|| engine.write(&leader));
+        expect(&rx, Event::Leading);
+        let second = scope.spawn(|| engine.write(&follower));
+        expect(&rx, Event::Queued);
+        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| {
+            Err(CompactionError::OutputLimit { bytes: 2, limit: 1 })
+        }));
+        assert!(matches!(engine.flush(), Err(BackgroundError::Failed(_))));
+        *engine.core.waves.before.lock().unwrap() = None;
+        release.send(()).unwrap();
+        for writer in [first, second] {
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                ErrorKind::MemoryLimit
+            );
+        }
+    });
+    assert_eq!(engine.core.current_seq(), 1);
+    for key in &keys {
+        assert_eq!(ks.get(key).unwrap(), None);
+    }
+    engine.write(&leader).unwrap();
+    engine.flush().unwrap();
+    assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
+}
+
+#[test]
 fn wide_overlapping_updates_follow_returned_ranges() {
     let (engine, ks, keys) = setup();
     let batches = [1, 2, 3].map(|v| batch(&ks, &keys, v));

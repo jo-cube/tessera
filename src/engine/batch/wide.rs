@@ -172,6 +172,15 @@ impl WaitSlot {
 }
 
 impl ReplySender {
+    // Only a split group may retry. An admission error belongs to every
+    // writer still waiting for this group to apply.
+    fn unapplied(&self, error: Option<&UpdateError>, batch: Option<WriteBatch>) {
+        self.send(match error {
+            Some(error) => Reply::Done(Err(error.clone()), batch),
+            None => Reply::Retry(batch),
+        });
+    }
+
     fn send(&self, reply: Reply) -> bool {
         if Arc::strong_count(&self.slot) == 1 {
             return false;
@@ -428,15 +437,8 @@ impl Core {
                         self.partitions.len(),
                         Arc::clone(&self.wide.spares),
                     );
-                    let batches = group.batches();
-                    if !matches!(
-                        self.apply_wide(&batches, &group.order, Some(&group), false),
-                        Ok(Some(_))
-                    ) {
-                        for ticket in &group.tickets {
-                            ticket.reply.send(Reply::Retry(None));
-                        }
-                    }
+                    // The leader's own batch already committed.
+                    let _ = self.apply_grouped(&group);
                 } else {
                     let batches: Vec<_> = follow.iter().map(|t| &t.batch).collect();
                     let order = Order::new(&batches, self.partitions.len());
@@ -448,9 +450,10 @@ impl Core {
                                 ticket.reply.send(Reply::Done(Ok(last), Some(ticket.batch)));
                             }
                         }
-                        Ok(None) | Err(_) => {
+                        unapplied => {
+                            let error = unapplied.err();
                             for ticket in follow {
-                                ticket.reply.send(Reply::Retry(Some(ticket.batch)));
+                                ticket.reply.unapplied(error.as_ref(), Some(ticket.batch));
                             }
                         }
                     }
@@ -467,17 +470,21 @@ impl Core {
         );
         #[cfg(test)]
         self.wide.notify(Event::Grouped);
-        let batches = group.batches();
-        match self.apply_wide(&batches, &group.order, Some(&group), false) {
-            Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
-            Ok(None) | Err(_) => {
-                for ticket in &group.tickets {
-                    ticket.reply.send(Reply::Retry(None));
-                }
-                drop(leader);
-                self.wide_alone(batch)
+        if let Some(start) = self.apply_grouped(&group)? {
+            return Ok(start + (batch.len() - 1) as u64);
+        }
+        drop(leader);
+        self.wide_alone(batch)
+    }
+
+    fn apply_grouped(&self, group: &Arc<Group>) -> Result<Option<u64>, UpdateError> {
+        let result = self.apply_wide(&group.batches(), &group.order, Some(group), false);
+        if !matches!(result, Ok(Some(_))) {
+            for ticket in &group.tickets {
+                ticket.reply.unapplied(result.as_ref().err(), None);
             }
         }
+        result
     }
 
     fn wide_alone(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
