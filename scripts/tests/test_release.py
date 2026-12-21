@@ -31,6 +31,7 @@ class Repository(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.write('Cargo.toml', MANIFEST)
+        self.write('README.md', 'tessera = { git = "repo", tag = "v0.1.0" }\n')
         self.write('Cargo.lock', LOCK)
         for name in TOOL_LOCKS:
             self.write(name, BENCH_LOCK)
@@ -233,7 +234,7 @@ class Preparation(Repository):
             self.assertIn('tessera-bench"\nversion = "0.1.0"', (self.root / name).read_text())
         self.assertTrue((self.root / 'CHANGELOG.md').read_text().startswith(
             '# Changelog\n\n## Unreleased\n\n## 0.2.0 - 2026-11-20\n'))
-        self.assertEqual(self.git('log', '-1', '--format=%s'), 'chore: release 0.2.0')
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'chore(ci): release 0.2.0')
         self.assertEqual(self.git('status', '--porcelain'), '')
         self.assertEqual(self.git('tag', '--list', 'v0.2.0'), '')
         self.assertIn('merge it to main through the usual pull request', out)
@@ -246,7 +247,7 @@ class Preparation(Repository):
         self.commit('feat(engine): add a thing')
         _, out = self.prep('0.2.0')
         self.assertEqual(self.git('branch', '--show-current'), 'dev')
-        self.assertEqual(self.git('log', '-1', '--format=%s'), 'chore: release 0.2.0')
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'chore(ci): release 0.2.0')
         self.assertEqual(self.git('status', '--porcelain'), '')
         self.assertIn('usual pull request', out)
         self.assertIn('GitHub Releases UI targeting main', out)
@@ -267,8 +268,25 @@ class Preparation(Repository):
         section, out = self.prep('0.2.0', dry_run=output)
         self.assertEqual(output.read_text(), section + '\n')
         self.assertIn('dry run', out)
+        self.assertIn('README.md to v0.2.0', out)
+        self.assertIn('tag = "v0.1.0"', (self.root / 'README.md').read_text())
         self.assertEqual(release.manifest_version(self.root), '0.1.0')
         self.assertEqual(self.git('rev-parse', 'HEAD'), before)
+
+    def test_install_tag_tracks_release_candidates_and_stable_releases(self):
+        self.write('README.md', 'tessera = { git = "repo", tag = "v0.0.9" }\n')
+        self.commit('feat(engine): add a thing')
+        for version in ['0.2.0-rc.1', '0.2.0']:
+            self.prep(version)
+            self.assertEqual(self.git('show', 'HEAD:README.md'),
+                             f'tessera = {{ git = "repo", tag = "v{version}" }}')
+
+    def test_an_unrecognized_install_line_stops_prep_before_writes(self):
+        self.write('README.md', 'other = { git = "repo", tag = "v0.1.0" }\n')
+        self.commit('feat(engine): add a thing')
+        with self.assertRaisesRegex(ValueError, 'README'):
+            self.prep('0.2.0')
+        self.assertEqual(self.git('status', '--porcelain'), '')
 
     def test_prep_refuses_mistakes(self):
         self.commit('feat(engine): add a thing')
@@ -304,7 +322,7 @@ class Preparation(Repository):
         rc2, _ = self.prep('0.2.0-rc.2')
         self.assertIn(f'- engine: first change ({first})', rc2)
         self.assertIn(f'- engine: second change ({second})', rc2)
-        self.assertNotIn('chore: release', rc2)
+        self.assertNotIn('chore(ci): release', rc2)
         with self.assertRaisesRegex(ValueError, 'older'):
             self.prep('0.2.0-rc.1')
         self.git('tag', 'v0.2.0-rc.2')
