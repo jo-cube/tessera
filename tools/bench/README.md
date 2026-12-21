@@ -107,10 +107,17 @@ write-call wall and stall exclude that read. One-second samples include
 completed operations, interval throughput, run count, L0 flush depth, charged
 memory, stored bytes and Rust heap through replay and drain. Progress updates
 once per 1,024 operations per writer; final totals are exact. Drain flushes
-and compacts (`drained_stored` is sampled here), then waits until run and
-memtable accounting have held still for 7 seconds, at most 60: longer than the
-engine's 5 idle seconds before it promotes level-0 residue, so `stored` is the
-settled size. `dictionary_trainings` and `dictionary_adoptions` count the
+and waits for runnable work. The replay then samples until run and memtable
+accounting hold still for seven seconds or sixty seconds elapse. `stored`
+records the size at that point. A stable interval can precede a final fold.
+
+Metrics prefixed with `accepted_`, `drain_` and `settled_` describe the end of
+writes, explicit drain and end of sampling. They include the worker state,
+file counts, depth, stored run bytes and cumulative input, encoding and
+copy-forward counters. A worker can publish between observations. On waves,
+check `drained`, `pending_folds` and `tidy` at each phase as described in
+[Checking a wave catalog](../../docs/guide.md#checking-a-wave-catalog).
+`dictionary_trainings` and `dictionary_adoptions` count the
 training attempts that compared a candidate, and those that adopted it, up to
 that point.
 

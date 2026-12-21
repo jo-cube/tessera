@@ -267,6 +267,38 @@ fn metric(name: &str, value: impl std::fmt::Display) {
     println!("metric,{name},{value}");
 }
 
+// Take these samples with the replay writers stopped. The background worker
+// may still publish between samples at the end of the write window.
+fn cut(engine: &Engine, phase: &str) {
+    let stats = engine.engine_stats();
+    let status = engine.background_status().unwrap();
+    let build = stats.build;
+    let report = |field: &str, value: u64| metric(&format!("{phase}_{field}"), value);
+    report("running", u64::from(status.running));
+    report("busy", u64::from(status.busy));
+    report("frozen", stats.frozen_tables as u64);
+    report("l0_runs", stats.level0_runs as u64);
+    report("depth", stats.levels as u64);
+    report("files", stats.runs as u64);
+    report("run_bytes", stats.run_bytes as u64);
+    report("flushes", stats.flushes);
+    report("ingested_bytes", build.raw_bytes_ingested);
+    report("encoded_raw_bytes", build.raw_bytes_compressed);
+    report("encoded_frame_bytes", build.bytes_compressed);
+    report("reused_frame_bytes", build.bytes_reused);
+    if std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let pending = diagnostics::cascades(engine);
+        let drained =
+            status.running && !status.busy && stats.frozen_tables == 0 && stats.level0_runs == 0;
+        report("pending_folds", pending);
+        report("drained", u64::from(drained));
+        report(
+            "tidy",
+            u64::from(drained && stats.levels <= 1 && pending == 0),
+        );
+    }
+}
+
 pub fn run() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "delete-probe") {
@@ -421,6 +453,7 @@ pub fn run() {
         }
         let elapsed = started.elapsed();
         phase.store(1, Relaxed);
+        cut(&engine, "accepted");
         let after = diagnostics::maintenance(&engine);
         for (name, value) in [
             (
@@ -457,6 +490,7 @@ pub fn run() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let drained = started.elapsed().as_secs_f64();
+        cut(&engine, "drain");
         metric("drained_stored", engine.engine_stats().run_bytes);
         // Compaction work over the whole replay, the drain included.
         let settled = diagnostics::maintenance(&engine);
@@ -504,6 +538,7 @@ pub fn run() {
             }
             last = Some(signature);
         }
+        cut(&engine, "settled");
         metric("settle_stable", u8::from(stable));
         metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         let compacted = engine.background_status().unwrap().input_bytes;
