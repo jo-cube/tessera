@@ -26,7 +26,7 @@ fn physical(runs: &[Run<Vec<u8>>]) -> Vec<(Vec<u8>, u64, Option<Vec<u8>>)> {
 }
 
 #[test]
-fn parallel_jobs_match_serial_and_preserve_snapshots_and_settled_sequences() {
+fn leveled_parallel_jobs_match_serial_and_preserve_snapshots_and_settled_sequences() {
     for (snapshot_at, target_run_len) in [0, 1, 2]
         .into_iter()
         .flat_map(|at| [256 << 10, 4 << 20].map(|target| (at, target)))

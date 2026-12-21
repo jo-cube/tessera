@@ -67,7 +67,7 @@ fn compact_fully(engine: &Engine) {
 /// hold the value it hides must be kept, and may go only once no such run is
 /// left outside the merge.
 #[test]
-fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
+fn leveled_a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
     let engine = Engine::in_memory(manual()).unwrap();
     for i in 0..500 {
         engine
@@ -127,7 +127,7 @@ fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
 /// alone until the first generation threshold, and are then merged together
 /// in one generation job.
 #[test]
-fn first_level_0_generation_is_compacted_at_its_trigger_in_one_job() {
+fn leveled_first_level_0_generation_is_compacted_at_its_trigger_in_one_job() {
     let engine = Engine::in_memory(manual()).unwrap();
     for i in 0..2_000 {
         engine
@@ -203,7 +203,7 @@ fn first_level_0_generation_is_compacted_at_its_trigger_in_one_job() {
 /// gets a filter covering its own keys. Filters are counted beside the stored
 /// bytes, charged to snapshots that hold replaced runs, and released with them.
 #[test]
-fn filters_follow_runs_through_flushes_splits_compactions_and_snapshots() {
+fn leveled_filters_follow_runs_through_flushes_splits_compactions_and_snapshots() {
     let engine = Engine::in_memory(Options {
         target_run_len: 4_096,
 

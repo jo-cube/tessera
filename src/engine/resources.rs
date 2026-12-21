@@ -743,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_at_capacity_takes_over_a_full_queue_after_flusher_failure() {
+    fn leveled_admission_at_capacity_takes_over_a_full_queue_after_flusher_failure() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
             background_compaction: None,
@@ -848,7 +848,7 @@ mod tests {
     /// A rotation that another writer wins after relief's checks leaves a
     /// pending cohort: relief waits for its flush instead of refusing.
     #[test]
-    fn admission_at_capacity_waits_for_a_rotation_it_lost() {
+    fn leveled_admission_at_capacity_waits_for_a_rotation_it_lost() {
         let (_engine, relief, parked) = relief_after_a_lost_rotation(true);
         assert!(parked, "relief answered {relief:?} with a cohort pending");
         assert!(matches!(relief, Relief::Retry));
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[cfg(feature = "diagnostics")]
     #[test]
-    fn limited_writes_with_room_take_no_catalog_read_lock() {
+    fn diagnostics_limited_writes_with_room_take_no_catalog_read_lock() {
         let core = Core::new(&Options {
             memory_limit: Some(16 << 20),
             ..Options::default()
@@ -1186,7 +1186,7 @@ mod tests {
     /// Writers hold memory up to `W`; dictionary training is a build and
     /// fits the build share above it, so it still trains a dictionary.
     #[test]
-    fn a_keyspace_trains_a_dictionary_with_writers_at_the_ceiling() {
+    fn leveled_a_keyspace_trains_a_dictionary_with_writers_at_the_ceiling() {
         let limit = 256 << 20;
         let engine = Engine::in_memory(Options {
             memory_limit: Some(limit),
@@ -1236,7 +1236,7 @@ mod tests {
     /// writer it holds at the ceiling waits for it, rather than rotating a
     /// table or being refused, and resumes when it ends.
     #[test]
-    fn a_full_writer_waits_for_dictionary_training_and_resumes() {
+    fn leveled_a_full_writer_waits_for_dictionary_training_and_resumes() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
             memtable_size: 4 << 20,
@@ -1926,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
+    fn leveled_writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
         let (tx, rx) = mpsc::channel();
         let supervisor = std::thread::spawn(move || {
             let core = fixture(3);

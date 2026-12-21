@@ -546,7 +546,7 @@ mod tests {
 
     /// All writer waits coexist while neither worker can publish progress.
     #[test]
-    fn close_stops_waiting_writers_without_background_progress() {
+    fn leveled_close_stops_waiting_writers_without_background_progress() {
         let engine = Engine::in_memory(Options {
             partitions: Some(8),
             memtable_size: 4096,
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_sequences_materialize_through_compaction_checkpoint_and_recovery() {
+    fn leveled_effective_sequences_materialize_through_compaction_checkpoint_and_recovery() {
         for compression in [Compression::Uncompressed, Compression::Zstd] {
             for pinned in [false, true] {
                 let options = Options {

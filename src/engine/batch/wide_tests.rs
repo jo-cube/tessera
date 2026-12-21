@@ -137,7 +137,7 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
 }
 
 #[test]
-fn wide_only_pre_group_point_hits_can_pass_a_partial_insert() {
+fn leveled_wide_only_pre_group_point_hits_can_pass_a_partial_insert() {
     let (engine, ks, keys) = setup();
     engine.write(&batch(&ks, &keys, 1)).unwrap();
     let update = batch(&ks, &keys, 2);
@@ -552,7 +552,7 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
 }
 
 #[test]
-fn wide_waiters_back_off_when_a_group_starts_during_a_reader_wait() {
+fn leveled_wide_waiters_back_off_when_a_group_starts_during_a_reader_wait() {
     let (engine, ks, keys) = setup();
     let queue = &engine.core.wide;
     let write = batch(&ks, &keys, 1);

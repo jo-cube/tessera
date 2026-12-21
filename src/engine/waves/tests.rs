@@ -289,7 +289,7 @@ fn deleted_high_keys_prevent_an_ordered_extension() {
 
 #[cfg(feature = "diagnostics")]
 #[test]
-fn settled_reads_share_no_writes_after_warmup() {
+fn diagnostics_settled_reads_share_no_writes_after_warmup() {
     let e = engine(2);
     let a = e.keyspace("a").unwrap();
     let b = e.keyspace("b").unwrap();
@@ -456,7 +456,7 @@ fn consecutive_scans_follow_an_active_tail_and_keep_frozen_cuts() {
 
 #[cfg(feature = "diagnostics")]
 #[test]
-fn unchanged_tail_scans_reuse_their_table_and_picture_pins() {
+fn diagnostics_unchanged_tail_scans_reuse_their_table_and_picture_pins() {
     let e = engine(2);
     let ks = e.keyspace("tail").unwrap();
     ks.put(b"a", b"old").unwrap();
@@ -902,7 +902,7 @@ fn streaming_flush_drops_empty_space_tombstones_and_preserves_multi_space_rows()
 
 #[test]
 #[cfg(feature = "diagnostics")]
-fn waiting_and_packed_files_account_for_their_storage_and_work() {
+fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     let e = engine(1);
     let ks = e
         .keyspace_with(

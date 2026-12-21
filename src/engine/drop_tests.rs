@@ -229,7 +229,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
 /// A keyspace created under the same name while the old one's job is
 /// paused keeps its own runs when the job ends.
 #[test]
-fn a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
+fn leveled_a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
     let engine = Engine::in_memory(manual()).unwrap();
     let (doomed, _kept) = fill_runs(&engine);
     let retired = retirements(&engine, doomed.id());
@@ -287,7 +287,7 @@ fn a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
 /// updates the level-0 mirror immediately and leaves level-0 waits and
 /// quiet settle neither hung nor failed.
 #[test]
-fn a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
+fn leveled_a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
     // 1) Level-0 writer wait across a discarded compaction.
     let engine = Engine::in_memory(Options {
         memtable_size: 4096,

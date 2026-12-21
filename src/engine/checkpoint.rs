@@ -444,7 +444,7 @@ mod tests {
     /// also when a newer run hides them, and two overlapping runs in one
     /// level-0 flush. Identical copies of one update are not.
     #[test]
-    fn recovery_rejects_runs_that_disagree_about_one_update() {
+    fn leveled_recovery_rejects_runs_that_disagree_about_one_update() {
         for (values, change, accepted) in [
             (&[&b"old"[..], b"new"][..], "override", false),
             (&[&b"old"[..], b"bad", b"new"], "override", false),
@@ -1744,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_refuses_to_commit_an_undecodable_manifest() {
+    fn leveled_checkpoint_refuses_to_commit_an_undecodable_manifest() {
         let dir = scratch("undecodable-manifest");
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();

@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_background_build_is_readable_and_writers_flush_synchronously() {
+    fn leveled_a_failed_background_build_is_readable_and_writers_flush_synchronously() {
         let engine = Engine::in_memory(Options {
             // One record per table: a 1-byte prefix, key and 3-byte value.
             memtable_size: ENTRY_OVERHEAD + 5,

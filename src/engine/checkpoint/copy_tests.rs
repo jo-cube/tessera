@@ -110,7 +110,7 @@ fn first_conflict(directory: &RunDirectory, lo: &[u8], hi: Bound<&[u8]>) -> Opti
 }
 
 #[test]
-fn overlapping_copies_match_serial_state_at_each_thread_count() {
+fn leveled_overlapping_copies_match_serial_state_at_each_thread_count() {
     let scratch = Scratch::new("copy-range-state");
     let runs = [run(&[]), run(&[])];
     let directory = directory(&runs);
@@ -149,7 +149,7 @@ fn overlapping_copies_match_serial_state_at_each_thread_count() {
 }
 
 #[test]
-fn overlapping_copy_conflicts_in_late_and_cut_ranges_match_serial_damage() {
+fn leveled_overlapping_copy_conflicts_in_late_and_cut_ranges_match_serial_damage() {
     let clean = run(&[]);
     let cuts = copy_cuts(&directory(&[clean.clone(), clean.clone()]), 4);
     assert_eq!(cuts.len(), 3);

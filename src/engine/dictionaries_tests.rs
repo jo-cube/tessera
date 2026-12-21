@@ -239,7 +239,7 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
 }
 
 #[test]
-fn encodes_during_training_count_toward_the_next_window() {
+fn leveled_encodes_during_training_count_toward_the_next_window() {
     use std::sync::mpsc::sync_channel;
 
     let engine = Engine::in_memory(manual()).unwrap();
@@ -322,7 +322,7 @@ fn recovery_rejects_dictionary_file_corruption() {
 }
 
 #[test]
-fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
+fn leveled_unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
     let engine = Engine::in_memory(manual()).unwrap();
     // The waits below, not the least window, decide each attempt.
     engine
@@ -356,7 +356,7 @@ fn unchanged_data_waits_for_its_sample_many_times_over_then_backs_off() {
 }
 
 #[test]
-fn a_refused_training_admission_keeps_its_drift_window() {
+fn leveled_a_refused_training_admission_keeps_its_drift_window() {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(64 << 20),
         ..manual()
@@ -419,7 +419,7 @@ fn a_refused_training_admission_keeps_its_drift_window() {
 }
 
 #[test]
-fn each_reopened_keyspace_may_attempt_once() {
+fn leveled_each_reopened_keyspace_may_attempt_once() {
     let scratch = Scratch::new("dictionary-recovery-growth");
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("data").unwrap();
@@ -520,7 +520,7 @@ fn sparse_large_blocks_sample_multiple_chunks_for_training() {
 }
 
 #[test]
-fn a_sliced_flush_keeps_its_captured_dictionary_during_adoption() {
+fn leveled_a_sliced_flush_keeps_its_captured_dictionary_during_adoption() {
     let engine = Engine::in_memory(Options {
         block_size: 64,
         background_threads: 1,

@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
+    fn leveled_scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"a", b"old").unwrap();
@@ -2917,7 +2917,7 @@ mod tests {
     /// The writer-priority rule: from the moment a writer waits for the
     /// partition lock until it has it, the gate every reader must pass is closed.
     #[test]
-    fn a_waiting_writer_holds_the_gate_until_it_has_the_lock() {
+    fn leveled_a_waiting_writer_holds_the_gate_until_it_has_the_lock() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"old").unwrap();
@@ -2950,7 +2950,7 @@ mod tests {
     /// wait at least as long as the guard is held after both are known to be
     /// waiting. A shared lock that is free at once adds no wait.
     #[test]
-    fn lock_waits_are_timed_from_the_gate_until_the_lock_is_held() {
+    fn leveled_lock_waits_are_timed_from_the_gate_until_the_lock_is_held() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"old").unwrap();
@@ -3060,7 +3060,7 @@ mod tests {
     }
 
     #[test]
-    fn publication_releases_every_engine_reference_to_the_frozen_table() {
+    fn leveled_publication_releases_every_engine_reference_to_the_frozen_table() {
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"k", b"v").unwrap();
         let job = engine.core.begin_flush().unwrap();
@@ -3071,7 +3071,7 @@ mod tests {
     }
 
     #[test]
-    fn an_abandoned_flush_releases_only_its_own_reference() {
+    fn leveled_an_abandoned_flush_releases_only_its_own_reference() {
         let engine = Engine::in_memory(manual()).unwrap();
         let _pause = engine.core.cohorts.pause_worker();
         engine.ks().put(b"k", b"v").unwrap();
@@ -3115,7 +3115,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_decodes_only_the_newest_run_holding_the_key() {
+    fn leveled_a_lookup_decodes_only_the_newest_run_holding_the_key() {
         let engine = Engine::in_memory(manual()).unwrap();
         overlapping_runs(&engine);
         engine.ks().put(b"m", b"live").unwrap();
@@ -3148,7 +3148,7 @@ mod tests {
     /// output's range: here the output holds "j" and an older "k", and the
     /// run left out holds the newest "k", and reads decide by sequence.
     #[test]
-    fn a_partial_compaction_leaves_interleaved_runs_that_read_correctly() {
+    fn leveled_a_partial_compaction_leaves_interleaved_runs_that_read_correctly() {
         let engine = Engine::in_memory(manual()).unwrap();
         engine.ks().put(b"j", b"j1").unwrap();
         engine.ks().put(b"k", b"k1").unwrap();
@@ -3200,7 +3200,7 @@ mod tests {
     /// records.
     #[test]
     #[should_panic(expected = "compactions are serialized")]
-    fn publication_checks_that_its_inputs_are_published() {
+    fn leveled_publication_checks_that_its_inputs_are_published() {
         let engine = Engine::in_memory(manual()).unwrap();
         overlapping_runs(&engine);
         let built = engine
@@ -3219,7 +3219,7 @@ mod tests {
     /// tried to read the state. A failure shows as a hang, which the
     /// validation timeout stops.
     #[test]
-    fn building_a_compaction_takes_no_lock() {
+    fn leveled_building_a_compaction_takes_no_lock() {
         let engine = Engine::in_memory(manual()).unwrap();
         overlapping_runs(&engine);
         let job = engine
@@ -3256,7 +3256,7 @@ mod tests {
     }
 
     #[test]
-    fn publication_frees_the_inputs_once_nothing_holds_them() {
+    fn leveled_publication_frees_the_inputs_once_nothing_holds_them() {
         let engine = Engine::in_memory(manual()).unwrap();
         overlapping_runs(&engine);
         let inputs: Vec<SharedRun> = engine.core.read_state().only().runs.to_vec();
@@ -3307,7 +3307,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_wakes_the_worker_which_compacts_and_goes_idle() {
+    fn leveled_a_flush_wakes_the_worker_which_compacts_and_goes_idle() {
         let engine = Engine::in_memory(background(1)).unwrap();
         assert_eq!(engine.background_status().unwrap().passes, 0);
         overlapping_runs(&engine);
@@ -3332,7 +3332,7 @@ mod tests {
 
     /// Requests made while the worker cannot run count as one more pass.
     #[test]
-    fn requests_coalesce_while_the_worker_is_busy() {
+    fn leveled_requests_coalesce_while_the_worker_is_busy() {
         let engine = Engine::in_memory(background(1)).unwrap();
         let slot = engine.core.compacting.lock().unwrap();
         for round in 0..10 {
@@ -3353,7 +3353,7 @@ mod tests {
     /// While the worker holds a built compaction, reads see the inputs and a
     /// flush publishes beside them; publication keeps the flushed run.
     #[test]
-    fn reads_and_flushes_proceed_while_the_worker_compacts() {
+    fn leveled_reads_and_flushes_proceed_while_the_worker_compacts() {
         let engine = Engine::in_memory(background(2)).unwrap();
         let (built, release) = pause_after_build(&engine);
         overlapping_runs(&engine);
@@ -3399,7 +3399,7 @@ mod tests {
     /// Dropping the engine mid-compaction waits for that compaction, which is
     /// published, and starts no other.
     #[test]
-    fn dropping_during_a_compaction_publishes_it_and_then_stops() {
+    fn leveled_dropping_during_a_compaction_publishes_it_and_then_stops() {
         let engine = Engine::in_memory(background(3)).unwrap();
         let (built, release) = pause_after_build(&engine);
         // Held while the runs are flushed, so that one generation takes all.
@@ -3426,7 +3426,7 @@ mod tests {
     /// starts no other, reports success and releases the core; a snapshot
     /// taken before stays readable.
     #[test]
-    fn closing_during_a_compaction_publishes_it_and_succeeds() {
+    fn leveled_closing_during_a_compaction_publishes_it_and_succeeds() {
         let engine = Engine::in_memory(background(3)).unwrap();
         let (built, release) = pause_after_build(&engine);
         let slot = engine.core.compacting.lock().unwrap();
@@ -3454,7 +3454,7 @@ mod tests {
     /// A worker that panicked is reported by `close` with its message, and
     /// the engine is released all the same; dropping one does not panic.
     #[test]
-    fn closing_after_a_worker_panic_reports_it_and_releases_the_engine() {
+    fn leveled_closing_after_a_worker_panic_reports_it_and_releases_the_engine() {
         for close in [true, false] {
             let engine = Engine::in_memory(background(1)).unwrap();
             engine.core.panic_worker.store(true, Ordering::Relaxed);
@@ -3506,7 +3506,7 @@ mod tests {
     /// A panic stops the worker for good and is reported; the engine keeps
     /// working without it and is still dropped cleanly.
     #[test]
-    fn a_panicked_worker_is_reported_and_the_engine_stays_usable() {
+    fn leveled_a_panicked_worker_is_reported_and_the_engine_stays_usable() {
         let engine = Engine::in_memory(background(1)).unwrap();
         engine.core.panic_worker.store(true, Ordering::Relaxed);
         overlapping_runs(&engine);
@@ -3539,7 +3539,7 @@ mod tests {
     /// compacts level 0 itself. If that fails too, the write returns the
     /// error, uses no sequence number, and a later write succeeds.
     #[test]
-    fn a_failed_level0_compaction_after_a_worker_panic_fails_the_write() {
+    fn leveled_a_failed_level0_compaction_after_a_worker_panic_fails_the_write() {
         let engine = Engine::in_memory(background(1)).unwrap();
         engine.core.panic_worker.store(true, Ordering::Relaxed);
         overlapping_runs(&engine);
@@ -3924,7 +3924,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_reader_directories_release_retired_runs_on_refresh_or_drop() {
+    fn leveled_cached_reader_directories_release_retired_runs_on_refresh_or_drop() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.keyspace("ks").unwrap();
         for round in 0..3u8 {

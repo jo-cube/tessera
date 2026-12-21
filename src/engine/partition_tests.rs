@@ -1694,7 +1694,7 @@ fn idle_engine_freezes_and_flushes_nothing() {
 }
 
 #[test]
-fn level0_shape_matches_between_k1_and_k8() {
+fn leveled_level0_shape_matches_between_k1_and_k8() {
     let run = |k: usize| {
         let engine = Engine::in_memory(Options {
             partition_key: seg(b':', 1),

@@ -142,7 +142,7 @@ fn dropping_a_batch_frees_results_nobody_collected() {
 }
 
 #[test]
-fn jobs_run_on_the_threads_started_with_the_engine() {
+fn leveled_jobs_run_on_the_threads_started_with_the_engine() {
     let engine = Engine::in_memory(Options {
         memtable_size: 256 << 10,
         target_run_len: 32 << 10,
