@@ -2882,12 +2882,13 @@ mod tests {
     }
 
     #[test]
-    fn leveled_scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
+    fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
         let engine = Engine::in_memory(manual()).unwrap();
         let ks = engine.ks();
         ks.put(b"a", b"old").unwrap();
         ks.put(b"b", b"deleted").unwrap();
-        let job = engine.core.begin_flush().unwrap();
+        let pause = engine.core.cohorts.pause_worker();
+        assert_eq!(engine.core.freeze_if(|_| true), Some(true));
         ks.put(b"a", b"new").unwrap();
         ks.delete(b"b").unwrap();
         ks.put(b"c", b"live").unwrap();
@@ -2911,7 +2912,7 @@ mod tests {
         drop(empty);
         drop(reader);
         drop(snapshot);
-        job.build().publish();
+        drop(pause);
         engine.flush().unwrap();
         // No cursor or borrowed source survives in the pooled buffers.
         let mut reader = engine.reader();

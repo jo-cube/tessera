@@ -1926,12 +1926,35 @@ mod tests {
     }
 
     #[test]
-    fn leveled_writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
+    fn writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
         let (tx, rx) = mpsc::channel();
         let supervisor = std::thread::spawn(move || {
-            let core = fixture(3);
-            let limit = core.stats().used;
-            let engine = Arc::new(start(core, limit));
+            let engine = Arc::new(if waves::enabled() {
+                let e = Engine::in_memory(Options {
+                    memory_limit: Some(32 << 20),
+                    memtable_size: 64 << 10,
+                    compression: Compression::Uncompressed,
+                    ..Options::default()
+                })
+                .unwrap();
+                for value in 0..3 {
+                    e.ks().put(b"key", &[value; 4096]).unwrap();
+                    e.flush().unwrap();
+                }
+                e.wait_for_compaction().unwrap();
+                e
+            } else {
+                let core = fixture(3);
+                let limit = core.stats().used;
+                start(core, limit)
+            });
+            let pressure = engine.core.waves.as_ref().map(|_| {
+                let ledger = engine.core.chunks.ledger();
+                ledger.charge(
+                    crate::ledger::Account::Retained,
+                    ledger.writer_limits().0 - ledger.used(),
+                )
+            });
             let barrier = Barrier::new(5);
             let directory = std::env::temp_dir().join(format!(
                 "tessera-resources-concurrent-{}",
@@ -1983,6 +2006,11 @@ mod tests {
                 });
                 barrier.wait();
             });
+            drop(pressure);
+            if engine.core.waves.is_some() {
+                assert!(rejected.load(Ordering::Relaxed) > 0);
+                engine.wait_for_compaction().unwrap();
+            }
             assert_formula(engine.engine_stats());
             drop(engine);
             std::fs::remove_dir_all(directory).unwrap();
