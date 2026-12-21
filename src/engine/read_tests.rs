@@ -103,10 +103,27 @@ fn engine_drop_clears_directories_carried_by_a_snapshot_reader() {
     let snapshot = engine.snapshot();
     ks.put(b"key", &[5; 1024]).unwrap();
     engine.flush().unwrap();
-    let run = engine.core.read_shared().only().runs[0].run.retirement();
+    let run = engine.core.waves.as_ref().map_or_else(
+        || engine.core.read_shared().only().runs[0].run.retirement(),
+        |pool| pool.picture(ks.id()).unwrap().packed_runs()[0].retirement(),
+    );
     ks.get(b"key").unwrap();
     let reader = snapshot.reader();
-    assert!(reader.has_cached_dirs());
+    if engine.core.waves.is_some() {
+        assert!(
+            reader
+                .buffers
+                .dir_cache
+                .as_ref()
+                .unwrap()
+                .pins
+                .lock()
+                .unwrap()
+                .is_some()
+        );
+    } else {
+        assert!(reader.has_cached_dirs());
+    }
     drop(ks);
     drop(engine);
     assert!(run.upgrade().is_none());

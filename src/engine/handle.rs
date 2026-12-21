@@ -153,6 +153,7 @@ impl Drop for Shared {
             .unwrap_or_else(PoisonError::into_inner);
         for cache in caches.iter().filter_map(Weak::upgrade) {
             *cache.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            *cache.pins.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
 }
