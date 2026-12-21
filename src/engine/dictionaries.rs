@@ -63,6 +63,18 @@ impl Sample {
     }
 }
 
+/// A small first dictionary should not require rebuilding the entire
+/// keyspace for training. Spend up to its stored size, with enough for
+/// a minimum dictionary. At full size keep the normal training window.
+fn waiting_sample(target: usize, stored: usize, raw: usize) -> usize {
+    let budget = if target < MAX_DICTIONARY {
+        stored.max(MIN_DICTIONARY * SAMPLE_MULTIPLE)
+    } else {
+        MAX_SAMPLE
+    };
+    (target * SAMPLE_MULTIPLE).min(budget).min(raw)
+}
+
 enum TrainingSource {
     Packed(Vec<Run<Vec<u8>>>),
     Waiting(Arc<catalog::Picture>),
@@ -335,9 +347,7 @@ impl Core {
         };
         let target =
             (basis / crate::run::DICTIONARY_MULTIPLE).clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        let desired = (target * SAMPLE_MULTIPLE)
-            .min(MAX_SAMPLE)
-            .min(waiting_raw as usize);
+        let desired = waiting_sample(target, waiting_stored, waiting_raw as usize);
         let fixed = crate::run::SAMPLE_CHUNK.saturating_add(TRAINER_WORKSPACE);
         let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
         let allowance = sample.saturating_mul(2).saturating_add(fixed);

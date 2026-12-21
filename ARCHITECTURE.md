@@ -349,7 +349,10 @@ above them as an already completed gather.
 
 One worker at a time can train a dictionary in the background. It samples
 packed blocks when enough are available. Before that, it can try once with
-sampled waiting rows encoded into the packed block layout. Training reserves
+sampled waiting rows encoded into the packed block layout. For a target
+below the maximum dictionary size, that first sample is limited to the
+stored waiting bytes or the minimum training window, whichever is larger.
+Training reserves
 a tenth of the sample for comparison. Later attempts use the packed data and
 track changes in compression and dictionary benefit.
 

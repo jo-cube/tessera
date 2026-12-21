@@ -90,6 +90,14 @@ fn compact(engine: &Engine) {
 
 #[test]
 fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
+    let min = MIN_DICTIONARY * SAMPLE_MULTIPLE;
+    assert_eq!(waiting_sample(MIN_DICTIONARY, MIN_STORED, 1024), 1024);
+    assert_eq!(waiting_sample(MIN_DICTIONARY, MIN_STORED, min * 2), min);
+    assert_eq!(waiting_sample(128 << 10, 2 << 20, 8 << 20), 2 << 20);
+    assert_eq!(
+        waiting_sample(MAX_DICTIONARY, 4 << 20, 32 << 20),
+        MAX_SAMPLE
+    );
     let engine = Engine::in_memory(manual()).unwrap();
     let data = engine.keyspace("data").unwrap();
     let noise = engine.keyspace("noise").unwrap();
