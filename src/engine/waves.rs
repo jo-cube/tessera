@@ -1382,8 +1382,8 @@ impl Pool {
                     refresh.push(id);
                 }
             }
-            shared.flushed_bytes += report.run_bytes as u64;
-            shared.flushes += 1;
+            shared.flushed_bytes = shared.flushed_bytes.wrapping_add(report.run_bytes as u64);
+            shared.flushes = shared.flushes.wrapping_add(1);
             shared.flush_totals.add(report);
             // Invalidate before removing the frozen table. Readers that
             // miss it must already see the new picture generation.

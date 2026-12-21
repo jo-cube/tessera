@@ -159,22 +159,24 @@ pub struct KeyspaceDetail {
 }
 
 impl FlushReport {
+    // Lifetime counters can roll over. Differences still give the exact
+    // work between two samples as long as that work fits in a counter.
     pub(super) fn add(&mut self, report: Self) {
-        self.tables += report.tables;
-        self.records += report.records;
-        self.runs += report.runs;
-        self.run_bytes += report.run_bytes;
-        self.held_bytes += report.held_bytes;
+        self.tables = self.tables.wrapping_add(report.tables);
+        self.records = self.records.wrapping_add(report.records);
+        self.runs = self.runs.wrapping_add(report.runs);
+        self.run_bytes = self.run_bytes.wrapping_add(report.run_bytes);
+        self.held_bytes = self.held_bytes.wrapping_add(report.held_bytes);
         self.filter_build_bytes = self.filter_build_bytes.max(report.filter_build_bytes);
     }
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn since(self, before: Self) -> Self {
         Self {
-            tables: self.tables - before.tables,
-            records: self.records - before.records,
-            runs: self.runs - before.runs,
-            run_bytes: self.run_bytes - before.run_bytes,
-            held_bytes: self.held_bytes - before.held_bytes,
+            tables: self.tables.wrapping_sub(before.tables),
+            records: self.records.wrapping_sub(before.records),
+            runs: self.runs.wrapping_sub(before.runs),
+            run_bytes: self.run_bytes.wrapping_sub(before.run_bytes),
+            held_bytes: self.held_bytes.wrapping_sub(before.held_bytes),
             filter_build_bytes: if self.tables == before.tables {
                 0
             } else {
@@ -182,4 +184,45 @@ impl FlushReport {
             },
         }
     }
+}
+
+#[test]
+fn flush_reports_keep_exact_deltas_across_counter_rollover() {
+    let mut totals = FlushReport {
+        tables: usize::MAX,
+        records: usize::MAX,
+        runs: usize::MAX,
+        run_bytes: usize::MAX - 1,
+        held_bytes: usize::MAX - 2,
+        filter_build_bytes: 9,
+    };
+    let before = totals;
+    let flush = FlushReport {
+        tables: 1,
+        records: 12,
+        runs: 2,
+        run_bytes: 512,
+        held_bytes: 64,
+        filter_build_bytes: 16,
+    };
+    totals.add(flush);
+    assert_eq!(totals.since(before), flush);
+    assert_eq!(totals.since(totals), FlushReport::default());
+}
+
+#[test]
+fn publishing_a_flush_at_the_counter_limit_keeps_the_data_readable() {
+    let e = Engine::in_memory(Options::default()).unwrap();
+    let ks = e.ks();
+    ks.put(b"key", b"value").unwrap();
+    {
+        let mut shared = e.core.write_shared();
+        shared.flushed_bytes = u64::MAX;
+        shared.flushes = u64::MAX;
+    }
+    let report = e.flush().unwrap();
+    let stats = e.engine_stats();
+    assert_eq!(stats.flushes, 0);
+    assert_eq!(stats.flushed_bytes, report.run_bytes as u64 - 1);
+    assert_eq!(e.reader().get(&ks, b"key").unwrap(), Some(&b"value"[..]));
 }
