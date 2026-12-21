@@ -246,6 +246,20 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     let pool = &engine.core.reader_pool;
     let ledger = engine.core.chunks.ledger();
     let ceiling = ledger.writer_limits().0;
+    let budget = ceiling / 16;
+    pool.with_buffers(|buffers| buffers.value = vec![0; budget]);
+    assert_eq!(ledger.held(Account::Readers), budget);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut reader = engine.reader();
+            reader.buffers.value = vec![0; 4096];
+            drop(reader);
+            assert_eq!(pool.len(), 0, "other threads share the same budget");
+        });
+    });
+    pool.with_buffers(|buffers| buffers.lower = vec![0; 4096]);
+    assert_eq!(pool.len(), 0, "growth beyond the budget clears the slot");
+    assert_eq!(ledger.held(Account::Readers), 0);
     let _held = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
     pool.with_buffers(|buffers| buffers.value = vec![7; 8192]);
     assert!(ledger.used() >= ceiling);

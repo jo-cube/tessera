@@ -365,16 +365,20 @@ struct IdleBuffers {
 }
 
 impl IdleBuffers {
-    fn resize(&mut self, bytes: usize) {
+    fn reconcile(&mut self) {
+        let bytes = self.buffers.as_ref().map_or(0, Buffers::retained_bytes);
         if self.charge.bytes() != bytes {
             shared_writes::note(Scope::Global, 1);
-            self.charge.resize(bytes);
+            if !self.charge.retain_reader(bytes) {
+                self.buffers = None;
+                self.charge.resize(0);
+            }
         }
     }
 
     fn take(&mut self) -> Option<Buffers> {
         let buffers = self.buffers.take();
-        self.resize(0);
+        self.reconcile();
         buffers
     }
 }
@@ -387,8 +391,7 @@ impl Drop for IdleReturn<'_> {
         if let Some(buffers) = &mut self.0.buffers {
             buffers.trim();
         }
-        self.0
-            .resize(self.0.buffers.as_ref().map_or(0, Buffers::retained_bytes));
+        self.0.reconcile();
     }
 }
 
@@ -481,9 +484,8 @@ impl Pool {
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
         self.local(|slot| {
-            let bytes = buffers.retained_bytes();
             slot.buffers = Some(buffers);
-            slot.resize(bytes);
+            slot.reconcile();
         });
     }
 

@@ -609,6 +609,30 @@ fn memory_model(seed: u64, steps: usize, options: Options) -> Reached {
         }
     }
     model.check_contents(steps);
+    // A refused large request can leave ordinary writes below the
+    // ceiling. Exercise a delete there too, with the remaining headroom
+    // pinned, without depending on how much idle readers kept.
+    if model.reached.reserve_deletes == 0
+        && let Some((&name, key)) = model
+            .latest
+            .iter()
+            .find_map(|(name, rows)| rows.keys().next().map(|key| (name, key.clone())))
+    {
+        model.engine.flush().unwrap();
+        model.engine.wait_for_compaction().unwrap();
+        let headroom = model
+            .bound
+            .writer_ceiling
+            .saturating_sub(model.ledger().used());
+        let pinned = model.ledger().charge(Account::Retained, headroom);
+        let ks = model.handles[name].clone();
+        model.write(steps, 1, vec![(name, key.clone(), None)], |_| {
+            ks.delete_seq(&key)
+        });
+        drop(pinned);
+        model.check_bound(steps);
+        model.check_contents(steps);
+    }
     eprintln!(
         "memory model {seed}: {:?}; {:?}",
         model.reached,

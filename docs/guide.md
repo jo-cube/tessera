@@ -274,6 +274,10 @@ concurrent writes can cause temporary overshoot. Process memory also
 includes allocator overhead, free chunks, stacks, caller buffers and active
 readers. Measure peak resident memory separately.
 
+With a memory limit, idle reader slots together can keep up to one
+sixteenth of the writer ceiling. A returning buffer set that would
+exceed that budget is freed. Its next lookup may allocate again.
+
 At the ceiling the engine sheds caches, lets workers finish outstanding
 work, seals waiting files and tries to reclaim older versions. A populated
 keyspace can use a shared reserve for deletes. Before refusing a write,

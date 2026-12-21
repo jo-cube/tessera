@@ -228,10 +228,13 @@ impl Ledger {
     fn grow(&self, account: usize, bytes: usize) {
         self.add(account, bytes);
         #[cfg(test)]
-        {
-            self.peak.fetch_max(self.within_shares(), SeqCst);
-            self.peak_used.fetch_max(self.totals().used(), SeqCst);
-        }
+        self.observe_peak();
+    }
+
+    #[cfg(test)]
+    fn observe_peak(&self) {
+        self.peak.fetch_max(self.within_shares(), SeqCst);
+        self.peak_used.fetch_max(self.totals().used(), SeqCst);
     }
 
     /// The total charge less build charge above the background share.
@@ -292,6 +295,31 @@ impl Charge {
             self.ledger.add(next, self.bytes);
             self.ledger.sub(old, self.bytes);
         }
+    }
+
+    /// Reserve idle reader capacity across all threads in one step. A
+    /// failed increase leaves the old charge intact until the slot clears.
+    pub(crate) fn retain_reader(&mut self, bytes: usize) -> bool {
+        debug_assert_eq!(*self.account.get_mut(), Account::Readers as usize);
+        let ceiling = self.ledger.writer_ceiling.load(SeqCst);
+        if bytes <= self.bytes || ceiling == usize::MAX {
+            self.resize(bytes);
+            return true;
+        }
+        let extra = bytes - self.bytes;
+        let held = &self.ledger.held[Account::Readers as usize].0;
+        if held
+            .fetch_update(SeqCst, SeqCst, |n| {
+                n.checked_add(extra).filter(|&total| total <= ceiling / 16)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.bytes = bytes;
+        #[cfg(test)]
+        self.ledger.observe_peak();
+        true
     }
 
     pub(crate) fn resize(&mut self, bytes: usize) {
