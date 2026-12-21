@@ -4,7 +4,9 @@
 
 use std::fmt;
 use std::ops::{Bound, Range};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 
 use crate::block::{
     BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, PlaneBuffer,
@@ -28,9 +30,6 @@ use super::{
     read_u64,
 };
 use crate::chunk::ChunkPool;
-
-/// Called with each key of a block the copy path walks.
-pub(super) type KeyVisitor<'a> = &'a mut dyn FnMut(&[u8]);
 
 #[cfg(test)]
 #[path = "tests/memo.rs"]
@@ -496,6 +495,7 @@ impl<B: AsRef<[u8]>> Run<B> {
 
     /// Returns the smallest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is older.
+    #[cfg(test)]
     pub(crate) fn min_seq(&self) -> u64 {
         self.seq_override.unwrap_or(self.seqs.min)
     }
@@ -866,28 +866,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         Arc::as_ptr(&self.backing).addr()
     }
 
-    /// Compressed input touching the visible range, plus the physical index
-    /// and dictionaries, and the number of blocks touching it. This
-    /// estimates output reservations, not admission.
-    pub(crate) fn range_estimate(&self) -> (usize, usize) {
-        let view = self.view();
-        let whole = (self.stored_len(), view.block_count());
-        let Some((min, max)) = self.slice() else {
-            return whole;
-        };
-        let bounds = (|| {
-            let start = view.locate(min)?.unwrap_or(view.block_count());
-            let mut after = max.to_vec();
-            after.push(0);
-            let end = view.locate(&after)?.map_or(view.block_count(), |b| b + 1);
-            let bytes = (start..end).map(|b| view.block_bytes(b)).sum::<usize>();
-            Ok::<_, CorruptRun>((bytes, end.saturating_sub(start)))
-        })();
-        bounds.map_or(whole, |(bytes, blocks)| {
-            (bytes + self.stored_len() - self.frame_bytes(), blocks)
-        })
-    }
-
     /// Raw bytes of the physical run up to the end of `block`, placed by its
     /// share of the stored bytes.
     pub(crate) fn raw_through(&self, block: usize) -> u64 {
@@ -905,66 +883,8 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(self.view().last_key(block)?.to_vec())
     }
 
-    /// Stored block weights at index fence keys, clipped to this run's view.
-    pub(crate) fn block_weights(&self) -> impl Iterator<Item = (Vec<u8>, usize)> + '_ {
-        let view = self.view();
-        (0..view.block_count()).filter_map(move |block| {
-            let range = self.key_range()?;
-            let key = view.last_key(block).expect(VALIDATED);
-            let previous = view.last_key(block.saturating_sub(1)).expect(VALIDATED);
-            let before_end = block == 0 || previous.cmp(range.max).is_le();
-            let admitted = key.cmp(range.min).is_ge() && before_end;
-            let key = key.to_vec().min(range.max.to_vec());
-            admitted.then_some((key, view.block_bytes(block)))
-        })
-    }
-
-    /// Visits each visible block's index fence key (clipped to this run's
-    /// view) and compressed frame bytes without allocating per block.
-    pub(crate) fn visit_block_weights(&self, mut visit: impl FnMut(&[u8], usize)) {
-        let Some(range) = self.key_range() else {
-            return;
-        };
-        let view = self.view();
-        let mut key = IndexKey::new();
-        let mut scratch = Vec::new();
-        let mut prev_le_max = true;
-        for block in 0..view.block_count() {
-            view.append_index_key(block, &mut key).expect(VALIDATED);
-            let cur_le_max = key.cmp(range.max).is_le();
-            if prev_le_max && key.cmp(range.min).is_ge() {
-                let bytes = view.block_bytes(block);
-                if cur_le_max {
-                    scratch.clear();
-                    key.extend_into(&mut scratch);
-                    visit(&scratch, bytes);
-                } else {
-                    visit(range.max, bytes);
-                }
-            }
-            if !cur_le_max {
-                break;
-            }
-            prev_le_max = true;
-        }
-    }
-
-    /// The ledger that owns this run backing.
-    pub(crate) fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
-        self.backing
-            .charge
-            .as_ref()
-            .map(crate::ledger::Charge::ledger)
-    }
-
-    /// Moves the backing's charge when its last live alias is removed.
-    pub(crate) fn retire(&self) {
-        if let Some(charge) = &self.backing.charge {
-            charge.move_to(crate::ledger::Account::Retained);
-        }
-    }
-
     /// The lifetime of physical storage, shared by all its bounded views.
+    #[cfg(test)]
     pub(crate) fn retirement(&self) -> Weak<dyn Send + Sync>
     where
         B: Send + Sync + 'static,
@@ -1243,16 +1163,6 @@ impl ReadWorkspace {
     /// compressed block.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// An upper estimate of what a workspace retains once it has read runs
-    /// whose largest decoded block is `largest_block`: that block, a
-    /// decompression context, its retained frame buffer and a cursor's keys.
-    pub(crate) fn estimate(largest_block: usize) -> usize {
-        largest_block
-            + super::compact::CONTEXT_ALLOWANCE
-            + super::codec::BLOCK_SIZE_MAX
-            + 2 * MAX_KEY_LEN
     }
 
     /// Returns the bytes retained for decoded blocks.
@@ -1971,13 +1881,6 @@ impl<'a> RunCursor<'a> {
         Ok(())
     }
 
-    /// Returns the next record's user key without advancing, decoding at most
-    /// one block if no head is held.
-    pub(crate) fn peek_key(&mut self) -> Result<Option<&[u8]>, CorruptRun> {
-        self.fill_head()?;
-        Ok(self.head.map(|_| self.workspace.position.key()))
-    }
-
     /// Returns the run's first key if nothing has been decoded since the
     /// cursor stood before its first record, so that decoding can wait until
     /// the merge reaches that key.
@@ -1997,54 +1900,6 @@ impl<'a> RunCursor<'a> {
             return None;
         };
         Some((frame, payload))
-    }
-
-    /// Whether the head is the last record of the loaded block and another
-    /// block follows it.
-    pub(super) fn head_ends_block(&self) -> bool {
-        self.head.is_some()
-            && self.next_block < self.view.table.len()
-            && self
-                .loaded
-                .is_some_and(|block| self.workspace.position.offset() >= block.entries_len)
-    }
-
-    /// Consumes the head without decoding further, so that the next block
-    /// stays undecoded until [`fill_head`](Self::fill_head) or
-    /// [`skip_block`](Self::skip_block).
-    pub(super) fn consume_head(&mut self) {
-        self.head = None;
-    }
-
-    /// The block the cursor reads next, once the loaded one is consumed.
-    pub(super) fn next_block(&self) -> usize {
-        self.next_block
-    }
-
-    /// Passes over the next block without decoding it. The cursor must hold
-    /// no head and have consumed its loaded block.
-    pub(super) fn skip_block(&mut self) {
-        debug_assert!(self.head.is_none());
-        self.loaded = None;
-        self.workspace.position.reset();
-        self.next_block += 1;
-    }
-
-    pub(super) fn block_max(
-        &mut self,
-        out: &mut Vec<u8>,
-        keys: Option<KeyVisitor<'_>>,
-    ) -> Result<(), CorruptRun> {
-        // Loading the next frame overwrites the previous frame's scratch.
-        // A declined copy must resume by loading the next frame again.
-        self.loaded = None;
-        self.workspace.position.reset();
-        self.view
-            .exact_block_max(self.next_block, self.workspace, out, keys)
-    }
-
-    pub(super) fn view(&self) -> RunView<'a> {
-        self.view
     }
 
     /// Returns the held head, if any, once its value is
@@ -2259,46 +2114,6 @@ impl<'a> RunView<'a> {
         Ok(view)
     }
 
-    /// Decodes a block's keys and walks its final restart interval to recover
-    /// its exact maximum, or every record if `keys` is given, which sees each
-    /// key in order.
-    pub(super) fn exact_block_max(
-        self,
-        block: usize,
-        workspace: &mut ReadWorkspace,
-        out: &mut Vec<u8>,
-        mut keys: Option<KeyVisitor<'_>>,
-    ) -> Result<(), CorruptRun> {
-        let mut position = std::mem::take(&mut workspace.position);
-        let result = (|| {
-            let frame = self.frame(block)?;
-            let view = workspace.open(&frame, frame.layout.is_split())?;
-            let count = view.entries_len();
-            if count == 0 {
-                return Err(frame.error(RunCorruption::EmptyBlock));
-            }
-            let restart = if keys.is_some() {
-                0
-            } else {
-                (count - 1) / RESTART_INTERVAL
-            };
-            position
-                .seek_restart(view, restart)
-                .map_err(|e| frame.block_error(e))?;
-            while let Some(key) = position.next_key(view).map_err(|e| frame.block_error(e))? {
-                if let Some(keys) = keys.as_mut() {
-                    keys(key);
-                }
-                out.clear();
-                out.extend_from_slice(key);
-            }
-            Ok(())
-        })();
-        position.reset();
-        workspace.position = position;
-        result
-    }
-
     /// Returns the number of stored records, as declared by the footer.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub fn len(self) -> usize {
@@ -2310,14 +2125,6 @@ impl<'a> RunView<'a> {
         self.frames.len()
     }
 
-    pub(super) fn block_bytes(self, block: usize) -> usize {
-        let end = self
-            .table
-            .get(block + 1)
-            .map_or(self.frames.len(), |entry| frame_offset(*entry));
-        end.saturating_sub(frame_offset(self.table[block]))
-    }
-
     /// Returns the number of blocks.
     pub fn block_count(self) -> usize {
         self.table.len()
@@ -2325,6 +2132,7 @@ impl<'a> RunView<'a> {
 
     /// Returns the number of segments.
     #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(crate) fn segment_count(self) -> usize {
         0
     }
@@ -2341,11 +2149,6 @@ impl<'a> RunView<'a> {
     /// block is settled.
     pub(super) fn copies_forward(self) -> bool {
         self.settled.is_some() && self.slice.is_none() && self.seq_override.is_none_or(|s| s == 0)
-    }
-
-    /// The user key of the first record, or empty for an empty run.
-    pub(super) fn min_key(self) -> &'a [u8] {
-        self.min_key
     }
 
     /// Returns the decoded length of the largest block, which is the most a
@@ -3143,34 +2946,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     pub(crate) fn raw_len(&self) -> usize {
         let view = self.view();
         (0..view.block_count())
-            .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
-            .sum()
-    }
-    /// Raw bytes of the blocks a merge of this view decodes, from frame
-    /// headers: every block, or for a bounded view only the blocks from the
-    /// one holding its first key through the last holding its final key.
-    pub(crate) fn merged_raw_len(&self) -> usize {
-        let view = self.view();
-        let blocks = match self.slice() {
-            None => 0..view.block_count(),
-            Some((min, max)) => {
-                let first = view.locate(min).expect(VALIDATED);
-                let mut last = view.locate(max).expect(VALIDATED);
-                // Older versions of the final key may continue in later blocks.
-                while let Some(block) = last
-                    && block + 1 < view.block_count()
-                    && view.last_key(block).expect(VALIDATED).cmp(max).is_eq()
-                {
-                    last = Some(block + 1);
-                }
-                match (first, last) {
-                    (Some(first), Some(last)) => first..last + 1,
-                    (Some(first), None) => first..view.block_count(),
-                    _ => 0..0,
-                }
-            }
-        };
-        blocks
             .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
             .sum()
     }

@@ -71,6 +71,7 @@ pub(crate) enum Damage {
     },
     /// The file does not start with its magic number.
     BadMagic,
+    MissingCatalog,
     /// A manifest version or flags this build does not read.
     #[non_exhaustive]
     Unsupported {
@@ -145,6 +146,7 @@ impl fmt::Display for Damage {
                 write!(f, "length {found} bytes where {expected} are expected")
             }
             Self::BadMagic => f.write_str("the file does not start with its magic number"),
+            Self::MissingCatalog => f.write_str("unsupported checkpoint layout: missing catalog"),
             Self::Unsupported { version, .. } if *version != MANIFEST_VERSION => {
                 write!(f, "unsupported manifest version {version}")
             }
@@ -191,7 +193,6 @@ impl fmt::Display for Damage {
 #[derive(Debug)]
 #[non_exhaustive]
 pub(crate) enum OpenError {
-    Layout,
     MemoryLimit(usize),
     /// Another operation or process holds the directory's `LOCK`.
     Locked(PathBuf),
@@ -219,7 +220,6 @@ pub(crate) enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Layout => f.write_str("checkpoint and engine use different storage layouts"),
             Self::MemoryLimit(limit) => write!(
                 f,
                 "recovery needs more than the memory limit of {limit} bytes"

@@ -137,7 +137,6 @@ fn measure_two_level(
 
     // Add 4 scattered level-0 flushes while compaction is held (1 date per
     // item-location across 256 random items x 2 locations each).
-    let _hold = diagnostics::hold_compaction(&engine);
     let mut rng = Rng(0x5343_4154);
     for round in 1..=4u32 {
         let mut b = WriteBatch::new();
@@ -339,7 +338,6 @@ fn measure_five_level(rule_name: &str, rule: PrefixFilter) {
     emit_memory("five_level", rule_name, "settled", &engine);
 
     // Scattered L0 updates (4 rounds of 256 random keys).
-    let _hold = diagnostics::hold_compaction(&engine);
     let mut rng = Rng(0x354c_3030);
     for round in 1..=4u32 {
         let mut b = WriteBatch::new();

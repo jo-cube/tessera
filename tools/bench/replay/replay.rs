@@ -463,10 +463,6 @@ pub fn run() {
                 after.writer_wait_ns - before.writer_wait_ns,
             ),
             ("flush_wait_ns", after.flush_wait_ns - before.flush_wait_ns),
-            (
-                "level0_wait_ns",
-                after.level0_wait_ns - before.level0_wait_ns,
-            ),
             ("read_locks", after.read_locks - before.read_locks),
             ("write_locks", after.write_locks - before.write_locks),
             (
@@ -500,10 +496,6 @@ pub fn run() {
         metric(
             "drained_compaction_input_bytes",
             compacted - compacted_before,
-        );
-        metric(
-            "piece_retries",
-            settled.piece_retries - before.piece_retries,
         );
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);

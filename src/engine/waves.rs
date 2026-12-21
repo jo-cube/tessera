@@ -17,10 +17,6 @@ pub(super) use persist::Snapshot as Checkpoint;
 #[cfg(test)]
 mod tests;
 
-pub(super) fn enabled() -> bool {
-    std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
-
 /// Reserve for what a worker can add, without counting on the inputs
 /// going away. The ledger already charges files, cached pages and builder
 /// output as they appear. Reservations only gate dispatch.
@@ -33,16 +29,17 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(core: &Core, limit: usize) -> Self {
+    fn new(chunks: &ChunkPool, block_size: usize, limit: usize) -> Self {
         let piece = (limit / 48).min(64 << 20);
         // Each page slot also buys one more short rotation before a
         // gather. Give the cache room for repeated updates to meet while
         // still reserving it in full beside every concurrent output.
         let cache = (limit / 32).min(40 << 20);
-        let usable = limit - core.chunks.accounting().2;
+        let usable = limit - chunks.accounting().2;
         // The weighted cuts aim for less than twice the mean. Include
         // an open output chunk and scratch before starting any sibling.
-        let slot = 2 * piece + cache + crate::chunk::CHUNK_BYTES + scratch_bytes(core);
+        let slot =
+            2 * piece + cache + crate::chunk::CHUNK_BYTES + scratch_bytes(block_size, Some(limit));
         Self {
             usable,
             piece,
@@ -52,13 +49,11 @@ impl Budget {
     }
 }
 
-fn scratch_bytes(core: &Core) -> usize {
+fn scratch_bytes(block_size: usize, limit: Option<usize>) -> usize {
     // Block builder, frame and codec scratch. Oversized blocks and
     // the gather cache have their own charges. Include the key hashes
     // and the filter that briefly coexists with them before publication.
-    (512 << 10)
-        + 6 * crate::run::raw_block_cap(core.target_block_compressed)
-        + core.memory_limit.map_or(0, filter_workspace)
+    (512 << 10) + 6 * crate::run::raw_block_cap(block_size) + limit.map_or(0, filter_workspace)
 }
 
 fn filter_workspace(limit: usize) -> usize {
@@ -69,26 +64,32 @@ impl Core {
     /// Large requests on disjoint partitions must not all spend the same
     /// headroom. Take this turn before queuing or locking any partition.
     pub(super) fn large_write(&self, bytes: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
-        let pool = self.waves.as_ref()?;
+        let pool = &self.waves;
         let budget = pool.budget?;
         let threshold =
             (budget.usable / (64 * self.partitions.len())).max(crate::memtable::credit::STEP);
         (bytes > threshold).then(|| pool.large.lock().unwrap())
     }
+}
 
-    pub(super) fn enable_waves(&mut self) {
-        let mut limits = Limits::new(self.memtable_budget as u64, self.background_threads);
-        let budget = self.memory_limit.map(|limit| {
+impl Pool {
+    pub(super) fn new(
+        options: &Options,
+        chunks: &ChunkPool,
+        parts: usize,
+        step: &mut usize,
+    ) -> (Box<Self>, usize) {
+        let mut limits = Limits::new(options.memtable_size as u64, options.background_threads);
+        let budget = options.memory_limit.map(|limit| {
             let share = (limit / 12).min(320 << 20);
             let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
-            let free = self.chunks.limit_arena(limit, self.partitions.len());
-            self.chunks
+            let free = chunks.limit_arena(limit, parts);
+            chunks
                 .ledger()
                 .configure_limits(share, 0, Some(limit), deletes, free);
-            self.active_charge_step = self
-                .active_charge_step
-                .min((limit / (384 * self.partitions.len())).max(1));
-            let b = Budget::new(self, limit);
+            *step = (*step).min((limit / (384 * parts)).max(1));
+
+            let b = Budget::new(chunks, options.block_size, limit);
             limits.table = limits.table.min(limit as u64);
             limits.piece = b.piece as u64;
             // Keep one decoded page per contributing table affordable.
@@ -99,44 +100,44 @@ impl Core {
             limits.slices = limits.slices.max(limits.table.div_ceil(limits.piece));
             b
         });
-        self.background = None;
-        self.wide.park = true;
-        self.cohorts = cohorts::CohortQueue::new(limits.tables);
-        self.waves = Some(Box::new(Pool {
-            budget,
-            relief: Mutex::new(()),
-            large: Mutex::new(()),
-            work: Condvar::new(),
-            done: Condvar::new(),
-            failed: AtomicBool::new(false),
-            published: AtomicU64::new(0),
-            pictures: Mutex::default(),
-            tail_period: TAIL_PERIOD,
-            tail_armed: AtomicBool::new(false),
-            #[cfg(test)]
-            before: Mutex::new(None),
-            state: Mutex::new(State {
-                planner: Planner::new(limits),
-                tables: BTreeMap::new(),
-                spaces: BTreeMap::new(),
-                deadlines: std::collections::BTreeSet::new(),
-                tidies: std::collections::BTreeSet::new(),
-                train_check: std::collections::BTreeSet::new(),
-                training: false,
-                reserved: 0,
-                parked: false,
-                tail: None,
-                tail_busy: false,
-                timer: false,
-                stop: false,
-                failure: None,
-                repeated_panic: false,
-                status: worker::BackgroundStatus::default(),
-                #[cfg(any(test, feature = "diagnostics"))]
-                violations: 0,
+        let tables = limits.tables;
+        (
+            Box::new(Pool {
+                budget,
+                relief: Mutex::new(()),
+                large: Mutex::new(()),
+                work: Condvar::new(),
+                done: Condvar::new(),
+                failed: AtomicBool::new(false),
+                published: AtomicU64::new(0),
+                pictures: Mutex::default(),
+                tail_period: TAIL_PERIOD,
+                tail_armed: AtomicBool::new(false),
+                #[cfg(test)]
+                before: Mutex::new(None),
+                state: Mutex::new(State {
+                    planner: Planner::new(limits),
+                    tables: BTreeMap::new(),
+                    spaces: BTreeMap::new(),
+                    deadlines: std::collections::BTreeSet::new(),
+                    tidies: std::collections::BTreeSet::new(),
+                    train_check: std::collections::BTreeSet::new(),
+                    training: false,
+                    reserved: 0,
+                    parked: false,
+                    tail: None,
+                    tail_busy: false,
+                    timer: false,
+                    stop: false,
+                    failure: None,
+                    repeated_panic: false,
+                    status: worker::BackgroundStatus::default(),
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    violations: 0,
+                }),
             }),
-        }));
-        self.show_actives(&self.write_all_partitions());
+            tables,
+        )
     }
 }
 
@@ -437,6 +438,8 @@ impl Pool {
                 && s.failure.is_none()
                 && used() >= ceiling
             {
+                #[cfg(test)]
+                crate::ledger::Ledger::note_wait();
                 s = self.done.wait(s).unwrap();
             }
             let progress = used() < ceiling || !s.is_idle();
@@ -797,7 +800,8 @@ impl Pool {
                     // With no sibling, let the output occupy the open
                     // chunk and trim the cache before parking. Only a
                     // partially filled last chunk can add more slack.
-                    let fixed = b.piece.max(crate::chunk::CHUNK_BYTES) + scratch_bytes(core);
+                    let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
+                        + scratch_bytes(core.target_block_compressed, core.memory_limit);
                     if s.tables.is_empty() && left < fixed {
                         s.parked = true;
                         self.done.notify_all();
@@ -906,7 +910,7 @@ impl Pool {
             let workspace = |piece: Piece| {
                 let bytes = match piece.kind {
                     Kind::Merge => 128 << 10,
-                    _ => scratch_bytes(core),
+                    _ => scratch_bytes(core.target_block_compressed, core.memory_limit),
                 };
                 core.chunks.ledger().charge(Account::BuildWorkspace, bytes)
             };
@@ -1028,9 +1032,9 @@ impl Pool {
             })
         };
         let changed = if let Some((picture, context, live)) = target {
-            if let Some(job) = core.claim_training_for_waves(&picture, &context, &live) {
+            if let Some(job) = core.claim_training(&picture, &context, &live) {
                 drop(picture);
-                core.train_changed(job)?
+                core.train(job)?
             } else {
                 false
             }
@@ -1363,7 +1367,7 @@ impl Pool {
             self.published.store(table.through, Ordering::Release);
             for t in visible.tables() {
                 t.retire();
-                shared.retire(Retired::Memtable(t.retained_credit()));
+                shared.retire(t.retained_credit());
             }
             released.push((visible, release));
         }
@@ -1390,7 +1394,6 @@ impl Pool {
         drop(retired);
         drop(discarded);
         drop(released);
-        core.resources.changed();
         Ok(())
     }
 }
@@ -1452,5 +1455,5 @@ pub(super) fn start(
     }
     std::thread::Builder::new()
         .name("tessera-wave".into())
-        .spawn(move || core.waves.as_ref().unwrap().run(&core))
+        .spawn(move || core.waves.run(&core))
 }

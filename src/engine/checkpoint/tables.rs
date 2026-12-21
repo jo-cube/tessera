@@ -194,14 +194,12 @@ pub(super) struct RecoveredCohort {
 pub(super) fn recover_tables(
     dir: &Path,
     manifest: &Manifest,
-    directories: &[super::super::directory::RunDirectory],
     options: &Options,
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>, OpenError> {
     let (partitions, partition_key) = (options.partition_count(), options.partition_key);
     let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
     let mut cohorts = Vec::new();
-    let mut lookup = crate::run::LogicalWorkspace::default();
     // The highest sequence number loaded so far.
     // Wave files discard individual sequences. Every table record
     // must still be newer than the last published cohort.
@@ -211,7 +209,7 @@ pub(super) fn recover_tables(
         .map_or(0, |b| u64::from_le_bytes(*b));
     // A manifest lists each cohort's files together.
     for entries in manifest.tables.chunk_by(|a, b| a.cohort == b.cohort) {
-        if !manifest.catalog.is_empty() && options.memory_limit.is_some() {
+        if options.memory_limit.is_some() {
             // File buffers coexist with partition vectors, sorting scratch
             // and the new frozen tables. Check before reading any of them.
             let per_record = 3 * size_of::<Record<'_>>() + crate::memtable::ENTRY_OVERHEAD;
@@ -247,22 +245,10 @@ pub(super) fn recover_tables(
                 if keyspace >= manifest.next_keyspace {
                     return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
                 }
-                let Ok(space) =
-                    (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id)
+                let Ok(_) = (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id)
                 else {
                     continue;
                 };
-                if directories[space].max_seq() >= record.seq
-                    && crate::run::has_version_at(
-                        directories[space].lookup(),
-                        key,
-                        record.seq,
-                        &mut lookup,
-                    )
-                    .map_err(|error| damaged(Damage::Run(error)))?
-                {
-                    return Err(damaged(Damage::Order));
-                }
                 parts[partition_key.partition_of(key, partitions)].push(record);
                 let value_len = match record.value {
                     Value::Bytes(bytes) => bytes.len(),

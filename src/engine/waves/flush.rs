@@ -190,7 +190,7 @@ struct Range {
 
 impl Bounds {
     pub(super) fn choose(cohort: &Cohort, of: u32) -> Self {
-        let cuts = flush_job::split_keys(cohort, of as usize);
+        let cuts = split_keys(cohort, of as usize);
         let mut ranges = Vec::new();
         for &id in cohort.accepted.keys() {
             let prefix = KeyPrefix::new(id);
@@ -441,4 +441,30 @@ pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<F
             (held, (id, report, batch))
         })
         .unzip()
+}
+
+/// Up to `slices - 1` ascending stored keys that cut the cohort's input into
+/// about equal parts, from keys spread over each table and weighted by its
+/// input per key.
+fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
+    let mut samples = Vec::new();
+    for table in cohort.tables().filter(|_| slices > 1) {
+        let keys = table.split_keys(16 * slices);
+        let input = table.memory().payload + table.len() * crate::run::RECORD_INPUT_OVERHEAD;
+        let weight = input / (keys.len() + 1);
+        samples.extend(keys.into_iter().map(|key| (key, weight)));
+    }
+    samples.sort_unstable();
+    let total: usize = samples.iter().map(|(_, weight)| weight).sum();
+    let (mut seen, mut splits) = (0, Vec::<Vec<u8>>::new());
+    for (key, weight) in samples {
+        seen += weight;
+        if splits.len() + 1 < slices
+            && seen * slices >= total * (splits.len() + 1)
+            && splits.last().is_none_or(|last| last.as_slice() < key)
+        {
+            splits.push(key.to_vec());
+        }
+    }
+    splits
 }

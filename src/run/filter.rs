@@ -537,19 +537,6 @@ impl MultiPrefixHashes {
         }
     }
 
-    fn limit_to(&mut self, limit: usize) {
-        self.limit = self.limit.min(limit);
-        if self.limit == 0 {
-            self.over = allowed_levels_mask(self.max_levels);
-            self.levels.clear();
-            self.total = 0;
-            return;
-        }
-        while self.total > self.limit {
-            self.drop_largest();
-        }
-    }
-
     fn add_entry(&mut self, entry: PrefixEntry) {
         let idx = entry.level();
         if idx >= self.max_levels || self.limit == 0 || (self.over & (1u64 << idx)) != 0 {
@@ -664,14 +651,6 @@ impl PrefixHashes {
         }
     }
 
-    pub(crate) fn limit_to(&mut self, limit: usize) {
-        match &mut self.kind {
-            PrefixHashesKind::Single(hashes) => hashes.limit_to(limit),
-            PrefixHashesKind::Multi(multi) => multi.limit_to(limit),
-        }
-    }
-
-    /// The filter for a run of `records` records, or `None` if no record fits
     /// any kept level, too many distinct prefixes were seen, or (on a bottom
     /// run) fewer than [`BOTTOM_RECORDS_PER_PREFIX`] records share each prefix.
     pub(crate) fn finish(self, records: usize) -> Option<RunPrefixFilter> {
@@ -1246,7 +1225,10 @@ mod tests {
 
         // Tight hash limit drops the largest level while keeping denser levels.
         let mut bounded = PrefixHashes::new(multi, false).unwrap();
-        bounded.limit_to(50);
+        let PrefixHashesKind::Multi(hashes) = &mut bounded.kind else {
+            unreachable!()
+        };
+        hashes.limit = 50;
         for item in 0..5 {
             for loc in 0..20 {
                 bounded.add(format!("i{item:02}/l{loc:02}/d0").as_bytes());

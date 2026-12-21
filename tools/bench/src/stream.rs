@@ -455,7 +455,6 @@ pub fn report(
             (m1.grouped_writes - m0.grouped_writes) as f64 / groups,
         ),
         ("writer_wait_ms", ms(m1.writer_wait_ns - m0.writer_wait_ns)),
-        ("level0_wait_ms", ms(m1.level0_wait_ns - m0.level0_wait_ns)),
         ("flush_wait_ms", ms(m1.flush_wait_ns - m0.flush_wait_ns)),
         ("memory_wait_ms", ms(m1.memory_wait_ns - m0.memory_wait_ns)),
         (

@@ -7,11 +7,10 @@ use crate::test_support::Scratch;
 /// waiting files, even when the quiet timer has elapsed.
 fn waiting_store(dir: &Path) -> Engine {
     let options = manual();
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     e.checkpoint_to_with(dir, Some(b"empty")).unwrap();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
         if piece.kind == Kind::Gather {
             return Err(CompactionError::Stale);
@@ -137,8 +136,7 @@ fn reopening_with_too_little_room_for_a_table_or_stripe_leaves_the_commit_intact
         memtable_size: 8 << 20,
         ..manual()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.ks();
     for i in 0..96u32 {
@@ -171,8 +169,7 @@ fn a_small_file_cannot_exceed_the_recovery_budget_when_decoded() {
         memtable_size: 8 << 20,
         ..manual()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     e.ks().put(b"large", &vec![1; 3 << 20]).unwrap();
     e.flush().unwrap();

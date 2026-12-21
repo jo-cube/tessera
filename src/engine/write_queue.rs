@@ -755,7 +755,7 @@ impl Core {
     ) -> Result<u64, UpdateError> {
         // A waiting caller already owns its input. At a memory limit
         // hand it the turn without copying its batch into a ticket.
-        let can_group = can_group && !(self.memory_limit.is_some() && self.waves.is_some());
+        let can_group = can_group && self.memory_limit.is_none();
         let _turn = if can_group {
             None
         } else {
@@ -777,7 +777,7 @@ impl Core {
                             hook();
                         }
                     }
-                    match waiter.wait(self.waves.is_none()) {
+                    match waiter.wait(false) {
                         Reply::Done(result) => return result,
                         Reply::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
                         Reply::Lead => match self.apply_group(p, op, can_group, true) {
@@ -1203,7 +1203,6 @@ mod tests {
     /// One partition, so every key meets the one write queue these tests watch.
     fn manual() -> Options {
         Options {
-            background_compaction: None,
             partitions: Some(1),
             ..Options::default()
         }
@@ -1271,14 +1270,13 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 2048,
-            max_frozen_memtables: 1,
             ..manual()
         })
         .unwrap();
         let ks = engine.ks();
         // Two frozen cohorts fit in the catalog queue, one in this
         // leveled fixture. Force one more rotation than either can take.
-        let writers = if engine.core.waves.is_some() { 8 } else { 6 };
+        let writers = 8;
         let rounds = 4u8;
         let ops_per_batch = 4usize;
 
@@ -1819,11 +1817,11 @@ mod tests {
     fn a_panic_writing_a_queued_request_fails_it_and_the_rest_of_its_group() {
         // A limited catalog admits requests individually, outside the group.
         for at_capacity in [false, true] {
-            if at_capacity && waves::enabled() {
+            if at_capacity {
                 continue;
             }
             let engine = Engine::in_memory(Options {
-                memory_limit: (!waves::enabled()).then_some(64 << 20),
+                memory_limit: None,
                 ..manual()
             })
             .unwrap();
@@ -1935,8 +1933,6 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 16 << 10,
-            max_frozen_memtables: 2,
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();

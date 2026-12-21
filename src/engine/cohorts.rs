@@ -32,7 +32,6 @@ pub(super) struct Cohort {
     pub(super) id: u128,
     tables: Box<[Option<Arc<FrozenMemtable>>]>,
     pub(super) accepted: BTreeMap<u32, usize>,
-    pub(super) timing: bool,
 }
 
 impl Cohort {
@@ -207,7 +206,6 @@ impl CohortQueue {
             id,
             tables,
             accepted,
-            timing,
         });
         let claimed = claim_now && s.entries.is_empty();
         let claim = claimed.then(|| FlushClaim(self, Some(Arc::clone(&cohort))));
@@ -237,7 +235,6 @@ impl CohortQueue {
             id,
             tables,
             accepted,
-            timing: false,
         });
         s.entries.push_back((cohort, false));
         self.sync_visible(&mut s);
@@ -246,6 +243,7 @@ impl CohortQueue {
     }
 
     /// Blocks the flush worker until the oldest cohort is `Frozen` or stopped.
+    #[cfg(test)]
     pub(super) fn wait_for_frozen(&self) -> bool {
         self.wait_while(&self.work_cv, false, |s| {
             if s.stop {
@@ -302,22 +300,6 @@ impl CohortQueue {
                 (s.published_epoch < target && s.failure.is_some()).then_some(false)
             }
         })
-    }
-
-    /// The oldest queued cohort or, if none, the newest published cohort
-    /// whose tables have not all dropped.
-    pub(super) fn pending(&self) -> Option<u64> {
-        let s = self.lock();
-        s.entries
-            .front()
-            .map(|(c, _)| c.epoch)
-            .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch))
-    }
-
-    /// Whether the flush worker failed while a cohort `<= target` is still unpublished.
-    pub(super) fn has_unpublished_failure(&self, target: u64) -> bool {
-        let s = self.lock();
-        s.published_epoch < target && s.failure.is_some()
     }
 
     pub(super) fn stop(&self) {

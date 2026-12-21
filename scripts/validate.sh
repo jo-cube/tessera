@@ -190,12 +190,9 @@ check() {
   bounded clippy 300 just clippy
   bounded build-tests 300 cargo test --locked --no-run
   bounded test 300 just test
-  bounded test-waves 300 env TESSERA_KEYS_FIRST=1 just test
   bounded doc 120 just doc
   bounded examples 300 just examples
-  bounded examples-waves 300 env TESSERA_KEYS_FIRST=1 just examples
   bounded long 300 just long
-  bounded long-waves 300 env TESSERA_KEYS_FIRST=1 just long
   bounded package 300 just package
   bounded scripts-test 60 just scripts-test
   bounded release 300 just build

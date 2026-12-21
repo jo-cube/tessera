@@ -100,8 +100,7 @@ mod builder;
 mod cache;
 mod codec;
 mod compact;
-#[cfg(feature = "diagnostics")]
-pub(crate) mod copy_audit;
+
 mod dictionary;
 mod filter;
 mod frame;
@@ -109,7 +108,7 @@ mod group;
 mod index;
 mod logical;
 mod merge;
-mod output_budget;
+
 mod reader;
 mod settled;
 mod storage;
@@ -127,54 +126,42 @@ use std::fmt;
 use crate::block::Corruption;
 
 pub use builder::RunBuilder;
-pub(crate) use builder::reservation_bound;
 pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
-#[cfg(test)]
-pub use compact::CompactStats;
-#[cfg(feature = "diagnostics")]
-pub(crate) use compact::CopyStats;
+
 #[cfg(test)]
 pub use compact::workspace_estimate;
-pub(crate) use compact::{
-    BuildPlan, CompactBuildError, PiecePlan, SeqFloor, assemble_pieces, compact_limited_in,
-    compact_piece, compact_with_in, plan_pieces,
-};
-pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
-#[cfg(test)]
-pub(crate) use compact::{compact_erasing, compact_with};
+pub(crate) use compact::workspace_estimate_for;
 pub(crate) use filter::hash as key_hash;
 #[cfg(feature = "diagnostics")]
 pub(crate) use filter::take_prefix_hashes_built;
 pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
+pub(crate) use logical::ReadError;
 #[cfg(test)]
 pub(crate) use logical::latest_in;
-pub(crate) use logical::{ConflictingCopies, ReadError};
-pub use logical::{LiveRecord, LiveValue, LogicalCursor, LogicalWorkspace};
-pub(crate) use logical::{LookupQueue, LookupSource, has_version_at, latest_from};
+pub use logical::{LiveRecord, LiveValue, LogicalWorkspace};
 pub(crate) use merge::Groups;
 pub use merge::{MergeCursor, MergeWorkspace};
-pub(crate) use output_budget::{OutputBudget, OutputCounters};
+
 #[cfg(feature = "diagnostics")]
 pub use reader::{
     BlockDecode, LookupBlock, SegmentSample, with_block_observer, with_lookup_observer,
 };
 pub use reader::{Run, RunView};
 
-// Used beyond this module only by its tests.
-#[cfg(test)]
-pub use compact::{CONTEXT_ALLOWANCE, compact};
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
 pub(crate) use dictionary::{
-    CapturedDictionary, DictionaryBaseline, DictionaryContext, SEGMENT_RAW_LEN, SharedDictionary,
+    CapturedDictionary, DictionaryBaseline, DictionaryContext, SharedDictionary,
 };
 pub(crate) use dictionary::{
     MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,
 };
 pub(crate) use dictionary::{dictionary_size, incompressible_sample};
 #[cfg(test)]
-pub use logical::RunSet;
+pub(crate) use logical::ConflictingCopies;
+#[cfg(test)]
+pub use logical::{LogicalCursor, RunSet};
 #[cfg(test)]
 pub use reader::RunCursor;
 pub(crate) use reader::{LookupWorkspace, PersistedFilters, ReadWorkspace};

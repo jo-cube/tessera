@@ -55,7 +55,8 @@ use crate::chunk::ChunkPool;
 
 #[cfg(test)]
 use crate::run::TARGET_BLOCK_COMPRESSED;
-use crate::run::{Encoding, RECORD_INPUT_OVERHEAD, Run, RunBuilder};
+#[cfg(test)]
+use crate::run::{Encoding, Run, RunBuilder};
 mod arena;
 mod slots;
 mod tree;
@@ -79,9 +80,11 @@ pub const ENTRY_OVERHEAD: usize = 80;
 /// Input per output run suggested for [`FrozenMemtable::flush_with`].
 pub const TARGET_RUN_LEN: usize = 64 << 20;
 
+#[cfg(test)]
 pub use crate::run::MAX_TARGET_RUN_LEN;
 
-const FLUSHABLE: &str = "records are ordered, within the limits, and fit in one run";
+#[cfg(test)]
+const FLUSHABLE: &str = "frozen records are ordered and fit";
 
 /// A key as a table stores it: a prefix, such as a keyspace's, followed
 /// by the caller's key. Comparisons treat it as the two concatenated,
@@ -466,13 +469,6 @@ impl Memtable {
         }
     }
 
-    /// Calls `read` with the latest update of `key`, which may be a
-    /// tombstone, if the table holds one.
-    #[inline]
-    pub(crate) fn read<R>(&self, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
-        get(&self.0.tree.0, u64::MAX, key, read)
-    }
-
     /// Ends the table's mutable life, without copying.
     pub fn freeze(self) -> FrozenMemtable {
         let tree = &self.0.tree.0;
@@ -646,6 +642,7 @@ impl FrozenMemtable {
     }
 
     /// The latest update of a prefixed key.
+    #[cfg(test)]
     pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
         let tree = &self.table.tree.0;
         let record = self.borrow(tree.find(key, &tree.arena().reading())?);
@@ -660,6 +657,7 @@ impl FrozenMemtable {
     }
 
     /// Returns each key's latest update, in ascending key order.
+    #[cfg(test)]
     pub fn iter(&self) -> Records<'_> {
         self.iter_from_in(Key::plain(&[]))
     }
@@ -751,232 +749,6 @@ impl FrozenMemtable {
             target_block_compressed,
         }
     }
-}
-
-/// Where a flush ends runs early, beside the target length: before the
-/// first record at or above each of `at`, as long as the run would hold at
-/// least `min_piece` bytes of input and the rest of the flush would too,
-/// and one target length of input is cut into at most `max_pieces` runs.
-/// Cuts change only how records are grouped into runs, never which records
-/// are written, so any keys are correct, current or stale.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlushCuts {
-    /// Ascending keys.
-    pub(crate) at: Vec<Vec<u8>>,
-    pub(crate) min_piece: usize,
-    pub(crate) max_pieces: usize,
-}
-
-/// One key space of a flush: the keys that start with `prefix`, built into
-/// runs of their own, without the prefix, and split at `cuts`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FlushSpace<'a> {
-    pub(crate) dictionaries: Option<&'a crate::run::CapturedDictionary>,
-    pub(crate) prefix: &'a [u8],
-    pub(crate) cuts: &'a FlushCuts,
-    /// The rule runs build their prefix filters by.
-    pub(crate) prefix_filter: crate::PrefixFilter,
-}
-
-/// What a flush built for one [`FlushSpace`].
-#[derive(Debug, Default)]
-pub(crate) struct SpaceRuns {
-    /// In key order.
-    pub(crate) runs: Vec<Run<Vec<u8>>>,
-    /// The input of the space's records in every table, counting a key once
-    /// per table that holds it, as run lengths count input.
-    pub(crate) logical: usize,
-}
-
-/// The space `key` belongs to and the key without its prefix. `spaces` are
-/// sorted by prefix, and no prefix starts another, so the only candidate is
-/// the last prefix at or below `key`. `current` remembers the last space
-/// found, which ascending keys mostly stay in.
-fn locate<'k>(
-    spaces: &[FlushSpace<'_>],
-    current: &mut Option<usize>,
-    key: &'k [u8],
-) -> Option<(usize, &'k [u8])> {
-    if let Some(at) = *current
-        && let Some(rest) = key.strip_prefix(spaces[at].prefix)
-    {
-        return Some((at, rest));
-    }
-    let at = spaces
-        .partition_point(|space| space.prefix <= key)
-        .checked_sub(1)?;
-    let rest = key.strip_prefix(spaces[at].prefix)?;
-    *current = Some(at);
-    Some((at, rest))
-}
-
-/// Min-heap entry for k-way flush merging: smallest key first, newest table wins ties.
-pub(crate) struct HeapEntry<'a>(pub(crate) Record<'a>, pub(crate) usize);
-
-impl PartialEq for HeapEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.1 == other.1 && self.0.key == other.0.key
-    }
-}
-impl Eq for HeapEntry<'_> {}
-impl Ord for HeapEntry<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .0
-            .key
-            .cmp(self.0.key)
-            .then_with(|| self.1.cmp(&other.1))
-    }
-}
-impl PartialOrd for HeapEntry<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-pub(crate) fn pop_and_advance<'a>(
-    heap: &mut std::collections::BinaryHeap<HeapEntry<'a>>,
-    iters: &mut [Records<'a>],
-) -> Option<Record<'a>> {
-    let mut top = heap.peek_mut()?;
-    let HeapEntry(record, table) = *top;
-    match iters[table].next() {
-        Some(next) => *top = HeapEntry(next, table),
-        None => drop(std::collections::binary_heap::PeekMut::pop(top)),
-    }
-    Some(record)
-}
-
-/// Builds runs from several frozen tables as if they were one, a separate
-/// set for each of `spaces`, splitting them as [`FrozenMemtable::flush_with`]
-/// does and at each space's cuts, from stored key `start` up to `end` (a
-/// narrower range than all keys needs spaces without cuts). `tables` is
-/// ordered oldest first, and where tables share a key the newest update is
-/// the one written. Records
-/// in no space are left out. The result is in the order of `spaces`, which
-/// are sorted by prefix, with prefixes of which none starts another.
-pub(crate) fn flush_merged(
-    tables: &[&FrozenMemtable],
-    target_run_len: usize,
-    encoding: Encoding,
-    target_block_compressed: usize,
-    spaces: &[FlushSpace<'_>],
-    (start, end): (&[u8], Option<&[u8]>),
-    pool: &ChunkPool,
-) -> Vec<SpaceRuns> {
-    let target = target_run_len.min(MAX_TARGET_RUN_LEN);
-    let mut out: Vec<SpaceRuns> = spaces.iter().map(|_| SpaceRuns::default()).collect();
-    // Input still to come in each space, for the rule that a cut leaves a
-    // piece after it: exact for one table, an overestimate where tables
-    // share keys.
-    let rests: Vec<usize> = if spaces.iter().all(|space| space.cuts.at.is_empty()) {
-        vec![0; spaces.len()]
-    } else if let [space] = spaces {
-        vec![
-            tables
-                .iter()
-                .map(|table| {
-                    (table.memory().payload + table.len() * RECORD_INPUT_OVERHEAD)
-                        .saturating_sub(table.len() * space.prefix.len())
-                })
-                .sum(),
-        ]
-    } else {
-        let mut rests = vec![0; spaces.len()];
-        for table in tables {
-            let mut current = None;
-            for record in table.iter() {
-                if let Some((at, key)) = locate(spaces, &mut current, record.key)
-                    && !spaces[at].cuts.at.is_empty()
-                {
-                    rests[at] += crate::run::input_len(key, record.value);
-                }
-            }
-        }
-        rests
-    };
-    let mut iters: Vec<_> = tables
-        .iter()
-        .map(|table| table.iter_from_in(Key::plain(start)))
-        .collect();
-    let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
-    for (table, iter) in iters.iter_mut().enumerate() {
-        if let Some(record) = iter.next() {
-            heap.push(HeapEntry(record, table));
-        }
-    }
-    let mut current = None;
-    // The space being built, its next cut, the input in the run being
-    // built, in the piece being built and still to come, and the runs
-    // begun in this target length.
-    let mut space = None::<usize>;
-    let (mut next_cut, mut input, mut piece, mut rest, mut pieces) = (0, 0, 0, 0, 1);
-    let mut builder = None::<RunBuilder<'_>>;
-    while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
-        let stored = record.key;
-        if end.is_some_and(|end| stored >= end) {
-            break;
-        }
-        let located = locate(spaces, &mut current, stored);
-        while heap.peek().is_some_and(|other| other.0.key == stored) {
-            let older = pop_and_advance(&mut heap, &mut iters).expect("peeked entry");
-            if let Some((at, key)) = located {
-                out[at].logical += crate::run::input_len(key, older.value);
-            }
-        }
-        let Some((at, key)) = located else {
-            continue;
-        };
-        let len = crate::run::input_len(key, record.value);
-        out[at].logical += len;
-        if space != Some(at) {
-            if let Some(done) = space {
-                out[done]
-                    .runs
-                    .extend(builder.take().map(RunBuilder::finish));
-            }
-            space = Some(at);
-            (next_cut, input, piece, rest, pieces) = (0, 0, 0, rests[at], 1);
-        }
-        let cuts = spaces[at].cuts;
-        let mut cut = false;
-        while cuts.at.get(next_cut).is_some_and(|at| at.as_slice() <= key) {
-            next_cut += 1;
-            cut = true;
-        }
-        if cut
-            && builder.is_some()
-            && piece >= cuts.min_piece
-            && rest >= cuts.min_piece
-            && pieces < cuts.max_pieces
-        {
-            out[at].runs.extend(builder.take().map(RunBuilder::finish));
-            piece = 0;
-            pieces += 1;
-        }
-        builder
-            .get_or_insert_with(|| {
-                let mut builder = RunBuilder::in_pool(encoding, target_block_compressed, pool);
-                builder.split_any_keys();
-                if let Some(context) = spaces[at].dictionaries {
-                    builder.set_captured(context);
-                }
-                builder.prefix_filter(spaces[at].prefix_filter, false);
-                builder
-            })
-            .add(key, record.seq, record.value)
-            .expect(FLUSHABLE);
-        (input, piece, rest) = (input + len, piece + len, rest.saturating_sub(len));
-        if input >= target {
-            // A full run starts the next target length with its own pieces.
-            out[at].runs.extend(builder.take().map(RunBuilder::finish));
-            (input, piece, pieces) = (0, 0, 1);
-        }
-    }
-    if let Some(done) = space {
-        out[done].runs.extend(builder.map(RunBuilder::finish));
-    }
-    out
 }
 
 /// Iterates a frozen table's latest updates in ascending key order. Holds a

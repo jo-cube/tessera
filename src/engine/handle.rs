@@ -74,8 +74,6 @@ impl Drop for DirectoryLock {
 #[derive(Default)]
 struct Workers {
     pool: Vec<JoinHandle<()>>,
-    compaction: Option<JoinHandle<()>>,
-    flush: Option<JoinHandle<()>>,
 }
 
 impl Shared {
@@ -105,40 +103,17 @@ impl Shared {
         }
     }
 
-    /// Joins both workers, then the builder pool, reporting a worker's panic.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pool) = &self.core.waves {
-            pool.stop();
-            for handle in workers.pool.drain(..) {
-                let _ = handle.join();
-            }
+        self.core.waves.stop();
+        for handle in workers.pool.drain(..) {
+            let _ = handle.join();
         }
         self.core.cohorts.stop();
-        if let Some(signal) = &self.core.background {
-            signal.stop();
-            // Relief may be waiting on the ledger for a flush.
-            self.core.resources.changed();
-        }
-        if let Some(handle) = workers.flush.take() {
-            let _ = handle.join();
-        }
-        let flush_error = self.core.cohorts.failure();
-        if let Some(handle) = workers.compaction.take() {
-            // The thread catches its own panics, so joining cannot fail.
-            let _ = handle.join();
-        }
-        self.core.builders.stop();
-        if let Some(message) = self
-            .core
-            .background
-            .as_ref()
-            .and_then(|signal| signal.status().panic)
-            .or_else(|| self.core.waves.as_ref()?.panic_message())
-        {
+        if let Some(message) = self.core.waves.panic_message() {
             return Err(BackgroundError::Panicked(message));
         }
-        flush_error.map_or(Ok(()), Err)
+        self.core.cohorts.failure().map_or(Ok(()), Err)
     }
 }
 
@@ -153,7 +128,6 @@ impl Drop for Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            *cache.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
             *cache.pins.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
@@ -213,19 +187,8 @@ impl Engine {
             }
         };
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
-            Some((core, metadata)) => {
-                if core.waves.is_some() != waves::enabled() {
-                    return Err(OpenError::Layout.into());
-                }
-                (core, metadata)
-            }
-            None => {
-                let mut core = Core::new(&options);
-                if waves::enabled() {
-                    core.enable_waves();
-                }
-                (core, None)
-            }
+            Some(recovered) => recovered,
+            None => (Core::new(&options), None),
         };
         Self::start(core, &options, Some((dir.to_owned(), lock)), metadata)
     }
@@ -238,11 +201,7 @@ impl Engine {
     /// worker thread cannot start.
     pub fn in_memory(options: Options) -> Result<Engine> {
         options.validate()?;
-        let enabled = waves::enabled();
-        let mut core = Core::new(&options);
-        if enabled {
-            core.enable_waves();
-        }
+        let core = Core::new(&options);
         Self::start(core, &options, None, None)
     }
 
@@ -253,13 +212,7 @@ impl Engine {
         dir: Option<(PathBuf, DirectoryLock)>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
-        #[cfg(test)]
-        let enabled = options.background_compaction.is_some();
-        #[cfg(not(test))]
-        let enabled = {
-            let _ = options;
-            true
-        };
+        let _ = options;
         let core = Arc::new(core);
         let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
@@ -277,21 +230,10 @@ impl Engine {
         });
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
-        if core.waves.is_some() {
-            for index in 0..core.background_threads {
-                workers
-                    .pool
-                    .push(waves::start(core.clone(), index).map_err(OpenError::Worker)?);
-            }
-        } else {
-            core.builders
-                .start(core.background_threads)
-                .map_err(OpenError::Worker)?;
-            if enabled {
-                workers.compaction =
-                    Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
-            }
-            workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+        for index in 0..core.background_threads {
+            workers
+                .pool
+                .push(waves::start(core.clone(), index).map_err(OpenError::Worker)?);
         }
         drop(workers);
         Ok(Engine { core, shared })
@@ -342,12 +284,8 @@ impl Engine {
             );
             return Ok(self.handle(id, space));
         }
-        let id = state.create_keyspace(
-            name,
-            self.core.level_ratio,
-            options.prefix_filter,
-            &self.core.gates.dir_version,
-        )?;
+        let id =
+            state.create_keyspace(name, options.prefix_filter, &self.core.gates.dir_version)?;
         Ok(self.handle(id, &state.keyspaces[&id]))
     }
 
@@ -368,12 +306,7 @@ impl Engine {
         if let Some(&id) = state.names.get(name) {
             return Ok(Some(self.handle(id, &state.keyspaces[&id])));
         }
-        let id = state.create_keyspace(
-            name,
-            self.core.level_ratio,
-            PrefixFilter::None,
-            &self.core.gates.dir_version,
-        )?;
+        let id = state.create_keyspace(name, PrefixFilter::None, &self.core.gates.dir_version)?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
@@ -655,12 +588,7 @@ impl Engine {
             memory_limit: self.core.memory_limit,
             stored_bytes,
             logical_bytes,
-            snapshot_bytes: usage.snapshots
-                + self
-                    .core
-                    .waves
-                    .as_ref()
-                    .map_or(0, |pool| pool.retained().bytes),
+            snapshot_bytes: usage.snapshots + self.core.waves.retained().bytes,
             block_cache_hits: blocks.map_or(0, |b| b.hits),
             block_cache_misses: blocks.map_or(0, |b| b.misses),
             block_cache_bytes: blocks.map_or(0, |b| b.bytes),
@@ -711,12 +639,10 @@ impl Engine {
                 false
             }
         };
-        if self.core.waves.is_some() {
-            // Registration precedes checking closed under the reader's
-            // own gate. Registrations missed here therefore see closed.
-            for cache in self.core.live_readers() {
-                drop(cache.reading.lock().unwrap_or_else(PoisonError::into_inner));
-            }
+        // Registration precedes checking closed under the reader's
+        // own gate. Registrations missed here therefore see closed.
+        for cache in self.core.live_readers() {
+            drop(cache.reading.lock().unwrap_or_else(PoisonError::into_inner));
         }
         let stopped = self.shared.stop_workers();
         drop(
@@ -994,11 +920,7 @@ impl Engine {
     }
 
     pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core
-            .waves
-            .as_ref()
-            .map(|p| p.status())
-            .or_else(|| self.core.background.as_ref().map(|signal| signal.status()))
+        Some(self.core.waves.status())
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its
@@ -1283,7 +1205,6 @@ mod close_tests {
         let engine = Engine::open(
             &dir,
             Options {
-                background_compaction: None,
                 ..Options::default()
             },
         )
@@ -1345,7 +1266,6 @@ mod close_tests {
                 let reopened = Engine::open(
                     &reopen_dir,
                     Options {
-                        background_compaction: None,
                         ..Options::default()
                     },
                 )?;

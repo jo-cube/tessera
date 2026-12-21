@@ -154,6 +154,7 @@ impl BlockPosition {
             &block_bytes[self.value.clone()]
         }
     }
+    #[cfg(test)]
     pub(crate) fn seek_restart(
         &mut self,
         block: BlockView<'_>,
@@ -189,12 +190,6 @@ impl BlockPosition {
             self.state = next;
         }
         Ok(())
-    }
-    pub(crate) fn next_key<'p>(
-        &'p mut self,
-        block: BlockView<'p>,
-    ) -> Result<Option<&'p [u8]>, CorruptBlock> {
-        Ok(self.next_head(block)?.map(|_| self.key.as_slice()))
     }
     /// Moves past the next record and rebuilds its key, reading nothing of
     /// its value. [`fetch_value`](Self::fetch_value) must run before

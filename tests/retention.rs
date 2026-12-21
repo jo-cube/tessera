@@ -153,7 +153,6 @@ fn a_snapshot_outlives_its_flushed_table() {
     let arena = engine.engine_stats().active.arena_bytes;
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
-    let hold = diagnostics::hold_compaction(&engine);
     let before = engine.engine_stats();
     let freed = freed_by(|| drop(snapshot));
     let after = engine.engine_stats();
@@ -167,7 +166,6 @@ fn a_snapshot_outlives_its_flushed_table() {
         "charged {charged}, held {held}"
     );
     assert_eq!(after.snapshot_bytes, 0);
-    drop(hold);
 }
 
 fn engine_options() -> Options {
@@ -221,7 +219,6 @@ fn engine_checkpoints(seed: u64) -> usize {
             // The allocator counts every thread: settle background
             // compaction and hold it off, so the drop alone is measured.
             engine.wait_for_compaction().unwrap();
-            let hold = diagnostics::hold_compaction(&engine);
             // Fill the pooled reader buffers now, so that the check frees
             // none of them.
             for snapshot in &held {
@@ -232,7 +229,6 @@ fn engine_checkpoints(seed: u64) -> usize {
             let allowance = held.len() * (OWN + 8 * sources) + stats.retained_sources * HANDLE;
             let freed = freed_by(|| held.clear());
             let dropped = engine.engine_stats();
-            drop(hold);
             // Retained tables return their whole chunks to the pool, which
             // frees those its full reserve cannot keep. Retained bytes count
             // what a chunk holds, not its capacity, so the chunks the pool

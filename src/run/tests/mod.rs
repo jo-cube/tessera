@@ -1,10 +1,8 @@
 //! The run format and its readers: physical, merged, logical, seeking and
 //! ranged reads.
 
-mod compact;
 pub(super) mod dictionary;
 mod format;
-mod forward;
 mod logical;
 mod merge;
 mod model;

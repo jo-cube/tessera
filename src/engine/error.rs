@@ -199,6 +199,7 @@ impl From<ConfigError> for Error {
 impl From<UpdateError> for Error {
     fn from(error: UpdateError) -> Self {
         let kind = match &error {
+            #[cfg(test)]
             UpdateError::Compaction(CompactionError::OutputLimit { .. }) => ErrorKind::MemoryLimit,
             UpdateError::Compaction(_) => ErrorKind::Corruption,
             UpdateError::Rejected(_) => ErrorKind::InvalidInput,
@@ -222,6 +223,7 @@ impl From<CompactionError> for Error {
     fn from(error: CompactionError) -> Self {
         let kind = match error {
             CompactionError::Read(_) | CompactionError::Stale => ErrorKind::Corruption,
+            #[cfg(test)]
             CompactionError::OutputLimit { .. } => ErrorKind::MemoryLimit,
         };
         Self::new(kind, error.to_string())
@@ -241,7 +243,6 @@ impl From<OpenError> for Error {
     fn from(error: OpenError) -> Self {
         let message = error.to_string();
         match error {
-            OpenError::Layout => Self::new(ErrorKind::Config, message),
             OpenError::MemoryLimit(_) => Self::new(ErrorKind::MemoryLimit, message),
             OpenError::Locked(path) => Self::new(ErrorKind::Locked, message).at(path),
             OpenError::Io { path, error } => {

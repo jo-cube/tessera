@@ -10,13 +10,12 @@ use crate::test_support::wait_until;
 use std::sync::Barrier;
 use std::thread;
 
-use crate::engine::{CompactionPolicy, Engine, MergeWorkspace, Options, Snapshot};
+use crate::engine::{Engine, Options, Snapshot};
 
 /// The defaults without the background worker: these tests flush and
 /// compact by hand and count what each step leaves.
 fn manual() -> Options {
     Options {
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -49,33 +48,14 @@ fn value(snapshot: &Snapshot, key: &[u8]) -> Option<Vec<u8>> {
     snapshot.value(key)
 }
 
-fn merge_all() -> CompactionPolicy {
-    CompactionPolicy {
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    }
-}
-
 /// Compacts until no key is in more than one run, returning how many
 /// compactions that took.
 fn compact_all(engine: &Engine) -> usize {
-    if let Some(pool) = &engine.core.waves {
-        pool.tidy(&engine.core);
-        let stats = engine.engine_stats();
-        assert_eq!((stats.level0_runs, stats.levels), (0, 1));
-        return pool.status().compactions as usize;
-    }
-    let mut workspace = MergeWorkspace::new();
-    let mut done = 0;
-    while engine
-        .core
-        .compact(merge_all(), &mut workspace)
-        .unwrap()
-        .is_some()
-    {
-        done += 1;
-    }
-    done
+    let pool = &engine.core.waves;
+    pool.tidy(&engine.core);
+    let stats = engine.engine_stats();
+    assert_eq!((stats.level0_runs, stats.levels), (0, 1));
+    pool.status().compactions as usize
 }
 
 #[test]
@@ -182,11 +162,7 @@ fn a_long_scan_lets_writes_flushes_and_compactions_publish() {
     assert_eq!((stats.runs, stats.frozen_tables), (1, 0));
     // The wave planner can gather the two versions before the scan
     // starts. In either layout the scan pins a table and replaced files.
-    if engine.core.waves.is_some() {
-        assert!(stats.retained_sources >= 2 && stats.retained_run_bytes > 0);
-    } else {
-        assert!(stats.retained_sources >= 3);
-    }
+    assert!(stats.retained_sources >= 2 && stats.retained_run_bytes > 0);
 
     let mut rest = 0;
     while let Some((_, value)) = scan.next().unwrap() {
@@ -270,30 +246,17 @@ fn a_released_table_is_charged_whole_until_its_last_snapshot_goes() {
 
     engine.ks().put(b"seen", b"2").unwrap();
     let pause = engine.core.cohorts.pause_worker();
-    let job = if engine.core.waves.is_some() {
-        assert_eq!(engine.core.freeze_if(|_| true), Some(true));
-        None
-    } else {
-        Some(engine.core.begin_flush().unwrap())
-    };
+    assert_eq!(engine.core.freeze_if(|_| true), Some(true));
     let whole = engine.snapshot();
     let frozen = engine.engine_stats().frozen.unwrap().charged;
-    if let Some(job) = job {
-        job.build().publish();
-        drop(pause);
-    } else {
-        drop(pause);
-        engine.flush().unwrap();
-        engine.wait_for_compaction().unwrap();
-    }
+    drop(pause);
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
     let held = engine.engine_stats();
     assert_eq!(
         held.retained_bytes,
         full + frozen + held.retained_run_bytes + held.retained_held_bytes
     );
-    if engine.core.waves.is_none() {
-        assert_eq!(held.retained_bytes, full + frozen);
-    }
 
     assert_eq!(value(&small, b"seen").unwrap(), b"1");
     assert_eq!(value(&whole, b"seen").unwrap(), b"2");
@@ -380,11 +343,7 @@ fn replaced_values_are_charged_the_same_with_and_without_a_snapshot() {
 fn concurrent_snapshots_see_a_prefix_of_the_writes() {
     const WRITES: usize = 3_000;
     let key = |i: usize| format!("k{i:05}").into_bytes();
-    let engine = Engine::in_memory(Options {
-        background_compaction: Some(merge_all()),
-        ..manual()
-    })
-    .unwrap();
+    let engine = Engine::in_memory(Options { ..manual() }).unwrap();
     // Snapshots taken before the first write read the keyspace too.
     engine.ks();
     let start = Barrier::new(2);
@@ -428,10 +387,6 @@ fn snapshots_are_shared_across_threads_and_outlive_the_engine() {
     let key = |i: usize| format!("k{i:03}").into_bytes();
     let engine = Engine::in_memory(Options {
         target_run_len: 1 << 10,
-        background_compaction: Some(CompactionPolicy {
-            max_overlap: 1,
-            ..CompactionPolicy::default()
-        }),
         ..manual()
     })
     .unwrap();
@@ -482,28 +437,13 @@ fn a_point_read_keeps_no_replaced_run_alive_after_it_returns() {
         engine.flush().unwrap();
     }
     let ks = engine.ks();
-    let picture = engine
-        .core
-        .waves
-        .as_ref()
-        .map(|pool| std::sync::Arc::downgrade(&pool.picture(ks.id()).unwrap()));
-    let replaced: Vec<_> = engine
-        .core
-        .read_shared()
-        .only()
-        .runs
-        .iter()
-        .map(|run| run.run.retirement())
-        .collect();
+    let picture = std::sync::Arc::downgrade(&engine.core.waves.picture(ks.id()).unwrap());
     let mut reader = engine.reader();
     assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"1"[..]));
     assert_eq!(reader.get(&ks, b"c").unwrap(), None);
     assert!(compact_all(&engine) > 0);
     wait_until(|| engine.engine_stats().retained_sources == 0);
-    assert!(replaced.iter().all(|run| run.upgrade().is_none()));
-    if let Some(picture) = picture {
-        wait_until(|| picture.upgrade().is_none());
-    }
+    wait_until(|| picture.upgrade().is_none());
     let stats = engine.engine_stats();
     assert_eq!(
         (stats.runs, stats.retained_sources, stats.retained_bytes),

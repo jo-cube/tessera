@@ -261,7 +261,6 @@ impl Picture {
                             Arc::new(Published {
                                 id: *id,
                                 checkpoint_crc: crc.clone(),
-                                largest_block: run.largest_block(),
                                 run: run.clone(),
                             }),
                         ));

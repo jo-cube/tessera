@@ -22,9 +22,6 @@ pub struct Options {
     /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
     /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     pub memtable_size: usize,
-    /// The size ratio between adjacent levels, at least 2 (default 10).
-    /// Validated but unused with `TESSERA_KEYS_FIRST=1`.
-    pub level_ratio: usize,
     /// Builder threads, started with the engine, building flush slices,
     /// compaction pieces and dictionary training attempts in parallel, at
     /// least 1 (default half the CPUs, at least 1); see `docs/options.md`.
@@ -68,11 +65,7 @@ pub struct Options {
     #[cfg(test)]
     pub(crate) last_seq: u64,
     #[cfg(test)]
-    pub(crate) max_frozen_memtables: usize,
-    #[cfg(test)]
     pub(crate) bulk_ingest_min: Option<usize>,
-    #[cfg(test)]
-    pub(crate) background_compaction: Option<CompactionPolicy>,
     #[cfg(test)]
     pub(crate) partitions: Option<usize>,
 }
@@ -82,7 +75,6 @@ impl Default for Options {
         Self {
             memory_limit: None,
             memtable_size: 64 << 20,
-            level_ratio: 10,
             background_threads: std::thread::available_parallelism()
                 .map_or(1, |cpus| (cpus.get() / 2).max(1)),
             compression: Compression::default(),
@@ -95,11 +87,7 @@ impl Default for Options {
             #[cfg(test)]
             last_seq: 0,
             #[cfg(test)]
-            max_frozen_memtables: MAX_FROZEN_MEMTABLES,
-            #[cfg(test)]
             bulk_ingest_min: None,
-            #[cfg(test)]
-            background_compaction: Some(CompactionPolicy::default()),
             #[cfg(test)]
             partitions: None,
         }
@@ -189,13 +177,6 @@ impl Options {
             1,
             usize::MAX as u64,
             "at least one builder is required",
-        )?;
-        ConfigError::check(
-            "Options::level_ratio",
-            self.level_ratio as u64,
-            2,
-            usize::MAX as u64,
-            "level sizes must grow by at least two",
         )?;
         ConfigError::check(
             "Options::block_size",

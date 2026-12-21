@@ -11,16 +11,15 @@ fn live_shape(engine: &Engine) -> (Vec<(u32, Vec<u128>)>, usize, usize) {
         .core
         .read_shared()
         .keyspaces
-        .iter()
-        .map(|(&id, space)| {
-            let ids = if let Some(pool) = &engine.core.waves {
+        .keys()
+        .map(|&id| {
+            let ids = {
+                let pool = &engine.core.waves;
                 pool.picture(id)
                     .into_iter()
                     .flat_map(|p| p.packed_runs())
                     .map(|r| r.checkpoint(new_run_id).0)
                     .collect()
-            } else {
-                space.runs.iter().map(|run| run.id).collect()
             };
             (id, ids)
         })
@@ -41,7 +40,6 @@ fn table_files(dir: &Path) -> Vec<String> {
 fn partitions(count: usize) -> Options {
     Options {
         partitions: Some(count),
-        max_frozen_memtables: 2,
         ..manual()
     }
 }
@@ -68,11 +66,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     a.delete(&2u32.to_be_bytes()).unwrap();
     b.put(b"x", b"frozen").unwrap();
     doomed.put(b"d", b"frozen").unwrap();
-    if engine.core.waves.is_some() {
-        engine.core.rotate_all(None, 0, true);
-    } else {
-        drop(engine.core.begin_flush().unwrap());
-    }
+    engine.core.rotate_all(None, 0, true);
     a.put(&3u32.to_be_bytes(), b"active").unwrap();
     a.delete(&1u32.to_be_bytes()).unwrap();
     b.delete(b"x").unwrap();

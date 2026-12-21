@@ -91,134 +91,15 @@ pub(super) struct Training {
     raw: u64,
     held: u64,
     waited: u64,
-    _charge: resources::BuildCharge,
+    _charge: crate::ledger::Charge,
 }
 
 impl Core {
-    /// Claims the next eligible keyspace's attempt for [`Self::train`]. The
-    /// state lock protects only selection; sampling, training and the adoption
-    /// comparisons all run outside it.
-    ///
-    /// An attempt's sample is sized so that it fits the pieces' share of the
-    /// build workspace bound, which sits above the writer ceiling; the
-    /// smallest sample is taken even when it does not fit. Like any build, it
-    /// starts only while it fits under the memory limit beside everything
-    /// charged, or while nothing else builds.
-    pub(super) fn claim_training(&self) -> Option<Training> {
-        if self.encoding.codec != crate::run::Codec::Zstd {
-            return None;
-        }
-        let min_sample = MIN_DICTIONARY * SAMPLE_MULTIPLE;
-        let cap = self.resources.piece_bound();
-        let shared = self.read_shared();
-        for space in shared.keyspaces.values() {
-            if space.run_bytes < MIN_STORED {
-                continue;
-            }
-            let target = (space.run_bytes / crate::run::DICTIONARY_MULTIPLE)
-                .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-            let desired = (target * SAMPLE_MULTIPLE).min(MAX_SAMPLE);
-            // The sample and its training copy, the trainer's own peak, and
-            // one decoded block.
-            let largest = physical_runs(&space.runs)
-                .map(|r| r.largest_block)
-                .max()
-                .unwrap_or(0);
-            let fixed = largest.saturating_add(TRAINER_WORKSPACE);
-            let sample = desired.min((cap.saturating_sub(fixed) / 2).max(min_sample));
-            let allowance = sample.saturating_mul(2).saturating_add(fixed);
-            let context = &space.dictionaries;
-            let observed = context.observation();
-            let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-            #[cfg(test)]
-            let window_min = self.dictionary_window_min.load(Ordering::Relaxed);
-            #[cfg(not(test))]
-            let window_min = WINDOW_MIN;
-            let window = window_min.max(WINDOW_MULTIPLE * target as u64);
-            let (encoded, due) = match state.last_attempt {
-                Some(last) => {
-                    let encoded = observed.raw.saturating_sub(last);
-                    if encoded < window {
-                        continue;
-                    }
-                    (encoded, encoded >= state.interval)
-                }
-                None => (observed.raw, true),
-            };
-            let raw = observed.raw.saturating_sub(state.previous.raw);
-            let stored = observed.stored.saturating_sub(state.previous.stored);
-            let probe = observed.probe.saturating_sub(state.previous.probe);
-            let current = observed
-                .probe_current
-                .saturating_sub(state.previous.probe_current);
-            let ratio = stored as f64 / raw.max(1) as f64;
-            let gain = 1.0 - current as f64 / probe.max(1) as f64;
-            let drift = raw >= window
-                && probe != 0
-                && state.baseline.is_some_and(|base| {
-                    ratio > base.ratio * (1.0 + DRIFT_LOSS) && gain < base.gain * (1.0 - GAIN_LOSS)
-                });
-            let changed = state.active.is_none()
-                && raw >= window
-                && state.baseline.is_some_and(|base| {
-                    ratio > base.ratio * (1.0 + DRIFT_LOSS)
-                        || ratio < base.ratio * (1.0 - DRIFT_LOSS)
-                });
-            if !due && !drift && !changed {
-                if raw >= window {
-                    state
-                        .baseline
-                        .get_or_insert(DictionaryBaseline { ratio, gain });
-                    state.previous = observed;
-                }
-                continue;
-            }
-            let charge = self
-                .resources
-                .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
-            if raw >= window {
-                state
-                    .baseline
-                    .get_or_insert(DictionaryBaseline { ratio, gain });
-            }
-            // Keep the baseline at claim time so encodes completed during
-            // training count toward the next observation and retry window.
-            state.last_attempt = Some(observed.raw);
-            state.previous = observed;
-            let mut runs: Vec<_> = physical_runs(&space.runs).cloned().collect();
-            let held = runs.iter().map(|r| r.run.raw_block_bytes()).sum();
-            if drift || changed {
-                // New traffic triggered this attempt. Old schemas remain in
-                // their immutable runs; they must not swamp its sample.
-                let mut first = runs.len();
-                let mut recent = 0;
-                while first != 0 && recent < window {
-                    first -= 1;
-                    recent = recent.saturating_add(runs[first].run.raw_block_bytes());
-                }
-                runs.drain(..first);
-            }
-            let raw = runs.iter().map(|r| r.run.raw_block_bytes()).sum();
-            return Some(Training {
-                context: context.clone(),
-                live: space.live.clone(),
-                source: TrainingSource::Packed(runs.into_iter().map(|r| r.run.clone()).collect()),
-                target,
-                sample,
-                raw,
-                held,
-                waited: encoded,
-                _charge: charge,
-            });
-        }
-        None
-    }
-
     /// Claims a dictionary training attempt for one keyspace in the wave pool.
     /// Uses packed blocks once enough packed bytes exist (including drift and
     /// interval retraining); before any packed stripe reaches the floor, tries
     /// once by encoding sampled waiting rows into settled block layout.
-    pub(super) fn claim_training_for_waves(
+    pub(super) fn claim_training(
         &self,
         picture: &Arc<catalog::Picture>,
         context: &Arc<DictionaryContext>,
@@ -229,7 +110,7 @@ impl Core {
         }
         let min_sample = MIN_DICTIONARY * SAMPLE_MULTIPLE;
         let cap = self.memory_limit.map_or_else(
-            || self.resources.piece_bound(),
+            || self.chunks.ledger().training_cap(),
             |limit| {
                 let usable = limit - self.chunks.accounting().2;
                 // Training competes with working memory only while it
@@ -298,8 +179,9 @@ impl Core {
                 return None;
             }
             let charge = self
-                .resources
-                .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
+                .chunks
+                .ledger()
+                .charge(crate::ledger::Account::BuildWorkspace, allowance);
             if raw >= window {
                 state
                     .baseline
@@ -360,8 +242,9 @@ impl Core {
             return None;
         }
         let charge = self
-            .resources
-            .try_admit_build(crate::ledger::BuildClass::Training, allowance)?;
+            .chunks
+            .ledger()
+            .charge(crate::ledger::Account::BuildWorkspace, allowance);
         state.last_attempt = Some(observed.raw);
         state.previous = observed;
         drop(state);
@@ -378,23 +261,9 @@ impl Core {
         })
     }
 
-    /// Claims and trains one keyspace here, returning whether one was eligible.
-    #[cfg(test)]
-    pub(super) fn train_dictionary(&self) -> Result<bool, CompactionError> {
-        let Some(job) = self.claim_training() else {
-            return Ok(false);
-        };
-        self.train(job).map(|()| true)
-    }
-
     /// Samples, trains and compares outside every engine lock, then adopts
     /// the candidate or none under the catalog lock if it saves enough.
-    pub(super) fn train(&self, job: Training) -> Result<(), CompactionError> {
-        self.train_changed(job).map(|_| ())
-    }
-
-    /// Like [`Self::train`], returning whether the active dictionary changed.
-    pub(super) fn train_changed(&self, job: Training) -> Result<bool, CompactionError> {
+    pub(super) fn train(&self, job: Training) -> Result<bool, CompactionError> {
         #[cfg(test)]
         {
             let hook = self.before_dictionary.lock().unwrap().clone();
@@ -498,8 +367,7 @@ impl Core {
         }
         // Keep the normal observation window and drift tracking even
         // when none of the training windows compressed.
-        let skip = self.waves.is_some()
-            && job.context.active().is_none()
+        let skip = job.context.active().is_none()
             && crate::run::incompressible_sample(&train, &sizes, self.encoding);
         let mut candidate = if skip {
             None
@@ -518,9 +386,7 @@ impl Core {
             evaluate(&held, Some(d.clone()), self.encoding)
                 + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw as u64) as f64
         });
-        if self.waves.is_some()
-            && let Some(dict) = candidate.as_mut().and_then(Arc::get_mut)
-        {
+        if let Some(dict) = candidate.as_mut().and_then(Arc::get_mut) {
             dict.prepare_waiting();
         }
         let _catalog = self.write_shared();

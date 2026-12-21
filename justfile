@@ -14,22 +14,12 @@ fmt:
 clippy:
     cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# Run new tests on both layouts unless they explicitly exercise the
-# leveled implementation. The named modules drive its private jobs.
-layout_filters := if env("TESSERA_KEYS_FIRST", "0") == "1" {
-    "--skip ::leveled_ --skip engine::directory:: --skip engine::pieces:: " +
-    "--skip engine::ballast_tests:: --skip engine::compaction_model_tests:: " +
-    "--skip engine::generation_planner_tests:: " +
-    "--skip engine::level_invariants_tests:: --skip engine::staged_tests:: " +
-    "--skip engine::sliced_flush_tests:: --skip engine::worker:: --skip engine::pacing::"
-} else { "" }
-
 # Default features, then the tests that need `diagnostics`: the library tests
 # whose path contains `diagnostics` (each such test must be named so) and
 # diagnostics integration tests.
 test:
-    cargo test --locked -- {{layout_filters}}
-    cargo test --locked --features diagnostics --lib diagnostics -- {{layout_filters}}
+    cargo test --locked
+    cargo test --locked --features diagnostics --lib diagnostics
     cargo test --locked --features diagnostics --test lookup_allocations --test retention --test ledger --test workspace
 
 doc:
@@ -45,7 +35,7 @@ examples:
 
 # The ignored long correctness campaigns, on two test threads.
 long:
-    cargo test --locked --lib long_ -- --ignored --test-threads=2 {{layout_filters}}
+    cargo test --locked --lib long_ -- --ignored --test-threads=2
 
 # Repeat selected library tests in fresh processes; --load adds CPU ballast.
 repeat +args:

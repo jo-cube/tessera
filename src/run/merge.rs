@@ -6,11 +6,16 @@ use std::ops::Range;
 
 use crate::block::{Record, cmp_internal};
 
+use super::CorruptRun;
+#[cfg(test)]
+use super::ReadError;
 use super::filter::PrefixProbe;
 use super::group::{GroupCursor, RunList};
+#[cfg(test)]
 use super::logical::conflict;
-use super::reader::{ReadWorkspace, RunCursor, RunView};
-use super::{CorruptRun, ReadError};
+#[cfg(test)]
+use super::reader::RunView;
+use super::reader::{ReadWorkspace, RunCursor};
 
 /// Reusable storage for merging runs: a decoding buffer per input and the
 /// merge order. It retains the largest fan-in it has served. A group of
@@ -34,6 +39,7 @@ impl MergeWorkspace {
     }
 
     /// Creates an empty workspace, which allocates nothing until first used.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub fn new() -> Self {
         Self::default()
     }
@@ -138,38 +144,6 @@ pub struct MergeCursor<'a> {
     /// Whether the heap's first entry has been yielded and not yet advanced.
     yielded: bool,
     failure: Option<CorruptRun>,
-    /// Inputs whose blocks may be passed over whole; see
-    /// [`next_step`](Self::next_step).
-    copies: Vec<bool>,
-    /// An input of `copies` standing before an undecoded block, out of the
-    /// heap until the caller takes or keeps that block.
-    boundary: Option<Boundary>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Boundary {
-    input: usize,
-    /// The block cannot begin with an older version of a key already
-    /// merged: the input's previous record has sequence 0, or the block is
-    /// the input's first and the merge has passed no key at or above it.
-    fresh: bool,
-}
-
-/// Where [`MergeCursor::next_step`] stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Step {
-    /// The next record, read with [`MergeCursor::current`].
-    Record,
-    /// Input `input` stands before its undecoded block `block`. With
-    /// `clear`, every other input's next key sorts above the block's last
-    /// key, and the block cannot begin with a key already merged, so its
-    /// records come next in the merged stream and no other input holds any
-    /// of their keys.
-    Block {
-        input: usize,
-        block: usize,
-        clear: bool,
-    },
 }
 
 impl<'a> MergeCursor<'a> {
@@ -177,6 +151,7 @@ impl<'a> MergeCursor<'a> {
     ///
     /// The order of `runs` decides only how identical internal keys are
     /// ordered. Nothing is decoded until the cursor is read or positioned.
+    #[cfg(test)]
     pub fn new<I>(runs: I, workspace: &'a mut MergeWorkspace) -> Self
     where
         I: IntoIterator<Item = RunView<'a>>,
@@ -262,116 +237,7 @@ impl<'a> MergeCursor<'a> {
             positioned: false,
             yielded: false,
             failure: None,
-            copies: Vec::new(),
-            boundary: None,
         }
-    }
-
-    /// Lets [`next_step`](Self::next_step) stop before each block of the
-    /// inputs `copies` marks, which must each be one run.
-    pub(super) fn copy_blocks(&mut self, copies: Vec<bool>) {
-        self.copies = copies;
-    }
-
-    /// Advances like [`next_record`](Self::next_record), except before
-    /// decoding a block of an input marked by
-    /// [`copy_blocks`](Self::copy_blocks): there it reports the block, and the
-    /// caller must [`take_block`](Self::take_block) or
-    /// [`keep_block`](Self::keep_block) before stepping again.
-    pub(super) fn next_step(&mut self) -> Result<Option<Step>, CorruptRun> {
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
-        if self.boundary.is_none()
-            && let Err(error) = self.step()
-        {
-            self.failure = Some(error);
-            return Err(error);
-        }
-        let Some(boundary) = self.boundary else {
-            return Ok(self.heap.first().map(|_| Step::Record));
-        };
-        let clear = self.clear(boundary).inspect_err(|&error| {
-            self.failure = Some(error);
-        })?;
-        Ok(Some(Step::Block {
-            input: boundary.input,
-            block: self.boundary_cursor(boundary).next_block(),
-            clear,
-        }))
-    }
-
-    fn boundary_cursor(&self, boundary: Boundary) -> &RunCursor<'a> {
-        self.cursors[boundary.input]
-            .single_ref()
-            .expect("copied inputs are single runs")
-    }
-
-    /// Whether no other input's next key is at or below the last key of the
-    /// boundary's block.
-    fn clear(&self, boundary: Boundary) -> Result<bool, CorruptRun> {
-        if !boundary.fresh {
-            return Ok(false);
-        }
-        let cursor = self.boundary_cursor(boundary);
-        let last = cursor.view().last_key(cursor.next_block())?;
-        let above = |key: Option<&[u8]>| key.is_none_or(|key| last.cmp(key).is_lt());
-        let head = self
-            .heap
-            .first()
-            .and_then(|&root| self.cursors[root].head_key())
-            .map(|(key, _)| key);
-        let pending = self
-            .pending
-            .last()
-            .and_then(|&input| self.cursors[input].deferred_key());
-        Ok(above(head) && above(pending))
-    }
-
-    /// Recovers the exact maximum using the boundary cursor's existing
-    /// workspace, passing every key of the block to `keys` if given.
-    pub(super) fn block_max(
-        &mut self,
-        out: &mut Vec<u8>,
-        keys: Option<super::reader::KeyVisitor<'_>>,
-    ) -> Result<(), CorruptRun> {
-        let b = self.boundary.expect("standing before a block");
-        self.cursors[b.input]
-            .single()
-            .expect("one run")
-            .block_max(out, keys)
-    }
-
-    /// Passes over the reported block undecoded. The caller takes only a
-    /// block whose records all have sequence 0.
-    pub(super) fn take_block(&mut self) {
-        let boundary = self.boundary.expect("standing before a block");
-        let cursor = self.cursors[boundary.input]
-            .single()
-            .expect("copied inputs are single runs");
-        cursor.skip_block();
-        self.boundary = (cursor.next_block() < cursor.view().block_count()).then_some(Boundary {
-            input: boundary.input,
-            fresh: true,
-        });
-    }
-
-    /// Decodes the reported block, returning its input to the merge.
-    pub(super) fn keep_block(&mut self) -> Result<(), CorruptRun> {
-        let Some(boundary) = self.boundary.take() else {
-            return Ok(());
-        };
-        let input = boundary.input;
-        if let Err(error) = self.cursors[input].fill_head() {
-            self.failure = Some(error);
-            return Err(error);
-        }
-        if self.cursors[input].head_key().is_some() {
-            let at = self.heap.len();
-            self.heap.push(input);
-            sift_up(self.heap, &self.cursors, at);
-        }
-        Ok(())
     }
 
     /// Moves every input before its first record at or above `target` and
@@ -382,6 +248,7 @@ impl<'a> MergeCursor<'a> {
     /// the merge reaches its first key. Any other input decodes one block. If
     /// this fails, [`next_record`](Self::next_record) reports the same error
     /// until a later seek succeeds.
+    #[cfg(test)]
     pub fn seek(&mut self, target: &[u8]) -> Result<(), CorruptRun> {
         self.reposition(|cursor| cursor.seek(target))
     }
@@ -421,7 +288,6 @@ impl<'a> MergeCursor<'a> {
         self.failure = None;
         self.yielded = false;
         self.positioned = true;
-        self.boundary = None;
         // One input gives every record, so its values are wanted. Of several,
         // most are opened only to learn their next key.
         let sole = self.cursors.len() == 1;
@@ -503,6 +369,7 @@ impl<'a> MergeCursor<'a> {
     /// any copy exists, one of the root's children is a copy. Sequence numbers
     /// are compared first, so distinct records cost no key comparison unless
     /// their sequence numbers happen to match.
+    #[cfg(test)]
     pub(super) fn next_copy(&self) -> Option<usize> {
         let (key, seq) = self.cursors[*self.heap.first()?].head_key()?;
         (1..self.heap.len().min(3)).find(|&at| {
@@ -513,6 +380,7 @@ impl<'a> MergeCursor<'a> {
 
     /// Returns the current record and the copy at heap position `at`, each
     /// with the position of the run holding it.
+    #[cfg(test)]
     pub(super) fn copies(
         &mut self,
         at: usize,
@@ -529,17 +397,20 @@ impl<'a> MergeCursor<'a> {
     }
 
     /// Removes the copy at heap position `at` from the stream.
+    #[cfg(test)]
     pub(super) fn drop_copy(&mut self, at: usize) -> Result<(), CorruptRun> {
         self.advance_at(at)
     }
 
     /// Removes identical copies of the current internal key, rejecting any
     /// disagreement, and returns the number removed.
+    #[cfg(test)]
     pub(crate) fn collapse_copies(&mut self) -> Result<usize, ReadError> {
         self.collapse_copies_with(|_, _| {})
     }
 
     /// Also counts work from each identical copy before advancing it.
+    #[cfg(test)]
     pub(super) fn collapse_copies_with(
         &mut self,
         mut consumed: impl FnMut(usize, Record<'_>),
@@ -567,10 +438,8 @@ impl<'a> MergeCursor<'a> {
             self.yielded = false;
             self.advance_at(0)?;
         }
-        if self.boundary.is_none() {
-            self.admit_pending()?;
-        }
-        self.yielded = self.boundary.is_none() && !self.heap.is_empty();
+        self.admit_pending()?;
+        self.yielded = !self.heap.is_empty();
         Ok(())
     }
 
@@ -611,11 +480,6 @@ impl<'a> MergeCursor<'a> {
                 break;
             }
             self.pending.pop();
-            if self.copies.get(input) == Some(&true) {
-                // The merge has passed no key at or above this input's first.
-                self.boundary = Some(Boundary { input, fresh: true });
-                return Ok(());
-            }
             self.cursors[input].fill_head()?;
             if self.cursors[input].head_key().is_some() {
                 let at = self.heap.len();
@@ -630,18 +494,6 @@ impl<'a> MergeCursor<'a> {
     /// child of it, so an entry moved here never needs to rise.
     fn advance_at(&mut self, at: usize) -> Result<(), CorruptRun> {
         let input = self.heap[at];
-        if at == 0
-            && self.copies.get(input) == Some(&true)
-            && let Some(cursor) = self.cursors[input].single()
-            && cursor.head_ends_block()
-        {
-            let fresh = cursor.head_key().is_some_and(|(_, seq)| seq == 0);
-            cursor.consume_head();
-            self.heap.swap_remove(0);
-            sift_down(self.heap, &self.cursors, 0);
-            self.boundary = Some(Boundary { input, fresh });
-            return Ok(());
-        }
         self.cursors[input].advance_head()?;
         if self.cursors[input].head_key().is_none() {
             self.heap.swap_remove(at);

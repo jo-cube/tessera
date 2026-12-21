@@ -293,113 +293,6 @@ pub(crate) fn trace_phase(name: &str) {
     }
 }
 
-const PIECE_PHASES: [&str; 6] = [
-    "other",
-    "load",
-    "load_quiet",
-    "update_heavy",
-    "update_heavy_drained",
-    "update_heavy_quiet",
-];
-static PIECE_PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PIECE_JOBS: OnceLock<std::sync::Mutex<Vec<(&'static str, tessera::diagnostics::PieceJob)>>> =
-    OnceLock::new();
-
-fn init_piece_observer() {
-    let _ = PIECE_JOBS.set(std::sync::Mutex::new(Vec::new()));
-    tessera::diagnostics::set_piece_job_observer(|job| {
-        if let Some(log) = PIECE_JOBS.get() {
-            let phase = PIECE_PHASES[PIECE_PHASE.load(Ordering::Relaxed)];
-            log.lock().unwrap().push((phase, job));
-        }
-    });
-}
-
-/// Piece jobs observed so far, to mark where a case's jobs begin.
-pub(crate) fn piece_job_count() -> usize {
-    PIECE_JOBS.get().map_or(0, |log| log.lock().unwrap().len())
-}
-
-/// Piece jobs observed after the first `first`.
-pub(crate) fn piece_jobs_since(first: usize) -> Vec<tessera::diagnostics::PieceJob> {
-    PIECE_JOBS.get().map_or_else(Vec::new, |log| {
-        let jobs = log.lock().unwrap();
-        jobs.iter()
-            .skip(first)
-            .map(|(_, job)| job.clone())
-            .collect()
-    })
-}
-
-fn set_piece_phase(idx: usize) {
-    PIECE_PHASE.store(idx, Ordering::Relaxed);
-}
-
-fn emit_piece_summary(out: &Out, case: &str, phases: &[&str]) {
-    let Some(log) = PIECE_JOBS.get() else {
-        return;
-    };
-    let jobs = log.lock().unwrap();
-    let mut count = 0usize;
-    let mut max_active = 0usize;
-    let mut waited_pieces = 0usize;
-    let mut take_wait_ns = 0u64;
-    for (phase, job) in jobs.iter() {
-        if !phases.contains(phase) {
-            continue;
-        }
-        count += 1;
-        max_active = max_active.max(job.max_active);
-        waited_pieces += job.waited_pieces;
-        take_wait_ns = take_wait_ns.saturating_add(job.take_wait_ns);
-    }
-    out.emit(case, "piece_jobs", count);
-    out.emit(case, "max_active_pieces", max_active);
-    out.emit(case, "piece_waited_total", waited_pieces);
-    out.emit(
-        case,
-        "piece_take_wait_s",
-        format!("{:.6}", take_wait_ns as f64 / 1e9),
-    );
-}
-
-fn write_piece_jobs_csv(outdir: &str, ds: char) {
-    if std::env::var_os("TESSERA_BENCH_LEVEL_DIAG").is_none() {
-        return;
-    }
-    let Some(log) = PIECE_JOBS.get() else {
-        return;
-    };
-    let jobs = log.lock().unwrap();
-    let mut buf = String::from(
-        "phase,job_idx,mode,dest_level,bottom,pieces,max_active,wall_ms,piece_build_ms,\
-         waited_pieces,take_wait_ms,capacity,output_budget,retries,input_bytes,output_bytes,requests\n",
-    );
-    for (idx, (phase, job)) in jobs.iter().enumerate() {
-        let reqs: Vec<String> = job.requests.iter().map(usize::to_string).collect();
-        let _ = writeln!(
-            buf,
-            "{phase},{idx},{},{},{},{},{},{:.3},{:.3},{},{:.3},{},{},{},{},{},{}",
-            job.mode,
-            job.dest_level,
-            usize::from(job.bottom),
-            job.pieces,
-            job.max_active,
-            job.wall_ns as f64 / 1e6,
-            job.piece_build_ns as f64 / 1e6,
-            job.waited_pieces,
-            job.take_wait_ns as f64 / 1e6,
-            job.capacity,
-            job.output_budget,
-            job.retries,
-            job.input_bytes,
-            job.output_bytes,
-            reqs.join(";"),
-        );
-    }
-    fs::write(format!("{outdir}/piece_jobs-{ds}.csv"), buf).unwrap();
-}
-
 struct PhaseTiming {
     wall_ns: u64,
     write_call_ns: Option<u64>,
@@ -414,16 +307,13 @@ fn emit_busy_and_split(
     before: tessera::diagnostics::Maintenance,
     after: tessera::diagnostics::Maintenance,
 ) {
-    let l0_ns = after.level0_wait_ns - before.level0_wait_ns;
     let flush_wait_ns = after.flush_wait_ns - before.flush_wait_ns;
     let mem_wait_ns = after.memory_wait_ns - before.memory_wait_ns;
     let flush_busy_ns = after.flush_busy_ns - before.flush_busy_ns;
     let merge_busy_ns = after.merge_busy_ns - before.merge_busy_ns;
     let merge_thread_busy_ns = after.merge_thread_busy_ns - before.merge_thread_busy_ns;
     if let Some(write_ns) = timing.write_call_ns {
-        let waited_ns = l0_ns
-            .saturating_add(flush_wait_ns)
-            .saturating_add(mem_wait_ns);
+        let waited_ns = flush_wait_ns.saturating_add(mem_wait_ns);
         let writing_ns = write_ns.saturating_sub(waited_ns);
         let other_ns = timing.wall_ns.saturating_sub(write_ns);
         out.emit(
@@ -797,7 +687,6 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         }
     });
     let dir = if engine == "tessera" {
-        init_piece_observer();
         format!("{outdir}/{ds}-{engine}")
     } else {
         format!("{MOUNT}/{ds}-{engine}")
@@ -833,7 +722,6 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             peak.max(live_heap())
         });
         let wait_before = store.maintenance();
-        set_piece_phase(1);
         let span = Span::new();
         trace_phase("load");
         let mut b = store.batch();
@@ -875,11 +763,6 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             let bg = engine.background_status().unwrap();
             out.emit(
                 "load",
-                "level0_wait_s",
-                format!("{:.6}", m.level0_wait_ns as f64 / 1e9),
-            );
-            out.emit(
-                "load",
                 "flush_wait_s",
                 format!("{:.6}", m.flush_wait_ns as f64 / 1e9),
             );
@@ -897,25 +780,19 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
                     m,
                 );
             }
-            emit_piece_summary(&out, "load", &["load"]);
             out.emit(
                 "load",
                 "max_level0_flushes",
                 tessera::diagnostics::take_max_level0_flushes(engine),
             );
             out.emit("load", "compactions", bg.compactions);
-            out.emit("load", "forced_compaction_bytes", m.forced_compaction_bytes);
-            out.emit("load", "tail_compaction_bytes", m.tail_compaction_bytes);
-            out.emit("load", "neighbour_merges", m.neighbour_merges);
             out.emit(
                 "load",
                 "pending_folds",
                 tessera::diagnostics::cascades(engine),
             );
         }
-        set_piece_phase(2);
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
-        set_piece_phase(0);
         gate(&store, &data, &mut rng, &out, "load");
 
         if wants(cases, "update_heavy") {
@@ -1037,9 +914,6 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         gate(&store, &data, &mut rng, &out, "bulk");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
-    }
-    if engine == "tessera" {
-        write_piece_jobs_csv(outdir, ds);
     }
 }
 
@@ -1419,17 +1293,9 @@ fn update_heavy(
             .engine()
             .and_then(|e| e.background_status())
             .map(|s| s.compactions);
-        let forced_before = wait_before.map(|m| {
-            (
-                m.forced_compaction_bytes,
-                m.tail_compaction_bytes,
-                m.neighbour_merges,
-            )
-        });
         if let Some(e) = store.engine() {
             let _ = tessera::diagnostics::take_max_level0_flushes(e);
         }
-        set_piece_phase(3);
         let span = Span::new();
         trace_phase("update_heavy");
         let mut batch = store.batch();
@@ -1473,9 +1339,7 @@ fn update_heavy(
         let uh_wall_ns = span.t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         let uh_compact = finish("update_heavy");
         if let (Some(before_m), Some(after_m)) = (wait_before, store.maintenance()) {
-            let level0 = (after_m.level0_wait_ns - before_m.level0_wait_ns) as f64 / 1e9;
             let flush = (after_m.flush_wait_ns - before_m.flush_wait_ns) as f64 / 1e9;
-            out.emit("update_heavy", "level0_wait_s", format!("{level0:.6}"));
             out.emit("update_heavy", "flush_wait_s", format!("{flush:.6}"));
             emit_busy_and_split(
                 out,
@@ -1489,9 +1353,7 @@ fn update_heavy(
                 before_m,
                 after_m,
             );
-            emit_piece_summary(out, "update_heavy", &["update_heavy"]);
         }
-        set_piece_phase(4);
         let drain_started = Instant::now();
         if matches!(store, Store::T(_, _)) && std::env::var_os("TESSERA_BENCH_QUIET_MS").is_some() {
             store.drain_frozen();
@@ -1514,11 +1376,6 @@ fn update_heavy(
                 before_m,
                 after_m,
             );
-            emit_piece_summary(
-                out,
-                "update_heavy_drained",
-                &["update_heavy", "update_heavy_drained"],
-            );
         }
         if let Some(e) = store.engine() {
             let max_l0 = tessera::diagnostics::take_max_level0_flushes(e);
@@ -1526,28 +1383,13 @@ fn update_heavy(
             if let (Some(b0), Some(bg)) = (bg_before, e.background_status()) {
                 out.emit("update_heavy", "compactions", bg.compactions - b0);
             }
-            if let (Some((f0, t0, n0)), Some(m)) = (forced_before, store.maintenance()) {
-                out.emit(
-                    "update_heavy",
-                    "forced_compaction_bytes",
-                    m.forced_compaction_bytes - f0,
-                );
-                out.emit(
-                    "update_heavy",
-                    "tail_compaction_bytes",
-                    m.tail_compaction_bytes - t0,
-                );
-                out.emit("update_heavy", "neighbour_merges", m.neighbour_merges - n0);
-                let cascades = tessera::diagnostics::cascades(e);
-                out.emit("update_heavy", "pending_folds", cascades);
-            }
+            let cascades = tessera::diagnostics::cascades(e);
+            out.emit("update_heavy", "pending_folds", cascades);
         }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {
             *state = if rec.has_update() { UPDATED } else { ORIGINAL };
         }
-        set_piece_phase(5);
         memory.report_end_state(store, out, "update_heavy", data.live_bytes(), perm.len());
-        set_piece_phase(0);
         amplification(out, "update_heavy_settled", before, store.counters());
         stop.store(true, Ordering::Relaxed);
         sampler.join().unwrap()

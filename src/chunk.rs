@@ -96,57 +96,10 @@ struct Counters {
     /// Raw input, raw output and stored output bytes by [`work_slot`].
     #[cfg(feature = "diagnostics")]
     work: [[AtomicU64; 3]; WORK_SLOTS],
-    /// Records written into the bottom level, by [`Erasure`] field.
-    #[cfg(feature = "diagnostics")]
-    erasure: [AtomicU64; 5],
-    /// Copying forward, by [`CopyForward`] field.
-    #[cfg(feature = "diagnostics")]
-    copied: [AtomicU64; 8],
-}
-
-/// What merges into the bottom level copied forward.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CopyForward {
-    /// Input blocks copied.
-    pub blocks: u64,
-    /// Their raw bytes.
-    pub raw: u64,
-    /// Their stored frame bytes.
-    pub stored: u64,
-    /// Input segments reached and judged.
-    pub segments: u64,
-    /// Judged segments given an output segment with their dictionary.
-    pub inherited: u64,
-    /// Blocks of the bottom-level inputs of merges from level 0.
-    pub input_blocks: u64,
-    /// Their raw bytes.
-    pub input_raw: u64,
-    /// Their segments.
-    pub input_segments: u64,
-}
-
-/// What sequence erasure did to the records of jobs into the bottom level.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Erasure {
-    /// Records written.
-    pub records: u64,
-    /// Records written with sequence 0.
-    pub erased: u64,
-    /// Filter probes of unselected runs that cover a record's key.
-    pub probes: u64,
-    /// Records kept because a covering run without a filter may hold the key.
-    pub kept_unfiltered: u64,
-    /// Records kept because a covering run's filter may hold the key.
-    pub kept_filtered: u64,
 }
 
 #[cfg(feature = "diagnostics")]
 pub(crate) const WORK_SLOTS: usize = 16;
-
-/// Slot 0 is flush and ingestion; compaction into level `n` is slot `n`,
-/// or `n + 8` if it is the bottom level.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn work_slot(level: Option<usize>, bottom: bool) -> usize {
     level.map_or(0, |n| n.min(7) + if bottom { 8 } else { 0 })
@@ -259,79 +212,6 @@ impl ChunkPool {
             .zip([raw_in, raw_out, stored])
         {
             counter.fetch_add(bytes as u64, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn erasure(&self, add: Erasure) {
-        let fields = [
-            add.records,
-            add.erased,
-            add.probes,
-            add.kept_unfiltered,
-            add.kept_filtered,
-        ];
-        for (counter, n) in self.0.counters.erasure.iter().zip(fields) {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn copied(&self, add: crate::run::CopyStats) {
-        let fields = [add.blocks, add.raw, add.stored, add.segments, add.inherited];
-        for (counter, n) in self.0.counters.copied.iter().zip(fields) {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn bottom_inputs(&self, blocks: u64, raw: u64, segments: u64) {
-        for (counter, n) in self.0.counters.copied[5..]
-            .iter()
-            .zip([blocks, raw, segments])
-        {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn copy_counters(&self) -> CopyForward {
-        let [
-            blocks,
-            raw,
-            stored,
-            segments,
-            inherited,
-            input_blocks,
-            input_raw,
-            input_segments,
-        ] = self
-            .0
-            .counters
-            .copied
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        CopyForward {
-            blocks,
-            raw,
-            stored,
-            segments,
-            inherited,
-            input_blocks,
-            input_raw,
-            input_segments,
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn erasure_counters(&self) -> Erasure {
-        let [records, erased, probes, kept_unfiltered, kept_filtered] = self
-            .0
-            .counters
-            .erasure
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        Erasure {
-            records,
-            erased,
-            probes,
-            kept_unfiltered,
-            kept_filtered,
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -528,9 +408,6 @@ impl Drop for Chunk {
             }
         } else if let Some(ledger) = &self.ledger {
             ledger.return_chunk(self.slot, self.used, self.bytes.len());
-        }
-        if let Some(ledger) = &self.ledger {
-            ledger.notify();
         }
     }
 }

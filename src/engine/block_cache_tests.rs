@@ -11,7 +11,6 @@ use std::thread;
 fn cached(bytes: usize) -> Options {
     Options {
         block_cache_size: bytes,
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -38,13 +37,9 @@ fn load(engine: &Engine, ks: &Keyspace, count: u32) {
     for i in 0..count {
         batch.put(ks, &i.to_be_bytes(), &value(i));
     }
-    if engine.core.waves.is_some() {
-        engine.write_each(&batch).unwrap();
-        engine.flush().unwrap();
-        engine.wait_for_compaction().unwrap();
-    } else {
-        engine.ingest_sorted(&batch).unwrap();
-    }
+    engine.write_each(&batch).unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
 }
 
 /// Reads every key with two readers in turn, so that each block's second
@@ -261,12 +256,7 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
         // Publish a replacement and release cached backing references while
         // the cache's consumer is paused outside the queue lock.
         load(&engine, &ks, 2000);
-        while engine
-            .compact(&mut MergeWorkspace::new())
-            .unwrap()
-            .is_some()
-        {}
-        // The default keyspace cannot be dropped; compaction releases its inputs.
+        engine.wait_for_compaction().unwrap();
         release.send(()).unwrap();
         drain.join().unwrap();
     });
@@ -302,8 +292,7 @@ fn packed_blocks_are_shared_by_snapshots_and_record_hits_follow_publications() {
         record_cache_size: 1 << 20,
         ..cached(1 << 20)
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.ks();
     for i in 0..2000u32 {

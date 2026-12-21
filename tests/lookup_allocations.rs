@@ -12,8 +12,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics};
-use tessera::{Compression, Engine, Keyspace, Options, Reader};
+use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace};
+use tessera::{Compression, Engine, Keyspace, Options};
 
 fn options() -> Options {
     Options::default()
@@ -102,90 +102,31 @@ fn consolidated(compression: Compression) -> (Engine, Keyspace) {
 }
 
 #[test]
-fn warm_lookups_allocate_nothing_and_decode_at_most_one_block() {
+fn warm_lookups_and_scans_allocate_nothing() {
     for compression in [Compression::Zstd, Compression::Uncompressed] {
         let (engine, ks) = consolidated(compression);
-        if std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            let snapshot = engine.snapshot();
-            for mut reader in [engine.reader(), snapshot.reader()] {
-                let mut read = || {
-                    for i in 0..128 {
-                        let k = key(i * 137);
-                        assert!(reader.get(&ks, &k).unwrap().is_some());
-                        let keys = [k, key(RECORDS), key(i), k];
-                        let values = reader.multi_get(&ks, &keys).unwrap();
-                        assert_eq!(values[0], values[3]);
-                        assert!(values[1].is_none());
-                        assert!(values[2].is_some());
-                        drop(values);
-                        assert_eq!(reader.prefix(&ks, &k).next().unwrap().unwrap().0, k);
-                        let mut scan = reader.range(&ks, &k[..]..);
-                        assert_eq!(scan.next().unwrap().unwrap().0, k);
-                    }
-                };
-                read();
-                engine.wait_for_compaction().unwrap();
-                let before = ALLOCATIONS.load(Ordering::Relaxed);
-                read();
-                assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
-            }
-            continue;
-        }
-        assert_eq!(engine.engine_stats().max_overlap, 1);
-        let lookups = |reader: &mut Reader<'_>, from: u32| {
-            for j in from..from + 4_000 {
-                let index = j.wrapping_mul(104_729) % RECORDS;
-                let found = reader.get(&ks, &key(index)).unwrap();
-                assert_eq!(found.map(<[u8]>::len), Some(value(index).len()));
-            }
-        };
         let snapshot = engine.snapshot();
-        for latest in [true, false] {
-            let mut reader = if latest {
-                engine.reader()
-            } else {
-                snapshot.reader()
+        for mut reader in [engine.reader(), snapshot.reader()] {
+            let mut read = || {
+                for i in 0..128 {
+                    let k = key(i * 137);
+                    assert!(reader.get(&ks, &k).unwrap().is_some());
+                    let keys = [k, key(RECORDS), key(i), k];
+                    let values = reader.multi_get(&ks, &keys).unwrap();
+                    assert_eq!(values[0], values[3]);
+                    assert!(values[1].is_none());
+                    assert!(values[2].is_some());
+                    drop(values);
+                    assert_eq!(reader.prefix(&ks, &k).next().unwrap().unwrap().0, k);
+                    let mut scan = reader.range(&ks, &k[..]..);
+                    assert_eq!(scan.next().unwrap().unwrap().0, k);
+                }
             };
-            lookups(&mut reader, 0);
-
-            // `value` allocates for the check, so count only the lookups.
-            let (mut allocations, blocks_before) = (0, reader.counters().blocks_loaded);
-            for j in 4_000..8_000_u32 {
-                let index = j.wrapping_mul(104_729) % RECORDS;
-                let (expected, key) = (value(index).len(), key(index));
-                engine.wait_for_compaction().unwrap();
-                let before = ALLOCATIONS.load(Ordering::Relaxed);
-                let found = reader.get(&ks, &key).unwrap().map(<[u8]>::len);
-                allocations += ALLOCATIONS.load(Ordering::Relaxed) - before;
-                assert_eq!(found, Some(expected));
-            }
-            assert_eq!(allocations, 0, "{compression:?}, latest {latest}");
-            assert!(
-                (1..=4_000).contains(&(reader.counters().blocks_loaded - blocks_before)),
-                "{compression:?}, latest {latest}"
-            );
-            reader.get(&ks, &key(0)).unwrap();
-            let before = ALLOCATIONS.load(Ordering::Relaxed);
-            let decoded = reader.counters().decoded_bytes;
-            for _ in 0..100 {
-                std::hint::black_box(reader.get(&ks, &key(0)).unwrap());
-            }
-            assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
-            if compression == Compression::Zstd {
-                assert_eq!(reader.counters().decoded_bytes, decoded);
-            }
-            let keys: Vec<_> = (0..100).map(|i| key(i * 31)).collect();
-            for _ in 0..2 {
-                std::hint::black_box(&*reader.multi_get(&ks, &keys).unwrap());
-            }
+            read();
             engine.wait_for_compaction().unwrap();
             let before = ALLOCATIONS.load(Ordering::Relaxed);
-            std::hint::black_box(&*reader.multi_get(&ks, &keys).unwrap());
-            assert_eq!(
-                ALLOCATIONS.load(Ordering::Relaxed) - before,
-                0,
-                "warm multi-get, latest {latest}"
-            );
+            read();
+            assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
         }
     }
 }

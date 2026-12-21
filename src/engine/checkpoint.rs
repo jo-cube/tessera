@@ -89,7 +89,6 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
-use super::levels::Levels;
 use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Published, SharedRun};
 
 mod errors;
@@ -279,7 +278,6 @@ mod diagnostics_tests {
         let engine = Engine::open(
             &dir,
             Options {
-                background_compaction: None,
                 ..Options::default()
             },
         )
@@ -441,57 +439,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Manifest entries that are each valid but disagree about one update
-    /// are damage: two runs claiming one sequence with different values,
-    /// also when a newer run hides them, and two overlapping runs in one
-    /// level-0 flush. Identical copies of one update are not.
-    #[test]
-    fn leveled_recovery_rejects_runs_that_disagree_about_one_update() {
-        for (values, change, accepted) in [
-            (&[&b"old"[..], b"new"][..], "override", false),
-            (&[&b"old"[..], b"bad", b"new"], "override", false),
-            (&[&b"old"[..], b"new"], "flush", false),
-            (&[&b"old"[..], b"old"], "override", true),
-        ] {
-            let dir = scratch(&format!("disagreeing-{}-{change}", values.len()));
-            let engine = Engine::in_memory(manual()).unwrap();
-            for value in values {
-                let mut batch = crate::engine::WriteBatch::new();
-                batch.put(&engine.ks(), b"key", value);
-                engine.ingest_sorted(&batch).unwrap();
-            }
-            engine.checkpoint_to(&dir).unwrap();
-            engine.close().unwrap();
-            let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-            assert_eq!(manifest.runs.len(), values.len());
-            assert!(manifest.runs.iter().all(|run| run.level == 0));
-            if change == "override" {
-                manifest.runs[1].seq_override = manifest.runs[0].seq_override;
-            } else {
-                manifest.runs[1].flush = manifest.runs[0].flush;
-            }
-            fs::write(path, manifest.encode().unwrap()).unwrap();
-            let result = Engine::open(&dir, manual());
-            if accepted {
-                let recovered = result.unwrap();
-                assert_eq!(state(&recovered), vec![(b"key".to_vec(), b"old".to_vec())]);
-                recovered.close().unwrap();
-            } else {
-                assert_eq!(
-                    result.unwrap_err().kind(),
-                    ErrorKind::Corruption,
-                    "{values:?}"
-                );
-            }
-            fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
     /// The defaults without the background worker: these tests flush and
     /// compact by hand and count what each step leaves.
     pub(super) fn manual() -> Options {
         Options {
-            background_compaction: None,
             ..Options::default()
         }
     }
@@ -707,43 +658,16 @@ mod tests {
             .collect()
     }
 
-    /// Per keyspace: ID, name, depth, level-0 flushes, and each run's level,
-    /// flush group, run ID, bounds and sequence override, in checkpoint order.
-    type RunShape = (usize, u64, u128, Option<(Vec<u8>, Vec<u8>)>, Option<u64>);
-    fn shape(engine: &Engine) -> Vec<(u32, String, usize, usize, Vec<RunShape>)> {
-        let state = engine.core.read_state();
-        state
+    /// Compare the saved IDs and names, including recreated keyspaces.
+    fn shape(engine: &Engine) -> Vec<(u32, String)> {
+        engine
+            .core
+            .read_state()
             .keyspaces
             .iter()
-            .map(|(&id, space)| {
-                let runs = space
-                    .levels
-                    .checkpoint_runs()
-                    .into_iter()
-                    .map(|(level, flush, run)| {
-                        (
-                            level,
-                            flush,
-                            run.id,
-                            run.run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
-                            run.run.seq_override(),
-                        )
-                    })
-                    .collect();
-                (
-                    id,
-                    space.name.to_string(),
-                    space.levels.depth(),
-                    space.levels.level0_flushes(),
-                    runs,
-                )
-            })
+            .map(|(&id, s)| (id, s.name.to_string()))
             .collect()
     }
-
-    /// Level 0 holding bounded views left by a piecewise job stopped after
-    /// two pieces, over a seq-0 bottom; a keyspace with an ingested run's
-    /// sequence override; and a name dropped and created again.
     fn rich_engine() -> Engine {
         let engine = Engine::in_memory(Options {
             memtable_size: 1 << 20,
@@ -752,66 +676,10 @@ mod tests {
             ..manual()
         })
         .unwrap();
-        if engine.core.waves.is_some() {
-            for key in (0..256u16).rev() {
-                engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
-            }
-            engine.flush().unwrap();
-        } else {
-            let runs: Vec<_> = (0..8u16)
-                .map(|group| {
-                    let mut builder = crate::run::RunBuilder::in_pool(
-                        crate::run::Codec::Zstd,
-                        128,
-                        &engine.core.chunks,
-                    );
-                    for key in group * 32..(group + 1) * 32 {
-                        builder
-                            .add(&key.to_be_bytes(), 0, crate::block::Value::Bytes(&[0; 128]))
-                            .unwrap();
-                    }
-                    builder.finish()
-                })
-                .collect();
-            engine.ks();
-            {
-                let mut state = engine.core.write_state();
-                let id = state.only_id();
-                let space = state.only_mut();
-                space.runs = super::super::published(runs).collect();
-                let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
-                space.levels = Levels::recovered(&bottom, 1, 10);
-                state.published(
-                    [id],
-                    &engine.core.gates.level0_flushes,
-                    &engine.core.gates.dir_version,
-                );
-                state.split_flushes = false;
-            }
-            for key in 0..256u16 {
-                engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
-            }
-            engine.flush().unwrap();
-            let relaxed = std::sync::atomic::Ordering::Relaxed;
-            engine.core.piece_budget.store(1, relaxed);
-            engine.core.fail_piece.store(3, relaxed);
-            assert!(
-                engine
-                    .compact(&mut super::super::MergeWorkspace::new())
-                    .is_err()
-            );
-            assert!(
-                engine
-                    .core
-                    .read_state()
-                    .only()
-                    .levels
-                    .checkpoint_runs()
-                    .iter()
-                    .any(|(level, _, run)| *level == 0 && run.run.slice().is_some()),
-                "a bounded level-0 view remains"
-            );
+        for key in (0..256u16).rev() {
+            engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
         }
+        engine.flush().unwrap();
         let other = engine.keyspace("other").unwrap();
         other.put(b"o", b"plain").unwrap();
         let mut batch = crate::engine::WriteBatch::new();
@@ -948,22 +816,13 @@ mod tests {
             engine.ks().put(key, b"later").unwrap();
             engine.flush().unwrap();
         }
-        let ids: Vec<u128> = if let Some(pool) = &engine.core.waves {
+        let ids: Vec<u128> = {
+            let pool = &engine.core.waves;
             pool.picture(engine.ks().id())
                 .unwrap()
                 .packed_runs()
                 .iter()
                 .map(|r| r.checkpoint(new_run_id).0)
-                .collect()
-        } else {
-            engine
-                .core
-                .read_state()
-                .only()
-                .levels
-                .checkpoint_runs()
-                .iter()
-                .map(|(_, _, run)| run.id)
                 .collect()
         };
         assert_eq!(ids.len(), 3);
@@ -1000,21 +859,7 @@ mod tests {
     }
 
     fn compact_all(engine: &Engine) {
-        if engine.core.waves.is_some() {
-            engine.wait_for_compaction().unwrap();
-            return;
-        }
-        let options = super::super::CompactionPolicy {
-            max_overlap: 1,
-            ..super::super::CompactionPolicy::default()
-        };
-        let mut workspace = super::super::MergeWorkspace::new();
-        while engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .is_some()
-        {}
+        engine.wait_for_compaction().unwrap();
     }
 
     #[test]
@@ -1030,24 +875,14 @@ mod tests {
             engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
         }
         engine.flush().unwrap();
-        let waves = engine.core.waves.as_ref();
-        let runs: Vec<_> = if let Some(pool) = waves {
-            pool.picture(engine.ks().id())
-                .unwrap()
-                .packed_runs()
-                .into_iter()
-                .map(|run| (run.checkpoint(new_run_id).0, run))
-                .collect()
-        } else {
-            engine
-                .core
-                .read_state()
-                .only()
-                .runs
-                .iter()
-                .map(|r| (r.id, r.run.clone()))
-                .collect()
-        };
+        let pool = &engine.core.waves;
+        let runs: Vec<_> = pool
+            .picture(engine.ks().id())
+            .unwrap()
+            .packed_runs()
+            .into_iter()
+            .map(|run| (run.checkpoint(new_run_id).0, run))
+            .collect();
         let expected: Vec<_> = runs
             .iter()
             .map(|(id, run)| {
@@ -1074,21 +909,17 @@ mod tests {
         let original = manifest(&dir);
         // Keep the overwrite as a waiting key stream and value file
         // until the second checkpoint has captured both.
-        if let Some(pool) = waves {
-            *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
-                if piece.kind == crate::engine::planner::Kind::Gather {
-                    return Err(crate::engine::CompactionError::Stale);
-                }
-                Ok(())
-            }));
-        }
+        *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+            if piece.kind == crate::engine::planner::Kind::Gather {
+                return Err(crate::engine::CompactionError::Stale);
+            }
+            Ok(())
+        }));
         for i in 0..10u32 {
             engine.ks().put(&i.to_be_bytes(), b"changed").unwrap();
         }
         engine.flush().unwrap();
-        if waves.is_some() {
-            assert!(engine.wait_for_compaction().is_err());
-        }
+        assert!(engine.wait_for_compaction().is_err());
         let second = engine.checkpoint_to(&dir).unwrap();
         let second_manifest = manifest(&dir);
         assert_eq!(
@@ -1097,7 +928,7 @@ mod tests {
                 second.runs_reused,
                 second.files_deleted
             ),
-            (if waves.is_some() { 2 } else { 1 }, 1, 0)
+            (2, 1, 0)
         );
         assert_eq!(second.bytes_reused, original.runs[0].len);
         assert_eq!(
@@ -1119,13 +950,9 @@ mod tests {
             );
         }
 
-        if let Some(pool) = waves {
-            assert_eq!(second_manifest.waiting.len(), 2);
-            *pool.before.lock().unwrap() = None;
-            pool.tidy(&engine.core);
-        } else {
-            compact_all(&engine);
-        }
+        assert_eq!(second_manifest.waiting.len(), 2);
+        *pool.before.lock().unwrap() = None;
+        pool.tidy(&engine.core);
         let third = engine.checkpoint_to(&dir).unwrap();
         let third_manifest = manifest(&dir);
         assert_eq!(
@@ -1150,7 +977,7 @@ mod tests {
                 fourth.runs_reused,
                 fourth.files_deleted
             ),
-            (0, 1, if waves.is_some() { 3 } else { 2 })
+            (0, 1, 3)
         );
         assert_eq!(
             fourth.bytes_written,
@@ -1166,21 +993,10 @@ mod tests {
         // Recovery preserves IDs and the persisted filter exactly, allowing a
         // metadata-only checkpoint without rehashing any keys or rewriting files.
         let recovered = Engine::open(&dir, options).unwrap();
-        if let Some(pool) = &recovered.core.waves {
-            let runs = pool.picture(recovered.ks().id()).unwrap().packed_runs();
-            assert_eq!(runs.len(), 1);
-            assert_eq!(runs[0].filter_build_bytes(), 0);
-        } else {
-            assert!(
-                recovered
-                    .core
-                    .read_state()
-                    .only()
-                    .runs
-                    .iter()
-                    .all(|r| r.run.filter_build_bytes() == 0)
-            );
-        }
+        let pool = &recovered.core.waves;
+        let runs = pool.picture(recovered.ks().id()).unwrap().packed_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].filter_build_bytes(), 0);
         let fifth = recovered.checkpoint_to(&dir).unwrap();
         assert_eq!(
             (fifth.runs_written, fifth.runs_reused, fifth.files_deleted),
@@ -1386,36 +1202,12 @@ mod tests {
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"ingested-later", b"excluded");
         engine.ingest_sorted(&batch).unwrap();
-        if let Some(pool) = &engine.core.waves {
-            let before = pool.picture(engine.ks().id()).unwrap();
-            compact_all(&engine);
-            let after = pool.picture(engine.ks().id()).unwrap();
-            assert_eq!(after.waiting_rows(), 0);
-            assert!(!Arc::ptr_eq(&before, &after) || before.waiting_rows() == 0);
-        } else {
-            let before = engine
-                .core
-                .read_state()
-                .only()
-                .runs
-                .iter()
-                .map(|r| r.id)
-                .collect::<HashSet<_>>();
-            compact_all(&engine);
-            let after = engine
-                .core
-                .read_state()
-                .only()
-                .runs
-                .iter()
-                .map(|r| r.id)
-                .collect::<HashSet<_>>();
-            assert_ne!(
-                before, after,
-                "compaction published while the checkpoint was paused"
-            );
-            assert!(engine.engine_stats().retained_run_bytes > 0);
-        }
+        let pool = &engine.core.waves;
+        let before = pool.picture(engine.ks().id()).unwrap();
+        compact_all(&engine);
+        let after = pool.picture(engine.ks().id()).unwrap();
+        assert_eq!(after.waiting_rows(), 0);
+        assert!(!Arc::ptr_eq(&before, &after) || before.waiting_rows() == 0);
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
@@ -1653,11 +1445,7 @@ mod tests {
         engine.flush().unwrap();
         let pause = engine.core.cohorts.pause_worker();
         doomed.put(b"d", b"second run").unwrap();
-        if engine.core.waves.is_some() {
-            engine.core.rotate_all(None, 0, true);
-        } else {
-            drop(engine.core.begin_flush().unwrap());
-        }
+        engine.core.rotate_all(None, 0, true);
         doomed.put(b"b", b"in memory").unwrap();
         doomed.delete(b"c").unwrap();
         doomed.put(b"e", b"active only").unwrap();
@@ -1687,10 +1475,6 @@ mod tests {
             doomed.get(b"a").unwrap_err().kind(),
             ErrorKind::KeyspaceDropped
         );
-        let at_image = engine.engine_stats();
-        if engine.core.waves.is_none() {
-            assert!(at_image.retained_run_bytes > 0);
-        }
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
@@ -1706,75 +1490,11 @@ mod tests {
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();
-        if let Some(pool) = &recovered.core.waves {
-            assert!(pool.picture(r_doomed.id()).unwrap().storage().1 > 0);
-            assert_eq!(recovered.core.cohorts.visible().len(), 2);
-        } else {
-            let (groups, doomed_stored, doomed_held) = {
-                let shared = recovered.core.read_shared();
-                let space = &shared.keyspaces[&r_doomed.id()];
-                let groups: Vec<_> = space
-                    .levels
-                    .checkpoint_runs()
-                    .into_iter()
-                    .map(|(level, flush, _)| (level, flush))
-                    .collect();
-                let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
-                let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
-                (groups, stored, held)
-            };
-            // The frozen and active tables' records are frozen cohorts again.
-            assert_eq!(groups, [(0, 0)]);
-            assert_eq!(recovered.core.cohorts.visible().len(), 2);
-            assert!(
-                at_image.retained_run_bytes >= doomed_stored,
-                "kept runs of dropped keyspace uncharged: retained {} < stored {}",
-                at_image.retained_run_bytes,
-                doomed_stored
-            );
-            assert!(
-                at_image.retained_bytes >= doomed_stored + doomed_held,
-                "kept runs + held of dropped keyspace uncharged: retained {} < {}",
-                at_image.retained_bytes,
-                doomed_stored + doomed_held
-            );
-        }
+        let pool = &recovered.core.waves;
+        assert!(pool.picture(r_doomed.id()).unwrap().storage().1 > 0);
+        assert_eq!(recovered.core.cohorts.visible().len(), 2);
         drop(r_doomed);
         drop(recovered.core.cohorts.pause_worker());
-        recovered.close().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn leveled_checkpoint_refuses_to_commit_an_undecodable_manifest() {
-        let dir = scratch("undecodable-manifest");
-        let engine = Engine::in_memory(manual()).unwrap();
-        engine.ks().put(b"a", b"1").unwrap();
-        engine.flush().unwrap();
-        engine.ks().put(b"b", b"2").unwrap();
-        engine.flush().unwrap();
-        let first = engine.checkpoint_to(&dir).unwrap();
-        assert_eq!(first.generation, 1);
-
-        // Invert level-0 flush tags so the encoded manifest fails Manifest::decode.
-        engine
-            .core
-            .write_shared()
-            .only_mut()
-            .levels
-            .reverse_l0_flushes();
-        let err = engine.checkpoint_to(&dir).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Io);
-
-        let recovered = Engine::open(&dir, manual()).unwrap();
-        assert_eq!(
-            recovered.ks().get(b"a").unwrap().as_deref(),
-            Some(&b"1"[..])
-        );
-        assert_eq!(
-            recovered.ks().get(b"b").unwrap().as_deref(),
-            Some(&b"2"[..])
-        );
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

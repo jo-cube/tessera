@@ -85,7 +85,6 @@ fn merge_with_huge_record(len: usize, random: bool) -> (usize, usize) {
     options.memory_limit = Some(256 << 20);
     let engine = Engine::in_memory(options).unwrap();
     let ks = engine.keyspace("data").unwrap();
-    let hold = diagnostics::hold_compaction(&engine);
     for flush in 0..8u32 {
         for i in 0..2_000u32 {
             let key = format!("key{i:05}-{flush}");
@@ -99,7 +98,6 @@ fn merge_with_huge_record(len: usize, random: bool) -> (usize, usize) {
     let before = LIVE.load(SeqCst);
     PEAK.store(before, SeqCst);
     diagnostics::take_peak_build_workspace(&engine);
-    drop(hold);
     engine.wait_for_compaction().unwrap();
     let charged = diagnostics::take_peak_build_workspace(&engine);
     assert_eq!(engine.engine_stats().build_workspace_bytes, 0);

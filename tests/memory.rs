@@ -28,13 +28,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::chunk::CHUNK_BYTES;
 use crate::engine::options::MIN_MEMORY_LIMIT;
-use crate::engine::{
-    CompactionPolicy, Compression, Engine, ErrorKind, Keyspace, Options, UpdateError, WriteBatch,
-};
+use crate::engine::{Compression, Engine, ErrorKind, Keyspace, Options, UpdateError, WriteBatch};
 use crate::ledger::{Account, Ledger};
 use crate::memtable::{ENTRY_OVERHEAD, credit::STEP};
 use crate::test_support::{Rng, Scratch, campaign_seed, edge_keys};
@@ -168,7 +165,6 @@ fn options(limit: usize) -> Options {
         partitions: Some(2),
         target_run_len: 512 << 10,
         bulk_ingest_min: Some(48 << 10),
-        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     }
 }
@@ -304,8 +300,7 @@ impl Model {
                 };
                 assert!(
                     used >= self.bound.writer_ceiling
-                        || self.engine.core.waves.is_some()
-                            && used.saturating_add(reserve) >= self.bound.writer_ceiling,
+                        || used.saturating_add(reserve) >= self.bound.writer_ceiling,
                     "step {step}: refused at {used}, below the writer ceiling {}",
                     self.bound.writer_ceiling
                 );
@@ -314,9 +309,7 @@ impl Model {
                 } else {
                     self.reached.refused_puts += 1;
                     // A refused builder can leave room for ordinary puts.
-                    if self.engine.core.waves.is_none()
-                        || self.ledger().used() >= self.bound.writer_ceiling
-                    {
+                    if self.ledger().used() >= self.bound.writer_ceiling {
                         self.filling = false;
                     }
                 }
@@ -579,14 +572,9 @@ impl Model {
 
 /// Runs `steps` random steps under `options` and checks (a)-(d) after
 /// each; then releases everything and checks that writes succeed again. A
-/// low `level0_stop` makes wide level-0 merges, which may start alone over
-/// the background share. Returns what it reached, for [`assert_reached`].
-fn memory_model(seed: u64, steps: usize, options: Options, level0_stop: Option<usize>) -> Reached {
+fn memory_model(seed: u64, steps: usize, options: Options) -> Reached {
     let scratch = Scratch::new(&format!("memory-model-{seed}"));
     let engine = Engine::open(&scratch.0, options).unwrap();
-    if let Some(stop) = level0_stop {
-        engine.core.gates.level0_stop.store(stop, Ordering::Release);
-    }
     let mut rng = Rng(seed);
     // Enough keys that their records fill the limit.
     let keys = edge_keys(&mut rng, options.memory_limit.unwrap() / (20 << 10), 64);
@@ -669,7 +657,7 @@ fn assert_reached(models: &[Reached]) {
 
 #[test]
 fn memory_model_keeps_the_bound_after_every_step() {
-    assert_reached(&[memory_model(1, 700, options(8 << 20), Some(4))]);
+    assert_reached(&[memory_model(1, 700, options(8 << 20))]);
 }
 
 #[test]
@@ -678,13 +666,13 @@ fn long_memory_model_seeds_3_through_8() {
     let models = (3..9).map(|seed| {
         // Alternate between pressure and several partitions. The smaller
         // arena pages can keep all six seeds below the larger limit.
-        let tight = super::waves::enabled() && seed % 2 == 0;
+        let tight = seed % 2 == 0;
         let options = Options {
             partitions: Some(4),
             background_threads: 3,
             ..options(if tight { 8 << 20 } else { 24 << 20 })
         };
-        memory_model(campaign_seed(seed), 2000, options, None)
+        memory_model(campaign_seed(seed), 2000, options)
     });
     assert_reached(&models.collect::<Vec<_>>());
 }

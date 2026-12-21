@@ -53,9 +53,6 @@ impl<'a> IndexKey<'a> {
         self.len = len;
         Some(())
     }
-    pub fn len(self) -> usize {
-        self.len
-    }
     pub fn cmp(&self, mut other: &[u8]) -> std::cmp::Ordering {
         for &piece in &self.pieces[..self.count] {
             let n = piece.len().min(other.len());

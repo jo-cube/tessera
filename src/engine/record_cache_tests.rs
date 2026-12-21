@@ -8,7 +8,6 @@ use std::thread;
 fn cached() -> Options {
     Options {
         record_cache_size: 1 << 20,
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -47,17 +46,7 @@ fn read(engine: &Engine, ks: &Keyspace, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn compact_all(engine: &Engine) {
-    let options = CompactionPolicy {
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    };
-    let mut workspace = MergeWorkspace::new();
-    while engine
-        .core
-        .compact(options, &mut workspace)
-        .unwrap()
-        .is_some()
-    {}
+    engine.core.waves.tidy(&engine.core);
 }
 
 #[test]
@@ -115,18 +104,10 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     let entry = records(&engine).entry(b"\0k").unwrap();
     // A wave rewrite preserves the generation of the last write.
     // A levels compaction invalidates the whole directory.
-    if engine.core.waves.is_some() {
-        engine.wait_for_compaction().unwrap();
-    } else {
-        compact_all(&engine);
-    }
+    engine.wait_for_compaction().unwrap();
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
     let generation = records(&engine).entry(b"\0k").unwrap().0;
-    if engine.core.waves.is_some() {
-        assert_eq!(generation, entry.0);
-    } else {
-        assert!(generation > entry.0);
-    }
+    assert_eq!(generation, entry.0);
 }
 
 impl Core {

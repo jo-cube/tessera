@@ -6,8 +6,7 @@ fn engine(threads: usize) -> Engine {
         background_threads: threads,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     Engine::start(core, &options, None, None).unwrap()
 }
 
@@ -72,7 +71,7 @@ fn check(reader: &mut Reader<'_>, ks: &Keyspace, expected: &Map) {
 fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
     use crate::test_support::Rng;
     let e = engine(4);
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     let mut spaces = ["a", "b", "c"].map(|n| e.keyspace(n).unwrap());
     let mut maps = [Map::new(), Map::new(), Map::new()];
     for round in 0..9u64 {
@@ -188,7 +187,7 @@ fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
     let (resume, go) = mpsc::channel();
     let finished = ready.clone();
     let go = Mutex::new(go);
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
         if piece.kind == Kind::Gather && piece.index == 1 {
             ready.send(true).unwrap();
@@ -220,7 +219,7 @@ fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
 fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
     let e = engine(2);
     let ks = e.keyspace("panic").unwrap();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     *pool.before.lock().unwrap() = Some(Arc::new(|_| panic!("injected wave failure")));
     ks.put(b"k", b"v").unwrap();
     assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
@@ -245,7 +244,7 @@ fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
 fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
     let e = engine(1);
     let ks = e.ks();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     let attempts = Arc::new(AtomicUsize::new(0));
     let calls = attempts.clone();
     *pool.before.lock().unwrap() = Some(Arc::new(move |_| {
@@ -302,7 +301,7 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
             let e = engine(1);
             let core = e.core.clone();
             let ks = e.ks();
-            let pool = core.waves.as_ref().unwrap();
+            let pool = core.waves.as_ref();
             let (entered, here) = mpsc::channel();
             let (resume, go) = mpsc::channel();
             let go = Mutex::new(go);
@@ -425,7 +424,7 @@ fn deleted_high_keys_prevent_an_ordered_extension() {
     e.flush().unwrap();
     ks.put(b"a", b"valid").unwrap();
     e.flush().unwrap();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     assert_eq!(
         pool.state.lock().unwrap().spaces[&ks.id()].high.as_deref(),
         Some(&b"z"[..])
@@ -478,7 +477,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
         }
         let partitions = e.core.write_all_partitions();
         let shared = e.core.write_shared();
-        let scheduler = e.core.waves.as_ref().unwrap().state.lock().unwrap();
+        let scheduler = e.core.waves.as_ref().state.lock().unwrap();
         let (done, read) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -513,7 +512,7 @@ fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
     a.put(b"k", b"one").unwrap();
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
-    let old = Arc::downgrade(&e.core.waves.as_ref().unwrap().picture(a.id()).unwrap());
+    let old = Arc::downgrade(&e.core.waves.as_ref().picture(a.id()).unwrap());
     let mut idle = e.reader();
     let mut reader = e.reader();
     assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"one"[..]));
@@ -649,7 +648,7 @@ fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
         let core = e.core.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
-            let picture = core.waves.as_ref().unwrap().picture(id).unwrap();
+            let picture = core.waves.as_ref().picture(id).unwrap();
             tx.send(picture.waiting_rows() > 0).unwrap();
         }));
         assert!(e.flush().unwrap().held_bytes > 0);
@@ -729,7 +728,7 @@ fn bottom_stripes_omit_key_filters() {
     }
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     for ks in [&ordered, &random] {
         let pic = pool.picture(ks.id()).unwrap();
         assert_eq!(pic.filtered_files(), vec![(true, 0)]);
@@ -763,8 +762,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.keyspace("views").unwrap();
     // Key-heavy records (keys composed of distinct random vocabulary tokens
@@ -792,7 +790,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     }
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     let active = e.core.read_shared().keyspaces[&ks.id()]
         .dictionaries
         .active()
@@ -834,8 +832,7 @@ fn dictionary_retrains_on_drift_in_waves() {
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     core.dictionary_window_min
         .store(512 << 10, Ordering::Relaxed);
     let e = Engine::start(core, &options, None, None).unwrap();
@@ -889,8 +886,7 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.keyspace("tombstones").unwrap();
     // Create a small bottom stripe first.
@@ -909,7 +905,7 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
     }
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
-    let pic = e.core.waves.as_ref().unwrap().picture(ks.id()).unwrap();
+    let pic = e.core.waves.as_ref().picture(ks.id()).unwrap();
     assert_eq!(pic.filtered_files(), vec![(true, 0)]);
     let mut reader = e.reader();
     let mut count = 0;
@@ -938,12 +934,11 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
         compression: crate::Compression::Uncompressed,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.keyspace("timed").unwrap();
     let id = ks.id();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     for i in 0..512u32 {
         ks.put(&i.to_be_bytes(), &[0; 128]).unwrap();
     }
@@ -1017,7 +1012,6 @@ fn quiet_active_tail_flushes_and_settles_after_silence() {
         let options = Options {
             memtable_size: 32 << 10,
             background_threads: 2,
-            background_compaction: Some(CompactionPolicy::default()),
             partition_key: if partitions.is_some() {
                 PartitionKey::WholeKey
             } else {
@@ -1027,8 +1021,7 @@ fn quiet_active_tail_flushes_and_settles_after_silence() {
             ..Options::default()
         };
         let mut core = Core::new(&options);
-        core.enable_waves();
-        core.waves.as_mut().unwrap().tail_period = Duration::from_millis(25);
+        core.waves.as_mut().tail_period = Duration::from_millis(25);
         let e = Engine::start(core, &options, None, None).unwrap();
         let ks = e.keyspace("quiet").unwrap();
         // Cross 1/8 of the 32 KiB budget with single-key puts across all
@@ -1054,12 +1047,10 @@ fn low_rate_trickle_flushes_at_tail_floor_without_silence() {
     let options = Options {
         memtable_size: 64 << 10,
         background_threads: 2,
-        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     };
     let mut core = Core::new(&options);
-    core.enable_waves();
-    core.waves.as_mut().unwrap().tail_period = Duration::from_millis(40);
+    core.waves.as_mut().tail_period = Duration::from_millis(40);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.keyspace("trickle").unwrap();
     // Cross the 8 KiB tail floor, then trickle tiny writes so the store is
@@ -1090,8 +1081,7 @@ fn streaming_flush_drops_empty_space_tombstones_and_preserves_multi_space_rows()
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
     let deletes_only = e.keyspace("deletes_only").unwrap();
     let ordered = e.keyspace("ordered").unwrap();
@@ -1158,7 +1148,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     // the idle deadline would already allow its gather to complete.
     let (resume, paused) = std::sync::mpsc::channel::<()>();
     let paused = Mutex::new(paused);
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
         if piece.kind == Kind::Gather {
             let _ = paused.lock().unwrap().recv();
@@ -1218,8 +1208,7 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
         memtable_size: 1 << 20,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.keyspace("test").unwrap();
     for i in (0..100u32).rev() {
@@ -1229,19 +1218,14 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     let pin = ledger.charge(Account::Retained, (31 << 20) - ledger.used());
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
-    let pool = engine.core.waves.as_ref().unwrap();
+    let pool = engine.core.waves.as_ref();
     assert!(pool.state.lock().unwrap().parked);
     assert!(pool.status().busy);
     assert!(!pool.eager(&engine.core).unwrap());
     let scratch = crate::test_support::Scratch::new("parked-wave");
     let (core, _) = checkpoint_round_trip(&engine, &options, &scratch.0);
     assert_eq!(
-        core.waves
-            .as_ref()
-            .unwrap()
-            .picture(ks.id())
-            .unwrap()
-            .waiting_rows(),
+        core.waves.as_ref().picture(ks.id()).unwrap().waiting_rows(),
         1
     );
     assert!(pool.state.lock().unwrap().parked);
@@ -1266,8 +1250,7 @@ fn limited_engine(limit: usize) -> Engine {
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     Engine::start(core, &options, None, None).unwrap()
 }
 
@@ -1319,7 +1302,7 @@ fn a_full_store_refuses_atomically_and_a_dropped_space_releases_only_unpinned_da
 fn deletes_reopen_a_full_store_while_readers_and_writers_share_it() {
     let limit = 32 << 20;
     let e = limited_engine(limit);
-    let budget = e.core.waves.as_ref().unwrap().budget.unwrap();
+    let budget = e.core.waves.as_ref().budget.unwrap();
     assert_eq!(budget.cache / (32 << 10), 32);
     assert!(budget.slot >= 2 * budget.piece + budget.cache + crate::chunk::CHUNK_BYTES);
     let k = e.keyspace("rows").unwrap();
@@ -1400,7 +1383,7 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
                 e.ingest_sorted(&batch).unwrap();
             }
         }
-        let pool = e.core.waves.as_ref().unwrap();
+        let pool = e.core.waves.as_ref();
         *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
             if piece.kind == kind && piece.index == 1 {
                 Err(CompactionError::Stale)
@@ -1420,7 +1403,7 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
             ..Options::default()
         };
         let (core, seq) = checkpoint_round_trip(&e, &options, &scratch.0);
-        let resumed = core.waves.as_ref().unwrap();
+        let resumed = core.waves.as_ref();
         *resumed.before.lock().unwrap() = Some(Arc::new(move |p| {
             assert!(p.kind != kind || p.index > 0, "repeated completed interval");
             Ok(())
@@ -1439,7 +1422,7 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
 fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
     let e = engine(1);
     let ks = e.ks();
-    let pool = e.core.waves.as_ref().unwrap();
+    let pool = e.core.waves.as_ref();
     let before = e.snapshot();
     for turn in 0..3u32 {
         let mut batch = WriteBatch::new();

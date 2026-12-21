@@ -140,7 +140,6 @@ fn workload(iterations: usize, long: bool) {
         memtable_size: 4096,
         memory_limit: Some(8 << 20),
         target_run_len: 2048,
-        level_ratio: 2,
         background_threads: 2,
         block_size: 128,
         ..Options::default()
@@ -444,25 +443,14 @@ impl Hooks {
                 }
                 // Neither the flusher nor an ingest holding off rotations
                 // can wait for room it makes itself.
-                Act::Rotate if stage == Stage::Flushing || core.waves.is_some() => {
+                Act::Rotate => {
                     // Test room and rotate under the same partition locks.
                     core.freeze_if(|_| true);
-                }
-                Act::Rotate => {
-                    core.rotate_all(Some(core.cohorts.current_epoch()), 0, true);
                 }
                 Act::Snapshot => self.snapshots.lock().unwrap().push(engine.snapshot()),
                 Act::Settle => {
                     engine.flush().unwrap();
-                    if core.waves.is_some() {
-                        engine.wait_for_compaction().unwrap();
-                    } else {
-                        while engine
-                            .compact(&mut MergeWorkspace::new())
-                            .unwrap()
-                            .is_some()
-                        {}
-                    }
+                    engine.wait_for_compaction().unwrap();
                     self.settles.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -557,13 +545,11 @@ fn ingestion(seed: u64, rounds: usize) {
     let mut rng = Rng(seed);
     let engine = Engine::in_memory(Options {
         partitions: Some(2),
-        max_frozen_memtables: 1 + rng.below(2),
         background_threads: 2,
         ..Options::default()
     })
     .unwrap();
     // Waits at the level-0 stop would add drains.
-    engine.set_level0_stop(usize::MAX / 2);
     let ks = engine.ks();
     let oracle = Oracle::default();
     let hooks = Arc::new(Hooks {

@@ -8,7 +8,7 @@ pub use super::shared_writes::SharedWrites;
 pub use super::stats::{EngineStats, FlushReport, KeyspaceDetail};
 pub use super::worker::BackgroundStatus;
 use super::{CheckpointReport as Report, Engine, Reader};
-pub use crate::chunk::{BuildCounters, Erasure};
+pub use crate::chunk::BuildCounters;
 pub use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage, TreeWork, take_tree_work};
 pub use crate::run::{
     BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
@@ -80,11 +80,7 @@ impl EngineDiagnostics for Engine {
     }
 
     fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core
-            .waves
-            .as_ref()
-            .map(|p| p.status())
-            .or_else(|| self.core.background.as_ref().map(|signal| signal.status()))
+        Some(self.core.waves.status())
     }
 
     fn last_checkpoint(&self) -> Option<Report> {
@@ -175,38 +171,19 @@ type Packed = crate::run::Run<Vec<u8>>;
 /// Every keyspace's runs by level, level 0 first and the bottom level
 /// last: a keyspace with fewer levels adds its levels below level 0 to the
 /// deepest ones, so that every keyspace's bottom level is the last.
-fn aligned_levels<'a>(
-    state: &'a super::SharedState,
-    pictures: Option<&'a Pictures>,
-) -> Vec<Vec<&'a Packed>> {
-    if let Some(pictures) = pictures {
-        let depth = pictures
-            .values()
-            .map(|p| p.depth())
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let mut levels = vec![Vec::new(); depth + 1];
-        for pic in pictures.values() {
-            for (level, file) in pic.files() {
-                if let (Some(n), super::catalog::Data::Packed(run)) = (level, &file.data) {
-                    levels[depth - n].push(run);
-                }
-            }
-        }
-        return levels;
-    }
-    let depth = state
-        .keyspaces
+fn aligned_levels(pictures: &Pictures) -> Vec<Vec<&Packed>> {
+    let depth = pictures
         .values()
-        .map(|space| space.levels.depth())
+        .map(|p| p.depth())
         .max()
-        .unwrap_or(1);
+        .unwrap_or(0)
+        .max(1);
     let mut levels = vec![Vec::new(); depth + 1];
-    for space in state.keyspaces.values() {
-        levels[0].extend(space.levels.level0().runs().map(|r| &r.run));
-        for (n, runs) in space.levels.deeper().iter().rev().enumerate() {
-            levels[depth - n].extend(runs.iter().map(|r| &r.run));
+    for pic in pictures.values() {
+        for (level, file) in pic.files() {
+            if let (Some(n), super::catalog::Data::Packed(run)) = (level, &file.data) {
+                levels[depth - n].push(run);
+            }
         }
     }
     levels
@@ -257,12 +234,10 @@ fn waiting_level(
 /// level last, as [`streaming_shape`] aligns them.
 pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
     let state = engine.core.read_shared();
-    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
+    let pictures = engine.core.waves.pictures();
     let mut dictionaries = std::collections::HashSet::new();
-    let waiting = pictures
-        .as_ref()
-        .map(|pics| waiting_level(pics, &mut dictionaries));
-    let mut levels: Vec<_> = aligned_levels(&state, pictures.as_ref())
+    let waiting = waiting_level(&pictures, &mut dictionaries);
+    let mut levels: Vec<_> = aligned_levels(&pictures)
         .iter()
         .map(|runs| {
             let mut level = LevelMemory {
@@ -292,9 +267,7 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
             level
         })
         .collect();
-    if let Some(waiting) = waiting {
-        levels[0] = waiting;
-    }
+    levels[0] = waiting;
     for space in state.keyspaces.values() {
         if let Some(dictionary) = space.dictionaries.active()
             && dictionaries.insert(dictionary.id)
@@ -311,9 +284,8 @@ pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
 /// (`0` for level 0 through `depth` for the bottom level), returning
 /// `(depth, map)`.
 pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
-    let state = engine.core.read_shared();
-    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
-    let levels = aligned_levels(&state, pictures.as_ref());
+    let pictures = engine.core.waves.pictures();
+    let levels = aligned_levels(&pictures);
     let depth = levels.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
     for (level, runs) in levels.iter().enumerate() {
@@ -347,9 +319,8 @@ pub struct StreamingShape {
 /// engine, over every keyspace: levels align at the bottom, as in
 /// [`levels`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
-    let state = engine.core.read_shared();
-    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
-    let levels = aligned_levels(&state, pictures.as_ref());
+    let pictures = engine.core.waves.pictures();
+    let levels = aligned_levels(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
     // counts once however many views of it are published.
@@ -368,7 +339,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let bottom_runs = physical_bottom.len();
     let bottom_bytes: usize = physical_bottom.iter().map(|run| run.stored_len()).sum();
     let mut counts: Vec<_> = levels.iter().map(Vec::len).collect();
-    let max_overlap = if let Some(pictures) = &pictures {
+    let max_overlap = {
         counts[0] = pictures
             .values()
             .map(|p| p.files().filter(|(level, _)| level.is_none()).count())
@@ -387,18 +358,8 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
             })
             .max()
             .unwrap_or(0)
-    } else {
-        state
-            .keyspaces
-            .values()
-            .map(|space| super::deepest_overlap(&space.runs))
-            .max()
-            .unwrap_or(0)
     };
-    let waiting = pictures
-        .as_ref()
-        .map(|p| waiting_level(p, &mut Default::default()))
-        .unwrap_or_default();
+    let waiting = waiting_level(&pictures, &mut Default::default());
     StreamingShape {
         max_overlap,
         level0_runs: counts[0],
@@ -414,42 +375,13 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     }
 }
 
-/// Sequence erasure in leveled bottom jobs. Zero for wave catalogs.
-pub fn erasure(engine: &Engine) -> Erasure {
-    engine.core.chunks.erasure_counters()
-}
-
-pub use crate::chunk::CopyForward;
-
-/// What merges into the bottom level copied forward.
-pub fn copy_forward(engine: &Engine) -> CopyForward {
-    engine.core.chunks.copy_counters()
-}
-
 pub use crate::run::SegmentSample;
-pub use crate::run::copy_audit::SegmentCopy;
-
-/// Starts auditing, for every later merge into the bottom level in this
-/// process, which bottom input blocks could be copied verbatim.
-pub fn enable_copy_audit() {
-    crate::run::copy_audit::enable();
-}
-
-/// Drains the bottom input segments audited so far, one entry per segment
-/// and merge (a segment split between parallel builders appears twice), and
-/// the raw bytes of the other (upper-level) inputs' blocks those merges
-/// decoded.
-pub fn take_copy_audit() -> (Vec<SegmentCopy>, u64) {
-    crate::run::copy_audit::take()
-}
-
 /// Every `every`-th Zstandard segment of every keyspace's bottom-level
 /// physical runs, decoded, with its dictionary and the builder's
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
-    let state = engine.core.read_shared();
-    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
-    let levels = aligned_levels(&state, pictures.as_ref());
+    let pictures = engine.core.waves.pictures();
+    let levels = aligned_levels(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
     let mut ordinal = 0usize;
@@ -465,9 +397,8 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 
 /// Raw block bytes of every keyspace's bottom-level physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
-    let state = engine.core.read_shared();
-    let pictures = engine.core.waves.as_ref().map(|pool| pool.pictures());
-    let levels = aligned_levels(&state, pictures.as_ref());
+    let pictures = engine.core.waves.pictures();
+    let levels = aligned_levels(&pictures);
     let bottom = levels.last().map_or(&[][..], Vec::as_slice);
     unique(bottom).map(|run| run.raw_len()).sum()
 }
@@ -483,155 +414,11 @@ pub(super) fn observe_flush(core: &super::Core) {
         observer("flush_after_build", core.stats());
     }
 }
-pub(super) fn observe(reason: &str, stats: EngineStats) {
-    if let Some(observer) = MEMORY_OBSERVER.get() {
-        observer(reason, stats);
-    }
-}
-/// One completed bottom job, including all its separately published pieces.
-#[derive(Clone, Copy, Debug)]
-pub struct BottomJob {
-    /// Atomic range publications.
-    pub pieces: usize,
-    /// Stored bytes of bottom inputs rewritten, counted once.
-    pub bottom_bytes: usize,
-    /// Stored output of all pieces.
-    pub output_bytes: usize,
-    /// Largest piece output, including held metadata, before publication.
-    pub peak_output_bytes: usize,
-}
-static JOB_OBSERVER: std::sync::OnceLock<fn(BottomJob)> = std::sync::OnceLock::new();
-/// Install the repository tool's per-job counter sink.
-pub fn set_bottom_job_observer(observer: fn(BottomJob)) {
-    assert!(JOB_OBSERVER.set(observer).is_ok());
-}
-pub(super) fn bottom_job(
-    pieces: usize,
-    bottom_bytes: usize,
-    output_bytes: usize,
-    peak_output_bytes: usize,
-) {
-    if let Some(observer) = JOB_OBSERVER.get() {
-        observer(BottomJob {
-            pieces,
-            bottom_bytes,
-            output_bytes,
-            peak_output_bytes,
-        });
-    }
-}
-
-/// Activity within a single publication, including budgeted parts.
-#[derive(Default)]
-pub(super) struct BuildActivity {
-    active: std::sync::atomic::AtomicUsize,
-    peak: std::sync::atomic::AtomicUsize,
-    parts: std::sync::atomic::AtomicUsize,
-    busy: std::sync::atomic::AtomicU64,
-    limited: std::sync::atomic::AtomicBool,
-}
-
-impl BuildActivity {
-    pub(super) fn measure<T>(&self, build: impl FnOnce() -> T) -> T {
-        use std::sync::atomic::Ordering::Relaxed;
-        let active = self.active.fetch_add(1, Relaxed) + 1;
-        self.peak.fetch_max(active, Relaxed);
-        let started = std::time::Instant::now();
-        let result = build();
-        self.active.fetch_sub(1, Relaxed);
-        self.busy
-            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        result
-    }
-
-    pub(super) fn planned(&self, parts: usize, limited: bool) {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.parts.store(parts, Relaxed);
-        self.limited.store(limited, Relaxed);
-    }
-
-    pub(super) fn record(&self, job: &mut PieceJob) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.limited.load(Relaxed) {
-            job.mode = "workspace";
-        }
-        let parts = self.parts.load(Relaxed);
-        if parts > 1 {
-            job.pieces = parts;
-            job.max_active = self.peak.load(Relaxed);
-            job.piece_build_ns = self.busy.load(Relaxed);
-        }
-    }
-}
-
-/// Per-job piece concurrency and admission statistics.
-#[derive(Clone, Debug)]
-pub struct PieceJob {
-    /// Execution path: `"concurrent"`, `"serial"`, or `"single"`. A build
-    /// forced to one worker by partition scratch or workspace reports `"workspace"`.
-    pub mode: &'static str,
-    /// Destination level index, or `usize::MAX` if not a level.
-    pub dest_level: usize,
-    /// Whether the destination is the bottom level.
-    pub bottom: bool,
-    /// Number of build pieces, including parts of a single publication.
-    pub pieces: usize,
-    /// Peak simultaneous builders for one publication, or peak admitted
-    /// pieces when the merge publishes several ranges.
-    pub max_active: usize,
-    /// Total job wall time in nanoseconds.
-    pub wall_ns: u64,
-    /// Sum of individual piece build times in nanoseconds.
-    pub piece_build_ns: u64,
-    /// Pieces that waited in admission for capacity.
-    pub waited_pieces: usize,
-    /// Total worker-thread nanoseconds spent waiting in admission for capacity.
-    pub take_wait_ns: u64,
-    /// Pipeline shared capacity in bytes (`0` outside the concurrent pipeline).
-    pub capacity: usize,
-    /// Per-piece output budget floor in bytes (`0` outside the concurrent pipeline).
-    pub output_budget: usize,
-    /// Initial per-piece output requests in bytes.
-    pub requests: Vec<usize>,
-    /// Piece retries after an output limit was reached.
-    pub retries: usize,
-    /// Stored input bytes of this merge.
-    pub input_bytes: usize,
-    /// Stored output bytes of this merge.
-    pub output_bytes: usize,
-}
-static PIECE_JOB_OBSERVER: std::sync::OnceLock<fn(PieceJob)> = std::sync::OnceLock::new();
-/// Install the repository tool's per-merge piece concurrency sink.
-pub fn set_piece_job_observer(observer: fn(PieceJob)) {
-    assert!(PIECE_JOB_OBSERVER.set(observer).is_ok());
-}
-pub(super) fn piece_job(job: PieceJob) {
-    if let Some(observer) = PIECE_JOB_OBSERVER.get() {
-        observer(job);
-    }
-}
-
 /// Concurrent-piece memory and writer-backpressure counters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Maintenance {
-    /// Current unpublished bytes, including conservative metadata allowances.
-    pub unpublished_bytes: usize,
-    /// Peak of that counter, measured before output copies are allocated.
-    pub peak_unpublished_bytes: usize,
-    /// Largest job's aggregate output allowance.
-    pub output_limit: usize,
-    /// Largest sum of running pieces' output reservations.
-    pub peak_reserved_bytes: usize,
-    /// Most simultaneously building pieces.
-    pub peak_active_pieces: usize,
-    /// Pieces retried after an estimate proved too small.
-    pub piece_retries: usize,
-    /// Sum of writer nanoseconds waiting at admission, frozen tables and L0 stop.
+    /// Writer nanoseconds waiting at admission or for frozen tables.
     pub writer_wait_ns: u64,
-    /// Writer waits at the level-0 stop (one per loop iteration).
-    pub level0_waits: u64,
-    /// Writer nanoseconds waiting at the level-0 stop.
-    pub level0_wait_ns: u64,
     /// Writer nanoseconds waiting on frozen memtable flushes.
     pub flush_wait_ns: u64,
     /// Flush worker nanoseconds spent building and publishing flushes.
@@ -664,12 +451,6 @@ pub struct Maintenance {
     pub grouped_writes: u64,
     /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
     pub write_group_sizes: [u64; super::write_queue::GROUP_SIZE_BUCKETS],
-    /// Output bytes published by timing- or pressure-driven compactions.
-    pub forced_compaction_bytes: u64,
-    /// Output bytes published by the tail cascades of complete passes.
-    pub tail_compaction_bytes: u64,
-    /// Merges of two small neighbouring runs.
-    pub neighbour_merges: u64,
     /// Dictionary training attempts that compared a candidate.
     pub dictionary_trainings: u64,
     /// Of those, attempts that adopted the candidate.
@@ -685,19 +466,10 @@ pub struct Maintenance {
 pub fn maintenance(engine: &Engine) -> Maintenance {
     use std::sync::atomic::Ordering::Relaxed;
     let p = &engine.core.resources;
-    let (current, peak) = p.outputs.snapshot();
     let records = engine.core.records.as_ref();
     let (hits, misses) = records.map_or((0, 0), |records| records.lookups());
     Maintenance {
-        unpublished_bytes: current,
-        peak_unpublished_bytes: peak,
-        output_limit: p.output_limit.load(Relaxed),
-        peak_reserved_bytes: p.peak_reserved.load(Relaxed),
-        peak_active_pieces: p.peak_active.load(Relaxed),
-        piece_retries: p.piece_retries.load(Relaxed),
         writer_wait_ns: p.writer_wait_ns.load(Relaxed),
-        level0_waits: p.level0_waits.load(Relaxed),
-        level0_wait_ns: p.level0_wait_ns.load(Relaxed),
         flush_wait_ns: p.flush_wait_ns.load(Relaxed),
         flush_busy_ns: p.flush_busy_ns.load(Relaxed),
         merge_busy_ns: p.merge_busy_ns.load(Relaxed),
@@ -712,9 +484,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
         write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),
-        forced_compaction_bytes: p.forced_compaction_bytes.load(Relaxed),
-        tail_compaction_bytes: p.tail_compaction_bytes.load(Relaxed),
-        neighbour_merges: p.neighbour_merges.load(Relaxed),
         dictionary_trainings: p.dictionary_trainings.load(Relaxed),
         dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
@@ -723,39 +492,16 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
     }
 }
 
-/// Generation cascades opened by live keyspaces on the leveled path.
-/// With wave catalogs, the current number of keyspaces owing a final
+/// Number of keyspaces that owe a final
 /// fold, including single stripes due for a dictionary rewrite.
 pub fn cascades(engine: &Engine) -> u64 {
-    if let Some(pool) = &engine.core.waves {
-        return pool.pending_folds();
-    }
-    let state = engine.core.read_shared();
-    state
-        .keyspaces
-        .values()
-        .map(|space| space.levels.cascades)
-        .sum()
-}
-
-/// Output bytes published by timing- or pressure-driven compactions.
-pub fn forced_compaction_bytes(engine: &Engine) -> u64 {
-    engine
-        .core
-        .resources
-        .forced_compaction_bytes
-        .load(std::sync::atomic::Ordering::Relaxed)
+    engine.core.waves.pending_folds()
 }
 
 /// Returns the peak level-0 ticket count (waiting rows in any one wave
 /// catalog), resetting the peak to the current count.
 pub fn take_max_level0_flushes(engine: &Engine) -> usize {
-    if let Some(pool) = &engine.core.waves {
-        return pool.take_peak_waiting();
-    }
-    let mut shared = engine.core.write_shared();
-    let current = shared.level0_flushes;
-    std::mem::replace(&mut shared.max_level0_flushes, current)
+    engine.core.waves.take_peak_waiting()
 }
 
 /// Resets the recorded peak of charged build workspace to the current
@@ -766,27 +512,14 @@ pub fn take_peak_build_workspace(engine: &Engine) -> usize {
 
 /// Flush groups the deepest keyspace's level 0 holds runs of now.
 pub fn level0_flushes(engine: &Engine) -> usize {
-    if let Some(pool) = &engine.core.waves {
-        return pool
-            .pictures()
-            .values()
-            .map(|p| p.waiting_rows())
-            .max()
-            .unwrap_or(0);
-    }
-    engine.core.read_shared().level0_flushes
-}
-
-/// Only the leveled scheduler uses this lock. On that path it holds
-/// off new compaction jobs until the guard drops, after any job in
-/// progress has begun. Writers still stop at the level-0 stop, so a caller
-/// that writes while holding it must stay below the stop or deadlock.
-pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
     engine
         .core
-        .compacting
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .waves
+        .pictures()
+        .values()
+        .map(|p| p.waiting_rows())
+        .max()
+        .unwrap_or(0)
 }
 
 /// Performs one eager compaction step with the caller's workspace, and
@@ -801,12 +534,9 @@ pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
 ///
 /// # Panics
 /// Panics if the state lock is poisoned or a synchronous builder panics.
-pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::Result<bool> {
-    if let Some(pool) = &engine.core.waves {
-        let _open = engine.shared.enter()?;
-        return Ok(pool.eager(&engine.core)?);
-    }
-    Ok(engine.core.compact_step(workspace)?.is_some())
+pub fn compact_step(engine: &Engine, _workspace: &mut MergeWorkspace) -> crate::Result<bool> {
+    let _open = engine.shared.enter()?;
+    Ok(engine.core.waves.eager(&engine.core)?)
 }
 
 /// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
@@ -815,15 +545,7 @@ pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::R
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
     let (rotations, timing_rotations) = core.cohorts.counts();
-    (
-        rotations,
-        core.read_shared()
-            .keyspaces
-            .values()
-            .map(|s| s.levels.next_flush())
-            .sum(),
-        timing_rotations,
-    )
+    (rotations, 0, timing_rotations)
 }
 
 #[cfg(test)]
@@ -834,7 +556,6 @@ mod streaming_tests {
     #[test]
     fn point_filter_probes_exclude_range_and_sequence_pruning() {
         let engine = Engine::in_memory(Options {
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -848,7 +569,7 @@ mod streaming_tests {
         assert!(reader.get(&ks, b"b").unwrap().is_none());
         // A packed bottom row has no key filter. Only the newer
         // waiting row contributes a probe on that layout.
-        let probes = if engine.core.waves.is_some() { 1 } else { 2 };
+        let probes = 1;
         assert_eq!(reader.counters().filter_probes, probes);
         assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"new"[..]));
         assert_eq!(reader.counters().filter_probes, probes + 1);
@@ -866,7 +587,6 @@ mod streaming_tests {
     #[test]
     fn streaming_shape_reports_key_overlap_not_flush_count() {
         let engine = Engine::in_memory(Options {
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -876,11 +596,7 @@ mod streaming_tests {
             engine.flush().unwrap();
         }
         let shape = streaming_shape(&engine);
-        if engine.core.waves.is_some() {
-            assert_eq!((shape.level0_runs, shape.bottom_runs), (0, 3));
-        } else {
-            assert_eq!(shape.level0_runs, 3);
-        }
+        assert_eq!((shape.level0_runs, shape.bottom_runs), (0, 3));
         assert_eq!(shape.max_overlap, 1);
         assert_eq!(shape.max_overlap, engine.engine_stats().max_overlap);
     }
@@ -888,7 +604,6 @@ mod streaming_tests {
     #[test]
     fn block_observer_reports_run_levels_crc_and_false_positives() {
         let engine = Engine::in_memory(Options {
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -902,7 +617,7 @@ mod streaming_tests {
         assert!(depth >= 1);
         assert_eq!(map.len(), 1);
         let (&run_id, &level) = map.iter().next().unwrap();
-        assert_eq!(level, usize::from(engine.core.waves.is_some()));
+        assert_eq!(level, usize::from(true));
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);
@@ -927,16 +642,10 @@ mod streaming_tests {
         let counters = reader.counters();
         assert_eq!(counters.blocks_loaded as usize, events.len());
         assert!(counters.crc_bytes > 0);
-        if engine.core.waves.is_some() {
-            assert_eq!(
-                (counters.filter_probes, counters.filter_false_positives),
-                (0, 0)
-            );
-        } else {
-            assert!(counters.filter_probes >= 2_000);
-            assert!(counters.filter_false_positives > 0);
-            assert!(counters.filter_false_positives < 100);
-        }
+        assert_eq!(
+            (counters.filter_probes, counters.filter_false_positives),
+            (0, 0)
+        );
         assert!(maintenance(&engine).write_locks >= 2_000);
     }
 }
@@ -959,27 +668,6 @@ static PUBLICATION_OBSERVER: std::sync::OnceLock<fn(Publication)> = std::sync::O
 /// lock: the callback must not call back into the engine.
 pub fn set_publication_observer(observer: fn(Publication)) {
     assert!(PUBLICATION_OBSERVER.set(observer).is_ok());
-}
-
-pub(super) fn observe_publication(id: u32, old: &super::RunDirectory, new: &super::RunDirectory) {
-    if let Some(observer) = PUBLICATION_OBSERVER.get() {
-        let identities = |directory: &super::RunDirectory| -> std::collections::BTreeSet<u64> {
-            directory
-                .group_slices()
-                .flat_map(|(_, _, runs)| runs.iter())
-                .map(|r| r.run.cache_identity())
-                .collect()
-        };
-        let removed = identities(old)
-            .difference(&identities(new))
-            .copied()
-            .collect();
-        observer(Publication {
-            keyspace: id,
-            generation: new.generation(),
-            removed,
-        });
-    }
 }
 
 pub(super) fn observe_catalog(
@@ -1017,13 +705,10 @@ pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
         .read_shared()
         .keyspaces
         .iter()
-        .map(|(&id, s)| {
+        .map(|(&id, _)| {
             (
                 id,
-                engine.core.waves.as_ref().map_or_else(
-                    || s.directory.generation(),
-                    |pool| pool.picture(id).map_or(0, |p| p.generation),
-                ),
+                engine.core.waves.picture(id).map_or(0, |p| p.generation),
             )
         })
         .collect()
@@ -1063,7 +748,6 @@ mod cache_trace_tests {
         for compression in [Compression::Zstd, Compression::Uncompressed] {
             let engine = Engine::in_memory(Options {
                 compression,
-                background_compaction: None,
                 ..Options::default()
             })
             .unwrap();
@@ -1116,7 +800,6 @@ mod cache_trace_tests {
         static EVENTS: Mutex<Vec<Publication>> = Mutex::new(Vec::new());
         set_publication_observer(|p| EVENTS.lock().unwrap().push(p));
         let engine = Engine::in_memory(Options {
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -1143,19 +826,14 @@ mod cache_trace_tests {
             .unwrap();
         assert!(!second.removed.contains(&source));
         drop(events);
-        if let Some(pool) = &engine.core.waves {
-            // An ordered extension needs no rewrite. Overwrite the first
-            // key, then track the fold independently of record invalidation.
-            ks.put(b"a", b"first").unwrap();
-            engine.flush().unwrap();
-            let overwrite = directory_generations(&engine)[0].1;
-            pool.tidy(&engine.core);
-            assert_eq!(directory_generations(&engine)[0].1, overwrite);
-        } else {
-            let mut merge = MergeWorkspace::new();
-            while compact_step(&engine, &mut merge).unwrap() {}
-            engine.wait_for_compaction().unwrap();
-        }
+        let pool = &engine.core.waves;
+        // An ordered extension needs no rewrite. Overwrite the first
+        // key, then track the fold independently of record invalidation.
+        ks.put(b"a", b"first").unwrap();
+        engine.flush().unwrap();
+        let overwrite = directory_generations(&engine)[0].1;
+        pool.tidy(&engine.core);
+        assert_eq!(directory_generations(&engine)[0].1, overwrite);
         let generation = directory_generations(&engine)[0].1;
         assert_ne!(generation, second_generation);
         assert!(

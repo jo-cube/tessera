@@ -198,11 +198,7 @@ impl Manifest {
             })
             .sum();
         let metadata = self.metadata.as_deref().unwrap_or_default();
-        let catalog_bytes = if self.catalog.is_empty() {
-            0
-        } else {
-            8 + self.waiting.len() * 36 + self.catalog.len()
-        };
+        let catalog_bytes = 8 + self.waiting.len() * 36 + self.catalog.len();
         let mut bytes = Vec::with_capacity(
             MANIFEST_HEADER_LEN
                 + table_len
@@ -290,16 +286,14 @@ impl Manifest {
             bytes.extend_from_slice(min);
             bytes.extend_from_slice(max);
         }
-        if !self.catalog.is_empty() {
-            bytes.extend_from_slice(&(self.waiting.len() as u64).to_le_bytes());
-            for entry in &self.waiting {
-                bytes.extend_from_slice(&entry.id.to_le_bytes());
-                bytes.extend_from_slice(&entry.len.to_le_bytes());
-                bytes.extend_from_slice(&entry.records.to_le_bytes());
-                bytes.extend_from_slice(&entry.sum.to_le_bytes());
-            }
-            bytes.extend_from_slice(&self.catalog);
+        bytes.extend_from_slice(&(self.waiting.len() as u64).to_le_bytes());
+        for entry in &self.waiting {
+            bytes.extend_from_slice(&entry.id.to_le_bytes());
+            bytes.extend_from_slice(&entry.len.to_le_bytes());
+            bytes.extend_from_slice(&entry.records.to_le_bytes());
+            bytes.extend_from_slice(&entry.sum.to_le_bytes());
         }
+        bytes.extend_from_slice(&self.catalog);
         bytes.extend_from_slice(metadata);
         let sum = crc(&[&bytes]);
         bytes.extend_from_slice(&sum.to_le_bytes());
@@ -328,6 +322,9 @@ impl Manifest {
         let body = bytes.len() - 4;
         if crc(&[&bytes[..body]]).to_le_bytes() != bytes[body..] {
             return Err(Damage::Checksum);
+        }
+        if lengths.catalog == 0 {
+            return Err(Damage::MissingCatalog);
         }
         let has_metadata = u32_at(12) & MANIFEST_METADATA != 0;
         let next_run_id = u64_at(40);
@@ -467,37 +464,35 @@ impl Manifest {
         }
         let mut waiting = Vec::new();
         let mut catalog = &bytes[bounds_end..body - lengths.metadata as usize];
-        if !catalog.is_empty() {
-            let mut seen = HashSet::new();
-            let mut input = crate::persist::Decoder(catalog);
-            let count = input.count().ok_or(Damage::Order)?;
-            for _ in 0..count {
-                let id = input.id().ok_or(Damage::Order)?;
-                let len = input.word().ok_or(Damage::Order)?;
-                let records = input.word().ok_or(Damage::Order)?;
-                let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::Order)?);
-                input.0 = &input.0[4..];
-                if id as u64 == 0
-                    || id as u64 >= next_run_id
-                    || !seen.insert(id)
-                    || ids.contains_key(&id)
-                    || len < 8
-                    || len > u32::MAX as u64 * 4
-                    || records > len / 7
-                {
-                    return Err(Damage::Order);
-                }
-                waiting.push(WaitingEntry {
-                    id,
-                    len,
-                    records,
-                    sum,
-                });
-            }
-            catalog = input.0;
-            if catalog.len() < 8 {
+        let mut seen = HashSet::new();
+        let mut input = crate::persist::Decoder(catalog);
+        let count = input.count().ok_or(Damage::Order)?;
+        for _ in 0..count {
+            let id = input.id().ok_or(Damage::Order)?;
+            let len = input.word().ok_or(Damage::Order)?;
+            let records = input.word().ok_or(Damage::Order)?;
+            let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::Order)?);
+            input.0 = &input.0[4..];
+            if id as u64 == 0
+                || id as u64 >= next_run_id
+                || !seen.insert(id)
+                || ids.contains_key(&id)
+                || len < 8
+                || len > u32::MAX as u64 * 4
+                || records > len / 7
+            {
                 return Err(Damage::Order);
             }
+            waiting.push(WaitingEntry {
+                id,
+                len,
+                records,
+                sum,
+            });
+        }
+        catalog = input.0;
+        if catalog.len() < 8 {
+            return Err(Damage::Order);
         }
         Ok(Self {
             generation: u64_at(16),
@@ -560,7 +555,7 @@ fn decode_tables(
     Ok(tables)
 }
 
-/// Maximum level depth a keyspace can hold with `level_ratio >= 2`.
+/// Bound on the depth field in a manifest.
 const MAX_DEPTH: usize = 64;
 
 /// Decodes and checks the keyspace table: `count` entries filling `table`

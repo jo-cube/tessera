@@ -10,15 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::engine::{
-    CompactionPolicy, Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace,
-    MAX_KEY_LEN, MergeWorkspace, Options, Snapshot,
+    Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN, Options,
+    Snapshot,
 };
 
 /// The defaults without the background worker: these tests flush and
 /// compact by hand and count what each step leaves.
 fn manual() -> Options {
     Options {
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -136,7 +135,6 @@ fn sequence_numbers_continue_across_flushes() {
 fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
     let engine = Engine::in_memory(Options {
         memtable_size: 200,
-        max_frozen_memtables: 1,
         ..manual()
     })
     .unwrap();
@@ -402,15 +400,11 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let full_tables = total * charge / BUDGET as u64;
     assert!(stats.flushes >= full_tables.div_ceil(2), "{stats:?}");
     assert!(stats.flushes <= 2 * full_tables + 2, "{stats:?}");
-    if engine.core.waves.is_some() {
-        // A wave can split or gather files. Count published records
-        // before gathering and verify the entire unique key set after it.
-        assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
-        engine.wait_for_compaction().unwrap();
-        assert_eq!(engine.stats().logical_bytes as u64, total * 105);
-    } else {
-        assert_eq!(stats.runs as u64, stats.flushes);
-    }
+    // A wave can split or gather files. Count published records
+    // before gathering and verify the entire unique key set after it.
+    assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
+    engine.wait_for_compaction().unwrap();
+    assert_eq!(engine.stats().logical_bytes as u64, total * 105);
     for writer in 0..WRITERS {
         for at in [0, EACH / 2, EACH - 1] {
             let found = engine.ks().get(&key(writer, at)).unwrap().unwrap();
@@ -784,14 +778,11 @@ fn engine_model(seeds: u64, counted: bool) {
         let budget = [1_500, 6_000, 40_000][rng.below(3)];
         let engine = Engine::in_memory(Options {
             memtable_size: budget,
-            max_frozen_memtables: 2,
             bulk_ingest_min: None,
             background_threads: 1 + rng.below(4),
-            level_ratio: [2, 4, 10][rng.below(3)],
             target_run_len: [1, 512, 1 << 20][rng.below(3)],
 
             last_seq: 0,
-            background_compaction: None,
 
             compression: [Compression::Zstd, Compression::Uncompressed][rng.below(2)],
             block_size: [64, 1 << 10, 4 << 10][rng.below(3)],
@@ -866,11 +857,7 @@ fn engine_model(seeds: u64, counted: bool) {
 #[test]
 fn the_defaults_compact_in_the_background() {
     let defaults = Options::default();
-    assert_eq!(
-        defaults.background_compaction,
-        Some(CompactionPolicy::default())
-    );
-    assert_eq!(CompactionPolicy::default().max_overlap, 8);
+    assert!(defaults.background_threads > 0);
     assert_eq!(
         (defaults.compression, defaults.block_size),
         (Compression::Zstd, 1024)
@@ -939,13 +926,7 @@ fn adaptive_compression_accepts_every_compressed_target() {
             }
             engine.flush().unwrap();
         }
-        let mut workspace = MergeWorkspace::new();
-        while engine
-            .core
-            .compact(CompactionPolicy::default(), &mut workspace)
-            .unwrap()
-            .is_some()
-        {}
+        engine.wait_for_compaction().unwrap();
         let found = engine.ks().get(&7u32.to_be_bytes()).unwrap();
         assert_eq!(
             found.unwrap(),
@@ -974,10 +955,6 @@ fn closing_an_idle_engine_succeeds() {
 fn snapshots_stay_readable_while_and_after_the_engine_closes() {
     let engine = Engine::in_memory(Options {
         memtable_size: 16 << 10,
-        background_compaction: Some(CompactionPolicy {
-            max_overlap: 1,
-            ..CompactionPolicy::default()
-        }),
         ..Options::default()
     })
     .unwrap();

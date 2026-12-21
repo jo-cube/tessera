@@ -1,6 +1,5 @@
 use super::*;
-use crate::engine::{RunDirectory, pages::page_count, published};
-use crate::run::{LogicalCursor, LogicalWorkspace, latest_from};
+use crate::engine::pages::page_count;
 
 const N: u32 = 8192;
 
@@ -12,33 +11,11 @@ fn catalog_work_counts() {
     let files: Vec<_> = (0..32)
         .map(|i| packed(&pool, &data(i * 256..i * 256 + 256, 1)))
         .collect();
-    let old: Vec<_> = published(files.clone()).collect();
-    let dir = RunDirectory::build(&old);
     let batch = Batch::packed(&pool, files);
     let before = page_count();
     c.flush(1, 1, Some(1), batch).unwrap();
     println!("settled flush pages={}", page_count() - before);
-    let settled = measure("settled", &c.current);
-    let mut blocks = (0, 0);
-    for k in probes() {
-        let mut pts = LogicalWorkspace::default();
-        let key = k.to_be_bytes();
-        assert!(
-            latest_from(dir.lookup(), &key, &mut pts, None)
-                .unwrap()
-                .is_some()
-        );
-        blocks.0 += pts.blocks_loaded();
-        let mut ws = LogicalWorkspace::default();
-        let mut cursor = LogicalCursor::grouped(&dir, dir.groups(), &mut ws);
-        cursor.seek(&key).unwrap();
-        for _ in 0..100 {
-            assert!(cursor.next_record().unwrap().is_some());
-        }
-        blocks.1 += ws.blocks_loaded();
-    }
-    println!("directory blocks={blocks:?}");
-    assert_eq!(settled, blocks);
+    measure("settled", &c.current);
     let mut flush = vec![];
     for id in 2..18 {
         let d = data((0..N).filter(|k| (*k as u64 + id).is_multiple_of(23)), id);
@@ -69,7 +46,7 @@ fn catalog_work_counts() {
         println!("piece={index} fold pages={a} gather pages={b}");
     }
     measure("half", &c.current);
-    drop((c, old, dir));
+    drop(c);
     assert_eq!(pool.ledger().used(), 0);
 }
 

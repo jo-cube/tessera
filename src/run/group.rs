@@ -45,6 +45,7 @@ pub(super) struct GroupCursor<'a> {
 
 impl<'a> GroupCursor<'a> {
     /// A group of the one run `cursor` reads, at `position`.
+    #[cfg(test)]
     pub(super) fn one(cursor: RunCursor<'a>, position: usize) -> Self {
         Self {
             cursor,
@@ -78,6 +79,7 @@ impl<'a> GroupCursor<'a> {
     }
 
     /// Positions at the first record at or above `target`, without a bound.
+    #[cfg(test)]
     pub(super) fn seek(&mut self, target: &[u8]) -> Result<(), CorruptRun> {
         self.enter(target);
         self.closed = false;
@@ -220,15 +222,6 @@ impl<'a> GroupCursor<'a> {
 
     pub(super) fn current_run(&self) -> &RunCursor<'a> {
         &self.cursor
-    }
-
-    /// The cursor of a run given alone, for copying its blocks forward.
-    pub(super) fn single(&mut self) -> Option<&mut RunCursor<'a>> {
-        self.runs.is_none().then_some(&mut self.cursor)
-    }
-
-    pub(super) fn single_ref(&self) -> Option<&RunCursor<'a>> {
-        self.runs.is_none().then_some(&self.cursor)
     }
 
     pub(super) fn head_record(&self) -> Option<Record<'_>> {

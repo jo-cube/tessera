@@ -4,7 +4,7 @@
 //! compaction, checks every read path against a version oracle and prints
 //! long-format CSV rows. See tools/README.md.
 //!
-//! `counters [--variant LABEL] [--settle] [--scale SHIFT] [--copy-audit]
+//! `counters [--variant LABEL] [--settle] [--scale SHIFT]
 //! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
 //! [--shared-writes] [--tree] [SCENARIO...]`
@@ -198,7 +198,6 @@ const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 type SampleProbe = fn(&str, &[SegmentSample]);
 
 struct Flags {
-    copy_audit: bool,
     c2: bool,
     dict_scope: bool,
     sample_probe: Option<SampleProbe>,
@@ -214,7 +213,6 @@ struct Flags {
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            copy_audit: false,
             c2: false,
             dict_scope: false,
             sample_probe: None,
@@ -228,8 +226,6 @@ impl Default for Flags {
         }
     }
 }
-
-static BOTTOM_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn level_label(level: usize, depth: usize) -> String {
     if level == depth {
@@ -751,28 +747,6 @@ fn probe_reuse(
     }
 }
 
-/// One row per audited bottom input segment, then the bottom work totals.
-fn print_copy_audit(name: &str, variant: &str) {
-    let (segments, other_raw) = diagnostics::take_copy_audit();
-    println!("copy_other,{name},{variant},{other_raw}");
-    for s in segments {
-        println!(
-            "copy_segment,{name},{variant},{},{},{},{},{},{},{},{},{},{},{}",
-            s.blocks,
-            s.raw,
-            s.stored,
-            s.copyable_blocks,
-            s.copyable_raw,
-            s.copyable_stored,
-            s.only_seq,
-            s.only_tombstone,
-            s.seq_and_tombstone,
-            s.touched,
-            s.edge
-        );
-    }
-}
-
 fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
     const RAW_TARGET: usize = 64 << 20;
     let raw = diagnostics::bottom_raw(engine);
@@ -1004,23 +978,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             );
         }
     }
-    let c = diagnostics::copy_forward(&engine);
-    println!(
-        "copy,{name},{variant},{},{},{},{},{},{},{},{}",
-        c.blocks,
-        c.raw,
-        c.stored,
-        c.segments,
-        c.inherited,
-        c.input_blocks,
-        c.input_raw,
-        c.input_segments
-    );
-    let e = diagnostics::erasure(&engine);
-    println!(
-        "erasure,{name},{variant},{},{},{},{},{}",
-        e.records, e.erased, e.probes, e.kept_unfiltered, e.kept_filtered
-    );
     let levels = diagnostics::levels(&engine);
     let depth = levels.len() - 1;
     for (level, m) in levels.iter().enumerate() {
@@ -1041,9 +998,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         );
     }
     emit_per_record(name, variant, &levels);
-    if flags.copy_audit {
-        print_copy_audit(name, variant);
-    }
     if flags.c2 {
         c2::run(name, &sample_bottom(&engine));
     }
@@ -1065,12 +1019,9 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     );
     let m = diagnostics::maintenance(&engine);
     println!(
-        "waits,{name},{variant},{},{:.3},{:.3},{},{},{:.3},{:.3},{},{}",
-        m.level0_waits,
-        m.level0_wait_ns as f64 / 1e9,
+        "waits,{name},{variant},{:.3},{},{:.3},{:.3},{},{}",
         m.writer_wait_ns as f64 / 1e9,
         background.compactions,
-        BOTTOM_JOBS.load(std::sync::atomic::Ordering::Relaxed),
         m.flush_wait_ns as f64 / 1e9,
         m.memory_wait_ns as f64 / 1e9,
         m.gate_waits,
@@ -1098,7 +1049,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     if flags.zipf && single {
         let work_before = diagnostics::work(&engine);
-        let copy_before = diagnostics::copy_forward(&engine);
         let zipf_updates = (records / 4).max(1_024);
         let zipf_gen = zipf::ScrambledZipfian::new(records, 0.99, 0x5a69_7066_0002);
         let mut zrng = Rng(0x7a69_7066_9999);
@@ -1112,7 +1062,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let work_after = diagnostics::work(&engine);
-        let copy_after = diagnostics::copy_forward(&engine);
         let raw_in_delta: u64 = work_after
             .iter()
             .zip(&work_before)
@@ -1139,9 +1088,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         }
         let zstats = engine.engine_stats();
         println!(
-            "zipf_update,{name},{variant},0.99,{zipf_updates},{raw_in_delta},{raw_out_delta},{stored_delta},{},{},{},{},{:.1}",
-            copy_after.blocks - copy_before.blocks,
-            copy_after.input_blocks - copy_before.input_blocks,
+            "zipf_update,{name},{variant},0.99,{zipf_updates},{raw_in_delta},{raw_out_delta},{stored_delta},{},{},{:.1}",
             zstats.run_bytes,
             zstats.held_bytes,
             ratio(check_r.counters().decoded_bytes, 10_000),
@@ -1189,20 +1136,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         }
         wave_state(&engine, name, variant, "settled");
         emit_per_record(name, &format!("{variant}+settled"), &levels);
-        if flags.copy_audit {
-            print_copy_audit(name, &format!("{variant}+settled"));
-            for (slot, w) in diagnostics::work(&engine).iter().enumerate() {
-                if w.raw_out > 0 {
-                    println!(
-                        "work,{name},{variant}+settled,{},{},{},{}",
-                        slot_name(slot),
-                        w.raw_in,
-                        w.raw_out,
-                        w.stored
-                    );
-                }
-            }
-        }
         println!(
             "settled,{name},{variant},{},{},{:.1},{:.3}",
             engine.engine_stats().run_bytes,
@@ -1430,14 +1363,6 @@ fn shared_writes() {
 }
 
 pub fn entry(sample_probe: Option<SampleProbe>) {
-    diagnostics::set_bottom_job_observer(|job| {
-        BOTTOM_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "bottom_job,{},{},{},{}",
-            job.pieces, job.bottom_bytes, job.output_bytes, job.peak_output_bytes
-        )
-    });
-
     let mut cache_mixed = false;
     let mut cache_trace = None;
     let mut cache_requests = None;
@@ -1479,7 +1404,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
                 };
             }
             "--scale" => scale = args.next().expect("SHIFT").parse().unwrap(),
-            "--copy-audit" => flags.copy_audit = true,
             "--c2" => flags.c2 = true,
             "--dict-scope" => flags.dict_scope = true,
             "--write-only" => flags.write_only = true,
@@ -1599,12 +1523,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         memtable_overhead(memtable_key, len);
         return;
     }
-    if flags.copy_audit {
-        diagnostics::enable_copy_audit();
-        println!(
-            "copy_segment,scenario,variant,blocks,raw,stored,copyable_blocks,copyable_raw,copyable_stored,only_seq,only_tombstone,seq_and_tombstone,touched,edge"
-        );
-    }
     if flags.c2 {
         println!(
             "c2,scenario,setting,stored,stored_ratio,decoded_per_record,zstd_blocks_per_frame,decompress_time_ratio,raw_per_record"
@@ -1623,10 +1541,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
     );
     println!("work,scenario,variant,destination,raw_in,raw_out,stored");
     println!(
-        "copy,scenario,variant,blocks,raw,stored,segments,inherited,input_blocks,input_raw,input_segments"
-    );
-    println!("erasure,scenario,variant,records,erased,probes,kept_unfiltered,kept_filtered");
-    println!(
         "level,scenario,variant,level,runs,records,raw,frames,dictionaries,segment_table,index,filters,footer,physical,blocks"
     );
     println!(
@@ -1636,7 +1550,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,depth,load_seconds,total_seconds"
     );
     println!(
-        "waits,scenario,variant,level0_waits,level0_wait_s,writer_wait_s,compactions,bottom_jobs,flush_wait_s,memory_wait_s,gate_waits,write_locks"
+        "waits,scenario,variant,writer_wait_s,compactions,flush_wait_s,memory_wait_s,gate_waits,write_locks"
     );
     println!(
         "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,level0_flushes,level0_runs,run_bytes,level0_stored,stored_records,superseded_record_share"
@@ -1659,7 +1573,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "zipf_reuse,scenario,variant,phase,theta,n_blocks,get_hit_rate,block_hit_rate,s3fifo_hit_rate,lru_bytes,mean_n_bytes"
         );
         println!(
-            "zipf_update,scenario,variant,theta,updates,raw_in_delta,raw_out_delta,stored_out_delta,copy_blocks_delta,copy_input_blocks_delta,run_bytes,held_bytes,hit_decoded_per_get"
+            "zipf_update,scenario,variant,theta,updates,raw_in_delta,raw_out_delta,stored_out_delta,run_bytes,held_bytes,hit_decoded_per_get"
         );
     }
     if flags.reuse {

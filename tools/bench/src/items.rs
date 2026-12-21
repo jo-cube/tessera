@@ -674,11 +674,6 @@ fn writer_phase(
             "memory_wait_ms",
             ms(m0.memory_wait_ns, m1.memory_wait_ns),
         );
-        out.emit(
-            &row,
-            "level0_wait_ms",
-            ms(m0.level0_wait_ns, m1.level0_wait_ns),
-        );
         out.emit(&row, "flushes", s1.flushes - s0.flushes);
         out.emit(
             &row,

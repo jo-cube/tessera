@@ -520,9 +520,6 @@ impl Store {
             out.emit(phase, "flush_tags_total", tags);
             out.emit(phase, "timing_tickets_total", timing);
             out.emit(phase, "compactions_total", bg.compactions);
-            let copy = tessera::diagnostics::copy_forward(engine);
-            out.emit(phase, "copy_forward_blocks", copy.blocks);
-            out.emit(phase, "copy_forward_raw", copy.raw);
         }
     }
     /// Stored runs plus held filters/segment metadata, after a drain.

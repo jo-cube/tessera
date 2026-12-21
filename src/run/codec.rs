@@ -114,10 +114,6 @@ impl<'d> Compressor<'d> {
     pub(super) fn codec(&self) -> Codec {
         self.codec
     }
-    #[cfg(test)]
-    pub(super) fn context_bytes(&self) -> usize {
-        self.zstd.as_ref().map_or(0, CCtx::sizeof)
-    }
     /// Configures bounded-buffer compression and attaches the shared prepared
     /// dictionary, if any.
     pub(super) fn begin_segment(&mut self, block_len: usize) {

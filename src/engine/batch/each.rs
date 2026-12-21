@@ -193,7 +193,7 @@ impl Core {
     /// [`MAX_SLICED_OPS`] operations is counted in flight, and slices if
     /// another such call is.
     pub(in crate::engine) fn each_route(&self, batch: &WriteBatch) -> Route<'_> {
-        if batch.multi_partition && self.waves.is_some() {
+        if batch.multi_partition {
             return Route::Sliced(None);
         }
         if !batch.multi_partition || batch.len() > MAX_SLICED_OPS {

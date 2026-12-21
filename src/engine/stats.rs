@@ -141,7 +141,7 @@ pub struct EngineStats {
 /// One keyspace's runs and levels, with the same interpretation of
 /// waiting files and stripes as [`EngineStats`].
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyspaceDetail {
     /// Its name.
@@ -171,4 +171,30 @@ pub struct KeyspaceDetail {
     pub level0_runs: usize,
     /// Its levels below level 0.
     pub levels: usize,
+}
+
+impl FlushReport {
+    pub(super) fn add(&mut self, report: Self) {
+        self.tables += report.tables;
+        self.records += report.records;
+        self.runs += report.runs;
+        self.run_bytes += report.run_bytes;
+        self.held_bytes += report.held_bytes;
+        self.filter_build_bytes = self.filter_build_bytes.max(report.filter_build_bytes);
+    }
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn since(self, before: Self) -> Self {
+        Self {
+            tables: self.tables - before.tables,
+            records: self.records - before.records,
+            runs: self.runs - before.runs,
+            run_bytes: self.run_bytes - before.run_bytes,
+            held_bytes: self.held_bytes - before.held_bytes,
+            filter_build_bytes: if self.tables == before.tables {
+                0
+            } else {
+                self.filter_build_bytes
+            },
+        }
+    }
 }

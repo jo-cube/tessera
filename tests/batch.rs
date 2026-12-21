@@ -271,7 +271,7 @@ fn multi_get_preserves_order_duplicates_misses_and_deletes_in_every_view() {
 
 #[test]
 fn random_batches_ingestion_snapshots_and_multi_get_match_a_map() {
-    use crate::engine::{CompactionPolicy, Compression, MergeWorkspace};
+    use crate::engine::Compression;
     use std::collections::BTreeMap;
     for seed in 1..=12u64 {
         let mut rng = seed;
@@ -296,7 +296,6 @@ fn random_batches_ingestion_snapshots_and_multi_get_match_a_map() {
         let ks = engine.ks();
         let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
         let mut snapshots = Vec::new();
-        let mut merge = MergeWorkspace::new();
         for round in 0..250u64 {
             match next(9) {
                 0 => {
@@ -356,10 +355,7 @@ fn random_batches_ingestion_snapshots_and_multi_get_match_a_map() {
                     engine.flush().unwrap();
                 }
                 7 => {
-                    engine
-                        .core
-                        .compact(CompactionPolicy::default(), &mut merge)
-                        .unwrap();
+                    engine.wait_for_compaction().unwrap();
                 }
                 _ => {}
             }
@@ -403,13 +399,11 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
     // A limit of 0, below the minimum option, set on the core: every write
     // and ingestion is refused.
     let options = Options {
-        background_compaction: None,
         ..Options::default()
     };
     let mut core = crate::engine::Core::new(&options);
     core.memory_limit = Some(0);
-    core.policy = crate::engine::CompactionPolicy::for_memory(Some(0));
-    core.configure_ledger();
+    core.chunks.ledger().configure_limits(0, 0, Some(0), 0, 0);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.ks();
     let mut batch = WriteBatch::new();
@@ -455,7 +449,6 @@ mod write_each {
     fn engine() -> Engine {
         Engine::in_memory(Options {
             partitions: Some(4),
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap()
@@ -467,8 +460,7 @@ mod write_each {
             partitions: Some(4),
             ..Options::default()
         };
-        let mut core = crate::engine::Core::new(&options);
-        core.enable_waves();
+        let core = crate::engine::Core::new(&options);
         Engine::start(core, &options, None, None).unwrap()
     }
 
@@ -704,7 +696,6 @@ mod write_each {
         let engine = Engine::in_memory(Options {
             partitions: Some(4),
             memory_limit: Some(64 << 20),
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -892,7 +883,7 @@ mod write_each {
                 }
             }
             let applies = applies.load(Ordering::SeqCst);
-            let sliced = how == "sliced" || (how == "alone" && engine.core.waves.is_some());
+            let sliced = how == "sliced" || (how == "alone");
             assert_eq!(applies > 0, sliced, "{how}: {applies}");
             let contents: Vec<_> = (0..9)
                 .map(|i| (a.get(&key(i)).unwrap(), b.get(&key(i)).unwrap()))
@@ -936,17 +927,13 @@ mod write_each {
         let ks = engine.ks();
         let _other = engine.core.each_caller();
         let applies = count_applies(&engine);
-        for (ops, sliced) in [(MAX_SLICED_OPS, true), (MAX_SLICED_OPS + 1, false)] {
+        for ops in [MAX_SLICED_OPS, MAX_SLICED_OPS + 1] {
             let mut batch = WriteBatch::new();
             for i in 0..ops {
                 batch.put(&ks, &key(i), format!("{ops}").as_bytes());
             }
             engine.write_each(&batch).unwrap();
-            assert_eq!(
-                applies.swap(0, Ordering::SeqCst) > 0,
-                sliced || engine.core.waves.is_some(),
-                "{ops}"
-            );
+            assert!(applies.swap(0, Ordering::SeqCst) > 0, "{ops}");
             for i in 0..ops {
                 let value = format!("{ops}").into_bytes();
                 assert_eq!(ks.get(&key(i)).unwrap(), Some(value), "{ops}: {i}");

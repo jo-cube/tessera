@@ -267,7 +267,6 @@ const BACK_OFF: u8 = 2;
 #[repr(align(128))]
 #[derive(Default)]
 pub(in crate::engine) struct Queue {
-    pub(in crate::engine) park: bool,
     reader: AtomicU8,
     state: Mutex<State>,
     spares: Arc<Mutex<Vec<WriteBatch>>>,
@@ -276,39 +275,6 @@ pub(in crate::engine) struct Queue {
 }
 
 impl Queue {
-    // A lent partition stays exclusively locked until the leader empties
-    // its job slot. Under that slot's mutex an older record is still the
-    // pre-group value, even if a later job will overwrite it. Never return
-    // a group record (including a delete) or wait here for a busy job.
-    // A miss is also conclusive for this active table. The writer holds
-    // every partition guard while jobs are lent, and deletes leave tombstones.
-    pub(in crate::engine) fn try_get(
-        &self,
-        partition: usize,
-        live: &AtomicBool,
-        key: Key<'_>,
-        copy: &mut impl FnMut(Version<'_>) -> bool,
-    ) -> Option<Option<bool>> {
-        let (group, start) = {
-            shared_writes::note(Scope::Global, 1);
-            let state = self.state.try_lock().ok()?;
-            let (group, start) = state.current.as_ref()?;
-            (group.upgrade()?, *start)
-        };
-        let i = group.order.parts.binary_search(&partition).ok()?;
-        let slot = group.jobs[i].try_lock().ok()?;
-        if !live.load(Ordering::Acquire) {
-            return None;
-        }
-        let found = (slot.as_ref()?.active)
-            .read(key, |version| (version.seq < start).then(|| copy(version)));
-        match found {
-            Some(Some(present)) => Some(Some(present)),
-            Some(None) => None,
-            None => Some(None),
-        }
-    }
-
     pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
         self.reader.store(READER_WAITING, Ordering::Relaxed);
         let result = acquire();
@@ -329,7 +295,7 @@ impl Queue {
     }
 
     fn skip_poll(&self) -> bool {
-        self.park || self.reader.load(Ordering::Relaxed) == BACK_OFF
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -411,19 +377,13 @@ impl Leader<'_> {
 
 impl Core {
     fn wide_group_max_bytes(&self) -> usize {
-        if self.waves.is_some() {
-            (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
-        } else {
-            write_queue::GROUP_MAX_BYTES
-        }
+        (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
     }
 
     pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         self.check_writing()?;
         let max_bytes = self.wide_group_max_bytes();
-        if batch.len() > MAX_OPS
-            || batch.payload_bytes() > max_bytes
-            || self.memory_limit.is_some() && self.waves.is_some()
+        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes || self.memory_limit.is_some()
         {
             return self.wide_alone(batch);
         }
@@ -460,7 +420,7 @@ impl Core {
                             #[cfg(test)]
                             self,
                         );
-                        group.wait_committed(end, self.waves.is_none())
+                        group.wait_committed(end, false)
                     }
                     Reply::Done(result, recycled) => {
                         if let Some(recycled) = recycled {
@@ -716,7 +676,7 @@ impl Core {
     ) -> Result<Option<u64>, UpdateError> {
         let mut ceiling = None;
         let parts = &order.parts;
-        let need = if self.memory_limit.is_some() && self.waves.is_some() {
+        let need = if self.memory_limit.is_some() {
             parts.iter().map(|&p| order.buckets[p].charge).sum()
         } else {
             0
@@ -727,22 +687,6 @@ impl Core {
             self.wide.before_group();
             let mut guards = self.write_partitions(parts);
             self.check_writing()?;
-            let hold = if self.level0_full() {
-                Some(Hold::Stop)
-            } else {
-                guards
-                    .iter_mut()
-                    .find_map(|part| self.pacing_due(part))
-                    .map(Hold::Credit)
-            };
-            if let Some(hold) = hold {
-                if !wait {
-                    return Ok(None);
-                }
-                drop(guards);
-                self.wait_for_progress(hold)?;
-                continue;
-            }
             if self.memory_limit.is_some()
                 && batches.iter().any(|batch| {
                     !self.memory_admits(

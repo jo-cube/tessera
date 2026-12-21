@@ -7,8 +7,7 @@ fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
         // Limited catalog writes run alone and do not form helper groups.
-        memory_limit: (!crate::engine::waves::enabled()).then_some(64 << 20),
-        background_compaction: None,
+        memory_limit: None,
         ..Options::default()
     })
     .unwrap();
@@ -75,8 +74,7 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
         background_threads: 2,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine.ks();
     let keys = partition_keys(&ks);
@@ -137,99 +135,6 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
 }
 
 #[test]
-fn leveled_wide_only_pre_group_point_hits_can_pass_a_partial_insert() {
-    let (engine, ks, keys) = setup();
-    engine.write(&batch(&ks, &keys, 1)).unwrap();
-    let update = batch(&ks, &keys, 2);
-    let dir = std::env::temp_dir().join(format!("wide-{}", checkpoint::new_run_id()));
-    let (events, seen) = mpsc::channel();
-    let (resume, go) = mpsc::channel();
-    let go = Mutex::new(go);
-    let first = AtomicBool::new(true);
-    let notify = events.clone();
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| match event {
-        Event::Between if first.swap(false, Ordering::Relaxed) => {
-            notify.send(Some(event)).unwrap();
-            let _ = go.lock().unwrap().recv();
-        }
-        Event::ReadBlocked => notify.send(Some(event)).unwrap(),
-        _ => {}
-    }));
-    thread::scope(|s| {
-        let release = resume;
-        let writer = s.spawn(|| engine.write(&update).unwrap());
-        let next = || seen.recv_timeout(HANG_GUARD).unwrap();
-        assert_eq!(next(), Some(Event::Between));
-        // The first job has returned its mutex, but the second has not begun.
-        let old = s.spawn(|| {
-            let result = ks.get(&keys[1]).unwrap();
-            events.send(None).unwrap();
-            result
-        });
-        assert_eq!(next(), None);
-        assert_eq!(old.join().unwrap(), Some(vec![1, 15]));
-
-        let point = s.spawn(|| {
-            let result = ks.get(&keys[0]).unwrap();
-            events.send(None).unwrap();
-            result
-        });
-        assert_eq!(next(), Some(Event::ReadBlocked));
-        let multi = s.spawn(|| {
-            let mut r = engine.reader();
-            let values = r.multi_get(&ks, &keys).unwrap();
-            for i in 0..keys.len() {
-                assert_eq!(values[i], Some([2, 15].as_slice()));
-            }
-        });
-        let scan = s.spawn(|| {
-            let mut r = engine.reader();
-            let mut scan = r.range(&ks, ..);
-            for _ in &keys {
-                assert_eq!(scan.next().unwrap().unwrap().1, &[2, 15]);
-            }
-        });
-        let snapshot = s.spawn(|| engine.snapshot());
-        for _ in 0..3 {
-            assert_eq!(next(), Some(Event::ReadBlocked));
-        }
-        let checkpoint = s.spawn(|| engine.checkpoint_to(&dir).unwrap());
-        let rotate = s.spawn(|| engine.core.rotate_all(None, 0, true));
-        crate::test_support::wait_until(|| {
-            engine
-                .core
-                .partition_at(0)
-                .waiting_writers
-                .load(Ordering::Acquire)
-                == 2
-        });
-        release.send(()).unwrap();
-        assert_eq!(point.join().unwrap(), Some(vec![2, 15]));
-        assert_eq!(ks.get(&keys[1]).unwrap(), Some(vec![2, 15]));
-        writer.join().unwrap();
-        multi.join().unwrap();
-        scan.join().unwrap();
-        let view = snapshot.join().unwrap();
-        for key in &keys {
-            assert_eq!(
-                view.reader().get(&ks, key).unwrap(),
-                Some([2, 15].as_slice())
-            );
-        }
-        checkpoint.join().unwrap();
-        rotate.join().unwrap();
-    });
-    *engine.core.wide.hook.lock().unwrap() = None;
-    let recovered = Engine::open(&dir, Options::default()).unwrap();
-    for key in &keys {
-        assert_eq!(ks.get(key).unwrap(), Some(vec![2, 15]));
-        assert_eq!(recovered.ks().get(key).unwrap(), Some(vec![2, 15]));
-    }
-    recovered.close().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn wide_snapshot_cannot_cut_a_helper_group() {
     let (engine, ks, keys) = setup();
     let (leader, follower) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
@@ -267,7 +172,7 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        let snap = if engine.core.waves.is_some() {
+        {
             // A catalog snapshot can finish before either writer commits.
             let pinned = snap.join().unwrap();
             for key in &keys {
@@ -276,15 +181,12 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
                     Some([1, 15].as_slice())
                 );
             }
-            None
-        } else {
-            Some(snap)
-        };
+        }
         resume.send(()).unwrap();
         resume.send(()).unwrap();
         a.join().unwrap();
         b.join().unwrap();
-        let after = snap.map_or_else(|| engine.snapshot(), |t| t.join().unwrap());
+        let after = engine.snapshot();
         for key in &keys {
             assert_eq!(
                 before.reader().get(&ks, key).unwrap(),
@@ -456,7 +358,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        let snap = if engine.core.waves.is_some() {
+        {
             // A catalog snapshot can finish before either writer commits.
             let pinned = snap.join().unwrap();
             for key in &keys {
@@ -465,16 +367,13 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
                     Some([1, 15].as_slice())
                 );
             }
-            None
-        } else {
-            Some(snap)
-        };
+        }
         lgo_tx.send(()).unwrap();
         hgo_tx.send(()).unwrap();
         let leader_seq = leader.join().unwrap();
         let late_seq = late.join().unwrap();
         assert_eq!(late_seq, leader_seq + 64);
-        let after = snap.map_or_else(|| engine.snapshot(), |t| t.join().unwrap());
+        let after = engine.snapshot();
         let seen: Vec<_> = keys
             .iter()
             .map(|k| after.reader().get(&ks, k).unwrap().map(<[u8]>::to_vec))
@@ -549,21 +448,6 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
         }
         assert!(!engine.core.wide.lock().busy);
     }
-}
-
-#[test]
-fn leveled_wide_waiters_back_off_when_a_group_starts_during_a_reader_wait() {
-    let (engine, ks, keys) = setup();
-    let queue = &engine.core.wide;
-    let write = batch(&ks, &keys, 1);
-    engine.write(&write).unwrap();
-    assert!(!queue.skip_poll());
-    queue.with_waiting_reader(|| {
-        assert!(!queue.skip_poll());
-        engine.write(&write).unwrap();
-        assert!(queue.skip_poll());
-    });
-    assert!(!queue.skip_poll());
 }
 
 #[test]

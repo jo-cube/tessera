@@ -11,7 +11,6 @@ struct Hit {
     seq: Option<u64>,
     value: Option<Range<usize>>,
     input: usize,
-    conflict: Option<(usize, usize)>,
     hash: Option<u64>,
 }
 
@@ -99,15 +98,6 @@ impl Workspace {
         self.unresolved = keys.len();
     }
 
-    #[cfg(test)]
-    fn table<'a, K: AsRef<[u8]>>(
-        &mut self,
-        keys: &[K],
-        get: impl Fn(&[u8]) -> Option<Version<'a>>,
-    ) {
-        self.table_filtered(keys, None, |key, found| get(key).map(found));
-    }
-
     pub(super) fn route_keys<K: AsRef<[u8]>>(
         &mut self,
         keys: &[K],
@@ -130,132 +120,12 @@ impl Workspace {
             self.touched.push(0);
         }
     }
-
-    /// Resolves keys of `partition` by `get`, which calls its argument with
-    /// what it finds.
-    fn table_filtered<K: AsRef<[u8]>>(
-        &mut self,
-        keys: &[K],
-        partition: Option<usize>,
-        get: impl Fn(&[u8], &mut dyn FnMut(Version<'_>)) -> Option<()>,
-    ) {
-        if self.unresolved == 0 {
-            return;
-        }
-        for &index in &self.order {
-            if self.hits[index].memory || partition.is_some_and(|p| self.partitions[index] != p) {
-                continue;
-            }
-            let (hit, values) = (&mut self.hits[index], &mut self.values);
-            let mut set = |version: Version<'_>| hit.set(version, 0, values);
-            if get(keys[index].as_ref(), &mut set).is_some() {
-                hit.memory = true;
-                self.unresolved -= 1;
-            }
-        }
-    }
-
-    fn runs<K: AsRef<[u8]>>(
-        &mut self,
-        keys: &[K],
-        directory: &RunDirectory,
-    ) -> Result<(), ReadError> {
-        if self.unresolved == 0 {
-            return Ok(());
-        }
-        let mut any_found = false;
-        for (group_max_seq, base, runs) in directory.group_slices() {
-            if any_found {
-                let min_seq = self
-                    .hits
-                    .iter()
-                    .filter(|hit| !hit.memory)
-                    .map(|hit| hit.seq)
-                    .try_fold(u64::MAX, |min, seq| seq.map(|s| min.min(s)));
-                if min_seq.is_some_and(|seq| seq > group_max_seq) {
-                    break;
-                }
-            }
-            let mut next = 0;
-            let mut run_idx = 0;
-            while next < self.order.len() && run_idx < runs.len() {
-                while next < self.order.len() {
-                    let hit = &self.hits[self.order[next]];
-                    if hit.memory || hit.seq.is_some_and(|seq| seq > group_max_seq) {
-                        next += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if next >= self.order.len() {
-                    break;
-                }
-                let key = keys[self.order[next]].as_ref();
-                let first_range = runs[run_idx].run.key_range().expect(NOT_EMPTY);
-                let range = if first_range.max < key {
-                    run_idx =
-                        runs.partition_point(|r| r.run.key_range().expect(NOT_EMPTY).max < key);
-                    if run_idx >= runs.len() {
-                        break;
-                    }
-                    runs[run_idx].run.key_range().expect(NOT_EMPTY)
-                } else {
-                    first_range
-                };
-                let input = base + run_idx;
-                let run = &runs[run_idx].run;
-                run_idx += 1;
-                while next < self.order.len() && keys[self.order[next]].as_ref() < range.min {
-                    next += 1;
-                }
-                self.probes.clear();
-                while next < self.order.len() && keys[self.order[next]].as_ref() <= range.max {
-                    let index = self.order[next];
-                    next += 1;
-                    let hit = &mut self.hits[index];
-                    if hit.memory || hit.seq.is_some_and(|seq| seq > run.max_seq()) {
-                        continue;
-                    }
-                    if !run.excludes(keys[index].as_ref(), &mut hit.hash) {
-                        self.probes.push(index);
-                    }
-                }
-                if self.probes.is_empty() {
-                    continue;
-                }
-                let Self {
-                    read,
-                    probes,
-                    hits,
-                    values,
-                    ..
-                } = self;
-                run.view().get_many(keys, probes, read, |index, version| {
-                    if let Some(version) = version {
-                        hits[index].consider(version, input, values);
-                        any_found = true;
-                    }
-                })?;
-            }
-        }
-        for (index, hit) in self.hits.iter().enumerate() {
-            if let Some(inputs) = hit.conflict {
-                return Err(ReadError::ConflictingCopies(ConflictingCopies {
-                    key: keys[index].as_ref().to_vec(),
-                    seq: hit.seq.unwrap(),
-                    inputs,
-                }));
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Hit {
     fn set(&mut self, version: Version<'_>, input: usize, values: &mut Vec<u8>) {
         self.seq = Some(version.seq);
         self.input = input;
-        self.conflict = None;
         self.value = match version.value {
             Value::Tombstone => None,
             Value::Bytes(bytes) => {
@@ -264,22 +134,6 @@ impl Hit {
                 Some(start..values.len())
             }
         };
-    }
-    fn consider(&mut self, version: Version<'_>, input: usize, values: &mut Vec<u8>) {
-        match self.seq {
-            Some(seq) if seq > version.seq => (),
-            Some(seq) if seq == version.seq => {
-                let equal = match (&self.value, version.value) {
-                    (None, Value::Tombstone) => true,
-                    (Some(range), Value::Bytes(bytes)) => &values[range.clone()] == bytes,
-                    _ => false,
-                };
-                if !equal && self.conflict.is_none() {
-                    self.conflict = Some((self.input.min(input), self.input.max(input)));
-                }
-            }
-            _ => self.set(version, input, values),
-        }
     }
 }
 
@@ -444,31 +298,17 @@ impl Workspace {
         view: &View,
         partition: PartitionKey,
         prefix: KeyPrefix,
-        runs: &RunDirectory,
     ) -> Result<(), ReadError> {
         self.prepare(keys);
-        let count = view.part_ranges.as_ref().map_or(1, |r| r.len());
+        let count = view.part_ranges.len();
         self.route_keys(keys, partition, count);
-        if view.pictures.is_some() {
-            return self.cut(
-                keys,
-                prefix,
-                |p| view.tables_for(p),
-                view.picture(prefix),
-                None,
-            );
-        }
-        let filter = !self.partitions.is_empty();
-        let touched = std::mem::take(&mut self.touched);
-        for &p in &touched {
-            for table in view.tables_for(p) {
-                self.table_filtered(keys, filter.then_some(p), |key, found| {
-                    table.read(prefix.key(key), found)
-                });
-            }
-        }
-        self.touched = touched;
-        self.runs(keys, runs)
+        self.cut(
+            keys,
+            prefix,
+            |p| view.tables_for(p),
+            view.picture(prefix),
+            None,
+        )
     }
 
     /// Resolves the keys the tables left that the record cache holds for
@@ -571,221 +411,22 @@ impl Core {
             }
             return Ok(());
         }
-        if cache_slot.is_none() {
-            self.reader_cache(cache_slot);
-        }
-        let cache = cache_slot.as_ref().unwrap();
-        if let Some(pool) = &self.waves {
-            let first = multi.touched[0];
-            let slots = first..multi.touched.last().unwrap() + 1;
-            let pins = pins::Pins::take(self, pool, cache, keyspace, slots);
-            if !live.load(Ordering::Acquire) {
-                return Err(UpdateError::KeyspaceDropped.into());
-            }
-            let result = multi.cut(
-                keys,
-                KeyPrefix::new(keyspace),
-                |p| pins.tables(Some(p)),
-                pins.picture(keyspace),
-                self.records.as_ref(),
-            );
-            pins.put(self, cache);
-            return Ok(result?);
-        }
-        let taken;
-        {
-            let prefix = KeyPrefix::new(keyspace);
-            let filter = !multi.partitions.is_empty();
-            let touched = std::mem::take(&mut multi.touched);
-            let mut inline: [Option<PartReadGuard<'_>>; 32] = [const { None }; 32];
-            let mut overflow = Vec::new();
-            if touched.len() <= inline.len() {
-                for (slot, &p) in inline.iter_mut().zip(&touched) {
-                    *slot = Some(self.read_partition_at(p));
-                }
-            } else {
-                overflow = self.read_partitions(&touched);
-            }
-            let alive = live.load(std::sync::atomic::Ordering::Acquire);
-            if !alive {
-                multi.touched = touched;
-                return Err(UpdateError::KeyspaceDropped.into());
-            }
-            for (idx, &p) in touched.iter().enumerate() {
-                let part = inline
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .unwrap_or_else(|| &overflow[idx]);
-                let by = filter.then_some(p);
-                multi.table_filtered(keys, by, |key, found| {
-                    part.active.read(prefix.key(key), found)
-                });
-            }
-            if multi.unresolved > 0 && self.cohorts.has_frozen() {
-                for cohort in self.cohorts.visible().iter().rev() {
-                    for &p in &touched {
-                        if let Some(table) = cohort.table(p) {
-                            let by = filter.then_some(p);
-                            multi.table_filtered(keys, by, |key, found| {
-                                table.get_in(prefix.key(key)).map(found)
-                            });
-                        }
-                    }
-                }
-            }
-            multi.touched = touched;
-            if multi.unresolved == 0 {
-                return Ok(());
-            }
-            taken = self.take_directories(cache);
-        }
-        let Some(directory) = keyspaces::directory_of(taken.directories(), keyspace) else {
+        let cache = self.reader_cache(cache_slot);
+        let pool = &self.waves;
+        let first = multi.touched[0];
+        let slots = first..multi.touched.last().unwrap() + 1;
+        let pins = pins::Pins::take(self, pool, cache, keyspace, slots);
+        if !live.load(Ordering::Acquire) {
             return Err(UpdateError::KeyspaceDropped.into());
-        };
-        let (prefix, generation) = (KeyPrefix::new(keyspace), directory.generation());
-        if let Some(records) = &self.records {
-            multi.cached(keys, &prefix, generation, records);
         }
-        multi.runs(keys, directory)?;
-        if let Some(records) = &self.records {
-            multi.record(keys, &prefix, generation, records);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::run::RunBuilder;
-
-    fn run(records: &[(&[u8], u64, Value<'_>)]) -> SharedRun {
-        let mut builder = RunBuilder::default();
-        for &(key, seq, value) in records {
-            builder.add(key, seq, value).unwrap();
-        }
-        published(vec![builder.finish()]).next().unwrap()
-    }
-
-    #[test]
-    fn conflicts_and_corruption_match_point_lookups() {
-        let a = run(&[(b"a", 10, Value::Bytes(b"one"))]);
-        let b = run(&[(b"a", 10, Value::Bytes(b"two"))]);
-        let c = run(&[(b"a", 11, Value::Tombstone)]);
-        let damaged_source = run(&[(b"z", 1, Value::Bytes(b"old"))]);
-        let damaged = Arc::new(Published {
-            id: crate::engine::checkpoint::new_run_id(),
-            checkpoint_crc: std::sync::OnceLock::new(),
-            run: damaged_source.run.damaged_at(16),
-            largest_block: 0,
-        });
-        for runs in [
-            vec![a.clone(), b.clone()],
-            vec![a.clone(), b, c],
-            vec![a, damaged],
-        ] {
-            let directory = RunDirectory::build(&runs);
-            for key in [b"a", b"z", b"missing".as_slice()] {
-                let mut logical = LogicalWorkspace::default();
-                let expected = latest_from(directory.lookup(), key, &mut logical, None)
-                    .map(|value| value.map(|v| v.value.to_vec()));
-                let mut workspace = Workspace::default();
-                workspace.prepare(&[key]);
-                let result = workspace.runs(&[key], &directory);
-                let actual = result.map(|()| workspace.found().next().unwrap().map(<[u8]>::to_vec));
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-    #[test]
-    fn adjacent_keys_and_duplicates_decode_each_group_block_once() {
-        let mut runs = Vec::new();
-        let keys: Vec<_> = (0..120u64).map(u64::to_be_bytes).collect();
-        for part in keys.chunks(40) {
-            let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 180);
-            for (index, key) in part.iter().enumerate() {
-                builder
-                    .add(
-                        key,
-                        index as u64 + 1,
-                        Value::Bytes(b"a moderately sized value"),
-                    )
-                    .unwrap();
-            }
-            runs.extend(published(vec![builder.finish()]));
-        }
-        let blocks: usize = runs.iter().map(|run| run.run.block_count()).sum();
-        let directory = RunDirectory::build(&runs);
-        assert_eq!(directory.group_count(), 1);
-        let probes: Vec<_> = keys.iter().rev().chain(keys.iter()).collect();
-        let mut workspace = Workspace::default();
-        workspace.prepare(&probes);
-        workspace.runs(&probes, &directory).unwrap();
-        assert_eq!(workspace.blocks_loaded(), blocks as u64);
-        for value in workspace.found() {
-            assert_eq!(value, Some(&b"a moderately sized value"[..]));
-        }
-    }
-
-    #[test]
-    fn sparse_multi_get_prunes_disjoint_runs_and_older_groups() {
-        let mut group0 = Vec::new();
-        for i in 0..128u32 {
-            let key = (i * 2).to_be_bytes();
-            let val = format!("v{i:03}");
-            group0.push(run(&[(&key, 10, Value::Bytes(val.as_bytes()))]));
-        }
-        // An older overlapping damaged run for keys already decided by group 0.
-        let older_source = run(&[(&0u32.to_be_bytes(), 5, Value::Bytes(b"old"))]);
-        let older_damaged = Arc::new(Published {
-            id: crate::engine::checkpoint::new_run_id(),
-            checkpoint_crc: std::sync::OnceLock::new(),
-            run: older_source.run.damaged_at(16),
-            largest_block: 0,
-        });
-        let mut all = group0;
-        all.push(older_damaged);
-        let directory = RunDirectory::build(&all);
-        assert_eq!(directory.group_count(), 2);
-
-        // Sparse probes: hits in group 0 (which prune the older damaged group)
-        // plus misses between runs, unsorted and with duplicates.
-        let probes = [
-            250u32.to_be_bytes(),
-            0u32.to_be_bytes(),
-            129u32.to_be_bytes(), // miss between runs
-            0u32.to_be_bytes(),   // duplicate
-            256u32.to_be_bytes(), // above all runs
-        ];
-        let mut workspace = Workspace::default();
-        workspace.prepare(&probes);
-        workspace.runs(&probes, &directory).unwrap();
-        let found: Vec<Option<Vec<u8>>> =
-            workspace.found().map(|v| v.map(<[u8]>::to_vec)).collect();
-        assert_eq!(
-            found,
-            vec![
-                Some(b"v125".to_vec()),
-                Some(b"v000".to_vec()),
-                None,
-                Some(b"v000".to_vec()),
-                None,
-            ]
+        let result = multi.cut(
+            keys,
+            KeyPrefix::new(keyspace),
+            |p| pins.tables(Some(p)),
+            pins.picture(keyspace),
+            self.records.as_ref(),
         );
-        // Only the two touched runs (0 and 125) decoded one block each.
-        assert_eq!(workspace.blocks_loaded(), 2);
-
-        // When every key is decided in memory, runs are never touched at all.
-        let mut workspace = Workspace::default();
-        workspace.prepare(&[0u32.to_be_bytes()]);
-        workspace.table(&[0u32.to_be_bytes()], |_| {
-            Some(Version {
-                seq: 20,
-                value: Value::Bytes(b"mem"),
-            })
-        });
-        workspace.runs(&[0u32.to_be_bytes()], &directory).unwrap();
-        assert_eq!(workspace.blocks_loaded(), 0);
-        assert_eq!(workspace.found().next(), Some(Some(&b"mem"[..])));
+        pins.put(self, cache);
+        Ok(result?)
     }
 }

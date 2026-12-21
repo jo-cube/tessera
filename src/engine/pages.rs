@@ -4,7 +4,6 @@
 use std::ops::{Bound, Index, RangeBounds};
 use std::sync::Arc;
 
-use super::SharedRun;
 use crate::ledger::{Account, Charge, Ledger};
 
 const LEAF: usize = 64;
@@ -16,9 +15,6 @@ pub(super) trait Entry: Clone {
     }
     fn sequence(&self) -> u64;
     fn touches(count: usize);
-    fn min_key(&self) -> &[u8] {
-        &[]
-    }
     fn max_key(&self) -> &[u8] {
         &[]
     }
@@ -30,26 +26,6 @@ pub(super) trait Entry: Clone {
     }
     #[cfg(test)]
     fn allocations(&self, _: &mut std::collections::BTreeMap<usize, usize>) {}
-}
-
-impl Entry for SharedRun {
-    fn ledger(&self) -> Option<&Arc<Ledger>> {
-        self.run.ledger()
-    }
-
-    fn sequence(&self) -> u64 {
-        self.run.max_seq()
-    }
-
-    fn touches(count: usize) {
-        note(count);
-    }
-    fn min_key(&self) -> &[u8] {
-        self.run.key_range().expect(super::NOT_EMPTY).min
-    }
-    fn max_key(&self) -> &[u8] {
-        self.run.key_range().expect(super::NOT_EMPTY).max
-    }
 }
 
 impl Entry for u64 {
@@ -68,19 +44,6 @@ pub(super) fn page_count() -> usize {
 #[cfg(test)]
 thread_local! {
     static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TOUCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts entry inspections and copies, excluding explicit invariant oracles.
-#[inline]
-pub(super) fn note(_count: usize) {
-    #[cfg(test)]
-    TOUCHED.with(|n| n.set(n.get() + _count));
-}
-
-#[cfg(test)]
-pub(super) fn touched() -> usize {
-    TOUCHED.with(std::cell::Cell::get)
 }
 
 #[derive(Clone)]
@@ -221,6 +184,7 @@ impl<T: Entry> Page<T> {
         self.refresh();
     }
 
+    #[cfg(test)]
     fn by_weight(&self, mut at: usize) -> (&T, usize) {
         match &self.body {
             Body::Leaf(entries) => {
@@ -243,6 +207,7 @@ impl<T: Entry> Page<T> {
         unreachable!("weight within a page");
     }
 
+    #[cfg(test)]
     fn prefix_weight(&self, mut at: usize) -> usize {
         match &self.body {
             Body::Leaf(entries) => entries[..at].iter().map(Entry::weight).sum(),
@@ -355,21 +320,6 @@ impl<T: Entry> Page<T> {
         removed
     }
 
-    fn at_range(&self, mut start: usize, len: usize) -> &Self {
-        if start == 0 && len == self.len {
-            return self;
-        }
-        if let Body::Branch(children) = &self.body {
-            for child in children {
-                if start < child.len {
-                    return child.at_range(start, len);
-                }
-                start -= child.len;
-            }
-        }
-        unreachable!("a pending page has an exact rank range");
-    }
-
     fn leaf(&self, mut at: usize) -> (&[T], usize) {
         match &self.body {
             Body::Leaf(entries) => (entries, at),
@@ -407,18 +357,8 @@ impl<T> Default for Pages<T> {
 }
 
 impl<T: Entry> Pages<T> {
-    pub(super) fn ledger(&self) -> Option<&Arc<Ledger>> {
-        self.0.as_ref()?.charge.as_ref().map(Charge::ledger)
-    }
-
     pub(super) fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.len)
-    }
-    pub(super) fn max_seq(&self) -> u64 {
-        self.0.as_ref().map_or(0, |p| p.max_seq)
-    }
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |p| p.heap)
     }
     pub(super) fn same_root(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -474,13 +414,16 @@ impl<T: Entry> Pages<T> {
     pub(super) fn first(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.first)
     }
+    #[cfg(test)]
     pub(super) fn weight(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.weight)
     }
+    #[cfg(test)]
     pub(super) fn by_weight(&self, at: usize) -> (&T, usize) {
         assert!(at < self.weight());
         self.0.as_ref().unwrap().by_weight(at)
     }
+    #[cfg(test)]
     pub(super) fn prefix_weight(&self, at: usize) -> usize {
         assert!(at <= self.len());
         self.0.as_ref().map_or(0, |p| p.prefix_weight(at))
@@ -488,61 +431,6 @@ impl<T: Entry> Pages<T> {
     pub(super) fn set(&mut self, at: usize, entry: T) {
         assert!(at < self.len());
         Arc::make_mut(self.0.as_mut().unwrap()).set(at, entry);
-    }
-    /// Enqueue a page's admitted children or containing runs, by rank.
-    pub(super) fn expand_intervals(
-        &self,
-        start: usize,
-        end: usize,
-        key: &[u8],
-        floor: Option<u64>,
-        queue: &mut crate::run::LookupQueue,
-        check: &mut impl FnMut(),
-    ) {
-        let page = self.0.as_ref().unwrap().at_range(start, end - start);
-        check();
-        if page.first.min_key() > key {
-            return;
-        }
-        check();
-        if page.max_end.max_key() < key {
-            return;
-        }
-        match &page.body {
-            Body::Leaf(entries) => {
-                for (offset, entry) in entries.iter().enumerate() {
-                    if floor.is_some_and(|seq| entry.sequence() < seq) {
-                        continue;
-                    }
-                    check();
-                    if entry.min_key() > key {
-                        break;
-                    }
-                    check();
-                    if entry.max_key() >= key {
-                        queue.push((entry.sequence(), start + offset, start + offset));
-                    }
-                }
-            }
-            Body::Branch(children) => {
-                let mut at = start;
-                for child in children {
-                    let lo = at;
-                    at += child.len;
-                    if floor.is_some_and(|seq| child.max_seq < seq) {
-                        continue;
-                    }
-                    check();
-                    if child.first.min_key() > key {
-                        break;
-                    }
-                    check();
-                    if child.max_end.max_key() >= key {
-                        queue.push((child.max_seq, lo, at));
-                    }
-                }
-            }
-        }
     }
     pub(super) fn last(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.last)
@@ -606,20 +494,8 @@ impl<T: Entry> Pages<T> {
         }
         removed
     }
-    pub(super) fn splice(
-        &mut self,
-        range: std::ops::Range<usize>,
-        entries: impl IntoIterator<Item = T>,
-    ) {
-        let start = range.start;
-        for at in range.rev() {
-            self.remove(at);
-        }
-        for (offset, entry) in entries.into_iter().enumerate() {
-            self.insert(start + offset, entry);
-        }
-    }
 
+    #[cfg(test)]
     pub(super) fn to_vec(&self) -> Vec<T> {
         self.iter().cloned().collect()
     }

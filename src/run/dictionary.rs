@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zstd_safe::{CDict, DDict};
 
+#[cfg(test)]
 pub(crate) const SEGMENT_RAW_LEN: usize = 4 << 20;
 pub(crate) const MIN_DICTIONARY: usize = 16 << 10;
 pub(crate) const MAX_DICTIONARY: usize = 256 << 10;

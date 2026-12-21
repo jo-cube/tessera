@@ -1,7 +1,7 @@
 //! Mutate real checkpoint files, then exercise both validation and recovery.
 use super::*;
 use crate::block::Value;
-use crate::engine::{CompactionPolicy, Compression, Engine, ErrorKind};
+use crate::engine::{Compression, Engine, ErrorKind};
 use crate::run::ReadWorkspace;
 use crate::test_support::{Rng, Scratch, campaign_seed, mutate};
 use std::collections::BTreeMap;
@@ -252,7 +252,6 @@ fn mutations(iterations: usize, seed: u64) {
                 // cannot change how tables are grouped into checkpoint runs.
                 memtable_size: 64 << 10,
                 target_run_len: 2048,
-                background_compaction: None,
                 ..Options::default()
             };
             let engine = Engine::in_memory(options).unwrap();
@@ -271,22 +270,8 @@ fn mutations(iterations: usize, seed: u64) {
                 engine.ks().put(&key.to_be_bytes(), &[3; 24]).unwrap();
             }
             engine.ks().delete(&4u32.to_be_bytes()).unwrap();
-            if !filters {
-                let policy = CompactionPolicy {
-                    max_overlap: 1,
-                    ..CompactionPolicy::default()
-                };
-                while engine
-                    .core
-                    .compact(policy, &mut crate::run::MergeWorkspace::new())
-                    .unwrap()
-                    .is_some()
-                {}
-            }
-            if engine.core.waves.is_some() {
-                engine.wait_for_compaction().unwrap();
-            }
-            if engine.core.waves.is_some() && filters {
+            engine.wait_for_compaction().unwrap();
+            if filters {
                 // An upper stripe retains whole-key filters.
                 let mut batch = crate::WriteBatch::new();
                 for key in 16..30u32 {
@@ -516,7 +501,6 @@ fn long_checkpoint_mutations() {
 /// run each and a table file of "a"'s unflushed records.
 fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     let options = Options {
-        background_compaction: None,
         partitions: Some(1),
         ..Options::default()
     };
@@ -614,6 +598,21 @@ fn recovery_names_each_resealed_inconsistency() {
         change(&mut copy);
         copy.encode().unwrap()
     };
+    let mut bytes = manifest.encode().unwrap();
+    bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
+    reseal(&mut bytes);
+    rejected(&scratch, &bytes, "unsupported manifest version 4");
+    let mut bytes = manifest.encode().unwrap();
+    let lengths = manifest::Lengths::of(&bytes);
+    let end = bytes.len() - 4 - lengths.metadata as usize;
+    bytes.drain(end - lengths.catalog as usize..end);
+    bytes[92..96].fill(0);
+    reseal(&mut bytes);
+    rejected(
+        &scratch,
+        &bytes,
+        "unsupported checkpoint layout: missing catalog",
+    );
     // A run whose keyspace is not listed.
     rejected(
         &scratch,
@@ -1057,8 +1056,7 @@ fn recovery_names_each_resealed_inconsistency() {
             }
         }
         engine.flush().unwrap();
-        let mut ws = crate::run::MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        engine.wait_for_compaction().unwrap();
         engine.checkpoint_to(&pf_scratch.0).unwrap();
         drop(ks);
         engine.close().unwrap();

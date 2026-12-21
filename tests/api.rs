@@ -19,7 +19,6 @@ type Case<'a> = (Model, Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 fn manual() -> Options {
     Options {
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -383,10 +382,6 @@ fn error_kinds_by_failure() {
             ..manual()
         },
         Options {
-            level_ratio: 1,
-            ..manual()
-        },
-        Options {
             background_threads: 0,
             ..manual()
         },
@@ -558,7 +553,6 @@ fn stats_cover_each_live_keyspace() {
     let scratch = Scratch::new("logical_bytes");
     let options = Options {
         memtable_size: 4 << 10,
-        background_compaction: None,
         ..Options::default()
     };
     let engine = Engine::open(&scratch.0, options).unwrap();
@@ -586,11 +580,6 @@ fn stats_cover_each_live_keyspace() {
     assert_eq!(engine.stats().logical_bytes, run1 + run2);
 
     // Compaction drops the overwritten version and the tombstone.
-    while engine
-        .compact(&mut crate::engine::MergeWorkspace::new())
-        .unwrap()
-        .is_some()
-    {}
     engine.wait_for_compaction().unwrap();
     let live_a = 2 + 7;
     assert_eq!(a.stats().unwrap().logical_bytes, live_a);
@@ -944,8 +933,7 @@ fn an_engine_reads_runs_built_under_every_compression_setting() {
         }
         engine.flush().unwrap();
         if round == 2 {
-            let mut workspace = crate::engine::MergeWorkspace::new();
-            while engine.compact(&mut workspace).unwrap().is_some() {}
+            engine.wait_for_compaction().unwrap();
         }
         assert_eq!(
             collect(engine.reader().range(&ks, ..)),
@@ -979,8 +967,7 @@ fn damage_fails_only_the_reads_that_touch_it() {
         other.put(&key(i), &value(i)).unwrap();
     }
     engine.flush().unwrap();
-    let mut workspace = crate::engine::MergeWorkspace::new();
-    while engine.compact(&mut workspace).unwrap().is_some() {}
+    engine.wait_for_compaction().unwrap();
     // Newer values in the active memtable hide every fiftieth key.
     let hidden = |i: u32| i.is_multiple_of(50);
     for i in (0..2000).filter(|&i| hidden(i)) {

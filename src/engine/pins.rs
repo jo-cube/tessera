@@ -176,8 +176,8 @@ impl Pins {
                 pins.load_tables(core);
             }
             let shared = core.read_shared();
-            let (directories, next_keyspace) =
-                (Arc::clone(&shared.directories), shared.next_keyspace);
+            let live_ids = Arc::clone(&shared.live_ids);
+            let next_keyspace = shared.next_keyspace;
             drop(shared);
             if !covered {
                 pins.cut(core, 0..core.partitions.len());
@@ -201,9 +201,9 @@ impl Pins {
             shared_writes::note(Scope::Global, 2);
             return View {
                 tables: pins.tables,
-                part_ranges: Some(pins.ranges.into_boxed_slice()),
-                directories,
-                pictures: Some(pictures),
+                part_ranges: pins.ranges.into_boxed_slice(),
+                live_ids,
+                pictures,
                 #[cfg(test)]
                 last_seq,
                 next_keyspace,

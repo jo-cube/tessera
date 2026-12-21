@@ -442,7 +442,6 @@ mod tests {
         for partitions in [1, 4] {
             let engine = Engine::in_memory(Options {
                 partitions: Some(partitions),
-                background_compaction: None,
                 ..Options::default()
             })
             .unwrap();

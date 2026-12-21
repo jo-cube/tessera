@@ -29,8 +29,7 @@ impl World {
             background_threads: 2,
             ..Options::default()
         };
-        let mut core = Core::new(&options);
-        core.enable_waves();
+        let core = Core::new(&options);
         let engine = Engine::start(core, &options, None, None).unwrap();
         let ks = engine
             .keyspace_with(
@@ -251,8 +250,7 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
         memtable_size: 256 << 10,
         ..Options::default()
     };
-    let mut core = Core::new(&options);
-    core.enable_waves();
+    let core = Core::new(&options);
     let engine = Engine::start(core, &options, None, None).unwrap();
     let ks = engine
         .keyspace_with(

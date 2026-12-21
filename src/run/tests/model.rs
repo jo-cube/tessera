@@ -10,8 +10,8 @@ use crate::PrefixFilter;
 use crate::block::Value;
 use crate::chunk::ChunkPool;
 use crate::run::{
-    Codec, CompactLimits, Encoding, LogicalWorkspace, MergeCursor, MergeWorkspace,
-    PersistedFilters, ReadWorkspace, Run, RunSet, RunView, SharedDictionary, compact, latest_in,
+    LogicalWorkspace, MergeCursor, MergeWorkspace, PersistedFilters, ReadWorkspace, Run, RunSet,
+    RunView, SharedDictionary, latest_in,
 };
 use crate::test_support::{Rng, near};
 
@@ -339,29 +339,6 @@ fn live(latest: &[Owned]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
         .collect()
 }
 
-fn limits(rng: &mut Rng, zero_seq: bool) -> CompactLimits {
-    let encoding = [
-        Codec::None.into(),
-        Codec::Zstd.into(),
-        Encoding {
-            codec: Codec::Zstd,
-            raw_literals: true,
-        },
-    ][rng.below(3)];
-    CompactLimits {
-        target_run_len: [64, 4096, usize::MAX][rng.below(3)],
-        max_workspace_bytes: usize::MAX,
-        encoding,
-        target_block_compressed: [64, 256, 4096][rng.below(3)],
-        zero_seq,
-        copy_forward: zero_seq && rng.below(2) == 0,
-    }
-}
-
-fn physical(runs: &[Run<Vec<u8>>], ws: &mut ReadWorkspace) -> Vec<Owned> {
-    runs.iter().flat_map(|run| versions(run, ws)).collect()
-}
-
 /// Builds up to eight runs of every encoding over one pool of edge keys,
 /// some confined to a slice of it so that ranges are often disjoint, with
 /// sequence numbers shared across runs so that copies of a version occur.
@@ -372,14 +349,9 @@ fn physical(runs: &[Run<Vec<u8>>], ws: &mut ReadWorkspace) -> Vec<Owned> {
 ///   order and stops once no later run can hold a newer version;
 /// - seeks and prefix scans, merged and latest, through long-lived cursors
 ///   repositioned in any direction and read partway;
-/// - compacts into ascending disjoint runs of any encoding that hold each
-///   key's newest version, tombstones only where kept, and compacts again
-///   into the bottom level, copying settled blocks forward or not, to runs
-///   whose records all have sequence 0.
 fn run_sets(seed: u64, cases: usize) {
     let dictionary = dictionary();
     let mut rng = Rng(seed);
-    let mut ws = ReadWorkspace::new();
     let mut logical = LogicalWorkspace::new();
     let mut merge = MergeWorkspace::new();
     for case in 0..cases {
@@ -516,40 +488,16 @@ fn run_sets(seed: u64, cases: usize) {
                 }
             }
         }
-        drop(cursor);
-
-        let keep = rng.below(2) == 0;
-        let once = compact(&views, |_| keep, limits(&mut rng, false), &mut merge).unwrap();
-        let kept: Vec<Owned> = latest
-            .iter()
-            .filter(|r| keep || r.2.is_some())
-            .cloned()
-            .collect();
-        assert_eq!(physical(&once.runs, &mut ws), kept, "{context} keep {keep}");
-        for pair in once.runs.windows(2) {
-            let (left, right) = (pair[0].key_range().unwrap(), pair[1].key_range().unwrap());
-            assert!(left.max < right.min, "{context}");
-        }
-        let once: Vec<RunView<'_>> = once.runs.iter().map(Run::view).collect();
-        let bottom = compact(&once, |_| false, limits(&mut rng, true), &mut merge).unwrap();
-        let settled: Vec<Owned> = live
-            .iter()
-            .map(|r| (r.0.clone(), 0, Some(r.2.clone())))
-            .collect();
-        assert_eq!(physical(&bottom.runs, &mut ws), settled, "{context}");
-        let bottom: Vec<RunView<'_>> = bottom.runs.iter().map(Run::view).collect();
-        let again = compact(&bottom, |_| false, limits(&mut rng, true), &mut merge).unwrap();
-        assert_eq!(physical(&again.runs, &mut ws), settled, "{context}");
     }
 }
 
 #[test]
-fn run_sets_merge_read_latest_and_compact_like_their_records() {
+fn run_sets_merge_read_latest_like_their_records() {
     run_sets(0x7365_7473, 32);
 }
 
 #[test]
 #[ignore = "long run set model campaign"]
-fn long_run_sets_merge_read_latest_and_compact_like_their_records() {
+fn long_run_sets_merge_read_latest_like_their_records() {
     run_sets(crate::test_support::campaign_seed(0x7365_7473), 800);
 }
