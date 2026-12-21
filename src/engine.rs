@@ -1130,10 +1130,10 @@ impl Core {
     }
 
     fn check_writing(&self) -> Result<(), UpdateError> {
-        if self.waves.as_ref().is_some_and(|p| p.failed()) {
-            Err(UpdateError::Worker)
-        } else if self.is_closing() {
+        if self.is_closing() {
             Err(UpdateError::Stopped)
+        } else if let Some(pool) = &self.waves {
+            pool.check_writing(self)
         } else {
             Ok(())
         }
@@ -1148,6 +1148,9 @@ impl Core {
         self.resources.changed();
         self.ingest_gate.notify();
         self.cohorts.wake_writers();
+        if let Some(pool) = &self.waves {
+            pool.wake_writers();
+        }
     }
 
     fn level0_stop(&self) -> usize {
@@ -1464,7 +1467,9 @@ impl Core {
             .wait_released_until(target, || self.is_closing())
         {
             self.check_writing()?;
-            while !self.is_closing() && self.flush_synchronously_up_to(target) {}
+            if self.waves.is_none() {
+                while !self.is_closing() && self.flush_synchronously_up_to(target) {}
+            }
         }
         self.check_writing()
     }
@@ -1808,9 +1813,9 @@ impl Core {
             let has_active = parts.iter().any(|p| !p.active.is_empty());
             if has_active && !self.cohorts.has_room() {
                 drop(parts);
-                if !self.cohorts.wait_room(None, || false) {
-                    return Err(self.cohorts.failure().expect("worker failed"));
-                }
+                // Recheck at the top. A writer can restart a failed job
+                // between the wakeup and observing the failure.
+                self.cohorts.wait_room(None, || false);
                 continue;
             }
             break if has_active {
@@ -1819,8 +1824,10 @@ impl Core {
                 self.cohorts.current_epoch()
             };
         };
-        if !self.cohorts.wait_released(target) {
-            return Err(self.cohorts.failure().expect("worker failed"));
+        while !self.cohorts.wait_released(target) {
+            if let Some(error) = self.cohorts.failure() {
+                return Err(error);
+            }
         }
         if let Some(error) = self.cohorts.failure() {
             return Err(error);
@@ -3487,7 +3494,11 @@ mod tests {
             assert_eq!(engine.background_status(), None);
             drop(engine);
         }
-        let refused = Engine::in_memory(Options::default()).map(drop);
+        let refused = Engine::in_memory(Options {
+            background_threads: 2,
+            ..Options::default()
+        })
+        .map(drop);
         let Err(error) = refused else {
             panic!("{refused:?}");
         };

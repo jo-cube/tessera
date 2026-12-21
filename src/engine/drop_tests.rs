@@ -157,9 +157,8 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
     let mut cached = engine.reader();
     assert_eq!(cached.get(&doomed, b"a").unwrap(), Some(&b"3"[..]));
     drop(slot);
-    if engine.core.waves.is_some() {
+    if let Some(pool) = &engine.core.waves {
         // Sealing the overlapping wave starts the gather.
-        let pool = engine.core.waves.as_ref().unwrap();
         pool.quiet_now();
     }
     paused.wait();

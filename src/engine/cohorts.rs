@@ -330,7 +330,6 @@ impl CohortQueue {
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn resume(&self) {
         self.lock().failure = None;
     }

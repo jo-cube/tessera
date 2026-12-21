@@ -386,8 +386,11 @@ impl Core {
     /// Like [`Self::train`], returning whether the active dictionary changed.
     pub(super) fn train_changed(&self, job: Training) -> Result<bool, CompactionError> {
         #[cfg(test)]
-        if let Some(hook) = self.before_dictionary.lock().unwrap().clone() {
-            hook();
+        {
+            let hook = self.before_dictionary.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         let limit = job.sample;
         let mut sample = Sample::with_capacity(limit);

@@ -134,6 +134,7 @@ impl Shared {
             .background
             .as_ref()
             .and_then(|signal| signal.status().panic)
+            .or_else(|| self.core.waves.as_ref()?.panic_message())
         {
             return Err(BackgroundError::Panicked(message));
         }
@@ -277,10 +278,10 @@ impl Engine {
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
         if core.waves.is_some() {
-            for _ in 0..core.background_threads {
+            for index in 0..core.background_threads {
                 workers
                     .pool
-                    .push(waves::start(core.clone()).map_err(OpenError::Worker)?);
+                    .push(waves::start(core.clone(), index).map_err(OpenError::Worker)?);
             }
         } else {
             core.builders

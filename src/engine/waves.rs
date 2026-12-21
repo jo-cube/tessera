@@ -119,6 +119,7 @@ impl Core {
                 timer: false,
                 stop: false,
                 failure: None,
+                repeated_panic: false,
                 status: worker::BackgroundStatus::default(),
                 #[cfg(any(test, feature = "diagnostics"))]
                 violations: 0,
@@ -221,6 +222,7 @@ struct State {
     timer: bool,
     stop: bool,
     failure: Option<BackgroundError>,
+    repeated_panic: bool,
     status: worker::BackgroundStatus,
     #[cfg(any(test, feature = "diagnostics"))]
     violations: u64,
@@ -387,11 +389,18 @@ impl Pool {
                 s.planner.reclaim();
             }
             self.work.notify_all();
-            while !s.is_idle() && !s.stop && s.failure.is_none() && used() >= ceiling {
+            while !s.is_idle()
+                && !s.stop
+                && !core.is_closing()
+                && s.failure.is_none()
+                && used() >= ceiling
+            {
                 s = self.done.wait(s).unwrap();
             }
+            let progress = used() < ceiling || !s.is_idle();
+            drop(s);
             core.check_writing()?;
-            Ok::<_, UpdateError>(used() < ceiling || !s.is_idle())
+            Ok::<_, UpdateError>(progress)
         };
         if used() < ceiling || drain(false, false)? || drain(true, false)? {
             return Ok(true);
@@ -405,8 +414,40 @@ impl Pool {
         drain(true, true)
     }
 
-    pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    pub(super) fn wake_writers(&self) {
+        drop(self.state.lock().unwrap());
+        self.done.notify_all();
+    }
+
+    /// Retry on demand. A permanently bad input must not spin the pool,
+    /// and the requesting writer gets the reason for the failed attempt.
+    fn resume(&self, core: &Core, s: &mut State) -> Option<BackgroundError> {
+        let error = s.failure.take()?;
+        s.status.last_failure = None;
+        s.parked = false;
+        core.cohorts.resume();
+        self.failed.store(false, Ordering::Release);
+        self.work.notify_all();
+        Some(error)
+    }
+
+    pub(super) fn check_writing(&self, core: &Core) -> Result<(), UpdateError> {
+        if !self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut s = self.state.lock().unwrap();
+        match self.resume(core, &mut s) {
+            Some(BackgroundError::Failed(CompactionError::Stale)) => Err(UpdateError::Worker),
+            Some(BackgroundError::Failed(e)) => Err(UpdateError::Compaction(e)),
+            // The first panic is reported by waits and close. Let a writer
+            // finish its drain, but bound retries if the job keeps panicking.
+            Some(BackgroundError::Panicked(_)) if s.repeated_panic => Err(UpdateError::Worker),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn panic_message(&self) -> Option<String> {
+        self.state.lock().unwrap().status.panic.clone()
     }
 
     pub(super) fn tail_armed(&self) -> bool {
@@ -605,19 +646,17 @@ impl Pool {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn settle(&self, core: &Core) -> Result<(), BackgroundError> {
         let mut s = self.state.lock().unwrap();
-        // A failed pass stays parked until an explicit request. A panic
-        // remains visible through close.
         if matches!(s.failure, Some(BackgroundError::Failed(_))) {
-            s.failure = None;
-            s.status.last_failure = None;
-            core.cohorts.resume();
-            self.failed.store(false, Ordering::Release);
+            self.resume(core, &mut s);
         }
         s.parked = false;
         s.quiet(None);
         self.work.notify_all();
         while !s.is_idle() && s.failure.is_none() && !s.stop {
             s = self.done.wait(s).unwrap();
+        }
+        if let Some(message) = &s.status.panic {
+            return Err(BackgroundError::Panicked(message.clone()));
         }
         s.failure.clone().map_or(Ok(()), Err)
     }
@@ -886,7 +925,7 @@ impl Pool {
             s.status.failures += 1;
             match &error {
                 BackgroundError::Panicked(message) => {
-                    s.status.panic = Some(message.clone());
+                    s.repeated_panic = s.status.panic.replace(message.clone()).is_some();
                     s.failure = Some(error.clone());
                 }
                 BackgroundError::Failed(failure) => {
@@ -1300,9 +1339,15 @@ fn catalog_error(e: catalog::Error) -> CompactionError {
     }
 }
 
-pub(super) fn start(core: Arc<Core>) -> std::io::Result<std::thread::JoinHandle<()>> {
+pub(super) fn start(
+    core: Arc<Core>,
+    _index: usize,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    // Exercise cleanup with siblings already running.
     #[cfg(test)]
-    if worker::tests::FAIL_SPAWN.with(|fail| fail.replace(false)) {
+    if _index + 1 == core.background_threads
+        && worker::tests::FAIL_SPAWN.with(|fail| fail.replace(false))
+    {
         return Err(std::io::Error::other("injected spawn failure"));
     }
     std::thread::Builder::new()

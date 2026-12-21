@@ -239,6 +239,30 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
 }
 
 #[test]
+fn closing_during_dictionary_training_joins_the_trainer() {
+    let options = manual();
+    let mut core = Core::new(&options);
+    core.enable_waves();
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let core = engine.core.clone();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let resume = Mutex::new(resume);
+    *core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        resume.lock().unwrap().recv().unwrap();
+    }));
+    fill(&engine, &engine.ks(), 3, false);
+    ready.recv().unwrap();
+    let task = std::thread::spawn(move || engine.close());
+    crate::test_support::wait_until(|| core.is_closing());
+    assert!(!task.is_finished());
+    release.send(()).unwrap();
+    task.join().unwrap().unwrap();
+    assert_eq!(Arc::strong_count(&core), 1);
+}
+
+#[test]
 fn leveled_encodes_during_training_count_toward_the_next_window() {
     use std::sync::mpsc::sync_channel;
 

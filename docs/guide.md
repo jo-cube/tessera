@@ -510,10 +510,11 @@ and snapshot gets. Multi-gets bypass it.
   lifetime (use a second reader on the same snapshot to look up keys while
   scanning).
 - No public call holds an internal lock after returning.
-- Each engine runs one flush worker and one compaction worker, which build
-  flush slices and compaction pieces on a pool of `background_threads` builder
-  threads. `Engine::close` or dropping the last `Engine` and `Keyspace` handle
-  joins both workers, then the pool, and releases `LOCK` without writing to
+- A leveled engine runs a flush worker and a compaction worker, which build
+  slices and pieces on a pool of `background_threads` builder threads. With
+  `TESSERA_KEYS_FIRST=1` the pool handles all jobs directly.
+  `Engine::close` or dropping the last `Engine` and `Keyspace` handle
+  joins the workers and releases `LOCK` without writing to
   disk. Closing wakes waiting writers with `Stopped` without waiting for
   background progress; a refused write takes no sequence number and leaves no
   partial batch, except that a `write_each` call keeps the parts it applied
@@ -594,8 +595,12 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | `Background` | a background worker panicked (reported by `close`), or a write-queue applier panicked (reported to the other writers in its group) | report a bug |
 
 A panic while holding an internal state lock poisons that lock (later calls
-panic). A panicking background worker stops cleanly; the engine falls back to
-synchronous work where needed and `Engine::close` returns `ErrorKind::Background`.
+panic). A panic during a background build is reported by `Engine::close`
+as `ErrorKind::Background`. With `TESSERA_KEYS_FIRST=1` a failed piece stays
+queued and readable from its inputs. The next writer restarts the pool.
+It reports `MemoryLimit` for an output refusal, `Corruption` for a damaged
+input and `Background` for a repeated panic. A full frozen queue waits for
+room. The leveled engine falls back to synchronous work where needed.
 If a writer waiting at the level-0 stop or at `memory_limit` then compacts
 itself and that fails, the write returns the compaction's error: `Corruption` for damaged or
 conflicting inputs, `MemoryLimit` for a range over the compaction's output

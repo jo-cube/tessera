@@ -226,7 +226,156 @@ fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
     assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
     assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
     assert_eq!(pool.status().failures, 1);
-    assert_eq!(e.close().unwrap_err().kind(), ErrorKind::Background);
+    assert!(!pool.status().running);
+    *pool.before.lock().unwrap() = None;
+    ks.put(b"next", b"ok").unwrap();
+    e.flush().unwrap();
+    assert!(matches!(
+        e.wait_for_compaction(),
+        Err(BackgroundError::Panicked(_))
+    ));
+    assert!(pool.status().running);
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(ks.get(b"next").unwrap().unwrap(), b"ok");
+    assert_eq!(e.clone().close().unwrap_err().kind(), ErrorKind::Background);
+    e.close().unwrap();
+}
+
+#[test]
+fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
+    let e = engine(1);
+    let ks = e.ks();
+    let pool = e.core.waves.as_ref().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+        }
+        Ok(())
+    }));
+    ks.put(b"k", b"v").unwrap();
+    assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        ks.put(b"next", b"lost").unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert_eq!(ks.get(b"next").unwrap(), None);
+    assert_eq!(ks.put_seq(b"next", b"ok").unwrap(), 2);
+    e.flush().unwrap();
+    assert!(pool.status().running);
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(ks.get(b"next").unwrap().unwrap(), b"ok");
+    e.close().unwrap();
+}
+
+#[test]
+fn a_damaged_fold_reports_corruption_to_the_next_writer() {
+    let e = engine(1);
+    let ks = e.ks();
+    for value in [1, 2] {
+        let mut batch = WriteBatch::new();
+        for i in 0..128u8 {
+            batch.put(&ks, &[i], &[value; 1500]);
+        }
+        e.ingest_sorted(&batch).unwrap();
+        if value == 1 {
+            e.damage_largest_run(&ks);
+        }
+    }
+    let err = e.wait_for_compaction().unwrap_err();
+    assert_eq!(Error::from(err).kind(), ErrorKind::Corruption);
+    assert_eq!(
+        ks.put(b"next", b"lost").unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(e.core.current_seq(), 2);
+}
+
+#[test]
+fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
+    use crate::test_support::wait_until;
+    use std::sync::mpsc;
+    for kind in [Kind::Flush, Kind::Merge, Kind::Gather, Kind::Fold] {
+        for close in [true, false] {
+            let e = engine(1);
+            let core = e.core.clone();
+            let ks = e.ks();
+            let pool = core.waves.as_ref().unwrap();
+            let (entered, here) = mpsc::channel();
+            let (resume, go) = mpsc::channel();
+            let go = Mutex::new(go);
+            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+                if piece.kind == kind {
+                    entered.send(()).unwrap();
+                    go.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            }));
+            match kind {
+                Kind::Flush => {
+                    for n in 0..2 {
+                        ks.put(b"k", &[n]).unwrap();
+                        assert_eq!(core.freeze_if(|_| true), Some(true));
+                    }
+                    assert!(!core.cohorts.has_room());
+                }
+                Kind::Merge | Kind::Gather => {
+                    for n in 0..if kind == Kind::Merge { 8 } else { 1 } {
+                        for i in (0..4).rev() {
+                            ks.put(&[i], &[n]).unwrap();
+                        }
+                        e.flush().unwrap();
+                    }
+                    if kind == Kind::Gather {
+                        pool.quiet_now();
+                    }
+                }
+                Kind::Fold => {
+                    for n in 0..2 {
+                        let mut batch = WriteBatch::new();
+                        for i in 0..128 {
+                            batch.put(&ks, &[i], &[n; 1500]);
+                        }
+                        e.ingest_sorted(&batch).unwrap();
+                    }
+                    pool.quiet_now();
+                }
+            }
+            here.recv().unwrap();
+            let blocked = if close && kind == Kind::Flush {
+                ks.put(b"active", &[1; 6000]).unwrap();
+                let writer = ks.clone();
+                let seq = core.current_seq();
+                let task = std::thread::spawn(move || writer.put(b"next", &[2; 4000]));
+                wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) != 0);
+                Some((task, seq))
+            } else {
+                None
+            };
+            drop(ks);
+            let shutdown = std::thread::spawn(move || {
+                if close {
+                    e.close().unwrap();
+                } else {
+                    drop(e);
+                }
+            });
+            wait_until(|| pool.state.lock().unwrap().stop);
+            if let Some((writer, seq)) = blocked {
+                assert_eq!(
+                    writer.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::Stopped
+                );
+                assert_eq!(core.current_seq(), seq);
+            }
+            assert!(!shutdown.is_finished());
+            resume.send(()).unwrap();
+            shutdown.join().unwrap();
+            assert_eq!(Arc::strong_count(&core), 1);
+        }
+    }
 }
 
 #[test]
