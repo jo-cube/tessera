@@ -45,4 +45,4 @@ jobs:
           done
       - name: Repeat concurrency tests under load
         run: |
-          just repeat 20 write_queue:: idle_tests:: bounded_concurrent_model partition_tests:: --load
+          just repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle bounded_concurrent_model partition_tests:: --load
