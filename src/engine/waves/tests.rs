@@ -1178,6 +1178,18 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     assert_eq!(status.output_bytes, stats.run_bytes as u64);
     let work = diagnostics::work(&e);
     assert!(work[0].raw_out > 0 && work[9].raw_in > 0 && work[9].raw_out > 0);
+
+    // Even a group with one repeating value must leave a short first
+    // read bounded, both in the calibration block and in later blocks.
+    let captured = Arc::new(DictionaryContext::default()).capture();
+    let mut builder = packed(&e.core, &captured, true, crate::PrefixFilter::Prefix(1));
+    for i in 0..2048u32 {
+        builder
+            .add_catalog(&i.to_be_bytes(), 1, Value::Bytes(&[0; 128]))
+            .unwrap();
+    }
+    let run = builder.finish();
+    assert!(run.largest_block() <= 24 * e.core.target_block_compressed);
 }
 
 #[test]

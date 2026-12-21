@@ -415,7 +415,11 @@ Upper stripes built by workers keep them when the hashes fit. Under a
 memory limit, each worker reserves and charges up to a 512th of the limit
 (at most 1 MiB) for building the whole-key filter. A larger set of hashes
 is discarded. The completed filter is charged with its file.
-Prefix filters are independent of that choice. Point reads reserve one
+Prefix filters are independent of that choice. In keyspaces configured for
+prefix filtering, workers cap Zstandard blocks at 24 times the stored
+target before compression, except for a single large record. This bounds
+the work of starting a short scan in a densely compressed group.
+Point reads reserve one
 of their two decode buffers for the oldest row. A hit in a newer stripe
 can then leave the current bottom block available for the next key.
 

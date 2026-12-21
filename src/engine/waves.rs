@@ -1374,6 +1374,9 @@ fn packed<'a>(
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_captured(captured);
     builder.prefix_filter(prefix, bottom);
+    if prefix != crate::PrefixFilter::None {
+        builder.bound_prefix_blocks();
+    }
     if bottom {
         builder.limit_filter_build_bytes(0);
     } else if let Some(limit) = core.memory_limit {

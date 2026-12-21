@@ -188,6 +188,15 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn split_any_keys(&mut self) {
         self.compressor.keys_limit = KeysPart::MAX_LEN;
     }
+    /// Leave less work for a short prefix seek on very dense data.
+    /// Apply the bound both to calibration and to later adaptive cuts.
+    pub(crate) fn bound_prefix_blocks(&mut self) {
+        debug_assert!(!self.has_records());
+        if self.compressor.codec() == Codec::Zstd {
+            self.raw_cap = self.raw_cap.min(24 * self.target);
+            self.block_target = self.raw_cap;
+        }
+    }
     /// Fixed targets used by physical reader tests, including tiny blocks.
     #[cfg(test)]
     pub fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
