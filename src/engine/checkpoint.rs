@@ -32,7 +32,7 @@
 //! `runs/`. Key files include the encoded keys, restart index, filter
 //! tags and references to the value pages. Recovery validates each key
 //! and its page reference before installing any catalog.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 5; see [`Manifest`])
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 6; see [`Manifest`])
 //! records keyspaces, dictionary and filter rules, packed and waiting files,
 //! catalog order, unfinished work, tables, sequence ceiling and application metadata.
 //!
@@ -111,7 +111,7 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 5;
+const MANIFEST_VERSION: u32 = 6;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 const MANIFEST_HEADER_LEN: usize = 96;

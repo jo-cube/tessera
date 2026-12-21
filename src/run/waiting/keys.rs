@@ -6,8 +6,11 @@ use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, common_prefix_len};
 use crate::run::filter::{KeyHashes, PrefixHashes};
 
 pub(super) const INTERVAL: usize = 64;
-const TOMBSTONE: u16 = u16::MAX - 1;
-const WIDE: u16 = u16::MAX;
+// Two bytes hold three five-bit lengths and the address width. A
+// saturated field is followed by its full length. The four highest
+// ordinary value tags denote a deletion or an inline word.
+const WIDE: u16 = 31;
+const TOMBSTONE: u16 = WIDE - 1;
 const INLINE_WORD: u16 = TOMBSTONE - 1;
 const INLINE_LOW: u16 = TOMBSTONE - 2;
 const INLINE_HIGH: u16 = TOMBSTONE - 3;
@@ -252,35 +255,30 @@ impl Encoder {
             n if n >= u32::from(INLINE_HIGH) => WIDE,
             n => n as u16,
         };
-        if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) && len != WIDE {
-            let addr = m.addr.to_le_bytes();
-            let lb = len.to_le_bytes();
-            buf.reserve(7 + suffix.len());
-            buf.extend_from_slice(&[
-                (shared * 16 + suffix.len()) as u8,
-                addr[0],
-                addr[1],
-                addr[2],
-                addr[3],
-                lb[0],
-                lb[1],
-            ]);
-            buf.extend_from_slice(suffix);
+        let short = m.addr <= u16::MAX as u32 && m.bytes() != 0;
+        let tag = (shared.min(31) as u16)
+            | ((suffix.len().min(31) as u16) << 5)
+            | (len << 10)
+            | (u16::from(short) << 15);
+        buf.reserve(6 + suffix.len());
+        buf.extend_from_slice(&tag.to_le_bytes());
+        if short {
+            buf.extend_from_slice(&(m.addr as u16).to_le_bytes());
         } else {
-            if shared < 16 && suffix.len() < 16 && (shared, suffix.len()) != (15, 15) {
-                buf.push((shared * 16 + suffix.len()) as u8);
-            } else {
-                buf.push(255);
-                buf.extend_from_slice(&(shared as u32).to_le_bytes());
-                buf.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
-            }
             buf.extend_from_slice(&m.addr.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
-            if len == WIDE {
+        }
+        for n in [shared, suffix.len()] {
+            if n >= 31 {
+                buf.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+        }
+        if len == WIDE {
+            buf.extend_from_slice(&(m.len.min(u16::MAX.into()) as u16).to_le_bytes());
+            if m.len >= u32::from(u16::MAX) {
                 buf.extend_from_slice(&m.len.to_le_bytes());
             }
-            buf.extend_from_slice(suffix);
         }
+        buf.extend_from_slice(suffix);
         self.prev.set_slice(key);
         self.hashes.add(key);
         if let Some(prefixes) = &mut self.prefixes {
@@ -429,24 +427,35 @@ impl<'a> Cursor<'a> {
             previous = 0;
         }
         let invalid = || damaged(self.run.data.len() - self.data.len());
-        let (&tag, mut bytes) = self.data.split_first().ok_or_else(invalid)?;
-        let (shared, len) = if tag != 255 {
-            ((tag >> 4) as usize, (tag & 15) as usize)
+        fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+            let (word, rest) = bytes.split_first_chunk()?;
+            *bytes = rest;
+            Some(*word)
+        }
+        let mut bytes = self.data;
+        let tag = u16::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?);
+        let addr = if tag >> 15 != 0 {
+            u32::from(u16::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?))
         } else {
-            let (pair, rest) = bytes.split_first_chunk::<8>().ok_or_else(invalid)?;
-            bytes = rest;
-            (
-                crate::run::read_u32(pair, 0) as usize,
-                crate::run::read_u32(pair, 4) as usize,
-            )
+            u32::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?)
         };
-        let (hdr, mut bytes) = bytes.split_first_chunk::<6>().ok_or_else(invalid)?;
-        let addr = crate::run::read_u32(hdr, 0);
-        let len_value = match u16::from_le_bytes([hdr[4], hdr[5]]) {
+        let mut field = |n: u16| -> Result<usize, CorruptRun> {
+            Ok(if n == WIDE {
+                u32::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?) as usize
+            } else {
+                usize::from(n)
+            })
+        };
+        let shared = field(tag & 31)?;
+        let len = field((tag >> 5) & 31)?;
+        let len_value = match (tag >> 10) & 31 {
             WIDE => {
-                let (wide, rest) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
-                bytes = rest;
-                let n = u32::from_le_bytes(*wide);
+                let n = u16::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?);
+                let n = if n == u16::MAX {
+                    u32::from_le_bytes(take(&mut bytes).ok_or_else(invalid)?)
+                } else {
+                    u32::from(n)
+                };
                 if n as usize > MAX_VALUE_LEN {
                     return Err(invalid());
                 }

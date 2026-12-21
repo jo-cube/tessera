@@ -214,7 +214,7 @@ impl Keys {
     }
 
     /// Fresh files own their page indexes and backings outright. The key
-    /// charge includes filters, restart keys and at least seven encoded
+    /// charge includes filters, restart keys and at least four encoded
     /// bytes per record, even for empty values and deletions. Merged files
     /// can share sources and must not be charged again here.
     pub(crate) fn waiting_cost(&self) -> u64 {

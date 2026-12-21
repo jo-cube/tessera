@@ -165,7 +165,7 @@ impl Files {
             );
             return Some(());
         }
-        if records > bytes.len() / 7 {
+        if records > bytes.len() / 4 {
             return None;
         }
         let weight = input.word()?;

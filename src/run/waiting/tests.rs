@@ -286,6 +286,13 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
         merge(&pool, &[bad], ALL, u64::MAX, PrefixFilter::None, |_| true),
         Err(Error::Read(ReadError::Corrupt(_)))
     ));
+    let mut truncated = streams.pop().unwrap();
+    let keys = Arc::get_mut(&mut truncated).unwrap();
+    // A short header can be intact while its extended lengths are missing.
+    keys.data = vec![0xff; 4].into_boxed_slice();
+    keys.index[0].crc = crc32fast::hash(&keys.data);
+    assert!(Position::seek(&truncated, b"").is_err());
+    drop(truncated);
     drop(streams);
     assert_eq!(pool.ledger().used(), 0);
 }
@@ -631,6 +638,8 @@ fn merge_orders_short_long_and_all_ff_prefix_keys() {
         [&[0xff; 8][..], &[0x00][..]].concat(),
         [&[0xff; 8][..], &[0xfe][..]].concat(),
         vec![0xff; 32],
+        vec![0xff; 63],
+        vec![0xff; 256],
     ];
     keys.extend((0..200u8).map(|i| [vec![0x80; 30], vec![i, 0]].concat()));
     keys.sort();
@@ -945,6 +954,9 @@ fn compact_values_need_no_page_through_a_key_merge() {
         &[5; 65531],
         &[2; 65532],
         &[9; 65533],
+        &[4; 65534],
+        &[8; 65535],
+        &[7; 65536],
     ];
     let keys: Vec<_> = (0..items.len()).map(usize::to_be_bytes).collect();
     flush
@@ -989,6 +1001,11 @@ fn fresh_waiting_cost_matches_run_charges_even_without_value_pages() {
     assert!((7 * n..16 * n).contains(&empty));
     assert_eq!(reserve(Codec::None, Value::Tombstone), empty);
     assert_eq!(reserve(Codec::None, Value::Bytes(b"word")), empty);
+    // Short inline addresses retain exactly two fewer bytes per key.
+    assert_eq!(
+        reserve(Codec::None, Value::Bytes(&[1, 2, 0, 0])) + 2 * n,
+        empty
+    );
     let value = Value::Bytes(&[7; 1024]);
     let raw = reserve(Codec::None, value);
     assert!(raw >= 1024 * n + empty);

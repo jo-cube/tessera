@@ -98,8 +98,10 @@ sequences.
 Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
 Four-byte values and eight-byte values with either four-byte half all
-zero fit directly in the key stream's four-byte address field. A length
-tag selects the reconstruction. Other nonempty values have a local source,
+zero fit directly in the key stream's address field. A two-byte header
+holds the shared prefix, suffix and value lengths or inline tags. Longer
+fields follow the address, which takes two bytes for a small page address
+or inline number and four otherwise. Other nonempty values have a local source,
 frame and slot. A page fills up to
 32 KiB or 64 values, with only the occupied slots in its offset directory.
 For fixed-width values of 32 to 512 bytes a Zstandard flush starts with
@@ -121,7 +123,7 @@ are 1,024 cohorts, their raw-byte allowance, or a reservation equal to
 one sixteenth of that allowance. A fresh file reserves its charged
 key stream, restart index, filters, source descriptors, page indexes
 and encoded value backings. Empty values and deletions need only the
-key stream and its indexes. Each entry takes at least seven encoded
+key stream and its indexes. Each entry takes at least four encoded
 bytes. An independent ceiling of one record per byte of the table
 budget limits the number of winners a gather may need to process.
 The reservation remains with a part until its gather completes or its
@@ -382,7 +384,7 @@ See [wave admission](#wave-admission) for the worker reservations.
 
 ## Checkpoints
 
-The [manifest](src/engine/checkpoint/manifest.rs) uses version 5 with a
+The [manifest](src/engine/checkpoint/manifest.rs) uses version 6 with a
 required catalog. Packed files use [run format](src/run/mod.rs) 7.
 A different manifest or packed run version, or a missing catalog, fails
 recovery. A keyspace's catalog records

@@ -66,12 +66,12 @@ pub(super) struct WaitingEntry {
     pub sum: u32,
 }
 
-/// A checkpoint's manifest, version 5. Little-endian throughout:
+/// A checkpoint's manifest, version 6. Little-endian throughout:
 ///
 /// | Offset | Field |
 /// | --- | --- |
 /// | 0 | magic `TSRCKPT\x01` |
-/// | 8 | version `u32`, 5 |
+/// | 8 | version `u32`, 6 |
 /// | 12 | flags `u32`: bit 0, application metadata present |
 /// | 16 | generation, ceiling, run records, next run ID, previous generation, `u64` each |
 /// | 56 | next keyspace ID `u32` |
@@ -162,7 +162,7 @@ impl Lengths {
 }
 
 /// Refuses a manifest whose first bytes are not this format's: the magic
-/// number, then version 5 with known flags. Needs at least 16 bytes.
+/// number, then version 6 with known flags. Needs at least 16 bytes.
 pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
     if bytes[..8] != MANIFEST_MAGIC {
         return Err(Damage::BadMagic);
@@ -469,7 +469,7 @@ impl Manifest {
                 || ids.contains_key(&id)
                 || len < 8
                 || len > u32::MAX as u64 * 4
-                || records > len / 7
+                || records > len / 4
             {
                 return Err(Damage::Order);
             }
