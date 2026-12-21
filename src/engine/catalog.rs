@@ -66,6 +66,10 @@ impl std::ops::Deref for File {
 }
 
 impl File {
+    fn max_key(&self) -> &[u8] {
+        self.bounds().1
+    }
+
     fn new(ledger: &Arc<Ledger>, data: Data) -> Self {
         Self::part(ledger, data, None)
     }
@@ -144,15 +148,8 @@ impl Held {
 }
 
 impl Entry for File {
-    fn sequence(&self) -> u64 {
-        0
-    }
-    fn touches(_: usize) {}
     fn ledger(&self) -> Option<&Arc<Ledger>> {
         Some(self._charge.ledger())
-    }
-    fn max_key(&self) -> &[u8] {
-        self.bounds().1
     }
 }
 

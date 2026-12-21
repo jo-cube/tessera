@@ -13,28 +13,14 @@ pub(super) trait Entry: Clone {
     fn ledger(&self) -> Option<&Arc<Ledger>> {
         None
     }
-    fn sequence(&self) -> u64;
-    fn touches(count: usize);
-    fn max_key(&self) -> &[u8] {
-        &[]
-    }
+    #[cfg(test)]
     fn weight(&self) -> usize {
         1
     }
-    fn nested_heap(&self) -> usize {
-        0
-    }
-    #[cfg(test)]
-    fn allocations(&self, _: &mut std::collections::BTreeMap<usize, usize>) {}
 }
 
-impl Entry for u64 {
-    fn sequence(&self) -> u64 {
-        0
-    }
-
-    fn touches(_: usize) {}
-}
+#[cfg(test)]
+impl Entry for u64 {}
 
 #[cfg(test)]
 pub(super) fn page_count() -> usize {
@@ -56,21 +42,15 @@ struct Page<T> {
     body: Body<T>,
     first: T,
     last: T,
-    max_end: T,
     len: usize,
+    #[cfg(test)]
     weight: usize,
-    max_seq: u64,
-    heap: usize,
     // Own allocation only: shared children and nested pages charge themselves.
     charge: Option<Charge>,
 }
 
 impl<T: Entry> Clone for Page<T> {
     fn clone(&self) -> Self {
-        T::touches(match &self.body {
-            Body::Leaf(entries) => entries.len() + 3,
-            Body::Branch(_) => 3,
-        });
         #[cfg(test)]
         CREATED.with(|n| n.set(n.get() + 1));
         let mut page = Self {
@@ -81,11 +61,9 @@ impl<T: Entry> Clone for Page<T> {
                 .map(|c| c.ledger().charge(Account::Directory, 0)),
             first: self.first.clone(),
             last: self.last.clone(),
-            max_end: self.max_end.clone(),
             len: 0,
+            #[cfg(test)]
             weight: 0,
-            max_seq: 0,
-            heap: 0,
         };
         page.refresh();
         page
@@ -104,56 +82,36 @@ impl<T: Entry> Page<T> {
             body,
             charge: ledger.map(|l| l.charge(Account::Directory, 0)),
             first: last.clone(),
-            max_end: last.clone(),
             last,
             len: 0,
+            #[cfg(test)]
             weight: 0,
-            max_seq: 0,
-            heap: 0,
         };
         page.refresh();
         page
     }
 
     fn refresh(&mut self) {
-        let (len, weight, seq, heap, first, last, max_end) = match &self.body {
-            Body::Leaf(entries) => {
-                T::touches(entries.len());
-                (
-                    entries.len(),
-                    entries.iter().map(Entry::weight).sum(),
-                    entries.iter().map(Entry::sequence).max().unwrap_or(0),
-                    entries.capacity() * size_of::<T>()
-                        + entries.iter().map(Entry::nested_heap).sum::<usize>(),
-                    entries.first(),
-                    entries.last(),
-                    entries.iter().max_by(|a, b| a.max_key().cmp(b.max_key())),
-                )
-            }
+        let (len, first, last) = match &self.body {
+            Body::Leaf(entries) => (entries.len(), entries.first(), entries.last()),
             Body::Branch(children) => (
                 children.iter().map(|p| p.len).sum(),
-                children.iter().map(|p| p.weight).sum(),
-                children.iter().map(|p| p.max_seq).max().unwrap_or(0),
-                children.capacity() * size_of::<Arc<Page<T>>>()
-                    + children.iter().map(|p| p.heap).sum::<usize>(),
                 children.first().map(|p| &p.first),
                 children.last().map(|p| &p.last),
-                children
-                    .iter()
-                    .max_by(|a, b| a.max_end.max_key().cmp(b.max_end.max_key()))
-                    .map(|p| &p.max_end),
             ),
         };
-        if let (Some(first), Some(last), Some(max_end)) = (first, last, max_end) {
-            T::touches(3);
+        if let (Some(first), Some(last)) = (first, last) {
             self.first = first.clone();
             self.last = last.clone();
-            self.max_end = max_end.clone();
         }
         self.len = len;
-        self.weight = weight;
-        self.max_seq = seq;
-        self.heap = size_of::<Self>() + heap;
+        #[cfg(test)]
+        {
+            self.weight = match &self.body {
+                Body::Leaf(entries) => entries.iter().map(Entry::weight).sum(),
+                Body::Branch(children) => children.iter().map(|p| p.weight).sum(),
+            };
+        }
         if let Some(charge) = &mut self.charge {
             let capacity = match &self.body {
                 Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
@@ -166,7 +124,6 @@ impl<T: Entry> Page<T> {
     fn set(&mut self, mut at: usize, entry: T) {
         match &mut self.body {
             Body::Leaf(entries) => {
-                T::touches(1);
                 entries[at] = entry;
             }
             Body::Branch(children) => {
@@ -242,7 +199,6 @@ impl<T: Entry> Page<T> {
     fn insert(&mut self, mut at: usize, entry: T) -> Option<Arc<Self>> {
         match &mut self.body {
             Body::Leaf(entries) => {
-                T::touches(entries.len() - at + 1);
                 entries.insert(at, entry);
             }
             Body::Branch(children) => {
@@ -274,10 +230,7 @@ impl<T: Entry> Page<T> {
 
     fn remove(&mut self, mut at: usize) -> T {
         let removed = match &mut self.body {
-            Body::Leaf(entries) => {
-                T::touches(entries.len() - at);
-                entries.remove(at)
-            }
+            Body::Leaf(entries) => entries.remove(at),
             Body::Branch(children) => {
                 let mut child = 0;
                 while at >= children[child].len {
@@ -293,7 +246,6 @@ impl<T: Entry> Page<T> {
                     let limit = a.limit();
                     match (&mut a.body, &mut b.body) {
                         (Body::Leaf(a), Body::Leaf(b)) => {
-                            T::touches(a.len() + b.len());
                             a.append(b);
                             if a.len() > limit {
                                 *b = a.split_off(a.len() / 2);
@@ -386,16 +338,9 @@ impl<T: Entry> Pages<T> {
             if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
                 return;
             }
-            match &page.body {
-                Body::Branch(children) => {
-                    for child in children {
-                        visit(child, out);
-                    }
-                }
-                Body::Leaf(entries) => {
-                    for entry in entries {
-                        entry.allocations(out);
-                    }
+            if let Body::Branch(children) = &page.body {
+                for child in children {
+                    visit(child, out);
                 }
             }
         }
