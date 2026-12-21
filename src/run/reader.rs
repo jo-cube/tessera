@@ -2373,7 +2373,7 @@ impl<'a> RunView<'a> {
                                         subslice(bytes, value).expect("a value lies in its block");
                                     Ok(range)
                                 }
-                                LocatedValue::Planed(at) => Err(at),
+                                LocatedValue::Gather(at) => Err(at),
                                 LocatedValue::Tombstone => unreachable!(),
                             };
                             upgrade = Some((offset, index, seq, located));
@@ -2388,7 +2388,7 @@ impl<'a> RunView<'a> {
                     let value = match located {
                         Ok(range) => Value::Bytes(&bytes[range]),
                         Err(at) => {
-                            let len = view.gather_plane(at, &mut gathered);
+                            let len = view.gather_value(at, &mut gathered);
                             Value::Bytes(gathered.as_slice(len))
                         }
                     };
@@ -2505,8 +2505,8 @@ impl<'a> RunView<'a> {
                 let located = match value {
                     LocatedValue::Tombstone => Located::Tombstone,
                     LocatedValue::Bytes(bytes) => Located::Stored(bytes),
-                    LocatedValue::Planed(index) => {
-                        let len = view.gather_plane(index, gathered);
+                    LocatedValue::Gather(index) => {
+                        let len = view.gather_value(index, gathered);
                         Located::Gathered(len as u8)
                     }
                 };
@@ -2569,8 +2569,8 @@ impl<'a> RunView<'a> {
                     let range = subslice(bytes, value).expect("a value lies in its block");
                     Located::Decoded(range.start, range.end)
                 }
-                LocatedValue::Planed(index) => {
-                    let len = view.gather_plane(index, gathered);
+                LocatedValue::Gather(index) => {
+                    let len = view.gather_value(index, gathered);
                     Located::Gathered(len as u8)
                 }
             };
@@ -2584,14 +2584,14 @@ impl<'a> RunView<'a> {
                 let range = subslice(bytes, value).expect("a value lies in its block");
                 Ok(Located::Decoded(range.start, range.end))
             }
-            LocatedValue::Planed(index) => Err(index),
+            LocatedValue::Gather(index) => Err(index),
         };
         *memo = None;
         load(scratch, false, held.is_none())?;
         *memo = retained.then_some(whole);
         let located = located.unwrap_or_else(|index| {
             let view = layout.view(&scratch.bytes()[..frame.decoded_len]);
-            Located::Gathered(view.gather_plane(index, gathered) as u8)
+            Located::Gathered(view.gather_value(index, gathered) as u8)
         });
         Ok(Some((seq, located)))
     }

@@ -2,7 +2,8 @@
 
 use super::{
     BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN,
-    RESTART_INTERVAL, U8_META, Value, ZERO_SEQ, common_prefix_len, plane_width, varint,
+    RESTART_INTERVAL, SERIES, SERIES_VALUES, U8_META, Value, ZERO_SEQ, common_prefix_len, low_word,
+    plane_width, varint,
 };
 use std::fmt;
 
@@ -25,6 +26,17 @@ struct Shape {
     common_tag: Option<u64>,
     small: bool,
     zero: bool,
+}
+fn write_planes(out: &mut Vec<u8>, values: &[u8], count: usize, width: usize) {
+    debug_assert_eq!(values.len(), count * width);
+    let base = out.len();
+    out.resize(base + values.len(), 0);
+    let dst = &mut out[base..];
+    for (plane_idx, plane) in (0..width).zip(dst.chunks_exact_mut(count)) {
+        for (slot, value) in plane.iter_mut().zip(values.chunks_exact(width)) {
+            *slot = value[plane_idx];
+        }
+    }
 }
 impl Shape {
     fn with(mut self, shared: usize, suffix: usize, seq: u64, value: Value<'_>) -> Self {
@@ -246,6 +258,97 @@ impl BlockBuilder {
             self.sealed
         }
     }
+    /// Use the ordinary prefix layout to project cuts, even if the final
+    /// representation is smaller. This also bounds the open builder.
+    pub(crate) fn seal_packed(&mut self) {
+        if !self.try_series() {
+            self.seal();
+        }
+    }
+
+    fn try_series(&mut self) -> bool {
+        let s = self.shape;
+        let Some(width) = s.plane_width() else {
+            return false;
+        };
+        let key_len = self.last_key.len();
+        if !s.zero
+            || !s.small
+            || !(4..=255).contains(&key_len)
+            || width < 4
+            || !(RESTART_INTERVAL..=u16::MAX as usize).contains(&s.count)
+        {
+            return false;
+        }
+        let values = &self.values[HEADROOM..];
+        let mut key = [0u8; 255];
+        let key = &mut key[..key_len];
+        let mut suffixes = self.suffixes.as_slice();
+        let out = &mut self.sealed;
+        out.clear();
+        out.resize(HEADER_LEN + 1, 0);
+        let mut ranges = 0;
+        let mut rising = true;
+        let stride = 2 + key_len;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let shared = entry.shared as usize;
+            if shared + entry.suffix as usize != key_len {
+                return false;
+            }
+            let (suffix, tail) = suffixes.split_at(entry.suffix as usize);
+            suffixes = tail;
+            let prefix = key_len - 4;
+            let adjacent =
+                i != 0 && (shared >= prefix || key[shared..prefix] == suffix[..prefix - shared]);
+            let prev = low_word(key);
+            key[shared..].copy_from_slice(suffix);
+            if adjacent && prev.checked_add(1) == Some(low_word(key)) {
+                if rising {
+                    let at = i * width;
+                    let a = &values[at - width..at];
+                    let b = &values[at..at + width];
+                    rising = a[..width - 4] == b[..width - 4]
+                        && low_word(a).checked_add(1) == Some(low_word(b));
+                }
+            } else {
+                ranges += 1;
+                // Keep at most one base per ordinary restart on average.
+                if ranges > s.count.div_ceil(RESTART_INTERVAL)
+                    || out.len() + stride > s.len() - s.values
+                {
+                    return false;
+                }
+                out.extend_from_slice(&(i as u16).to_le_bytes());
+                out.extend_from_slice(key);
+            }
+        }
+        out[0] = if rising {
+            SERIES | SERIES_VALUES
+        } else {
+            SERIES | BYTE_PLANES
+        };
+        out[1..5].copy_from_slice(&(s.count as u32).to_le_bytes());
+        out[5..9].copy_from_slice(&(key_len as u32).to_le_bytes());
+        out[9..13].copy_from_slice(&(ranges as u32).to_le_bytes());
+        out[HEADER_LEN] = width as u8;
+        self.sealed_keys_len = out.len();
+        if rising {
+            for i in 0..ranges {
+                let at = HEADER_LEN + 1 + i * stride;
+                let row = u16::from_le_bytes([out[at], out[at + 1]]) as usize;
+                out.extend_from_slice(&values[row * width..(row + 1) * width]);
+            }
+        } else {
+            write_planes(out, values, s.count, width);
+        }
+        self.values.truncate(HEADROOM);
+        self.sealed_in_values = false;
+        self.entries.clear();
+        self.suffixes.clear();
+        self.shape = Shape::default();
+        true
+    }
+
     /// Seals the open block, keeping its last key.
     pub(crate) fn seal(&mut self) {
         let s = self.shape;
@@ -315,15 +418,7 @@ impl BlockBuilder {
                 &[]
             };
             if let Some(width) = s.plane_width() {
-                debug_assert_eq!(values.len(), s.count * width);
-                let base = out.len();
-                out.resize(base + values.len(), 0);
-                let dst = &mut out[base..];
-                for (plane_idx, plane) in (0..width).zip(dst.chunks_exact_mut(s.count)) {
-                    for (slot, value) in plane.iter_mut().zip(values.chunks_exact(width)) {
-                        *slot = value[plane_idx];
-                    }
-                }
+                write_planes(out, values, s.count, width);
             } else {
                 out.extend_from_slice(values);
             }

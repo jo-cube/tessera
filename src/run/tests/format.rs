@@ -366,7 +366,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&6u32.to_le_bytes());
+    run.extend_from_slice(&7u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -477,7 +477,7 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         &[0; 8],
         &[0; 4],
         &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[6, 0, 0, 0],
+        &[7, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -928,8 +928,9 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("previous version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 7), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 6), UnsupportedVersion),
+        ("older version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 8), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),

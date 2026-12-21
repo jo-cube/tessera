@@ -591,17 +591,17 @@ impl<'d> RunBuilder<'d> {
         self.open_settled = true;
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
-        self.block.seal();
-        let raw_len = self.block.sealed().len();
+        let projected = self.block.encoded_len();
+        self.block.seal_packed();
         let layout = self.compressor.encode(
             self.block.sealed(),
             self.block.sealed_keys_len(),
             &mut self.frames,
         );
         let stored_len = frame::HEADER_LEN + self.frames.len();
-        self.block_target = self.target_for(raw_len, stored_len);
+        self.block_target = self.target_for(projected, stored_len);
         self.calibrated = true;
-        if self.block_target >= raw_len {
+        if self.block_target >= projected {
             let number = self.table.len() / TABLE_ENTRY_LEN;
             push_index(
                 &mut self.keys,
@@ -611,7 +611,7 @@ impl<'d> RunBuilder<'d> {
                 0,
             );
             self.settled.push(settled);
-            self.emit_zstd_frame(number, raw_len, layout, true);
+            self.emit_zstd_frame(number, projected, layout, true);
             self.block.clear_sealed();
             self.block.trim_empty(2 * self.raw_cap);
             return;
@@ -732,15 +732,20 @@ impl<'d> RunBuilder<'d> {
         self.open_settled = true;
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
-        self.block.seal();
-        self.compress_block(number, adapt);
+        let projected = self.block.encoded_len();
+        if self.compressor.codec() == Codec::Zstd {
+            self.block.seal_packed();
+        } else {
+            self.block.seal();
+        }
+        self.compress_block(number, adapt, projected);
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
         self.oversized = None;
     }
     /// Compresses the sealed block, number `number`, into its frame and
     /// records its offset in the index.
-    fn compress_block(&mut self, number: usize, adapt: bool) {
+    fn compress_block(&mut self, number: usize, adapt: bool, projected: usize) {
         let block = self.block.sealed();
         let len = block.len();
         let codec = self.compressor.codec();
@@ -753,11 +758,12 @@ impl<'d> RunBuilder<'d> {
         } else {
             let keys_len = self.block.sealed_keys_len();
             let layout = self.compressor.encode(block, keys_len, &mut self.frames);
-            self.emit_zstd_frame(number, len, layout, adapt)
+            self.emit_zstd_frame(number, projected, layout, adapt)
         }
     }
     /// Observes and writes an already-encoded Zstd payload in `self.frames`.
-    fn emit_zstd_frame(&mut self, number: usize, len: usize, layout: Layout, adapt: bool) {
+    fn emit_zstd_frame(&mut self, number: usize, projected: usize, layout: Layout, adapt: bool) {
+        let len = self.block.sealed().len();
         let offset = self.storage.frames_len;
         let header = frame::header(Codec::Zstd, layout, len, &self.frames);
         let frame_len = frame::HEADER_LEN + self.frames.len();
@@ -766,7 +772,7 @@ impl<'d> RunBuilder<'d> {
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         if adapt && self.raw_target.is_none() {
-            self.block_target = self.target_for(len, frame_len);
+            self.block_target = self.target_for(projected, frame_len);
         }
         self.record_emitted_block(number, offset, len, frame_len, true);
     }
@@ -1038,29 +1044,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274793, 150125363),
-        (105257, 1915850425),
-        (116, 898146023),
-        (33863, 3977343395),
-        (1343413, 896989286),
-        (1643154, 4168800251),
-        (123, 1531426909),
-        (18047657, 1680087253),
-        (2104692, 1699800177),
-        (507345, 2870960654),
-        (116, 898146023),
-        (34160, 3400638522),
-        (211575, 2172928232),
-        (52291, 2134125640),
-        (116, 898146023),
-        (32001, 2693679487),
-        (929783, 3579051566),
-        (507840, 2116854786),
-        (116, 898146023),
-        (33905, 4062348075),
-        (273857, 1679352428),
-        (110375, 1582384372),
-        (116, 898146023),
-        (34119, 3328596540),
+        (274793, 3294149549),
+        (105257, 3197865511),
+        (116, 4179795577),
+        (33863, 565932349),
+        (1343413, 4192008440),
+        (1643154, 886101861),
+        (123, 2548938947),
+        (18047657, 2827884619),
+        (2104692, 2851792111),
+        (507345, 1739940496),
+        (116, 4179795577),
+        (34160, 102473892),
+        (211575, 1294876790),
+        (52291, 3013487830),
+        (116, 4179795577),
+        (32001, 1814317537),
+        (929783, 435814064),
+        (507840, 2995168412),
+        (116, 4179795577),
+        (33905, 1049134005),
+        (273857, 2830295794),
+        (110375, 2465940586),
+        (116, 4179795577),
+        (34119, 181164706),
     ];
 }

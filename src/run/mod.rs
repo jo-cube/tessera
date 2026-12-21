@@ -219,7 +219,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 6;
+const FORMAT_VERSION: u32 = 7;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 48;
 

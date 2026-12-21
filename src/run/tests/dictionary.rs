@@ -342,8 +342,7 @@ fn text_value(i: u32) -> Option<Vec<u8>> {
     Some(value.into_bytes())
 }
 
-/// The default encoding is pinned: these bytes were recorded from the
-/// builder before literal settings existed.
+/// Pin the default encoding and check the explicit literal setting against it.
 #[test]
 fn the_default_encoding_builds_the_recorded_bytes() {
     let run = build_text(Codec::Zstd);
@@ -356,7 +355,7 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
 const DEFAULT_TEXT_LEN: usize = 1_587_068;
-const DEFAULT_TEXT_CRC: u32 = 6_379_056;
+const DEFAULT_TEXT_CRC: u32 = 3_435_878_062;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {

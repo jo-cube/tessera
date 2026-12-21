@@ -459,6 +459,48 @@ fn long_blocks_read_like_their_records_in_every_flag_shape() {
     blocks(crate::test_support::campaign_seed(0x626c_6f63), 4_000);
 }
 
+#[test]
+fn consecutive_ranges_seek_across_gaps_and_carries() {
+    let mut builder = BlockBuilder::new();
+    let mut pos = BlockPosition::new();
+    let mut rng = Rng(0x72616e6765);
+    for (width, rising) in [(4, true), (8, false), (64, true)] {
+        let mut records = Vec::new();
+        for key in (240..272u32)
+            .chain(600..670)
+            .chain(u32::MAX - 18..=u32::MAX)
+        {
+            let mut value = vec![0; width];
+            value[width - 4..]
+                .copy_from_slice(&key.wrapping_mul(if rising { 1 } else { 3 }).to_be_bytes());
+            let key = [b"prefix".as_slice(), &key.to_be_bytes()].concat();
+            builder.add(&key, 0, Value::Bytes(&value)).unwrap();
+            records.push((key, 0, Some(value)));
+        }
+        builder.seal_packed();
+        let bytes = builder.sealed();
+        assert_ne!(bytes[0] & super::SERIES, 0);
+        assert_eq!(bytes[0] & super::SERIES_VALUES != 0, rising);
+        assert_reads_like(bytes, &records, &mut pos, &mut rng);
+        let probes = [records[0].0.as_slice(), b"prefix", &records[41].0];
+        for (at, byte) in [
+            (1, 0),
+            (5, 3),
+            (9, 255),
+            (13, 0),
+            (14, 1),
+            (26, 0),
+            (38, 255),
+        ] {
+            let mut changed = bytes.to_vec();
+            changed[at] = byte;
+            assert!(Block::new(&changed).is_err(), "byte {at}");
+            assert_reads_are_safe(&changed, &probes);
+        }
+        builder.clear_sealed();
+    }
+}
+
 // Seeking within one block.
 
 // A hand encoder for general metadata, independent of builder flag selection.

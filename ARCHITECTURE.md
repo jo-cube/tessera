@@ -37,6 +37,9 @@ tables and pictures.
 
 The [block codec](src/block/) orders records by key and descending
 sequence. Restart points bound reconstruction of prefix-compressed keys.
+For dense series of fixed-width records, the block stores each consecutive
+range's first key and ordinal. When values increase with the keys it stores
+one value per range too. A lookup reconstructs just the requested row.
 The [run builder](src/run/builder.rs) measures the first compressed block,
 cuts it again if necessary and adjusts later block sizes from the observed
 ratio. The index uses shortened separators and periodic full keys.

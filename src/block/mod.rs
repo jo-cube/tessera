@@ -33,6 +33,14 @@
 //! unless values have common width. Readers validate exact region coverage,
 //! plane dimensions, restart placement and key order.
 
+//!
+//! A series block holds fixed-width, sequence-zero rows in consecutive
+//! ranges. Its header is a flag byte, row count, key width and range count
+//! (three u32s), then one byte of value width. Each range starts with a
+//! u16 row ordinal and a full key. The last four key bytes advance as a
+//! big-endian integer. Values follow in byte planes, or one base per range
+//! when the same increment reconstructs them too.
+
 mod builder;
 mod reader;
 mod varint;
@@ -68,7 +76,14 @@ pub const MAX_VALUE_LEN: usize = 1 << 26;
 pub const MAX_BLOCK_LEN: usize = 1 << 27;
 
 const HEADER_LEN: usize = 13;
+const SERIES: u8 = 16;
+const SERIES_VALUES: u8 = 32;
 const ZERO_SEQ: u8 = 1;
+
+/// The low word of a fixed-width, big-endian counter.
+fn low_word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(*bytes.last_chunk().expect("at least four bytes"))
+}
 pub(crate) const FIXED_VALUE: u8 = 2;
 const U8_META: u8 = 4;
 pub(crate) const BYTE_PLANES: u8 = 8;
