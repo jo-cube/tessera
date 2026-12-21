@@ -426,8 +426,10 @@ impl Model {
             70..74 => Step::Release,
             74..86 => Step::Read,
             86..90 => Step::Scan,
+            // In memory, settle in place of a checkpoint. Keep keyspace
+            // lifetimes the same so the model reaches the writer ceiling.
             90..92 if self.engine.core.waves.is_none() => Step::Checkpoint,
-            92..99 => Step::Settle,
+            90..99 => Step::Settle,
             _ => Step::Drop,
         };
         let name = NAMES[self.generator.rng.below(NAMES.len())];
@@ -656,10 +658,8 @@ fn memory_model(seed: u64, steps: usize, options: Options, level0_stop: Option<u
 /// its random deletes and snapshots fall.
 fn assert_reached(models: &[Reached]) {
     assert!(models.iter().any(|m| m.refused_puts > 0), "{models:?}");
-    // A full wave store can hold only pinned files when the model
-    // switches to deletes. Exercise the reserve deterministically below.
+    assert!(models.iter().any(|m| m.reserve_deletes > 0), "{models:?}");
     if !super::waves::enabled() {
-        assert!(models.iter().any(|m| m.reserve_deletes > 0), "{models:?}");
         assert!(models.iter().any(|m| m.ingested > 0), "{models:?}");
         assert!(models.iter().any(|m| m.checkpoints > 0), "{models:?}");
     }
@@ -674,10 +674,13 @@ fn memory_model_keeps_the_bound_after_every_step() {
 #[ignore = "long memory model campaign"]
 fn long_memory_model_seeds_3_through_8() {
     let models = (3..9).map(|seed| {
+        // Alternate between pressure and several partitions. The smaller
+        // arena pages can keep all six seeds below the larger limit.
+        let tight = super::waves::enabled() && seed % 2 == 0;
         let options = Options {
             partitions: Some(4),
             background_threads: 3,
-            ..options(24 << 20)
+            ..options(if tight { 8 << 20 } else { 24 << 20 })
         };
         memory_model(campaign_seed(seed), 2000, options, None)
     });
