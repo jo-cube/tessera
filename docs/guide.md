@@ -510,12 +510,12 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
 | `Corruption` | stored data failed integrity checks or conflicting copies exist | restore from backup |
 | `Stopped` | engine was closed | stop using the handle |
-| `Background` | a background worker panicked (reported by `close`), or a write-queue applier panicked (reported to the other writers in its group) | report a bug |
+| `Background` | a worker failed or the writer applying a group panicked | report a bug |
 
 A panic while holding an internal state lock poisons that lock (later calls
 panic). A panic during a background build is reported by `Engine::close`
-as `ErrorKind::Background`. A failed piece stays queued and readable through
-its inputs. The next writer restarts the pool. A repeated panic returns
+as `ErrorKind::Background`. The inputs of a failed build stay readable.
+The next writer restarts the pool. A repeated panic returns
 `Background`, a damaged input returns `Corruption` and a refused allocation
 can return `MemoryLimit`. A refused atomic write uses no sequence number.
 

@@ -32,14 +32,13 @@ pub struct BackgroundStatus {
     pub panic: Option<String>,
 }
 
-/// Why waiting for background compaction did not end in success.
+/// Why a background pass stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum BackgroundError {
     /// A worker panicked with this message.
     Panicked(String),
-    /// The pass waited for ended on this failure. Nothing is retried until
-    /// the next publication or explicit wait.
+    /// A build failed. Writer admission or an explicit wait can restart it.
     Failed(CompactionError),
 }
 

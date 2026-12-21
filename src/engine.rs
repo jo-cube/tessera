@@ -202,7 +202,7 @@ type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
 struct PartState {
     last_seq: u64,
     active: Memtable,
-    /// Bytes of `active` already folded into `Core::active_charged`.
+    /// Bytes of `active` already folded into `writes.active_charged`.
     reported_active: usize,
     accepted: BTreeMap<u32, usize>,
     /// Keys of bulk ingests that hold their writers in this partition back
@@ -708,8 +708,8 @@ impl Core {
         )
     }
 
-    /// Folds coarse active deltas
-    /// into `Core::active_charged`, returning the estimated global active total.
+    /// Fold coarse deltas into `writes.active_charged` and return the
+    /// estimated global active total.
     fn note_active_charged(&self, part: &mut PartState) -> usize {
         let active = part.active.memory().charged;
         if self.partitions.len() == 1 {
@@ -1323,7 +1323,7 @@ impl Core {
         }
     }
 
-    /// Each live keyspace's runs and levels, in name order.
+    /// Stored bytes for each live keyspace, in name order.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
         self.keyspace_stats_in(&self.read_shared()).0

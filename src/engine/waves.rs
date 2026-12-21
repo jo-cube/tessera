@@ -625,9 +625,10 @@ impl Pool {
         retired
     }
 
-    /// Equality means the picture suffices at the second load. A racing
-    /// write either changes last_seq or can follow this read. A later
-    /// picture also represents a complete cut, at a subsequent freeze.
+    /// Equality means the picture covers all writes at the second load.
+    /// Check the directory version across both this test and the pin.
+    /// A later picture can include a bulk write but omit an earlier put
+    /// still in an active table.
     pub(super) fn covered_through(&self, core: &Core) -> Option<u64> {
         let published = self.published.load(Ordering::Acquire);
         (published == core.current_seq()).then_some(published)

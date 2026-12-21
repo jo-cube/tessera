@@ -1,5 +1,4 @@
-//! Keyspaces inside the engine: each one's runs, levels and directory, and
-//! the prefix that keeps its records apart in the shared memtables.
+//! Keyspace options and the prefix that separates records in shared memtables.
 //!
 //! Memtable keys are the keyspace ID as an LEB128 varint followed by the
 //! caller's key. The varint is prefix-free, so each keyspace's records are

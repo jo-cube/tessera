@@ -2,9 +2,7 @@
 
 use super::*;
 
-/// Why a write can never be applied with the engine's current options. A
-/// write that only needs room flushes instead; see
-/// [Flushing](super#flushing).
+/// Why a write can never be applied with the engine's current options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum WriteError {
@@ -77,6 +75,7 @@ pub(crate) enum UpdateError {
     Stopped,
     /// The write-queue applier panicked before completing this request.
     ApplierPanicked,
+    /// The worker reported a stale publication or panicked again.
     Worker,
     /// Background work failed during writer admission.
     Compaction(CompactionError),

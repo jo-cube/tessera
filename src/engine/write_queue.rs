@@ -11,8 +11,8 @@
 //! fitting run, and hands [`Reply::Lead`] to the next waiting ticket (or
 //! returns to [`Phase::Idle`]). Requests larger than [`GROUP_MAX_BYTES`] (or
 //! batches at or above `bulk_ingest_min`) and all requests under a memory
-//! limit queue without a copy and apply only
-//! when promoted to [`Reply::Lead`]. A request held by an ingest gate receives
+//! limit queue without a copy and apply only when promoted to [`Reply::Lead`].
+//! A request held by an ingest gate receives
 //! [`Reply::Held`] with the observed gate generation, waits outside the queue
 //! until the gate advances, and resubmits while other keys proceed.
 
@@ -1073,9 +1073,8 @@ mod tests {
 
     #[test]
     fn concurrent_batches_are_atomic_and_contiguous_under_snapshot_oracle() {
-        // Each 4-op batch charges ~860 bytes (below bulk_ingest_min = 1024), so
-        // two batches fit in `active` and the 6-writer group rotates mid-group,
-        // pausing on `wait_for_flush` while the flush worker holds `frozen[0]`.
+        // Two batches fit in the active table. The group must wait for
+        // the oldest flush to publish before it can finish rotating.
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 2048,
