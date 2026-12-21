@@ -298,8 +298,9 @@ unneeded keyspaces or allow more memory.
 
 Recovery checks room for files, decoded blocks and unflushed tables.
 `Engine::open` can return `ErrorKind::MemoryLimit` even if the stored
-files alone fit. The checkpoint stays intact. A bulk write can also fail
-while building private files, before publication.
+files alone fit. The checkpoint stays intact. A bulk write checks for room as it builds
+private files and again before publication. It can wait for memory at
+each check. If relief fails, it discards the private files.
 
 ### Waits
 

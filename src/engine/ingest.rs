@@ -197,13 +197,18 @@ impl Core {
         }
     }
 
+    /// Between private build steps, wait without partition locks. Bulk
+    /// workspace may fill the writer share exactly but may not spend the
+    /// delete reserve. Convert that inclusive bound to a strict ceiling.
     fn ingest_room(&self, extra: usize) -> Result<(), UpdateError> {
         if let Some(limit) = self.memory_limit {
             let ledger = self.chunks.ledger();
-            let used = ledger.totals().used();
-            if used.saturating_add(extra) > ledger.writer_limits().0 {
-                return Err(UpdateError::MemoryLimit { used, limit });
-            }
+            let ceiling = ledger
+                .writer_limits()
+                .0
+                .saturating_add(1)
+                .saturating_sub(extra);
+            self.admit_below(ledger.totals().used(), ceiling, limit, false)?;
         }
         Ok(())
     }
@@ -409,30 +414,43 @@ impl Core {
             .collect();
         self.wait_for_cohort(accepted_epoch)?;
         let touched = batch.partitions();
-        let mut gate = None;
-        let mut guards = self.write_partitions(&touched);
-        batch.check_live()?;
-        if !direct || self.cohorts.has_frozen() || guards.iter().any(|part| !part.active.is_empty())
-        {
-            if batch_keys.is_none() {
-                drop(guards);
-                self.ingest_room(key_workspace)?;
-                charge.resize(key_workspace);
-                batch_keys = Some(BatchKeys::stage(batch, true, size.key_bytes));
-                guards = self.write_partitions(&touched);
+        let (mut gate, mut guards) = loop {
+            let mut gate = None;
+            let mut guards = self.write_partitions(&touched);
+            batch.check_live()?;
+            if !direct
+                || self.cohorts.has_frozen()
+                || guards.iter().any(|part| !part.active.is_empty())
+            {
+                if batch_keys.is_none() {
+                    drop(guards);
+                    self.ingest_room(key_workspace)?;
+                    charge.resize(key_workspace);
+                    batch_keys = Some(BatchKeys::stage(batch, true, size.key_bytes));
+                    guards = self.write_partitions(&touched);
+                }
+                let drain = gate.insert(IngestGate {
+                    core: self,
+                    touched: &touched,
+                    keys: batch_keys.as_ref().unwrap(),
+                    held: false,
+                });
+                guards = self.drain_ingest(drain, guards, accepted_epoch)?;
             }
-            let drain = gate.insert(IngestGate {
-                core: self,
-                touched: &touched,
-                keys: batch_keys.as_ref().unwrap(),
-                held: false,
-            });
-            guards = self.drain_ingest(drain, guards, accepted_epoch)?;
-        }
-        self.check_writing()?;
-        // A keyspace dropped while the runs were built fails the batch.
-        batch.check_live()?;
-        self.ingest_room(0)?;
+            self.check_writing()?;
+            // A keyspace dropped while the runs were built fails the batch.
+            batch.check_live()?;
+            let ledger = self.chunks.ledger();
+            if self.memory_limit.is_none() || ledger.totals().used() <= ledger.writer_limits().0 {
+                break (gate, guards);
+            }
+            // A concurrent charge consumed the room we had at build end.
+            // Release the locks before relief and check overlaps again,
+            // including keys written or frozen while we waited.
+            drop(guards);
+            drop(gate);
+            self.ingest_room(0)?;
+        };
         let shared = self.write_shared();
         let seq = self.alloc_seqs(1);
         let retired = self.waves.ingest(self, &shared, batches, || {
@@ -536,6 +554,42 @@ mod tests {
             );
             crate::test_support::wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
         }
+    }
+
+    #[test]
+    fn ingestion_recovers_unused_credit_after_draining_an_overlap() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(32 << 20),
+            partitions: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        ks.put(b"a", b"old").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"a", b"new");
+
+        // The build and key scratch already fit. A disjoint write leaves
+        // pressure at the last check, with the partition locked.
+        let after = engine.clone();
+        let (send, held) = std::sync::mpsc::channel();
+        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            after.core.after_ingest_drain.lock().unwrap().take();
+            after.wait_for_compaction().unwrap();
+            after.ks().put(b"b", b"other").unwrap();
+            let ledger = after.core.chunks.ledger();
+            let remaining = ledger.writer_limits().0 - ledger.used();
+            send.send(ledger.charge(crate::ledger::Account::Retained, remaining + 1))
+                .unwrap();
+        }));
+
+        assert_eq!(engine.ingest_sorted(&batch), Ok(3));
+        drop(held.try_recv().unwrap());
+        check_snapshot(
+            &engine.snapshot(),
+            &ks,
+            [Some(b"new"), Some(b"other"), None],
+        );
     }
 
     #[test]

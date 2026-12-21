@@ -429,12 +429,26 @@ impl Core {
             writer_ceiling
         };
         let ceiling = ceiling.saturating_sub(self.request_bytes(need));
+        self.admit_below(used, ceiling, limit, reserve_eligible)?;
+        Ok(ceiling)
+    }
+
+    /// A caller without partition locks can ask for room below a
+    /// request-specific ceiling, including the next step of a bulk build.
+    pub(super) fn admit_below(
+        &self,
+        used: usize,
+        ceiling: usize,
+        limit: usize,
+        reserve_eligible: bool,
+    ) -> Result<(), UpdateError> {
+        let ledger = self.chunks.ledger();
         // Cache charges can grow between the sample and eviction. A
         // drain can return more than we sampled, so check current usage.
         if used < ceiling
             || self.shed_caches(used, ceiling) != 0 && ledger.totals().used() < ceiling
         {
-            return Ok(ceiling);
+            return Ok(());
         }
         let pool = &self.waves;
         #[cfg(feature = "diagnostics")]
@@ -442,7 +456,7 @@ impl Core {
         if let Some(used) = pool.relieve(self, ceiling, reserve_eligible)? {
             return Err(UpdateError::MemoryLimit { used, limit });
         }
-        Ok(ceiling)
+        Ok(())
     }
 }
 
@@ -841,6 +855,21 @@ mod tests {
     /// still holds the flushed table.
     #[test]
     fn a_published_flush_counts_its_tables_until_they_are_freed() {
+        write_during_cleanup(0, |engine| engine.core.put(b"next", b"value"));
+    }
+
+    #[test]
+    fn a_bulk_builder_waits_for_published_flush_workspace() {
+        // Initial admission fits. The private builder is short by one byte.
+        let workspace = crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED);
+        write_during_cleanup(workspace - 1, |engine| {
+            let mut batch = WriteBatch::new();
+            batch.put(&engine.ks(), b"next", b"value");
+            engine.ingest_sorted(&batch)
+        });
+    }
+
+    fn write_during_cleanup(room: usize, write: impl FnOnce(&Engine) -> Result<u64, UpdateError>) {
         let engine = fixture(0);
         let core = &engine.core;
         core.put(b"key", &[1; 4096]).unwrap();
@@ -859,14 +888,17 @@ mod tests {
             // The table has left the queue but the publisher still owns it.
             // Release it only once a writer waits on that last reservation.
             let ledger = core.chunks.ledger();
-            let _pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - usage.used);
+            let _pin = ledger.charge(
+                Account::Retained,
+                ledger.writer_limits().0 - usage.used - room,
+            );
             *core.waves.on_memory_wait.lock().unwrap() = Some(resume.clone());
             let waits = Ledger::thread_waits();
-            let result = core.put(b"next", b"value");
+            let result = write(&engine);
             let _ = resume.send(()); // also unblock cleanup on a premature return
             publisher.join().unwrap();
-            assert!(Ledger::thread_waits() > waits);
             assert_eq!(result, Ok(2));
+            assert!(Ledger::thread_waits() > waits);
             usage
         });
         assert_eq!(
