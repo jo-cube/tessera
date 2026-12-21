@@ -1,65 +1,58 @@
 # Performance characteristics
 
-Tessera spends CPU to save RAM and keep reads fast. This page explains where
-memory and CPU go, how tuning options shift the trade-offs and how to measure
-your workload. For option defaults and ranges see [docs/options.md](options.md);
-for internals see [ARCHITECTURE.md](../ARCHITECTURE.md).
+Compare the same keys, values, write order, batch sizes and writer count.
+Keep the read mix and the time at which you sample the store fixed. A
+benchmark that stops as soon as writers finish can miss most of the cost
+of maintaining the store.
 
-## Where memory goes
+## Where the work goes
+
+An ordered load can extend packed data directly. Overlapping writes usually
+enter [waiting runs](../ARCHITECTURE.md#waiting-runs). Merging keys first
+lets a later gather skip values already superseded. When most values
+survive, the gather still has to fetch and encode them. Folds can share
+untouched files or copy eligible frames. Track incoming bytes, bytes sent
+to the encoder and bytes stored separately.
 
 Active tables retain overwritten payloads until their arena is released.
-Frozen tables can coexist with their newly built files. Waiting files
-share value pages, so a small surviving reference can keep a larger page
-alive. A scan or snapshot can retain files and tables across many
-publications. Check [memory and admission](guide.md#memory-and-admission)
-before sizing a store from its settled file size.
+Frozen tables can coexist with their newly built files. A single reference
+can keep an entire shared value page alive. Scans and snapshots can pin
+tables and files across many publications. Allow headroom beyond the
+settled store size. See [memory and admission](guide.md#memory-and-admission).
 
-## Where CPU goes
+A point read checks tables first, then files from newest to oldest. A miss
+in a waiting row can be resolved from keys alone. A packed lookup can
+need a block decode in each overlapping stripe. Scans merge ordered streams
+and fetch values for winning keys. Seeking to the first result can dominate
+a short scan.
 
-An ordered load can extend the packed data directly. Overlapping writes
-usually visit the [waiting runs](../ARCHITECTURE.md#waiting-runs) first.
-Merging just keys lets a later gather skip values that have already been
-superseded. If most values survive, the gather still has to read them and
-encode the packed output. Folds can share untouched files and copy eligible
-frames. Compare input bytes, encoder input and stored output separately.
+## What to tune
 
-Point reads check active and frozen tables before searching files from
-newest to oldest. An exact miss in a waiting row can be answered from keys.
-A packed lookup can need a block decode for each overlapping stripe.
-Scans merge ordered streams and fetch values for winning keys. A short
-scan can spend much of its time seeking to the first result.
+| Symptom | What to try | What to measure |
+| --- | --- | --- |
+| Random gets decode too much | Reduce the [block target](options.md#block_size) | Decoded bytes per hit and miss, index size and compression |
+| Frequent reads revisit the same data | Try the [record or block cache](guide.md#caches) with a fixed memory budget | Hit rate, decoded bytes and remaining headroom for writes |
+| Short prefix scans visit many files | Match the [prefix filter](options.md#keyspaceoptionsprefix_filter) to the query boundary | Blocks visited for present and absent prefixes, filter bytes |
+| Update bursts stall writers | Allow larger [active tables](options.md#memtable_size) if memory permits | Writer waits, peak memory and work left after writes stop |
+| Runnable work builds up | Try more [workers](options.md#background_threads) where independent jobs fit | Worker utilization, waits for memory and drain time |
+| Checkpoints write more than expected | Check which files a fold replaced between saves | Bytes written, bytes reused and space held by the previous generation |
 
-## Tuning trade-offs
+## When to measure
 
-- For random gets, compare smaller [blocks](options.md#block_size) and
-  the [caches](guide.md#caches). Count decoded bytes per hit and miss.
-- For repeated short scans, try a [prefix filter](options.md#keyspaceoptionsprefix_filter)
-  that matches the query boundary. It can skip files before seeking.
-- For update-heavy loads, try larger [tables](options.md#memtable_size)
-  when memory allows. Check writer waits and how much work remains after
-  writes stop. Additional [workers](options.md#background_threads) help
-  only if the planner can admit concurrent work.
-- For checkpoints, budget disk space for changed files and the preceding
-  generation. A fold may replace many files between saves.
+Sample at writer completion, after draining and after outstanding folds.
+The [catalog checks](guide.md#checking-a-wave-catalog) distinguish these
+states. An overwrite burst can retain old versions until a fold. Dictionary
+training can also change which files are rewritten and how well they
+compress. Compare the same state across runs and check for variation.
 
-## Linux resident memory
+Use `Engine::stats()` to follow `memory_used` and `snapshot_bytes`. For
+records in runs, compare `logical_bytes` with `stored_bytes` across the
+store or by keyspace. Use the [diagnostic tools](../tools/README.md) to
+attribute work and the [regression procedure](development.md#checking-for-regressions)
+to compare changes.
 
-Under glibc, freed buffers can stay resident after compaction, leaving process
-RSS well above `Stats::memory_used`. Setting
-`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288` at process start lets large
-freed allocations return to the OS and removes most of that gap (it applies
-process-wide and may affect throughput, so measure it). Allocators that return
-freed pages by default, such as mimalloc or jemalloc, avoid this retention too.
-
-## Measuring a workload
-
-- **`Engine::stats()`:** divide `logical_bytes` by `stored_bytes` (total or
-  per keyspace) to observe your dataset's compression ratio on the records
-  currently held in runs, and watch `memory_used` and `snapshot_bytes`.
-- **Diagnostics counters:** run `cargo run --release --features diagnostics
-  --example counters` (via `scripts/validate.sh exec` for large scenarios) to
-  inspect raw and stored bytes, write amplification and
-  decoded bytes per read; see [tools/README.md](../tools/README.md).
-- **Benchmarks and A/B checks:** see
-  [Checking for regressions](development.md#checking-for-regressions) and
-  [tools/bench/README.md](../tools/bench/README.md).
+On Linux, glibc can keep freed buffers resident long after a fold. Compare
+process RSS with engine accounting and live allocations before raising
+the memory limit. If allocator retention dominates, measure the effect of
+changing `glibc.malloc.mmap_threshold` at process startup. The setting
+affects the whole process and can change throughput.
