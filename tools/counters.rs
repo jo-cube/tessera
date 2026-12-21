@@ -870,8 +870,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     memory::phase_end(&engine, "update_end", 2);
     drop(updates);
-    // Steady state: the final memtable flushes on its own only when full,
-    // so publish it, then let the worker settle without eager compaction.
+    // Include the active tail without advancing future fold deadlines.
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
@@ -880,6 +879,8 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     if flags.write_only {
         wave_state(&engine, name, variant, "load");
         eprintln!("write_only,{name},{load_seconds:.1}");
+        #[cfg(all(feature = "tools-memory", target_os = "linux"))]
+        sampler.stop();
         std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
         return;
     }
