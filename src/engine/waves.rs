@@ -51,8 +51,15 @@ impl Budget {
 
 fn scratch_bytes(core: &Core) -> usize {
     // Block builder, frame and codec scratch. Oversized blocks and
-    // the gather cache have their own charges.
-    (512 << 10) + 6 * crate::run::raw_block_cap(core.target_block_compressed)
+    // the gather cache have their own charges. Include the key hashes
+    // and the filter that briefly coexists with them before publication.
+    (512 << 10)
+        + 6 * crate::run::raw_block_cap(core.target_block_compressed)
+        + core.memory_limit.map_or(0, filter_workspace)
+}
+
+fn filter_workspace(limit: usize) -> usize {
+    (limit / 512).min(1 << 20)
 }
 
 impl Core {
@@ -1367,8 +1374,13 @@ fn packed<'a>(
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
     builder.set_captured(captured);
     builder.prefix_filter(prefix, bottom);
-    if bottom || core.memory_limit.is_some() {
+    if bottom {
         builder.limit_filter_build_bytes(0);
+    } else if let Some(limit) = core.memory_limit {
+        // Allow eight bytes per hash and two for the ten filter bits,
+        // plus one block for rounding. If the hashes outgrow this budget
+        // the file safely falls back to unfiltered reads.
+        builder.limit_filter_build_bytes(filter_workspace(limit).saturating_sub(64) / 10 * 8);
     }
     builder
 }

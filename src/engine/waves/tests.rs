@@ -735,6 +735,25 @@ fn bottom_stripes_omit_key_filters() {
         assert_eq!(pic.filtered_files(), vec![(true, 0)]);
     }
     e.close().unwrap();
+
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let captured = Arc::new(DictionaryContext::default()).capture();
+    for count in [1_000u32, 10_000] {
+        let mut builder = packed(&e.core, &captured, false, crate::PrefixFilter::None);
+        for i in 0..count {
+            builder
+                .add_catalog(&i.to_be_bytes(), 1, Value::Tombstone)
+                .unwrap();
+        }
+        let run = builder.finish();
+        assert_eq!(run.filter().is_some(), count == 1_000);
+        assert!(run.filter_build_bytes() + run.filter_bytes() <= filter_workspace(limit));
+        for i in 0..count {
+            assert!(!run.excludes(&i.to_be_bytes(), &mut None));
+        }
+    }
+    e.close().unwrap();
 }
 
 #[test]
@@ -906,7 +925,14 @@ fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
 
 #[test]
 fn settling_does_not_advance_the_quiet_fold_deadline() {
+    for limit in [None, Some(32 << 20)] {
+        check_quiet_fold(limit);
+    }
+}
+
+fn check_quiet_fold(memory_limit: Option<usize>) {
     let options = Options {
+        memory_limit,
         memtable_size: 1 << 20,
         background_threads: 2,
         compression: crate::Compression::Uncompressed,
@@ -936,6 +962,9 @@ fn settling_does_not_advance_the_quiet_fold_deadline() {
     assert_eq!(pool.pending_folds(), 1);
     assert_eq!(e.engine_stats().level0_runs, 0);
     assert!(e.engine_stats().levels > 1);
+    let files = pool.picture(id).unwrap().filtered_files();
+    assert_eq!(files[0], (true, 0));
+    assert!(files[1..].iter().all(|&(_, count)| count > 0));
     e.wait_for_compaction().unwrap();
     assert_eq!(deadline(), first);
     ks.put(&key, &[3]).unwrap();

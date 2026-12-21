@@ -411,7 +411,10 @@ Packed stripes store zero sequences. Their groups enter scans and folds
 newest first. New bottom files omit the whole-key Bloom filter, saving
 about ten bits per key. A miss inside their bounds can therefore require
 a block read. Waiting files keep whole-key filters.
-Upper stripes keep them when running without a memory limit.
+Upper stripes built by workers keep them when the hashes fit. Under a
+memory limit, each worker reserves and charges up to a 512th of the limit
+(at most 1 MiB) for building the whole-key filter. A larger set of hashes
+is discarded. The completed filter is charged with its file.
 Prefix filters are independent of that choice. Point reads reserve one
 of their two decode buffers for the oldest row. A hit in a newer stripe
 can then leave the current bottom block available for the next key.
