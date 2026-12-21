@@ -284,8 +284,22 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
 #[test]
 fn spawn_failure_during_recovery_returns_io_without_panicking() {
     let scratch = Scratch::new("recovery-spawn-failure");
-    let runs: Vec<_> = (0..5).map(|_| run(&[])).collect();
-    checkpoint(&scratch.0, &runs);
+    let waves = crate::engine::waves::enabled();
+    if waves {
+        let engine = Engine::in_memory(Options::default()).unwrap();
+        let ks = engine.keyspace("data").unwrap();
+        for at in 0..64 {
+            ks.put(&key(at), &[0; 4096]).unwrap();
+            if at % 13 == 12 {
+                engine.flush().unwrap();
+            }
+        }
+        engine.flush().unwrap();
+        assert_eq!(engine.checkpoint_to(&scratch.0).unwrap().runs, 5);
+    } else {
+        let runs: Vec<_> = (0..5).map(|_| run(&[])).collect();
+        checkpoint(&scratch.0, &runs);
+    }
     let options = Options {
         background_threads: 4,
         background_compaction: None,
@@ -293,7 +307,9 @@ fn spawn_failure_during_recovery_returns_io_without_panicking() {
     };
     // Spawns 0..4 start the workers that read the 5 run files;
     // spawns 4..8 validate copy ranges across the 4 cut segments.
-    for fail_at in [0, 1, 4, 5] {
+    // The catalog validates ordering directly and has no copy workers.
+    let failures: &[usize] = if waves { &[0, 1] } else { &[0, 1, 4, 5] };
+    for &fail_at in failures {
         FAIL_SPAWN.with(|fail| fail.set(Some(fail_at)));
         let error = Engine::open(&scratch.0, options).unwrap_err();
         assert_eq!(

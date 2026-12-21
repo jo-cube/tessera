@@ -1028,22 +1028,38 @@ mod tests {
             engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
         }
         engine.flush().unwrap();
-        let expected: Vec<_> = engine
-            .core
-            .read_state()
-            .only()
-            .runs
+        let waves = engine.core.waves.as_ref();
+        let runs: Vec<_> = if let Some(pool) = waves {
+            pool.picture(engine.ks().id())
+                .unwrap()
+                .packed_runs()
+                .into_iter()
+                .map(|run| (run.checkpoint(new_run_id).0, run))
+                .collect()
+        } else {
+            engine
+                .core
+                .read_state()
+                .only()
+                .runs
+                .iter()
+                .map(|r| (r.id, r.run.clone()))
+                .collect()
+        };
+        let expected: Vec<_> = runs
             .iter()
-            .map(|r| {
+            .map(|(id, run)| {
                 let mut bytes = Vec::new();
-                run_parts(&r.run, |part| {
+                run_parts(run, |part| {
                     bytes.extend_from_slice(part);
                     Ok(())
                 })
                 .unwrap();
-                (r.id, bytes)
+                (*id, bytes)
             })
             .collect();
+        assert_eq!(expected.len(), 1);
+        drop(runs);
         let first = engine.checkpoint_to(&dir).unwrap();
         assert_eq!((first.runs_written, first.runs_reused), (1, 0));
         assert_eq!(first.bytes_reused, 0);
@@ -1054,10 +1070,23 @@ mod tests {
             );
         }
         let original = manifest(&dir);
+        // Keep the overwrite as a waiting key stream and value file
+        // until the second checkpoint has captured both.
+        if let Some(pool) = waves {
+            *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+                if piece.kind == crate::engine::planner::Kind::Gather {
+                    return Err(crate::engine::CompactionError::Stale);
+                }
+                Ok(())
+            }));
+        }
         for i in 0..10u32 {
             engine.ks().put(&i.to_be_bytes(), b"changed").unwrap();
         }
         engine.flush().unwrap();
+        if waves.is_some() {
+            assert!(engine.wait_for_compaction().is_err());
+        }
         let second = engine.checkpoint_to(&dir).unwrap();
         let second_manifest = manifest(&dir);
         assert_eq!(
@@ -1066,12 +1095,19 @@ mod tests {
                 second.runs_reused,
                 second.files_deleted
             ),
-            (1, 1, 0)
+            (if waves.is_some() { 2 } else { 1 }, 1, 0)
         );
         assert_eq!(second.bytes_reused, original.runs[0].len);
         assert_eq!(
             second.bytes_written,
-            second_manifest.runs[1].len + second_manifest.encode().unwrap().len() as u64
+            second_manifest
+                .runs
+                .iter()
+                .skip(1)
+                .map(|r| r.len)
+                .sum::<u64>()
+                + second_manifest.waiting.iter().map(|w| w.len).sum::<u64>()
+                + second_manifest.encode().unwrap().len() as u64
         );
         assert!(second.bytes_written < first.bytes_written / 10);
         for (id, bytes) in &expected {
@@ -1081,7 +1117,13 @@ mod tests {
             );
         }
 
-        compact_all(&engine);
+        if let Some(pool) = waves {
+            assert_eq!(second_manifest.waiting.len(), 2);
+            *pool.before.lock().unwrap() = None;
+            pool.tidy(&engine.core);
+        } else {
+            compact_all(&engine);
+        }
         let third = engine.checkpoint_to(&dir).unwrap();
         let third_manifest = manifest(&dir);
         assert_eq!(
@@ -1106,7 +1148,7 @@ mod tests {
                 fourth.runs_reused,
                 fourth.files_deleted
             ),
-            (0, 1, 2)
+            (0, 1, if waves.is_some() { 3 } else { 2 })
         );
         assert_eq!(
             fourth.bytes_written,
@@ -1116,18 +1158,27 @@ mod tests {
         for entry in &second_manifest.runs {
             assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
         }
+        for entry in &second_manifest.waiting {
+            assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
+        }
         // Recovery preserves IDs and the persisted filter exactly, allowing a
         // metadata-only checkpoint without rehashing any keys or rewriting files.
         let recovered = Engine::open(&dir, options).unwrap();
-        assert!(
-            recovered
-                .core
-                .read_state()
-                .only()
-                .runs
-                .iter()
-                .all(|r| r.run.filter_build_bytes() == 0)
-        );
+        if let Some(pool) = &recovered.core.waves {
+            let runs = pool.picture(recovered.ks().id()).unwrap().packed_runs();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].filter_build_bytes(), 0);
+        } else {
+            assert!(
+                recovered
+                    .core
+                    .read_state()
+                    .only()
+                    .runs
+                    .iter()
+                    .all(|r| r.run.filter_build_bytes() == 0)
+            );
+        }
         let fifth = recovered.checkpoint_to(&dir).unwrap();
         assert_eq!(
             (fifth.runs_written, fifth.runs_reused, fifth.files_deleted),
