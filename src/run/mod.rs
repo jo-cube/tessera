@@ -166,13 +166,13 @@ pub use reader::{Run, RunView};
 #[cfg(test)]
 pub use compact::{CONTEXT_ALLOWANCE, compact};
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
-pub(crate) use dictionary::dictionary_size;
 pub(crate) use dictionary::{
     CapturedDictionary, DictionaryBaseline, DictionaryContext, SEGMENT_RAW_LEN, SharedDictionary,
 };
 pub(crate) use dictionary::{
     MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,
 };
+pub(crate) use dictionary::{dictionary_size, incompressible_sample};
 #[cfg(test)]
 pub use logical::RunSet;
 #[cfg(test)]

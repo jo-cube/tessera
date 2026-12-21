@@ -352,9 +352,12 @@ packed blocks when enough are available. Before that, it can try once with
 sampled waiting rows encoded into the packed block layout. For a target
 below the maximum dictionary size, that first sample is limited to the
 stored waiting bytes or the minimum training window, whichever is larger.
-Training reserves
-a tenth of the sample for comparison. Later attempts use the packed data and
-track changes in compression and dictionary benefit.
+Training reserves a tenth of the sample for comparison. With no active
+dictionary and a training set of full chunks spanning at least 128 KiB,
+workers first try compressing adjacent chunks together. If no 128 KiB
+window or final partial window shrinks, they skip training and keep the
+usual retry and drift checks. Later attempts use the packed data and track
+changes in compression and dictionary benefit.
 
 A waiting flush produces a prefix-compressed key stream with a filter and
 checksummed restart groups. Neither the stream nor its value pages store

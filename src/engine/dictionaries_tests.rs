@@ -517,6 +517,17 @@ fn engine_and_keyspace_stats_include_dictionary_storage_consistently() {
 
 #[test]
 fn sparse_large_blocks_sample_multiple_chunks_for_training() {
+    let mut rng = crate::test_support::Rng(981);
+    let chunk = crate::run::SAMPLE_CHUNK;
+    let mut sample = vec![0; chunk * 16];
+    for bytes in sample.as_chunks_mut::<8>().0 {
+        *bytes = rng.next().to_le_bytes();
+    }
+    let noise = |s| crate::run::incompressible_sample(s, &[chunk; 16], Default::default());
+    assert!(noise(&sample));
+    sample.copy_within(0..chunk, chunk);
+    assert!(!noise(&sample));
+
     let engine = Engine::in_memory(manual()).unwrap();
     let space = engine.keyspace("large").unwrap();
     // A single oversized compressible record (> MIN_STORED compressed) produces

@@ -496,8 +496,16 @@ impl Core {
         if sizes.is_empty() || held.is_empty() || !job.live.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let mut candidate =
-            SharedDictionary::train(&train, &sizes, job.target, Arc::clone(self.chunks.ledger()));
+        // Keep the normal observation window and drift tracking even
+        // when none of the training windows compressed.
+        let skip = self.waves.is_some()
+            && job.context.active().is_none()
+            && crate::run::incompressible_sample(&train, &sizes, self.encoding);
+        let mut candidate = if skip {
+            None
+        } else {
+            SharedDictionary::train(&train, &sizes, job.target, Arc::clone(self.chunks.ledger()))
+        };
         drop(train);
         drop(sizes);
         let active = job.context.active();
@@ -525,9 +533,11 @@ impl Core {
             return Ok(false);
         }
         #[cfg(any(test, feature = "diagnostics"))]
-        self.resources
-            .dictionary_trainings
-            .fetch_add(1, Ordering::Relaxed);
+        if !skip {
+            self.resources
+                .dictionary_trainings
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let before_id = state.active.as_ref().map(|d| d.id);
         // A changed choice is reconsidered once as many bytes as the keyspace
         // held have been encoded again; a kept one, once twice as many bytes

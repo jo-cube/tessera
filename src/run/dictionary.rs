@@ -174,6 +174,27 @@ impl fmt::Debug for SharedDictionary {
     }
 }
 
+/// When large blocks supply only full chunks, try compressing adjacent
+/// training chunks together. This gives repeated patterns across records
+/// a chance to pay even if each record looks like noise on its own.
+pub(crate) fn incompressible_sample(
+    train: &[u8],
+    sizes: &[usize],
+    encoding: super::Encoding,
+) -> bool {
+    let window = super::codec::BLOCK_SIZE_MAX;
+    if train.len() < window || sizes.iter().any(|&n| n != SAMPLE_CHUNK) {
+        return false;
+    }
+    let mut encoder = super::codec::Compressor::new(encoding);
+    encoder.begin_segment(window);
+    let mut out = Vec::new();
+    train.chunks(window).all(|bytes| {
+        encoder.compress(bytes, &mut out);
+        out.len() >= bytes.len()
+    })
+}
+
 pub(crate) fn dictionary_size(
     blocks: &[Vec<u8>],
     dictionary: Option<Arc<SharedDictionary>>,
