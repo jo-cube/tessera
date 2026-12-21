@@ -176,19 +176,28 @@ impl Files {
         let last = input.key()?.into_boxed_slice();
         let heads: Box<[u8]> = input.bytes()?.into();
         let mut index = Vec::new();
-        for _ in 0..records.div_ceil(keys::INTERVAL) {
+        let mut head_end = 0;
+        for group in 0..records.div_ceil(keys::INTERVAL) {
             let pair = input.word()?;
             let head = input.word()?;
             let head = head as u32..(head >> 32) as u32;
-            if head.start > head.end || head.end as usize > heads.len() {
+            if group == 0 && pair as u32 != 0
+                || head.start != head_end
+                || head.start > head.end
+                || head.end as usize > heads.len()
+            {
                 return None;
             }
+            head_end = head.end;
             index.push(keys::Restart {
                 start: pair as u32,
                 crc: (pair >> 32) as u32,
                 head,
                 before: input.word()?,
             });
+        }
+        if head_end as usize != heads.len() {
+            return None;
         }
         let filters = PersistedFilters {
             tag: input.word()?,
@@ -222,7 +231,17 @@ impl Files {
                 .iter()
                 .map(|w| u32::from_le_bytes(*w))
                 .collect();
-            if !ends.windows(2).all(|w| w[0] < w[1]) || start >= backing.data.bytes().len() {
+            // Only a pooled copy may omit pages at either end. Pooling
+            // reads an original backing directly at its directory offsets.
+            let len = backing.data.bytes().len();
+            let last = *ends.last()? as usize;
+            if ends[0] == 0
+                || !ends.windows(2).all(|w| w[0] < w[1])
+                || start >= len
+                || skipped >= last
+                || skipped != 0 && ends.binary_search(&(skipped as u32)).is_err()
+                || !backing.pooled && (start != 0 || skipped != 0 || last != len)
+            {
                 return None;
             }
             let pages = match self.pages.entry(pages_id) {
@@ -345,4 +364,73 @@ pub(crate) fn validate(stream: &Stream, available: Option<usize>) -> Result<(), 
     (weight == stream.weight && previous.as_slice() == stream.last.as_ref())
         .then_some(())
         .ok_or(Data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(pool: &ChunkPool, value: &[u8]) -> Source {
+        let stream = values::Flush::new(Codec::None, None)
+            .flush(
+                pool,
+                std::iter::once(Record {
+                    key: b"a",
+                    seq: 0,
+                    value: Value::Bytes(value),
+                }),
+            )
+            .unwrap();
+        let source = stream.sources[0].clone();
+        source.backing.disk.id.set(1).unwrap();
+        source.pages.disk.set(2).unwrap();
+        source
+    }
+
+    fn restore(pool: &ChunkPool, stream: Stream, padding: usize) -> Option<Stream> {
+        let mut files = Files::default();
+        let mut data = vec![0; 8 + padding];
+        data.extend_from_slice(stream.sources[0].backing.data.bytes());
+        files.restore(pool, &HashMap::new(), 1, 0, 0, data)?;
+        let object = Object::Keys(stream);
+        let (mut bytes, keys) = object.parts();
+        bytes.extend_from_slice(keys);
+        files.restore(pool, &HashMap::new(), 3, object.records(), 0, bytes)?;
+        let stream = files.keys.remove(&3)?;
+        validate(&stream, None).ok()?;
+        Some(stream)
+    }
+
+    fn stream(pool: &ChunkPool, source: Source, len: usize, keys: &[&[u8]]) -> Stream {
+        let mut encoder = Encoder::new(keys.len(), crate::PrefixFilter::None);
+        let slot = Meta {
+            len: len as u32,
+            ..Meta::default()
+        };
+        for key in keys {
+            encoder.push(key, slot).unwrap();
+        }
+        encoder.finish(pool, vec![source])
+    }
+
+    #[test]
+    fn a_loose_page_must_begin_where_pooling_will_copy_it() {
+        let pool = ChunkPool::new(0);
+        for padding in [0, 1] {
+            let mut source = page(&pool, b"value");
+            source.start = padding;
+            let keys = stream(&pool, source, 5, &[b"a"]);
+            assert_eq!(restore(&pool, keys, padding).is_some(), padding == 0);
+        }
+    }
+
+    #[test]
+    fn the_first_restart_cannot_skip_bytes() {
+        let pool = ChunkPool::new(0);
+        let mut stream = stream(&pool, page(&pool, b"value"), 5, &[b"a"]);
+        let keys = Arc::get_mut(&mut stream).unwrap();
+        keys.index[0].start = 1;
+        keys.data = [b"x".as_slice(), &keys.data].concat().into();
+        assert!(restore(&pool, stream, 0).is_none());
+    }
 }
