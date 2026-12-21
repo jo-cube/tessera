@@ -917,6 +917,9 @@ impl Core {
         loop {
             self.check_writing()?;
             if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling, need) {
+                // Only a single request can need relief. A dropped
+                // keyspace cannot be made writable by freeing memory.
+                first.check_live()?;
                 drop(part);
                 ceiling = Some(self.admit_sized(kind, need)?);
             } else {

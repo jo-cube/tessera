@@ -6,6 +6,43 @@ use crate::test_support::{Scratch, wait_until};
 use std::sync::Barrier;
 use std::sync::atomic::Ordering;
 
+#[test]
+fn a_full_store_still_reports_a_dropped_keyspace() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        partitions: Some(2),
+        ..Options::default()
+    })
+    .unwrap();
+    let old = engine.keyspace("rows").unwrap();
+    engine.drop_keyspace("rows").unwrap();
+    let new = engine.keyspace("rows").unwrap();
+    let ledger = engine.core.chunks.ledger();
+    let pin = ledger.charge(crate::ledger::Account::Retained, ledger.writer_limits().0);
+    let mut batch = WriteBatch::new();
+    batch.put(&new, b"a", b"uncommitted");
+    batch.delete(&old, b"a");
+    let dropped = |error: crate::Error| assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
+    dropped(engine.write(&batch).unwrap_err());
+    dropped(old.put(b"a", b"x").unwrap_err());
+    dropped(old.delete(b"a").unwrap_err());
+    let other = (0..=255u8)
+        .find(|k| new.partition_of(&[*k]) != new.partition_of(b"a"))
+        .unwrap();
+    batch.put(&new, &[other], b"x");
+    dropped(engine.write(&batch).unwrap_err());
+    let err = engine.write_each(&batch).unwrap_err();
+    assert!(err.unapplied_indices().eq(0..3));
+    dropped(err);
+    let mut sorted = WriteBatch::new();
+    sorted.put(&old, b"a", b"x");
+    dropped(engine.ingest_sorted(&sorted).unwrap_err().into());
+    assert_eq!(engine.core.current_seq(), 0);
+    assert_eq!(new.get(b"a").unwrap(), None);
+    drop(pin);
+    new.put(b"a", b"live").unwrap();
+}
+
 fn fill_runs(engine: &Engine) -> (Keyspace, Keyspace) {
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();

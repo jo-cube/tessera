@@ -638,6 +638,12 @@ impl Core {
             self.check_writing()?;
             let mut guards = self.write_partitions(parts);
             self.check_writing()?;
+            if batches.iter().any(|batch| batch.check_live().is_err()) {
+                if !wait {
+                    return Ok(None);
+                }
+                return Err(UpdateError::KeyspaceDropped);
+            }
             if self.memory_limit.is_some()
                 && batches.iter().any(|batch| {
                     !self.memory_admits(
@@ -668,12 +674,6 @@ impl Core {
                 }
                 self.wait_for_ingest_gate(guards)?;
                 continue;
-            }
-            if batches.iter().any(|batch| batch.check_live().is_err()) {
-                if !wait {
-                    return Ok(None);
-                }
-                return Err(UpdateError::KeyspaceDropped);
             }
             let est = self.est_active_charged_multi(&guards);
             if let Err((total, local_full)) =

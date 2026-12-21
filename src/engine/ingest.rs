@@ -353,8 +353,8 @@ impl Core {
     ) -> Result<u64, UpdateError> {
         let _turn = self.large_write(usize::MAX);
         self.check_writing()?;
-        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         batch.check_live()?;
+        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size
             .key_bytes
