@@ -404,7 +404,9 @@ from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that
 cohort (if all are present at their lengths; otherwise it writes the cohort
 in full) and adds one file with the cohort's records whose sequence numbers
-lie above them. So a checkpoint writes the records changed since the previous
+lie above them. Small records use an eight-byte header with both lengths
+and the distance back from the file's sequence ceiling. Larger lengths or
+distances use a full sixteen-byte header. A checkpoint writes the records changed since the previous
 one. A cohort published since is in the runs and leaves the manifest; its
 files are collected like runs. Commit protocol: sync new run, table and
 dictionary files, `runs/`, `tables/` and `dicts/`, `MANIFEST`, generation

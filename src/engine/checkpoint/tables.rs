@@ -7,9 +7,9 @@
 //!
 //! | Field | Bytes |
 //! | --- | --- |
-//! | magic `TSRTBL\0\x01` | 8 |
+//! | magic `TSRTBL\0\x02` | 8 |
 //! | file ID `u128`, cohort ID `u128`, from `u64`, to `u64` | 48 |
-//! | records: stored-key length `u32` (bit 31: tombstone), value length `u32`, sequence `u64`, stored key (keyspace prefix and key), value | 16 + lengths each |
+//! | records: header, stored key (keyspace prefix and key), value | 8 or 16 + lengths each |
 //! | record count `u64`, then a CRC-32 of everything before it | 12 |
 
 use super::super::keyspaces::{KeyPrefix, MAX_PREFIX_LEN};
@@ -18,16 +18,20 @@ use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
 use crate::memtable::FrozenMemtable;
 use std::collections::BTreeMap;
 
-const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x01";
+const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x02";
 const HEADER_LEN: usize = 56;
 const TRAILER_LEN: usize = 12;
-/// A record's fixed part: two lengths and a sequence number.
-const RECORD_LEN: usize = 16;
+/// Bit 31 marks a deletion. With bit 30 set, the low 16 bits hold
+/// the key length and the next 14 the value length. A u32 distance
+/// back from the file ceiling follows. Otherwise the low 30 bits hold
+/// the key length, followed by a u32 value length and u64 sequence.
+const SHORT: u32 = 1 << 30;
+const MIN_RECORD: usize = 8;
 const TOMBSTONE: u32 = 1 << 31;
 
 /// The shortest table file holding `records` records.
 pub(super) fn min_table_len(records: u64) -> u64 {
-    ((HEADER_LEN + TRAILER_LEN) as u64).saturating_add(records.saturating_mul(RECORD_LEN as u64))
+    ((HEADER_LEN + TRAILER_LEN) as u64).saturating_add(records.saturating_mul(MIN_RECORD as u64))
 }
 
 /// A table file as a manifest lists it.
@@ -84,9 +88,19 @@ pub(super) fn encode_table(
             Value::Bytes(bytes) => (bytes, 0),
             Value::Tombstone => (&[][..], TOMBSTONE),
         };
-        out.put(&(record.key.len() as u32 | flag).to_le_bytes())?;
-        out.put(&(value.len() as u32).to_le_bytes())?;
-        out.put(&record.seq.to_le_bytes())?;
+        let key = record.key.len() as u32 | flag;
+        if record.key.len() <= u16::MAX as usize
+            && value.len() < 1 << 14
+            && let Ok(distance) = u32::try_from(to - record.seq)
+        {
+            let word = key | SHORT | ((value.len() as u32) << 16);
+            out.put(&word.to_le_bytes())?;
+            out.put(&distance.to_le_bytes())?;
+        } else {
+            out.put(&key.to_le_bytes())?;
+            out.put(&(value.len() as u32).to_le_bytes())?;
+            out.put(&record.seq.to_le_bytes())?;
+        }
         out.put(record.key)?;
         out.put(value)?;
         count += 1;
@@ -140,12 +154,26 @@ pub(super) fn decode_table<'a>(
     let mut records = Vec::with_capacity(entry.records as usize);
     let mut at = HEADER_LEN;
     while at < end {
-        let fixed = bytes[..end].get(at..at + RECORD_LEN).ok_or(Damage::Table)?;
+        let fixed = bytes[..end].get(at..at + MIN_RECORD).ok_or(Damage::Table)?;
         let key_word = u32::from_le_bytes(fixed[..4].try_into().unwrap());
-        let key_len = (key_word & !TOMBSTONE) as usize;
-        let value_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let seq = u64::from_le_bytes(fixed[8..].try_into().unwrap());
-        at += RECORD_LEN;
+        let next = u32::from_le_bytes(fixed[4..].try_into().unwrap());
+        at += MIN_RECORD;
+        let (key_len, value_len, seq) = if key_word & SHORT != 0 {
+            let seq = entry.to.checked_sub(u64::from(next)).ok_or(Damage::Table)?;
+            (
+                (key_word & 0xffff) as usize,
+                ((key_word >> 16) & 0x3fff) as usize,
+                seq,
+            )
+        } else {
+            let seq = bytes[..end].get(at..at + 8).ok_or(Damage::Table)?;
+            at += 8;
+            (
+                (key_word & !TOMBSTONE) as usize,
+                next as usize,
+                u64::from_le_bytes(seq.try_into().unwrap()),
+            )
+        };
         let tombstone = key_word & TOMBSTONE != 0;
         if key_len > MAX_KEY_LEN + MAX_PREFIX_LEN
             || value_len > MAX_VALUE_LEN

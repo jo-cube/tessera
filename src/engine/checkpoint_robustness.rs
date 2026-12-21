@@ -101,17 +101,13 @@ fn validate_run(bytes: &[u8]) -> bool {
 /// A table file's header IDs and range, its first record's lengths and
 /// sequence, and its record count.
 fn table_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let trailer = bytes.len() - 12;
-    vec![
-        (8, 8),
-        (24, 8),
-        (40, 8),
-        (48, 8),
-        (56, 4),
-        (60, 4),
-        (64, 8),
-        (trailer, 8),
-    ]
+    let mut fields = vec![(8, 8), (24, 8), (40, 8), (48, 8), (bytes.len() - 12, 8)];
+    if bytes[59] & 0x40 != 0 {
+        fields.extend([(56, 2), (58, 2), (60, 4)]);
+    } else {
+        fields.extend([(56, 4), (60, 4), (64, 8)]);
+    }
+    fields
 }
 
 fn reseal(bytes: &mut [u8]) {
@@ -210,7 +206,7 @@ fn boundary_lengths(
         check(&run_path, &run_original, &bytes, &manifest_bytes);
     }
 
-    // Table file lengths across header (56), trailer (12) and record-header (16) boundaries.
+    // Table file lengths across header (56), trailer (12) and record-header (8 and 16) boundaries.
     for len in 0..=96 {
         if len == table_original.len() {
             continue;
@@ -785,13 +781,16 @@ fn recovery_names_each_resealed_inconsistency() {
     let entry = &manifest.tables[0];
     let path = scratch.0.join(TABLES).join(run_name(entry.id));
     let table_file = fs::read(&path).unwrap();
-    let key_len = u32::from_le_bytes(table_file[56..60].try_into().unwrap()) as usize;
-    let value_len = u32::from_le_bytes(table_file[60..64].try_into().unwrap()) as usize;
-    let second = 56 + 16 + key_len + value_len;
+    assert_ne!(table_file[59] & 0x40, 0);
+    let key_len = u16::from_le_bytes(table_file[56..58].try_into().unwrap()) as usize;
+    let value_len = (u16::from_le_bytes(table_file[58..60].try_into().unwrap()) & 0x3fff) as usize;
+    let second = 56 + 8 + key_len + value_len;
+    let lower = u32::try_from(entry.to - entry.from).unwrap();
     let changes = [
         (24, vec![table_file[24] ^ 1]),
-        (64, entry.from.to_le_bytes().to_vec()),
-        (second + 8, table_file[64..72].to_vec()),
+        (60, lower.to_le_bytes().to_vec()),
+        (60, u32::MAX.to_le_bytes().to_vec()),
+        (second + 4, table_file[60..64].to_vec()),
     ];
     for (at, value) in changes {
         let mut bytes = table_file.clone();

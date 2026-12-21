@@ -151,6 +151,33 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn table_headers_preserve_the_full_sequence_and_length_ranges() {
+    let key = vec![7; 1 << 16];
+    let value = vec![9; 1 << 14];
+    let distance = u64::from(u32::MAX);
+    for (k, v, back, header) in [
+        (key.len() - 1, value.len() - 1, distance, 8),
+        (key.len(), 1, 0, 16),
+        (1, value.len(), 0, 16),
+        (1, 1, distance + 1, 16),
+    ] {
+        let mut bytes = vec![];
+        let record = crate::block::Record {
+            key: &key[..k],
+            seq: u64::MAX - back,
+            value: crate::block::Value::Bytes(&value[..v]),
+        };
+        let entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| write(record)).unwrap();
+        assert_eq!(bytes.len(), 56 + header + k + v + 12);
+        let decoded = decode_table(&bytes, &entry).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].key, record.key);
+        assert_eq!(decoded[0].value, record.value);
+        assert_eq!(decoded[0].seq, record.seq);
+    }
+}
+
 /// Once its cohort is flushed, a table file leaves the manifest, and the
 /// commit after that removes it.
 #[test]
