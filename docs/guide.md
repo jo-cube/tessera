@@ -419,6 +419,11 @@ single stripe can be due for a dictionary rewrite. To advance those
 deadlines, use `while diagnostics::advance_folds(&engine)? {}` and sample
 again. The loop can finish with work still parked.
 
+Without a memory limit, workers may still be releasing replaced files
+and workspace when `wait_for_compaction` returns. A memory sample taken
+then can include [temporary charges](#memory-and-admission) and
+[cached blocks](#block-cache) from the replaced files.
+
 `stats.max_waiting_rows` and `stats.max_stripes` are maxima across keyspaces.
 `stats.waiting_files` is a total. Use `engine.keyspace_stats()` for each
 keyspace's `waiting_rows`, `waiting_files` and `stripes`. The
