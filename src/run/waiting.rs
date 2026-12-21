@@ -349,6 +349,13 @@ pub(crate) fn merge(
     Ok(done)
 }
 
+fn split_middle(winners: usize) -> Result<usize, BuildError> {
+    if winners < 2 {
+        return Err(BuildError::RunFull);
+    }
+    Ok(winners / 2)
+}
+
 /// Split only on overflow. Counting distinct winners keeps a version chain
 /// together and guarantees both children are strictly smaller.
 pub(crate) fn split_full<T>(
@@ -365,11 +372,9 @@ pub(crate) fn split_full<T>(
     while heads.next()?.is_some() {
         count += 1;
     }
-    if count < 2 {
-        return Err(BuildError::RunFull.into());
-    }
+    let middle = split_middle(count)?;
     let mut heads = Heads::new(inputs, span)?;
-    for _ in 0..count / 2 {
+    for _ in 0..middle {
         heads.next()?;
     }
     let mid = heads.next()?.unwrap().0.to_vec();

@@ -1012,3 +1012,10 @@ fn fresh_waiting_cost_matches_run_charges_even_without_value_pages() {
     let compressed = reserve(Codec::Zstd, value);
     assert!(compressed > empty && compressed < raw);
 }
+
+#[test]
+fn three_billion_winners_split_in_half() {
+    let winners = 3_000_000_000u64.try_into().unwrap();
+    assert_eq!(split_middle(winners).unwrap(), 1_500_000_000);
+    assert!(matches!(split_middle(1), Err(BuildError::RunFull)));
+}
