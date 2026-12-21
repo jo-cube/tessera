@@ -48,6 +48,10 @@ fn everything(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn compact_fully(engine: &Engine) {
+    if let Some(pool) = &engine.core.waves {
+        pool.tidy(&engine.core);
+        return;
+    }
     let mut workspace = MergeWorkspace::new();
     let options = CompactionPolicy {
         max_inputs: usize::MAX,
@@ -436,15 +440,21 @@ fn waiting_for_compaction_returns_once_none_is_due() {
     for detail in engine.core.keyspace_stats() {
         assert!(detail.level0_runs <= 1, "{}: {detail:?}", detail.name);
     }
-    let mut workspace = MergeWorkspace::new();
-    let policy = CompactionPolicy::default();
-    assert!(
-        engine
-            .core
-            .compact(policy, &mut workspace)
-            .unwrap()
-            .is_none()
-    );
+    if let Some(pool) = &engine.core.waves {
+        let status = pool.status();
+        assert!(status.running && !status.busy);
+        assert_eq!(engine.engine_stats().level0_runs, 0);
+    } else {
+        let mut workspace = MergeWorkspace::new();
+        let policy = CompactionPolicy::default();
+        assert!(
+            engine
+                .core
+                .compact(policy, &mut workspace)
+                .unwrap()
+                .is_none()
+        );
+    }
     for (n, ks) in spaces.iter().enumerate() {
         let mut reader = engine.reader();
         let mut scan = reader.range(ks, ..);
