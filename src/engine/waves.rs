@@ -1380,6 +1380,10 @@ fn packed<'a>(
     if bottom {
         builder.limit_filter_build_bytes(0);
     } else if let Some(limit) = core.memory_limit {
+        // Even a small upper file can span the bottom. Let a merge
+        // compare heads without decoding values when its compressed
+        // keys exceed the usual share of the stored target.
+        builder.split_any_keys();
         // Allow eight bytes per hash and two for the ten filter bits,
         // plus one block for rounding. If the hashes outgrow this budget
         // the file safely falls back to unfiltered reads.

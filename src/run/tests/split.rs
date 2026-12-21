@@ -89,8 +89,11 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     // One record longer than the encoder copies.
     assert!(!split(build(&dictionary, 0..1, 0, |_| vec![7; 200 << 10])));
     // Keys that are short beside the values, but not once both are compressed.
-    let with_keys = |key: &dyn Fn(u32) -> Vec<u8>| {
+    let with_keys = |key: &dyn Fn(u32) -> Vec<u8>, allow_large_keys| {
         let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1 << 10);
+        if allow_large_keys {
+            builder.split_any_keys();
+        }
         builder.set_dictionary(Some(&dictionary));
         let text = "dictionary vocabulary and reusable metadata ".repeat(12);
         for i in 0..500 {
@@ -106,7 +109,9 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
             .map(|byte| b'a' + byte % 8)
             .collect::<Vec<_>>()
     };
-    assert!(!split(with_keys(&|i| [&key(i)[..], &digits(i)].concat())));
+    let long_keys = |i| [&key(i)[..], &digits(i)].concat();
+    assert!(!split(with_keys(&long_keys, false)));
+    assert!(split(with_keys(&long_keys, true)));
     // Fresh flushes ignore the compressed-keys share limit so scans over
     // unmerged runs still decode keys alone.
     let mut table = crate::memtable::Memtable::new(usize::MAX, None);

@@ -182,9 +182,8 @@ impl<'d> RunBuilder<'d> {
         }
     }
     /// Allows split blocks whose compressed keys exceed the share limit, up to
-    /// what a frame header can describe. Used for fresh flushes, which are
-    /// rewritten soon and benefit more from keys-only scans than from a small
-    /// stored-size bound.
+    /// what a frame header can describe. Used where overlapping files
+    /// make it worth decoding keys alone even for a larger key stream.
     pub(crate) fn split_any_keys(&mut self) {
         self.compressor.keys_limit = KeysPart::MAX_LEN;
     }
