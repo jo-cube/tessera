@@ -174,7 +174,7 @@ impl Batch {
         let mut records = 0;
         let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
-        let mut seen = std::collections::HashSet::new();
+        let mut waiting = waiting::Memory::default();
         for file in self.0.iter() {
             report.runs += 1;
             match &file.data {
@@ -182,7 +182,7 @@ impl Batch {
                     size += keys.weight;
                     waiting_cost += keys.waiting_cost();
                     records += keys.n as u64;
-                    report.run_bytes += keys.stored(&mut seen);
+                    keys.measure(&mut waiting);
                 }
                 Data::Packed(run) => {
                     size += run.logical_len() as u64;
@@ -193,6 +193,8 @@ impl Batch {
                 }
             }
         }
+        report.run_bytes += waiting.index + waiting.encoded + waiting.frames;
+        report.held_bytes += waiting.held;
         (
             super::planner::Flushed {
                 space,

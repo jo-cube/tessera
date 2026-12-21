@@ -38,6 +38,11 @@ pub(super) enum Relief {
 const QUIET_PERIOD: Duration = Duration::from_secs(5);
 
 /// What the background worker has done since the engine was created.
+/// On the wave path `running` means the pool can accept work and `busy`
+/// includes waiting files and parked jobs. Future quiet folds are excluded.
+/// Each published merge, gather or fold interval counts as a compaction.
+/// A pass ends when the pool has drained or a task fails. A panic remains
+/// visible after the pool resumes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BackgroundStatus {

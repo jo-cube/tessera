@@ -631,22 +631,33 @@ fn diagnostics_unchanged_tail_scans_reuse_their_table_and_picture_pins() {
 
 #[test]
 fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
-    let e = engine(2);
+    // Inspect the just-published file before this worker can gather it.
+    let e = engine(1);
+    let flush = |space: &Keyspace, waiting: bool| {
+        let id = space.id();
+        let core = e.core.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            let picture = core.waves.as_ref().unwrap().picture(id).unwrap();
+            tx.send(picture.waiting_rows() > 0).unwrap();
+        }));
+        assert!(e.flush().unwrap().held_bytes > 0);
+        assert_eq!(rx.recv().unwrap(), waiting);
+    };
     let random = e.keyspace("random").unwrap();
     let ordered = e.keyspace("ordered").unwrap();
     for i in (0..64u8).rev() {
         random.put(&[i], &[i]).unwrap();
     }
-    // Only packed files contribute to the packed allocation count.
-    assert_eq!(e.flush().unwrap().held_bytes, 0);
+    flush(&random, true);
     for i in 0..64u8 {
         ordered.put(&[i], &[i]).unwrap();
     }
-    assert!(e.flush().unwrap().held_bytes > 0);
+    flush(&ordered, false);
     for i in 0..64u8 {
         random.put(&[i], &[i + 1]).unwrap();
     }
-    assert_eq!(e.flush().unwrap().held_bytes, 0);
+    flush(&random, true);
     e.wait_for_compaction().unwrap();
     for i in 0..64u8 {
         assert_eq!(random.get(&[i]).unwrap(), Some(vec![i + 1]));
@@ -894,6 +905,10 @@ fn settling_does_not_advance_the_quiet_fold_deadline() {
     }
     let deadline = || pool.state.lock().unwrap().spaces[&id].tidy.unwrap().0;
     let first = deadline();
+    assert!(!pool.status().busy);
+    assert_eq!(pool.pending_folds(), 1);
+    assert_eq!(e.engine_stats().level0_runs, 0);
+    assert!(e.engine_stats().levels > 1);
     e.wait_for_compaction().unwrap();
     assert_eq!(deadline(), first);
     ks.put(&key, &[3]).unwrap();
@@ -911,6 +926,9 @@ fn settling_does_not_advance_the_quiet_fold_deadline() {
     }
     e.wait_for_compaction().unwrap();
     assert_eq!(pool.picture(id).unwrap().depth(), 1);
+    assert!(!pool.status().busy);
+    assert_eq!(pool.pending_folds(), 0);
+    assert!(pool.status().passes > 0);
     assert_eq!(
         old.reader().get(&ks, &key).unwrap(),
         Some([0; 128].as_slice())
@@ -1077,6 +1095,8 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     let waiting = diagnostics::levels(&e);
     assert_eq!(waiting[0].records, 64);
     assert!(waiting[0].filters > 0 && waiting[0].prefix_filters > 0);
+    assert_eq!(flush.held_bytes, e.engine_stats().held_bytes);
+    assert!(pool.status().busy);
     let mut r = e.reader();
     assert!(r.get(&ks, &[1, 48]).unwrap().is_some());
     assert!(r.counters().filter_probes > 0);
@@ -1125,6 +1145,8 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     engine.wait_for_compaction().unwrap();
     let pool = engine.core.waves.as_ref().unwrap();
     assert!(pool.state.lock().unwrap().parked);
+    assert!(pool.status().busy);
+    assert!(!pool.eager(&engine.core).unwrap());
     let scratch = crate::test_support::Scratch::new("parked-wave");
     let (core, _) = checkpoint_round_trip(&engine, &options, &scratch.0);
     assert_eq!(

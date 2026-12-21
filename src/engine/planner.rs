@@ -808,6 +808,19 @@ impl Planner {
         self.running == 0 && self.jobs.is_empty() && self.tables.is_empty()
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn has_waiting(&self) -> bool {
+        self.waiting_records != 0 || self.waiting != 0
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn pending_folds(&self) -> u64 {
+        self.spaces
+            .values()
+            .filter(|s| s.stripes.len() > 1 || s.stripes.iter().any(|stripe| stripe.stale != 0))
+            .count() as u64
+    }
+
     pub(super) fn running(&self) -> usize {
         self.running
     }

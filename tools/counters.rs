@@ -171,10 +171,16 @@ fn grouped_random(i: usize, version: u8) -> Vec<u8> {
 fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 { 0.0 } else { a as f64 / b as f64 }
 }
+fn waves() -> bool {
+    std::env::var_os("TESSERA_KEYS_FIRST").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 fn slot_name(slot: usize) -> String {
     match slot {
         0 => "flush".into(),
-        1..8 => format!("L{slot}"),
+        1 if waves() => "upper".into(),
+        9 if waves() => "bottom".into(),
+        1..=7 => format!("L{slot}"),
         _ => format!("L{}-bottom", slot - 8),
     }
 }
@@ -785,6 +791,30 @@ fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
     }
 }
 
+fn wave_state(engine: &Engine, name: &str, variant: &str, phase: &str) {
+    if !waves() {
+        return;
+    }
+    let status = engine.background_status().unwrap();
+    let stats = engine.engine_stats();
+    let pending = diagnostics::cascades(engine);
+    let drained =
+        status.running && !status.busy && stats.frozen_tables == 0 && stats.level0_runs == 0;
+    let tidy = drained && stats.levels <= 1 && pending == 0;
+    let cache = engine.stats();
+    let maintenance = diagnostics::maintenance(engine);
+    println!(
+        "wave_state,{name},{variant},{phase},{drained},{tidy},{},{},{},{pending},{},{},{},{}",
+        stats.frozen_tables,
+        stats.level0_runs,
+        stats.levels,
+        maintenance.record_cache_hits,
+        maintenance.record_cache_misses,
+        cache.block_cache_hits,
+        cache.block_cache_misses
+    );
+}
+
 fn settle_bottom(engine: &Engine) {
     let mut merge = MergeWorkspace::new();
     while diagnostics::compact_step(engine, &mut merge).unwrap() {}
@@ -803,6 +833,21 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                     .expect("integer memtable MiB")
                     .checked_mul(1 << 20)
                     .expect("memtable size fits usize");
+            }
+            for (var, size) in [
+                ("TESSERA_COUNTERS_BLOCK_BYTES", &mut options.block_size),
+                (
+                    "TESSERA_COUNTERS_RECORD_CACHE_BYTES",
+                    &mut options.record_cache_size,
+                ),
+                (
+                    "TESSERA_COUNTERS_BLOCK_CACHE_BYTES",
+                    &mut options.block_cache_size,
+                ),
+            ] {
+                if let Ok(value) = std::env::var(var) {
+                    *size = value.parse().expect("integer byte count");
+                }
             }
             options.background_threads = threads;
             options.compression = flags.compression;
@@ -868,6 +913,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     memory::phase_end(&engine, "drain_end", 3);
     let load_seconds = started.elapsed().as_secs_f64();
     if flags.write_only {
+        wave_state(&engine, name, variant, "load");
         eprintln!("write_only,{name},{load_seconds:.1}");
         std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
         return;
@@ -953,6 +999,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     assert_eq!(background.failures, 0);
     assert!(background.panic.is_none());
 
+    wave_state(&engine, name, variant, "end");
     let work = diagnostics::work(&engine);
     for (slot, w) in work.iter().enumerate() {
         if w.raw_out > 0 {
@@ -1111,8 +1158,8 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     let expect = |i: usize| value(i, version[i], kind, len);
     if settle {
-        // A control without timing effects: rewrite everything into the
-        // bottom level, where sequences are erased, then measure again.
+        // Request eager compaction. A pinned budget can still leave work
+        // parked, so report the observed state alongside the measurements.
         settle_bottom(&engine);
         let mut hits = engine.reader();
         for at in 0..10_000 {
@@ -1148,6 +1195,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                 m.blocks
             );
         }
+        wave_state(&engine, name, variant, "settled");
         emit_per_record(name, &format!("{variant}+settled"), &levels);
         if flags.copy_audit {
             print_copy_audit(name, &format!("{variant}+settled"));
@@ -1211,16 +1259,24 @@ fn worst_point(
     let stop = LEVEL0_STOP;
     let (name, kind, records, len) = (s.name, s.kind, s.records, s.value_len);
     let mut version: Vec<u8> = initial_version.to_vec();
-    let held = diagnostics::hold_compaction(engine);
+    // There is no level-0 stop on the wave path. Sample one bounded
+    // burst of updates with the pool running instead of waiting for it.
+    let wave = waves();
+    let held = (!wave).then(|| diagnostics::hold_compaction(engine));
     let mut rng = Rng(0xfeed_face_cafe_f00d);
     let mut written = 0usize;
     loop {
         let frozen = engine.engine_stats().frozen_tables;
         let flushes = diagnostics::level0_flushes(engine);
-        if flushes >= stop {
+        let reached = if wave {
+            written >= stop * 256
+        } else {
+            flushes >= stop
+        };
+        if reached {
             break;
         }
-        if flushes + frozen >= stop {
+        if !wave && flushes + frozen >= stop {
             // Let the frozen tables publish, then look again.
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
@@ -1235,10 +1291,11 @@ fn worst_point(
         }
     }
     let expect = |i: usize| value(i, version[i], kind, len);
-    probe_reads(engine, ks, s, variant, "worst", &expect);
-    eprintln!("worst,{name},{variant},written={written}");
+    let point = if wave { "burst" } else { "worst" };
+    probe_reads(engine, ks, s, variant, point, &expect);
+    eprintln!("{point},{name},{variant},written={written}");
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
-    memory::sample_stats("worst", engine.engine_stats());
+    memory::sample_stats(point, engine.engine_stats());
     drop(held);
 }
 
@@ -1598,6 +1655,11 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         );
         println!(
             "scope_spike,scenario,rule,segments,blocks,records,raw_bytes,scopes,mean_segs,max_segs,frames_payload,frames_hdr,dicts,total_bytes,b_per_rec,delta_pct,frame_drift_pct,decode_ns_per_frame"
+        );
+    }
+    if waves() {
+        println!(
+            "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,packed_depth,pending_folds,record_hits,record_misses,block_hits,block_misses"
         );
     }
     println!("work,scenario,variant,destination,raw_in,raw_out,stored");

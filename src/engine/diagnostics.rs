@@ -39,7 +39,12 @@ pub trait EngineDiagnostics {
     /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
     /// worker panicked.
     fn flush(&self) -> crate::Result<FlushReport>;
-    /// Requests a complete compaction pass and waits for it. It neither
+    /// Requests a complete compaction pass and waits for it. On wave
+    /// catalogs this seals open waves and waits for queued tables and
+    /// training. It leaves future paid folds on their deadlines and can
+    /// return with work parked for lack of memory.
+    ///
+    /// On the leveled path it neither
     /// flushes active memtables nor waits for frozen cohorts or quiet-tail
     /// flushes, and returns once no compaction is due, possibly with a
     /// dictionary training attempt in flight: what that adopts changes only
@@ -116,6 +121,10 @@ pub struct Work {
 
 /// Work by destination: index 0 is flush; `n` is compaction into level `n`
 /// above the bottom, and `n + 8` into level `n` as the bottom level.
+/// Waves use slots 0 (flush), 1 (upper) and 9 (bottom). Waiting files
+/// contribute logical weight and referenced storage, including page
+/// references carried forward without decoding. Input counts once per
+/// job when its first interval publishes.
 pub fn work(engine: &Engine) -> Vec<Work> {
     engine
         .core
@@ -322,7 +331,7 @@ pub struct StreamingShape {
     pub runs_per_level: Vec<usize>,
     /// Maximum number of runs whose key ranges overlap.
     pub max_overlap: usize,
-    /// Number of level-0 runs.
+    /// Number of level-0 runs or waiting files.
     pub level0_runs: usize,
     /// Number of physical bottom runs.
     pub bottom_runs: usize,
@@ -405,7 +414,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     }
 }
 
-/// What sequence erasure did to the records written into the bottom level.
+/// Sequence erasure in leveled bottom jobs. Zero for wave catalogs.
 pub fn erasure(engine: &Engine) -> Erasure {
     engine.core.chunks.erasure_counters()
 }
@@ -714,8 +723,13 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
     }
 }
 
-/// Generation cascades every live keyspace has opened.
+/// Generation cascades opened by live keyspaces on the leveled path.
+/// With wave catalogs, the current number of keyspaces owing a final
+/// fold, including single stripes due for a dictionary rewrite.
 pub fn cascades(engine: &Engine) -> u64 {
+    if let Some(pool) = &engine.core.waves {
+        return pool.pending_folds();
+    }
     let state = engine.core.read_shared();
     state
         .keyspaces
@@ -733,8 +747,12 @@ pub fn forced_compaction_bytes(engine: &Engine) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Resets the recorded peak level-0 ticket count to the current count and returns it.
+/// Returns the peak level-0 ticket count (waiting rows in any one wave
+/// catalog), resetting the peak to the current count.
 pub fn take_max_level0_flushes(engine: &Engine) -> usize {
+    if let Some(pool) = &engine.core.waves {
+        return pool.take_peak_waiting();
+    }
     let mut shared = engine.core.write_shared();
     let current = shared.level0_flushes;
     std::mem::replace(&mut shared.max_level0_flushes, current)
@@ -759,7 +777,8 @@ pub fn level0_flushes(engine: &Engine) -> usize {
     engine.core.read_shared().level0_flushes
 }
 
-/// Holds off new compaction jobs until the guard drops, after any job in
+/// Only the leveled scheduler uses this lock. On that path it holds
+/// off new compaction jobs until the guard drops, after any job in
 /// progress has begun. Writers still stop at the level-0 stop, so a caller
 /// that writes while holding it must stay below the stop or deadlock.
 pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
@@ -772,6 +791,9 @@ pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
 
 /// Performs one eager compaction step with the caller's workspace, and
 /// returns whether one was eligible. Serializes with other compactions.
+/// On wave catalogs drains the pool, advances outstanding final fold
+/// deadlines once and reports whether the advance published work. The
+/// pool uses its own workspaces and still respects the memory limit.
 ///
 /// # Errors
 /// [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for a read
@@ -780,11 +802,16 @@ pub fn hold_compaction(engine: &Engine) -> std::sync::MutexGuard<'_, ()> {
 /// # Panics
 /// Panics if the state lock is poisoned or a synchronous builder panics.
 pub fn compact_step(engine: &Engine, workspace: &mut MergeWorkspace) -> crate::Result<bool> {
+    if let Some(pool) = &engine.core.waves {
+        let _open = engine.shared.enter()?;
+        return Ok(pool.eager(&engine.core)?);
+    }
     Ok(engine.core.compact_step(workspace)?.is_some())
 }
 
 /// Cumulative cohorts frozen, level-0 tags (including recovered tags), and
-/// timing-determined rotations. Flush job count is `EngineStats::flushes`.
+/// timing-determined rotations. Wave catalogs have no tags, so the middle
+/// count is zero. Flush job count is `EngineStats::flushes`.
 pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
     let core = &engine.core;
     let (rotations, timing_rotations) = core.cohorts.counts();

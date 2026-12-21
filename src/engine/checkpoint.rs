@@ -144,6 +144,8 @@ pub(super) fn new_run_id() -> u128 {
 }
 
 /// What a committed checkpoint holds and the I/O performed for it.
+/// In a wave checkpoint the run counts and largest file include waiting
+/// key and value files separately. Records count their keys once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckpointReport {
@@ -157,7 +159,7 @@ pub struct CheckpointReport {
     pub records: u64,
     /// Total referenced run files.
     pub runs: usize,
-    /// New run-file, table-file, dictionary-file and manifest bytes,
+    /// New data-file, dictionary-file and manifest bytes,
     /// excluding CURRENT.
     pub bytes_written: u64,
     /// Existing run-file, table-file and dictionary-file bytes skipped,

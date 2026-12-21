@@ -907,7 +907,12 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             out.emit("load", "forced_compaction_bytes", m.forced_compaction_bytes);
             out.emit("load", "tail_compaction_bytes", m.tail_compaction_bytes);
             out.emit("load", "neighbour_merges", m.neighbour_merges);
-            out.emit("load", "cascades", tessera::diagnostics::cascades(engine));
+            let metric = if std::env::var("TESSERA_KEYS_FIRST").as_deref() == Ok("1") {
+                "pending_folds"
+            } else {
+                "cascades"
+            };
+            out.emit("load", metric, tessera::diagnostics::cascades(engine));
         }
         set_piece_phase(2);
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
@@ -1536,8 +1541,12 @@ fn update_heavy(
                     m.tail_compaction_bytes - t0,
                 );
                 out.emit("update_heavy", "neighbour_merges", m.neighbour_merges - n0);
-                let cascades = tessera::diagnostics::cascades(e) - c0;
-                out.emit("update_heavy", "cascades", cascades);
+                let cascades = tessera::diagnostics::cascades(e);
+                if std::env::var("TESSERA_KEYS_FIRST").as_deref() == Ok("1") {
+                    out.emit("update_heavy", "pending_folds", cascades);
+                } else {
+                    out.emit("update_heavy", "cascades", cascades - c0);
+                }
             }
         }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {

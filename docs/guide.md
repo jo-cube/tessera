@@ -500,6 +500,26 @@ and snapshot gets. Multi-gets bypass it.
 - **Stats:** `Stats::block_cache_hits`, `block_cache_misses` and
   `block_cache_bytes`.
 
+### Checking a wave catalog
+
+With `TESSERA_KEYS_FIRST=1` and the `diagnostics` feature, stop writes and
+use `EngineDiagnostics::flush` followed by `wait_for_compaction`. The first
+publishes active tables. The second seals open waves and waits for runnable
+work, including dictionary training. Check both results before sampling.
+
+- **Drained** means `background_status()` reports a running pool with
+  `busy == false`, and `engine_stats()` shows zero `frozen_tables` and
+  `level0_runs`. A job parked for memory still counts as busy.
+- **Fully tidied** also requires `levels <= 1` and
+  `diagnostics::cascades(&engine) == 0`. This last count includes a single
+  stripe due for a dictionary rewrite. A quiet store can still owe this
+  work after draining. `diagnostics::compact_step` can request it early.
+
+The counters example prints both observations in `wave_state`. Its
+`--settle` control requests eager compaction. Its `--worst` probe samples
+a bounded update burst because this pool has no level-0 stop. The leveled
+copy, sequence-erasure and bottom-job observers do not measure wave work.
+
 ### Threads and handles
 
 - `Engine`, `Keyspace` and `Snapshot` are cheap `Clone + Send + Sync` handles.

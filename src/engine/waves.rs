@@ -158,6 +158,8 @@ pub(super) struct Pool {
 /// caches. Keep only weak references, and bound cleanup per publication.
 #[derive(Default)]
 struct Pictures {
+    #[cfg(feature = "diagnostics")]
+    peak_waiting: usize,
     live: BTreeMap<u32, Arc<Picture>>,
     past: std::collections::VecDeque<Weak<Picture>>,
 }
@@ -177,7 +179,10 @@ impl Pictures {
 
     fn insert(&mut self, id: u32, next: Arc<Picture>) {
         #[cfg(feature = "diagnostics")]
-        diagnostics::observe_catalog(id, self.live.get(&id).map(AsRef::as_ref), Some(&next));
+        {
+            self.peak_waiting = self.peak_waiting.max(next.waiting_rows());
+            diagnostics::observe_catalog(id, self.live.get(&id).map(AsRef::as_ref), Some(&next));
+        }
         let old = self.live.insert(id, next);
         self.remember(old);
     }
@@ -566,6 +571,18 @@ impl Pool {
         self.published.load(Ordering::Acquire) == core.current_seq()
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn take_peak_waiting(&self) -> usize {
+        let mut pics = self.pictures.lock().unwrap();
+        let current = pics
+            .live
+            .values()
+            .map(|p| p.waiting_rows())
+            .max()
+            .unwrap_or(0);
+        std::mem::replace(&mut pics.peak_waiting, current)
+    }
+
     pub(super) fn pictures(&self) -> BTreeMap<u32, Arc<Picture>> {
         shared_writes::note(Scope::Global, 1);
         self.pictures.lock().unwrap().live.clone()
@@ -638,9 +655,16 @@ impl Pool {
         let s = self.state.lock().unwrap();
         worker::BackgroundStatus {
             running: !s.stop && s.failure.is_none(),
-            busy: !s.is_idle() && s.failure.is_none(),
+            busy: !s.stop
+                && s.failure.is_none()
+                && (!s.is_idle() || s.parked || s.planner.has_waiting()),
             ..s.status.clone()
         }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn pending_folds(&self) -> u64 {
+        self.state.lock().unwrap().planner.pending_folds()
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -667,16 +691,28 @@ impl Pool {
         self.work.notify_all();
     }
 
-    /// Run a quiet catalog through its final paid fold without sleeping.
+    /// Explicit eager compaction can pay for a final fold now. Normal
+    /// drain requests leave that payment on its original deadline.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn eager(&self, core: &Core) -> Result<bool, BackgroundError> {
+        self.settle(core)?;
+        let mut s = self.state.lock().unwrap();
+        let Some(&(at, _)) = s.tidies.last() else {
+            return Ok(false);
+        };
+        if s.parked || s.stop {
+            return Ok(false);
+        }
+        let before = s.status.compactions;
+        s.quiet(Some(at));
+        drop(s);
+        self.settle(core)?;
+        Ok(self.state.lock().unwrap().status.compactions > before)
+    }
+
     #[cfg(test)]
     pub(super) fn tidy(&self, core: &Core) {
-        self.settle(core).unwrap();
-        let mut s = self.state.lock().unwrap();
-        if let Some(&(at, _)) = s.tidies.last() {
-            s.quiet(Some(at));
-            drop(s);
-            self.settle(core).unwrap();
-        }
+        while self.eager(core).unwrap() {}
     }
 
     fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
@@ -898,7 +934,7 @@ impl Pool {
                 s.reserved -= b.slot;
                 self.done.notify_all();
                 self.work.notify_all();
-                self.changed(&s);
+                self.changed(&mut s);
             }
             let error = match outcome {
                 Ok(Ok(())) => continue,
@@ -922,6 +958,8 @@ impl Pool {
                     }
                 }
             }
+            s.status.busy = false;
+            s.status.passes += 1;
             s.status.failures += 1;
             match &error {
                 BackgroundError::Panicked(message) => {
@@ -968,7 +1006,7 @@ impl Pool {
             s.refresh_stale(id);
         }
         s.schedule_tidy(id);
-        self.changed(&s);
+        self.changed(&mut s);
         Ok(())
     }
 
@@ -989,7 +1027,7 @@ impl Pool {
             if s.tail.is_none() {
                 self.tail_armed.store(false, Ordering::Release);
             }
-            self.changed(&s);
+            self.changed(&mut s);
             return;
         }
         let seq_now = core.current_seq();
@@ -1012,7 +1050,7 @@ impl Pool {
                 s.tail = Some(watch);
             }
             self.work.notify_all();
-            self.changed(&s);
+            self.changed(&mut s);
             return;
         }
         // Acquire partition locks first to respect lock order:
@@ -1039,7 +1077,7 @@ impl Pool {
             if s.tail.is_none() {
                 self.tail_armed.store(false, Ordering::Release);
             }
-            self.changed(&s);
+            self.changed(&mut s);
             return;
         }
         drop(parts);
@@ -1052,7 +1090,7 @@ impl Pool {
         } else if s.tail.is_none() {
             self.tail_armed.store(false, Ordering::Release);
         }
-        self.changed(&s);
+        self.changed(&mut s);
     }
 
     fn compact(
@@ -1064,7 +1102,7 @@ impl Pool {
         let mut s = self.state.lock().unwrap();
         let Some(id) = s.planner.job_space(piece.job) else {
             s.planner.give_back(piece);
-            self.changed(&s);
+            self.changed(&mut s);
             return Ok(());
         };
         let old = if !s.spaces[&id].catalog.active(piece.job) {
@@ -1079,7 +1117,7 @@ impl Pool {
             s = self.state.lock().unwrap();
             let Some(space) = s.spaces.get_mut(&id) else {
                 s.planner.give_back(piece);
-                self.changed(&s);
+                self.changed(&mut s);
                 return Ok(());
             };
             // Reserving the rows changes no key or file. Readers can
@@ -1087,7 +1125,7 @@ impl Pool {
             let old = space.catalog.begin(prepared).map_err(catalog_error)?;
             self.show(id, &space.catalog);
             s.planner.preparing(piece, false);
-            self.changed(&s);
+            self.changed(&mut s);
             Some(old)
         } else {
             None
@@ -1148,11 +1186,9 @@ impl Pool {
                 s.refresh_stale(id);
             }
             s.schedule_tidy(id);
-            if s.is_idle() {
-                s.status.passes += 1;
-            }
+            s.status.busy = true;
         }
-        self.changed(&s);
+        self.changed(&mut s);
         drop(s);
         if retired.is_some() {
             core.evict_reader_caches();
@@ -1161,8 +1197,13 @@ impl Pool {
         Ok(())
     }
 
-    fn changed(&self, s: &State) {
+    fn changed(&self, s: &mut State) {
         if s.is_idle() {
+            // The last piece can leave a reservation or training behind.
+            // Count the pass once at the actual transition to idle.
+            if std::mem::take(&mut s.status.busy) {
+                s.status.passes += 1;
+            }
             self.done.notify_all();
             // The last gather may have scheduled an earlier deadline
             // than the one another worker is sleeping on.
@@ -1289,7 +1330,7 @@ impl Pool {
             s.refresh_stale(id);
             s.schedule_tidy(id);
         }
-        self.changed(&s);
+        self.changed(&mut s);
         drop(s);
         drop(shared);
         if !released.is_empty() {

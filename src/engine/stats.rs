@@ -8,9 +8,10 @@ use super::*;
 pub struct FlushReport {
     /// Memtables flushed.
     pub tables: usize,
-    /// Records written, including tombstones.
+    /// Records written, including tombstones. Waves count the input
+    /// records, including any discarded during the flush.
     pub records: usize,
-    /// Runs published.
+    /// Runs published. A waiting key file with its value pages counts once.
     pub runs: usize,
     /// Stored bytes published.
     pub run_bytes: usize,
@@ -24,7 +25,11 @@ pub struct FlushReport {
     pub filter_build_bytes: usize,
 }
 
-/// A summary of an engine's state.
+/// A summary of an engine's state. With wave catalogs, level 0 means
+/// waiting rows. Each packed stripe counts as one deeper level. Run
+/// counts include waiting key files, and their encoded keys, restart
+/// index and shared value pages enter stored bytes once. The value
+/// frames contribute their byte length to chunk and frame counts.
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -41,11 +46,14 @@ pub struct EngineStats {
     pub index_bytes: usize,
     /// The last sequence number used.
     pub last_seq: u64,
-    /// Total memory charged to writer admission: the sum of `memtable_bytes`,
+    /// Total memory charged to writer admission. For a quiescent leveled
+    /// engine this is the sum of `memtable_bytes`,
     /// `run_bytes`, `held_bytes`, `snapshot_bytes`,
     /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`,
     /// `directory_bytes`, `reader_bytes` and the record and block caches (if
-    /// enabled).
+    /// enabled). Wave admission uses the allocation ledger. Published
+    /// file totals and retained catalog pins are a separate inventory
+    /// and can race with publication and the release of worker scratch.
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
@@ -90,7 +98,8 @@ pub struct EngineStats {
     /// amount. Reserve bytes are resident engine memory.
     pub pool_reserve_limit: usize,
     /// The most published runs whose key ranges share one key: the most
-    /// blocks a point read of a key absent from the memtables may decode.
+    /// blocks a point read of a key absent from the memtables may decode
+    /// on the leveled path. A waiting row can answer from its keys alone.
     /// Scans may have one additional lazy input per deeper level.
     pub max_overlap: usize,
     /// Live snapshots.
@@ -108,7 +117,8 @@ pub struct EngineStats {
     pub retained_held_bytes: usize,
     /// Flushes whose runs level 0 holds, a tail run counting as the flushes
     /// merged into it. Writers pace above 12 and stop at 20; pending flushes
-    /// can still publish while they wait.
+    /// can still publish while they wait. For wave catalogs this is the
+    /// largest waiting row count of any keyspace, without those stops.
     pub level0_flushes: usize,
     /// Runs in level 0.
     pub level0_runs: usize,
@@ -128,7 +138,8 @@ pub struct EngineStats {
     pub keyspaces: usize,
 }
 
-/// One keyspace's runs and levels.
+/// One keyspace's runs and levels, with the same interpretation of
+/// waiting files and stripes as [`EngineStats`].
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
