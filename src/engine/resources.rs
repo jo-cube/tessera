@@ -281,28 +281,6 @@ impl Core {
         }
     }
 
-    /// Checks memory under the partition lock and releases it for relief.
-    /// Callers check their keys against the ingestion gate after admission.
-    pub(super) fn admit_at<'s>(
-        &'s self,
-        mut part: PartWriteGuard<'s>,
-        p: usize,
-        kind: WriteKind<'_>,
-        need: usize,
-    ) -> Result<PartWriteGuard<'s>, UpdateError> {
-        let mut ceiling = None;
-        loop {
-            self.check_writing()?;
-            if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling, need) {
-                drop(part);
-                ceiling = Some(self.admit_sized(kind, need)?);
-            } else {
-                return Ok(part);
-            }
-            part = self.write_partition_at(p);
-        }
-    }
-
     /// Whether memory admits a write to the locked `parts`: under the ceiling
     /// `admit_unlocked` granted, or without one under `W`, or `W + D` for a
     /// delete of data held in `parts`, frozen cohorts or runs.

@@ -38,10 +38,6 @@ impl<'a> Slice<'a> {
         self.indices.len()
     }
 
-    pub(in crate::engine) fn keyspaces(self) -> &'a [u32] {
-        self.keyspaces
-    }
-
     pub(in crate::engine) fn write_kind(self) -> resources::WriteKind<'a> {
         if self.all_deletes {
             resources::WriteKind::DeleteKeyspaces(self.keyspaces)
