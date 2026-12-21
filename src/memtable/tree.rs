@@ -37,6 +37,11 @@ const MAX_DEPTH: usize = 16;
 /// Nodes allocated together.
 const SLAB: u32 = 4;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_ROUTE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 struct Nodes<T>(Slots<OnceLock<Box<[T]>>>);
 
 impl<T: Default> Nodes<T> {
@@ -56,9 +61,8 @@ impl<T: Default> Nodes<T> {
     }
 }
 
-/// Every search reaching a node lies between its two split keys. It
-/// therefore shares their common prefix, even on a miss. An open end has
-/// none.
+/// A search on a stable route lies between the node's split keys and
+/// shares their common prefix, even on a miss. An open end has none.
 #[derive(Clone, Copy, Default)]
 struct Bounds {
     low: Row,
@@ -496,6 +500,10 @@ impl Tree {
             let leaf = self.leaves.get(id);
             let version = leaf.version.stable();
             if self.splits.unchanged(splits) {
+                #[cfg(test)]
+                if let Some(pause) = AFTER_ROUTE.take() {
+                    pause();
+                }
                 return (leaf, version);
             }
         }

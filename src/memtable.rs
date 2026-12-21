@@ -112,7 +112,10 @@ impl<'a> Key<'a> {
         let skip = skip as usize;
         let mut bytes = [0; N];
         if skip >= self.prefix.len() {
-            let suffix = &self.key[skip - self.prefix.len()..];
+            // A split can narrow a node's range after a reader chose it.
+            // The new prefix may exceed the probe. Give the reader a
+            // padded head until the version check sends it back to the root.
+            let suffix = self.key.get(skip - self.prefix.len()..).unwrap_or_default();
             if let Some(head) = suffix.first_chunk() {
                 return *head;
             }

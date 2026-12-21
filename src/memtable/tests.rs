@@ -848,6 +848,39 @@ fn views_keep_their_table_charged_until_the_last_is_dropped() {
     assert!(!credit.is_alive());
 }
 
+#[test]
+fn a_short_key_moves_right_while_a_reader_is_searching_its_old_leaf() {
+    use std::sync::mpsc;
+
+    let mut table = table();
+    let n = 2 * super::tree::NODE_CAPACITY as u8;
+    for i in 1..n {
+        table.put(&[1, 2, 3, i], u64::from(i), b"").unwrap();
+    }
+    table.put(b"z", u64::from(n), b"found").unwrap();
+    let view = table.view();
+    let (routed, here) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            super::tree::AFTER_ROUTE.set(Some(Box::new(move || {
+                routed.send(()).unwrap();
+                go.recv().unwrap();
+            })));
+            seen(&view, b"z")
+        });
+        here.recv().unwrap();
+        // Both ends of the old leaf now share three bytes. The reader
+        // still has its address and a one-byte search key.
+        table.put(&[1, 2, 3, n], u64::from(n) + 1, b"").unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            Some((u64::from(n), Some(b"found".to_vec())))
+        );
+    });
+}
+
 /// One thread writes while others read without any lock between them. A
 /// reader that limits itself to what it knows was written finds exactly that:
 /// the newest version of each key up to its bound, in order, whatever the
