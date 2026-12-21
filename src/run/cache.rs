@@ -437,6 +437,16 @@ impl BlockCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
+        self.retired
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == cache_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
         *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
     }

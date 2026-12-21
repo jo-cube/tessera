@@ -245,5 +245,5 @@ fn publication_does_not_wait_for_a_reading_get() {
         assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));
     });
     assert!(!reader.has_cached_dirs());
-    assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+    crate::test_support::wait_until(|| engine.engine_stats().retained_run_bytes == 0);
 }

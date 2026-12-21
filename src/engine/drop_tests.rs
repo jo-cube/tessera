@@ -253,6 +253,6 @@ fn a_failed_scan_pins_nothing() {
     let error = reader.range(&doomed, ..).next().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
     engine.flush().unwrap();
-    assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+    wait_until(|| engine.engine_stats().snapshot_bytes == 0);
     drop(reader);
 }

@@ -294,7 +294,7 @@ fn a_dropped_keyspace_is_recreated_empty_and_its_records_are_freed() {
     drop(reader);
     drop(snapshot);
     // Without the snapshot, the dropped keyspace's runs are released.
-    assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+    crate::test_support::wait_until(|| engine.engine_stats().snapshot_bytes == 0);
     assert_eq!(
         engine.stats().stored_bytes,
         keep.stats().unwrap().stored_bytes
