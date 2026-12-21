@@ -712,9 +712,9 @@ impl Planner {
         self.wave_size = 0;
     }
 
-    /// On a drained keyspace, spend one pass before refusal if there is
-    /// hidden data or an old dictionary. Rewriting a live bottom for every tiny
-    /// addition to a full store can give back only rounding differences.
+    /// Before refusal, refresh old dictionaries and remove hidden data.
+    /// Live stripes can also shed filters and share prefixes, but only fold
+    /// them if writes have already paid for the entire pass.
     pub(super) fn reclaim(&mut self) {
         let ids: Vec<_> = self
             .spaces
@@ -722,7 +722,8 @@ impl Planner {
             .filter_map(|(&id, space)| {
                 let hidden = space.dead > 0 && space.stripes.len() > 1;
                 let stale = space.stripes.iter().any(|s| s.stale > 0);
-                ((hidden || stale) && space.fold.is_none()).then_some(id)
+                let paid = space.stripes.len() > 1 && space.credit >= space.packed();
+                ((hidden || stale || paid) && space.fold.is_none()).then_some(id)
             })
             .collect();
         for id in ids {

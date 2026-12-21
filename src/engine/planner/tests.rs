@@ -1063,7 +1063,7 @@ fn silence_waits_for_the_last_gather_before_folding_the_load() {
 }
 
 #[test]
-fn pressure_can_refresh_a_stale_bottom_but_leaves_live_stripes_alone() {
+fn pressure_can_refresh_a_stale_bottom_but_must_pay_to_fold_live_stripes() {
     let mut p = Planner::new(Limits::new(1024, 2));
     let id = p.add_space(0, &[10_000])[0];
     p.set_writers(0, Writers::Pressing);
@@ -1073,6 +1073,16 @@ fn pressure_can_refresh_a_stale_bottom_but_leaves_live_stripes_alone() {
     p.reclaim();
     assert!(p.idle());
     p.add_space(1, &[10_000, 10]);
+    p.reclaim();
+    assert!(p.idle());
+
+    // Live stripes can shed upper filters and share prefixes. Only spend
+    // credit already earned by writes, even if writers are still active.
+    p.set_writers(1, Writers::Pressing);
+    p.ingest(1, 10_000, false);
+    assert!(p.idle());
+    p.reclaim();
+    assert_eq!(work(&mut p)[&Kind::Fold], 20_010);
     p.reclaim();
     assert!(p.idle());
 }
