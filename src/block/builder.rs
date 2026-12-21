@@ -494,6 +494,23 @@ impl BlockBuilder {
     pub(crate) fn sealed_keys_len(&self) -> usize {
         self.sealed_keys_len
     }
+    /// Estimate how many *other* value bytes a hit must expand. Small
+    /// groups give little evidence for the next cut. Preserve the room
+    /// for compact ranges and for wide fixed values to share an ending
+    /// or grow large enough to split off their keys.
+    pub(crate) fn extra_value_bytes(&self) -> usize {
+        let block = self.sealed();
+        let flags = block[0];
+        let count = u32::from_le_bytes(block[1..5].try_into().expect("sealed header")) as usize;
+        if count < super::MIN_PLANE_RECORDS
+            || flags & SERIES != 0
+            || (flags & FIXED_VALUE != 0 && flags & BYTE_PLANES == 0)
+        {
+            return 0;
+        }
+        let values = block.len() - self.sealed_keys_len;
+        values - values / count
+    }
     pub(crate) fn clear_sealed(&mut self) {
         debug_assert!(self.is_empty());
         if self.sealed_in_values {

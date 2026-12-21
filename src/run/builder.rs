@@ -189,11 +189,18 @@ impl<'d> RunBuilder<'d> {
         builder.calibrated = true;
         builder
     }
-    /// The raw block length expected to compress to the target.
-    fn target_for(&self, raw: usize, stored: usize) -> usize {
+    /// Estimate the raw length that will reach the stored target.
+    /// After training, also aim to expand at most twice that target
+    /// in other rows' values when a lookup must read the whole frame.
+    fn target_for(&self, raw: usize, stored: usize, layout: Layout) -> usize {
+        let cost = if self.compressor.dictionary.is_some() && !layout.is_split() {
+            stored.max(self.block.extra_value_bytes().div_ceil(2))
+        } else {
+            stored
+        };
         self.target
             .saturating_mul(raw)
-            .checked_div(stored)
+            .checked_div(cost)
             .unwrap_or(1)
             .clamp(1, self.raw_cap)
     }
@@ -599,7 +606,7 @@ impl<'d> RunBuilder<'d> {
             &mut self.frames,
         );
         let stored_len = frame::HEADER_LEN + self.frames.len();
-        self.block_target = self.target_for(projected, stored_len);
+        self.block_target = self.target_for(projected, stored_len, layout);
         self.calibrated = true;
         if self.block_target >= projected {
             let number = self.table.len() / TABLE_ENTRY_LEN;
@@ -772,7 +779,7 @@ impl<'d> RunBuilder<'d> {
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         if adapt && self.raw_target.is_none() {
-            self.block_target = self.target_for(projected, frame_len);
+            self.block_target = self.target_for(projected, frame_len, layout);
         }
         self.record_emitted_block(number, offset, len, frame_len, true);
     }

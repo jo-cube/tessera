@@ -132,6 +132,33 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     assert!(!split(dense(9, false)));
     assert!(split(dense(9, true)));
     assert!(!split(dense(12, true)));
+    // Variable values can compress well enough to fill a large
+    // frame. When keys and values stay together, ordinary cuts still
+    // limit how many values a lookup needs to expand.
+    let irregular = |i: u32| [i.to_be_bytes().as_slice(), &noise(i)].concat();
+    let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
+    builder.set_dictionary(Some(&dictionary));
+    for i in 0..1500 {
+        let bytes = [i as u8; 250];
+        builder
+            .add(
+                &irregular(i),
+                0,
+                Value::Bytes(&bytes[..249 + i as usize % 2]),
+            )
+            .unwrap();
+    }
+    let run = builder.finish();
+    let mut reader = ReadWorkspace::new();
+    for i in 0..1500 {
+        let before = reader.decoded_bytes();
+        let found = run.get(&irregular(i), &mut reader).unwrap().unwrap();
+        assert_eq!(
+            found.value,
+            Value::Bytes(&[i as u8; 250][..249 + i as usize % 2])
+        );
+        assert!(reader.decoded_bytes() - before <= 3 * 1024);
+    }
     // No dictionary.
     let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 32 << 10);
     for i in 0..500 {
