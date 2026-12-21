@@ -3,7 +3,7 @@ use super::*;
 #[non_exhaustive]
 pub(crate) enum CompactionError {
     /// An input run is damaged, or two runs disagree about one update. The
-    /// current piece is unchanged; earlier pieces stay published. Retrying
+    /// current interval is unchanged. Earlier intervals stay published. Retrying
     /// damaged inputs meets the same corruption.
     Read(ReadError),
     /// The catalog no longer has the expected inputs at publication.

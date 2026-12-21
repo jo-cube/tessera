@@ -156,14 +156,14 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
     paused.wait();
     assert!(engine.drop_keyspace("doomed").unwrap());
     assert!(
-        engine.background_status().unwrap().busy,
+        engine.background_status().busy,
         "the drop returned before the build"
     );
     assert_gone(&engine, &doomed, &mut cached);
     *engine.core.after_build.lock().unwrap() = None;
     release.wait();
     engine.wait_for_compaction().unwrap();
-    let status = engine.background_status().unwrap();
+    let status = engine.background_status();
     assert_eq!(
         (status.failures, status.last_failure, status.panic),
         (0, None, None)

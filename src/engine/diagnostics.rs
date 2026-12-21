@@ -1,4 +1,4 @@
-//! Repository diagnostics: work and memory by level, detailed statistics,
+//! Repository diagnostics: work and memory by stripe, detailed statistics,
 //! explicit flushes and compactions, and reader counters.
 //! Built only with the `diagnostics` feature; not part of the stable API.
 
@@ -48,7 +48,7 @@ pub trait EngineDiagnostics {
     /// a worker panic or the failure that ended the pass.
     fn wait_for_compaction(&self) -> crate::Result<()>;
     /// What the worker pool has done.
-    fn background_status(&self) -> Option<BackgroundStatus>;
+    fn background_status(&self) -> BackgroundStatus;
     /// The report of the latest checkpoint this engine committed.
     fn last_checkpoint(&self) -> Option<CheckpointReport>;
 }
@@ -72,8 +72,8 @@ impl EngineDiagnostics for Engine {
         Ok(self.core.complete_compaction()?)
     }
 
-    fn background_status(&self) -> Option<BackgroundStatus> {
-        Some(self.core.waves.status())
+    fn background_status(&self) -> BackgroundStatus {
+        self.core.waves.status()
     }
 
     fn last_checkpoint(&self) -> Option<Report> {
@@ -127,10 +127,10 @@ pub fn work(engine: &Engine) -> Vec<Work> {
         .collect()
 }
 
-/// Stored bytes of one level's runs by component.
+/// Memory by component for the waiting files or one aligned packed stripe.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LevelMemory {
-    /// Runs in the level.
+pub struct StripeMemory {
+    /// Runs in the stripe.
     pub runs: usize,
     /// Stored records, counting every version.
     pub records: usize,
@@ -138,7 +138,7 @@ pub struct LevelMemory {
     pub raw: usize,
     /// Compressed frames, including headers.
     pub frames: usize,
-    /// Shared dictionary bytes, counted once at their first referenced level.
+    /// Shared dictionary bytes, counted once at their first referenced stripe.
     pub dictionaries: usize,
     /// Reserved; zero for runs with shared dictionaries.
     pub segment_table: usize,
@@ -152,7 +152,7 @@ pub struct LevelMemory {
     pub footer: usize,
     /// Physical chunk metadata and prepared dictionary memory.
     pub physical: usize,
-    /// Blocks in the level's runs.
+    /// Blocks in the stripe's runs.
     pub blocks: usize,
 }
 
@@ -168,15 +168,15 @@ fn aligned_stripes(pictures: &Pictures) -> Vec<Vec<&Packed>> {
         .max()
         .unwrap_or(0)
         .max(1);
-    let mut levels = vec![Vec::new(); depth + 1];
+    let mut stripes = vec![Vec::new(); depth + 1];
     for pic in pictures.values() {
-        for (level, file) in pic.files() {
-            if let (Some(n), super::catalog::Data::Packed(run)) = (level, &file.data) {
-                levels[depth - n].push(run);
+        for (stripe, file) in pic.files() {
+            if let (Some(n), super::catalog::Data::Packed(run)) = (stripe, &file.data) {
+                stripes[depth - n].push(run);
             }
         }
     }
-    levels
+    stripes
 }
 
 fn unique<'a>(runs: &[&'a Packed]) -> impl Iterator<Item = &'a Packed> {
@@ -189,8 +189,8 @@ fn unique<'a>(runs: &[&'a Packed]) -> impl Iterator<Item = &'a Packed> {
 fn waiting_files(
     pictures: &Pictures,
     dictionaries: &mut std::collections::HashSet<u64>,
-) -> LevelMemory {
-    let mut level = LevelMemory::default();
+) -> StripeMemory {
+    let mut stripe = StripeMemory::default();
     let mut memory = crate::run::waiting::Memory::default();
     let mut files = std::collections::HashSet::new();
     for pic in pictures.values() {
@@ -199,87 +199,88 @@ fn waiting_files(
                 && files.insert(std::sync::Arc::as_ptr(keys))
             {
                 keys.measure(&mut memory);
-                level.records += keys.n;
-                level.raw += keys.weight as usize;
+                stripe.records += keys.n;
+                stripe.raw += keys.weight as usize;
                 for d in keys.dictionaries() {
                     if dictionaries.insert(d.id) {
-                        level.dictionaries += d.bytes.len();
-                        level.physical += d.memory() - d.bytes.len();
+                        stripe.dictionaries += d.bytes.len();
+                        stripe.physical += d.memory() - d.bytes.len();
                     }
                 }
             }
         }
     }
-    level.runs = files.len();
-    level.frames = memory.encoded + memory.frames;
-    level.blocks = memory.blocks;
-    level.index = memory.index;
-    level.filters = memory.filters;
-    level.prefix_filters = memory.prefixes;
-    level.physical += memory.held - memory.filters - memory.prefixes;
-    level
+    stripe.runs = files.len();
+    stripe.frames = memory.encoded + memory.frames;
+    stripe.blocks = memory.blocks;
+    stripe.index = memory.index;
+    stripe.filters = memory.filters;
+    stripe.prefix_filters = memory.prefixes;
+    stripe.physical += memory.held - memory.filters - memory.prefixes;
+    stripe
 }
 
-/// Waiting files first, then packed stripes aligned as in [`streaming_shape`].
-pub fn levels(engine: &Engine) -> Vec<LevelMemory> {
+/// Waiting files in slot zero, then packed stripes aligned at the oldest
+/// across keyspaces. The final slot exists even without packed files.
+pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
     let state = engine.core.read_shared();
     let pictures = engine.core.waves.pictures();
     let mut dictionaries = std::collections::HashSet::new();
     let waiting = waiting_files(&pictures, &mut dictionaries);
-    let mut levels: Vec<_> = aligned_stripes(&pictures)
+    let mut stripes: Vec<_> = aligned_stripes(&pictures)
         .iter()
         .map(|runs| {
-            let mut level = LevelMemory {
+            let mut stripe = StripeMemory {
                 runs: runs.len(),
-                ..LevelMemory::default()
+                ..StripeMemory::default()
             };
             for run in unique(runs) {
                 let m = run.memory();
-                level.records += m.records;
-                level.raw += m.raw;
-                level.frames += m.frames;
-                level.dictionaries += m.dictionaries;
-                level.segment_table += m.segment_table;
-                level.index += m.index;
-                level.filters += m.filters;
-                level.prefix_filters += m.prefix_filters;
-                level.footer += m.footer;
-                level.physical += m.physical;
-                level.blocks += run.view().block_count();
+                stripe.records += m.records;
+                stripe.raw += m.raw;
+                stripe.frames += m.frames;
+                stripe.dictionaries += m.dictionaries;
+                stripe.segment_table += m.segment_table;
+                stripe.index += m.index;
+                stripe.filters += m.filters;
+                stripe.prefix_filters += m.prefix_filters;
+                stripe.footer += m.footer;
+                stripe.physical += m.physical;
+                stripe.blocks += run.view().block_count();
                 if let Some(dictionary) = run.dictionary()
                     && dictionaries.insert(dictionary.id)
                 {
-                    level.dictionaries += dictionary.bytes.len();
-                    level.physical += dictionary.memory() - dictionary.bytes.len();
+                    stripe.dictionaries += dictionary.bytes.len();
+                    stripe.physical += dictionary.memory() - dictionary.bytes.len();
                 }
             }
-            level
+            stripe
         })
         .collect();
-    levels[0] = waiting;
+    stripes[0] = waiting;
     for space in state.keyspaces.values() {
         if let Some(dictionary) = space.dictionaries.active()
             && dictionaries.insert(dictionary.id)
         {
-            let level = levels.last_mut().expect("a slot for waiting files");
-            level.dictionaries += dictionary.bytes.len();
-            level.physical += dictionary.memory() - dictionary.bytes.len();
+            let stripe = stripes.last_mut().expect("a slot for waiting files");
+            stripe.dictionaries += dictionary.bytes.len();
+            stripe.physical += dictionary.memory() - dictionary.bytes.len();
         }
     }
-    levels
+    stripes
 }
 
-/// Maps each physical run's storage identity to its aligned level index
-/// (waiting slot zero through `depth` for the oldest stripe), returning
+/// Maps packed runs by storage identity to slots 1 through `depth`
+/// (oldest). Waiting files have no entry. Returns
 /// `(depth, map)`.
-pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
+pub fn run_stripes(engine: &Engine) -> (usize, std::collections::HashMap<usize, usize>) {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_stripes(&pictures);
-    let depth = levels.len().saturating_sub(1);
+    let stripes = aligned_stripes(&pictures);
+    let depth = stripes.len().saturating_sub(1);
     let mut map = std::collections::HashMap::new();
-    for (level, runs) in levels.iter().enumerate() {
+    for (stripe, runs) in stripes.iter().enumerate() {
         for run in unique(runs) {
-            map.insert(run.storage_id(), level);
+            map.insert(run.storage_id(), stripe);
         }
     }
     (depth, map)
@@ -289,11 +290,11 @@ pub fn run_levels(engine: &Engine) -> (usize, std::collections::HashMap<usize, u
 #[derive(Clone, Debug, Default)]
 pub struct StreamingShape {
     /// Published run counts, waiting files first and oldest stripe last.
-    pub runs_per_level: Vec<usize>,
+    pub runs_per_stripe: Vec<usize>,
     /// Maximum number of runs whose key ranges overlap.
     pub max_overlap: usize,
     /// Number of waiting files.
-    pub level0_runs: usize,
+    pub waiting_files: usize,
     /// Number of physical bottom runs.
     pub bottom_runs: usize,
     /// Mean serialized bytes per physical bottom run.
@@ -305,16 +306,16 @@ pub struct StreamingShape {
 }
 
 /// Summarizes the currently published shape after the caller drains the
-/// engine, over every keyspace: levels align at the bottom, as in
-/// [`levels`], and `max_overlap` is the most of any keyspace.
+/// engine, over every keyspace: stripes align at the bottom, as in
+/// [`stripes`], and `max_overlap` is the most of any keyspace.
 pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_stripes(&pictures);
-    let bottom = levels.last().map_or(&[][..], Vec::as_slice);
+    let stripes = aligned_stripes(&pictures);
+    let bottom = stripes.last().map_or(&[][..], Vec::as_slice);
     // Bounded views keep their physical run's ID, so each physical run
     // counts once however many views of it are published.
     let mut seen = std::collections::HashSet::new();
-    let stored_bytes: usize = levels
+    let stored_bytes: usize = stripes
         .iter()
         .flatten()
         .filter(|run| seen.insert(run.storage_id()))
@@ -327,11 +328,11 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         .collect();
     let bottom_runs = physical_bottom.len();
     let bottom_bytes: usize = physical_bottom.iter().map(|run| run.stored_len()).sum();
-    let mut counts: Vec<_> = levels.iter().map(Vec::len).collect();
+    let mut counts: Vec<_> = stripes.iter().map(Vec::len).collect();
     let max_overlap = {
         counts[0] = pictures
             .values()
-            .map(|p| p.files().filter(|(level, _)| level.is_none()).count())
+            .map(|p| p.files().filter(|(stripe, _)| stripe.is_none()).count())
             .sum();
         pictures
             .values()
@@ -351,11 +352,11 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
     let waiting = waiting_files(&pictures, &mut Default::default());
     StreamingShape {
         max_overlap,
-        level0_runs: counts[0],
-        runs_per_level: counts,
+        waiting_files: counts[0],
+        runs_per_stripe: counts,
         bottom_runs,
         bottom_mean_stored_bytes: bottom_bytes.checked_div(bottom_runs).unwrap_or(0),
-        bounded_views: levels
+        bounded_views: stripes
             .iter()
             .flatten()
             .filter(|run| run.slice().is_some())
@@ -370,8 +371,8 @@ pub use crate::run::SegmentSample;
 /// block-size hint.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_stripes(&pictures);
-    let bottom = levels.last().map_or(&[][..], Vec::as_slice);
+    let stripes = aligned_stripes(&pictures);
+    let bottom = stripes.last().map_or(&[][..], Vec::as_slice);
     let mut out = Vec::new();
     let mut ordinal = 0usize;
     let mut keep = || {
@@ -387,8 +388,8 @@ pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
 /// Raw block bytes of every keyspace's bottom-stripe physical runs.
 pub fn bottom_raw(engine: &Engine) -> usize {
     let pictures = engine.core.waves.pictures();
-    let levels = aligned_stripes(&pictures);
-    let bottom = levels.last().map_or(&[][..], Vec::as_slice);
+    let stripes = aligned_stripes(&pictures);
+    let bottom = stripes.last().map_or(&[][..], Vec::as_slice);
     unique(bottom).map(|run| run.raw_len()).sum()
 }
 
@@ -410,9 +411,9 @@ pub struct Maintenance {
     pub writer_wait_ns: u64,
     /// Writer nanoseconds waiting on frozen memtable flushes.
     pub flush_wait_ns: u64,
-    /// Flush worker nanoseconds spent building and publishing flushes.
+    /// Worker nanoseconds spent building and publishing flushes.
     pub flush_busy_ns: u64,
-    /// Compaction worker nanoseconds spent executing merges.
+    /// Worker nanoseconds spent executing merges.
     pub merge_busy_ns: u64,
     /// Total worker time in nanoseconds spent building and publishing intervals.
     pub merge_thread_busy_ns: u64,
@@ -482,12 +483,12 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
 }
 
 /// Keyspaces awaiting a final fold, including dictionary rewrites.
-pub fn cascades(engine: &Engine) -> u64 {
+pub fn pending_folds(engine: &Engine) -> u64 {
     engine.core.waves.pending_folds()
 }
 
 /// Peak number of waiting rows in any keyspace. Resets to the current count.
-pub fn take_max_level0_flushes(engine: &Engine) -> usize {
+pub fn take_peak_waiting_rows(engine: &Engine) -> usize {
     engine.core.waves.take_peak_waiting()
 }
 
@@ -498,7 +499,7 @@ pub fn take_peak_build_workspace(engine: &Engine) -> usize {
 }
 
 /// Maximum number of waiting rows across keyspaces.
-pub fn level0_flushes(engine: &Engine) -> usize {
+pub fn max_waiting_rows(engine: &Engine) -> usize {
     engine
         .core
         .waves
@@ -519,16 +520,14 @@ pub fn level0_flushes(engine: &Engine) -> usize {
 ///
 /// # Panics
 /// Panics if the state lock is poisoned or a synchronous builder panics.
-pub fn compact_step(engine: &Engine, _workspace: &mut MergeWorkspace) -> crate::Result<bool> {
+pub fn advance_folds(engine: &Engine) -> crate::Result<bool> {
     let _open = engine.shared.enter()?;
     Ok(engine.core.waves.eager(&engine.core)?)
 }
 
-/// Frozen cohorts, a reserved zero and timing-driven rotations.
-pub fn flush_ticket_counts(engine: &Engine) -> (u64, u64, u64) {
-    let core = &engine.core;
-    let (rotations, timing_rotations) = core.cohorts.counts();
-    (rotations, 0, timing_rotations)
+/// Total rotations and the subset triggered by timing.
+pub fn rotation_counts(engine: &Engine) -> (u64, u64) {
+    engine.core.cohorts.counts()
 }
 
 #[cfg(test)]
@@ -557,7 +556,7 @@ mod streaming_tests {
         assert_eq!(reader.counters().filter_probes, probes + 1);
         let shape = streaming_shape(&engine);
         assert_eq!(
-            shape.runs_per_level.iter().sum::<usize>(),
+            shape.runs_per_stripe.iter().sum::<usize>(),
             engine.engine_stats().runs
         );
         assert_eq!(shape.stored_bytes, engine.engine_stats().run_bytes);
@@ -573,7 +572,7 @@ mod streaming_tests {
             engine.flush().unwrap();
         }
         let shape = streaming_shape(&engine);
-        assert_eq!((shape.level0_runs, shape.bottom_runs), (0, 3));
+        assert_eq!((shape.waiting_files, shape.bottom_runs), (0, 3));
         assert_eq!(shape.max_overlap, 1);
         assert_eq!(shape.max_overlap, engine.engine_stats().max_overlap);
     }
@@ -587,11 +586,11 @@ mod streaming_tests {
             ks.put(&k, b"value payload for compression test").unwrap();
         }
         engine.flush().unwrap();
-        let (depth, map) = run_levels(&engine);
+        let (depth, map) = run_stripes(&engine);
         assert!(depth >= 1);
         assert_eq!(map.len(), 1);
-        let (&run_id, &level) = map.iter().next().unwrap();
-        assert_eq!(level, 1);
+        let (&run_id, &stripe) = map.iter().next().unwrap();
+        assert_eq!(stripe, 1);
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = std::rc::Rc::clone(&seen);

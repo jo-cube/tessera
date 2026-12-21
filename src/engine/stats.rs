@@ -106,11 +106,11 @@ pub struct EngineStats {
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
     /// Maximum number of waiting rows across keyspaces.
-    pub level0_flushes: usize,
+    pub max_waiting_rows: usize,
     /// Waiting files across all keyspaces.
-    pub level0_runs: usize,
+    pub waiting_files: usize,
     /// Maximum packed stripe count across keyspaces.
-    pub levels: usize,
+    pub max_stripes: usize,
     /// Memtable partitions, fixed at open.
     pub partitions: usize,
     /// Flushes published since the engine started, whether a write or the
@@ -118,13 +118,13 @@ pub struct EngineStats {
     pub flushes: u64,
     /// Stored bytes those flushes published.
     pub flushed_bytes: u64,
-    /// Live keyspaces. The run, byte and level figures above are totals,
-    /// or for `max_overlap`, `level0_flushes` and `levels` the most, over
+    /// Live keyspaces. The file, byte and stripe figures above are totals,
+    /// or for `max_overlap`, `max_waiting_rows` and `max_stripes` the most, over
     /// them; [`KeyspaceDetail`] gives each one's.
     pub keyspaces: usize,
 }
 
-/// One keyspace's runs and levels, with the same interpretation of
+/// One keyspace's files and stripes, with the same interpretation of
 /// waiting files and stripes as [`EngineStats`].
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,11 +151,11 @@ pub struct KeyspaceDetail {
     /// The most of its runs whose key ranges share one key.
     pub max_overlap: usize,
     /// Waiting rows in this keyspace.
-    pub level0_flushes: usize,
+    pub waiting_rows: usize,
     /// Waiting files in this keyspace.
-    pub level0_runs: usize,
+    pub waiting_files: usize,
     /// Packed stripes in this keyspace.
-    pub levels: usize,
+    pub stripes: usize,
 }
 
 impl FlushReport {

@@ -1,7 +1,7 @@
 //! Multi-level prefix filter work counts: blocks decoded per absent and present
-//! scan at each level, prefix filter bits per record per level and DB-wide, and
+//! scan at each level, prefix filter bits per record per stripe and DB-wide, and
 //! prefix hashes per record built.
-use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics};
+use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Engine, Keyspace, KeyspaceOptions, Options, PrefixFilter, WriteBatch};
 
 struct Rng(u64);
@@ -24,25 +24,16 @@ impl Rng {
 }
 
 fn settle(engine: &Engine) {
-    let mut ws = MergeWorkspace::new();
-    while diagnostics::compact_step(engine, &mut ws).unwrap() {}
+    while diagnostics::advance_folds(engine).unwrap() {}
     engine.wait_for_compaction().unwrap();
 }
 
-fn level_label(idx: usize, len: usize) -> String {
-    if idx + 1 == len {
-        format!("L{idx}-bottom")
-    } else {
-        format!("L{idx}")
-    }
-}
-
 fn emit_memory(fixture: &str, rule_name: &str, phase: &str, engine: &Engine) {
-    let levels = diagnostics::levels(engine);
+    let stripes = diagnostics::stripes(engine);
     let mut total_records = 0usize;
     let mut total_pf_bytes = 0usize;
     let mut total_stored_ex_filters = 0usize;
-    for (idx, m) in levels.iter().enumerate() {
+    for (idx, m) in stripes.iter().enumerate() {
         total_records += m.records;
         total_pf_bytes += m.prefix_filters;
         total_stored_ex_filters += m.frames + m.dictionaries + m.segment_table + m.index + m.footer;
@@ -52,8 +43,8 @@ fn emit_memory(fixture: &str, rule_name: &str, phase: &str, engine: &Engine) {
             (m.prefix_filters * 8) as f64 / m.records as f64
         };
         println!(
-            "seg_level,{fixture},{rule_name},{phase},{},{},{},{},{:.4}",
-            level_label(idx, levels.len()),
+            "seg_stripe,{fixture},{rule_name},{phase},{},{},{},{},{:.4}",
+            super::stripe_label(idx, stripes.len() - 1),
             m.runs,
             m.records,
             m.prefix_filters,
@@ -153,21 +144,21 @@ fn measure_two_level(
         engine.write(&b).unwrap();
         engine.flush().unwrap();
     }
-    let (hashes_l0, recs_l0) = diagnostics::take_prefix_hashes_built();
-    let hpr_l0 = if recs_l0 == 0 {
+    let (hashes_updates, recs_updates) = diagnostics::take_prefix_hashes_built();
+    let hpr_updates = if recs_updates == 0 {
         0.0
     } else {
-        hashes_l0 as f64 / recs_l0 as f64
+        hashes_updates as f64 / recs_updates as f64
     };
     println!(
-        "seg_hashes,{fixture},{rule_name},scattered_l0,{hashes_l0},{recs_l0},{:.4}",
-        hpr_l0
+        "seg_hashes,{fixture},{rule_name},scattered_updates,{hashes_updates},{recs_updates},{:.4}",
+        hpr_updates
     );
-    emit_memory(fixture, rule_name, "scattered_l0", &engine);
+    emit_memory(fixture, rule_name, "scattered_updates", &engine);
     probe_two_level(
         fixture,
         rule_name,
-        "scattered_l0",
+        "scattered_updates",
         &engine,
         &ks,
         items,
@@ -337,7 +328,7 @@ fn measure_five_level(rule_name: &str, rule: PrefixFilter) {
     );
     emit_memory("five_level", rule_name, "settled", &engine);
 
-    // Scattered L0 updates (4 rounds of 256 random keys).
+    // Scattered updates (4 rounds of 256 random keys).
     let mut rng = Rng(0x354c_3030);
     for round in 1..=4u32 {
         let mut b = WriteBatch::new();
@@ -354,18 +345,20 @@ fn measure_five_level(rule_name: &str, rule: PrefixFilter) {
     }
     let (hashes, recs) = diagnostics::take_prefix_hashes_built();
     println!(
-        "seg_hashes,five_level,{rule_name},scattered_l0,{hashes},{recs},{:.4}",
+        "seg_hashes,five_level,{rule_name},scattered_updates,{hashes},{recs},{:.4}",
         if recs == 0 {
             0.0
         } else {
             hashes as f64 / recs as f64
         }
     );
-    emit_memory("five_level", rule_name, "scattered_l0", &engine);
+    emit_memory("five_level", rule_name, "scattered_updates", &engine);
 }
 
 pub(crate) fn run() {
-    println!("seg_level,fixture,rule,phase,level,runs,records,prefix_filter_bytes,bits_per_record");
+    println!(
+        "seg_stripe,fixture,rule,phase,stripe,runs,records,prefix_filter_bytes,bits_per_record"
+    );
     println!(
         "seg_db,fixture,rule,phase,records,prefix_filter_bytes,bits_per_record,stored_ex_filters"
     );

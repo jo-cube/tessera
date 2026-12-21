@@ -955,8 +955,8 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
     let first = deadline();
     assert!(!pool.status().busy);
     assert_eq!(pool.pending_folds(), 1);
-    assert_eq!(e.engine_stats().level0_runs, 0);
-    assert!(e.engine_stats().levels > 1);
+    assert_eq!(e.engine_stats().waiting_files, 0);
+    assert!(e.engine_stats().max_stripes > 1);
     let files = pool.picture(id).unwrap().filtered_files();
     assert_eq!(files[0], (true, 0));
     assert!(files[1..].iter().all(|&(_, count)| count > 0));
@@ -1156,7 +1156,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
         Ok(())
     }));
     let flush = e.flush().unwrap();
-    let waiting = diagnostics::levels(&e);
+    let waiting = diagnostics::stripes(&e);
     assert_eq!(waiting[0].records, 64);
     assert!(waiting[0].filters > 0 && waiting[0].prefix_filters > 0);
     assert_eq!(flush.held_bytes, e.engine_stats().held_bytes);
@@ -1168,8 +1168,8 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     *pool.before.lock().unwrap() = None;
     drop(resume);
     e.wait_for_compaction().unwrap();
-    let levels = diagnostics::levels(&e);
-    let bottom = levels.last().unwrap();
+    let stripes = diagnostics::stripes(&e);
+    let bottom = stripes.last().unwrap();
     assert_eq!(bottom.records, 64);
     assert!(bottom.blocks > 0 && bottom.prefix_filters > 0);
     let stats = e.engine_stats();
@@ -1180,8 +1180,8 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
         diagnostics::streaming_shape(&e).stored_bytes,
         stats.run_bytes
     );
-    assert_eq!(diagnostics::run_levels(&e).1.len(), stats.runs);
-    let status = e.background_status().unwrap();
+    assert_eq!(diagnostics::run_stripes(&e).1.len(), stats.runs);
+    let status = e.background_status();
     assert_eq!(status.input_bytes, flush.run_bytes as u64);
     assert_eq!(status.output_bytes, stats.run_bytes as u64);
     let work = diagnostics::work(&e);

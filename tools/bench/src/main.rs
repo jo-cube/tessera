@@ -122,7 +122,7 @@ impl MemoryReference {
             "drained"
         };
         out.emit(case, "stored_bytes_state", state);
-        store.emit_levels(case, || live_keys, out);
+        store.emit_stripes(case, || live_keys, out);
         let Store::T(engine, _) = store else {
             return;
         };
@@ -132,7 +132,7 @@ impl MemoryReference {
         let phase = format!("{case}_quiet");
         let (user, system) = cpu();
         let started = Instant::now();
-        let before = engine.background_status().unwrap();
+        let before = engine.background_status();
         let (after, peak_heap) = wait_quiet(engine, delay, self.heap);
         let (end_user, end_system) = cpu();
         let work_cpu = end_user - user + end_system - system;
@@ -161,7 +161,7 @@ impl MemoryReference {
             format!("{:.2}", peak_heap as f64 / MIB as f64),
         );
         self.report(store, out, &phase, live);
-        store.emit_levels(&phase, || live_keys, out);
+        store.emit_stripes(&phase, || live_keys, out);
     }
 
     pub(crate) fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
@@ -245,7 +245,7 @@ fn wait_quiet(
         peak_heap = peak_heap.max(live_heap().saturating_sub(base_heap));
         let elapsed = started.elapsed();
         if elapsed >= delay {
-            let status = engine.background_status().unwrap();
+            let status = engine.background_status();
             assert!(status.running && status.failures == 0, "{status:?}");
             if !status.busy && engine.engine_stats().frozen_tables == 0 {
                 return (status, peak_heap);
@@ -760,7 +760,7 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
         out.emit("load", "compaction_bytes", c[1]);
         if let Some(engine) = store.engine() {
             let m = tessera::diagnostics::maintenance(engine);
-            let bg = engine.background_status().unwrap();
+            let bg = engine.background_status();
             out.emit(
                 "load",
                 "flush_wait_s",
@@ -782,14 +782,14 @@ fn case(ds: char, engine: &str, outdir: &str, rate: f64, cases: &str) {
             }
             out.emit(
                 "load",
-                "max_level0_flushes",
-                tessera::diagnostics::take_max_level0_flushes(engine),
+                "peak_waiting_rows",
+                tessera::diagnostics::take_peak_waiting_rows(engine),
             );
             out.emit("load", "compactions", bg.compactions);
             out.emit(
                 "load",
                 "pending_folds",
-                tessera::diagnostics::cascades(engine),
+                tessera::diagnostics::pending_folds(engine),
             );
         }
         memory.report_end_state(&store, &out, "load", data.live_bytes(), n);
@@ -1289,12 +1289,9 @@ fn update_heavy(
         });
         let before = store.counters();
         let wait_before = store.maintenance();
-        let bg_before = store
-            .engine()
-            .and_then(|e| e.background_status())
-            .map(|s| s.compactions);
+        let bg_before = store.engine().map(|e| e.background_status().compactions);
         if let Some(e) = store.engine() {
-            let _ = tessera::diagnostics::take_max_level0_flushes(e);
+            let _ = tessera::diagnostics::take_peak_waiting_rows(e);
         }
         let span = Span::new();
         trace_phase("update_heavy");
@@ -1378,13 +1375,17 @@ fn update_heavy(
             );
         }
         if let Some(e) = store.engine() {
-            let max_l0 = tessera::diagnostics::take_max_level0_flushes(e);
-            out.emit("update_heavy", "max_level0_flushes", max_l0);
-            if let (Some(b0), Some(bg)) = (bg_before, e.background_status()) {
-                out.emit("update_heavy", "compactions", bg.compactions - b0);
+            let peak_rows = tessera::diagnostics::take_peak_waiting_rows(e);
+            out.emit("update_heavy", "peak_waiting_rows", peak_rows);
+            if let Some(b0) = bg_before {
+                out.emit(
+                    "update_heavy",
+                    "compactions",
+                    e.background_status().compactions - b0,
+                );
             }
-            let cascades = tessera::diagnostics::cascades(e);
-            out.emit("update_heavy", "pending_folds", cascades);
+            let pending_folds = tessera::diagnostics::pending_folds(e);
+            out.emit("update_heavy", "pending_folds", pending_folds);
         }
         for (state, rec) in data.state.iter_mut().zip(&data.recs) {
             *state = if rec.has_update() { UPDATED } else { ORIGINAL };

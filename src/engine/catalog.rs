@@ -344,7 +344,7 @@ impl Picture {
         })
     }
 
-    /// Waiting rows share level zero. Number packed rows from the bottom
+    /// Waiting rows have no stripe index. Number packed rows from the bottom
     /// so engines can align keyspaces with different stripe counts.
     pub(super) fn files(&self) -> impl Iterator<Item = (Option<usize>, &Held)> {
         let mut bottom = 0;
@@ -409,16 +409,16 @@ impl Picture {
             chunk_bytes_held: 0,
             block_bytes_live: 0,
             max_overlap: 0,
-            level0_flushes: self.waiting_rows(),
-            level0_runs: 0,
-            levels: self.depth(),
+            waiting_rows: self.waiting_rows(),
+            waiting_files: 0,
+            stripes: self.depth(),
         };
         for (_, file) in self.files() {
             let (lo, hi) = file.bounds();
             bounds.extend([(lo, false), (hi, true)]);
             match &file.data {
                 Data::Waiting(keys) if seen.insert((true, Arc::as_ptr(keys) as usize)) => {
-                    detail.level0_runs += 1;
+                    detail.waiting_files += 1;
                     keys.measure(&mut waiting);
                 }
                 Data::Packed(run) if seen.insert((false, run.storage_id())) => {

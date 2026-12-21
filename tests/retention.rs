@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace};
+use tessera::diagnostics::{self, EngineDiagnostics};
 use tessera::{Engine, Keyspace, Options, Snapshot};
 
 fn options() -> Options {
@@ -174,9 +174,9 @@ fn engine_options() -> Options {
     options
 }
 
-fn compact_some(engine: &Engine, rng: &mut Rng, workspace: &mut MergeWorkspace) {
+fn advance_some_folds(engine: &Engine, rng: &mut Rng) {
     for _ in 0..rng.below(4) {
-        if !diagnostics::compact_step(engine, workspace).unwrap() {
+        if !diagnostics::advance_folds(engine).unwrap() {
             break;
         }
     }
@@ -189,7 +189,6 @@ fn engine_checkpoints(seed: u64) -> usize {
     let engine = Engine::in_memory(engine_options()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     let mut held: Vec<Snapshot> = Vec::with_capacity(64);
-    let mut merge = MergeWorkspace::new();
     let mut checked = 0;
     for step in 0..8_000 {
         let key = key(&mut rng, 2_000);
@@ -201,7 +200,7 @@ fn engine_checkpoints(seed: u64) -> usize {
         }
         // The write flushed a full table.
         if engine.engine_stats().flushes != flushes {
-            compact_some(&engine, &mut rng, &mut merge);
+            advance_some_folds(&engine, &mut rng);
         }
         if rng.chance(3) && held.len() < 48 {
             held.push(engine.snapshot());
@@ -213,7 +212,7 @@ fn engine_checkpoints(seed: u64) -> usize {
             engine.flush().unwrap();
         }
         if rng.chance(1) {
-            compact_some(&engine, &mut rng, &mut merge);
+            advance_some_folds(&engine, &mut rng);
         }
         if step % 1_000 == 999 {
             // The allocator counts every thread: settle background

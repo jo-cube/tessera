@@ -103,7 +103,6 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
     let entry = records(&engine).entry(b"\0k").unwrap();
     // A wave rewrite preserves the generation of the last write.
-    // A levels compaction invalidates the whole directory.
     engine.wait_for_compaction().unwrap();
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
     let generation = records(&engine).entry(b"\0k").unwrap().0;

@@ -1313,9 +1313,9 @@ impl Core {
             retained_bytes: usage.snapshots + pins.bytes,
             retained_run_bytes: retained.run_bytes,
             retained_held_bytes: retained.held_bytes,
-            level0_flushes: most(|s| s.level0_flushes),
-            level0_runs: sum(|space| space.level0_runs),
-            levels: most(|space| space.levels),
+            max_waiting_rows: most(|s| s.waiting_rows),
+            waiting_files: sum(|space| space.waiting_files),
+            max_stripes: most(|space| space.stripes),
             partitions: self.partitions.len(),
             flushes: shared.flushes,
             flushed_bytes: shared.flushed_bytes,
@@ -1350,7 +1350,7 @@ impl Core {
                 KeyspaceDetail {
                     name: space.name.to_string(),
                     run_bytes: bytes,
-                    levels: 1,
+                    stripes: 1,
                     ..Default::default()
                 }
             })
@@ -1699,7 +1699,7 @@ mod tests {
         );
         // The failure was injected once; the next engine starts its worker.
         let engine = Engine::in_memory(Options::default()).unwrap();
-        assert!(engine.background_status().unwrap().running);
+        assert!(engine.background_status().running);
         engine.close().unwrap();
     }
 

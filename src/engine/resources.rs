@@ -1076,7 +1076,7 @@ mod tests {
         let recovered = start(core, 1);
         let error = recovered.ks().put(b"new", b"value").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
-        assert_eq!(recovered.background_status().unwrap().compactions, 0);
+        assert_eq!(recovered.background_status().compactions, 0);
         recovered.close().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }

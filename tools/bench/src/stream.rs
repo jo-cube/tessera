@@ -566,12 +566,12 @@ pub fn crash<L: Workload>(
 ) -> (Store, usize) {
     let heap_now = || live_heap().saturating_sub(base);
     let heap_crash = heap_now();
-// Draining can leave folds scheduled for a later quiet period.
+    // Draining can leave folds scheduled for a later quiet period.
     store.drain();
     amp(row, mark, store.counters(), plan.logical, "drained_");
     row.v("stored_bytes_state", "drained");
     if let Some(engine) = store.engine() {
-        row.v("drained_level0_runs", engine.engine_stats().level0_runs);
+        row.v("drained_waiting_files", engine.engine_stats().waiting_files);
     }
     row.v("settled_heap_bytes", heap_now());
     let stored_crash = store.counters()[2];

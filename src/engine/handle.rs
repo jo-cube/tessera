@@ -914,8 +914,8 @@ impl Engine {
         self.core.complete_compaction()
     }
 
-    pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        Some(self.core.waves.status())
+    pub(crate) fn background_status(&self) -> BackgroundStatus {
+        self.core.waves.status()
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its

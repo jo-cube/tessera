@@ -250,7 +250,7 @@ fn workload(iterations: usize, long: bool) {
     for count in &admitted {
         assert!(count.load(Ordering::Relaxed) > 0);
     }
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
     engine.close().unwrap();
     eprintln!(
         "concurrent model: {} writes, {} refusals, {} snapshots, {} checkpoints; {:?}",

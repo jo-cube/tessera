@@ -271,14 +271,14 @@ fn metric(name: &str, value: impl std::fmt::Display) {
 // may still publish between samples at the end of the write window.
 fn cut(engine: &Engine, phase: &str) {
     let stats = engine.engine_stats();
-    let status = engine.background_status().unwrap();
+    let status = engine.background_status();
     let build = stats.build;
     let report = |field: &str, value: u64| metric(&format!("{phase}_{field}"), value);
     report("running", u64::from(status.running));
     report("busy", u64::from(status.busy));
     report("frozen", stats.frozen_tables as u64);
-    report("l0_runs", stats.level0_runs as u64);
-    report("depth", stats.levels as u64);
+    report("waiting_files", stats.waiting_files as u64);
+    report("max_stripes", stats.max_stripes as u64);
     report("files", stats.runs as u64);
     report("run_bytes", stats.run_bytes as u64);
     report("flushes", stats.flushes);
@@ -286,14 +286,14 @@ fn cut(engine: &Engine, phase: &str) {
     report("encoded_raw_bytes", build.raw_bytes_compressed);
     report("encoded_frame_bytes", build.bytes_compressed);
     report("reused_frame_bytes", build.bytes_reused);
-    let pending = diagnostics::cascades(engine);
+    let pending = diagnostics::pending_folds(engine);
     let drained =
-        status.running && !status.busy && stats.frozen_tables == 0 && stats.level0_runs == 0;
+        status.running && !status.busy && stats.frozen_tables == 0 && stats.waiting_files == 0;
     report("pending_folds", pending);
     report("drained", u64::from(drained));
     report(
         "tidy",
-        u64::from(drained && stats.levels <= 1 && pending == 0),
+        u64::from(drained && stats.max_stripes <= 1 && pending == 0),
     );
 }
 
@@ -368,7 +368,7 @@ pub fn run() {
         .map(|name| engine.keyspace(name).unwrap())
         .collect();
     let before = diagnostics::maintenance(&engine);
-    let compacted_before = engine.background_status().unwrap().input_bytes;
+    let compacted_before = engine.background_status().input_bytes;
     let ready = Barrier::new(threads + 1);
     let go = Barrier::new(threads + 1);
     let phase = AtomicU8::new(0);
@@ -424,7 +424,7 @@ pub fn run() {
         let sampler = scope.spawn(move || {
             let mut peak = 0;
             let mut previous = (started, 0u64);
-            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
+            println!("series,phase,seconds,ops,ops_s,runs,max_waiting_rows,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
             loop {
                 let heap = super::memory::live().saturating_sub(base_heap);
                 peak = peak.max(heap);
@@ -434,7 +434,7 @@ pub fn run() {
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
                 println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{},{},{},{},{},{},{}",
                     phase.load(Relaxed), now.duration_since(started).as_secs_f64(), stats.runs,
-                    stats.level0_flushes, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
+                    stats.max_waiting_rows, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
                     stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss),
                     stats.snapshot_bytes, stats.pool_unaccounted_bytes, stats.build_output_bytes,
                     stats.build_workspace_bytes, stats.directory_bytes, stats.reader_bytes);
@@ -488,7 +488,7 @@ pub fn run() {
         metric("drained_stored", engine.engine_stats().run_bytes);
         // Compaction work over the whole replay, the drain included.
         let settled = diagnostics::maintenance(&engine);
-        let compacted = engine.background_status().unwrap().input_bytes;
+        let compacted = engine.background_status().input_bytes;
         metric(
             "drained_merge_thread_busy_ns",
             settled.merge_thread_busy_ns - before.merge_thread_busy_ns,
@@ -515,7 +515,7 @@ pub fn run() {
                 s.build_output_bytes,
                 s.build_workspace_bytes,
             );
-            let idle = !engine.background_status().unwrap().busy;
+            let idle = !engine.background_status().busy;
             still = if idle && last == Some(signature) {
                 still + 1
             } else {
@@ -530,7 +530,7 @@ pub fn run() {
         cut(&engine, "settled");
         metric("settle_stable", u8::from(stable));
         metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
-        let compacted = engine.background_status().unwrap().input_bytes;
+        let compacted = engine.background_status().input_bytes;
         metric(
             "settled_compaction_input_bytes",
             compacted - compacted_before,
@@ -795,7 +795,7 @@ fn steady_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Ve
     });
 }
 
-/// The settled footprint, split: engine accounting, each level's runs and
+/// The settled footprint, split: engine accounting, each stripe's runs and
 /// the live logical data they hold; optionally runs the settled read phase.
 fn footprint(
     engine: &Engine,
@@ -826,17 +826,17 @@ fn footprint(
         ("reader", s.reader_bytes),
         ("build_output", s.build_output_bytes),
         ("build_workspace", s.build_workspace_bytes),
-        ("level0_runs", s.level0_runs),
-        ("levels", s.levels),
+        ("waiting_files", s.waiting_files),
+        ("max_stripes", s.max_stripes),
     ] {
         metric(name, value);
     }
     println!(
-        "level,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
+        "stripe,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
     );
-    for (i, l) in diagnostics::levels(engine).iter().enumerate() {
+    for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
         println!(
-            "level,{i},{},{},{},{},{},{},{},{},{},{}",
+            "stripe,{i},{},{},{},{},{},{},{},{},{},{}",
             l.runs,
             l.records,
             l.raw,

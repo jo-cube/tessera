@@ -165,7 +165,7 @@ const STATS: [&str; 15] = [
     "uncompressed_data_bytes",
     "flush_bytes",
     "compaction_bytes",
-    "level0_files",
+    "rocksdb_files_at_level_0",
 ];
 
 struct Db(*mut c_void);

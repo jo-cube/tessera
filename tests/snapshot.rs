@@ -46,7 +46,7 @@ fn compact_all(engine: &Engine) -> usize {
     let pool = &engine.core.waves;
     pool.tidy(&engine.core);
     let stats = engine.engine_stats();
-    assert_eq!((stats.level0_runs, stats.levels), (0, 1));
+    assert_eq!((stats.waiting_files, stats.max_stripes), (0, 1));
     pool.status().compactions as usize
 }
 
@@ -410,7 +410,7 @@ fn snapshots_are_shared_across_threads_and_outlive_the_engine() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
     });
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
 
     // Dropping the engine stops its worker; the snapshot keeps its sources.
     drop(engine);

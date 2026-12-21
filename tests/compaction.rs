@@ -127,7 +127,7 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
     }
     engine.wait_for_compaction().unwrap();
     assert!(engine.engine_stats().max_overlap <= 2);
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
     compact_fully(&engine);
     let expected: Vec<_> = (0..WRITERS)
         .flat_map(|writer| (0..KEYS).step_by(2).map(move |i| (writer, i)))
@@ -164,12 +164,12 @@ fn waiting_for_compaction_returns_once_none_is_due() {
     }
     engine.wait_for_compaction().unwrap();
     for detail in engine.core.keyspace_stats() {
-        assert!(detail.level0_runs <= 1, "{}: {detail:?}", detail.name);
+        assert!(detail.waiting_files <= 1, "{}: {detail:?}", detail.name);
     }
     let pool = &engine.core.waves;
     let status = pool.status();
     assert!(status.running && !status.busy);
-    assert_eq!(engine.engine_stats().level0_runs, 0);
+    assert_eq!(engine.engine_stats().waiting_files, 0);
     for (n, ks) in spaces.iter().enumerate() {
         let mut reader = engine.reader();
         let mut scan = reader.range(ks, ..);

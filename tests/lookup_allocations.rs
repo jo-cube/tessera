@@ -12,7 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace};
+use tessera::diagnostics::{self, EngineDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options};
 
 fn options() -> Options {
@@ -95,8 +95,7 @@ fn consolidated(compression: Compression) -> (Engine, Keyspace) {
             engine.flush().unwrap();
         }
     }
-    let mut workspace = MergeWorkspace::new();
-    while diagnostics::compact_step(&engine, &mut workspace).unwrap() {}
+    while diagnostics::advance_folds(&engine).unwrap() {}
     engine.wait_for_compaction().unwrap();
     (engine, ks)
 }

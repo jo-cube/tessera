@@ -861,7 +861,7 @@ fn the_defaults_compact_in_the_background() {
         ..defaults
     })
     .unwrap();
-    assert!(engine.background_status().unwrap().running);
+    assert!(engine.background_status().running);
     // Eight flushes of the same keys form one generation and compact.
     for round in 0..8u32 {
         for i in 0..50u32 {
@@ -873,7 +873,7 @@ fn the_defaults_compact_in_the_background() {
         engine.flush().unwrap();
     }
     engine.wait_for_compaction().unwrap();
-    let status = engine.background_status().unwrap();
+    let status = engine.background_status();
     assert!(status.compactions >= 1, "{status:?}");
     assert!(
         engine.engine_stats().max_overlap <= 8,

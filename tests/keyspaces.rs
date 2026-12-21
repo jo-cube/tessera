@@ -388,8 +388,8 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
     let details = engine.core.keyspace_stats();
     assert_eq!(details.len(), 7);
     for detail in &details {
-        assert_eq!(detail.level0_runs, 0, "{detail:?}");
-        assert_eq!(detail.level0_flushes, 0, "{detail:?}");
+        assert_eq!(detail.waiting_files, 0, "{detail:?}");
+        assert_eq!(detail.waiting_rows, 0, "{detail:?}");
         assert!(detail.runs > 0, "{detail:?}");
     }
     let mut reader = engine.reader();
@@ -397,7 +397,7 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
         assert_eq!(contents(&mut reader, ks).len(), 60);
     }
     assert_eq!(contents(&mut reader, &hot).len(), 12_000);
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
 }
 
 /// 4096 live keyspaces, then a refusal; a drop makes room. Names follow the
