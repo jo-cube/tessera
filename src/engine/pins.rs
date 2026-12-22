@@ -50,53 +50,48 @@ pub(super) struct Pins {
 }
 
 impl Pins {
-    /// Pins the latest state of keyspace `id` in the partitions `slots`, all
-    /// as of one moment after the call began.
+    /// Resume a scan's pins directly, or take the idle set. Only the
+    /// reader's own gate is held while pinning, never the slot lock.
+    #[inline]
     pub(super) fn take(
         core: &Core,
-        pool: &waves::Pool,
         cache: &ReaderCache,
+        previous: Option<Self>,
         id: u32,
         slots: Range<usize>,
     ) -> Self {
-        let pins = cache
-            .pins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        pins.unwrap_or_default().renew(core, pool, id, slots)
-    }
-
-    /// [`take`](Self::take), from these pins instead of a cache.
-    pub(super) fn renew(
-        mut self,
-        core: &Core,
-        pool: &waves::Pool,
-        id: u32,
-        slots: Range<usize>,
-    ) -> Self {
+        let mut pins = previous
+            .or_else(|| {
+                cache
+                    .pins
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            })
+            .unwrap_or_default();
+        let pool = &core.waves;
         loop {
             // Bracket both the coverage check and the picture with the version.
             // A disjoint bulk write can publish while an earlier put is active.
             let version = core.dir_version();
-            self.covered = pool.covered_through(core).is_some();
-            if self.version != version {
-                self = Self {
+            pins.covered = pool.covered_through(core).is_some();
+            if pins.version != version {
+                pins = Self {
                     version,
-                    covered: self.covered,
+                    covered: pins.covered,
                     ..Self::default()
                 };
             }
             pause(core);
-            self.spaces.entry(id).or_insert_with(|| pool.picture(id));
-            if !self.covered {
-                self.load_tables(core);
+            pins.spaces.entry(id).or_insert_with(|| pool.picture(id));
+            if !pins.covered {
+                pins.load_tables(core);
                 pause(core);
-                self.cut(core, slots.clone());
+                pins.cut(core, slots.clone());
                 pause(core);
             }
             if core.dir_version() == version {
-                return self;
+                return pins;
             }
         }
     }

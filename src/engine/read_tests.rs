@@ -315,3 +315,28 @@ fn an_idle_reader_releases_an_oversized_snapshot_value() {
     );
     assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
 }
+
+#[test]
+#[cfg(feature = "diagnostics")]
+fn diagnostics_warm_reads_share_no_admission_lock() {
+    let engine = engine();
+    let ks = engine.ks();
+    ks.put(b"k", b"value").unwrap();
+    let mut reader = engine.reader();
+    let mut read = || {
+        assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"value"[..]));
+        let keys = [b"k", b"z", b"k"];
+        assert_eq!(
+            reader.multi_get(&ks, &keys).unwrap()[2],
+            Some(&b"value"[..])
+        );
+        assert!(reader.prefix(&ks, b"k").next().unwrap().is_some());
+    };
+    read();
+    let before = shared_writes::this_thread();
+    read();
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
+}

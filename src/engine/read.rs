@@ -247,23 +247,17 @@ impl Core {
         partition: usize,
         space: &Keyspace,
         key: &[u8],
-        buffers: &'w mut read::Buffers,
+        buffers: &'w mut Buffers,
     ) -> Result<Option<&'w [u8]>> {
         let keyspace = space.id();
-        let live = space.live();
-        let read::Buffers {
+        let Buffers {
             value,
             dir_cache: cache_slot,
             point,
             ..
         } = buffers;
-        let pool = &self.waves;
         let cache = self.reader_cache(cache_slot);
-        let _open = cache.enter(shared)?;
-        let pins = pins::Pins::take(self, pool, cache, keyspace, partition..partition + 1);
-        if !live.load(Ordering::Acquire) {
-            return Err(UpdateError::KeyspaceDropped.into());
-        }
+        let (_open, pins) = cache.pin(shared, space, partition..partition + 1, None)?;
         let result = point_read(
             pins.tables(Some(partition)),
             pins.picture(keyspace),
@@ -337,12 +331,26 @@ fn point_read<'r>(
 }
 
 impl ReaderCache {
-    pub(super) fn enter(&self, shared: &handle::Shared) -> Result<MutexGuard<'_, ()>> {
+    /// Register before checking closed. Close either waits for this gate
+    /// or has set the flag already. Callers resolve keys and run custom
+    /// routing before entry. Scans release the gate once they own the pins.
+    #[inline]
+    pub(super) fn pin(
+        &self,
+        shared: &handle::Shared,
+        space: &Keyspace,
+        slots: ops::Range<usize>,
+        previous: Option<pins::Pins>,
+    ) -> Result<(MutexGuard<'_, ()>, pins::Pins)> {
         let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_closed() {
             return Err(Error::stopped());
         }
-        Ok(guard)
+        let pins = pins::Pins::take(&shared.core, self, previous, space.id(), slots);
+        if !space.live().load(Ordering::Acquire) {
+            return Err(Error::keyspace_dropped(space.name()));
+        }
+        Ok((guard, pins))
     }
 }
 
@@ -744,16 +752,11 @@ impl<'a> Reader<'a> {
         self.release_scan();
         match self.source {
             Source::Latest(shared) => {
-                // Keep Stopped precedence without a second check on valid reads.
-                if let Err(error) = own(shared.id, keyspace) {
-                    let _open = shared.enter()?;
-                    return Err(error);
-                }
+                own_latest(shared, keyspace)?;
                 let partition = shared.core.partition_of(key);
                 shared
                     .core
                     .get(shared, partition, keyspace, key, &mut self.buffers)
-                    .map_err(|error| keyspace.named(error))
             }
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
@@ -800,9 +803,7 @@ impl<'a> Reader<'a> {
             dir_cache,
             ..
         } = &mut self.buffers;
-        // Validate engine/keyspace ownership before resolving keys so rejected
-        // calls neither allocate scratch nor invoke caller `AsRef` code, while
-        // still resolving keys outside the admission stripe.
+        // Reject closed and foreign handles before calling user AsRef code.
         match self.source {
             Source::Latest(shared) => {
                 if shared.is_closed() {
@@ -810,22 +811,7 @@ impl<'a> Reader<'a> {
                 }
                 own(shared.id, keyspace)?;
                 let resolved = ResolvedKeys::new(keys, spare_keys);
-                multi.route_keys(
-                    &resolved.keys,
-                    shared.core.partition_key,
-                    shared.core.partitions.len(),
-                );
-                let _open = shared.enter()?;
-                shared
-                    .core
-                    .multi_get(
-                        keyspace.id(),
-                        keyspace.live(),
-                        &resolved.keys,
-                        dir_cache,
-                        multi,
-                    )
-                    .map_err(|error| keyspace.named(error))?;
+                multi.lookup_latest(&resolved.keys, shared, keyspace, dir_cache)?;
             }
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
@@ -913,26 +899,19 @@ impl<'a> Reader<'a> {
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => {
-                let pool = &shared.core.waves;
-                let core = &shared.core;
-                let cache = core.reader_cache(dir_cache);
                 let previous = pins.take();
-                cache.enter(shared).and_then(|_open| {
-                    own(shared.id, keyspace)?;
-                    let id = keyspace.id();
+                own_latest(shared, keyspace).and_then(|()| {
+                    let core = &shared.core;
                     let slots = single_part.map_or(0..core.partitions.len(), |p| p..p + 1);
-                    let taken = match previous {
-                        Some(pins) => pins.renew(core, pool, id, slots),
-                        None => pins::Pins::take(core, pool, cache, id, slots),
-                    };
-                    if !keyspace.live().load(Ordering::Acquire) {
-                        return Err(Error::keyspace_dropped(keyspace.name()));
-                    }
+                    let cache = core.reader_cache(dir_cache);
+                    let (_open, taken) = cache.pin(shared, keyspace, slots, previous)?;
                     let pins = pins.insert(taken);
-                    Ok(Some((pins.tables(single_part), pins.picture(id))))
+                    Ok(Some((
+                        pins.tables(single_part),
+                        pins.picture(keyspace.id()),
+                    )))
                 })
             }
-
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live => {
@@ -1089,7 +1068,18 @@ pub(super) fn get_latest(
             .core
             .get(shared, partition, keyspace, key, buffers)
             .map(|found| found.map(<[u8]>::to_vec))
-            .map_err(|error| keyspace.named(error))
+    })
+}
+
+/// Stopped takes precedence even on a foreign handle. Valid handles
+/// check closed once, at the reader's gate.
+fn own_latest(shared: &handle::Shared, keyspace: &Keyspace) -> Result<()> {
+    own(shared.id, keyspace).map_err(|e| {
+        if shared.is_closed() {
+            Error::stopped()
+        } else {
+            e
+        }
     })
 }
 
