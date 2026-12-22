@@ -9,6 +9,11 @@ use crate::test_support::Rng;
 use read::{Point, Scan};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Exercise saved jobs whose last cut was repeated to fill every requested slot.
+thread_local! {
+    pub(in crate::engine) static REPEAT_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type Records = BTreeMap<u32, (u64, Option<Vec<u8>>)>;
 
 fn records(data: &Records) -> Vec<([u8; 4], u64, Value<'_>)> {
@@ -245,7 +250,9 @@ impl Model {
 
     fn claim(&mut self) {
         while self.flying.len() < WORKERS {
-            let Some(p) = self.planner.claim() else { break };
+            let Some(mut p) = self.planner.claim() else {
+                break;
+            };
             let output = if p.kind == Kind::Flush {
                 None
             } else {
@@ -253,7 +260,9 @@ impl Model {
                 if !self.catalog.active(p.job) {
                     let plan = self.planner.plan(p.job).unwrap().clone();
                     let prepared = self.catalog.current.prepare(&self.pool, p, plan).unwrap();
-                    self.catalog.begin(prepared).unwrap();
+                    self.catalog
+                        .install(&mut self.planner, &mut p, prepared)
+                        .unwrap();
                     check(&self.catalog.current, &self.model, 0);
                 }
                 Some(self.catalog.take(p).unwrap().build(&self.pool).unwrap())
@@ -388,7 +397,7 @@ fn reload(
 
 #[test]
 fn partial_jobs_and_retries_preserve_current_pinned_and_saved_maps() {
-    // With three keys and small intervals most of a job's are empty.
+    // Three keys and small pieces often yield fewer intervals than requested.
     for (keys, padding, piece) in [(80, 10, u64::MAX), (3, 100, 200)] {
         let mut model = Model::new(0x1234, keys, padding, piece);
         model.drive(66);
@@ -628,6 +637,7 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
     c.flush(1, 1, None, Batch::waiting(&pool, vec![file]))
         .unwrap();
     let p = piece(2, Kind::Gather, 17);
+    REPEAT_CUT.set(true);
     start(&mut c, &pool, p, &[1], true);
     let mut nonempty = 0;
     for index in (0..17).rev() {
@@ -929,6 +939,7 @@ fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
     }
     planner.set_writers(1, Writers::Still);
     let p = planner.claim().unwrap();
+    REPEAT_CUT.set(true);
     start(&mut catalog, &pool, p, &ids, true);
     let opens = |planner: &Planner, catalog: &Catalog| {
         reload(&pool, limits, planner, catalog, Some(&[255])).is_some()
@@ -1007,4 +1018,56 @@ fn an_oversized_piece_leaves_both_sides_ready_to_retry() {
     let output = catalog.take(next).unwrap().build(&pool).unwrap();
     catalog.finish(&mut planner, next, output).unwrap();
     check(&catalog.current, &data(0..128, 1), 0);
+}
+
+#[test]
+fn a_retry_and_a_checkpoint_use_the_installed_count_of_distinct_intervals() {
+    let pool = ChunkPool::new(0);
+    let limits = Limits::new(4096, 1);
+    for keys in 1..=2 {
+        let mut catalog = Catalog::new(&pool, 1);
+        let mut planner = Planner::new(limits);
+        let rows: Records = (0..keys)
+            .map(|k| (k, (1, Some(vec![7; 30000 / keys as usize]))))
+            .collect();
+        let run = packed(&pool, &rows);
+        for id in planner.add_space(1, &[run.logical_len() as u64; 2]) {
+            catalog
+                .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+                .unwrap();
+        }
+        planner.set_writers(1, Writers::Still);
+        let request = planner.claim().unwrap();
+        assert_eq!(request.of, 4);
+        planner.preparing(request, true);
+        assert!(planner.claim().is_none());
+        let plan = planner.plan(request.job).unwrap().clone();
+        let prepared = catalog.current.prepare(&pool, request, plan).unwrap();
+        let mut first = request;
+        catalog.install(&mut planner, &mut first, prepared).unwrap();
+        assert_eq!(first.of, keys);
+        // The pool returns the original claim if this worker fails.
+        planner.give_back(request);
+        assert_eq!(planner.claim(), Some(first));
+        if keys == 2 {
+            let next = planner.claim().unwrap();
+            assert_eq!(next, Piece { index: 1, ..first });
+            let out = catalog.take(next).unwrap().build(&pool).unwrap();
+            catalog.finish(&mut planner, next, out).unwrap();
+        }
+        assert!(planner.claim().is_none());
+        let saved = reload(&pool, limits, &planner, &catalog, Some(&[255])).unwrap();
+        check(&saved.current, &rows, 0);
+        assert_eq!(saved.jobs[0].done.len(), keys as usize);
+        let out = catalog.take(first).unwrap().build(&pool).unwrap();
+        assert!(
+            catalog
+                .finish(&mut planner, first, out)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        assert!(planner.idle());
+        check(&catalog.current, &rows, 0);
+    }
 }

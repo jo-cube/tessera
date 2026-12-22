@@ -1,7 +1,7 @@
 //! Choose weighted quantiles of restart heads or packed block separators.
 //! Both indexes know the weight before each fence, so a row offers samples
-//! one step apart without a visit to what lies between them. Equal cuts are
-//! legal: no interval splits a version chain.
+//! one step apart without a visit to what lies between them. A version
+//! chain supplies at most one boundary, even if it holds most of the bytes.
 use super::*;
 use crate::run::{ReadWorkspace, input_len};
 
@@ -120,7 +120,7 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
     Ok((found, at))
 }
 
-/// Cuts for `count` pieces of about equal weight, and the weight of all rows.
+/// Cuts for up to `count` pieces, and the weight of all rows.
 ///
 /// With steps of `total / (count * (16 + rows))` every row is placed within
 /// half a step at each cut, so a piece differs from the mean by less than the
@@ -187,8 +187,10 @@ pub(super) fn choose(
         sum = here + *forth;
         *back = here;
     }
-    let mut cuts = Vec::with_capacity(count - 1);
+    // Leave the smallest key in the first interval. A heavy key must
+    // stay together even when it outweighs several requested pieces.
     let pieces = count.min(samples.len());
+    let mut cuts = Vec::with_capacity(pieces - 1);
     let mut at = 0;
     for i in 1..pieces {
         at += 1;
@@ -199,8 +201,9 @@ pub(super) fn choose(
         }
         cuts.push(samples[at].0.clone());
     }
-    if let Some((last, ..)) = samples.last() {
-        cuts.resize(count - 1, last.clone());
+    #[cfg(test)]
+    if super::tests::REPEAT_CUT.with(|repeat| repeat.replace(false)) {
+        cuts.resize(count - 1, samples.last().unwrap().0.clone());
     }
     Ok((cuts, total))
 }

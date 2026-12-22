@@ -51,7 +51,8 @@
 //!   They may be estimates.
 //! - Tables become key runs in age order, whole.
 //! - A piece is the `index`-th of `of` key intervals of about equal size. The
-//!   caller chooses the cuts once per job and replaces the inputs by the output
+//!   first claim proposes a count. The caller installs the actual count
+//!   with the cuts before siblings start, and replaces inputs by the output
 //!   interval by interval, at the inputs' age. A reader of a key meets either
 //!   the inputs or the output.
 //! - A claimed piece comes back exactly once, through [`Planner::finish_slice`],
@@ -791,6 +792,24 @@ impl Planner {
         }
     }
 
+    /// Only the first claim is outstanding. Correct its charge if the
+    /// samples yielded fewer distinct intervals than the size suggested.
+    pub(super) fn installed(&mut self, piece: &mut Piece, of: u32) {
+        let job = self.jobs.get_mut(&piece.job).expect("claimed job");
+        debug_assert_eq!(piece.index, 0);
+        debug_assert_eq!(job.pieces.next, 1);
+        debug_assert!(of > 0 && of <= job.pieces.of);
+        job.pieces.preparing = false;
+        if of != job.pieces.of {
+            let charged = job.share(1);
+            piece.of = of;
+            job.pieces.of = of;
+            job.pieces.unfinished = of;
+            let extra = job.share(1) - charged;
+            self.lane(piece.job).owed -= extra as i64;
+        }
+    }
+
     /// Whether a sleeper could take a piece, without consuming a claim.
     pub(super) fn ready(&self) -> bool {
         let ahead = self.running < self.limits.workers.div_ceil(2)
@@ -1011,17 +1030,22 @@ impl Planner {
             return;
         };
         job.pieces.returned.push(piece.index);
-        let lane = match job.plan.kind {
-            Kind::Gather => &mut self.gathers,
-            Kind::Fold if self.spaces[&job.plan.space].writers_pay_for(piece.job) => {
-                &mut self.folds
-            }
-            Kind::Fold => &mut self.tidy,
-            Kind::Merge | Kind::Flush => &mut self.merges,
-        };
-        lane.owed += job.share(1) as i64;
+        let refund = job.share(1);
+        let lane = self.lane(piece.job);
+        lane.owed += refund as i64;
         if lane.queue.front() != Some(&piece.job) {
             lane.queue.push_front(piece.job);
+        }
+    }
+
+    fn lane(&mut self, id: Id) -> &mut Lane {
+        let plan = &self.jobs[&id].plan;
+        match plan.kind {
+            Kind::Gather => &mut self.gathers,
+            Kind::Fold if self.spaces[&plan.space].writers_pay_for(id) => &mut self.folds,
+            Kind::Fold => &mut self.tidy,
+            Kind::Merge => &mut self.merges,
+            Kind::Flush => unreachable!("tables have no job lane"),
         }
     }
 

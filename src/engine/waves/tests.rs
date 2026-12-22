@@ -1465,6 +1465,9 @@ fn reopen_between_intervals(kind: Kind) {
         let (tx, built) = mpsc::channel();
         let settled = tx.clone();
         *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+            // Reproduce directories with repeated cuts, including every
+            // possible first publication of an empty interval.
+            catalog::REPEAT_CUT.set(piece.index == 0 && piece.of > 2);
             PIECE.set(Some(piece));
             Ok(())
         }));

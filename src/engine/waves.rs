@@ -1165,7 +1165,7 @@ impl Pool {
     fn compact(
         &self,
         core: &Core,
-        piece: Piece,
+        mut piece: Piece,
         scratch: &mut catalog::Scratch,
     ) -> Result<(), CompactionError> {
         let mut s = self.state.lock().unwrap();
@@ -1184,16 +1184,21 @@ impl Pool {
                 .map_err(catalog_error)?;
             drop(picture);
             s = self.state.lock().unwrap();
-            let Some(space) = s.spaces.get_mut(&id) else {
-                s.planner.give_back(piece);
+            let State {
+                planner, spaces, ..
+            } = &mut *s;
+            let Some(space) = spaces.get_mut(&id) else {
+                planner.give_back(piece);
                 self.changed(&mut s);
                 return Ok(());
             };
             // Reserving the rows changes no key or file. Readers can
             // keep their pins until an interval is actually replaced.
-            let old = space.catalog.begin(prepared).map_err(catalog_error)?;
+            let old = space
+                .catalog
+                .install(planner, &mut piece, prepared)
+                .map_err(catalog_error)?;
             self.show(id, &space.catalog);
-            s.planner.preparing(piece, false);
             self.changed(&mut s);
             Some(old)
         } else {

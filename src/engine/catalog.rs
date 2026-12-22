@@ -30,6 +30,8 @@ pub(super) use persist::Runs;
 pub(super) mod read;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::REPEAT_CUT;
 
 type Packed = Run<Vec<u8>>;
 
@@ -294,6 +296,7 @@ impl Row {
 
     /// Positions of the files that reach into a span.
     fn touched(&self, span: Span<'_>) -> Range<usize> {
+        // A resumed job may have repeated cuts.
         if span.is_empty() {
             return 0..0;
         }
@@ -307,18 +310,16 @@ impl Row {
     /// Takes a span out, given the keys next to it.
     fn clear(&mut self, span: Span<'_>, edges: &Edges) {
         let touched = self.touched(span);
+        if touched.is_empty() {
+            return;
+        }
         let mut kept = Vec::with_capacity(2);
-        if let Some(file) = self
-            .files
-            .get(touched.start)
-            .filter(|_| !touched.is_empty())
-            && file.bounds().0 < span.lo
-        {
+        let file = &self.files[touched.start];
+        if file.bounds().0 < span.lo {
             kept.push(file.below(edges.below.as_ref().expect(CROSSED)));
         }
-        if let Some(file) = touched.end.checked_sub(1).and_then(|i| self.files.get(i))
-            && span.hi.is_some_and(|hi| file.bounds().1 >= hi)
-        {
+        let file = &self.files[touched.end - 1];
+        if span.hi.is_some_and(|hi| file.bounds().1 >= hi) {
             kept.push(file.above(edges.above.as_ref().expect(CROSSED)));
         }
         // Change entries in place first. Most intervals change one.
@@ -813,14 +814,8 @@ impl Picture {
             return Err(Error::Stale);
         }
         let (cuts, raw) = cuts::choose(pool, inputs, piece.of as usize)?;
-        let active = Active::new(
-            pool.ledger(),
-            plan,
-            cuts,
-            raw,
-            vec![false; piece.of as usize],
-            inputs,
-        );
+        let done = vec![false; cuts.len() + 1];
+        let active = Active::new(pool.ledger(), plan, cuts, raw, done, inputs);
         Ok(Prepared {
             inputs: inputs.iter().map(|r| r.files.clone()).collect(),
             active,
@@ -1071,7 +1066,20 @@ impl Catalog {
         Ok(self.publish(table, rows))
     }
 
-    pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
+    /// Install the actual interval count before any sibling can be claimed.
+    pub(super) fn install(
+        &mut self,
+        planner: &mut Planner,
+        piece: &mut Piece,
+        prepared: Prepared,
+    ) -> Result<Arc<Picture>, Error> {
+        let of = prepared.active.done.len() as u32;
+        let old = self.begin(prepared)?;
+        planner.installed(piece, of);
+        Ok(old)
+    }
+
+    fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
         let Prepared { inputs, active } = prepared;
         let job = &active.job;
         let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
