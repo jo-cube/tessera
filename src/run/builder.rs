@@ -225,14 +225,16 @@ impl<'d> RunBuilder<'d> {
     /// - Small values: once the values besides the one a hit wants take up
     ///   twice the target.
     /// - Values so large that this would leave fewer than four records to
-    ///   share the cost of a block: at four fifths of the stored target.
+    ///   share the cost of a block: leave a fifth of the target free for
+    ///   variation, but keep room for four average records if they fit.
     fn target_for(&self, seen: Seen) -> usize {
         let filled = self.target.saturating_mul(seen.raw) / seen.stored.max(1);
         let others = 2 * self.target;
         let target = if self.compressor.dictionary.is_none() || seen.values == 0 {
             filled
         } else if others.saturating_mul(seen.records) < 3 * seen.values {
-            filled / 5 * 4
+            let four = seen.raw.saturating_mul(4) / seen.records;
+            (filled / 5 * 4).max(four.min(filled))
         } else if self.block.sealed_gains_from_length() {
             filled
         } else {

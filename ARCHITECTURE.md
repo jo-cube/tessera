@@ -54,9 +54,10 @@ last mebibyte or so, so that one unusual block does not move the next cut.
 With a dictionary a block could reach the stored target with many times
 more raw bytes, all of which a hit decodes. Small values therefore end a
 block once those besides the one wanted take up twice the target. Values
-too large for four records to fit that limit are cut at four fifths of the
-stored target. Series and small values of one length that share an ending
-gain from length and use the stored target alone.
+too large for four records to fit that limit normally use four fifths of
+the stored target. The builder will use the rest to fit four average
+records if it can. Series and small values of one length that share an
+ending gain from length and use the stored target alone.
 The index uses shortened separators and periodic full keys.
 Checksummed frames can split off the keys so a merge can compare candidates
 before decoding the winning value. If the final Zstandard block holds
