@@ -385,8 +385,8 @@ impl Core {
                     .map(|op| KeyPrefix::new(op.keyspace))
             })
             .flatten();
-        let mut seq = start;
-        for op in ops {
+        for (offset, op) in ops.enumerate() {
+            let seq = start + offset as u64;
             let (keyspace, key, value) = batch.operation_record(op);
             let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
             part.active
@@ -394,17 +394,37 @@ impl Core {
                 .expect("preflight admitted every batch operation");
             part.accept(keyspace, key, value);
             part.last_seq = seq;
-            seq += 1;
         }
         self.chunks.ingested_in(p, payload);
         shared_writes::note(Scope::Partition, 1);
-        seq - 1
+        part.last_seq
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memtable_batch_can_use_the_last_sequence() {
+        for partitions in [1, 4] {
+            let engine = Engine::in_memory(Options {
+                partitions: Some(partitions),
+                last_seq: u64::MAX - 8,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine.ks();
+            let mut batch = WriteBatch::new();
+            for i in 0..8 {
+                batch.put(&ks, &[i], &[i]);
+            }
+            assert_eq!(engine.write_seq(&batch), Ok(u64::MAX));
+            for i in 0..8 {
+                assert_eq!(ks.get(&[i]).unwrap(), Some(vec![i]));
+            }
+        }
+    }
 
     #[test]
     fn mixed_engine_batch_names_the_foreign_keyspace() {

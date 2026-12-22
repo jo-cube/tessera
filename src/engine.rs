@@ -658,15 +658,23 @@ impl Core {
         &self.partitions[0]
     }
 
-    fn alloc_seqs(&self, count: u64) -> u64 {
+    /// Reserve the whole range or leave the counter unchanged. Writers
+    /// holding disjoint partitions can race for the last numbers.
+    fn try_alloc_seqs(&self, count: u64) -> Option<u64> {
         debug_assert!(count > 0);
-        if self.writes.last_seq.load(Ordering::Relaxed) > u64::MAX - count {
-            panic!("{SEQUENCES}");
-        }
+        let previous = self
+            .writes
+            .last_seq
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(count)
+            })
+            .ok()?;
         shared_writes::note(Scope::Global, 1);
-        let prev = self.writes.last_seq.fetch_add(count, Ordering::AcqRel);
-        assert!(prev <= u64::MAX - count, "{SEQUENCES}");
-        prev + 1
+        Some(previous + 1)
+    }
+
+    fn alloc_seqs(&self, count: u64) -> u64 {
+        self.try_alloc_seqs(count).expect(SEQUENCES)
     }
 
     fn current_seq(&self) -> u64 {

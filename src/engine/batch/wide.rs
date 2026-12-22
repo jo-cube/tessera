@@ -700,21 +700,13 @@ impl Core {
             }
             self.check_writing()?;
             let count = order.rows.len() as u64;
-            let Ok(previous) =
-                self.writes
-                    .last_seq
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                        old.checked_add(count)
-                    })
-            else {
+            let Some(start) = self.try_alloc_seqs(count) else {
                 drop(guards);
-                if group.is_some() {
+                if !wait {
                     return Ok(None);
                 }
                 panic!("{SEQUENCES}");
             };
-            shared_writes::note(Scope::Global, 1);
-            let start = previous + 1;
             let mut outcome = Ok(());
             let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
                 let guard = CommitGuard(group);
