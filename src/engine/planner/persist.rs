@@ -16,6 +16,24 @@ fn read_stripe(input: &mut Decoder<'_>) -> Option<Stripe> {
     })
 }
 
+/// Stands for a merge or gather, which need no reason.
+const OTHER: u64 = 1;
+
+impl Reason {
+    fn code(self) -> u64 {
+        match self {
+            Self::Tidy => 0,
+            Self::Stripes => 1,
+            Self::Space => 3,
+        }
+    }
+
+    fn from_code(code: u64) -> Option<Self> {
+        let all = [Self::Tidy, Self::Stripes, Self::Space];
+        all.into_iter().find(|reason| reason.code() == code)
+    }
+}
+
 impl Planner {
     pub(in crate::engine) fn limits(&self) -> Limits {
         self.limits
@@ -99,8 +117,9 @@ impl Planner {
         let job = &self.jobs[&id];
         out.word(job.output);
         out.word(job.replaced);
-        let tidy = job.plan.kind == Kind::Fold && !self.spaces[&job.plan.space].writers_pay_for(id);
-        out.word(if tidy { 0 } else { job.rate });
+        let fold = self.spaces[&job.plan.space].fold.as_ref();
+        let reason = fold.filter(|fold| fold.job == id).map(|fold| fold.reason);
+        out.word(reason.map_or(OTHER, Reason::code));
     }
 
     /// Logical rows, excluding outputs whose jobs still own the inputs.
@@ -214,13 +233,14 @@ impl Planner {
         done: &[bool],
         output: u64,
         replaced: u64,
-        rate: u64,
+        reason: u64,
     ) -> Option<u64> {
         let id = plan.id;
         if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || plan.inputs.is_empty() {
             return None;
         }
         let s = self.spaces.get_mut(&plan.space)?;
+        let mut due = None;
         let size = match plan.kind {
             Kind::Flush => return None,
             Kind::Fold => {
@@ -231,12 +251,9 @@ impl Planner {
                 {
                     return None;
                 }
-                let reason = match rate {
-                    0 => Reason::Tidy,
-                    1 => Reason::Stripes,
-                    RECLAIM_RATE => Reason::Space,
-                    _ => return None,
-                };
+                let reason = Reason::from_code(reason)?;
+                let size = stripes.iter().map(|t| t.size).sum();
+                due = Some(s.due(reason, size, &self.limits));
                 s.fold = Some(Fold {
                     job: id,
                     stripes: range,
@@ -248,7 +265,7 @@ impl Planner {
                     &mut self.folds
                 };
                 lane.queue.push_back(id);
-                stripes.iter().map(|t| t.size).sum()
+                size
             }
             Kind::Gather => {
                 let (at, part) =
@@ -289,7 +306,7 @@ impl Planner {
         };
         let of = u32::try_from(done.len()).ok()?;
         let returned: Vec<u32> = (0..of).rev().filter(|i| !done[*i as usize]).collect();
-        if returned.is_empty() || output > size || (plan.kind != Kind::Fold && rate != 1) {
+        if returned.is_empty() || output > size || (due.is_none() && reason != OTHER) {
             return None;
         }
         let pieces = Pieces {
@@ -302,7 +319,7 @@ impl Planner {
         let job = Job {
             plan,
             size,
-            rate: rate.max(1),
+            due: due.unwrap_or(size),
             pieces,
             output,
             replaced,

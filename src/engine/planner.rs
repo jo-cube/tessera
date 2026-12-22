@@ -27,8 +27,8 @@
 //! 1. a merge of eight neighbouring key runs, which is cheap and keeps the
 //!    number of runs a reader meets low;
 //! 2. a piece of a gather, then of a needed fold, that writers *owe*: each
-//!    byte flushed owes slightly more than one byte of each while there is
-//!    any to do;
+//!    byte flushed pays for a share of each, slightly more than ends it in
+//!    time;
 //! 3. a slice of the oldest table;
 //! 4. gathers and needed folds ahead of what is owed, then folds that only
 //!    tidy up, with half of the workers at most while writers press.
@@ -91,11 +91,12 @@ const PIECE_TABLES: u64 = 4;
 /// to the absolute ceiling without adding another compression pass.
 const WAVE_SHARE: u64 = 8;
 
-/// Each flushed byte owes a byte and this fraction of one to other work.
+/// Writers owe this fraction more than would end a gather or fold just in time.
 const SURCHARGE: u64 = 16;
 
-/// Bytes owed to a fold that frees space for each one written. Until it ends,
-/// what is written may be as dead as what it removes.
+/// A third of the stripes may be dead before writers pay to free it, and they
+/// pay three bytes for each one written: until the fold ends, what is written
+/// may be as dead as what it removes.
 const RECLAIM_RATE: u64 = 3;
 
 /// Wait for a wide fold during writes. At rest trade some width for reads.
@@ -304,8 +305,8 @@ struct Job {
     plan: Arc<Plan>,
     /// Logical input bytes, including the fixed charge per record.
     size: u64,
-    /// Bytes of it that writers owe for each they write.
-    rate: u64,
+    /// Bytes flushed while writers pay for all of it.
+    due: u64,
     pieces: Pieces,
     output: u64,
     replaced: u64,
@@ -372,7 +373,9 @@ impl Lane {
     /// end before the wave behind it is full.
     fn charge(&mut self, size: u64, jobs: &HashMap<Id, Job>) {
         if let Some(front) = self.front(jobs) {
-            self.owed += (jobs[&front].rate * (size + size / SURCHARGE)) as i64;
+            let job = &jobs[&front];
+            let size = u128::from(size + size / SURCHARGE);
+            self.owed += (size * u128::from(job.size) / u128::from(job.due)) as i64;
         }
     }
 }
@@ -469,15 +472,6 @@ enum Reason {
     Space,
 }
 
-impl Reason {
-    fn rate(self) -> u64 {
-        match self {
-            Self::Tidy | Self::Stripes => 1,
-            Self::Space => RECLAIM_RATE,
-        }
-    }
-}
-
 /// Everything below the tables in one keyspace. A key's newest version is in
 /// the first place that has it: `open`, `sealed` from the back, then `stripes`
 /// from the back.
@@ -524,6 +518,23 @@ impl Space {
             Writers::Still if !self.sealed.is_empty() => limits.stripes,
             Writers::Light | Writers::Still => FOLD_WIDTH,
         }
+    }
+
+    /// How much may be flushed until a fold of `size` bytes has to end.
+    fn due(&self, reason: Reason, size: u64, limits: &Limits) -> u64 {
+        let due = match reason {
+            Reason::Tidy => size,
+            // Flushes pause once as many stripes again lie above it. The
+            // newer half are fresh from a gather, unlike the oldest, which
+            // earlier folds left behind, and tell the size of those to come.
+            Reason::Stripes => {
+                let half = self.fold_width(limits) / 2;
+                let newest = self.stripes.iter().rev().take(half);
+                2 * newest.map(|stripe| stripe.size).sum::<u64>()
+            }
+            Reason::Space => size / RECLAIM_RATE,
+        };
+        due.min(size).max(1)
     }
 
     /// Take the widest qualifying suffix. Before a size-triggered fold,
@@ -1334,7 +1345,7 @@ impl Planner {
         inputs: Vec<Id>,
         size: u64,
         bottom: bool,
-        rate: u64,
+        due: u64,
     ) {
         let id = self.new_id();
         let job = Job {
@@ -1346,7 +1357,7 @@ impl Planner {
                 bottom,
             }),
             size,
-            rate,
+            due,
             // A long last interval holds the whole reservation. Leave
             // several intervals per worker even in a large pool.
             pieces: Pieces::new(
@@ -1382,7 +1393,7 @@ impl Planner {
             runs.iter_mut().for_each(|run| run.merge = Some(job));
             let inputs = runs.iter().map(|run| run.id).collect();
             let size = runs.iter().map(|run| run.size).sum();
-            self.open_job(id, Kind::Merge, inputs, size, false, 1);
+            self.open_job(id, Kind::Merge, inputs, size, false, size);
             self.merges.queue.push_back(job);
         }
     }
@@ -1405,7 +1416,7 @@ impl Planner {
             part.stage = Stage::Gathering(job);
             let inputs = part.runs.iter().map(|run| run.id).collect();
             let size = part.size;
-            self.open_job(id, Kind::Gather, inputs, size, bottom && at == 0, 1);
+            self.open_job(id, Kind::Gather, inputs, size, bottom && at == 0, size);
             self.gathers.queue.push_back(job);
         }
     }
@@ -1418,16 +1429,16 @@ impl Planner {
             return;
         };
         let choice = space.choose_fold(&self.limits);
-        if let Some(fold) = &mut space.fold {
-            if !self.jobs[&fold.job].pieces.untouched() {
+        if let Some(fold) = &space.fold {
+            let job = self.jobs.get_mut(&fold.job).expect("the job of a fold");
+            if !job.pieces.untouched() {
                 if fold.reason == Reason::Tidy
                     && let Some((_, reason)) = choice
                     && reason != Reason::Tidy
-                    && let Some(job) = self.jobs.get_mut(&fold.job)
                 {
-                    fold.reason = reason;
-                    job.rate = reason.rate();
+                    job.due = space.due(reason, job.size, &self.limits);
                     self.folds.queue.push_back(fold.job);
+                    space.fold.as_mut().unwrap().reason = reason;
                 }
                 return;
             }
@@ -1441,13 +1452,14 @@ impl Planner {
         let size = inputs.iter().map(|stripe| stripe.size).sum();
         let inputs = inputs.iter().map(|stripe| stripe.id).collect();
         let bottom = stripes.start == 0;
+        let due = space.due(reason, size, &self.limits);
         let job = self.last_id + 1;
         space.fold = Some(Fold {
             job,
             stripes,
             reason,
         });
-        self.open_job(id, Kind::Fold, inputs, size, bottom, reason.rate());
+        self.open_job(id, Kind::Fold, inputs, size, bottom, due);
         let lane = if reason == Reason::Tidy {
             &mut self.tidy
         } else {
