@@ -388,6 +388,21 @@ impl<'a> ApplierGuard<'a> {
         }
     }
 
+    /// Relief found no ordinary headroom at all. The same observation
+    /// refuses every consecutive put already waiting at that point.
+    /// Stop before a delete (its reserve may fit) or a gated request.
+    fn refuse_full(&mut self, part: &PartState, error: UpdateError) {
+        self.complete(Outcome::Done(Err(error.clone())));
+        while let Some(ticket) = self.pending.front() {
+            let op = ticket.request.as_op();
+            if op.write_kind().is_delete() || op.gated(part) {
+                break;
+            }
+            let result = self.core.check_writing().and_then(|()| op.check_live());
+            self.complete(Outcome::Done(result.and(Err(error.clone()))));
+        }
+    }
+
     // Keep the ticket until the operation has an answer, even during unwind.
     fn complete(&mut self, outcome: Outcome) {
         if self.first.is_none() {
@@ -787,6 +802,13 @@ impl Core {
                             ceiling = Some(granted);
                             continue;
                         }
+                        Err(error @ UpdateError::MemoryLimit { used, .. })
+                            if used >= self.chunks.ledger().writer_limits().0 =>
+                        {
+                            guard.refuse_full(&part, error);
+                            ceiling = None;
+                            continue;
+                        }
                         Err(error) => Some(Outcome::Done(Err(error))),
                     }
                 } else {
@@ -1183,6 +1205,52 @@ mod tests {
                 3
             );
         }
+    }
+
+    #[test]
+    fn one_full_store_decision_covers_the_waiting_puts_but_not_a_delete() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            ..one_partition()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        ks.put(b"held", b"value").unwrap();
+        let core = &engine.core;
+        let ledger = core.chunks.ledger();
+        let (ceiling, reserve) = ledger.writer_limits();
+        let _pin = ledger.charge(
+            crate::ledger::Account::Runs,
+            ceiling + reserve / 2 - ledger.used(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let (entered, resume) = pause_before_drain(core);
+        std::thread::scope(|scope| {
+            let put = || ks.put_seq(b"new", b"value");
+            let leader = scope.spawn(put);
+            entered.recv().unwrap();
+            let followers: Vec<_> = (0..GROUP_MAX_REQUESTS - 2)
+                .map(|_| scope.spawn(put))
+                .collect();
+            wait_for_queued(core, followers.len());
+            let delete = scope.spawn(|| ks.delete_seq(b"held"));
+            wait_for_queued(core, GROUP_MAX_REQUESTS - 1);
+            resume.send(()).unwrap();
+            for handle in std::iter::once(leader).chain(followers) {
+                assert!(matches!(
+                    handle.join().unwrap(),
+                    Err(UpdateError::MemoryLimit { .. })
+                ));
+            }
+            assert_eq!(delete.join().unwrap(), Ok(2));
+        });
+        assert_eq!(ks.get(b"held").unwrap(), None);
+        assert_eq!(ks.get(b"new").unwrap(), None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
