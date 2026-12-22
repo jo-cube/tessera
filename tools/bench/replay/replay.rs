@@ -196,8 +196,48 @@ fn rss() -> u64 {
         * 1024
 }
 
-/// Process CPU time (user + sys) in seconds from `ps -o time=`.
+// /proc/PID/stat fields 14 and 15 follow the state and ten more fields.
+// The parenthesized command can itself contain spaces and parentheses.
+#[cfg(target_os = "linux")]
+fn proc_seconds(stat: &str, hz: u64) -> Option<f64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user = fields.nth(11)?.parse::<u64>().ok()?;
+    let sys = fields.next()?.parse::<u64>().ok()?;
+    Some((user + sys) as f64 / hz as f64)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn both_cpu_times_keep_fractional_seconds() {
+    let stat = "123 (a ) b) R 1 2 3 4 5 6 7 8 9 10 22 3 100 98";
+    assert_eq!(proc_seconds(stat, 100), Some(0.25));
+    assert_eq!(proc_seconds(stat, 250), Some(0.1));
+}
+
+/// Process CPU time in seconds. Linux ps truncates to whole seconds.
 fn cpu_seconds() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        static HZ: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let hz = HZ.get_or_init(|| {
+            let out = std::process::Command::new("getconf")
+                .arg("CLK_TCK")
+                .output()
+                .ok()?;
+            std::str::from_utf8(&out.stdout)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+        });
+        if let Some(hz) = hz
+            && let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+            && let Some(seconds) = proc_seconds(&stat, *hz)
+        {
+            return seconds;
+        }
+    }
     let out = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &std::process::id().to_string()])
         .output()
