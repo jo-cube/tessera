@@ -10,10 +10,32 @@ struct Pinned {
 }
 
 pub(in crate::engine) struct Snapshot {
+    limits: Limits,
     through: u64,
     watermark: Id,
     progress: (usize, u64),
     spaces: BTreeMap<u32, Pinned>,
+}
+
+fn high_key(input: &mut Decoder<'_>) -> Option<Option<Vec<u8>>> {
+    match input.word()? {
+        0 => Some(None),
+        1 => Some(Some(input.key()?)),
+        _ => None,
+    }
+}
+
+fn header(
+    input: &mut Decoder<'_>,
+    planner: &mut Planner,
+    ceiling: u64,
+) -> Option<(u64, usize, u64)> {
+    let through = input.word()?;
+    if through > ceiling {
+        return None;
+    }
+    planner.start_at(input.word()?)?;
+    Some((through, input.number()?, input.word()?))
 }
 
 impl Pool {
@@ -37,6 +59,7 @@ impl Pool {
             );
         }
         Snapshot {
+            limits: state.planner.limits(),
             through: self.published.load(Ordering::Acquire),
             watermark: state.planner.watermark(),
             progress: state.planner.wave_progress(),
@@ -57,25 +80,15 @@ impl Pool {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         let mut input = Decoder(bytes);
-        let through = input.word()?;
-        if through > core.current_seq() {
-            return None;
-        }
+        let (through, tables, bytes) = header(&mut input, &mut state.planner, core.current_seq())?;
         self.published.store(through, Ordering::Release);
-        state.planner.start_at(input.word()?)?;
-        let tables = input.number()?;
-        let bytes = input.word()?;
         for (id, runs) in stripes {
             match input.word()? {
                 0 if runs.is_empty() => continue,
                 1 => (),
                 _ => return None,
             }
-            let high = match input.word()? {
-                0 => None,
-                1 => Some(input.key()?),
-                _ => return None,
-            };
+            let high = high_key(&mut input)?;
             let catalog = Catalog::restore(
                 &core.chunks,
                 id,
@@ -132,13 +145,18 @@ impl Pool {
 impl Snapshot {
     pub(in crate::engine) fn encode<'a>(
         &self,
+        ceiling: u64,
         spaces: impl Iterator<Item = (u32, &'a mut catalog::Runs, &'a mut BTreeMap<u128, Object>)>,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         let mut out = Encoder::default();
         out.word(self.through);
         out.word(self.watermark);
         out.count(self.progress.0);
         out.word(self.progress.1);
+        // Replay only scheduler metadata. Workers and writers have already
+        // been released and can replace any of the pinned pictures.
+        let mut planner = Planner::new(self.limits);
+        let (_, tables, bytes) = header(&mut Decoder(&out.0), &mut planner, ceiling)?;
         for (id, runs, objects) in spaces {
             let Some(pin) = self.spaces.get(&id) else {
                 out.word(0);
@@ -147,7 +165,15 @@ impl Snapshot {
             out.word(1);
             out.0.extend_from_slice(&pin.schedule.0);
             pin.picture.save_files(&mut out, runs, objects);
+            let mut input = Decoder(&pin.schedule.0);
+            let high = high_key(&mut input)?;
+            pin.picture
+                .check_schedule(&mut planner, &mut input, high.as_deref(), objects)?;
+            if !input.0.is_empty() {
+                return None;
+            }
         }
-        out.0
+        planner.restore_progress(tables, bytes)?;
+        Some(out.0)
     }
 }

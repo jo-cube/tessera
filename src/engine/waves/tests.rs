@@ -1601,3 +1601,41 @@ fn refusing_a_bulk_build_releases_all_its_unpublished_runs() {
     assert!(peak <= limit + limit / 20, "charged {peak} bytes");
     assert_eq!(ks.put_seq(b"k", b"ok"), Ok(1));
 }
+
+#[test]
+fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
+    let dir = crate::test_support::Scratch::new("catalog-before-commit");
+    let e = engine(1);
+    let ks = e.ks();
+    ks.put(b"k", b"saved").unwrap();
+    e.flush().unwrap();
+    e.checkpoint_to(&dir.0).unwrap();
+    ks.put(b"k", b"new").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    // Simulate a publication that failed to raise the saved high key.
+    let pool = &e.core.waves;
+    let high = pool
+        .state
+        .lock()
+        .unwrap()
+        .spaces
+        .get_mut(&ks.id())
+        .unwrap()
+        .published_high
+        .take();
+    assert!(e.checkpoint_to(&dir.0).is_err());
+    let recovered = Engine::open(&dir.0, Options::default()).unwrap();
+    assert_eq!(recovered.ks().get(b"k").unwrap().unwrap(), b"saved");
+    recovered.close().unwrap();
+    pool.state
+        .lock()
+        .unwrap()
+        .spaces
+        .get_mut(&ks.id())
+        .unwrap()
+        .published_high = high;
+    e.checkpoint_to(&dir.0).unwrap();
+    let recovered = Engine::open(&dir.0, Options::default()).unwrap();
+    assert_eq!(recovered.ks().get(b"k").unwrap().unwrap(), b"new");
+}

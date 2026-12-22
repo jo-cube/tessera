@@ -256,6 +256,16 @@ pub(super) struct Row {
 }
 
 impl Row {
+    fn find(rows: &[Self], ids: &[Id]) -> Option<usize> {
+        let first = *ids.first()?;
+        let at = rows.iter().position(|r| r.id == first)?;
+        rows.get(at..at + ids.len())?
+            .iter()
+            .map(|r| r.id)
+            .eq(ids.iter().copied())
+            .then_some(at)
+    }
+
     /// The first file that can contain this or a later probe.
     pub(super) fn at_or_after(&self, key: &[u8]) -> Option<&Held> {
         self.files
@@ -750,18 +760,6 @@ impl Picture {
             .collect()
     }
 
-    fn find(&self, ids: &[Id]) -> Option<usize> {
-        let at = self
-            .rows
-            .iter()
-            .position(|r| r.id == *ids.first().unwrap())?;
-        let rows = self.rows.get(at..at + ids.len())?;
-        rows.iter()
-            .map(|r| r.id)
-            .eq(ids.iter().copied())
-            .then_some(at)
-    }
-
     /// Uses the planner's oldest-first inputs after the first claim.
     pub(super) fn prepare(
         &self,
@@ -778,7 +776,7 @@ impl Picture {
         {
             return Err(Error::Stale);
         }
-        let at = self.find(ids).ok_or(Error::Stale)?;
+        let at = Row::find(&self.rows, ids).ok_or(Error::Stale)?;
         let inputs = &self.rows[at..at + ids.len()];
         let expected = if piece.kind == Kind::Fold {
             Form::Stripe
@@ -1051,7 +1049,7 @@ impl Catalog {
     pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
         let Prepared { inputs, active } = prepared;
         let job = &active.job;
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
+        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
         if job.space != self.current.space || self.current.rows.iter().any(|r| r.id == job.id) {
             return Err(Error::Stale);
         }
@@ -1096,7 +1094,7 @@ impl Catalog {
         {
             return Err(Error::Stale);
         }
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
+        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
         let inputs = self.current.rows[at..at + job.ids.len()]
             .iter()
             .map(|r| r.files.range(r.touched(job.span(index))).cloned().collect())
@@ -1139,7 +1137,7 @@ impl Catalog {
         if active.done.get(index) != Some(&false) {
             return Err(Error::Stale);
         }
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
+        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
         let end = at + job.ids.len();
         let mut rows = self.current.rows.clone();
         if rows.get(end).is_none_or(|r| r.id != job.id)

@@ -27,6 +27,10 @@ pub(in crate::engine) struct Resume {
 }
 
 impl Planner {
+    pub(in crate::engine) fn limits(&self) -> Limits {
+        self.limits
+    }
+
     pub(in crate::engine) fn watermark(&self) -> Id {
         self.last_id
     }

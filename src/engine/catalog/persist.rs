@@ -48,7 +48,79 @@ impl Catalog {
         keys: &mut HashMap<u128, Stream>,
         high: Option<&[u8]>,
     ) -> Option<Self> {
-        let mut logical = planner.restore_space(space, input)?.into_iter();
+        let schedule = Schedule::read(pool.ledger(), space, planner, input)?;
+        let mut rows = Vec::new();
+        let mut runs = runs.into_iter();
+        for at in 0..input.count()? {
+            let id = input.word()?;
+            let form = match input.word()? {
+                0 => Form::Stripe,
+                1 => Form::Waiting,
+                2 => Form::Gathered,
+                _ => return None,
+            };
+            let mut files = vec![];
+            for _ in 0..input.number()? {
+                let file = if form == Form::Waiting {
+                    let stream = keys.get(&input.id()?)?.clone();
+                    let end = input.number()?;
+                    let rest = if end == 0 {
+                        None
+                    } else {
+                        Some(Rest {
+                            first: input.key()?,
+                            last: input.key()?,
+                            end,
+                        })
+                    };
+                    File::part(pool.ledger(), Data::Waiting(stream), rest)
+                } else {
+                    let (group, run) = runs.next()?;
+                    if group != at as u64 + 1 {
+                        return None;
+                    }
+                    File::new(pool.ledger(), Data::Packed(run))
+                };
+                files.push(file);
+            }
+            rows.push(Row {
+                id,
+                form,
+                owner: schedule.owner.get(&id).copied(),
+                files: Pages::from_iter_in(files, Some(pool.ledger())),
+                start: 0,
+            });
+        }
+        if runs.next().is_some() {
+            return None;
+        }
+        schedule.check(&rows, high, keys)?;
+        Some(Self {
+            current: Picture::new(pool.ledger(), space, 0, rows),
+            last_table: 0,
+            jobs: schedule.jobs,
+        })
+    }
+}
+
+/// The same schedule is decoded at checkpoint and open. Only open needs
+/// to build a file directory. The writer already has its immutable rows.
+struct Schedule {
+    watermark: Id,
+    logical: Vec<(Id, Form, u64)>,
+    owner: HashMap<Id, Id>,
+    outputs: HashMap<Id, u64>,
+    jobs: Vec<Active>,
+}
+
+impl Schedule {
+    fn read(
+        ledger: &Arc<Ledger>,
+        space: SpaceId,
+        planner: &mut Planner,
+        input: &mut Decoder<'_>,
+    ) -> Option<Self> {
+        let logical = planner.restore_space(space, input)?;
         let mut jobs = vec![];
         let mut owner = HashMap::new();
         let mut outputs = HashMap::new();
@@ -131,7 +203,7 @@ impl Catalog {
                 stored: 0,
                 #[cfg(feature = "diagnostics")]
                 started: std::time::Instant::now(),
-                _charge: pool.ledger().charge(Account::Directory, bytes),
+                _charge: ledger.charge(Account::Directory, bytes),
             });
             jobs.push(Active {
                 job,
@@ -139,104 +211,99 @@ impl Catalog {
                 done,
             });
         }
-        let mut rows = Vec::new();
-        let mut runs = runs.into_iter();
+        Some(Self {
+            watermark: planner.watermark(),
+            logical,
+            owner,
+            outputs,
+            jobs,
+        })
+    }
+
+    fn check(
+        &self,
+        rows: &[Row],
+        high: Option<&[u8]>,
+        keys: &mut HashMap<u128, Stream>,
+    ) -> Option<()> {
+        let mut logical = self.logical.iter();
         let mut names = HashSet::new();
-        for at in 0..input.count()? {
-            let id = input.word()?;
-            if id == 0 || id > planner.watermark() || !names.insert(id) {
+        for row in rows {
+            let id = row.id;
+            if id == 0
+                || id > self.watermark
+                || !names.insert(id)
+                || row.owner != self.owner.get(&id).copied()
+            {
                 return None;
             }
-            let form = match input.word()? {
-                0 => Form::Stripe,
-                1 => Form::Waiting,
-                2 => Form::Gathered,
-                _ => return None,
-            };
-            let output = outputs.get(&id);
-            let job_input = owner.contains_key(&id) && output.is_none();
+            let output = self.outputs.get(&id);
+            let job_input = row.owner.is_some() && output.is_none();
             let expected = if let Some(&size) = output {
                 size
             } else {
-                let (name, expected_form, size) = logical.next()?;
-                if name != id || expected_form != form {
+                let &(name, form, size) = logical.next()?;
+                if name != id || form != row.form {
                     return None;
                 }
                 size
             };
             let mut actual = 0u64;
-            let mut files: Vec<File> = vec![];
-            // Packed entries are in the manifest run table.
-            for _ in 0..input.number()? {
-                let file = if form == Form::Waiting {
-                    let stream = keys.get(&input.id()?)?.clone();
-                    let end = input.number()?;
-                    let rest = if end == 0 {
-                        None
-                    } else {
-                        let first = input.key()?;
-                        let last = input.key()?;
-                        if !job_input
-                            || end > stream.n
-                            || first > last
-                            || !stream.check_bounds(&first, &last, end)
-                        {
+            let mut previous = None;
+            for file in row.files.iter() {
+                let whole = match &file.data {
+                    Data::Waiting(stream) if row.form == Form::Waiting => {
+                        if !Arc::ptr_eq(keys.get(&stream.file_id())?, stream) {
                             return None;
                         }
-                        Some(Rest { first, last, end })
-                    };
-                    if rest.is_none() {
-                        actual = actual.checked_add(stream.weight)?;
+                        if let Some(Rest { first, last, end }) = &file.rest {
+                            if *end == 0
+                                || *end > stream.n
+                                || first > last
+                                || !stream.check_bounds(first, last, *end)
+                            {
+                                return None;
+                            }
+                            None
+                        } else {
+                            Some(stream.weight)
+                        }
                     }
-                    File::part(pool.ledger(), Data::Waiting(stream), rest)
-                } else {
-                    let (group, run) = runs.next()?;
-                    if group != at as u64 + 1 || run.max_seq() != 0 {
-                        return None;
+                    Data::Packed(run) if row.form != Form::Waiting && run.max_seq() == 0 => {
+                        run.slice().is_none().then(|| run.logical_len() as u64)
                     }
-                    if run.slice().is_none() {
-                        actual = actual.checked_add(run.logical_len() as u64)?;
-                    } else if !job_input {
-                        return None;
-                    }
-                    File::new(pool.ledger(), Data::Packed(run))
+                    _ => return None,
                 };
-                if high.is_none_or(|h| h < file.max_key())
-                    || files.last().is_some_and(|p| p.max_key() >= file.bounds().0)
-                {
+                if let Some(size) = whole {
+                    actual = actual.checked_add(size)?;
+                } else if !job_input {
                     return None;
                 }
-                files.push(file);
+                let (lo, hi) = file.bounds();
+                if high.is_none_or(|h| h < hi) || previous.is_some_and(|p| p >= lo) {
+                    return None;
+                }
+                previous = Some(hi);
             }
-            // Only a job input may have lost files or parts of files.
-            // Its surviving whole files give a lower bound on its size.
+            // Only an input may have lost files. Whole survivors give a lower bound.
             if actual > expected || !job_input && actual != expected {
                 return None;
             }
-            // A partially merged row can retain several disjoint slices
-            // of one key file. No other row may claim that file.
-            if form == Form::Waiting {
-                for file in &files {
+            // Slices of one key file can coexist only within a single row.
+            if row.form == Form::Waiting {
+                for file in row.files.iter() {
                     keys.remove(&file.keys().file_id());
                 }
             }
-            rows.push(Row {
-                id,
-                form,
-                owner: owner.get(&id).copied(),
-                files: Pages::from_iter_in(files, Some(pool.ledger())),
-                start: 0,
-            });
         }
-        if runs.next().is_some() || logical.next().is_some() {
+        if logical.next().is_some() {
             return None;
         }
-        let current = Picture::new(pool.ledger(), space, 0, rows);
-        for active in &jobs {
+        for active in &self.jobs {
             let job = &active.job;
-            let at = current.find(&job.ids)?;
+            let at = Row::find(rows, &job.ids)?;
             let end = at + job.ids.len();
-            let out = current.rows.get(end)?;
+            let out = rows.get(end)?;
             if out.id != job.id
                 || job.bottom && at != 0 && job.kind != Kind::Gather
                 || out.form != Form::output(job.kind)
@@ -246,11 +313,11 @@ impl Catalog {
             // A packed extension installed below an already started
             // bottom gather must be strictly above all its keys.
             if job.bottom && at != 0 {
-                let highest = current.rows[at..=end]
+                let highest = rows[at..=end]
                     .iter()
                     .filter_map(|r| r.files.last().map(File::max_key))
                     .max();
-                if current.rows[..at].iter().any(|r| {
+                if rows[..at].iter().any(|r| {
                     r.form != Form::Stripe
                         || r.files
                             .first()
@@ -262,7 +329,7 @@ impl Catalog {
             // Every visible endpoint must be on the proper side of the
             // frontier. A retained file may cross several unfinished cuts,
             // and finished intervals that are empty: those divide no file.
-            for row in &current.rows[at..=end] {
+            for row in &rows[at..=end] {
                 let output = row.id == job.id;
                 for file in row.files.iter() {
                     let (lo, hi) = file.bounds();
@@ -276,15 +343,30 @@ impl Catalog {
                 }
             }
         }
-        Some(Self {
-            current,
-            last_table: 0,
-            jobs,
-        })
+        Some(())
     }
 }
 
 impl Picture {
+    pub(in crate::engine) fn check_schedule(
+        &self,
+        planner: &mut Planner,
+        input: &mut Decoder<'_>,
+        high: Option<&[u8]>,
+        objects: &BTreeMap<u128, Object>,
+    ) -> Option<()> {
+        let mut keys = objects
+            .iter()
+            .filter_map(|(&id, object)| match object {
+                Object::Keys(keys) => Some((id, keys.clone())),
+                Object::Pages(_) => None,
+            })
+            .collect();
+        let schedule = Schedule::read(&Ledger::new(), self.space, planner, input)?;
+        schedule.check(&self.rows, high, &mut keys)?;
+        keys.is_empty().then_some(())
+    }
+
     pub(in crate::engine) fn save_files(
         &self,
         out: &mut Encoder,

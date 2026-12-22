@@ -494,12 +494,21 @@ fn write_runs(
     previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
-    let catalog = image.waves.encode(
-        image
-            .keyspaces
-            .iter_mut()
-            .map(|space| (space.id, &mut space.runs, &mut space.waiting)),
-    );
+    let catalog = image
+        .waves
+        .encode(
+            image.ceiling,
+            image
+                .keyspaces
+                .iter_mut()
+                .map(|space| (space.id, &mut space.runs, &mut space.waiting)),
+        )
+        .ok_or_else(|| {
+            io_error(dir)(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inconsistent checkpoint catalog",
+            ))
+        })?;
     let dicts_dir = dir.join(DICTS);
     fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let runs_dir = dir.join(RUNS);
