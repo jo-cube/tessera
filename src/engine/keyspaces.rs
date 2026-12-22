@@ -149,10 +149,9 @@ impl PartitionKey {
 /// Which prefix of a key a keyspace indexes in its runs' prefix Bloom filters:
 /// the per-keyspace rule set through [`KeyspaceOptions`].
 ///
-/// When enabled, runs built for that keyspace carry a blocked Bloom filter
-/// over the distinct prefixes the rule finds in their keys (always on
-/// non-bottom runs, and on bottom runs when at least 16 records share each
-/// distinct prefix). A [`Reader::prefix`] whose prefix contains a complete
+/// Builders can omit filters that exceed their budget. On the oldest runs
+/// each depth also needs at least 16 records per distinct prefix on average.
+/// A [`Reader::prefix`] whose prefix contains a complete
 /// filter prefix, or a [`Reader::range`] whose two bounds share one, skips
 /// any run whose filter rules that prefix out without decoding a block. Keys
 /// the rule does not fit add nothing to the filter; such a key never starts
@@ -265,7 +264,8 @@ impl PrefixFilter {
     }
 
     /// Canonical tag persisted in manifests and beside each run's prefix
-    /// filter: 0 for [`None`](Self::None), bijective over all valid rules.
+    /// filter. Zero means [`None`](Self::None). Lengths and counts saturate
+    /// at `u32::MAX`, beyond the length of any key.
     pub(crate) fn tag(self) -> u64 {
         match self {
             Self::None => 0,

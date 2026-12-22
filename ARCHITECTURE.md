@@ -401,6 +401,11 @@ replacement has a different ID.
 
 ### Measuring work
 
+The [progress counters](src/engine/stats.rs) track partition locks, queue
+groups and waits in tests and diagnostics builds. The same builds count
+reader and flush work. Ordinary flushes skip the walk to count shared
+storage. Admission charges and public block cache statistics stay live.
+
 [`diagnostics::stripes`](src/engine/diagnostics.rs) reserves slot zero for
 waiting files. Packed stripes align across keyspaces at the oldest stripe.
 Within a slot the memory breakdown counts a physical backing once, even
@@ -556,6 +561,12 @@ See [publishing an interval](#publishing-an-interval) for publication order.
 A failed build leaves its inputs readable and returns its claim. [Writer admission](src/engine/waves.rs)
 can restart the pool at unfinished intervals. A panic with the scheduler
 locked may leave the planner and a catalog at odds. The pool then stops for good.
-See [errors](docs/guide.md#errors) for failure reporting. On shutdown
-the engine wakes waiters and joins the workers before releasing the
-directory lock. A snapshot owns the sources it needs after close.
+See [errors](docs/guide.md#errors) for failure reporting.
+
+[Close](src/engine/handle.rs) wakes waiting writers, then takes all 16
+open-state locks exclusively. Each admitted write holds one shared lock
+for the call. Checking shutdown under partition locks can cancel publication
+but cannot drain a private bulk build between lock acquisitions. Close
+marks the engine closed before draining each latest reader's own gate.
+Scans release that gate once they own their pins. Close joins the workers
+before releasing the directory lock. Snapshots own their sources too.

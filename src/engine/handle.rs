@@ -383,21 +383,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Applies every operation of `batch`, but only part by part: for
-    /// callers whose operations are independent, such as a replay, this
-    /// lets concurrent callers proceed in parallel where [`Engine::write`]
-    /// would serialize them. Operations on one key apply in batch order, and
-    /// after success every operation is applied, as by [`Engine::write`].
+    /// Applies independent operations in parts. Each part is atomic.
+    /// Operations on one key apply in batch order. Other writes may run
+    /// between parts. A read, [`Snapshot`] or checkpoint can see a later
+    /// operation without an earlier one on another key. Use [`Engine::write`]
+    /// when operations must become visible together.
     ///
-    /// Each part, some operations of the batch that share a partition, is
-    /// atomic and admitted like a write of its own. Other writes may apply
-    /// between parts, and a read, [`Snapshot`] or checkpoint taken during
-    /// the call may hold any parts applied so far: a later operation without
-    /// an earlier one. Do not rely on a batch of any size applying whole; some
-    /// do, including single-partition batches. An empty
-    /// batch changes nothing.
-    ///
-    /// Larger batches are faster than smaller ones here too.
+    /// Success means all operations applied. An empty batch changes nothing.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -460,7 +452,8 @@ impl Engine {
     /// # Errors
     /// [`ErrorKind::Config`] for an in-memory engine, [`ErrorKind::Stopped`]
     /// after [`Engine::close`], or [`ErrorKind::Corruption`] for a damaged
-    /// `CURRENT` or committed manifest. On [`ErrorKind::Io`], see
+    /// `CURRENT` or committed manifest. Filesystem errors and a prior
+    /// scheduling panic give [`ErrorKind::Io`]. See
     /// [`Error::checkpoint_committed`] for the commit outcome.
     ///
     /// # Panics
@@ -474,10 +467,10 @@ impl Engine {
     /// commit. [`Engine::metadata`] returns it, then and after the engine
     /// is opened again.
     ///
-    /// The metadata describes the checkpoint's state only if no write
-    /// happened between choosing it and this call. To record a position in
-    /// an input stream exactly under concurrent writes, write it into a
-    /// keyspace in the same [`WriteBatch`] as the data.
+    /// To match an input offset to the saved state, pause relevant writers
+    /// from before choosing the offset until this call returns. The engine
+    /// captures the state during the call. With concurrent writers, store
+    /// each offset in the same [`WriteBatch`] as the data it describes.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for metadata over the limit; otherwise
@@ -542,7 +535,8 @@ impl Engine {
             .clone()
     }
 
-    /// Memory and storage figures an application acts on.
+    /// Samples memory and storage. Charges can change while sampling.
+    /// Stored and logical bytes cover runs and exclude memtables.
     ///
     /// # Panics
     /// Panics if the state lock is poisoned.
@@ -575,18 +569,19 @@ impl Engine {
         self.shared.dir.as_deref()
     }
 
-    /// Closes the engine: cancels waiting writers, drains operations in progress,
-    /// stops the worker pool and releases the directory lock. Writes, latest-state reads,
-    /// keyspace changes and checkpoints through other handles then fail with
-    /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
-    /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
-    /// [`Engine::metadata`] keep answering with the state at close.
-    /// It writes nothing, so writes since the last checkpoint are lost.
-    /// Closing a closed engine does nothing.
+    /// Cancels waiting writers, drains admitted operations, stops workers
+    /// and releases the directory lock. Closing takes no checkpoint.
+    ///
+    /// New writes, latest reads, keyspace lookups and changes,
+    /// [`Keyspace::stats`] and checkpoints fail with [`ErrorKind::Stopped`].
+    /// Existing scans and snapshots keep working. [`Engine::snapshot`],
+    /// [`Engine::stats`], [`Engine::keyspaces`] and [`Engine::metadata`]
+    /// remain available through other handles.
     ///
     /// # Errors
-    /// [`ErrorKind::Background`] if a worker panicked at any time; the
-    /// engine is closed all the same.
+    /// Only the first close reports worker errors. [`ErrorKind::Background`]
+    /// indicates a worker panic, [`ErrorKind::Corruption`] a failed
+    /// compaction still awaiting a report. The engine closes in either case.
     pub fn close(self) -> Result<()> {
         self.close_with(|_| {})
     }

@@ -54,6 +54,7 @@ For exact resume, follow [step 1 of the stream recipe](#stream-processing-state-
 
 ```rust,ignore
 let mut opts = Options::default();
+opts.memory_limit = Some(256 << 20);
 opts.record_cache_size = 8 << 20;
 opts.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
 let engine = Engine::open(&dir, opts)?;
@@ -90,10 +91,10 @@ re-applying already-checkpointed offsets. Full program:
 1. **Store offsets in a keyspace in the same `WriteBatch`.** Write each
    partition's updated state, window entry and next input offset in one
    `WriteBatch`. Any checkpoint then commits offsets that match the data
-   exactly, even while other writer threads continue. (Use `checkpoint_with`
-   for offsets only when a single writer or an application barrier guarantees
-   no write happens between choosing the metadata and calling
-   `checkpoint_with`.)
+   exactly, even while other writers continue. To use `checkpoint_with`
+   for offsets, finish pending writes and pause the relevant writers from
+   before choosing the offsets until the call returns. A write that races
+   the start of the call can make it into the checkpoint.
 2. **Split polls at offset boundaries.** Keep one keyspace per window. After
    each poll, divide the smallest next offset by the window size. Every window
    below that index is complete, even if the poll crossed several boundaries.
@@ -126,11 +127,17 @@ engine.checkpoint()?;
 
 ### Bulk loading and write-heavy tuning
 
-- **Sorted bulk ingestion:** a `WriteBatch` whose keys strictly ascend (by
-  keyspace prefix, then key) and whose charge is at least `memtable_size / 2`
-  (or any batch charged over `memtable_size`) is built into runs outside
-  partition locks, skipping the memtable and first flush while remaining atomic;
-  before publishing it waits for earlier frozen cohorts, overlapping active
+Use `Engine::write`. For the sorted path, fill a `WriteBatch` with unique
+keys in increasing byte order in one keyspace. Encode unsigned integers
+in big-endian order. After each successful write, call `batch.clear()` to
+reuse its buffers. Write the final partial batch too.
+
+- **When the engine builds runs directly.** Add up the [record charges](#limits).
+  At `memtable_size / 2` or above, strictly ascending batches qualify.
+  Across keyspaces, order depends on private keyspace prefixes, so sorting
+  by name is insufficient. Above `memtable_size` even unsorted batches
+  qualify. Each record still has to fit. Builders work outside partition
+  locks. Publication waits for earlier frozen cohorts, overlapping active
   keys and outstanding extensions of packed stripes. It can hold back new
   rotations during that drain. See [data flow](../ARCHITECTURE.md#data-flow).
 - **After ingestion** you can read or checkpoint as soon as the write
@@ -144,9 +151,9 @@ engine.checkpoint()?;
   trade-offs.
 - **Independent updates from several writers.** Batch updates to amortize
   coordination. When a batch spans partitions, `write_each` can let other
-  writers make progress between parts. Calls confined to one partition
-  and batches qualifying for bulk ingestion take the atomic path. Measure
-  with your own key distribution and batch sizes.
+  writers make progress between parts. Single-partition batches apply
+  together. At half the configured table size, even an unsorted batch
+  takes the atomic `write` path. Use `write` directly if you need atomicity.
 - **Related writes.** Keep rows and indexes, or state and source offsets,
   together with `write`. A checkpoint during `write_each` can capture
   only some operations. Advance a durable offset after all operations
@@ -171,34 +178,29 @@ engine.checkpoint()?;
 Keys and values are arbitrary byte strings; empty keys and values are valid.
 Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
-- **Writes:** `Keyspace::put` and `Keyspace::delete` mutate one key.
-  `Engine::write` applies a `WriteBatch` atomically across any number of
-  keyspaces of the same engine; later operations on a key win, and a failed
-  batch applies nothing. A batch referencing a dropped keyspace fails whole
-  with `ErrorKind::KeyspaceDropped`. `Engine::write_each` applies a batch in
-  parts. Each contains operations that share a partition.
-  Each part is atomic and admitted like a write of its own; operations on one
-  key apply in batch order; other writes may apply between parts; reads,
-  snapshots and checkpoints taken during the call may hold any parts applied
-  so far, a later operation without an earlier one. After success every
-  operation is applied. The call first checks every key, value, record and
-  keyspace and applies nothing if a check fails; after that it stops at the
-  first part that fails, for example because a keyspace was dropped
-  meanwhile, and `Error::unapplied_indices` lists the positions it did not
-  apply.
+- **Writes.** `Keyspace::put` and `Keyspace::delete` change one key.
+  `Engine::write` applies the whole batch atomically across keyspaces.
+  The last operation on a key wins. A failed batch changes nothing.
+- **Independent writes.** `Engine::write_each` checks all keys, values,
+  records and keyspaces before writing. It can apply the batch in atomic
+  parts, preserving order on each key. Other writes can run between parts.
+  Reads, snapshots and checkpoints can see a later operation without an
+  earlier one on another key. Success covers every operation. On the first
+  failure it stops and `Error::unapplied_indices` lists all unapplied positions.
 - **Latest reads.** `Keyspace::get` returns an owned copy. Each `Reader::get`
   or `Reader::multi_get` sees one consistent state. Separate calls may see
   different states. A batch looks up duplicate keys once and returns the
   results in input order. Sorted input saves a sort.
 - **Snapshots.** `Engine::snapshot` captures all keyspaces at one moment and
   keeps no lock. Reads through it keep seeing that state, even after
-  `Engine::close`. Values from point and batch lookups borrow the reader's
-  buffers until its next call.
+  `Engine::close`. A keyspace created after the snapshot reads as empty.
+  Values from point and batch lookups borrow the reader's buffers.
 - **Scans.** `Reader::prefix` matches raw key bytes. `Reader::range` accepts
   the ranges described by `KeyRange`. Both lend each live key once in
-  ascending order. A latest scan pins its sources at the start until the
-  reader's next call or drop. Reuse one reader for successive short scans
-  so it can reuse its buffers and any unchanged pins.
+  ascending order. A latest scan pins its sources when constructed and
+  can finish after close or a keyspace drop. Check `scan.next()?` even on
+  the first step, since that is where setup errors appear. The reader can
+  retain the pins until its next call or drop. Reuse it for short scans.
 
 ### Keyspaces and partitioning
 
@@ -309,7 +311,10 @@ for a future maintenance timer or for a rewrite that lacks room to start.
 If the request still cannot fit, an atomic write returns
 `ErrorKind::MemoryLimit` without changing any key. For `write_each`, check
 the unapplied positions. Reads continue. Release old snapshots, drop
-unneeded keyspaces or allow more memory.
+unneeded keyspaces or allow more memory. Split independent batches if
+one request is too large. For a single record that cannot fit, raise
+the limit or reduce the record. Increasing `memtable_size` alone cannot
+supply missing memory.
 
 Recovery checks room for files, decoded blocks and unflushed tables.
 `Engine::open` can return `ErrorKind::MemoryLimit` even if the stored
@@ -462,11 +467,13 @@ keyspace's `waiting_rows`, `waiting_files` and `stripes`. The
   disk. Closing wakes waiting writers with `Stopped` without waiting for
   background progress; a refused write takes no sequence number and leaves no
   partial batch, except that a `write_each` call keeps the parts it applied
-  before the refusal. Writes already applying finish. After `close`, writes,
-  latest-state reads (including every step of a scan), keyspace changes and
-  checkpoints fail with `Stopped`.
-  `Snapshot` handles keep working, and `Engine::snapshot`, `stats`,
-  `keyspaces` and `metadata` keep answering with the state at close.
+  before the refusal. Writes already applying finish.
+- After `close`, new latest reads, writes, keyspace lookups and changes,
+  `Keyspace::stats` and checkpoints fail with `Stopped`. See
+  [scans and snapshots](#operations-and-consistency) for ongoing reads.
+  `Engine::snapshot`, `stats`, `keyspaces` and `metadata` remain available.
+  Memory charges can still change, for example when a snapshot drops.
+  Only the first close reports worker errors.
 
 ### Durability, checkpoints and recovery
 
@@ -497,9 +504,9 @@ checkpoint.
   generation. Recovery verifies lengths, checksums, frames, dictionaries,
   records, Bloom filter membership, sequence bounds and cross-run consistency
   before starting workers. Invalid data gives `ErrorKind::Corruption`. The
-  message names the damaged file and, if the directory still has an earlier
-  generation with a whole manifest, that generation. Its data files are not
-  checked for this.
+  message can identify a candidate generation with a readable manifest.
+  This checks only the manifest. If `CURRENT` is unreadable, the candidate
+  might never have been committed. Keep a separate backup.
   File access and thread startup failures give `ErrorKind::Io`.
   Table records return as frozen cohorts for background flushing.
   The manifest must include a catalog. A missing catalog or unsupported
@@ -535,17 +542,18 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | --- | --- | --- |
 | `Config` | option out of range, or checkpoint on an in-memory engine | fix options or open with a directory |
 | `InvalidInput` | key, value, record, metadata or keyspace name over limit; invalid keyspace options; keyspace limit exceeded | reject or fix the input |
-| `MemoryLimit` | [admission](#memory-and-admission) could not free enough room | drop snapshots, delete keys or raise `memory_limit` |
-| `KeyspaceDropped` | keyspace was dropped | open the name again for a fresh empty keyspace |
+| `MemoryLimit` | a write or recovery needs more [room](#memory-and-admission) | release pins, shrink the request or raise `memory_limit` |
+| `KeyspaceDropped` | keyspace was dropped | discard stale handles and batches, check `existing_keyspace` before recreating |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
 | `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |
-| `Io` | filesystem call or thread spawn failed | check `checkpoint_committed()`; retry |
+| `Io` | filesystem or thread startup failure, or checkpoint after a scheduling panic | inspect the cause and [commit outcome](#durability-checkpoints-and-recovery) before retrying |
 | `Corruption` | unsupported format or failed integrity check | check the reason, then migrate or restore a backup |
 | `Stopped` | engine was closed | stop using the handle |
 | `Background` | a worker failed or the writer applying a group panicked | report a bug |
 
-A panic during a background build is reported by `Engine::close`
-as `ErrorKind::Background`. The inputs of a failed build stay readable.
+The first `Engine::close` reports a worker panic as `Background` or an
+outstanding compaction failure as `Corruption`. The inputs of a failed
+build stay readable.
 The next writer can resume the pool. A repeated panic can reach that
 writer as `Background`. A damaged input gives `Corruption`. A refused
 atomic write uses no sequence number.
@@ -553,7 +561,8 @@ atomic write uses no sequence number.
 A panic in the middle of a scheduling step stops background work for good.
 Waiting and later writes fail with `Background`, and checkpoints fail with
 `Io`, leaving the previous one in place. Reads continue. A panic while
-holding any other internal state lock poisons that lock (later calls panic).
+holding another state lock can poison it. Later calls needing the lock
+may panic. Discard the affected engine and recover from a checkpoint.
 
 ### Limits
 

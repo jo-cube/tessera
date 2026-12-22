@@ -27,6 +27,13 @@ make writers wait more often. The engine can temporarily exceed the budget.
 See [memory and admission](guide.md#memory-and-admission) for the writer
 ceiling, which deletes can still fit and what to do if a request fails.
 
+For example, a 2 MiB limit accepts the default 64 MiB `memtable_size`.
+The engine rotates earlier. A 2 MiB value passes the record size check
+but still fails admission with `MemoryLimit`. Each [cache](guide.md#caches)
+can use at most 128 KiB here, even if configured much larger. Tiny caches
+can admit no entries if a shard cannot fit a record or the block exceeds
+one eighth of a shard's capacity.
+
 ### `memtable_size`
 
 The combined charge of active partitions triggers rotation. A single record
@@ -45,8 +52,10 @@ One pool flushes frozen tables, merges waiting keys, gathers values, folds
 packed stripes and trains dictionaries. More workers can clear a backlog
 sooner when independent key ranges and memory are available. They also
 compete with foreground work for CPU and scratch space. Recovery validates
-files on one thread with a memory limit. Otherwise it uses the greater of
-this setting and the available CPU count capped at four.
+files on one thread with a memory limit. Otherwise its thread budget is
+`max(background_threads, min(available_cpus, 4))`. The worker count has
+no configured upper bound. If the system refuses to start a thread,
+opening fails with `ErrorKind::Io`.
 
 ### `compression`
 
@@ -94,7 +103,9 @@ are set per keyspace (see [Keyspace options](#keyspace-options)).
 
 - `PartitionKey::WholeKey` (default): hash the whole key. Point writes and
   reads spread evenly; every prefix and range scan reads all partitions.
-- `PartitionKey::Prefix(n)`: hash the first `n` bytes.
+- `PartitionKey::Prefix(n)` hashes the first `n` bytes. Zero sends all
+  keys to one partition. A length exceeding the [key limit](guide.md#limits)
+  falls back to hashing whole keys.
 - `PartitionKey::Segments { delim, count }`: hash the bytes before the
   `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
   `ErrorKind::Config`).
@@ -130,14 +141,16 @@ Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
 (default `PrefixFilter::None`, off). Separate from `Options::partition_key`.
 
 - `PrefixFilter::None` (default) disables prefix filters.
-- `PrefixFilter::Prefix(n)`: index the first `n` bytes of each key.
+- `PrefixFilter::Prefix(n)` indexes the first `n` bytes of each key.
+  Zero yields the same prefix for every key. Lengths above the key limit
+  match nothing.
 - `PrefixFilter::Segments { delim, count }`: index the bytes before the
   `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
   `ErrorKind::InvalidInput`).
 - `PrefixFilter::SegmentsUpTo { delim, count }`: index every leading segment
   prefix from 1 through `count` occurrences of `delim` (up to 64 depths,
-  `count >= 1`; `count == 0` fails with `ErrorKind::InvalidInput`) together in
-  one Bloom filter per run.
+  `count >= 1`, zero fails with `ErrorKind::InvalidInput`). Larger counts
+  are accepted. Only the first 64 depths can contribute to the filter.
 
 Use the [scan examples](guide.md#keyspaces-and-partitioning) to pick a
 depth. A constant leading segment such as `item/` adds one to each depth

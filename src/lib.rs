@@ -14,8 +14,8 @@
 //! ```
 //! use tessera::{Engine, Options, WriteBatch};
 //!
-//! # let dir = std::env::temp_dir().join(format!("tessera-doc-{}", std::process::id()));
-//! # let _ = std::fs::remove_dir_all(&dir);
+//! let dir = std::env::temp_dir().join(format!("tessera-doc-{}", std::process::id()));
+//! # std::fs::create_dir(&dir).unwrap();
 //! let engine = Engine::open(&dir, Options::default())?; // recovers or starts empty
 //! let users = engine.keyspace("users")?;
 //! users.put(b"user/1", b"ada")?;
@@ -26,24 +26,26 @@
 //! batch.delete(&users, b"user/1");
 //! engine.write(&batch)?;
 //!
-//! let snapshot = engine.snapshot(); // consistent across keyspaces
-//! let mut reader = snapshot.reader(); // pooled buffers; one per thread
-//! let mut scan = reader.prefix(&users, b"user/");
-//! while let Some((key, value)) = scan.next()? {
-//!     assert_eq!((key, value), (&b"user/2"[..], &b"grace"[..]));
+//! {
+//!     let snapshot = engine.snapshot();
+//!     let mut reader = snapshot.reader();
+//!     {
+//!         let mut scan = reader.prefix(&users, b"user/");
+//!         assert_eq!(scan.next()?, Some((&b"user/2"[..], &b"grace"[..])));
+//!         assert_eq!(scan.next()?, None);
+//!     }
+//!     let values = reader.multi_get(&users, &[&b"user/1"[..], b"user/2"])?;
+//!     assert_eq!(values[..], [None, Some(&b"grace"[..])]);
 //! }
-//! drop(scan);
-//! let values = reader.multi_get(&users, &[&b"user/1"[..], b"user/2"])?;
-//! assert_eq!(values[..], [None, Some(&b"grace"[..])]);
-//! drop(values);
-//! drop(reader);
-//! drop(snapshot);
 //! drop(users);
 //!
 //! engine.checkpoint_with(b"offset=42")?;
 //! engine.close()?;
 //! let engine = Engine::open(&dir, Options::default())?;
 //! assert_eq!(engine.metadata().as_deref(), Some(&b"offset=42"[..]));
+//! let users = engine.existing_keyspace("users")?.expect("checkpointed users");
+//! assert_eq!(users.get(b"user/2")?.as_deref(), Some(&b"grace"[..]));
+//! # drop(users);
 //! # engine.close()?;
 //! # std::fs::remove_dir_all(&dir).unwrap();
 //! # Ok::<(), tessera::Error>(())
@@ -100,11 +102,12 @@
 //!
 //! # Panics
 //!
-//! A panic while an internal state lock is held poisons that lock, causing
-//! later operations on it to panic. After a background build panics, the
-//! next writer can resume the pending work. After a panic in a scheduling
-//! step, later writes fail with [`ErrorKind::Background`] and reads continue.
-//! [`Engine::close`] reports either panic as [`ErrorKind::Background`].
+//! A panic while holding an internal state lock can poison it. Later calls
+//! that need the poisoned lock may panic. A worker can retry a failed build
+//! when the next writer arrives. A panic in scheduling stops background work.
+//! Reads continue, writes fail with [`ErrorKind::Background`] and checkpoints
+//! fail with [`ErrorKind::Io`]. The first [`Engine::close`] reports worker
+//! panics even if a retry succeeded.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

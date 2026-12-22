@@ -19,7 +19,7 @@ pub struct Options {
     /// (the default) is unlimited. Less room can cause earlier rotations and
     /// longer writer waits. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
-    /// Combined charge across partitions that triggers memtable rotation
+    /// Target charge across partitions for memtable rotation
     /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
     /// keyspace prefix and 80 bytes, so this also bounds the largest record.
     /// Larger tables combine more writes before flushing. With a memory
@@ -29,8 +29,8 @@ pub struct Options {
     /// training. At least one, defaulting to half the CPUs rounded down
     /// with a minimum of one. More workers can drain writes faster when
     /// CPU and workspace permit.
-    /// Checkpoint recovery uses the greater of this value and the CPU count
-    /// capped at 4, or one thread when [`Self::memory_limit`] is set.
+    /// Recovery uses one thread with [`Self::memory_limit`]. Otherwise its
+    /// thread budget is `max(background_threads, min(available_cpus, 4))`.
     pub background_threads: usize,
     /// How new packed blocks and waiting value pages are stored (default [`Compression::Zstd`]).
     pub compression: Compression,
@@ -226,11 +226,9 @@ fn check(setting: &str, value: usize, min: usize, max: usize, reason: &str) -> R
     Err(Error::new(ErrorKind::Config, message))
 }
 
-/// How new packed blocks and waiting value pages are stored. Zstandard trains a shared dictionary per
-/// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
-/// enough data accumulates, with independently decoded blocks sized to
-/// [`Options::block_size`]. Every decode borrows the run's shared prepared
-/// decompression tables without copying them into the reader's context.
+/// How new packed blocks and waiting value pages are stored. Zstandard
+/// can use a trained dictionary shared by runs in one keyspace. Blocks
+/// decode independently with the run's prepared dictionary tables.
 ///
 /// Every block records how it is stored, so an engine reads runs built with
 /// any setting. A change applies to newly encoded blocks: blocks that
@@ -244,9 +242,8 @@ pub enum Compression {
     Zstd,
     /// Raw 16 KiB blocks, read in place.
     Uncompressed,
-    /// Zstandard level 3 with literals stored uncompressed: faster gets,
-    /// larger runs. Weakly compressible data comes out larger than with
-    /// [`Uncompressed`](Self::Uncompressed), the better choice there.
+    /// Zstandard level 3 with uncompressed literals. This can speed up
+    /// point reads at the cost of larger runs.
     ZstdFastDecode,
 }
 impl Compression {

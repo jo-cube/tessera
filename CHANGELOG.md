@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Directory errors include the operating system's explanation. Keyspace
+creation errors distinguish the live name limit from exhausted IDs.
+Ordinary builds skip diagnostic work such as counting shared storage
+during flushes. The materialized view example now stops its reader if
+a writer fails.
+
 A lookup or scan racing a split in a deep memory table could panic on
 processors that expose stores out of order. Every child slot now leads
 to the right level, even during a split.

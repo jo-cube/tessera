@@ -30,13 +30,14 @@ pub enum ErrorKind {
     UnknownKeyspace,
     /// Another engine or process holds the directory's `LOCK`.
     Locked,
-    /// A filesystem operation failed, or a thread could not be started.
+    /// A filesystem or thread startup failure, or a checkpoint refused
+    /// after a scheduling panic.
     Io,
     /// Stored data failed a check, or two copies of one update disagree.
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A background worker or write-queue applier panicked.
+    /// A worker failed or a write-queue applier panicked.
     Background,
 }
 

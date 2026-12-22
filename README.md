@@ -38,44 +38,33 @@ Before upgrading an existing store, check the
 ```rust
 use tessera::{Engine, Options, WriteBatch};
 
-let dir = std::env::temp_dir().join(format!("tessera-readme-{}", std::process::id()));
-# std::fs::create_dir(&dir).unwrap();
-let engine = Engine::open(&dir, Options::default())?; // recovers or starts empty
-let users = engine.keyspace("users")?;
-let emails = engine.keyspace("emails")?;
-users.put(b"user/1", b"ada")?;
-assert_eq!(users.get(b"user/1")?.as_deref(), Some(&b"ada"[..]));
+fn main() -> tessera::Result<()> {
+    let engine = Engine::in_memory(Options::default())?;
+    let users = engine.keyspace("users")?;
+    let emails = engine.keyspace("emails")?;
+    users.put(b"user/1", b"ada")?;
+    assert_eq!(users.get(b"user/1")?.as_deref(), Some(&b"ada"[..]));
 
-let mut batch = WriteBatch::new(); // atomic across keyspaces
-batch.put(&users, b"user/2", b"grace");
-batch.put(&emails, b"grace@example.com", b"user/2");
-engine.write(&batch)?;
+    let mut batch = WriteBatch::new();
+    batch.put(&users, b"user/2", b"grace");
+    batch.put(&emails, b"grace@example.com", b"user/2");
+    engine.write(&batch)?;
 
-let snapshot = engine.snapshot(); // consistent across keyspaces
-let mut reader = snapshot.reader(); // keep one per thread; values borrow it
-let mut scan = reader.prefix(&users, b"user/");
-while let Some((key, value)) = scan.next()? {
-    println!("{} = {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value));
+    let mut reader = engine.reader();
+    let mut scan = reader.prefix(&users, b"user/");
+    while let Some((key, value)) = scan.next()? {
+        println!("{} = {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value));
+    }
+    Ok(())
 }
-drop(scan);
-drop(reader);
-drop(snapshot);
-
-engine.checkpoint_with(b"offset=42")?; // incremental, atomic across keyspaces
-drop((users, emails));
-engine.close()?;
-let engine = Engine::open(&dir, Options::default())?;
-assert_eq!(engine.metadata().as_deref(), Some(&b"offset=42"[..]));
-let users = engine.existing_keyspace("users")?.expect("checkpointed users");
-assert_eq!(users.get(b"user/2")?.as_deref(), Some(&b"grace"[..]));
-# engine.close()?;
-# std::fs::remove_dir_all(&dir).unwrap();
-# Ok::<(), tessera::Error>(())
 ```
 
-Runnable programs live in [`examples/`](examples): `materialized_view`,
-`stream_state`, `basic`, `keyspaces` and `hot_reads` (run [all five in the validation
-container](docs/development.md#container-validation)).
+For persistence, use `Engine::open` with a directory and take checkpoints.
+[Basic](examples/basic.rs) shows how to close and reopen a store.
+[Stream state](examples/stream_state.rs) saves offsets alongside the data.
+See also [materialized views](examples/materialized_view.rs),
+[keyspaces](examples/keyspaces.rs) and [hot reads](examples/hot_reads.rs).
+[Run the examples in the validation container](docs/development.md#container-validation).
 
 ## When to use it, and when not
 

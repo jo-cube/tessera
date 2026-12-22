@@ -35,17 +35,17 @@ pub trait EngineDiagnostics {
     /// reports what the flushes it waited for published.
     ///
     /// # Errors
-    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`];
-    /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
-    /// worker panicked.
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
+    /// [`ErrorKind::Background`](crate::ErrorKind::Background) for a worker
+    /// panic or [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for
+    /// a failed compaction.
     fn flush(&self) -> crate::Result<FlushReport>;
     /// Seals open waves and waits for runnable work, including training.
     /// Leaves future folds on their deadlines and can
     /// return with work parked for lack of memory.
     ///
     /// # Errors
-    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
-    /// a worker panic or the failure that ended the pass.
+    /// As for [`Self::flush`].
     fn wait_for_compaction(&self) -> crate::Result<()>;
     /// What the worker pool has done.
     fn background_status(&self) -> BackgroundStatus;
@@ -506,8 +506,7 @@ pub fn max_waiting_rows(engine: &Engine) -> usize {
 /// respects the memory limit.
 ///
 /// # Errors
-/// [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for a read
-/// failure.
+/// As for [`EngineDiagnostics::wait_for_compaction`].
 ///
 /// # Panics
 /// Panics if the state lock is poisoned or a synchronous builder panics.
