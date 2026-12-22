@@ -7,6 +7,9 @@ impl Encoder {
     pub fn word(&mut self, x: u64) {
         self.0.extend_from_slice(&x.to_le_bytes());
     }
+    pub fn int(&mut self, x: u32) {
+        self.0.extend_from_slice(&x.to_le_bytes());
+    }
     pub fn id(&mut self, x: u128) {
         self.0.extend_from_slice(&x.to_le_bytes());
     }
@@ -24,6 +27,9 @@ pub(crate) struct Decoder<'a>(pub &'a [u8]);
 impl<'a> Decoder<'a> {
     pub fn word(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.0.split_off(..8)?.try_into().ok()?))
+    }
+    pub fn int(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.0.split_off(..4)?.try_into().ok()?))
     }
     pub fn id(&mut self) -> Option<u128> {
         Some(u128::from_le_bytes(

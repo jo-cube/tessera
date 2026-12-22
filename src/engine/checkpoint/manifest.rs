@@ -27,7 +27,6 @@ pub(super) fn decode_current(bytes: &[u8]) -> Result<u64, Damage> {
     Ok(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
 }
 
-/// One keyspace of a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DictionaryEntry {
     pub(super) id: u64,
@@ -35,6 +34,7 @@ pub(super) struct DictionaryEntry {
     pub(super) sum: u32,
 }
 
+/// One keyspace of a checkpoint, with the dictionaries its files use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeyspaceEntry {
     pub(super) active_dictionary: u64,
@@ -44,6 +44,7 @@ pub(super) struct KeyspaceEntry {
     pub(super) name: String,
 }
 
+/// A packed run, or a view of part of it, in a row of a keyspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RunEntry {
     pub(super) dictionary: u64,
@@ -101,43 +102,76 @@ pub(super) struct Manifest {
     pub(super) tables: Vec<TableEntry>,
 }
 
-/// The fixed part of a keyspace table entry.
-pub(super) const KEYSPACE_ENTRY_LEN: usize = 29;
+/// The run entry flag for bounds, which a view of part of a run has.
+const RUN_BOUNDS: u32 = 2;
 
-/// Where the header keeps the lengths the rest of the file needs.
-pub(super) struct Lengths {
-    pub(super) keyspaces: u64,
-    pub(super) table: u64,
-    pub(super) runs: u64,
-    pub(super) tables: u64,
+/// The header's fields, in their order.
+pub(super) struct Header {
+    flags: u32,
+    generation: u64,
+    last_seq: u64,
+    records: u64,
+    next_run_id: u64,
+    previous: u64,
+    next_keyspace: u32,
+    pub(super) keyspaces: u32,
+    /// The bytes of the keyspace table.
+    pub(super) table: u32,
+    pub(super) runs: u32,
+    /// The bytes of the run bounds, the metadata and the catalog.
     pub(super) bounds: u64,
     pub(super) metadata: u64,
-    pub(super) catalog: u64,
+    pub(super) tables: u32,
+    pub(super) catalog: u32,
 }
 
-impl Lengths {
-    /// Reads them from a header of [`MANIFEST_HEADER_LEN`] bytes.
-    pub(super) fn of(header: &[u8]) -> Self {
-        let u32_at =
-            |at: usize| u64::from(u32::from_le_bytes(header[at..at + 4].try_into().unwrap()));
-        let u64_at = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
-        Self {
-            keyspaces: u32_at(60),
-            table: u32_at(64),
-            runs: u32_at(68),
-            tables: u32_at(88),
-            catalog: u32_at(92),
-            bounds: u64_at(72),
-            metadata: u64_at(80),
-        }
+impl Header {
+    pub(super) fn of(file: &[u8]) -> Option<Self> {
+        let mut input = Decoder(file.get(12..MANIFEST_HEADER_LEN)?);
+        Some(Self {
+            flags: input.int()?,
+            generation: input.word()?,
+            last_seq: input.word()?,
+            records: input.word()?,
+            next_run_id: input.word()?,
+            previous: input.word()?,
+            next_keyspace: input.int()?,
+            keyspaces: input.int()?,
+            table: input.int()?,
+            runs: input.int()?,
+            bounds: input.word()?,
+            metadata: input.word()?,
+            tables: input.int()?,
+            catalog: input.int()?,
+        })
     }
 
-    /// The lengths in a manifest file of `found` bytes that starts with
-    /// `head`: at least its header, if it has one. Checks that this is a
-    /// manifest this build reads and that its lengths are within the limits
-    /// and make this file, so that the rest can be read into memory.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Encoder(Vec::with_capacity(MANIFEST_HEADER_LEN));
+        out.0.extend_from_slice(&MANIFEST_MAGIC);
+        out.int(MANIFEST_VERSION);
+        out.int(self.flags);
+        out.word(self.generation);
+        out.word(self.last_seq);
+        out.word(self.records);
+        out.word(self.next_run_id);
+        out.word(self.previous);
+        out.int(self.next_keyspace);
+        out.int(self.keyspaces);
+        out.int(self.table);
+        out.int(self.runs);
+        out.word(self.bounds);
+        out.word(self.metadata);
+        out.int(self.tables);
+        out.int(self.catalog);
+        out.0
+    }
+
+    /// The header of a manifest file of `found` bytes that starts with
+    /// `head`. Checks that this is a manifest this build reads and that its
+    /// lengths are within the limits and make this file, so that the rest can
+    /// be read into memory.
     pub(super) fn check(head: &[u8], found: u64) -> Result<Self, Damage> {
-        let shortest = (MANIFEST_HEADER_LEN + 4) as u64;
         // The version comes first: another one's lengths mean nothing here.
         if let Some(start) = head.first_chunk::<16>() {
             let version = u32::from_le_bytes(start[8..12].try_into().unwrap());
@@ -149,41 +183,42 @@ impl Lengths {
                 return Err(Damage::Unsupported { version, flags });
             }
         }
-        if found < shortest || head.len() < MANIFEST_HEADER_LEN {
-            let expected = shortest;
-            return Err(Damage::Length { expected, found });
-        }
-        let lengths = Self::of(head);
-        let max_table = lengths.catalog
-            + lengths.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
-            + (lengths.runs + lengths.keyspaces) * 16;
-        if lengths.keyspaces > MAX_KEYSPACES as u64
-            || lengths.table > max_table
-            || lengths.table < lengths.keyspaces * (KEYSPACE_ENTRY_LEN as u64 + 1)
-        {
+        let shortest = MANIFEST_HEADER_LEN as u64 + 4;
+        let header = Self::of(head).ok_or(Damage::Length {
+            expected: shortest,
+            found,
+        })?;
+        let max_metadata = if header.flags & MANIFEST_METADATA != 0 {
+            MAX_METADATA_LEN as u64
+        } else {
+            0
+        };
+        let runs = u64::from(header.runs);
+        if header.keyspaces as usize > MAX_KEYSPACES {
             return Err(Damage::KEYSPACES);
         }
-        if lengths.bounds > lengths.runs * 2 * crate::block::MAX_KEY_LEN as u64
-            || lengths.metadata > MAX_METADATA_LEN as u64
+        if header.bounds > runs * 2 * crate::block::MAX_KEY_LEN as u64
+            || header.metadata > max_metadata
+            || header.previous >= header.generation
         {
             return Err(Damage::ORDER);
         }
         let expected = shortest
-            + lengths.table
-            + lengths.runs * MANIFEST_ENTRY_LEN as u64
-            + lengths.tables * TABLE_ENTRY_LEN as u64
-            + lengths.catalog
-            + lengths.bounds
-            + lengths.metadata;
+            + u64::from(header.table)
+            + runs * MANIFEST_ENTRY_LEN as u64
+            + u64::from(header.tables) * TABLE_ENTRY_LEN as u64
+            + u64::from(header.catalog)
+            + header.bounds
+            + header.metadata;
         if found != expected {
             return Err(Damage::Length { expected, found });
         }
-        Ok(lengths)
+        Ok(header)
     }
 }
 
 impl Manifest {
-    /// Every data file the generation needs.
+    /// Every data file the generation needs. A run comes once per view of it.
     pub(super) fn files(&self) -> impl Iterator<Item = (Folder, u128)> + '_ {
         let dictionaries = self.keyspaces.iter().flat_map(|space| &space.dictionaries);
         let runs = self.runs.iter().map(|run| run.id);
@@ -195,445 +230,320 @@ impl Manifest {
     }
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
-        let run_count = u32::try_from(self.runs.len())
-            .map_err(|_| io::Error::other("manifest run count exceeds u32::MAX"))?;
-        let table_count = u32::try_from(self.tables.len())
-            .map_err(|_| io::Error::other("manifest table-file count exceeds u32::MAX"))?;
-        let bounds_len: usize = self
-            .runs
-            .iter()
-            .filter_map(|r| r.bounds.as_ref())
-            .map(|(a, b)| a.len() + b.len())
-            .sum();
-        let table_len: usize = self
-            .keyspaces
-            .iter()
-            .map(|keyspace| {
-                KEYSPACE_ENTRY_LEN + keyspace.name.len() + 16 * keyspace.dictionaries.len()
-            })
-            .sum();
-        let metadata = self.metadata.as_deref().unwrap_or_default();
-        let catalog_bytes = 8 + self.waiting.len() * 36 + self.catalog.len();
-        let mut bytes = Vec::with_capacity(
-            MANIFEST_HEADER_LEN
-                + table_len
-                + self.runs.len() * MANIFEST_ENTRY_LEN
-                + self.tables.len() * TABLE_ENTRY_LEN
-                + bounds_len
-                + catalog_bytes
-                + metadata.len()
-                + 4,
-        );
-        bytes.extend_from_slice(&MANIFEST_MAGIC);
-        bytes.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
-        let flags = if self.metadata.is_some() {
-            MANIFEST_METADATA
-        } else {
-            0
-        };
-        bytes.extend_from_slice(&flags.to_le_bytes());
-        for n in [
-            self.generation,
-            self.last_seq,
-            self.records,
-            self.next_run_id,
-            self.previous,
-        ] {
-            bytes.extend_from_slice(&n.to_le_bytes());
-        }
-        for n in [
-            self.next_keyspace,
-            self.keyspaces.len() as u32,
-            table_len as u32,
-            run_count,
-        ] {
-            bytes.extend_from_slice(&n.to_le_bytes());
-        }
-        bytes.extend_from_slice(&(bounds_len as u64).to_le_bytes());
-        bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&table_count.to_le_bytes());
-        let catalog_len = u32::try_from(catalog_bytes)
-            .map_err(|_| io::Error::other("catalog exceeds u32::MAX bytes"))?;
-        bytes.extend_from_slice(&catalog_len.to_le_bytes());
-        for keyspace in &self.keyspaces {
-            bytes.extend_from_slice(&keyspace.id.to_le_bytes());
-            bytes.extend_from_slice(&1u32.to_le_bytes());
-            bytes.extend_from_slice(&keyspace.active_dictionary.to_le_bytes());
-            bytes.extend_from_slice(&keyspace.prefix_filter.tag().to_le_bytes());
-            bytes.extend_from_slice(&(keyspace.dictionaries.len() as u32).to_le_bytes());
-            bytes.push(keyspace.name.len() as u8);
-            bytes.extend_from_slice(keyspace.name.as_bytes());
-            for dictionary in &keyspace.dictionaries {
-                bytes.extend_from_slice(&dictionary.id.to_le_bytes());
-                bytes.extend_from_slice(&dictionary.len.to_le_bytes());
-                bytes.extend_from_slice(&dictionary.sum.to_le_bytes());
+        // The header needs the lengths of the sections after it.
+        let mut out = Encoder(vec![0; MANIFEST_HEADER_LEN]);
+        for space in &self.keyspaces {
+            out.int(space.id);
+            out.int(1);
+            out.word(space.active_dictionary);
+            out.word(space.prefix_filter.tag());
+            out.int(space.dictionaries.len() as u32);
+            out.0.push(space.name.len() as u8);
+            out.0.extend_from_slice(space.name.as_bytes());
+            for file in &space.dictionaries {
+                out.word(file.id);
+                out.int(file.len);
+                out.int(file.sum);
             }
         }
+        let table = out.0.len() - MANIFEST_HEADER_LEN;
+        let bounds = || self.runs.iter().filter_map(|run| run.bounds.as_ref());
         for run in &self.runs {
-            bytes.extend_from_slice(&run.id.to_le_bytes());
-            bytes.extend_from_slice(&run.keyspace.to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&(u32::from(run.bounds.is_some()) << 1).to_le_bytes());
-            bytes.extend_from_slice(&0u64.to_le_bytes());
-            bytes.extend_from_slice(&run.row.to_le_bytes());
-            bytes.extend_from_slice(&run.len.to_le_bytes());
-            bytes.extend_from_slice(&run.run_len.to_le_bytes());
-            bytes.extend_from_slice(&run.sum.to_le_bytes());
-            let (min, max) = run
-                .bounds
-                .as_ref()
-                .map_or((0, 0), |(a, b)| (a.len(), b.len()));
-            bytes.extend_from_slice(&(min as u32).to_le_bytes());
-            bytes.extend_from_slice(&(max as u32).to_le_bytes());
-            bytes.extend_from_slice(&run.dictionary.to_le_bytes());
+            let lengths = |(min, max): &(Vec<u8>, Vec<u8>)| (min.len() as u32, max.len() as u32);
+            let (min, max) = run.bounds.as_ref().map_or((0, 0), lengths);
+            out.id(run.id);
+            out.int(run.keyspace);
+            out.int(0);
+            out.int(run.bounds.as_ref().map_or(0, |_| RUN_BOUNDS));
+            out.word(0);
+            out.word(run.row);
+            out.word(run.len);
+            out.word(run.run_len);
+            out.int(run.sum);
+            out.int(min);
+            out.int(max);
+            out.word(run.dictionary);
         }
         for table in &self.tables {
-            bytes.extend_from_slice(&table.id.to_le_bytes());
-            bytes.extend_from_slice(&table.cohort.to_le_bytes());
-            for n in [table.from, table.to, table.records, table.len] {
-                bytes.extend_from_slice(&n.to_le_bytes());
-            }
-            bytes.extend_from_slice(&table.sum.to_le_bytes());
+            out.id(table.id);
+            out.id(table.cohort);
+            out.word(table.from);
+            out.word(table.to);
+            out.word(table.records);
+            out.word(table.len);
+            out.int(table.sum);
         }
-        for (min, max) in self.runs.iter().filter_map(|r| r.bounds.as_ref()) {
-            bytes.extend_from_slice(min);
-            bytes.extend_from_slice(max);
+        let bounds_at = out.0.len();
+        for (min, max) in bounds() {
+            out.0.extend_from_slice(min);
+            out.0.extend_from_slice(max);
         }
-        bytes.extend_from_slice(&(self.waiting.len() as u64).to_le_bytes());
-        for entry in &self.waiting {
-            bytes.extend_from_slice(&entry.id.to_le_bytes());
-            bytes.extend_from_slice(&entry.len.to_le_bytes());
-            bytes.extend_from_slice(&entry.records.to_le_bytes());
-            bytes.extend_from_slice(&entry.sum.to_le_bytes());
+        let catalog_at = out.0.len();
+        let metadata = self.metadata.as_deref().unwrap_or_default();
+        (out.0).reserve_exact(12 + 36 * self.waiting.len() + self.catalog.len() + metadata.len());
+        out.count(self.waiting.len());
+        for file in &self.waiting {
+            out.id(file.id);
+            out.word(file.len);
+            out.word(file.records);
+            out.int(file.sum);
         }
-        bytes.extend_from_slice(&self.catalog);
-        bytes.extend_from_slice(metadata);
-        let sum = crc(&[&bytes]);
-        bytes.extend_from_slice(&sum.to_le_bytes());
-        Ok(bytes)
+        out.0.extend_from_slice(&self.catalog);
+        let metadata_at = out.0.len();
+        out.0.extend_from_slice(metadata);
+        let int = |n: usize| u32::try_from(n).map_err(|_| io::Error::other("manifest too long"));
+        let header = Header {
+            flags: (self.metadata.as_ref()).map_or(0, |_| MANIFEST_METADATA),
+            generation: self.generation,
+            last_seq: self.last_seq,
+            records: self.records,
+            next_run_id: self.next_run_id,
+            previous: self.previous,
+            next_keyspace: self.next_keyspace,
+            keyspaces: int(self.keyspaces.len())?,
+            table: int(table)?,
+            runs: int(self.runs.len())?,
+            bounds: (catalog_at - bounds_at) as u64,
+            metadata: metadata.len() as u64,
+            tables: int(self.tables.len())?,
+            catalog: int(metadata_at - catalog_at)?,
+        };
+        out.0[..MANIFEST_HEADER_LEN].copy_from_slice(&header.encode());
+        out.int(crc(&[&out.0]));
+        Ok(out.0)
     }
 
+    /// Decodes a manifest file and checks every rule that needs no other
+    /// file. A commit makes the same checks before it counts.
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, Damage> {
-        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let lengths = Lengths::check(bytes, bytes.len() as u64)?;
-        let body = bytes.len() - 4;
-        if crc(&[&bytes[..body]]).to_le_bytes() != bytes[body..] {
+        let header = Header::check(bytes, bytes.len() as u64)?;
+        let (body, sum) = bytes.split_last_chunk::<4>().unwrap();
+        if crc(&[body]).to_le_bytes() != *sum {
             return Err(Damage::Checksum);
         }
-        let has_metadata = u32_at(12) & MANIFEST_METADATA != 0;
-        let next_run_id = u64_at(40);
-        let next_keyspace = u32_at(56);
-        if next_run_id == 0 || u64_at(48) >= u64_at(16) {
-            return Err(Damage::ORDER);
-        }
-        if !has_metadata && lengths.metadata != 0 {
-            return Err(Damage::ORDER);
-        }
-        let count = lengths.runs as usize;
-        let keyspaces = decode_keyspaces(
-            &bytes[MANIFEST_HEADER_LEN..MANIFEST_HEADER_LEN + lengths.table as usize],
-            lengths.keyspaces as usize,
-            next_keyspace,
-            count.saturating_add(lengths.catalog as usize / 16),
-        )?;
-        let entries_at = MANIFEST_HEADER_LEN + lengths.table as usize;
-        let mut runs: Vec<RunEntry> = Vec::with_capacity(count);
-        let mut ids: HashMap<u128, Vec<usize>> = HashMap::with_capacity(count);
-        let mut previous = (0, 0);
-        let tables_at = entries_at + count * MANIFEST_ENTRY_LEN;
-        let tables = decode_tables(
-            &bytes[tables_at..tables_at + lengths.tables as usize * TABLE_ENTRY_LEN],
-            next_run_id,
-            u64_at(24),
-        )?;
-        let mut bounds_at = tables_at + tables.len() * TABLE_ENTRY_LEN;
-        let bounds_end = bounds_at + lengths.bounds as usize;
-        for index in 0..count {
-            let at = entries_at + index * MANIFEST_ENTRY_LEN;
-            let id = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
-            let keyspace = u32_at(at + 16);
-            let flags = u32_at(at + 24);
-            let row = u64_at(at + 36);
-            if u32_at(at + 20) != 0 || flags & !2 != 0 || u64_at(at + 28) != 0 {
-                return Err(Damage::ORDER);
-            }
-            let len = u64_at(at + 44);
-            let run_len = u64_at(at + 52);
-            let sum = u32_at(at + 60);
-            let dictionary = u64_at(at + 72);
-            let (min_len, max_len) = (u32_at(at + 64) as usize, u32_at(at + 68) as usize);
-            let Ok(position) = keyspaces.binary_search_by_key(&keyspace, |entry| entry.id) else {
-                return Err(Damage::Inconsistent(
-                    "a run belongs to a keyspace that is not listed",
-                ));
-            };
-            if dictionary != 0
-                && !keyspaces[position]
-                    .dictionaries
-                    .iter()
-                    .any(|d| d.id == dictionary)
-            {
-                return Err(Damage::ORDER);
-            }
-            if min_len > crate::block::MAX_KEY_LEN
-                || max_len > crate::block::MAX_KEY_LEN
-                || min_len + max_len > bounds_end - bounds_at
-                || (flags & 2 == 0 && min_len + max_len != 0)
-            {
-                return Err(Damage::ORDER);
-            }
-            let bounds = if flags & 2 != 0 {
-                let min = bytes[bounds_at..bounds_at + min_len].to_vec();
-                bounds_at += min_len;
-                let max = bytes[bounds_at..bounds_at + max_len].to_vec();
-                bounds_at += max_len;
-                if min > max {
-                    return Err(Damage::ORDER);
-                }
-                Some((min, max))
-            } else {
-                None
-            };
-            if run_len > u32::MAX as u64 {
-                return Err(Damage::Length {
-                    expected: u32::MAX as u64,
-                    found: run_len,
-                });
-            }
-            let max_len = run_len
-                + crate::run::MAX_FILTER_BYTES as u64
-                + crate::run::MAX_PREFIX_FILTER_BYTES as u64
-                + RUN_TRAILER_LEN as u64;
-            if len > max_len {
-                return Err(Damage::Length {
-                    expected: max_len,
-                    found: len,
-                });
-            }
-            if id as u64 == 0
-                || id as u64 >= next_run_id
-                || row == 0
-                || row == u64::MAX
-                || (position, row) < previous
-                || len < RUN_TRAILER_LEN as u64
-                || run_len > len - RUN_TRAILER_LEN as u64
-            {
-                return Err(Damage::ORDER);
-            }
-            if let Some(previous_views) = ids.get(&id) {
-                for &index in previous_views {
-                    let previous = &runs[index];
-                    if previous.dictionary != dictionary
-                        || previous.keyspace != keyspace
-                        || previous.len != len
-                        || previous.run_len != run_len
-                        || previous.sum != sum
-                    {
-                        return Err(Damage::ORDER);
-                    }
-                    match (&previous.bounds, &bounds) {
-                        (Some((a, b)), Some((c, d))) if b < c || d < a => {}
-                        _ => return Err(Damage::ORDER),
-                    }
-                }
-            }
-            ids.entry(id).or_default().push(runs.len());
-            previous = (position, row);
-            runs.push(RunEntry {
-                dictionary,
-                id,
-                keyspace,
-                row,
-                len,
-                run_len,
-                sum,
-                bounds,
-            });
-        }
-        if bounds_at != bounds_end {
-            return Err(Damage::ORDER);
-        }
-        let mut waiting = Vec::new();
-        let mut catalog = &bytes[bounds_end..body - lengths.metadata as usize];
-        let mut seen = HashSet::new();
-        let mut input = crate::persist::Decoder(catalog);
-        let count = input.count().ok_or(Damage::ORDER)?;
-        for _ in 0..count {
-            let id = input.id().ok_or(Damage::ORDER)?;
-            let len = input.word().ok_or(Damage::ORDER)?;
-            let records = input.word().ok_or(Damage::ORDER)?;
-            let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::ORDER)?);
-            input.0 = &input.0[4..];
-            if id as u64 == 0
-                || id as u64 >= next_run_id
-                || !seen.insert(id)
-                || ids.contains_key(&id)
-                || len < 8
-                || len > u32::MAX as u64 * 4
-                || records > len / 4
-            {
-                return Err(Damage::ORDER);
-            }
-            waiting.push(WaitingEntry {
-                id,
-                len,
-                records,
-                sum,
-            });
-        }
-        catalog = input.0;
-        if catalog.len() < 8 {
-            return Err(Damage::ORDER);
-        }
-        Ok(Self {
-            generation: u64_at(16),
-            last_seq: u64_at(24),
-            records: u64_at(32),
-            next_run_id,
-            previous: u64_at(48),
-            next_keyspace,
+        let mut rest = &body[MANIFEST_HEADER_LEN..];
+        let mut section = |len: usize| Decoder(rest.split_off(..len).expect("a checked length"));
+        let mut table = section(header.table as usize);
+        let mut runs = section(header.runs as usize * MANIFEST_ENTRY_LEN);
+        let mut tables = section(header.tables as usize * TABLE_ENTRY_LEN);
+        let mut bounds = section(header.bounds as usize);
+        let mut catalog = section(header.catalog as usize);
+        let keyspaces = decode_keyspaces(&mut table, &header)?;
+        let runs = (0..header.runs)
+            .map(|_| decode_run(&mut runs, &mut bounds))
+            .collect::<Option<_>>();
+        let tables = (0..header.tables)
+            .map(|_| decode_table_entry(&mut tables))
+            .collect::<Option<_>>();
+        let waiting = (0..catalog.count().ok_or(Damage::ORDER)?)
+            .map(|_| decode_waiting(&mut catalog))
+            .collect::<Option<_>>();
+        let manifest = Self {
+            generation: header.generation,
+            last_seq: header.last_seq,
+            records: header.records,
+            next_run_id: header.next_run_id,
+            previous: header.previous,
+            next_keyspace: header.next_keyspace,
             keyspaces,
-            catalog: catalog.to_vec(),
-            waiting,
-            metadata: has_metadata.then(|| bytes[body - lengths.metadata as usize..body].to_vec()),
-            runs,
-            tables,
-        })
-    }
-}
-
-/// Decodes and checks the table-file entries: distinct file IDs below
-/// `next_run_id`, nonempty ranges at or below `ceiling`, lengths that can
-/// hold their records, and each cohort's files in one group whose ranges
-/// adjoin.
-fn decode_tables(
-    entries: &[u8],
-    next_run_id: u64,
-    ceiling: u64,
-) -> Result<Vec<TableEntry>, Damage> {
-    let mut tables: Vec<TableEntry> = Vec::with_capacity(entries.len() / TABLE_ENTRY_LEN);
-    let mut ids = HashSet::with_capacity(tables.capacity());
-    let mut cohorts = HashSet::new();
-    for entry in entries.as_chunks::<TABLE_ENTRY_LEN>().0 {
-        let u64_at = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
-        let table = TableEntry {
-            id: u128::from_le_bytes(entry[..16].try_into().unwrap()),
-            cohort: u128::from_le_bytes(entry[16..32].try_into().unwrap()),
-            from: u64_at(32),
-            to: u64_at(40),
-            records: u64_at(48),
-            len: u64_at(56),
-            sum: u32::from_le_bytes(entry[64..].try_into().unwrap()),
+            metadata: (header.flags & MANIFEST_METADATA != 0).then(|| rest.to_vec()),
+            catalog: catalog.0.to_vec(),
+            waiting: waiting.ok_or(Damage::ORDER)?,
+            runs: runs.ok_or(Damage::ORDER)?,
+            tables: tables.ok_or(Damage::ORDER)?,
         };
-        let continues = tables
-            .last()
-            .is_some_and(|previous| previous.cohort == table.cohort);
-        if table.id as u64 == 0
-            || table.id as u64 >= next_run_id
-            || !ids.insert(table.id)
-            || table.cohort == 0
-            || table.from >= table.to
-            || table.to > ceiling
-            || table.records == 0
-            || table.records > table.to - table.from
-            || table.len < min_table_len(table.records)
-            || (continues && tables.last().unwrap().to != table.from)
-            || (!continues && !cohorts.insert(table.cohort))
-        {
+        if !bounds.0.is_empty() || !manifest.files_agree() || !manifest.tables_adjoin() {
             return Err(Damage::ORDER);
         }
-        tables.push(table);
+        manifest.runs_belong()?;
+        Ok(manifest)
     }
-    Ok(tables)
-}
 
-/// Checks the keyspace IDs, names, tags and referenced dictionaries.
-fn decode_keyspaces(
-    table: &[u8],
-    count: usize,
-    next: u32,
-    runs: usize,
-) -> Result<Vec<KeyspaceEntry>, Damage> {
-    if count > table.len() / KEYSPACE_ENTRY_LEN {
-        return Err(Damage::KEYSPACES);
+    /// Every file is listed once and has an ID that the counter has given.
+    /// Views of parts of one run follow each other and agree on its file.
+    fn files_agree(&self) -> bool {
+        let shared = || self.runs.windows(2).filter(|pair| pair[0].id == pair[1].id);
+        let files: HashSet<_> = self.files().collect();
+        files.len() + shared().count() == self.files().count()
+            && shared().all(|pair| pair[0].file() == pair[1].file())
+            && self.files().all(|(folder, id)| {
+                folder == Folder::Dictionaries || (1..self.next_run_id).contains(&(id as u64))
+            })
     }
-    let mut keyspaces: Vec<KeyspaceEntry> = Vec::with_capacity(count);
-    let mut names = HashSet::with_capacity(count);
-    // Recovery finds a dictionary by its ID alone.
-    let mut dictionary_ids = HashSet::new();
-    let mut at = 0;
-    for _ in 0..count {
-        let fixed = table
-            .get(at..at + KEYSPACE_ENTRY_LEN)
-            .ok_or(Damage::KEYSPACES)?;
-        let id = u32::from_le_bytes(fixed[..4].try_into().unwrap());
-        let marker = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
-        let active_dictionary = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
-        let prefix_tag = u64::from_le_bytes(fixed[16..24].try_into().unwrap());
-        let Some(prefix_filter) = crate::PrefixFilter::from_tag(prefix_tag) else {
-            return Err(Damage::KEYSPACES);
-        };
-        let dictionary_count = u32::from_le_bytes(fixed[24..28].try_into().unwrap()) as usize;
-        let len = usize::from(fixed[28]);
-        if dictionary_count > runs.saturating_add(1) {
-            return Err(Damage::ORDER);
-        }
-        at += KEYSPACE_ENTRY_LEN;
-        let name = table.get(at..at + len).ok_or(Damage::KEYSPACES)?;
-        at += len;
-        let name = std::str::from_utf8(name).map_err(|_| Damage::KEYSPACES)?;
-        if dictionary_count > (table.len() - at) / 16 {
-            return Err(Damage::ORDER);
-        }
-        let mut dictionaries = Vec::with_capacity(dictionary_count);
-        for _ in 0..dictionary_count {
-            let entry = table.get(at..at + 16).ok_or(Damage::ORDER)?;
-            at += 16;
-            let id = u64::from_le_bytes(entry[..8].try_into().unwrap());
-            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-            let sum = u32::from_le_bytes(entry[12..].try_into().unwrap());
-            if id == 0
-                || len < 24
-                || len as usize > crate::run::MAX_DICTIONARY + 24
-                || dictionaries
-                    .last()
-                    .is_some_and(|d: &DictionaryEntry| d.id >= id)
-                || !dictionary_ids.insert(id)
-            {
+
+    /// Each run is of a listed keyspace and dictionary, in the order of the
+    /// keyspaces and their rows.
+    fn runs_belong(&self) -> Result<(), Damage> {
+        for run in &self.runs {
+            let found = (self.keyspaces).binary_search_by_key(&run.keyspace, |space| space.id);
+            let space = found.map(|at| &self.keyspaces[at]).map_err(|_| {
+                Damage::Inconsistent("a run belongs to a keyspace that is not listed")
+            })?;
+            if run.dictionary != 0 && !space.lists(run.dictionary) {
                 return Err(Damage::ORDER);
             }
-            dictionaries.push(DictionaryEntry { id, len, sum });
         }
-        if active_dictionary != 0 && !dictionaries.iter().any(|d| d.id == active_dictionary) {
-            return Err(Damage::ORDER);
-        }
-        if !super::super::handle::valid_name(name) || marker != 1 {
-            return Err(Damage::KEYSPACES);
-        }
-        if id >= next {
-            return Err(Damage::Inconsistent(
-                "a keyspace ID is not below the next keyspace ID",
-            ));
-        }
-        match keyspaces.last() {
-            Some(last) if last.id == id => return Err(Damage::DUPLICATE_KEYSPACE),
-            Some(last) if last.id > id => return Err(Damage::KEYSPACES),
-            _ => {}
-        }
-        if !names.insert(name) {
-            return Err(Damage::DUPLICATE_KEYSPACE);
-        }
-        keyspaces.push(KeyspaceEntry {
-            active_dictionary,
-            prefix_filter,
-            dictionaries,
-            id,
-            name: name.to_owned(),
-        });
+        (self.runs.is_sorted_by_key(|run| (run.keyspace, run.row)))
+            .then_some(())
+            .ok_or(Damage::ORDER)
     }
-    if at != table.len() {
+
+    /// The files of a cohort are in one group, and their ranges of sequence
+    /// numbers adjoin and end at the ceiling at most.
+    fn tables_adjoin(&self) -> bool {
+        let cohorts = || self.tables.chunk_by(|a, b| a.cohort == b.cohort);
+        let distinct: HashSet<_> = cohorts().map(|files| files[0].cohort).collect();
+        distinct.len() == cohorts().count()
+            && cohorts().all(|files| files.windows(2).all(|pair| pair[0].to == pair[1].from))
+            && self.tables.iter().all(|table| table.to <= self.last_seq)
+    }
+}
+
+impl KeyspaceEntry {
+    fn lists(&self, dictionary: u64) -> bool {
+        self.dictionaries.iter().any(|file| file.id == dictionary)
+    }
+}
+
+impl RunEntry {
+    /// What the views of one run share.
+    fn file(&self) -> impl PartialEq {
+        let Self {
+            dictionary,
+            id,
+            keyspace,
+            row,
+            len,
+            run_len,
+            sum,
+            bounds: _,
+        } = *self;
+        (dictionary, id, keyspace, row, len, run_len, sum)
+    }
+}
+
+fn decode_keyspaces(
+    input: &mut Decoder<'_>,
+    header: &Header,
+) -> Result<Vec<KeyspaceEntry>, Damage> {
+    let keyspaces: Vec<_> = (0..header.keyspaces)
+        .map(|_| decode_keyspace(input))
+        .collect::<Option<_>>()
+        .ok_or(Damage::KEYSPACES)?;
+    if !input.0.is_empty() || !keyspaces.is_sorted_by(|a, b| a.id < b.id) {
         return Err(Damage::KEYSPACES);
+    }
+    if keyspaces
+        .last()
+        .is_some_and(|last| last.id >= header.next_keyspace)
+    {
+        return Err(Damage::Inconsistent(
+            "a keyspace ID is not below the next keyspace ID",
+        ));
+    }
+    let names: HashSet<_> = keyspaces.iter().map(|space| &space.name).collect();
+    if names.len() != keyspaces.len() {
+        return Err(Damage::Inconsistent("two keyspaces share a name"));
     }
     Ok(keyspaces)
+}
+
+fn decode_keyspace(input: &mut Decoder<'_>) -> Option<KeyspaceEntry> {
+    let id = input.int()?;
+    let marker = input.int()?;
+    let active_dictionary = input.word()?;
+    let prefix_filter = crate::PrefixFilter::from_tag(input.word()?)?;
+    let dictionaries = input.int()?;
+    let len = usize::from(*input.0.split_off_first()?);
+    let name = std::str::from_utf8(input.0.split_off(..len)?).ok()?;
+    let entry = KeyspaceEntry {
+        active_dictionary,
+        prefix_filter,
+        dictionaries: (0..dictionaries)
+            .map(|_| {
+                Some(DictionaryEntry {
+                    id: input.word()?,
+                    len: input.int()?,
+                    sum: input.int()?,
+                })
+            })
+            .collect::<Option<_>>()?,
+        id,
+        name: name.to_owned(),
+    };
+    // Dictionary 0 stands for none.
+    let known = !entry.lists(0) && (active_dictionary == 0 || entry.lists(active_dictionary));
+    (marker == 1 && known && crate::engine::handle::valid_name(name)).then_some(entry)
+}
+
+fn decode_run(input: &mut Decoder<'_>, bounds: &mut Decoder<'_>) -> Option<RunEntry> {
+    let id = input.id()?;
+    let keyspace = input.int()?;
+    let zero = input.int()?;
+    let flags = input.int()?;
+    if zero != 0 || flags & !RUN_BOUNDS != 0 || input.word()? != 0 {
+        return None;
+    }
+    let row = input.word()?;
+    let len = input.word()?;
+    let run_len = input.word()?;
+    let sum = input.int()?;
+    let mut bound = || Some(input.int()? as usize);
+    let (min, max) = (bound()?, bound()?);
+    let dictionary = input.word()?;
+    let bounds = if flags & RUN_BOUNDS != 0 {
+        let min = bounds.0.split_off(..min)?.to_vec();
+        let max = bounds.0.split_off(..max)?.to_vec();
+        Some((min, max))
+    } else if min + max == 0 {
+        None
+    } else {
+        return None;
+    };
+    // The largest file: a run's offsets are 32 bits wide.
+    let filters = crate::run::MAX_FILTER_BYTES + crate::run::MAX_PREFIX_FILTER_BYTES;
+    let rest = len
+        .checked_sub(run_len)?
+        .checked_sub(RUN_TRAILER_LEN as u64)?;
+    if run_len > u64::from(u32::MAX) || rest > filters as u64 {
+        return None;
+    }
+    if bounds.as_ref().is_some_and(|(min, max)| min > max) {
+        return None;
+    }
+    Some(RunEntry {
+        dictionary,
+        id,
+        keyspace,
+        row,
+        len,
+        run_len,
+        sum,
+        bounds,
+    })
+}
+
+fn decode_table_entry(input: &mut Decoder<'_>) -> Option<TableEntry> {
+    let table = TableEntry {
+        id: input.id()?,
+        cohort: input.id()?,
+        from: input.word()?,
+        to: input.word()?,
+        records: input.word()?,
+        len: input.word()?,
+        sum: input.int()?,
+    };
+    // Each record has a sequence number of its own in `(from, to]`.
+    let fits = table.records <= table.to.checked_sub(table.from)?
+        && table.len >= min_table_len(table.records);
+    (table.cohort != 0 && table.records != 0 && fits).then_some(table)
+}
+
+fn decode_waiting(input: &mut Decoder<'_>) -> Option<WaitingEntry> {
+    Some(WaitingEntry {
+        id: input.id()?,
+        len: input.word()?,
+        records: input.word()?,
+        sum: input.int()?,
+    })
 }

@@ -379,7 +379,7 @@ pub(super) fn committed_manifest(
     ((&file).take(MANIFEST_HEADER_LEN as u64))
         .read_to_end(&mut bytes)
         .map_err(read_error(&path))?;
-    Lengths::check(&bytes, found).map_err(|damage| corrupt(&path, damage))?;
+    Header::check(&bytes, found).map_err(|damage| corrupt(&path, damage))?;
     if let Some(limit) = limit
         && found.saturating_mul(3) > limit as u64
     {

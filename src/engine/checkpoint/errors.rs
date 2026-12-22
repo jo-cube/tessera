@@ -24,8 +24,6 @@ impl Damage {
     pub(super) const MAGIC: Self =
         Self::Inconsistent("the file does not start with its magic number");
     pub(super) const KEYSPACES: Self = Self::Inconsistent("malformed keyspace table");
-    pub(super) const DUPLICATE_KEYSPACE: Self =
-        Self::Inconsistent("two keyspaces share a name or an ID");
     pub(super) const ORDER: Self =
         Self::Inconsistent("inconsistent file IDs, row order or catalog contents");
     pub(super) const TABLE: Self = Self::Inconsistent("invalid table file");

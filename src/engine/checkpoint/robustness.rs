@@ -573,8 +573,14 @@ fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
     rejected_files(scratch, &[(path, bytes.to_vec())], message);
 }
 
+/// The fixed part of a keyspace table entry.
+const KEYSPACE_ENTRY_LEN: usize = 29;
+
 /// The message of [`Damage::ORDER`].
 const ORDER: &str = "inconsistent file IDs, row order or catalog contents";
+
+/// The message of [`Damage::KEYSPACES`].
+const KEYSPACES: &str = "malformed keyspace table";
 
 /// Checkpoint files whose checksums match but whose fields disagree, one
 /// chosen field per case, each fail recovery as corruption naming why.
@@ -600,7 +606,7 @@ fn recovery_names_each_resealed_inconsistency() {
     reseal(&mut bytes);
     rejected(&scratch, &bytes, "unsupported manifest version 4");
     let mut bytes = manifest.encode().unwrap();
-    let lengths = manifest::Lengths::of(&bytes);
+    let lengths = Header::of(&bytes).unwrap();
     let end = bytes.len() - 4 - lengths.metadata as usize;
     bytes.drain(end - lengths.catalog as usize..end);
     bytes[92..96].fill(0);
@@ -616,7 +622,7 @@ fn recovery_names_each_resealed_inconsistency() {
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces[1].name = "a".into()),
-        "two keyspaces share a name or an ID",
+        "two keyspaces share a name",
     );
     rejected(
         &scratch,
@@ -624,7 +630,7 @@ fn recovery_names_each_resealed_inconsistency() {
             m.keyspaces[1].id = 0;
             m.runs.retain(|run| run.keyspace == 0 || run.keyspace == 3);
         }),
-        "two keyspaces share a name or an ID",
+        KEYSPACES,
     );
     // An ID at or above the next ID.
     rejected(
@@ -636,26 +642,22 @@ fn recovery_names_each_resealed_inconsistency() {
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces[0].name = "a b".into()),
-        "malformed keyspace table",
+        KEYSPACES,
     );
     for marker in [0u32, 2, 65] {
         let mut bytes = manifest.encode().unwrap();
         bytes[100..104].copy_from_slice(&marker.to_le_bytes());
         reseal(&mut bytes);
-        rejected(&scratch, &bytes, "malformed keyspace table");
+        rejected(&scratch, &bytes, KEYSPACES);
     }
     for field in [20, 24, 28] {
         let mut bytes = manifest.encode().unwrap();
-        let entries = MANIFEST_HEADER_LEN + manifest::Lengths::of(&bytes).table as usize;
+        let entries = MANIFEST_HEADER_LEN + Header::of(&bytes).unwrap().table as usize;
         bytes[entries + field] |= 1;
         reseal(&mut bytes);
         rejected(&scratch, &bytes, ORDER);
     }
-    rejected(
-        &scratch,
-        &damaged(&|m| m.keyspaces.swap(0, 1)),
-        "malformed keyspace table",
-    );
+    rejected(&scratch, &damaged(&|m| m.keyspaces.swap(0, 1)), KEYSPACES);
     // A table length that disagrees with its entries, resealed.
     let mut bytes = manifest.encode().unwrap();
     let table = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
@@ -663,12 +665,12 @@ fn recovery_names_each_resealed_inconsistency() {
     let mut shorter = bytes[..MANIFEST_HEADER_LEN + table as usize - 1].to_vec();
     shorter.extend_from_slice(&bytes[MANIFEST_HEADER_LEN + table as usize..]);
     reseal(&mut shorter);
-    rejected(&scratch, &shorter, "malformed keyspace table");
+    rejected(&scratch, &shorter, KEYSPACES);
     // More keyspaces than the limit.
     let mut bytes = manifest.encode().unwrap();
     bytes[60..64].copy_from_slice(&(MAX_KEYSPACES as u32 + 1).to_le_bytes());
     reseal(&mut bytes);
-    rejected(&scratch, &bytes, "malformed keyspace table");
+    rejected(&scratch, &bytes, KEYSPACES);
     // Runs of one keyspace out of table order.
     rejected(&scratch, &damaged(&|m| m.runs.reverse()), ORDER);
     // A keyspace table longer than its entries, resealed.
@@ -677,13 +679,13 @@ fn recovery_names_each_resealed_inconsistency() {
     bytes[64..68].copy_from_slice(&(table + 1).to_le_bytes());
     bytes.insert(MANIFEST_HEADER_LEN + table as usize, 0);
     reseal(&mut bytes);
-    rejected(&scratch, &bytes, "malformed keyspace table");
+    rejected(&scratch, &bytes, KEYSPACES);
     // The last keyspace counting a dictionary entry past the table, resealed.
     let mut bytes = manifest.encode().unwrap();
     let last = MANIFEST_HEADER_LEN + 2 * (KEYSPACE_ENTRY_LEN + 1);
     bytes[last + 24..last + 28].copy_from_slice(&1u32.to_le_bytes());
     reseal(&mut bytes);
-    rejected(&scratch, &bytes, ORDER);
+    rejected(&scratch, &bytes, KEYSPACES);
     // An invalid keyspace prefix-filter tag (unknown kind, reserved bits, zero
     // segment count), resealed.
     for bad_tag in [
@@ -696,7 +698,7 @@ fn recovery_names_each_resealed_inconsistency() {
         let first = MANIFEST_HEADER_LEN;
         bytes[first + 16..first + 24].copy_from_slice(&bad_tag.to_le_bytes());
         reseal(&mut bytes);
-        rejected(&scratch, &bytes, "malformed keyspace table");
+        rejected(&scratch, &bytes, KEYSPACES);
     }
     // A dictionary entry of ID 0, and an active dictionary not listed.
     rejected(
@@ -708,12 +710,12 @@ fn recovery_names_each_resealed_inconsistency() {
                 sum: 0,
             }]
         }),
-        ORDER,
+        KEYSPACES,
     );
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces[0].active_dictionary = 7),
-        ORDER,
+        KEYSPACES,
     );
     // One dictionary in two keyspaces: the writer's own check of a manifest
     // refuses it, not only recovery.
@@ -742,13 +744,9 @@ fn recovery_names_each_resealed_inconsistency() {
     rejected(
         &scratch,
         &damaged(&|m| m.runs[0].run_len = u64::from(u32::MAX) + 1),
-        "length 4294967296 bytes where 4294967295 are expected",
+        ORDER,
     );
-    rejected(
-        &scratch,
-        &damaged(&|m| m.runs[0].len = u64::MAX),
-        "length 18446744073709551615 bytes",
-    );
+    rejected(&scratch, &damaged(&|m| m.runs[0].len = u64::MAX), ORDER);
     // One run listed twice alike.
     rejected(
         &scratch,
