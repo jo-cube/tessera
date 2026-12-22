@@ -737,9 +737,8 @@ fn bottom_stripes_omit_key_filters() {
 
     let limit = 32 << 20;
     let e = limited_engine(limit);
-    let captured = Arc::new(DictionaryContext::default()).capture();
     for count in [1_000u32, 10_000] {
-        let mut builder = packed(&e.core, &captured, false, crate::PrefixFilter::None);
+        let mut builder = packed(&e.core, None, false, crate::PrefixFilter::None);
         for i in 0..count {
             builder
                 .add_catalog(&i.to_be_bytes(), 1, Value::Tombstone)
@@ -770,12 +769,12 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     let vocab: Vec<String> = (0..256u64)
         .map(|w| {
             let mut r = crate::test_support::Rng(w + 1);
-            format!("{:016x}{:016x}", r.next(), r.next())
+            (0..4).map(|_| format!("{:016x}", r.next())).collect()
         })
         .collect();
     let mut rng = crate::test_support::Rng(7);
     let mut sample_key = Vec::new();
-    for i in 0..16_000u32 {
+    for i in 0..32_000u32 {
         let key = format!(
             "{:08x}/{}/{}/{}",
             rng.next() as u32,
@@ -789,7 +788,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         ks.put(key.as_bytes(), &i.to_be_bytes()).unwrap();
     }
     e.flush().unwrap();
-    e.wait_for_compaction().unwrap();
+    e.core.waves.tidy(&e.core);
     let pool = e.core.waves.as_ref();
     let active = e.core.read_shared().keyspaces[&ks.id()]
         .dictionaries
@@ -833,17 +832,17 @@ fn dictionary_retrains_on_drift_in_waves() {
         ..Options::default()
     };
     let core = Core::new(&options);
-    core.dictionary_window_min
-        .store(512 << 10, Ordering::Relaxed);
     let e = Engine::start(core, &options, None, None).unwrap();
     let ks = e.keyspace("drift").unwrap();
     let make = |gen_id: u64, i: u32| {
         let mut random = crate::test_support::Rng(u64::from(i));
         let mut out = format!("{i}:");
         for field in 0..24u64 {
-            let word = random.next() % 128;
+            let word = random.next() % 32;
             let mut vocabulary = crate::test_support::Rng((gen_id << 40) | (field << 20) | word);
-            out.push_str(&format!("{:016x} ", vocabulary.next()));
+            for _ in 0..4 {
+                out.push_str(&format!("{:016x}", vocabulary.next()));
+            }
         }
         out.into_bytes()
     };
@@ -857,8 +856,7 @@ fn dictionary_retrains_on_drift_in_waves() {
         .active()
         .expect("first schema adopts a dictionary")
         .id;
-    // Overwrite the key range with a disjoint vocabulary until enough
-    // encoded bytes accumulate past the drift window.
+    // Overwrite the key range with a disjoint vocabulary.
     for round in 0..8u32 {
         for i in 0..3500u32 {
             let v = make(1, round * 3500 + i);
@@ -1189,8 +1187,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
 
     // Even a group with one repeating value must leave a short first
     // read bounded, both in the calibration block and in later blocks.
-    let captured = Arc::new(DictionaryContext::default()).capture();
-    let mut builder = packed(&e.core, &captured, true, crate::PrefixFilter::Prefix(1));
+    let mut builder = packed(&e.core, None, true, crate::PrefixFilter::Prefix(1));
     for i in 0..2048u32 {
         builder
             .add_catalog(&i.to_be_bytes(), 1, Value::Bytes(&[0; 128]))

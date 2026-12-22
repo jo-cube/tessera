@@ -228,11 +228,11 @@ impl Core {
                 .read_shared()
                 .keyspace(keyspace)
                 .ok()
-                .map(|space| (space.dictionaries.capture(), space.prefix_filter()));
+                .map(|space| (space.dictionaries.active(), space.prefix_filter()));
             let mut builder =
                 RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.chunks);
             if let Some((dictionary, prefix_filter)) = &context {
-                builder.set_captured(dictionary);
+                builder.set_dictionary(dictionary.as_ref());
                 builder.prefix_filter(*prefix_filter, false);
             }
             let mut target = self.target_run_len;

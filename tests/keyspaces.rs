@@ -542,19 +542,18 @@ fn has_dictionary(engine: &Engine) -> bool {
     dictionary
 }
 
-/// Values of about a kilobyte that share a vocabulary, so that a trained
-/// dictionary compresses them.
+/// Enough stored bytes to train before the first checkpoint, with a
+/// shared vocabulary small enough to pay for the prepared tables.
 fn structured(i: usize, step: usize) -> Vec<u8> {
     let mut random = Rng(((step as u64) << 32) + i as u64);
-    let mut out = format!("{{\"id\":{i},\"step\":{step},");
+    let mut out = format!("doc/{i}/{step}/").into_bytes();
     for field in 0..24 {
-        let word = random.next() % 2048;
-        out.push_str(&format!(
-            "\"field-{field}\":\"vocabulary-{word:04}-shared\","
-        ));
+        let mut word = Rng((field << 32) | (random.next() % 16));
+        for _ in 0..8 {
+            out.extend_from_slice(&word.next().to_le_bytes());
+        }
     }
-    out.push('}');
-    out.into_bytes()
+    out
 }
 
 /// Random puts, deletes, cross-keyspace batches, drops, recreations,

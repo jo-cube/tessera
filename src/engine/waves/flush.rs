@@ -176,7 +176,7 @@ enum Destination {
 struct Target {
     raised: Option<Vec<u8>>,
     destination: Destination,
-    dictionary: CapturedDictionary,
+    dictionary: Option<Arc<SharedDictionary>>,
     prefix: crate::PrefixFilter,
 }
 
@@ -269,7 +269,7 @@ impl Bounds {
                     space.high = Some(last.clone());
                     last
                 });
-            let dictionary = space.context.capture();
+            let dictionary = space.context.active();
             spaces.insert(
                 id,
                 Target {
@@ -378,7 +378,7 @@ impl Plan {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
-        let dictionary = &target.dictionary;
+        let dictionary = target.dictionary.as_ref();
         let keep = matches!(
             target.destination,
             Destination::Waiting {
@@ -412,8 +412,7 @@ impl Plan {
                 slice.push((id, catalog::Data::Packed(builder.finish())));
             }
         } else {
-            let mut encoder =
-                waiting::values::Flush::new(core.encoding, dictionary.active.as_ref());
+            let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
             let mut streams = Vec::new();
             encoder.flush_streams(&core.chunks, target.prefix, rows, &mut streams)?;
             slice.extend(streams.into_iter().map(|s| (id, catalog::Data::Waiting(s))));
@@ -422,7 +421,7 @@ impl Plan {
     }
 }
 
-pub(super) type Batches = Vec<(u32, FlushReport, catalog::Batch)>;
+pub(super) type Batches = Vec<(u32, u64, FlushReport, catalog::Batch)>;
 
 /// Account from the sealed files, once per table and outside the pool lock.
 pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<Flushed>, Batches) {
@@ -445,7 +444,7 @@ pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<F
             let (held, report) = batch.report(id);
             #[cfg(feature = "diagnostics")]
             pool.work(0, 0, raw, report.run_bytes);
-            (held, (id, report, batch))
+            (held, (id, held.size, report, batch))
         })
         .unzip()
 }

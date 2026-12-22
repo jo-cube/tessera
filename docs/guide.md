@@ -233,8 +233,9 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   starts after they return (a checkpoint already past its cut keeps the
   catalog at that cut).
 - **Overhead.** Each keyspace has its own files, indexes and filters.
-  Useful trained dictionaries are shared across each keyspace's runs; see
-  [dictionary lifetime](../ARCHITECTURE.md#runs). Prefer key prefixes over thousands of tiny keyspaces.
+  Each keyspace [trains a dictionary](../ARCHITECTURE.md#dictionary-training)
+  for its runs if that saves more memory than it takes. Prefer key prefixes
+  over thousands of tiny keyspaces.
 
 ### Memory and admission
 

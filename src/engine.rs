@@ -495,12 +495,6 @@ struct Core {
     after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     shared_waiters: std::sync::atomic::AtomicUsize,
-    /// Leaves dictionary training to the test, which trains on its own
-    /// thread when it chooses.
-    /// The fewest bytes encoded between a keyspace's dictionary attempts,
-    /// lowered by tests that need several attempts.
-    #[cfg(test)]
-    dictionary_window_min: std::sync::atomic::AtomicU64,
 }
 
 impl Core {
@@ -639,8 +633,6 @@ impl Core {
             after_multi_batch_partition: Mutex::new(None),
             #[cfg(test)]
             shared_waiters: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            dictionary_window_min: std::sync::atomic::AtomicU64::new(dictionaries::WINDOW_MIN),
         };
         core.show_actives(&core.write_all_partitions());
         core

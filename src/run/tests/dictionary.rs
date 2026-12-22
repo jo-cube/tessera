@@ -136,28 +136,24 @@ fn trained_dictionaries_preserve_uncompressed_literal_encoding() {
 }
 
 #[test]
-fn dictionary_comparisons_and_probes_preserve_literal_mode() {
-    use std::sync::Arc;
+fn dictionary_comparisons_preserve_literal_mode() {
     let mut rng = crate::test_support::Rng(19);
     let block: Vec<_> = (0..RAW_BLOCK_CAP)
         .map(|_| b"abcdefghijklmnopqrstuvwxyz"[rng.next() as usize % 26])
         .collect();
-    let encoding = Encoding {
-        codec: Codec::Zstd,
-        raw_literals: true,
-    };
     let blocks = vec![block];
-    let raw = crate::run::dictionary_size(&blocks, None, encoding);
-    let normal = crate::run::dictionary_size(&blocks, None, Codec::Zstd.into());
-    assert!(raw > normal);
-    let context = Arc::<crate::run::DictionaryContext>::default();
-    let dict = trained(19, Arc::default());
-    let mut encoder = crate::run::codec::Compressor::new(encoding);
-    encoder.dictionary = Some(&dict);
-    encoder.context = Some(context.clone());
-    encoder.begin_segment(blocks[0].len());
-    encoder.compress(&blocks[0], &mut Vec::new());
-    assert_eq!(context.observation().probe as usize, raw);
+    let size = |raw_literals| {
+        let codec = Codec::Zstd;
+        crate::run::dictionary_size(
+            &blocks,
+            None,
+            Encoding {
+                codec,
+                raw_literals,
+            },
+        )
+    };
+    assert!(size(true) > size(false));
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> usize {

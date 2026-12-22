@@ -3,7 +3,7 @@
 //! building a file, training a dictionary or releasing a replaced picture.
 use super::*;
 use crate::ledger::Account;
-use crate::run::{CapturedDictionary, DictionaryContext, RunBuilder, waiting};
+use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
 use catalog::{Catalog, Picture};
 use cohorts::Cohort;
 use planner::{Flushed, Id, Kind, Limits, Piece, Planner, Writers};
@@ -362,6 +362,15 @@ impl State {
                 space.silence = Some(watch);
                 continue;
             }
+            // The last gathers and folds should find the final dictionary.
+            // They need not wait for a training that has missed too much.
+            if space.context.arrived() != 0
+                && dictionaries::due(&space.context, &space.catalog.pin(), true).is_some()
+            {
+                space.context.supersede();
+                self.planner.set_hold_gather(id, true);
+                self.train_check.insert(id);
+            }
             self.planner.set_writers(id, Writers::Still);
             self.schedule_tidy(id);
         }
@@ -605,7 +614,11 @@ impl Pool {
                 space.high = Some(last.to_vec());
                 space.published_high = space.high.clone();
             }
-            let (table, stripe) = s.planner.ingest(id, batch.report(id).0.size, above);
+            let size = batch.report(id).0.size;
+            if core.encoding.codec == Codec::Zstd {
+                space.context.arrive(size);
+            }
+            let (table, stripe) = s.planner.ingest(id, size, above);
             let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
             retired.push(
                 catalog
@@ -1048,29 +1061,32 @@ impl Pool {
     }
 
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
-        let target = {
+        // Claim against one publication. A later flush must count towards
+        // the next training even if this worker has yet to start sampling.
+        let job = {
             let s = self.state.lock().unwrap();
-            s.spaces.get(&id).map(|space| {
-                (
+            s.spaces.get(&id).and_then(|space| {
+                core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
                     space.live.clone(),
+                    space.silence.is_none(),
                 )
             })
         };
-        let changed = if let Some((picture, context, live)) = target {
-            if let Some(job) = core.claim_training(&picture, &context, &live) {
-                drop(picture);
-                core.train(job)?
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let claimed = job.is_some();
+        let changed = job.map_or(Ok(false), |job| core.train(job))?;
         let mut s = self.state.lock().unwrap();
         s.training = false;
-        s.planner.set_hold_gather(id, false);
+        // Much can arrive during a training. Gathers then wait for the next.
+        let again = s.spaces.get(&id).is_some_and(|space| {
+            let still = space.silence.is_none();
+            claimed && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
+        });
+        if again {
+            s.train_check.insert(id);
+        }
+        s.planner.set_hold_gather(id, again);
         if changed {
             s.refresh_stale(id);
         }
@@ -1207,14 +1223,14 @@ impl Pool {
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
-        let captured = space.context.capture();
+        let dictionary = space.context.active();
         let prefix = space.prefix_rule();
-        let captured_id = captured.active.as_ref().map(|d| d.id);
+        let captured = dictionary.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
             .build_with(&core.chunks, scratch, prefix, || {
-                packed(core, &captured, bottom, prefix)
+                packed(core, dictionary.as_ref(), bottom, prefix)
             })
             .map_err(data_error)?;
         #[cfg(any(test, feature = "diagnostics"))]
@@ -1238,7 +1254,7 @@ impl Pool {
             self.show(id, &space.catalog);
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             let dict_raced =
-                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured_id;
+                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured;
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 #[cfg(feature = "diagnostics")]
@@ -1363,7 +1379,7 @@ impl Pool {
                 records: table.cohort.tables().map(|t| t.len()).sum(),
                 ..Default::default()
             };
-            for (id, part, batch) in table.batches {
+            for (id, size, part, batch) in table.batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
                     discarded.push(batch);
                     continue;
@@ -1374,6 +1390,9 @@ impl Pool {
                     .ok()
                     .map(|i| published.extended[i].1);
                 report.add(part);
+                if core.encoding.codec == Codec::Zstd {
+                    space.context.arrive(size);
+                }
                 retired.push(
                     space
                         .catalog
@@ -1383,14 +1402,7 @@ impl Pool {
                 self.show(id, &space.catalog);
                 if core.encoding.codec == Codec::Zstd {
                     if stripe.is_none()
-                        && space
-                            .context
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .last_attempt
-                            .is_none()
-                        && space.catalog.pin().waiting_training_stats().0 >= crate::run::MIN_STORED
+                        && dictionaries::due(&space.context, &space.catalog.pin(), false).is_some()
                     {
                         hold.push(id);
                     }
@@ -1443,13 +1455,13 @@ impl Pool {
 
 fn packed<'a>(
     core: &Core,
-    captured: &'a CapturedDictionary,
+    dictionary: Option<&'a Arc<SharedDictionary>>,
     bottom: bool,
     prefix: crate::PrefixFilter,
 ) -> RunBuilder<'a> {
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
-    builder.set_captured(captured);
+    builder.set_dictionary(dictionary);
     builder.prefix_filter(prefix, bottom);
     if prefix != crate::PrefixFilter::None {
         builder.bound_prefix_blocks();

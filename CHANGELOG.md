@@ -16,6 +16,11 @@ had several missing folders, although its first checkpoint had succeeded.
 When `Engine::open` refuses a damaged checkpoint, the error now names the
 earlier generation in the directory, if its manifest is whole.
 
+Dictionary training now samples both packed files and waiting rows.
+It checks again when writes pause after substantial growth, so the final
+dictionary can reflect the whole load. Reopening a checkpoint prepares
+the fast compression tables for waiting pages.
+
 ## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys

@@ -91,17 +91,20 @@ above them as an already completed gather.
 
 ### Dictionary training
 
-One worker at a time can train a dictionary in the background. It samples
-packed blocks when enough are available. Before that, it can try once with
-sampled waiting rows encoded into the packed block layout. For a target
-below the maximum dictionary size, that first sample is limited to the
-stored waiting bytes or the minimum training window, whichever is larger.
-Training reserves a tenth of the sample for comparison. With no active
-dictionary and a training set of full chunks spanning at least 128 KiB,
-workers first try compressing adjacent chunks together. If no 128 KiB
-window or final partial window shrinks, they skip training and keep the
-usual retry and drift checks. Later attempts use the packed data and track
-changes in compression and dictionary benefit.
+One worker at a time [trains a dictionary](src/engine/dictionaries.rs)
+in the background. It samples packed blocks and waiting rows in proportion
+to their raw size and holds back every tenth block. Zstandard trains on the
+remaining chunks. The held-out blocks compare that dictionary with the
+current one and with no dictionary. Each pays its share of the bytes held
+by the dictionary and its prepared tables. A change must save 2 percent
+because it rewrites packed files.
+
+The first training needs 1 MiB of stored data. Another is due when the
+published writes since the last sample reach the size of the sampled
+keyspace or sixteen times the sample size, whichever is larger. When
+writers pause, growth of a quarter is enough. Gathers wait for a training
+that is due. If a pause finds one too far behind, the worker discards its
+result and samples again. A call already in Zstandard runs to completion.
 
 ### Waiting files and value pages
 

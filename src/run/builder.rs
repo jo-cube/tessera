@@ -363,10 +363,6 @@ impl<'d> RunBuilder<'d> {
             None
         };
     }
-    pub(crate) fn set_captured(&mut self, captured: &'d super::CapturedDictionary) {
-        self.set_dictionary(captured.active.as_ref());
-        self.compressor.context = Some(captured.context.clone());
-    }
     pub(crate) fn dictionary_id(&self) -> Option<u64> {
         self.compressor.dictionary.map(|d| d.id)
     }
@@ -768,14 +764,12 @@ impl<'d> RunBuilder<'d> {
             self.emit_zstd_frame(number, projected, layout, adapt)
         }
     }
-    /// Observes and writes an already-encoded Zstd payload in `self.frames`.
+    /// Writes an already-encoded Zstd payload in `self.frames`.
     fn emit_zstd_frame(&mut self, number: usize, projected: usize, layout: Layout, adapt: bool) {
         let len = self.block.sealed().len();
         let offset = self.storage.frames_len;
         let header = frame::header(Codec::Zstd, layout, len, &self.frames);
         let frame_len = frame::HEADER_LEN + self.frames.len();
-        self.compressor
-            .observe(self.block.sealed(), self.frames.len());
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         if adapt && self.raw_target.is_none() {
@@ -953,41 +947,6 @@ mod tests {
         assert_eq!(
             builder.add(&next, 0, Value::Bytes(&value)),
             Err(BuildError::RunFull)
-        );
-    }
-
-    #[test]
-    fn calibration_and_oversized_singletons_observe_each_block_once() {
-        let context = Arc::new(crate::run::DictionaryContext::default());
-        let captured = context.capture();
-        let mut builder = RunBuilder::new(Codec::Zstd);
-        builder.set_captured(&captured);
-        let mut state = 0x1234_5678_9abc_def0u64;
-        for i in 0..400u32 {
-            let mut value = vec![0u8; 300];
-            for b in &mut value {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = (state % 64) as u8;
-            }
-            builder
-                .add(&i.to_be_bytes(), 0, Value::Bytes(&value))
-                .unwrap();
-        }
-        let run = builder.finish();
-        assert_eq!(context.observation().raw, run.raw_block_bytes());
-
-        let singleton_ctx = Arc::new(crate::run::DictionaryContext::default());
-        let singleton_captured = singleton_ctx.capture();
-        let mut single = RunBuilder::new(Codec::Zstd);
-        single.set_captured(&singleton_captured);
-        let big = vec![b'z'; 200 << 10];
-        single.add(b"big", 0, Value::Bytes(&big)).unwrap();
-        let single_run = single.finish();
-        assert_eq!(
-            singleton_ctx.observation().raw,
-            single_run.raw_block_bytes()
         );
     }
 
