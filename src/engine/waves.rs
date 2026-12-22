@@ -1460,8 +1460,7 @@ impl Pool {
             // Invalidate before removing the frozen table. Readers that
             // miss it must already see the new picture generation.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            let claim = core.cohorts.claim(table.cohort.epoch);
-            let (_, release) = claim.expect("publish oldest cohort").publish();
+            let release = core.cohorts.publish(&table.cohort);
             self.published.store(table.through, Ordering::Release);
             for t in table.cohort.tables() {
                 t.retire();
