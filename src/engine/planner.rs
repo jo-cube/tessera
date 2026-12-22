@@ -86,12 +86,13 @@ const MERGE_LEVELS: u8 = 2;
 /// several pages from each of its tables.
 const PIECE_TABLES: u64 = 4;
 
-/// Two concurrent waves together aim to reserve at most a quarter of
-/// the raw store. Cheap waiting pages already below this ratio can grow
-/// to the absolute ceiling without adding another compression pass.
+/// Two waves together reserve at most a quarter of the raw store, so that a
+/// small store does not need most of its memory for values that wait. Pages
+/// that wait more cheaply than that fill a wave up to its other limits.
 const WAVE_SHARE: u64 = 8;
 
-/// Writers owe this fraction more than would end a gather or fold just in time.
+/// Writers owe this fraction more than would end a gather or fold just in
+/// time. Pieces are uneven: without it writers stop for the last of them.
 const SURCHARGE: u64 = 16;
 
 /// A third of the stripes may be dead before writers pay to free it, and they
@@ -99,9 +100,13 @@ const SURCHARGE: u64 = 16;
 /// may be as dead as what it removes.
 const RECLAIM_RATE: u64 = 3;
 
-/// Wait for a wide fold during writes. At rest trade some width for reads.
+/// Stripes that newer data may leave before they are folded: many while
+/// writers press, since a wider fold saves whole compressions of a large
+/// store, fewer for the sake of reads while workers keep up with them.
 const PRESSING_WIDTH: usize = 64;
 const FOLD_WIDTH: usize = 16;
+/// A fold this wide needs no credit at rest. This keeps the stripes few
+/// however many small bursts have spent it.
 const QUIET_WIDTH: usize = 4;
 
 /// Ceilings, and the table size that everything is measured in.
@@ -514,7 +519,8 @@ impl Space {
     fn fold_width(&self, limits: &Limits) -> usize {
         match self.writers {
             Writers::Pressing => limits.stripes,
-            // Let the last gathers join the same pass as the backlog.
+            // Let the last gathers join the same pass as the backlog. A
+            // narrower fold now would be repeated once they end.
             Writers::Still if !self.sealed.is_empty() => limits.stripes,
             Writers::Light | Writers::Still => FOLD_WIDTH,
         }
@@ -1215,7 +1221,12 @@ impl Planner {
             }
             self.review(id);
         }
-        // Reserve the extra width for small records.
+        // A wave ends with the first of these: more tables would leave a
+        // reader too many key runs, or give records of half a page no fuller
+        // pages; more bytes, as tables of large values can bring, would reach
+        // the ceiling with nothing sealed to lift it; its values would take
+        // too much memory while they wait; or its gather would sort more
+        // records than it is meant to.
         let small = crate::run::waiting::values::HALF_PAGE_RECORD;
         if tables >= self.limits.wave
             || (tables >= self.limits.full_pages
