@@ -124,6 +124,11 @@ impl Planner {
         let mut rows = vec![];
         for _ in 0..input.count()? {
             let s = read_stripe(input)?;
+            // An empty gather may still await promotion, but a settled
+            // stripe must have a first file when the next fold samples it.
+            if s.size == 0 {
+                return None;
+            }
             self.packed = self.packed.checked_add(s.size)?;
             rows.push((s.id, Form::Stripe, s.size));
             space.stripes.push(s);
@@ -371,6 +376,17 @@ mod tests {
                 replaced: 0,
             },
             ..Part::default()
+        });
+        assert!(restored(space).is_none());
+    }
+
+    #[test]
+    fn a_settled_stripe_must_have_input_to_sample() {
+        let mut space = Space::default();
+        space.stripes.push(Stripe {
+            id: 1,
+            size: 0,
+            stale: 0,
         });
         assert!(restored(space).is_none());
     }
