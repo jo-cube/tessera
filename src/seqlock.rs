@@ -3,6 +3,13 @@
 //! even again; a reader repeats what it read if the version moved meanwhile.
 //! Readers write nothing. The data itself is atomic, so a read that is thrown
 //! away was still a read of values that had been stored there.
+//!
+//! Only the writer advances the version, so its own loads are relaxed.
+//! The release of an even version pairs with the acquire in stable or
+//! wait. If a reader sees a later data store, that store and its load
+//! pair the release fence in begin with the acquire fence in unchanged.
+//! The final relaxed load must then see at least the intervening odd
+//! version. A read must finish before the version comes all the way round.
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 #[derive(Debug, Default)]
@@ -21,7 +28,6 @@ impl SeqLock {
         let version = self.0.load(Ordering::Relaxed);
         debug_assert!(version.is_multiple_of(2), "changes do not overlap");
         self.0.store(version + 1, Ordering::Relaxed);
-        // Whoever reads a value stored from here on sees the odd version.
         fence(Ordering::Release);
     }
 

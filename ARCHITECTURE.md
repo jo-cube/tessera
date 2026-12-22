@@ -415,12 +415,22 @@ remain in build output after settling.
 
 ## Memory accounting
 
-The ledger reads checked-out pool slack from shared partition counters;
-capacity changes only at chunk checkout and return, while appends update the
-partition's existing used-byte counter. Chunks keep those counters alive through
-final drop, including when they outlive the pool.
-An active table reserves credit in 64 KiB
-steps before insertion and spends it under its existing partition lock. Unused
+The [writer ceiling](docs/guide.md#memory-and-admission) applies to all
+live charges. For admission to a table, count each record as a new key.
+Subtract the charge beyond one credit step from the ceiling,
+then twice the excess over a rotation for flush and compression workspace.
+The resulting ceiling belongs to just that request.
+
+A chunk starts entirely unused. As its owner pays for bytes, the writer
+subtracts them from its partition's unused capacity. The last owner
+returns the rest, even if the pool has gone away. Only checkout and
+return change total checked-out capacity. Admission counts that whole
+capacity first. If it still fits, there is no need to read the partition
+counters. Otherwise the ledger sums them to count only unused space.
+Statistics always take that sum.
+
+An active table reserves credit in 64 KiB steps before insertion and
+spends it under its existing partition lock. Unused
 credit is less than one step per active partition. Freezing returns it.
 When a put under pressure leaves a small table active, admission returns
 its unused credit under the same lock. The next grant starts at the exact
@@ -434,6 +444,23 @@ can count a charge twice, but cannot hide it. A writer checks memory with
 the relevant partitions locked. To make room it releases those locks
 and requests relief from the pool, then reacquires them and rechecks.
 See [wave admission](#wave-admission) for the worker reservations.
+
+Queue copies have a separate allowance of `L / 64` in input charges
+across the engine. A waiting caller holds its share until the reply.
+A wide leader also reserves a share because it may lend its batch to
+helpers. If no share fits, the caller writes from its own buffers.
+This bounds reserved input. Ticket metadata, spare buffers and ordering
+arrays also use memory outside the ledger.
+
+### Sharing a memory table
+
+One writer appends immutable records and updates a B+ tree. Readers
+borrow sealed pages and take a read lock for the page still being filled.
+A reader checks the split version around its descent and the leaf version
+around its search or copy. Every child slot leads down one level even
+when a reader sees a new count with old entries. A version change sends
+the reader back to the root. A scan that already copied a leaf keeps
+its link to the next one. Nodes live as long as the table.
 
 ## Checkpoints
 

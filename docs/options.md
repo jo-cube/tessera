@@ -24,14 +24,15 @@ A shared budget for admitting writes across all keyspaces. Set it high
 enough for the live files, active writes, worker scratch and any versions
 your readers pin. A smaller budget reduces the size of rotations and can
 make writers wait more often. The engine can temporarily exceed the budget.
-See [memory and admission](guide.md#memory-and-admission) for the charges,
-recovery checks and what to do if a request fails.
+See [memory and admission](guide.md#memory-and-admission) for the writer
+ceiling, which deletes can still fit and what to do if a request fails.
 
 ### `memtable_size`
 
 The combined charge of active partitions triggers rotation. A single record
 must fit this setting, including its key, value, keyspace prefix of 1–5 bytes
-and 80 bytes of overhead. With a memory limit the rotation target falls to
+and the [charge for a new key](guide.md#memory-and-admission), even if
+the key already exists. With a memory limit the rotation target falls to
 the smaller of this setting and one twenty-fourth of the limit. A single
 request can exceed that target. Larger tables combine more updates before
 flushing but keep more data uncompressed. This setting also influences the

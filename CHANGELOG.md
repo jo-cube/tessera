@@ -15,7 +15,9 @@ result buffers.
 
 Small writes can now share a turn even with a memory limit. Writers
 contending for one partition spend less time handing it back and forth.
-The engine checks requests separately when a group cannot fit.
+Queues share a limit on copied input. A full store can refuse waiting
+puts together while still checking deletes separately. A write too
+large to fit even in an empty store no longer forces an unrelated flush.
 
 If the scheduler breaks during a bulk load, publication now checks for
 the failure before taking a sequence number. A panic while removing a

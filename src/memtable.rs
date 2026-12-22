@@ -34,9 +34,9 @@
 //! # Memory
 //!
 //! A table admits an update only if its charged bytes stay within the budget.
-//! The charge is arena bytes used (including replaced updates), plus
-//! [`ENTRY_OVERHEAD`] per key. Overwrites and deletes append their key and
-//! value, and their links to what they replace, and never free anything. A
+//! The first record of each key costs its key, value and [`ENTRY_OVERHEAD`].
+//! Each replacement adds its key, value, header and links to older records.
+//! Deletes have no value. All versions stay until the table goes away. A
 //! full table must be rotated even when an overwrite would shrink its value.
 //!
 //! A view keeps the whole table, but a table's size is bounded, and so is what
@@ -376,7 +376,7 @@ impl fmt::Display for TableError {
 
 impl std::error::Error for TableError {}
 
-/// An ordered, bounded table of the latest update to each key.
+/// An ordered, bounded table of all updates since its creation.
 ///
 /// See the [module documentation](self) for its version, sequence number and
 /// memory rules. Writes take `&mut self`: this type is single-writer.

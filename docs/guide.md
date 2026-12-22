@@ -242,13 +242,20 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Memory and admission
 
-`Options::memory_limit` sets the writer admission budget across all
-keyspaces. Charged memory can exceed it as described below.
-`Stats::memory_used` sums:
+`Options::memory_limit` sets one budget across all keyspaces. The engine
+sets aside [room for workers, free chunks and deletes](../ARCHITECTURE.md#wave-admission).
+What remains is the writer ceiling. Before a table write, current usage
+must be below that ceiling with room for the part of the request beyond
+one step of table credit and extra workspace for a request larger than
+a rotation.
+A delete-only request can also use the delete reserve if the engine holds
+data in every keyspace it names.
 
-- active and frozen memtables (arena bytes including overwritten payloads, plus
-  80 bytes per key, 36 bytes per overwrite and 1–5 keyspace-prefix bytes per
-  write), plus unused active credit bounded as described in
+`Stats::memory_used` includes the following charges.
+
+- active and frozen memtables (each write's key, 1–5 byte keyspace prefix
+  and value, plus 80 bytes for a new key or 36 bytes for a replacement,
+  including a delete), plus unused active credit bounded as described in
   [Memory accounting](../ARCHITECTURE.md#memory-accounting);
 - published runs with their filters, indexes and metadata, plus live keyspace
   dictionaries (`Stats::stored_bytes` covers compressed runs and live keyspace
@@ -284,13 +291,11 @@ With a memory limit, idle reader slots together can keep up to one
 sixteenth of the writer ceiling. A returning buffer set that would
 exceed that budget is freed. Its next lookup may allocate again.
 
-Concurrent small writes can share work under a memory limit. If the
-group needs more room than is available, each request gets its own
-admission decision. A refused put leaves the delete reserve available.
-
-The writer ceiling leaves room for background work, free chunks and
-deletes in populated keyspaces. A request can run out of room below
-`memory_limit`, especially if it needs to admit a large batch at once.
+Concurrent writes can share a turn. If the group cannot fit, the engine
+tries requests separately. When no ordinary room remains, consecutive
+puts already waiting together can receive the same refusal. The engine
+checks a delete separately. A request too large to fit even in an empty
+engine fails without forcing a flush.
 
 At the ceiling the engine sheds caches, lets workers finish outstanding
 work and seals waiting files. It can flush active tables to make room.
