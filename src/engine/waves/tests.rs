@@ -262,6 +262,19 @@ fn a_table_whose_publication_panicked_is_published_by_the_next_attempt() {
 }
 
 #[test]
+fn a_panicking_large_write_leaves_its_turn_to_the_next() {
+    let e = limited_engine(32 << 20);
+    let core = e.core.clone();
+    let writer = std::thread::spawn(move || {
+        let _turn = core.large_write(usize::MAX).unwrap();
+        panic!("injected in a large write");
+    });
+    assert!(writer.join().is_err());
+    e.ks().put(b"k", &[1; 1 << 20]).unwrap();
+    assert_eq!(e.ks().get(b"k").unwrap().unwrap().len(), 1 << 20);
+}
+
+#[test]
 fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
     let e = engine(1);
     let ks = e.ks();

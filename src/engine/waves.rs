@@ -68,7 +68,8 @@ impl Core {
         let budget = pool.budget?;
         let threshold =
             (budget.usable / (64 * self.partitions.len())).max(crate::memtable::credit::STEP);
-        (bytes > threshold).then(|| pool.large.lock().unwrap())
+        // The turn protects no data, so a writer that panicked left none broken.
+        (bytes > threshold).then(|| pool.large.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -456,7 +457,7 @@ impl Pool {
         ceiling: usize,
         delete: bool,
     ) -> Result<Option<usize>, UpdateError> {
-        let _turn = self.relief.lock().unwrap();
+        let _turn = self.relief.lock().unwrap_or_else(PoisonError::into_inner);
         let used = || core.chunks.ledger().totals().used();
         let drain = |seal, reclaim| {
             let mut s = self.state.lock().unwrap();
