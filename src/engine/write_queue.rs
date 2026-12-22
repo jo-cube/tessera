@@ -773,7 +773,6 @@ impl Core {
             let combine = self.memory_limit.is_none()
                 || (followers.len() != 0
                     && self.admits_group(
-                        std::slice::from_ref(&part),
                         needed
                             + followers
                                 .clone()

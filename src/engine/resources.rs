@@ -19,7 +19,7 @@ pub(super) enum WriteKind<'a> {
     DeleteOne(u32),
     /// Delete-only batch: may use `D` if every referenced keyspace holds data.
     DeleteBatch(&'a WriteBatch),
-    /// Multiple delete-only requests grouped together.
+    /// One partition of a delete-only write_each call.
     DeleteKeyspaces(&'a [u32]),
 }
 
@@ -250,9 +250,9 @@ impl Core {
         kind: WriteKind<'_>,
         parts: &[G],
     ) -> bool {
-        let check_all = |mut ids: Box<dyn Iterator<Item = u32> + '_>| {
+        let check_all = |ids: &mut dyn Iterator<Item = u32>| {
             let mut missing = Vec::new();
-            for ks in &mut ids {
+            for ks in ids {
                 if !parts.iter().any(|part| part.accepted.contains_key(&ks)) {
                     missing.push(ks);
                 }
@@ -275,25 +275,44 @@ impl Core {
         };
         match kind {
             WriteKind::Put => false,
-            WriteKind::DeleteOne(ks) => check_all(Box::new(std::iter::once(ks))),
-            WriteKind::DeleteBatch(batch) => check_all(Box::new(batch.keyspace_ids())),
-            WriteKind::DeleteKeyspaces(ids) => check_all(Box::new(ids.iter().copied())),
+            WriteKind::DeleteOne(ks) => check_all(&mut std::iter::once(ks)),
+            WriteKind::DeleteBatch(batch) => check_all(&mut batch.keyspace_ids()),
+            WriteKind::DeleteKeyspaces(ids) => check_all(&mut ids.iter().copied()),
         }
     }
 
-    /// A group may spend only ordinary writer headroom. If it would
-    /// need the large-write turn or the delete reserve, try its members
-    /// separately, each with its own charge and keyspaces.
-    pub(super) fn admits_group(&self, parts: &[PartWriteGuard<'_>], charge: usize) -> bool {
-        !self.needs_large_turn(charge) && self.memory_admits(parts, WriteKind::Put, None, charge)
+    /// The same strict ceilings apply before and after relief. Allow one
+    /// credit step, then price the rest of the request and two extra copies
+    /// of any excess over a rotation (flush and compression scratch).
+    fn writer_ceilings(&self, need: usize) -> (usize, usize) {
+        let (ordinary, reserve) = self.chunks.ledger().writer_limits();
+        let extra = need
+            .saturating_sub(crate::memtable::credit::STEP)
+            .saturating_add(
+                need.saturating_sub(self.rotation_budget())
+                    .saturating_mul(2),
+            );
+        (
+            ordinary.saturating_sub(extra),
+            ordinary.saturating_add(reserve).saturating_sub(extra),
+        )
     }
 
-    /// Whether memory admits a write to the locked `parts`: under the ceiling
-    /// `admit_unlocked` granted, or without one under `W`, or `W + D` for a
-    /// delete of data held in `parts`, frozen cohorts or runs.
-    pub(super) fn memory_admits<G: std::ops::Deref<Target = PartState>>(
+    /// A group may spend only ordinary headroom. Otherwise try its
+    /// members separately, each with its own charge and keyspaces.
+    pub(super) fn admits_group(&self, charge: usize) -> bool {
+        if self.memory_limit.is_none() {
+            return true;
+        }
+        let (ordinary, _) = self.writer_ceilings(charge);
+        !self.needs_large_turn(charge) && self.chunks.ledger().admission_used(ordinary) < ordinary
+    }
+
+    /// Recheck under the partition locks. Only the all-partition check
+    /// outside these locks can see data in another active partition.
+    pub(super) fn memory_admits(
         &self,
-        parts: &[G],
+        parts: &[PartWriteGuard<'_>],
         kind: WriteKind<'_>,
         ceiling: Option<usize>,
         need: usize,
@@ -305,15 +324,9 @@ impl Core {
         if let Some(ceiling) = ceiling {
             return ledger.admission_used(ceiling) < ceiling;
         }
-        let (writer_ceiling, delete_reserve) = ledger.writer_limits();
-        let extra = self.request_bytes(need);
-        let used = ledger
-            .admission_used(writer_ceiling.saturating_sub(extra))
-            .saturating_add(extra);
-        used < writer_ceiling
-            || kind.is_delete()
-                && used < writer_ceiling.saturating_add(delete_reserve)
-                && self.delete_keyspaces_have_data(kind, parts)
+        let (ordinary, deletes) = self.writer_ceilings(need);
+        let used = ledger.admission_used(ordinary);
+        used < ordinary || used < deletes && self.delete_keyspaces_have_data(kind, parts)
     }
 
     /// Evicts cached records and blocks worth the usage above `ceiling`, the
@@ -365,27 +378,13 @@ impl Core {
         }
     }
 
-    /// Admits a writer for memory outside partition locks, returning the
-    /// ceiling to check again under the partition lock: `W`, or `W + D` for
-    /// a delete of data the engine holds, or `usize::MAX` without a limit.
-    ///
-    /// A writer over its ceiling sheds caches, then asks the pool to
-    /// reclaim memory. Check current usage again before refusing it.
+    #[cfg(test)]
     pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
         self.admit_sized(kind, 0)
     }
 
-    fn request_bytes(&self, need: usize) -> usize {
-        // The last credit step may already cover a small write.
-        // An atomic request can exceed a rotation on its own. Leave
-        // room for a flush and an oversized compression buffer.
-        need.saturating_sub(crate::memtable::credit::STEP)
-            .saturating_add(
-                need.saturating_sub(self.rotation_budget())
-                    .saturating_mul(2),
-            )
-    }
-
+    /// With no partition locks held, try relief and return the ceiling
+    /// this request must still meet after reacquiring its locks.
     pub(super) fn admit_sized(
         &self,
         kind: WriteKind<'_>,
@@ -395,14 +394,23 @@ impl Core {
         let Some(limit) = self.memory_limit else {
             return Ok(usize::MAX);
         };
+        let reserve =
+            kind.is_delete() && self.delete_keyspaces_have_data(kind, &self.read_all_partitions());
+        let (ordinary, deletes) = self.writer_ceilings(need);
+        let ceiling = if reserve { deletes } else { ordinary };
+        self.admit_below(ceiling, limit, reserve)?;
+        Ok(ceiling)
+    }
+
+    /// Called without partition locks, including between bulk build steps.
+    pub(super) fn admit_below(
+        &self,
+        ceiling: usize,
+        limit: usize,
+        reserve_eligible: bool,
+    ) -> Result<(), UpdateError> {
         let ledger = self.chunks.ledger();
-        let (writer_ceiling, delete_reserve) = ledger.writer_limits();
-        self.check_writing()?;
-        let (used, reserve_eligible) = {
-            let parts = self.read_all_partitions();
-            let eligible = kind.is_delete() && self.delete_keyspaces_have_data(kind, &parts);
-            (ledger.totals().used(), eligible)
-        };
+        let used = ledger.admission_used(ceiling);
         #[cfg(test)]
         {
             let hook = self.after_admit_sample.lock().unwrap().clone();
@@ -410,26 +418,6 @@ impl Core {
                 hook();
             }
         }
-        let ceiling = if reserve_eligible {
-            writer_ceiling.saturating_add(delete_reserve)
-        } else {
-            writer_ceiling
-        };
-        let ceiling = ceiling.saturating_sub(self.request_bytes(need));
-        self.admit_below(used, ceiling, limit, reserve_eligible)?;
-        Ok(ceiling)
-    }
-
-    /// A caller without partition locks can ask for room below a
-    /// request-specific ceiling, including the next step of a bulk build.
-    pub(super) fn admit_below(
-        &self,
-        used: usize,
-        ceiling: usize,
-        limit: usize,
-        reserve_eligible: bool,
-    ) -> Result<(), UpdateError> {
-        let ledger = self.chunks.ledger();
         // Nothing, even an empty engine, can get below zero.
         if ceiling == 0 {
             return Err(UpdateError::MemoryLimit { used, limit });

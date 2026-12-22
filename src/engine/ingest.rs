@@ -203,7 +203,7 @@ impl Core {
                 .0
                 .saturating_add(1)
                 .saturating_sub(extra);
-            self.admit_below(ledger.totals().used(), ceiling, limit, false)?;
+            self.admit_below(ceiling, limit, false)?;
         }
         Ok(())
     }
@@ -349,7 +349,6 @@ impl Core {
         let _turn = self.large_write(usize::MAX);
         self.check_writing()?;
         batch.check_live()?;
-        self.admit_unlocked(resources::WriteKind::for_batch(batch))?;
         let accepted_epoch = self.cohorts.current_epoch();
         let key_workspace = size
             .key_bytes

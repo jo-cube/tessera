@@ -673,7 +673,7 @@ impl Core {
                     ceiling,
                     need,
                 ),
-                _ => self.admits_group(&guards, need),
+                _ => self.admits_group(need),
             };
             if !admitted {
                 if !wait {
