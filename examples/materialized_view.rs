@@ -207,10 +207,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
 
-        for writer in writers {
-            writer.join().expect("writer panicked")?;
-        }
+        // Signal the readers before propagating any writer error or panic.
+        // Otherwise the scope would wait for readers that can never finish.
+        let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
         done.store(true, Ordering::Relaxed);
+        for result in results {
+            result.expect("writer panicked")?;
+        }
         for reader in readers {
             let checks = reader.join().expect("reader panicked")?;
             assert!(checks >= 20);
