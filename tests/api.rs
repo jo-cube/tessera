@@ -750,6 +750,24 @@ fn close_stops_every_handle_but_snapshots_keep_reading() {
 }
 
 #[test]
+fn a_latest_scan_opened_before_close_keeps_its_sources() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("rows").unwrap();
+    ks.put(b"a", b"old").unwrap();
+    engine.flush().unwrap();
+    ks.put(b"b", b"new").unwrap();
+    let mut reader = engine.reader();
+    let mut scan = reader.range(&ks, ..);
+    engine.clone().close().unwrap();
+    assert_eq!(scan.next().unwrap(), Some((&b"a"[..], &b"old"[..])));
+    assert_eq!(scan.next().unwrap(), Some((&b"b"[..], &b"new"[..])));
+    assert_eq!(scan.next().unwrap(), None);
+    drop(scan);
+    let mut rejected = reader.range(&ks, ..);
+    assert_eq!(rejected.next().unwrap_err().kind(), ErrorKind::Stopped);
+}
+
+#[test]
 fn background_compaction_runs_for_a_handle_and_stops_with_it() {
     let engine = Engine::in_memory(Options {
         memtable_size: 32 << 10,

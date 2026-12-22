@@ -47,13 +47,13 @@ pub(super) struct Shared {
     dir: Option<PathBuf>,
     /// Holds `dir/LOCK` until the engine closes.
     lock: Mutex<Option<DirectoryLock>>,
-    workers: Mutex<Workers>,
-    /// Whether the engine is open. Operations hold their thread's stripe
-    /// shared for their duration; closing locks every stripe exclusively to
-    /// wait for in-flight operations and mark the engine closed.
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    /// Writes, keyspace operations and checkpoints hold one stripe until
+    /// they finish, including time spent outside the partition locks.
+    /// Close takes them all exclusively before draining latest readers.
     open: Box<[OpenStripe; OPEN_STRIPES]>,
-    /// Set once every stripe is locked exclusively during [`Engine::close`],
-    /// allowing cheap lock-free pre-checks before running caller callbacks.
+    /// Latest readers check this under their own gates. Close sets it
+    /// while holding all stripes.
     closed: std::sync::atomic::AtomicBool,
     /// The metadata of the latest committed checkpoint.
     metadata: Mutex<Option<Vec<u8>>>,
@@ -68,11 +68,6 @@ impl Drop for DirectoryLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
-}
-
-#[derive(Default)]
-struct Workers {
-    pool: Vec<JoinHandle<()>>,
 }
 
 impl Shared {
@@ -113,7 +108,7 @@ impl Shared {
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         self.core.waves.stop();
-        for handle in workers.pool.drain(..) {
+        for handle in workers.drain(..) {
             let _ = handle.join();
         }
         #[cfg(test)]
@@ -211,11 +206,10 @@ impl Engine {
     /// Starts the workers of `core`. On failure nothing is left running.
     pub(super) fn start(
         core: Core,
-        options: &Options,
+        _options: &Options,
         dir: Option<(PathBuf, DirectoryLock)>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
-        let _ = options;
         let core = Arc::new(core);
         let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
@@ -235,7 +229,7 @@ impl Engine {
         for index in 0..core.background_threads {
             let worker = waves::start(core.clone(), index)
                 .map_err(|error| Error::io("cannot start a background worker", error))?;
-            workers.pool.push(worker);
+            workers.push(worker);
         }
         drop(workers);
         Ok(Engine { core, shared })
@@ -1075,7 +1069,7 @@ mod close_tests {
     use std::sync::mpsc;
 
     #[test]
-    fn multi_get_resolves_keys_before_taking_open_stripe() {
+    fn multi_get_resolves_keys_before_entering_the_reader_gate() {
         struct ClosingKey<'a> {
             bytes: &'a [u8],
             entered: mpsc::Sender<()>,
@@ -1101,7 +1095,7 @@ mod close_tests {
         let closer = std::thread::spawn(move || {
             entered_rx
                 .recv_timeout(HANG_GUARD)
-                .expect("multi_get should invoke AsRef before taking an open stripe");
+                .expect("multi_get should invoke AsRef before entering the reader gate");
             closer_engine.close().unwrap();
             closed_tx.send(()).unwrap();
         });
@@ -1174,6 +1168,50 @@ mod close_tests {
                 .kind(),
             ErrorKind::Stopped
         );
+    }
+
+    #[test]
+    fn close_drains_a_bulk_build_outside_the_partition_locks() {
+        let engine = Engine::in_memory(Options {
+            bulk_ingest_min: Some(1),
+            partitions: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, b"k", b"v");
+        let (built, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+            built.send(open_stripe()).unwrap();
+            resume.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+        }));
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write(&batch));
+            let stripe = ready.recv_timeout(HANG_GUARD).unwrap();
+            engine
+                .clone()
+                .close_with(|i| {
+                    if i == stripe {
+                        // A partition drain alone would let close pass this writer.
+                        assert!(engine.core.partition_at(0).state.try_write().is_ok());
+                        assert!(matches!(
+                            engine.shared.open[i].0.try_write(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        release.send(()).unwrap();
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                ErrorKind::Stopped
+            );
+        });
+        assert_eq!(engine.snapshot().reader().get(&ks, b"k").unwrap(), None);
     }
 
     /// Close takes every open stripe in order before exposing `Stopped`,
