@@ -966,6 +966,17 @@ impl Planner {
         published
     }
 
+    /// Check before publication. Every output record came from one input,
+    /// counted with exactly the same key, value and fixed overhead. Even a
+    /// partial output must fit. A fold charges the difference against dead data.
+    pub(super) fn publication(&self, plan: &Arc<Plan>, of: usize, size: u64) -> Option<bool> {
+        let job = self.jobs.get(&plan.id)?;
+        (Arc::ptr_eq(&job.plan, plan)
+            && job.pieces.of as usize == of
+            && job.output.checked_add(size)? <= job.size)
+            .then_some(job.pieces.unfinished == 1)
+    }
+
     /// A piece of a merge, gather or fold is done and left `size` bytes, which
     /// replace or delete `replaced` bytes of older stripes. Returns `false`,
     /// and the output is to be thrown away, if the keyspace is gone.

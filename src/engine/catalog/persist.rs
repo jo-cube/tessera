@@ -1,7 +1,7 @@
 //! The order and bounds of visible files and the disjoint intervals
 //! already exchanged by a job. A partial output is itself a visible row.
 use super::*;
-use crate::engine::{checkpoint, planner::Planner};
+use crate::engine::checkpoint;
 use crate::persist::{Decoder, Encoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use waiting::persist::Object;
@@ -94,7 +94,6 @@ impl Catalog {
         schedule.check(&rows, high, keys)?;
         Some(Self {
             current: Picture::new(pool.ledger(), space, 0, rows),
-            last_table: 0,
             jobs: schedule.jobs,
         })
     }

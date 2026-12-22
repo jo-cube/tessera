@@ -271,10 +271,11 @@ impl Model {
         }
         if let Some(output) = output {
             let again = self.catalog.take(p).unwrap().build(&self.pool).unwrap();
-            let size = output.size;
-            let (retired, finished) = self.catalog.apply(output).unwrap();
-            assert!(matches!(self.catalog.apply(again), Err(Error::Stale)));
-            assert!(self.planner.finish(p, size, 0));
+            let (retired, finished) = self.catalog.finish(&mut self.planner, p, output).unwrap();
+            assert!(matches!(
+                self.catalog.finish(&mut self.planner, p, again),
+                Err(Error::Stale)
+            ));
             assert_eq!(finished.is_some(), self.planner.plan(p.job).is_none());
             if finished.is_none() {
                 self.partial.insert(p.kind);
@@ -428,6 +429,19 @@ impl Picture {
             bottom: bottom && piece.kind != Kind::Merge,
         });
         self.prepare(pool, piece, plan)
+    }
+}
+
+// Catalog-only tests supply the same last-piece decision without a scheduler.
+impl Catalog {
+    fn apply(&mut self, output: Output) -> Result<(Arc<Picture>, Option<Active>), Error> {
+        let active = self
+            .jobs
+            .iter()
+            .find(|a| Arc::ptr_eq(&a.job, &output.job))
+            .ok_or(Error::Stale)?;
+        let last = active.done.iter().filter(|d| !**d).nth(1).is_none();
+        self.exchange(output, last)
     }
 }
 
@@ -955,4 +969,42 @@ fn recovery_refuses_a_fold_output_that_breaks_the_stripe_prefix() {
     assert!(opens(&catalog));
     Arc::get_mut(&mut catalog.current).unwrap().rows[2].form = Form::Gathered;
     assert!(!opens(&catalog));
+}
+
+#[test]
+fn an_oversized_piece_leaves_both_sides_ready_to_retry() {
+    let pool = ChunkPool::new(0);
+    let mut planner = Planner::new(Limits::new(4096, 1));
+    let mut catalog = Catalog::new(&pool, 1);
+    let run = packed(&pool, &data(0..128, 1));
+    let size = run.logical_len() as u64;
+    for id in planner.add_space(1, &[size, size]) {
+        catalog
+            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+            .unwrap();
+    }
+    planner.set_writers(1, Writers::Still);
+    let first = planner.claim().unwrap();
+    let plan = planner.plan(first.job).unwrap().clone();
+    let prepared = catalog.current.prepare(&pool, first, plan).unwrap();
+    catalog.begin(prepared).unwrap();
+    let output = catalog.take(first).unwrap().build(&pool).unwrap();
+    assert!(output.size > 0);
+    catalog.finish(&mut planner, first, output).unwrap();
+    let next = planner.claim().unwrap();
+    let pin = catalog.pin();
+    for size in [size * 2, u64::MAX] {
+        let mut output = catalog.take(next).unwrap().build(&pool).unwrap();
+        output.size = size;
+        assert!(matches!(
+            catalog.finish(&mut planner, next, output),
+            Err(Error::Stale)
+        ));
+        assert!(Arc::ptr_eq(&pin, &catalog.pin()));
+    }
+    planner.give_back(next);
+    assert_eq!(planner.claim(), Some(next));
+    let output = catalog.take(next).unwrap().build(&pool).unwrap();
+    catalog.finish(&mut planner, next, output).unwrap();
+    check(&catalog.current, &data(0..128, 1), 0);
 }

@@ -12,7 +12,7 @@
 //! lock. Release replaced pictures and finished jobs after unlocking.
 
 use super::pages::{Entry, Pages};
-use super::planner::{Id, Kind, Piece, Plan, SpaceId};
+use super::planner::{Id, Kind, Piece, Plan, Planner, SpaceId};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use crate::run::{
@@ -868,7 +868,6 @@ pub(super) struct Prepared {
 pub(super) struct Active {
     job: Arc<Intervals>,
     done: Vec<bool>,
-    left: u32,
 }
 
 impl Active {
@@ -897,11 +896,7 @@ impl Active {
             started: std::time::Instant::now(),
             _charge: ledger.charge(Account::Directory, bytes),
         });
-        Self {
-            job,
-            left: done.iter().filter(|d| !**d).count() as u32,
-            done,
-        }
+        Self { job, done }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -961,7 +956,6 @@ impl Output {
 
 pub(super) struct Catalog {
     current: Arc<Picture>,
-    last_table: Id,
     jobs: Vec<Active>,
 }
 
@@ -969,7 +963,6 @@ impl Catalog {
     pub(super) fn new(pool: &ChunkPool, space: SpaceId) -> Self {
         Self {
             current: Picture::new(pool.ledger(), space, 0, vec![]),
-            last_table: 0,
             jobs: vec![],
         }
     }
@@ -1001,14 +994,14 @@ impl Catalog {
             at,
             File::new(self.current._charge.ledger(), Data::Packed(damaged)),
         );
-        self.publish(rows);
+        self.publish(self.current.generation, rows);
     }
 
-    fn publish(&mut self, rows: Vec<Row>) -> Arc<Picture> {
+    fn publish(&mut self, generation: Id, rows: Vec<Row>) -> Arc<Picture> {
         let next = Picture::new(
             self.current._charge.ledger(),
             self.current.space,
-            self.last_table,
+            generation,
             rows,
         );
         std::mem::replace(&mut self.current, next)
@@ -1024,7 +1017,7 @@ impl Catalog {
         batch: Batch,
     ) -> Result<Arc<Picture>, Error> {
         if space != self.current.space
-            || table <= self.last_table
+            || table <= self.current.generation
             || self.current.rows.iter().any(|r| r.id == table)
         {
             return Err(Error::Stale);
@@ -1075,8 +1068,7 @@ impl Catalog {
                 start: 0,
             });
         }
-        self.last_table = table;
-        Ok(self.publish(rows))
+        Ok(self.publish(table, rows))
     }
 
     pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
@@ -1108,7 +1100,7 @@ impl Catalog {
             },
         );
         self.jobs.push(active);
-        Ok(self.publish(rows))
+        Ok(self.publish(self.current.generation, rows))
     }
 
     pub(super) fn active(&self, id: Id) -> bool {
@@ -1150,11 +1142,35 @@ impl Catalog {
         })
     }
 
+    /// The planner owns the count, the catalog the identity of finished
+    /// intervals. Nothing changes on either side until both accept the piece.
+    pub(super) fn finish(
+        &mut self,
+        planner: &mut Planner,
+        piece: Piece,
+        output: Output,
+    ) -> Result<(Arc<Picture>, Option<Active>), Error> {
+        let plan = &output.job.plan;
+        if piece.job != plan.id || piece.index as usize != output.index {
+            return Err(Error::Stale);
+        }
+        let size = output.size;
+        let replaced = output.replaced;
+        let last = planner
+            .publication(plan, output.job.cuts.len() + 1, size)
+            .ok_or(Error::Stale)?;
+        let retired = self.exchange(output, last)?;
+        let finished = planner.finish(piece, size, replaced);
+        debug_assert!(finished);
+        Ok(retired)
+    }
+
     /// Completion is atomic with the last interval. A duplicate (even of
     /// an empty piece) or work from another incarnation cannot be applied.
-    pub(super) fn apply(
+    fn exchange(
         &mut self,
         output: Output,
+        last: bool,
     ) -> Result<(Arc<Picture>, Option<Active>), Error> {
         let Output {
             job,
@@ -1191,13 +1207,12 @@ impl Catalog {
             }
         }
         active.done[index] = true;
-        active.left -= 1;
-        let finished = (active.left == 0).then(|| {
+        let finished = last.then(|| {
             rows[end].owner = None;
             let empty = rows[end].files.is_empty() && job.plan.kind != Kind::Merge;
             rows.drain(at..end + usize::from(empty));
             self.jobs.swap_remove(slot)
         });
-        Ok((self.publish(rows), finished))
+        Ok((self.publish(self.current.generation, rows), finished))
     }
 }

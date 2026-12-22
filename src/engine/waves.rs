@@ -1169,14 +1169,15 @@ impl Pool {
         scratch: &mut catalog::Scratch,
     ) -> Result<(), CompactionError> {
         let mut s = self.state.lock().unwrap();
-        let Some(id) = s.planner.job_space(piece.job) else {
+        let Some(plan) = s.planner.plan(piece.job) else {
             s.planner.give_back(piece);
             self.changed(&mut s);
             return Ok(());
         };
+        let id = plan.space;
         let old = if !s.spaces[&id].catalog.active(piece.job) {
             let picture = s.spaces[&id].catalog.pin();
-            let plan = s.planner.plan(piece.job).unwrap().clone();
+            let plan = plan.clone();
             drop(s);
             let prepared = picture
                 .prepare(&core.chunks, piece, plan)
@@ -1221,14 +1222,17 @@ impl Pool {
             }
         }
         let mut s = self.state.lock().unwrap();
-        let size = output.size;
-        let replaced = output.replaced;
-        let mut dict_raced = false;
-        let retired = if let Some(space) = s.spaces.get_mut(&id) {
-            let replaced = space.catalog.apply(output).map_err(catalog_error)?;
+        let State {
+            planner, spaces, ..
+        } = &mut *s;
+        let retired = if let Some(space) = spaces.get_mut(&id) {
+            let replaced = space
+                .catalog
+                .finish(planner, piece, output)
+                .map_err(catalog_error)?;
             self.show(id, &space.catalog);
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            dict_raced =
+            let dict_raced =
                 piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured_id;
             #[cfg(any(test, feature = "diagnostics"))]
             {
@@ -1241,11 +1245,6 @@ impl Pool {
                 s.status.input_bytes += input_bytes;
                 s.status.output_bytes += output_bytes;
             }
-            Some(replaced)
-        } else {
-            None
-        };
-        if s.planner.finish(piece, size, replaced) {
             s.status.compactions += 1;
             if piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
                 s.train_check.insert(id);
@@ -1255,7 +1254,11 @@ impl Pool {
             }
             s.schedule_tidy(id);
             s.status.busy = true;
-        }
+            Some(replaced)
+        } else {
+            planner.give_back(piece);
+            None
+        };
         self.changed(&mut s);
         drop(s);
         if retired.is_some() {
