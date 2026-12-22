@@ -1267,11 +1267,16 @@ impl Pool {
                 s.status.output_bytes += output_bytes;
             }
             s.status.compactions += 1;
-            if piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
+            if replaced.1.is_some()
+                && piece.kind != Kind::Merge
+                && core.encoding.codec == Codec::Zstd
+            {
                 s.train_check.insert(id);
-            }
-            if dict_raced {
-                s.refresh_stale(id);
+                // Only the last piece exposes the stripe. An earlier piece
+                // may have used a different dictionary even if this one did not.
+                if dict_raced || piece.of > 1 {
+                    s.refresh_stale(id);
+                }
             }
             s.schedule_tidy(id);
             s.status.busy = true;
