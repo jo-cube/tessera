@@ -345,6 +345,7 @@ impl Core {
         let max_bytes = self.wide_group_max_bytes();
         if batch.len() > MAX_OPS
             || batch.payload_bytes() > max_bytes
+            || !self.may_copy_request(charge)
             || self.needs_large_turn(charge)
         {
             return self.wide_alone(batch);

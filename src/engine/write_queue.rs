@@ -695,8 +695,9 @@ impl Core {
         can_group: bool,
         to_owned: impl Fn() -> Request,
     ) -> Result<u64, UpdateError> {
-        let _turn = self.large_write(op.base_charge());
-        let can_group = can_group && _turn.is_none();
+        let charge = op.base_charge();
+        let _turn = self.large_write(charge);
+        let can_group = can_group && _turn.is_none() && self.may_copy_request(charge);
         let queue = &self.partition_at(p).write_queue;
         loop {
             let outcome = match queue.submit(can_group, &to_owned) {
@@ -1205,6 +1206,32 @@ mod tests {
                 3
             );
         }
+    }
+
+    #[test]
+    fn a_large_waiting_put_keeps_its_bytes_with_the_caller() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(64 << 20),
+            ..one_partition()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let (entered, resume) = pause_before_drain(&engine.core);
+        let value = [7; 32 << 10];
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| ks.put_seq(b"first", b""));
+            entered.recv().unwrap();
+            let next = scope.spawn(|| ks.put_seq(b"next", &value));
+            wait_for_queued(&engine.core, 1);
+            let copied = engine.core.partition().write_queue.lock_waiting()[0]
+                .request
+                .is_some();
+            resume.send(()).unwrap();
+            assert_eq!(leader.join().unwrap(), Ok(1));
+            assert_eq!(next.join().unwrap(), Ok(2));
+            assert!(!copied);
+        });
+        assert_eq!(ks.get(b"next").unwrap().as_deref(), Some(&value[..]));
     }
 
     #[test]
