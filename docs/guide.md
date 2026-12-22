@@ -219,9 +219,10 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   completes a segment. With `SegmentsUpTo`, `b"42/7/"` can use the first
   two segments and `b"42/7"` only the first. The two-segment rule alone
   cannot filter the latter scan.
-- **Batches:** a `WriteBatch` whose keys share a partition key locks one
-  partition through its write queue; one spanning partitions locks each in
+- **Batches.** Keeping related keys on one partition lets an atomic batch
+  use one write queue. A batch spanning partitions locks them in
   ascending order.
+  See [how a write becomes visible](../ARCHITECTURE.md#from-a-call-to-a-visible-write).
 - `Engine::existing_keyspace(name)` opens a keyspace only if it exists
   (`Ok(None)` otherwise). `Engine::keyspaces()` lists live names in bytewise
   order.
@@ -277,6 +278,10 @@ readers. Measure peak resident memory separately.
 With a memory limit, idle reader slots together can keep up to one
 sixteenth of the writer ceiling. A returning buffer set that would
 exceed that budget is freed. Its next lookup may allocate again.
+
+Concurrent small writes can share work under a memory limit. If the
+group needs more room than is available, each request gets its own
+admission decision. A refused put leaves the delete reserve available.
 
 The writer ceiling leaves room for background work, free chunks and
 deletes in populated keyspaces. A request can run out of room below

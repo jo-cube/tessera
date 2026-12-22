@@ -497,13 +497,36 @@ and the [durability guide](docs/guide.md#durability-checkpoints-and-recovery).
 
 ## Concurrency
 
-[Single-partition writes](src/engine/write_queue.rs) share an applier
-and publish groups in ticket order. [Wide writes](src/engine/batch/wide.rs)
-acquire their partitions in order. Helpers may apply different partitions
-of a group, but the commit logs expose the whole group at one cut.
-[Independent updates](src/engine/batch/each.rs) can publish each partition
-separately. Direct ingestion builds private files, then installs every
-affected picture together.
+### From a call to a visible write
+
+1. Enter the open engine and validate the records. A [batch](src/engine/batch.rs)
+   belongs to one engine. For [independent updates](src/engine/batch/each.rs)
+   that use slices, check the whole input first. Each slice is one request
+   in input order.
+2. Take the large-write turn if needed. Join a queue for groupable writes.
+   Lock the affected partitions in ascending order. Check shutdown, worker
+   health and live keyspaces. A writer held by a bulk load notes the gate
+   generation, releases its locks and waits outside the queue.
+3. Check memory and table room before reserving any sequence numbers.
+   A group must fit the ordinary writer ceiling and the charge allowed
+   without the large-write turn. Otherwise admit requests separately.
+   A request may use the reserve only for deletes in populated
+   keyspaces. Repeat the checks after relief or rotation.
+4. Reserve a contiguous sequence range. Insert records with their original
+   offsets. A [bulk load](src/engine/ingest.rs) builds privately,
+   drains older copies and checks the locked pool before taking one
+   sequence for all its pictures.
+5. [Commit](src/engine/commits.rs) under the partition locks before
+   answering callers. A sequence orders updates to a key. The commit
+   number determines which updates a reader can see.
+
+The [partition queue](src/engine/write_queue.rs) applies a fitting prefix
+in ticket order and keeps its turn across rotations. A [wide group](src/engine/batch/wide.rs)
+splits before waiting for room, memory or a gate. For larger groups the
+leader can lend partitions to helpers. It retains their locks, finishes
+any abandoned work and publishes the entire group together.
+
+### Workers
 
 Workers claim pieces under the planner lock and build outside it.
 See [publishing an interval](#publishing-an-interval) for publication order.

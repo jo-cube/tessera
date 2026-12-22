@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Small writes can now share a turn even with a memory limit. Writers
+contending for one partition spend less time handing it back and forth.
+The engine checks requests separately when a group cannot fit.
+
+If the scheduler breaks during a bulk load, publication now checks for
+the failure before taking a sequence number. A panic while removing a
+keyspace from the schedule also wakes waiting writers.
+
 A checkpoint could succeed and then fail to open with
 `ErrorKind::Corruption`, although its data was whole. This could happen
 when a keyspace held a few large values that were replaced often, and the

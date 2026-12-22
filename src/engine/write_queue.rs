@@ -1,20 +1,11 @@
 //! Per-partition FIFO write queue and single-partition group applier.
 //!
-//! Every single-partition write (put, delete, or batch) enters its partition's
-//! [`WriteQueue`]. When the queue is [`Phase::Idle`], the caller transitions it
-//! to [`Phase::Applying`] and applies its borrowed request directly without
-//! copying or allocating a ticket. When the queue is already
-//! [`Phase::Applying`], the caller enqueues a FIFO [`Ticket`] and waits on its
-//! [`Waiter`]; the current applier drains up to [`GROUP_MAX_REQUESTS`]
-//! groupable tickets (capped at [`GROUP_MAX_BYTES`] of payload), and admits
-//! and applies live, ungated requests in one sequence range per
-//! fitting run, and hands [`Reply::Lead`] to the next waiting ticket (or
-//! returns to [`Phase::Idle`]). Requests larger than [`GROUP_MAX_BYTES`] (or
-//! batches at or above `bulk_ingest_min`) and writes needing the large-write
-//! turn queue without a copy and apply only when promoted to [`Reply::Lead`].
-//! A request held by an ingest gate receives
-//! [`Outcome::Held`] with the observed gate generation, waits outside the queue
-//! until the gate advances, and resubmits while other keys proceed.
+//! A caller that wins the idle queue applies its borrowed request directly.
+//! Contending writers leave FIFO tickets. The applier drains a bounded group,
+//! writes fitting runs in ticket order and hands the turn to the next waiter.
+//! Oversized requests and writes holding the large-write turn keep their
+//! input with the caller until promoted. A gated writer waits outside the
+//! queue and resubmits after the gate generation changes.
 
 use super::*;
 use std::collections::VecDeque;
@@ -718,11 +709,8 @@ impl Core {
         }
     }
 
-    /// The one write function for every single-partition write (a single write
-    /// is a group of one). Drains up to [`GROUP_MAX_REQUESTS`] /
-    /// [`GROUP_MAX_BYTES`] queued tickets, admits and applies each
-    /// run of fitting live ungated requests in one sequence range, rotates on
-    /// misfits, and hands off to the next waiting ticket.
+    /// A fitting run of live, ungated requests shares one sequence range
+    /// and one commit. A rotation starts another run under fresh admission.
     fn apply_group(
         &self,
         p: usize,

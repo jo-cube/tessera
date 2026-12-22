@@ -167,8 +167,8 @@ impl WaitSlot {
 }
 
 impl ReplySender {
-    // Only a split group may retry. An admission error belongs to every
-    // writer still waiting for this group to apply.
+    // A split lets each caller try alone. A pool failure or shutdown
+    // is an answer for every member of the group.
     fn unapplied(&self, error: Option<&UpdateError>, batch: Option<WriteBatch>) {
         self.send(match error {
             Some(error) => Reply::Done(Err(error.clone()), batch),
