@@ -1291,6 +1291,56 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 0);
 }
 
+#[test]
+fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
+    let e = engine(2);
+    let pool = e.core.waves.as_ref();
+    let (resume, go) = std::sync::mpsc::channel::<()>();
+    let go = Mutex::new(go);
+    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        if piece.kind == Kind::Gather {
+            let _ = go.lock().unwrap().recv();
+        }
+        Ok(())
+    }));
+    for name in ["a", "b"] {
+        let ks = e.keyspace(name).unwrap();
+        for i in (0..4).rev() {
+            ks.put(&[i], b"v").unwrap();
+        }
+        e.flush().unwrap();
+    }
+    // `a` falls silent first and keeps a worker busy. That one was asleep
+    // until then to notice, and `b` still has its silence to come.
+    crate::test_support::wait_until(|| pool.state.lock().unwrap().deadlines.is_empty());
+    drop(resume);
+    e.wait_for_compaction().unwrap();
+}
+
+#[test]
+fn parked_workers_still_keep_the_time() {
+    use crate::test_support::wait_until;
+    let e = limited_engine(32 << 20);
+    let (a, b) = (e.keyspace("a").unwrap(), e.keyspace("b").unwrap());
+    let pool = e.core.waves.as_ref();
+    for i in (0..4).rev() {
+        a.put(&[i], b"a").unwrap();
+    }
+    e.flush().unwrap();
+    for i in (0..4).rev() {
+        b.put(&[i], b"b").unwrap();
+    }
+    // The worker lets go of its workspace after the flush has returned.
+    wait_until(|| pool.state.lock().unwrap().reserved == 0);
+    let ledger = e.core.chunks.ledger();
+    let _pin = ledger.charge(Account::Retained, (31 << 20) - ledger.used());
+    pool.quiet_now();
+    e.flush().unwrap();
+    // The gather of `a` has no room. The silence of `b` is noticed even so.
+    wait_until(|| pool.state.lock().unwrap().parked());
+    wait_until(|| pool.state.lock().unwrap().deadlines.is_empty());
+}
+
 fn limited_engine(limit: usize) -> Engine {
     let options = Options {
         memory_limit: Some(limit),

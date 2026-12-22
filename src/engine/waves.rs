@@ -134,7 +134,7 @@ impl Pool {
                     reserved: 0,
                     mode: Mode::Working,
                     tail: Tail::Off,
-                    timer: false,
+                    alarm: None,
                     stop: false,
                     status: worker::BackgroundStatus::default(),
                 }),
@@ -247,8 +247,8 @@ struct State {
     reserved: usize,
     mode: Mode,
     tail: Tail,
-    /// A sleeping worker wakes up for the next deadline.
-    timer: bool,
+    /// The next time that a sleeping worker wakes up by itself.
+    alarm: Option<Instant>,
     /// The engine closes. Workers finish their piece and end, whatever the
     /// mode: a failure still has to reach whoever closes.
     stop: bool,
@@ -263,8 +263,8 @@ enum Mode {
     /// Workers begin what the planner offers, and sleep while it has nothing.
     Working,
     /// Memory lacks room for a single rewrite and nothing is under way that
-    /// could free some. Workers look again when a writer or a dropped
-    /// keyspace wakes them.
+    /// could free some. Workers look again when a writer, a dropped keyspace
+    /// or a deadline wakes them.
     Parked,
     /// A task failed. None is begun until a writer or [`Pool::settle`] resumes
     /// the pool. That writer gets the error, unless it is the first panic,
@@ -492,6 +492,12 @@ impl State {
         self.planner.ready() || !self.training && !self.train_check.is_empty()
     }
 
+    /// Whether a deadline comes before anyone wakes up.
+    fn unwatched(&self) -> Option<Instant> {
+        let deadline = self.earliest_deadline()?;
+        (self.alarm.is_none_or(|alarm| deadline < alarm)).then_some(deadline)
+    }
+
     fn parked(&self) -> bool {
         matches!(self.mode, Mode::Parked)
     }
@@ -577,7 +583,7 @@ impl Pool {
                 if reclaim {
                     s.planner.reclaim();
                 }
-                self.work.notify_all();
+                self.work.notify_one();
             }
             while !s.is_idle() && !s.stop && !core.is_closing() && !s.failed() && used() >= ceiling
             {
@@ -630,7 +636,7 @@ impl Pool {
         s.mode = Mode::Working;
         s.status.last_failure = None;
         core.cohorts.set_failed(false);
-        self.work.notify_all();
+        self.work.notify_one();
     }
 
     pub(super) fn check_writing(&self, core: &Core) -> Result<(), UpdateError> {
@@ -681,7 +687,7 @@ impl Pool {
         if !s.stop && matches!(s.tail, Tail::Off) {
             let watch = TailWatch::new(Instant::now(), self.tail_period, seq, bytes);
             self.set_tail(&mut s, Tail::Armed(watch));
-            self.work.notify_all();
+            self.work.notify_one();
         }
     }
 
@@ -730,7 +736,7 @@ impl Pool {
             },
         );
         drop(s);
-        self.work.notify_all();
+        self.work.notify_one();
     }
 
     /// The caller holds the touched partitions and shared metadata and
@@ -783,7 +789,7 @@ impl Pool {
         core.gates.dir_version.fetch_add(1, Ordering::Release);
         drop(pictures);
         s.unpark();
-        self.work.notify_all();
+        self.work.notify_one();
         retired
     }
 
@@ -863,7 +869,7 @@ impl Pool {
         if let Some(watch) = &space.silence {
             s.deadlines.remove(&(watch.at, id));
         }
-        self.work.notify_all();
+        self.work.notify_one();
         self.done.notify_all();
         Some(space)
     }
@@ -901,7 +907,7 @@ impl Pool {
         if !s.failed() {
             s.unpark();
             s.quiet(None, None);
-            self.work.notify_all();
+            self.work.notify_one();
         }
         while !s.is_idle() && !s.failed() && !s.stop {
             s = usable(self.done.wait(s));
@@ -912,7 +918,7 @@ impl Pool {
     #[cfg(test)]
     pub(super) fn quiet_now(&self) {
         self.lock().quiet(None, None);
-        self.work.notify_all();
+        self.work.notify_one();
     }
 
     /// Explicit eager compaction can pay for a final fold now. Normal
@@ -939,139 +945,129 @@ impl Pool {
         while self.eager(core).unwrap() {}
     }
 
+    /// Waits for the next task, or for the end.
+    ///
+    /// Whoever has something for the workers wakes one. A worker that takes a
+    /// task wakes another if more is left to begin, or a deadline to watch.
     fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
+        let mut rested = false;
         let mut s = self.lock();
         loop {
             if s.stop {
                 return None;
             }
-            if s.failed() {
+            if !s.failed()
+                && let Some(task) = self.choose(core, &mut s, scratch)
+            {
+                let more = s.has_work() || s.unwatched().is_some();
+                drop(s);
+                if more {
+                    self.work.notify_one();
+                }
+                return Some(task);
+            }
+            if !rested {
+                // Hold no memory while asleep, and leave no active table
+                // behind that writers filled during a flush. Then look again.
                 drop(s);
                 scratch.release();
+                self.watch_tail(core);
+                rested = true;
                 s = self.lock();
-                if s.stop {
+                continue;
+            }
+            s = self.sleep(s);
+        }
+    }
+
+    /// Sleeps until woken. The first deadline also ends the sleep of the last
+    /// worker to see it, whatever else keeps that one from working.
+    fn sleep<'a>(&self, mut s: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let Some(at) = s.unwatched().filter(|_| !s.failed()) else {
+            return usable(self.work.wait(s));
+        };
+        s.alarm = Some(at);
+        let delay = at.saturating_duration_since(Instant::now());
+        let woken = self.work.wait_timeout(s, delay);
+        let mut s = usable(woken.map(|(s, _)| s).map_err(|poisoned| {
+            let (s, _) = poisoned.into_inner();
+            PoisonError::new(s)
+        }));
+        if s.alarm == Some(at) {
+            s.alarm = None;
+        }
+        s
+    }
+
+    /// Takes on the most urgent task there is room for.
+    fn choose(&self, core: &Core, s: &mut State, scratch: &mut catalog::Scratch) -> Option<Task> {
+        let now = Instant::now();
+        if !s.deadlines.is_empty() || !s.tidies.is_empty() {
+            let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
+            s.quiet(Some(now), growing);
+        }
+        if let Tail::Armed(watch) = s.tail
+            && now >= watch.next_check
+        {
+            self.set_tail(s, Tail::Checking);
+            return Some(Task::Tail(watch));
+        }
+        let mut drain = false;
+        if let Some(b) = self.budget {
+            let used = core.chunks.ledger().totals().used();
+            let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
+            scratch.limit_gather(b.cache);
+            if left < b.slot && s.has_work() {
+                // Only wait for work already in flight, never for
+                // writers or for a reader to release a picture.
+                if s.reserved != 0 {
                     return None;
                 }
-                if s.failed() {
-                    s = usable(self.work.wait(s));
-                    continue;
+                // With no sibling, let the output occupy the open
+                // chunk and trim the cache before parking. Only a
+                // partially filled last chunk can add more slack.
+                let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
+                    + scratch_bytes(core.target_block_compressed, core.memory_limit);
+                drain = !s.tables.is_empty();
+                if !drain && left < fixed {
+                    s.mode = Mode::Parked;
+                    self.done.notify_all();
+                    return None;
                 }
+                scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
             }
-            if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-                let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
-                s.quiet(Some(Instant::now()), growing);
-            }
-            if let Tail::Armed(watch) = s.tail
-                && Instant::now() >= watch.next_check
-            {
-                self.set_tail(&mut s, Tail::Checking);
-                return Some(Task::Tail(watch));
-            }
-            let mut drain = false;
-            if let Some(b) = self.budget {
-                let used = core.chunks.ledger().totals().used();
-                let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
-                if left < b.slot && s.has_work() {
-                    // Only wait for work already in flight, never for
-                    // writers or for a reader to release a picture.
-                    if s.reserved != 0 {
-                        s = usable(self.work.wait(s));
-                        continue;
-                    }
-                    // With no sibling, let the output occupy the open
-                    // chunk and trim the cache before parking. Only a
-                    // partially filled last chunk can add more slack.
-                    let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
-                        + scratch_bytes(core.target_block_compressed, core.memory_limit);
-                    if s.tables.is_empty() && left < fixed {
-                        s.mode = Mode::Parked;
-                        self.done.notify_all();
-                        s = usable(self.work.wait(s));
-                        continue;
-                    }
-                    drain = !s.tables.is_empty();
-                    scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
-                } else {
-                    scratch.limit_gather(b.cache);
-                }
-                s.unpark();
-            }
-            // At most one worker runs dictionary training asynchronously while
-            // other workers remain free for flushes and merges.
-            if !drain
-                && !s.training
-                && !s.train_check.is_empty()
-                && s.planner.stop().is_none()
-                && s.planner.running() + 1 < core.background_threads
-                && let Some(id) = s.train_check.pop_first()
-            {
-                s.training = true;
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                return Some(Task::Train(id));
-            }
+            s.unpark();
+        }
+        // One worker at most trains a dictionary, while others remain free
+        // for flushes and merges, or when there is nothing else to do.
+        let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
+        let training = |s: &mut State| {
+            let id = (!s.training).then(|| s.train_check.pop_first())??;
+            s.training = true;
+            Some(Task::Train(id))
+        };
+        let piece = |s: &mut State| {
             let piece = if drain {
                 s.planner.drain_table()
             } else {
                 s.planner.claim()
+            }?;
+            let prepare = match s.planner.job_space(piece.job) {
+                Some(id) => !s.spaces[&id].catalog.active(piece.job),
+                None => matches!(s.tables[&piece.job].built, Built::Uncut),
             };
-            if let Some(piece) = piece {
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                let prepare = match s.planner.job_space(piece.job) {
-                    Some(id) => !s.spaces[&id].catalog.active(piece.job),
-                    None => matches!(s.tables[&piece.job].built, Built::Uncut),
-                };
-                if prepare {
-                    s.planner.preparing(piece, true);
-                }
-                return Some(Task::Piece(piece));
+            if prepare {
+                s.planner.preparing(piece, true);
             }
-            if !s.training
-                && let Some(id) = s.train_check.pop_first()
-            {
-                s.training = true;
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                return Some(Task::Train(id));
-            }
-            drop(s);
-            scratch.release();
-            let active_for_tail =
-                (!core.cohorts.has_frozen()).then(|| core.active_charged_approx());
-            s = self.lock();
-            if s.stop || s.failed() || s.has_work() {
-                continue;
-            }
-            if matches!(s.tail, Tail::Off)
-                && !core.cohorts.has_frozen()
-                && let Some((active, slack)) = active_for_tail
-                && active.saturating_add(slack) >= core.quiet_tail_min()
-            {
-                let now = Instant::now();
-                let watch = TailWatch::new(now, self.tail_period, core.current_seq(), active);
-                self.set_tail(&mut s, Tail::Armed(watch));
-            }
-            // One sleeper owns the next transition to Still or tail check.
-            // There is no periodic wakeup once idle below the tail floor.
-            if !s.timer
-                && let Some(at) = s.earliest_deadline()
-            {
-                s.timer = true;
-                let delay = at.saturating_duration_since(Instant::now());
-                let woken = self.work.wait_timeout(s, delay);
-                s = usable(woken.map(|(s, _)| s).map_err(|poisoned| {
-                    let (s, _) = poisoned.into_inner();
-                    PoisonError::new(s)
-                }));
-                s.timer = false;
-            } else {
-                s = usable(self.work.wait(s));
-            }
-        }
+            Some(Task::Piece(piece))
+        };
+        let task = if spare && !drain {
+            training(s).or_else(|| piece(s))
+        } else {
+            piece(s).or_else(|| training(s))
+        }?;
+        s.reserved += self.budget.map_or(0, |b| b.slot);
+        Some(task)
     }
 
     fn run(&self, core: &Core) {
@@ -1105,7 +1101,6 @@ impl Pool {
                 let mut s = self.lock();
                 s.reserved -= b.slot;
                 self.done.notify_all();
-                self.work.notify_all();
                 self.changed(&mut s);
             }
             match outcome {
@@ -1206,7 +1201,6 @@ impl Pool {
     fn tell_failure(&self, core: &Core) {
         core.cohorts.set_failed(true);
         self.done.notify_all();
-        self.work.notify_all();
     }
 
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
@@ -1244,14 +1238,22 @@ impl Pool {
         Ok(())
     }
 
+    /// Arms the watch over what writers left in the active tables while a
+    /// frozen one kept them from it, or before this pool started.
+    fn watch_tail(&self, core: &Core) {
+        if core.cohorts.has_frozen() || self.tail_armed() {
+            return;
+        }
+        let (active, slack) = core.active_charged_approx();
+        if active.saturating_add(slack) >= core.quiet_tail_min() {
+            self.arm_tail(core.current_seq(), active);
+        }
+    }
+
     fn check_tail(&self, core: &Core, watch: TailWatch) {
         let next = self.freeze_quiet_tail(core, watch);
         let mut s = self.lock();
         let next = next.filter(|_| !s.stop);
-        if next.is_some() {
-            // For the sleeper that keeps the time.
-            self.work.notify_all();
-        }
         self.set_tail(&mut s, next.map_or(Tail::Off, Tail::Armed));
         self.changed(&mut s);
     }
@@ -1453,13 +1455,9 @@ impl Pool {
                 s.status.passes += 1;
             }
             self.done.notify_all();
-            // The last gather may have scheduled an earlier deadline
-            // than the one another worker is sleeping on.
-            if s.timer && !s.tidies.is_empty() {
-                self.work.notify_all();
-            }
         } else if s.has_work() {
-            self.work.notify_all();
+            // This worker still has to let go of what it replaced.
+            self.work.notify_one();
         }
     }
 
@@ -1517,7 +1515,7 @@ impl Pool {
         table.built = Built::Slices(plan.clone(), BTreeMap::new());
         s.planner.preparing(piece, false);
         drop(s);
-        self.work.notify_all();
+        self.work.notify_one();
         (cohort, plan)
     }
 
