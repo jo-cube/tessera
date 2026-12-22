@@ -15,7 +15,9 @@ use crate::run::{
 /// One byte in this many is sampled, from `MIN_SAMPLE` to `MAX_SAMPLE` in all.
 const SAMPLED_SHARE: u64 = 16;
 const MIN_SAMPLE: usize = 64 * MIN_DICTIONARY;
-const MAX_SAMPLE: usize = 24 << 20;
+// One FastCover search per sample. Leave room for the held-out blocks
+// and many more training bytes than can fit in the dictionary.
+const MAX_SAMPLE: usize = 64 * MAX_DICTIONARY;
 /// FastCover's frequency tables, contexts and output buffer.
 const TRAINER_WORKSPACE: usize = 16 << 20;
 /// Space for the candidate and its prepared tables, charged separately.
@@ -182,6 +184,7 @@ impl Core {
             arrived,
             previous,
             target: (holding.stored / crate::run::DICTIONARY_MULTIPLE)
+                .min(sample / 8)
                 .clamp(MIN_DICTIONARY, MAX_DICTIONARY),
             context,
             live,

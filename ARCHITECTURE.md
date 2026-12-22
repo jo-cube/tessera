@@ -94,7 +94,10 @@ above them as an already completed gather.
 One worker at a time [trains a dictionary](src/engine/dictionaries.rs)
 in the background. It samples packed blocks and waiting rows in proportion
 to their raw size and holds back every tenth block. Zstandard trains on the
-remaining chunks. The held-out blocks compare that dictionary with the
+remaining chunks. The sample takes one sixteenth of the raw data, bounded
+between 1 and 32 MiB when space allows. The candidate is limited to
+one sixteenth of stored bytes and one eighth of the sample, up to 512 KiB.
+The held-out blocks compare that dictionary with the
 current one and with no dictionary. Each pays its share of the bytes held
 by the dictionary and its prepared tables. A change must save 2 percent
 because it rewrites packed files.
