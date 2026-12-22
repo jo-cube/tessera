@@ -274,7 +274,7 @@ impl Schedule {
             let out = rows.get(end)?;
             if out.id != plan.id
                 || out.form != Form::output(plan.kind)
-                || plan.bottom && !Row::at_bottom(plan.kind, &rows[..at], &rows[at..=end])
+                || !plan.valid_bottom(&rows[..at], &rows[at..=end])
             {
                 return None;
             }

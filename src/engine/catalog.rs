@@ -257,6 +257,68 @@ pub(super) struct Row {
     start: usize,
 }
 
+/// A deletion can disappear only when no older value can resurface.
+/// Flushes must include earlier cohorts still waiting to publish.
+pub(super) enum Coverage<'a> {
+    Flush {
+        first: &'a [u8],
+        high: Option<&'a [u8]>,
+    },
+    Job {
+        kind: Kind,
+        older: &'a [Row],
+        owned: &'a [Row],
+    },
+}
+
+impl Coverage<'_> {
+    pub(super) fn may_forget(self) -> bool {
+        match self {
+            Self::Flush { first, high } => high.is_none_or(|h| first > h),
+            Self::Job {
+                kind: Kind::Fold,
+                older,
+                ..
+            } => older.is_empty(),
+            Self::Job {
+                kind: Kind::Gather,
+                older,
+                owned,
+            } => {
+                if older.is_empty() {
+                    return true;
+                }
+                // Only ordered extensions can arrive below a bottom gather.
+                // They must clear the inputs and any partial output.
+                let high = owned
+                    .iter()
+                    .filter_map(|r| r.files.last().map(File::max_key))
+                    .max();
+                older.iter().all(|r| {
+                    r.form == Form::Stripe
+                        && r.files
+                            .first()
+                            .is_none_or(|f| high.is_none_or(|h| f.bounds().0 > h))
+                })
+            }
+            // Key merges always carry the winning marker forward.
+            Self::Job { .. } => false,
+        }
+    }
+}
+
+impl Plan {
+    fn valid_bottom(&self, older: &[Row], owned: &[Row]) -> bool {
+        !self.bottom
+            || Coverage::Job {
+                kind: self.kind,
+                older,
+                owned,
+            }
+            .may_forget()
+    }
+}
+
 impl Row {
     fn find(rows: &[Self], ids: &[Id]) -> Option<usize> {
         let first = *ids.first()?;
@@ -266,25 +328,6 @@ impl Row {
             .map(|r| r.id)
             .eq(ids.iter().copied())
             .then_some(at)
-    }
-
-    /// Only a disjoint ordered extension can appear below a bottom
-    /// gather after planning. Include its published output in the proof.
-    fn at_bottom(kind: Kind, older: &[Self], owned: &[Self]) -> bool {
-        if older.is_empty() {
-            return matches!(kind, Kind::Gather | Kind::Fold);
-        }
-        let highest = owned
-            .iter()
-            .filter_map(|r| r.files.last().map(File::max_key))
-            .max();
-        kind == Kind::Gather
-            && older.iter().all(|r| {
-                r.form == Form::Stripe
-                    && r.files
-                        .first()
-                        .is_none_or(|f| highest.is_none_or(|h| f.bounds().0 > h))
-            })
     }
 
     /// The first file that can contain this or a later probe.
@@ -806,7 +849,7 @@ impl Picture {
         } else {
             Form::Waiting
         };
-        if plan.bottom && !Row::at_bottom(plan.kind, &self.rows[..at], inputs)
+        if !plan.valid_bottom(&self.rows[..at], inputs)
             || inputs
                 .iter()
                 .any(|r| r.owner.is_some() || r.form != expected)

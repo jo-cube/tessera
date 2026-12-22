@@ -167,11 +167,15 @@ pub(super) struct Plan {
     spaces: BTreeMap<u32, Target>,
 }
 
+enum Destination {
+    Waiting { drop_tombstones: bool },
+    // Extensions always clear the high key. The position affects filters only.
+    Packed { bottom: bool },
+}
+
 struct Target {
     raised: Option<Vec<u8>>,
-    above: bool,
-    drop_tombstones: bool,
-    bottom: bool,
+    destination: Destination,
     dictionary: CapturedDictionary,
     prefix: crate::PrefixFilter,
 }
@@ -245,8 +249,18 @@ impl Bounds {
             let Some(space) = state.spaces.get_mut(&id) else {
                 continue;
             };
-            let empty = space.high.is_none();
-            let above = space.high.as_ref().map_or(ascending, |high| first > *high);
+            let drop_tombstones = catalog::Coverage::Flush {
+                first: &first,
+                high: space.high.as_deref(),
+            }
+            .may_forget();
+            let destination = if drop_tombstones && (space.high.is_some() || ascending) {
+                Destination::Packed {
+                    bottom: state.planner.is_bottom_extension(id),
+                }
+            } else {
+                Destination::Waiting { drop_tombstones }
+            };
             let raised = space
                 .high
                 .as_ref()
@@ -256,15 +270,12 @@ impl Bounds {
                     last
                 });
             let dictionary = space.context.capture();
-            let bottom = above && state.planner.is_bottom_extension(id);
             spaces.insert(
                 id,
                 Target {
                     raised,
-                    above,
-                    drop_tombstones: empty || above,
+                    destination,
                     prefix: space.prefix_rule(),
-                    bottom,
                     dictionary,
                 },
             );
@@ -368,26 +379,28 @@ impl Plan {
             return Ok(());
         };
         let dictionary = &target.dictionary;
-        if target.above {
-            let mut builder = packed(core, dictionary, target.bottom, target.prefix);
+        let keep = matches!(
+            target.destination,
+            Destination::Waiting {
+                drop_tombstones: false
+            }
+        );
+        let rows = rows.filter(|r| keep || !matches!(r.value, Value::Tombstone));
+        if let Destination::Packed { bottom } = target.destination {
+            let mut builder = packed(core, dictionary, bottom, target.prefix);
             let mut bytes = 0;
             for r in rows {
-                // There cannot be an older value for a key above the
-                // high watermark, including in unpublished cohorts.
-                if matches!(r.value, Value::Tombstone) {
-                    continue;
-                }
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
                     slice.push((id, catalog::Data::Packed(builder.finish())));
-                    builder = packed(core, dictionary, target.bottom, target.prefix);
+                    builder = packed(core, dictionary, bottom, target.prefix);
                     bytes = 0;
                 }
                 match builder.add_catalog(r.key, r.seq, r.value) {
                     Ok(()) => {}
                     Err(crate::block::BuildError::RunFull) if bytes != 0 => {
                         slice.push((id, catalog::Data::Packed(builder.finish())));
-                        builder = packed(core, dictionary, target.bottom, target.prefix);
+                        builder = packed(core, dictionary, bottom, target.prefix);
                         bytes = 0;
                         builder.add_catalog(r.key, r.seq, r.value)?;
                     }
@@ -402,13 +415,7 @@ impl Plan {
             let mut encoder =
                 waiting::values::Flush::new(core.encoding, dictionary.active.as_ref());
             let mut streams = Vec::new();
-            let drop_tombstones = target.drop_tombstones;
-            encoder.flush_streams(
-                &core.chunks,
-                target.prefix,
-                rows.filter(|r| !drop_tombstones || !matches!(r.value, Value::Tombstone)),
-                &mut streams,
-            )?;
+            encoder.flush_streams(&core.chunks, target.prefix, rows, &mut streams)?;
             slice.extend(streams.into_iter().map(|s| (id, catalog::Data::Waiting(s))));
         }
         Ok(())
