@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use super::frames;
 use hdrhistogram::Histogram;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -14,6 +15,10 @@ const SCAN_SAMPLE_CAP: usize = 20_000;
 const GET_CHECK_CAP: usize = 10_000;
 const SCAN_CHECK_CAP: usize = 2_000;
 const COUNTED_READS: usize = 20_000;
+/// Raw bytes of whole runs to copy out for the frame split, and of the
+/// frames to split.
+const SEGMENT_BYTES: usize = 3 << 29;
+const SPLIT_BYTES: usize = 256 << 20;
 const READ_WINDOW: Duration = Duration::from_secs(2);
 const SAMPLE_SEED: u64 = 0x8267_6f6e_6f67_6f01;
 
@@ -871,6 +876,9 @@ fn footprint(
     for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
         println!("stripe,{i},{}", stripe_row(l));
     }
+    if std::env::var_os("TESSERA_BENCH_REPLAY_SPLIT").is_some() {
+        split_frames(engine, spaces);
+    }
     let timed = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
     let counted = std::env::var_os("TESSERA_BENCH_REPLAY_COUNTS").is_some();
     let do_reads = timed || counted;
@@ -1064,6 +1072,103 @@ fn count_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Vec
         let kind = if scan { "scan10" } else { "get" };
         for (id, t) in totals.iter().enumerate().filter(|(_, t)| t[0] > 0) {
             println!("counted,{kind},{id},{}", t.map(|n| n.to_string()).join(","));
+        }
+    }
+}
+
+/// The first key of a decoded run block.
+fn first_key(block: &[u8]) -> &[u8] {
+    let number = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
+    let ends = frames::parts(block);
+    if block[0] & 16 != 0 {
+        return &block[16..16 + number(5)];
+    }
+    // The first record shares nothing, so its lengths start with a zero.
+    let lengths = &block[ends[0]..ends[1]];
+    let mut len = usize::from(lengths[1] & 127);
+    if block[0] & 4 != 0 {
+        len = usize::from(lengths[1]);
+    } else {
+        for (i, &byte) in lengths[1..].iter().enumerate() {
+            if i > 0 {
+                len |= usize::from(byte & 127) << (7 * i);
+            }
+            if byte < 128 {
+                break;
+            }
+        }
+    }
+    &block[ends[1]..ends[1] + len]
+}
+
+/// Splits sampled frames of the oldest stripe by keyspace and block part.
+fn split_frames(engine: &Engine, spaces: &[tessera::Keyspace]) {
+    let raw = diagnostics::bottom_raw(engine);
+    let every = raw.div_ceil(SEGMENT_BYTES).max(1);
+    let segments = diagnostics::bottom_segments(engine, every);
+    let sampled: usize = segments.iter().flat_map(|s| &s.blocks).map(Vec::len).sum();
+    let step = sampled.div_ceil(SPLIT_BYTES).max(1);
+    metric("split_every_run", every);
+    metric("split_every_frame", step);
+    let mut reader = engine.reader();
+    let owners: Vec<_> = segments
+        .iter()
+        .map(|segment| {
+            (0..spaces.len())
+                .find(|&id| {
+                    let mut blocks = segment.blocks.iter().take(8);
+                    blocks.all(|b| reader.get(&spaces[id], first_key(b)).unwrap().is_some())
+                })
+                .expect("a keyspace holding the run's keys")
+        })
+        .collect();
+    println!(
+        "frames,space,runs,dictionary,frames,split_frames,records,raw,stored,header_bytes,\
+         huffman_repeated,huffman_fresh,sequence_tables_repeated,sequence_tables_fresh"
+    );
+    println!(
+        "part,space,name,raw,literals,literal_bytes,near_copies,far_copies,near_copied,\
+         far_copied,near_copy_bytes,far_copy_bytes,huffman_bytes,fse_bytes"
+    );
+    for id in 0..spaces.len() {
+        let owned = || {
+            let pairs = segments.iter().zip(&owners);
+            pairs.filter(|&(_, &owner)| owner == id).map(|(s, _)| s)
+        };
+        let split = frames::split(owned(), step);
+        println!(
+            "frames,{id},{},{},{},{},{},{},{},{:.1},{},{},{},{}",
+            owned().count(),
+            owned().map(|s| s.dictionary.len()).max().unwrap_or(0),
+            split.frames,
+            split.split_frames,
+            split.records,
+            split.raw,
+            split.stored,
+            split.header_bits / 8.0,
+            split.literal_sections[0],
+            split.literal_sections[1],
+            split.sequence_tables[0],
+            split.sequence_tables[1],
+        );
+        for (name, [frames, records, raw, stored]) in frames::CLASSES.iter().zip(split.classes) {
+            println!("class,{id},{name},{frames},{records},{raw},{stored}");
+        }
+        for (name, p) in frames::PARTS.iter().zip(&split.parts) {
+            println!(
+                "part,{id},{name},{},{},{:.1},{},{},{},{},{:.1},{:.1},{:.1},{:.1}",
+                p.raw,
+                p.literals,
+                p.literal_bits as f64 / 8.0,
+                p.copies[0],
+                p.copies[1],
+                p.copied[0],
+                p.copied[1],
+                p.copy_bits[0] as f64 / 8.0,
+                p.copy_bits[1] as f64 / 8.0,
+                p.huffman_bits / 8.0,
+                p.fse_bits / 8.0,
+            );
         }
     }
 }

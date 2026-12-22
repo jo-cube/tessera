@@ -169,6 +169,12 @@ These variables add measurements that need no clock:
 - `TESSERA_BENCH_REPLAY_COUNTS=1` makes one pass over 20,000 sampled live
   keys: `counted` lines give the blocks and decoded bytes of a hit and of a
   scan of ten records, by keyspace.
+- `TESSERA_BENCH_REPLAY_SPLIT=1` decodes sampled frames of the oldest stripe
+  and charges every stored bit to the part of the block it produces: header
+  and restarts, record lengths, key bytes or values. A sequence belongs to the
+  part its copy starts in; copies from the block (`near`) and from the
+  dictionary (`far`) are kept apart. Table descriptions are shared out by the
+  bits coded with them. The decoder checks every frame against its block.
 - `TESSERA_BENCH_REPLAY_UNLINK=1` deletes the staged oplog once it is in
   memory. Use it with one cell per workload.
 

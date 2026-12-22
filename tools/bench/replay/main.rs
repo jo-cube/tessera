@@ -4,6 +4,7 @@
 #[path = "../../memory.rs"]
 mod memory;
 
+mod frames;
 mod replay;
 
 fn main() {
