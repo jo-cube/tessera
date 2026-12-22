@@ -44,8 +44,9 @@ pub struct Split {
     /// Zstandard block and section headers, initial states and padding.
     pub header_bits: f64,
     pub parts: [Part; 4],
-    /// Frames, records, decoded and stored bytes by [`CLASSES`].
-    pub classes: [[u64; 4]; 3],
+    /// Frames, records, decoded and stored bytes by [`CLASSES`], and frames
+    /// right after a block of at least 4 records.
+    pub classes: [[u64; 5]; 3],
     /// Compressed literal sections, those with a new Huffman table, and
     /// sequence tables by whether they are described anew.
     pub literal_sections: [u64; 2],
@@ -588,7 +589,14 @@ impl Walk<'_> {
 
 impl Split {
     /// Adds one frame, given with the headers its stored form implies.
-    fn add(&mut self, frame: &[u8], block: &[u8], dictionary: &Dictionary, defaults: &[Fse; 3]) {
+    fn add(
+        &mut self,
+        frame: &[u8],
+        block: &[u8],
+        after_4: bool,
+        dictionary: &Dictionary,
+        defaults: &[Fse; 3],
+    ) {
         let ends = parts(block);
         let mut walk = Walk {
             block,
@@ -688,9 +696,10 @@ impl Split {
             (_, 4..) => 1,
             _ => 2,
         };
-        for (total, n) in self.classes[class]
-            .iter_mut()
-            .zip([1, records, raw, stored])
+        for (total, n) in
+            self.classes[class]
+                .iter_mut()
+                .zip([1, records, raw, stored, u64::from(after_4)])
         {
             *total += n;
         }
@@ -704,10 +713,12 @@ pub fn split<'a>(segments: impl Iterator<Item = &'a SegmentSample>, step: usize)
     let mut ordinal = 0usize;
     for segment in segments {
         let dictionary = Dictionary::read(&segment.dictionary);
+        let mut after_4 = false;
         for (frame, block) in segment.frames.iter().zip(&segment.blocks) {
             if ordinal.is_multiple_of(step) {
-                out.add(frame, block, &dictionary, &defaults);
+                out.add(frame, block, after_4, &dictionary, &defaults);
             }
+            after_4 = little(&block[1..5]) >= 4;
             ordinal += 1;
         }
     }

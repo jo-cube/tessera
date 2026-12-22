@@ -1154,8 +1154,10 @@ fn split_frames(engine: &Engine, spaces: &[tessera::Keyspace]) {
             split.sequence_tables[0],
             split.sequence_tables[1],
         );
-        for (name, [frames, records, raw, stored]) in frames::CLASSES.iter().zip(split.classes) {
-            println!("class,{id},{name},{frames},{records},{raw},{stored}");
+        for (name, [frames, records, raw, stored, after_4]) in
+            frames::CLASSES.iter().zip(split.classes)
+        {
+            println!("class,{id},{name},{frames},{records},{raw},{stored},{after_4}");
         }
         for (name, p) in frames::PARTS.iter().zip(&split.parts) {
             println!(
