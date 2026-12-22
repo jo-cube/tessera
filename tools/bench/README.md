@@ -175,6 +175,10 @@ These variables add measurements that need no clock:
   part its copy starts in; copies from the block (`near`) and from the
   dictionary (`far`) are kept apart. Table descriptions are shared out by the
   bits coded with them. The decoder checks every frame against its block.
+- `TESSERA_BENCH_REPLAY_DUMP=DIR` writes the live records of each keyspace in
+  key order as separate files: values, keys, front-coded keys, their lengths
+  and, for fixed widths, values by byte position. Compress them whole for a
+  floor. They are uncompressed, so point it at a RAM disk.
 - `TESSERA_BENCH_REPLAY_UNLINK=1` deletes the staged oplog once it is in
   memory. Use it with one cell per workload.
 

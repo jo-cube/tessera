@@ -624,6 +624,9 @@ pub fn run() {
     for error in &errors {
         println!("error,{error}");
     }
+    if let Ok(folder) = std::env::var("TESSERA_BENCH_REPLAY_DUMP") {
+        dump(&engine, &spaces, &folder);
+    }
     if check && errors.is_empty() {
         let mut reader = engine.reader();
         for (&(ks, key), &value) in &oracle {
@@ -1169,6 +1172,61 @@ fn split_frames(engine: &Engine, spaces: &[tessera::Keyspace]) {
                 p.huffman_bits / 8.0,
                 p.fse_bits / 8.0,
             );
+        }
+    }
+}
+
+/// Writes each keyspace's live records in key order as separate streams:
+/// values, keys, front-coded keys, all lengths, and fixed-width values by
+/// byte position.
+fn dump(engine: &Engine, spaces: &[tessera::Keyspace], folder: &str) {
+    use std::io::Write;
+    fn length(out: &mut impl Write, mut n: usize) {
+        while n >= 128 {
+            out.write_all(&[n as u8 | 128]).unwrap();
+            n >>= 7;
+        }
+        out.write_all(&[n as u8]).unwrap();
+    }
+    let mut reader = engine.reader();
+    for (id, space) in spaces.iter().enumerate() {
+        let create = |name: &str| {
+            let path = std::path::Path::new(folder).join(format!("{id}.{name}"));
+            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).unwrap())
+        };
+        let mut keys = create("keys");
+        let mut values = create("values");
+        let mut key_lengths = create("key_lengths");
+        let mut value_lengths = create("value_lengths");
+        let mut shared = create("shared");
+        let mut suffixes = create("suffixes");
+        let mut fixed = Some(Vec::new());
+        let mut width = None;
+        let mut last = Vec::new();
+        let mut scan = reader.prefix(space, b"");
+        while let Some((k, v)) = scan.next().unwrap() {
+            let common = last.iter().zip(k).take_while(|(a, b)| a == b).count();
+            length(&mut shared, common);
+            suffixes.write_all(&k[common..]).unwrap();
+            length(&mut key_lengths, k.len());
+            length(&mut value_lengths, v.len());
+            keys.write_all(k).unwrap();
+            values.write_all(v).unwrap();
+            last.clear();
+            last.extend_from_slice(k);
+            if *width.get_or_insert(v.len()) != v.len() || !(2..=64).contains(&v.len()) {
+                fixed = None;
+            }
+            if let Some(fixed) = &mut fixed {
+                fixed.extend_from_slice(v);
+            }
+        }
+        if let (Some(fixed), Some(width)) = (fixed, width) {
+            let mut planes = create("planes");
+            for at in 0..width {
+                let plane: Vec<u8> = fixed.iter().skip(at).step_by(width).copied().collect();
+                planes.write_all(&plane).unwrap();
+            }
         }
     }
 }
