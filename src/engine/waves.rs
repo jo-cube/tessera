@@ -644,7 +644,13 @@ impl Pool {
             pictures.insert(id, picture);
         }
         commit(seq);
+        // Pin steps 1 and 5. Only extend an unbroken published prefix.
+        // A disjoint put may have taken an earlier sequence and still
+        // need its table. Publish coverage after invalidating old pictures.
         core.gates.dir_version.fetch_add(1, Ordering::Release);
+        if self.published.load(Ordering::Relaxed) == seq - 1 {
+            self.published.store(seq, Ordering::Release);
+        }
         drop(pictures);
         s.unpark();
         self.work.notify_one();
@@ -712,6 +718,7 @@ impl Pool {
         let mut s = self.lock();
         let space = s.spaces.remove(&id)?;
         let mut pictures = self.pictures.lock().unwrap();
+        // Pin step 2. The caller holds shared through this removal.
         let old = pictures.live.remove(&id);
         #[cfg(feature = "diagnostics")]
         diagnostics::observe_catalog(id, old.as_deref(), None);
@@ -1200,6 +1207,7 @@ impl Pool {
                 .finish(planner, piece, output)
                 .map_err(catalog_error)?;
             self.show(id, &space.catalog);
+            // Pin step 5. Invalidate a cached picture after the swap.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             let dict_raced =
                 piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured;

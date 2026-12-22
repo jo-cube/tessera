@@ -387,3 +387,57 @@ fn read_during_bulk_publication(snapshot: bool) {
         "snapshot={snapshot}, {found:?}"
     );
 }
+
+#[test]
+fn bulk_loads_skip_tables_only_when_files_cover_every_write() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    for key in [b"a", b"b", b"c"] {
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, key, key);
+        let seq = engine.ingest_sorted(&batch).unwrap();
+        let snap = engine.snapshot();
+        assert_eq!(snap.last_seq(), seq);
+        assert_eq!(snap.reader().get(&ks, key).unwrap(), Some(key.as_slice()));
+        assert_eq!(snap.view.tables.is_empty(), key != b"c");
+        if key == b"b" {
+            ks.put(b"other", b"active").unwrap();
+        }
+    }
+    assert_eq!(
+        engine.reader().get(&ks, b"other").unwrap(),
+        Some(&b"active"[..])
+    );
+}
+
+#[test]
+fn a_snapshot_during_drop_releases_the_dropped_picture() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    ks.put(b"k", b"v").unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let core = &engine.core;
+    let before = engine.snapshot();
+    // Pause the drop between removing the name and removing the picture.
+    let parts = core.write_all_partitions();
+    let mut shared = core.write_shared();
+    assert!(shared.remove_keyspace("items", &core.gates.dir_version));
+    let after = std::thread::scope(|scope| {
+        let reads = &core.resources.catalog_read_locks;
+        let n = reads.load(Ordering::Relaxed);
+        let taking = scope.spawn(|| engine.snapshot());
+        crate::test_support::wait_until(|| reads.load(Ordering::Relaxed) > n);
+        let retired = core.waves.remove(core, ks.id());
+        drop(shared);
+        drop(parts);
+        drop(retired);
+        taking.join().unwrap()
+    });
+    assert_eq!(before.reader().get(&ks, b"k").unwrap(), Some(&b"v"[..]));
+    assert_eq!(
+        after.reader().get(&ks, b"k").unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    assert!(!after.view.pictures.contains_key(&ks.id()));
+}

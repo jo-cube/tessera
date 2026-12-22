@@ -175,6 +175,7 @@ impl Pool {
             shared.flush_totals.add(report);
             // Invalidate before removing the frozen table. Readers that
             // miss it must already see the new picture generation.
+            // Pin steps 3 and 5. Invalidate between showing and retiring.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             let release = core.cohorts.publish(&table.cohort);
             self.published.store(table.through, Ordering::Release);
