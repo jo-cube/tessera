@@ -301,3 +301,17 @@ fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
         .with_buffers(|buffers| buffers.lower = vec![0; 8192]);
     assert_eq!((shared_writes::this_thread() - before).global, 1);
 }
+
+#[test]
+fn an_idle_reader_releases_an_oversized_snapshot_value() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    let big = vec![7; RETAINED_BYTES + 1];
+    ks.put(b"big", &big).unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.reader().get(&ks, b"big").unwrap(),
+        Some(big.as_slice())
+    );
+    assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
+}

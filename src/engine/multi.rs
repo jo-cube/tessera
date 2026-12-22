@@ -175,16 +175,12 @@ impl Workspace {
             let key = keys[i].as_ref();
             let p = self.partitions.get(i).copied().unwrap_or(0);
             let hit = &mut self.hits[i];
-            for table in tables(p) {
-                if table
-                    .read(prefix.key(key), |v| {
-                        hit.set(v.value, Source::TableOrCache, &mut self.values)
-                    })
-                    .is_some()
-                {
-                    self.unresolved -= 1;
-                    break;
-                }
+            if tables::lookup(tables(p), prefix.key(key), |v| {
+                hit.set(v.value, Source::TableOrCache, &mut self.values)
+            })
+            .is_some()
+            {
+                self.unresolved -= 1;
             }
         }
         if self.unresolved > 0
@@ -291,16 +287,16 @@ impl Workspace {
         keys: &[K],
         view: &View,
         partition: PartitionKey,
-        prefix: KeyPrefix,
+        id: u32,
     ) -> Result<(), ReadError> {
         self.prepare(keys);
         let count = view.part_ranges.len();
         self.route_keys(keys, partition, count);
         self.cut(
             keys,
-            prefix,
+            KeyPrefix::new(id),
             |p| view.tables_for(p),
-            view.picture(prefix),
+            view.picture(id),
             None,
         )
     }

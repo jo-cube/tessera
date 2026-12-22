@@ -3,6 +3,16 @@ use super::read::Limit;
 use super::*;
 use crate::memtable::Cursor;
 
+/// Apply `read` to the newest match. A tombstone also ends the search.
+#[inline]
+pub(super) fn lookup<R>(
+    tables: &[TableView],
+    key: Key<'_>,
+    mut read: impl FnMut(Version<'_>) -> R,
+) -> Option<R> {
+    tables.iter().find_map(|table| table.read(key, &mut read))
+}
+
 /// A table's next record within the scan's limit.
 #[derive(Default)]
 struct TableCursor {

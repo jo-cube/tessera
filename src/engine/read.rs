@@ -37,10 +37,8 @@ enum Visible {
 }
 
 impl View {
-    pub(super) fn picture(&self, prefix: KeyPrefix) -> Option<&catalog::Picture> {
-        let pictures = &self.pictures;
-        let (id, _) = KeyPrefix::split(prefix.as_bytes())?;
-        pictures.get(&id).map(Arc::as_ref)
+    pub(super) fn picture(&self, id: u32) -> Option<&catalog::Picture> {
+        self.pictures.get(&id).map(Arc::as_ref)
     }
 
     pub(super) fn tables_for(&self, partition: usize) -> &[TableView] {
@@ -67,72 +65,15 @@ impl View {
         let Visible::Live = self.visible(keyspace) else {
             return Ok(None);
         };
-        self.get_in_tables(
+        point_read(
             &self.tables,
+            self.picture(keyspace),
             KeyPrefix::new(keyspace),
             key,
-            logical,
+            &mut logical.key,
             &mut None,
-            None,
+            (None, None),
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn get_in<'r>(
-        &'r self,
-        partition: usize,
-        prefix: KeyPrefix,
-        key: &[u8],
-        logical: &'r mut LogicalWorkspace,
-        point: &mut Option<Box<catalog::read::Point>>,
-        blocks: Option<&BlockCache>,
-    ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        self.get_in_tables(
-            self.tables_for(partition),
-            prefix,
-            key,
-            logical,
-            point,
-            blocks,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn get_in_tables<'r>(
-        &'r self,
-        tables: &'r [TableView],
-        prefix: KeyPrefix,
-        key: &[u8],
-        logical: &'r mut LogicalWorkspace,
-        point: &mut Option<Box<catalog::read::Point>>,
-        blocks: Option<&BlockCache>,
-    ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        let stored = prefix.key(key);
-        let copied = &mut logical.key;
-        let mut copy = |version: Version<'_>| {
-            let Value::Bytes(bytes) = version.value else {
-                return None;
-            };
-            copied.clear();
-            copied.extend_from_slice(bytes);
-            Some(version.seq)
-        };
-        let mut found = tables
-            .iter()
-            .find_map(|table| table.read(stored, &mut copy));
-        if found.is_none()
-            && let Some(picture) = self.picture(prefix)
-        {
-            let point = point.get_or_insert_default();
-            found = Some(point.lookup(picture, key, blocks)?.and_then(copy));
-        }
-        match found {
-            Some(seq) => Ok(seq.map(|seq| LiveValue {
-                seq,
-                value: &logical.key,
-            })),
-            None => Ok(None),
-        }
     }
 
     /// The one keyspace live in the view, for tests of one keyspace, or
@@ -197,7 +138,7 @@ impl Snapshot {
         let mut scratch = None;
         let mut scan = Scan::new(
             &self.view.tables,
-            self.view.picture(limit.prefix),
+            self.view.picture(id),
             (limit, None),
             &mut logical,
             &mut spare,
@@ -316,16 +257,6 @@ impl Core {
             point,
             ..
         } = buffers;
-        let stored = KeyPrefix::new(keyspace);
-        let stored = stored.key(key);
-        let mut copy = |v: Version<'_>| match v.value {
-            Value::Bytes(bytes) => {
-                value.clear();
-                value.extend_from_slice(bytes);
-                true
-            }
-            Value::Tombstone => false,
-        };
         let pool = &self.waves;
         let cache = self.reader_cache(cache_slot);
         let _open = cache.enter(shared)?;
@@ -333,49 +264,76 @@ impl Core {
         if !live.load(Ordering::Acquire) {
             return Err(UpdateError::KeyspaceDropped.into());
         }
-        let in_memory =
-            (pins.tables(Some(partition)).iter()).find_map(|table| table.read(stored, &mut copy));
-        let result = match (in_memory, pins.picture(keyspace)) {
-            (Some(present), _) => Ok(present),
-            (None, Some(picture)) => {
-                if let Some(records) = &self.records {
-                    value.clear();
-                    value.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
-                    value.extend_from_slice(key);
-                    if let Some(present) = records.get(value, 0, picture.generation) {
-                        pins.put(self, cache);
-                        return Ok(present.then_some(&value[..]));
-                    }
-                }
-                point
-                    .get_or_insert_default()
-                    .lookup(picture, key, self.blocks.as_deref())
-                    .map(|found| {
-                        let bytes = found.and_then(|v| match v.value {
-                            Value::Bytes(bytes) => Some(bytes),
-                            Value::Tombstone => None,
-                        });
-                        if let Some(records) = &self.records {
-                            #[cfg(test)]
-                            self.run_before_record();
-                            records.insert(value, picture.generation, bytes);
-                        }
-                        if let Some(bytes) = bytes {
-                            value.clear();
-                            value.extend_from_slice(bytes);
-                        }
-                        bytes.is_some()
-                    })
-            }
-            (None, None) => Ok(false),
-        };
+        let result = point_read(
+            pins.tables(Some(partition)),
+            pins.picture(keyspace),
+            KeyPrefix::new(keyspace),
+            key,
+            value,
+            point,
+            (self.blocks.as_deref(), Some(self)),
+        );
         pins.put(self, cache);
-        Ok(result.map_err(ReadError::from)?.then_some(&value[..]))
+        Ok(result?.map(|found| found.value))
     }
 
     pub(super) fn snapshot(&self) -> View {
         pins::Pins::snapshot(self, &self.waves)
     }
+}
+
+/// First match wins, including a deletion. Only the answer below all
+/// tables is stable for the picture's generation. Snapshots use the block
+/// cache but never consult or populate the latest record cache.
+#[inline]
+fn point_read<'r>(
+    tables: &[TableView],
+    picture: Option<&catalog::Picture>,
+    prefix: KeyPrefix,
+    key: &[u8],
+    value: &'r mut Vec<u8>,
+    point: &mut Option<Box<catalog::read::Point>>,
+    (blocks, latest): (Option<&BlockCache>, Option<&Core>),
+) -> Result<Option<LiveValue<'r>>, ReadError> {
+    let copy = |v: Version<'_>, value: &mut Vec<u8>| {
+        let Value::Bytes(bytes) = v.value else {
+            return None;
+        };
+        value.clear();
+        value.extend_from_slice(bytes);
+        Some(v.seq)
+    };
+    let seq = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v, value)) {
+        hit
+    } else if let Some(picture) = picture {
+        let records = latest.and_then(|core| core.records.as_ref());
+        if let Some(records) = records {
+            value.clear();
+            value.extend_from_slice(prefix.as_bytes());
+            value.extend_from_slice(key);
+            if let Some(present) = records.get(value, 0, picture.generation) {
+                // Only snapshot tests inspect sequence numbers.
+                return Ok(present.then_some(LiveValue { seq: 0, value }));
+            }
+        }
+        let found = point.get_or_insert_default().lookup(picture, key, blocks)?;
+        if let Some(records) = records {
+            #[cfg(test)]
+            latest.unwrap().run_before_record();
+            let bytes = found.and_then(|v| match v.value {
+                Value::Bytes(bytes) => Some(bytes),
+                Value::Tombstone => None,
+            });
+            records.insert(value, picture.generation, bytes);
+        }
+        found.and_then(|v| copy(v, value))
+    } else {
+        None
+    };
+    Ok(seq.map(|seq| LiveValue {
+        seq,
+        value: &*value,
+    }))
 }
 
 impl ReaderCache {
@@ -800,17 +758,16 @@ impl<'a> Reader<'a> {
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
                 match snapshot.view.visible(keyspace.id()) {
-                    Visible::Live => Ok(snapshot
-                        .view
-                        .get_in(
-                            keyspace.partition_of(key),
-                            KeyPrefix::new(keyspace.id()),
-                            key,
-                            &mut self.buffers.logical,
-                            &mut self.buffers.point,
-                            snapshot.blocks.as_deref(),
-                        )?
-                        .map(|found| found.value)),
+                    Visible::Live => Ok(point_read(
+                        snapshot.view.tables_for(keyspace.partition_of(key)),
+                        snapshot.view.picture(keyspace.id()),
+                        KeyPrefix::new(keyspace.id()),
+                        key,
+                        &mut self.buffers.value,
+                        &mut self.buffers.point,
+                        (snapshot.blocks.as_deref(), None),
+                    )?
+                    .map(|found| found.value)),
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
                 }
@@ -879,7 +836,7 @@ impl<'a> Reader<'a> {
                             &resolved.keys,
                             &snapshot.view,
                             keyspace.partition_key(),
-                            KeyPrefix::new(keyspace.id()),
+                            keyspace.id(),
                         )?;
                     }
                     Visible::Later => multi.prepare_empty(keys.len()),
@@ -983,7 +940,7 @@ impl<'a> Reader<'a> {
                             Some(p) => snapshot.view.tables_for(p),
                             None => &snapshot.view.tables[..],
                         };
-                        Ok(Some((tables, snapshot.view.picture(limit.prefix))))
+                        Ok(Some((tables, snapshot.view.picture(keyspace.id()))))
                     }
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
