@@ -691,7 +691,8 @@ impl Pool {
         self.show(id, catalog);
     }
 
-    pub(super) fn remove(&self, id: u32) -> Option<Space> {
+    pub(super) fn remove(&self, core: &Core, id: u32) -> Option<Space> {
+        let _witness = Witness(self, core);
         let mut s = self.lock();
         let space = s.spaces.remove(&id)?;
         let mut pictures = self.pictures.lock().unwrap();
@@ -703,6 +704,8 @@ impl Pool {
         if matches!(s.mode, Mode::Broken) {
             return Some(space);
         }
+        #[cfg(test)]
+        self.run_under_lock();
         s.planner.drop_space(id);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {

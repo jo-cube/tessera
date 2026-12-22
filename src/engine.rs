@@ -1153,7 +1153,7 @@ impl Core {
         if !shared.remove_keyspace(name, &self.gates.dir_version) {
             return false;
         }
-        let retired = self.waves.remove(id);
+        let retired = self.waves.remove(self, id);
         drop(shared);
         drop(_parts);
         drop(retired);

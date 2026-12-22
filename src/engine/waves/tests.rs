@@ -1782,3 +1782,24 @@ fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
     let recovered = Engine::open(&dir.0, Options::default()).unwrap();
     assert_eq!(recovered.ks().get(b"k").unwrap().unwrap(), b"new");
 }
+
+#[test]
+fn a_panic_removing_a_space_signals_pool_failure_to_writers() {
+    let e = engine(1);
+    let ks = e.ks();
+    ks.put(b"k", b"v").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pool = &e.core.waves;
+    *pool.under_lock.lock().unwrap() = Some(Box::new(|| panic!("injected during removal")));
+    std::thread::scope(|scope| {
+        assert!(
+            scope
+                .spawn(|| pool.remove(&e.core, ks.id()))
+                .join()
+                .is_err()
+        );
+    });
+    assert!(e.core.cohorts.failed());
+    assert_eq!(e.core.check_writing(), Err(UpdateError::Worker));
+}
