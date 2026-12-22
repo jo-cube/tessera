@@ -119,7 +119,7 @@ impl Pool {
             );
             state.writing(core, id, live, now, Writers::Light);
         }
-        state.planner.restore_progress(tables, bytes)?;
+        state.planner.check_restored(tables, bytes)?;
         if !input.0.is_empty() || !waiting.keys.is_empty() {
             return None;
         }
@@ -182,7 +182,7 @@ impl Snapshot {
                 return None;
             }
         }
-        planner.restore_progress(tables, bytes)?;
+        planner.check_restored(tables, bytes)?;
         Some(out.0)
     }
 }

@@ -391,7 +391,7 @@ fn reload(
     let mut input = Decoder(&saved.0);
     let restored = Catalog::restore(pool, space, &mut reader, &mut input, runs, &mut keys, high)?;
     let (tables, bytes) = planner.wave_progress();
-    reader.restore_progress(tables, bytes)?;
+    reader.check_restored(tables, bytes)?;
     (input.0.is_empty() && keys.is_empty()).then_some(restored)
 }
 

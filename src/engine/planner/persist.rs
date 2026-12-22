@@ -25,18 +25,19 @@ impl Planner {
         self.last_id
     }
 
-    /// A cohort can cross spaces and several cohorts can share a merged
-    /// key stream. Neither the largest part nor their sum gives the number
-    /// of cohorts accepted since the wave started.
+    /// The most tables that any part of the open wave has data from, and the
+    /// bytes of all parts. Both follow from the restored parts again.
     pub(in crate::engine) fn wave_progress(&self) -> (usize, u64) {
-        if self.wave.is_empty() {
-            (0, 0)
-        } else {
-            (self.wave_tables, self.wave_size)
-        }
+        let parts = self.wave.spaces.iter().map(|id| &self.spaces[id].open);
+        (
+            parts.map(|part| part.tables).max().unwrap_or(0),
+            self.wave.size,
+        )
     }
 
-    pub(in crate::engine) fn restore_progress(&mut self, tables: usize, bytes: u64) -> Option<()> {
+    /// Checks the restored keyspaces together, once all are there, and what
+    /// was saved of the wave against its parts.
+    pub(in crate::engine) fn check_restored(&self, tables: usize, bytes: u64) -> Option<()> {
         // Gathers that finished out of order join the packed total only
         // when their predecessors finish. Include them in the bound now.
         let mut packed = self.packed;
@@ -45,18 +46,12 @@ impl Planner {
                 packed = packed.checked_add(stripe.size)?;
             }
         }
-        if packed > i64::MAX as u64 / 4
-            || self.wave.is_empty() != (tables == 0)
-            || tables == 0 && bytes != 0
-            || tables < self.wave_tables
-            || tables > u32::MAX as usize
-            || bytes > i64::MAX as u64 / 4
-        {
-            return None;
-        }
-        self.wave_tables = tables;
-        self.wave_size = bytes;
-        Some(())
+        let (most, _) = self.wave_progress();
+        (packed <= i64::MAX as u64 / 4
+            && tables >= most
+            && (tables == 0) == (most == 0)
+            && (tables > 0 || bytes == 0))
+            .then_some(())
     }
 
     pub(in crate::engine) fn start_at(&mut self, id: Id) -> Option<()> {
@@ -188,10 +183,10 @@ impl Planner {
             }
             if open {
                 if part.tables > 0 {
-                    self.wave.insert(id);
-                    self.wave_tables = self.wave_tables.max(part.tables);
-                    self.open_records = self.open_records.checked_add(part.records)?;
-                    self.open_cost = self.open_cost.checked_add(part.cost)?;
+                    self.wave.spaces.insert(id);
+                    self.wave.size += part.size;
+                    self.wave.cost += part.cost;
+                    self.wave.records += part.records;
                 }
                 space.open = part;
             } else {
@@ -337,7 +332,7 @@ mod tests {
         reader.start_at(100)?;
         reader.restore_space(1, &mut Decoder(&saved.0))?;
         let (tables, bytes) = reader.wave_progress();
-        reader.restore_progress(tables, bytes)?;
+        reader.check_restored(tables, bytes)?;
         Some(reader)
     }
 

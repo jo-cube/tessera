@@ -423,6 +423,26 @@ struct Part {
     records: u64,
 }
 
+/// The open parts of all keyspaces, and what they hold together. A part that
+/// is sealed or dropped takes its share with it.
+#[derive(Debug, Default, PartialEq)]
+struct Wave {
+    spaces: BTreeSet<SpaceId>,
+    size: u64,
+    cost: u64,
+    records: u64,
+}
+
+impl Wave {
+    fn remove(&mut self, space: SpaceId, part: &Part) {
+        if self.spaces.remove(&space) {
+            self.size -= part.size;
+            self.cost -= part.cost;
+            self.records -= part.records;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stripe {
     id: Id,
@@ -573,15 +593,10 @@ pub(super) struct Planner {
     folds: Lane,
     /// Folds that only tidy up.
     tidy: Lane,
-    /// Keyspaces with data in the open wave, and the tables and bytes it took.
-    wave: BTreeSet<SpaceId>,
-    wave_tables: usize,
-    wave_size: u64,
-    /// Waiting reservation in the open parts, and in all unfinished parts.
-    open_cost: u64,
+    wave: Wave,
+    /// Waiting reservation in all unfinished parts, the open ones included.
     waiting_cost: u64,
     /// Bound gather work separately, even if the waiting files are tiny.
-    open_records: u64,
     waiting_records: u64,
     /// Raw bytes in all published stripes.
     packed: u64,
@@ -614,12 +629,8 @@ impl Planner {
             gathers: Lane::default(),
             folds: Lane::default(),
             tidy: Lane::default(),
-            wave: BTreeSet::new(),
-            wave_tables: 0,
-            wave_size: 0,
-            open_cost: 0,
+            wave: Wave::default(),
             waiting_cost: 0,
-            open_records: 0,
             waiting_records: 0,
             packed: 0,
             waiting: 0,
@@ -659,12 +670,8 @@ impl Planner {
             return;
         };
         self.packed -= gone.packed();
-        self.waiting -= gone.open.size;
-        self.open_cost -= gone.open.cost;
-        self.waiting_cost -= gone.open.cost;
-        self.open_records -= gone.open.records;
-        self.waiting_records -= gone.open.records;
-        for part in &gone.sealed {
+        self.wave.remove(space, &gone.open);
+        for part in gone.sealed.iter().chain([&gone.open]) {
             self.waiting_cost -= part.cost;
             self.waiting_records -= part.records;
             self.waiting -= match part.stage {
@@ -674,7 +681,6 @@ impl Planner {
             };
         }
         self.jobs.retain(|_, job| job.plan.space != space);
-        self.wave.remove(&space);
         self.pressing -= usize::from(gone.writers == Writers::Pressing);
         self.count_ceiling(gone.stop, None);
     }
@@ -715,12 +721,10 @@ impl Planner {
 
     /// Gather the waiting rows without declaring busy writers quiet.
     pub(super) fn seal_wave(&mut self) {
-        for id in std::mem::take(&mut self.wave) {
+        while let Some(&id) = self.wave.spaces.first() {
             self.seal(id);
             self.review(id);
         }
-        self.wave_tables = 0;
-        self.wave_size = 0;
     }
 
     /// Before refusal, refresh old dictionaries and remove hidden data.
@@ -1069,7 +1073,7 @@ impl Planner {
         let tables: u64 = self.tables.iter().map(|table| table.size).sum();
         // Dropping a keyspace may shrink the budget below the open part.
         // Wait for a gather only if some reservation is already sealed.
-        let sealed = self.waiting_cost > self.open_cost;
+        let sealed = self.waiting_cost > self.wave.cost;
         if self.many_runs > 0 {
             Some(Stop::Runs)
         } else if self.many_stripes > 0 {
@@ -1152,6 +1156,8 @@ impl Planner {
     /// Adds a flushed table to the open wave, and seals the wave if full.
     fn publish(&mut self, table: Table) -> Published {
         let mut extended = Vec::new();
+        // The most tables that any part has data from.
+        let mut tables = 0;
         self.gathers.charge(table.size, &self.jobs);
         self.folds.charge(table.size, &self.jobs);
         for held in table.held.expect("assembled table") {
@@ -1187,33 +1193,27 @@ impl Planner {
                 space.open.size += held.size;
                 space.open.cost += held.waiting_cost;
                 space.open.records += held.records;
-                self.open_records += held.records;
-                self.waiting_records += held.records;
-                self.open_cost += held.waiting_cost;
-                self.waiting_cost += held.waiting_cost;
+                tables = tables.max(space.open.tables);
                 self.waiting += held.size;
-                self.wave.insert(id);
+                self.waiting_cost += held.waiting_cost;
+                self.waiting_records += held.records;
+                self.wave.spaces.insert(id);
+                self.wave.size += held.size;
+                self.wave.cost += held.waiting_cost;
+                self.wave.records += held.records;
             }
             self.review(id);
         }
-        self.wave_tables += 1;
-        self.wave_size += table.size;
-        // Reserve the extra width for small records. Use the whole
-        // input against just the waiting rows, so ordered extensions
-        // and parts already sealed make the estimate conservative.
+        // Reserve the extra width for small records.
         let small = crate::run::waiting::values::HALF_PAGE_RECORD;
-        if self.wave_tables >= self.limits.wave
-            || (self.wave_tables >= self.limits.full_pages
-                && self.wave_size > self.open_records.saturating_mul(small))
-            || self.wave_size >= self.limits.most_waiting() / 2
-            || self.open_cost >= self.reservation()
-            || self.open_records >= self.limits.wave_records()
+        if tables >= self.limits.wave
+            || (tables >= self.limits.full_pages
+                && self.wave.size > self.wave.records.saturating_mul(small))
+            || self.wave.size >= self.limits.most_waiting() / 2
+            || self.wave.cost >= self.reservation()
+            || self.wave.records >= self.limits.wave_records()
         {
             self.seal_wave();
-        }
-        if self.wave.is_empty() {
-            self.wave_tables = 0;
-            self.wave_size = 0;
         }
         Published {
             table: table.id,
@@ -1223,11 +1223,9 @@ impl Planner {
 
     fn seal(&mut self, id: SpaceId) {
         if let Some(space) = self.spaces.get_mut(&id) {
-            self.open_cost -= space.open.cost;
-            self.open_records -= space.open.records;
+            self.wave.remove(id, &space.open);
             space.sealed.push_back(std::mem::take(&mut space.open));
         }
-        self.wave.remove(&id);
     }
 
     /// Puts a finished job's output where its inputs were.
@@ -1243,10 +1241,11 @@ impl Planner {
         match job.plan.kind {
             Kind::Flush => {}
             Kind::Merge => {
-                let mut parts = space.sealed.iter_mut().chain([&mut space.open]);
-                let Some((part, at)) = parts.find_map(|part| {
+                let open = space.sealed.len();
+                let parts = space.sealed.iter_mut().chain([&mut space.open]);
+                let Some((n, part, at)) = parts.enumerate().find_map(|(n, part)| {
                     let at = part.runs.iter().position(|run| run.merge == Some(id))?;
-                    Some((part, at))
+                    Some((n, part, at))
                 }) else {
                     return;
                 };
@@ -1257,8 +1256,10 @@ impl Planner {
                     merge: None,
                 };
                 part.runs.splice(at..at + job.plan.inputs.len(), [merged]);
-                part.size = part.size - job.size + job.output;
-                self.waiting = self.waiting - job.size + job.output;
+                let gone = job.size - job.output;
+                part.size -= gone;
+                self.waiting -= gone;
+                self.wave.size -= if n == open { gone } else { 0 };
             }
             Kind::Gather => {
                 let gathering = Stage::Gathering(id);

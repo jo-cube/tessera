@@ -385,12 +385,14 @@ impl Model {
             planner.waiting_cost,
             parts.map(|part| part.cost).sum::<u64>()
         );
-        let open = planner.spaces.values().map(|space| &space.open);
-        assert_eq!(
-            planner.open_records,
-            open.clone().map(|part| part.records).sum::<u64>()
-        );
-        assert_eq!(planner.open_cost, open.map(|part| part.cost).sum::<u64>());
+        let mut wave = Wave::default();
+        for (&id, space) in planner.spaces.iter().filter(|(_, s)| s.open.tables > 0) {
+            wave.spaces.insert(id);
+            wave.size += space.open.size;
+            wave.cost += space.open.cost;
+            wave.records += space.open.records;
+        }
+        assert_eq!(planner.wave, wave);
         assert_eq!(
             planner.packed,
             planner.spaces.values().map(Space::packed).sum::<u64>()
@@ -623,11 +625,40 @@ fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
             p.set_writers(0, writers);
             for i in 1..=tables {
                 flush_cost(&mut p, table, false, cost);
-                assert_eq!(p.open_cost == 0, i == tables, "{writers:?}, {base}, {i}");
+                assert_eq!(p.wave.cost == 0, i == tables, "{writers:?}, {base}, {i}");
             }
             assert!(work(&mut p).contains_key(&Kind::Gather));
             assert_eq!(p.waiting, 0);
         }
+    }
+}
+
+#[test]
+fn a_wave_that_was_emptied_leaves_nothing_to_the_next() {
+    type Empty = fn(&mut Planner);
+    let ways: [(&str, Empty); 3] = [
+        ("silence", |p| p.set_writers(0, Writers::Still)),
+        ("a batch of packed records", |p| {
+            p.ingest(0, 100, false);
+        }),
+        ("dropping the keyspace", |p| {
+            p.drop_space(0);
+            p.add_space(0, &[]);
+        }),
+    ];
+    for (way, empty) in ways {
+        let mut p = Planner::new(low_limits(8));
+        p.add_space(0, &[1_000_000]);
+        p.set_writers(0, Writers::Pressing);
+        (0..7).for_each(|_| drop(flush_cost(&mut p, 192, false, 1)));
+        empty(&mut p);
+        p.set_writers(0, Writers::Pressing);
+        for tables in 1..8 {
+            flush_cost(&mut p, 192, false, 1);
+            assert_eq!(p.spaces[&0].open.tables, tables, "after {way}");
+        }
+        flush_cost(&mut p, 192, false, 1);
+        assert_eq!(p.spaces[&0].open.tables, 0, "after {way}");
     }
 }
 
@@ -640,7 +671,7 @@ fn shrinking_the_store_never_blocks_a_wave_without_a_gather() {
     flush_cost(&mut p, 1600, false, 6400);
     // The only waiting run must survive dropping the other keyspace.
     p.drop_space(1);
-    assert!(p.open_cost >= 2 * p.reservation());
+    assert!(p.wave.cost >= 2 * p.reservation());
     assert_eq!(p.flush_stop(), None);
     p.set_writers(0, Writers::Still);
     assert!(work(&mut p).contains_key(&Kind::Gather));
@@ -772,7 +803,7 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 
     // The raw table is tiny, but its waiting reservation fills a wave.
     flush_cost(&mut planner, 10, false, budget);
-    assert_eq!(planner.open_cost, 0);
+    assert_eq!(planner.wave.cost, 0);
     assert_eq!(planner.waiting_cost, budget);
     let first = planner.claim().unwrap();
     assert_eq!(first.kind, Kind::Gather);
@@ -789,7 +820,7 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
     let second = planner.claim().unwrap();
     assert_eq!(second.kind, Kind::Gather);
     planner.drop_space(0);
-    assert_eq!((planner.waiting_cost, planner.open_cost), (0, 0));
+    assert_eq!((planner.waiting_cost, planner.wave.cost), (0, 0));
     assert!(!planner.finish(second, 10, 0));
 }
 
@@ -941,7 +972,7 @@ fn cheap_records_hit_a_separate_gather_limit() {
         planner.set_writers(0, Writers::Light);
         for n in 1..=tables {
             flush_records(&mut planner, 1024, false, 64, rows);
-            assert_eq!(planner.open_records == 0, n == tables);
+            assert_eq!(planner.wave.records == 0, n == tables);
         }
     }
 
@@ -956,7 +987,7 @@ fn cheap_records_hit_a_separate_gather_limit() {
             flush_records(&mut p, 1600, false, 800, records / 20);
         }
         assert!(p.waiting_cost < p.reservation());
-        assert_eq!(p.open_records, 0);
+        assert_eq!(p.wave.records, 0);
         assert_eq!(p.waiting_records, wave * records);
         while let Some(piece) = p.claim() {
             assert_eq!(piece.kind, Kind::Gather);
