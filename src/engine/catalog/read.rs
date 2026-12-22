@@ -77,8 +77,7 @@ impl Point {
             {
                 self.rows += 1;
             }
-            let i = row.files.partition_point(|f| f.max_key() < key);
-            let Some(file) = row.files.get(i).filter(|f| f.bounds().0 <= key) else {
+            let Some(file) = row.at_or_after(key).filter(|f| f.bounds().0 <= key) else {
                 continue;
             };
             match &file.data {
@@ -190,17 +189,27 @@ impl<'a> Head<'a> {
         row: &'a Row,
         age: usize,
         file: usize,
-        start: &[u8],
+        (start, probe): (&[u8], Option<&crate::run::PrefixProbe>),
         end: End<'_>,
     ) -> Result<Option<Self>, CorruptRun> {
         let Some(held) = row.files.get(file) else {
             return Ok(None);
         };
-        let start = start.max(held.bounds().0);
-        if !end.admits(start) {
+        let (first, last) = held.bounds();
+        let from = start.max(first);
+        if !end.admits(from) {
             return Ok(None);
         }
-        let Some(mut pos) = Position::seek_with(held.keys(), start, held.end(), spare)? else {
+        // An endpoint in bounds proves a match without a filter. Otherwise
+        // a negative rules out this file and all later ones in this row.
+        if let Some(probe) = probe
+            && first < start
+            && !end.admits(last)
+            && held.keys().excludes_prefix(probe)
+        {
+            return Ok(None);
+        }
+        let Some(mut pos) = Position::seek_with(held.keys(), from, held.end(), spare)? else {
             return Ok(None);
         };
         if !end.admits(pos.head().0) {
@@ -224,7 +233,14 @@ impl<'a> Head<'a> {
             return Ok(false);
         }
         let mut spare = self.pos.take_key();
-        if let Some(next) = Self::seek(&mut spare, self.row, self.age, self.file + 1, &[], end)? {
+        if let Some(next) = Self::seek(
+            &mut spare,
+            self.row,
+            self.age,
+            self.file + 1,
+            (&[], None),
+            end,
+        )? {
             *self = next;
             Ok(true)
         } else {
@@ -286,32 +302,24 @@ impl<'a> Scan<'a> {
         let groups = &mut scratch.groups;
         groups.clear();
         let mut heads: Vec<Head<'a>> = std::mem::take(&mut scratch.heads);
-        scratch.values.begin_scan();
         for (age, row) in picture.rows.iter().enumerate().rev() {
             if row.files.is_empty() {
                 continue;
             }
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
-                // The first file reaching start also rules out all later
-                // files if its last key is past the shared prefix.
-                if let Some(probe) = probe
-                    && row
-                        .files
-                        .get(at)
-                        .is_some_and(|f| f.keys().excludes_prefix(probe))
-                {
-                    continue;
-                }
                 let mut spare = scratch.keys.pop().unwrap_or_default();
-                if let Some(head) = Head::seek(&mut spare, row, age, at, start, end)? {
+                if let Some(head) = Head::seek(&mut spare, row, age, at, (start, probe), end)? {
                     heads.push(head);
-                } else {
+                } else if spare.capacity() != 0 {
                     scratch.keys.push(spare);
                 }
             } else {
                 groups.push(row.start..row.start + row.files.len());
             }
+        }
+        if !heads.is_empty() {
+            scratch.values.begin_scan();
         }
         let mut packed = MergeCursor::reuse(
             picture,

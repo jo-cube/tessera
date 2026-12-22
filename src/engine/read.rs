@@ -134,7 +134,8 @@ impl Snapshot {
         let Some(id) = self.view.only() else {
             return Vec::new();
         };
-        let limit = Bounds::Prefix(prefix).copy_into(KeyPrefix::new(id), &mut lower, &mut upper);
+        let (limit, _) =
+            Bounds::Prefix(prefix).copy_into(KeyPrefix::new(id), &mut lower, &mut upper);
         let mut scratch = None;
         let mut scan = Scan::new(
             &self.view.tables,
@@ -891,12 +892,8 @@ impl<'a> Reader<'a> {
             upper,
             ..
         } = buffers;
-        let shared = bounds.shared_prefix();
+        let (limit, shared) = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let single_part = keyspace.scan_partition(shared);
-        // Every key in bounds shares this prefix under the keyspace's filter
-        // rule, so runs carrying a matching filter that rules it out are skipped.
-        let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
-        let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
             Source::Latest(shared) => {
                 let previous = pins.take();
@@ -926,23 +923,25 @@ impl<'a> Reader<'a> {
                 }
             }),
         };
-        match view {
-            Ok(Some((tables, picture))) => Scan::new(
-                tables,
-                picture,
-                (limit, prefix_probe.as_ref()),
-                logical,
-                scan_tables,
-                scan_scratch,
-            ),
-            Ok(None) => Scan::new(&[], None, (limit, None), logical, scan_tables, scan_scratch),
-            Err(error) => {
-                let mut scan =
-                    Scan::new(&[], None, (limit, None), logical, scan_tables, scan_scratch);
-                scan.error = Some(error);
-                scan
-            }
-        }
+        let (sources, error) = match view {
+            Ok(sources) => (sources, None),
+            Err(error) => (None, Some(error)),
+        };
+        let (tables, picture) = sources.unwrap_or_default();
+        // Table-only scans need no prefix hash.
+        let probe = picture
+            .and(shared)
+            .and_then(|p| keyspace.prefix_filter().probe(p));
+        let mut scan = Scan::new(
+            tables,
+            picture,
+            (limit, probe.as_ref()),
+            logical,
+            scan_tables,
+            scan_scratch,
+        );
+        scan.error = scan.error.or(error);
+        scan
     }
 
     /// Work done by this reader, and memory held by its buffers.
@@ -1283,11 +1282,12 @@ impl<'a> Bounds<'a> {
         keyspace: KeyPrefix,
         lower: &'r mut Vec<u8>,
         upper: &'r mut Vec<u8>,
-    ) -> Limit<'r> {
+    ) -> (Limit<'r>, Option<&'a [u8]>) {
         lower.clear();
         upper.clear();
-        let shared = self.shared_prefix().map_or(0, <[u8]>::len);
-        match *self {
+        let common = self.shared_prefix();
+        let shared = common.map_or(0, <[u8]>::len);
+        let limit = match *self {
             Bounds::Prefix(prefix) => {
                 lower.extend_from_slice(prefix);
                 Limit {
@@ -1326,7 +1326,8 @@ impl<'a> Bounds<'a> {
                     shared,
                 }
             }
-        }
+        };
+        (limit, common)
     }
 }
 
