@@ -356,18 +356,17 @@ impl Row {
         if touched.is_empty() {
             return;
         }
-        let mut kept = Vec::with_capacity(2);
-        let file = &self.files[touched.start];
-        if file.bounds().0 < span.lo {
-            kept.push(file.below(edges.below.as_ref().expect(CROSSED)));
-        }
-        let file = &self.files[touched.end - 1];
-        if span.hi.is_some_and(|hi| file.bounds().1 >= hi) {
-            kept.push(file.above(edges.above.as_ref().expect(CROSSED)));
-        }
+        let first = &self.files[touched.start];
+        let last = &self.files[touched.end - 1];
+        let below =
+            (first.bounds().0 < span.lo).then(|| first.below(edges.below.as_ref().expect(CROSSED)));
+        let above = span
+            .hi
+            .is_some_and(|hi| last.bounds().1 >= hi)
+            .then(|| last.above(edges.above.as_ref().expect(CROSSED)));
         // Change entries in place first. Most intervals change one.
         let mut at = touched.start;
-        let mut kept = kept.into_iter();
+        let mut kept = below.into_iter().chain(above);
         for _ in touched {
             if let Some(file) = kept.next() {
                 self.files.set(at, file);
@@ -879,7 +878,7 @@ impl From<waiting::Error> for Error {
 
 struct Intervals {
     plan: Arc<Plan>,
-    cuts: Vec<Vec<u8>>,
+    cuts: Box<[Vec<u8>]>,
     #[cfg(any(test, feature = "diagnostics"))]
     stored: u64,
     #[cfg(feature = "diagnostics")]
@@ -905,7 +904,7 @@ pub(super) struct Prepared {
 
 pub(super) struct Active {
     job: Arc<Intervals>,
-    done: Vec<bool>,
+    done: Box<[bool]>,
 }
 
 impl Active {
@@ -920,13 +919,15 @@ impl Active {
         let bytes = size_of::<Plan>()
             + size_of::<Intervals>()
             + size_of::<Self>()
+            // The shared plan and intervals each have an Arc header.
+            + 4 * size_of::<usize>()
             + size_of_val(plan.inputs.as_slice())
             + done.len()
             + size_of_val(cuts.as_slice())
             + cuts.iter().map(Vec::len).sum::<usize>();
         let job = Arc::new(Intervals {
             plan,
-            cuts,
+            cuts: cuts.into_boxed_slice(),
             raw,
             #[cfg(any(test, feature = "diagnostics"))]
             stored: Picture::inventory(_inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
@@ -934,7 +935,10 @@ impl Active {
             started: std::time::Instant::now(),
             _charge: ledger.charge(Account::Directory, bytes),
         });
-        Self { job, done }
+        Self {
+            job,
+            done: done.into_boxed_slice(),
+        }
     }
 
     #[cfg(feature = "diagnostics")]

@@ -956,7 +956,9 @@ fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
     catalog.apply(built).unwrap();
     assert!(opens(&planner, &catalog));
     // An output belongs to a finished interval, whatever lies beside it.
-    catalog.jobs[0].done = vec![false, true, true, false];
+    catalog.jobs[0]
+        .done
+        .copy_from_slice(&[false, true, true, false]);
     assert!(!opens(&planner, &catalog));
 }
 
