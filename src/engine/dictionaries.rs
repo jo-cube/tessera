@@ -240,13 +240,6 @@ impl Core {
             return Ok(false);
         }
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE).min(limit / 8);
-        let candidate =
-            SharedDictionary::train(&train, &sizes, target, Arc::clone(self.chunks.ledger()));
-        drop(train);
-        drop(sizes);
-        if superseded() {
-            return Ok(false);
-        }
         let raw: usize = held.iter().map(Vec::len).sum();
         let part = raw as f64 / holding.raw().max(raw as u64) as f64;
         // The held-out blocks bear their part of what the dictionary takes up,
@@ -258,7 +251,28 @@ impl Core {
         let none = cost(None);
         let current = context.active().map_or(none, |d| cost(Some(&d)));
         let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
-        let active = candidate.filter(|d| better(cost(Some(d)), current.min(none)));
+        // A keyspace may gain from matches yet be too small to pay for
+        // the tables. Only then try the smallest dictionary. Release the
+        // first candidate before preparing another.
+        let mut active = None;
+        for size in [target, MIN_DICTIONARY] {
+            if superseded() || !live.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let Some(dict) =
+                SharedDictionary::train(&train, &sizes, size, self.chunks.ledger().clone())
+            else {
+                break;
+            };
+            let new = cost(Some(&dict));
+            if better(new, none) {
+                active = better(new, current).then_some(dict);
+                break;
+            }
+            if size <= MIN_DICTIONARY {
+                break;
+            }
+        }
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);

@@ -54,8 +54,8 @@ Waiting keys use their own encoding. Changing the option on reopen leaves
 existing files readable and affects future builds.
 
 - `Zstd` compresses packed blocks and temporary pages. The engine tests
-  [a candidate dictionary](../ARCHITECTURE.md#dictionary-training)
-  against a held-out sample before adopting it for the keyspace.
+  [candidate dictionaries](../ARCHITECTURE.md#dictionary-training)
+  against a held-out sample before adopting one for the keyspace.
 - `ZstdFastDecode` favours faster literal decoding at a potential cost in
   stored bytes. It also supports dictionaries.
 - `Uncompressed` avoids codec work and generally needs more RAM.

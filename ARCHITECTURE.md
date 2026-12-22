@@ -105,7 +105,8 @@ a 16 KiB minimum and a 512 KiB maximum.
 The worker compresses the held-out blocks with each dictionary and with
 none. It adds a proportional share of the memory held by the dictionary
 and its prepared tables. A change must save 2 percent because it rewrites
-packed files.
+packed files. If the candidate misses that threshold against plain blocks,
+the worker tries the minimum size before giving up.
 
 The first training needs 1 MiB of stored data. Another is due when the
 published writes since the last sample reach the size of the sampled
