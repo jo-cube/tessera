@@ -8,15 +8,16 @@ crate's minimum supported Rust version is 1.89 (`rust-version`), verified by
 
 ## Recipes
 
-The `justfile` is the single list of checks invoked by CI and
-`scripts/validate.sh check`.
+CI and `scripts/validate.sh` use the same `justfile` recipes.
 
 | Recipe | What it runs |
 | --- | --- |
 | `just` | list recipes |
 | `just fmt` | `cargo fmt --check` (`cargo fmt` fixes formatting) |
-| `just clippy` | Clippy on all targets and features, warnings denied |
-| `just test` | default unit/integration/doc tests, then `diagnostics` library tests (path contains `diagnostics`) and integration tests |
+| `just clippy` | all targets with default and all features, plus the library and `counters` with only `diagnostics`, warnings denied |
+| `just test` | `test-default` followed by `test-diagnostics` |
+| `just test-default` | unit, integration and doc tests with default features |
+| `just test-diagnostics` | library tests whose path contains `diagnostics` and the four integration targets that require it |
 | `just doc` | rustdoc with warnings and `missing_docs` denied |
 | `just examples` | runs every example in `examples/`; each asserts its own output |
 | `just long` | ignored long correctness campaigns on 2 test threads |
@@ -92,13 +93,22 @@ scripts/validate.sh msrv-image   # once: add Rust 1.89 (online)
 scripts/validate.sh deps         # after dependency changes (online)
 scripts/validate.sh verify       # prove memory, pid and time limits hold
 scripts/validate.sh exec 300 just examples
-scripts/validate.sh              # `check`: `just all` step by step + release build
-scripts/validate.sh full         # check, then large-allocation `limits`
+scripts/validate.sh quick        # cached fmt, Clippy and default tests
+scripts/validate.sh              # clean check (also scripts/validate.sh check)
+scripts/validate.sh full         # check, package, release build and limits
 scripts/validate.sh msrv         # `just msrv`
 scripts/validate.sh repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle --load
 scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
+
+Use `quick` while editing. It keeps the checkout's build cache and lets Cargo
+compile incrementally. For a clean verdict, run `check`. It starts with an
+empty cache and disables incremental compilation. It runs the same steps as
+`quick`, then `test-diagnostics`, `doc`, `examples`, `long` and `scripts-test`.
+Each test step builds and runs its suite under one timeout. CI also checks the
+package and builds the release library. Use `full` to include both locally
+along with the large-allocation tests.
 
 `coverage` builds the default tests (not doctests) with
 `-C instrument-coverage` in a target directory of their own, runs them, and
@@ -111,8 +121,8 @@ a library line loses its last test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
 written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD`. Each
-git checkout or worktree keeps its own build cache between runs; `check`
-empties it first, and the first run after the checkout is deleted removes it.
+git checkout or worktree has its own build cache. The first run after the
+checkout is deleted removes its cache.
 Any other copy gets a cache for that run only. Wrap long runs with
 `caffeinate -i` so host idle sleep cannot pause the VM under the step timeout.
 Check `docker --context colima ps -q --filter label=tessera.validate` before

@@ -1,5 +1,4 @@
-# Tessera's complete checks. CI splits these across `checks` and `long`; CI and
-# `scripts/validate.sh check` call these recipes rather than repeat them.
+# CI and scripts/validate.sh share these recipes.
 
 # The minimum supported Rust version, from `rust-version` in Cargo.toml.
 msrv := `sed -n 's/^rust-version = "\(.*\)"$/\1.0/p' Cargo.toml`
@@ -12,13 +11,17 @@ fmt:
     cargo fmt --check
 
 clippy:
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --lib --example counters --features diagnostics -- -D warnings
     cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# Default features, then the tests that need `diagnostics`: the library tests
-# whose path contains `diagnostics` (each such test must be named so) and
-# diagnostics integration tests.
-test:
+test: test-default test-diagnostics
+
+test-default:
     cargo test --locked
+
+# Include `diagnostics` in the path of every library test that needs it.
+test-diagnostics:
     cargo test --locked --features diagnostics --lib diagnostics
     cargo test --locked --features diagnostics --test lookup_allocations --test retention --test ledger --test workspace
 
