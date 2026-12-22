@@ -1071,3 +1071,54 @@ fn a_retry_and_a_checkpoint_use_the_installed_count_of_distinct_intervals() {
         check(&catalog.current, &rows, 0);
     }
 }
+
+#[test]
+fn an_extension_during_a_fold_starts_a_stripe_that_can_grow() {
+    let pool = ChunkPool::new(0);
+    let limits = Limits::new(4096, 1);
+    let mut planner = Planner::new(limits);
+    let mut catalog = Catalog::new(&pool, 1);
+    let mut model = data(0..128, 1);
+    let run = packed(&pool, &model);
+    for id in planner.add_space(1, &[run.logical_len() as u64; 2]) {
+        catalog
+            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+            .unwrap();
+    }
+    planner.set_writers(1, Writers::Still);
+    let mut piece = planner.claim().unwrap();
+    assert_eq!(piece.kind, Kind::Fold);
+    let plan = planner.plan(piece.job).unwrap().clone();
+    let mut prepared = Some(catalog.current.prepare(&pool, piece, plan).unwrap());
+    let before = catalog.pin();
+    let mut stripe = None;
+    // First while the worker holds the original roots, then with a visible output.
+    for key in [128, 129] {
+        let extra = data(key..key + 1, 2);
+        let batch = Batch::packed(&pool, vec![packed(&pool, &extra)]);
+        let (table, target) = planner.ingest(1, batch.report(1).0.size, true);
+        assert_eq!(target, Some(*stripe.get_or_insert(table)));
+        catalog.flush(1, table, target, batch).unwrap();
+        model.extend(extra);
+        if let Some(prepared) = prepared.take() {
+            catalog.install(&mut planner, &mut piece, prepared).unwrap();
+            let output = catalog.take(piece).unwrap().build(&pool).unwrap();
+            assert!(
+                catalog
+                    .finish(&mut planner, piece, output)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+        let saved = reload(&pool, limits, &planner, &catalog, Some(&[255])).unwrap();
+        check(&saved.current, &model, 0);
+    }
+    check(&before, &data(0..128, 1), 0);
+    while planner.plan(piece.job).is_some() {
+        let p = planner.claim().unwrap();
+        let output = catalog.take(p).unwrap().build(&pool).unwrap();
+        catalog.finish(&mut planner, p, output).unwrap();
+    }
+    check(&catalog.current, &model, 0);
+}
