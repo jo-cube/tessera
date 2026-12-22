@@ -12,7 +12,7 @@
 //! | records: header, stored key (keyspace prefix and key), value | 8 or 16 + lengths each |
 //! | record count `u64`, then a CRC-32 of everything before it | 12 |
 
-use super::super::keyspaces::{KeyPrefix, MAX_PREFIX_LEN};
+use super::super::keyspaces::KeyPrefix;
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
 use crate::memtable::FrozenMemtable;
@@ -45,6 +45,16 @@ pub(super) struct TableEntry {
     pub(super) sum: u32,
 }
 
+/// What table file `id` starts with.
+fn table_header(id: u128, cohort: u128, (from, to): (u64, u64)) -> Vec<u8> {
+    let mut out = Encoder(TABLE_MAGIC.to_vec());
+    out.id(id);
+    out.id(cohort);
+    out.word(from);
+    out.word(to);
+    out.0
+}
+
 /// Writes table file `id` of `cohort` into `out` and returns its entry. It
 /// holds every record `records` passes on, whose sequence numbers lie in
 /// `(from, to]`.
@@ -56,11 +66,7 @@ pub(super) fn encode_table(
     records: impl FnOnce(&mut dyn FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<TableEntry> {
     let mut out = Summed::buffered(out);
-    out.write_all(&TABLE_MAGIC)?;
-    out.write_all(&id.to_le_bytes())?;
-    out.write_all(&cohort.to_le_bytes())?;
-    out.write_all(&from.to_le_bytes())?;
-    out.write_all(&to.to_le_bytes())?;
+    out.write_all(&table_header(id, cohort, (from, to)))?;
     let mut count = 0u64;
     records(&mut |record| {
         debug_assert!(from < record.seq && record.seq <= to);
@@ -107,89 +113,53 @@ pub(super) fn decode_table<'a>(
     bytes: &'a [u8],
     entry: &TableEntry,
 ) -> Result<Vec<Record<'a>>, Damage> {
-    if bytes.len() as u64 != entry.len || bytes.len() < HEADER_LEN + TRAILER_LEN {
-        return Err(Damage::Length {
-            expected: entry.len,
-            found: bytes.len() as u64,
-        });
-    }
-    if bytes[..8] != TABLE_MAGIC {
-        return Err(Damage::MAGIC);
-    }
-    let body = bytes.len() - 4;
-    let sum = crc(&[&bytes[..body]]);
-    if sum.to_le_bytes() != bytes[body..] || sum != entry.sum {
+    let (body, sum) = bytes.split_last_chunk::<4>().ok_or(Damage::TABLE)?;
+    if crc(&[body]) != entry.sum || *sum != entry.sum.to_le_bytes() {
         return Err(Damage::Checksum);
     }
-    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    let u128_at = |at: usize| u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
-    if u128_at(8) != entry.id
-        || u128_at(24) != entry.cohort
-        || u64_at(40) != entry.from
-        || u64_at(48) != entry.to
-        || u64_at(body - 8) != entry.records
-    {
-        return Err(Damage::TABLE);
-    }
-    let end = body - 8;
-    // Admission budgeted exactly this count. Neither a large claim nor
-    // extra records beyond a small claim may grow the allocation.
-    let count = usize::try_from(entry.records).map_err(|_| Damage::TABLE)?;
-    if count > (end - HEADER_LEN) / MIN_RECORD {
-        return Err(Damage::TABLE);
-    }
-    let mut records = Vec::with_capacity(count);
-    let mut at = HEADER_LEN;
-    for _ in 0..count {
-        let fixed = bytes[..end].get(at..at + MIN_RECORD).ok_or(Damage::TABLE)?;
-        let key_word = u32::from_le_bytes(fixed[..4].try_into().unwrap());
-        let next = u32::from_le_bytes(fixed[4..].try_into().unwrap());
-        at += MIN_RECORD;
-        let (key_len, value_len, seq) = if key_word & SHORT != 0 {
-            let seq = entry.to.checked_sub(u64::from(next)).ok_or(Damage::TABLE)?;
-            (
-                (key_word & 0xffff) as usize,
-                ((key_word >> 16) & 0x3fff) as usize,
-                seq,
-            )
-        } else {
-            let seq = bytes[..end].get(at..at + 8).ok_or(Damage::TABLE)?;
-            at += 8;
-            (
-                (key_word & !TOMBSTONE) as usize,
-                next as usize,
-                u64::from_le_bytes(seq.try_into().unwrap()),
-            )
-        };
-        let tombstone = key_word & TOMBSTONE != 0;
-        if key_len > MAX_KEY_LEN + MAX_PREFIX_LEN
-            || value_len > MAX_VALUE_LEN
-            || (tombstone && value_len != 0)
-            || seq <= entry.from
-            || seq > entry.to
-            || key_len + value_len > end - at
-        {
-            return Err(Damage::TABLE);
-        }
-        let key = &bytes[at..at + key_len];
-        at += key_len;
-        let value = if tombstone {
-            Value::Tombstone
-        } else {
-            Value::Bytes(&bytes[at..at + value_len])
-        };
-        at += value_len;
-        records.push(Record { key, seq, value });
-    }
-    if at != end {
-        return Err(Damage::TABLE);
-    }
+    let header = table_header(entry.id, entry.cohort, (entry.from, entry.to));
+    let records = (body.strip_prefix(&header[..]))
+        .and_then(|rest| rest.split_last_chunk::<8>())
+        .filter(|(_, count)| **count == entry.records.to_le_bytes())
+        .and_then(|(records, _)| decode_records(records, entry))
+        .ok_or(Damage::TABLE)?;
     let mut seqs: Vec<u64> = records.iter().map(|record| record.seq).collect();
     seqs.sort_unstable();
     if seqs.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Damage::TABLE);
     }
     Ok(records)
+}
+
+/// Exactly the entry's number of records, for which admission has made room.
+fn decode_records<'a>(bytes: &'a [u8], entry: &TableEntry) -> Option<Vec<Record<'a>>> {
+    let count = usize::try_from(entry.records).ok()?;
+    if count > bytes.len() / MIN_RECORD {
+        return None;
+    }
+    let mut input = Decoder(bytes);
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (word, next) = (input.int()?, input.int()?);
+        let (key_len, value_len, seq) = if word & SHORT != 0 {
+            let seq = entry.to.checked_sub(next.into())?;
+            (word & 0xffff, (word >> 16) & 0x3fff, seq)
+        } else {
+            (word & !TOMBSTONE, next, input.word()?)
+        };
+        let key = input.0.split_off(..key_len as usize)?;
+        let value = input.0.split_off(..value_len as usize)?;
+        if seq <= entry.from || seq > entry.to || value.len() > MAX_VALUE_LEN {
+            return None;
+        }
+        let value = match word & TOMBSTONE {
+            0 => Value::Bytes(value),
+            _ if value.is_empty() => Value::Tombstone,
+            _ => return None,
+        };
+        records.push(Record { key, seq, value });
+    }
+    input.0.is_empty().then_some(records)
 }
 
 /// A recovered cohort: its ID, its tables, frozen, by partition, and each
@@ -215,9 +185,9 @@ pub(super) fn recover_tables(
     let (partitions, partition_key) = (options.partition_count(), options.partition_key);
     let path = |entry: &TableEntry| Folder::Tables.path(dir, entry.id);
     let mut cohorts = Vec::new();
-    // The highest sequence number loaded so far.
-    // Wave files discard individual sequences. Every table record
-    // must still be newer than the last published cohort.
+    // Published files keep no sequence numbers. Those of the tables are above
+    // the last published one, which the catalog starts with, and rise from
+    // file to file.
     let mut last = manifest
         .catalog
         .first_chunk::<8>()
@@ -251,19 +221,13 @@ pub(super) fn recover_tables(
             }
             last = last.max(high);
             for record in records {
-                let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
-                    return Err(damaged(Damage::TABLE));
-                };
-                if key.len() > MAX_KEY_LEN {
-                    return Err(damaged(Damage::TABLE));
-                }
-                if keyspace >= manifest.next_keyspace {
-                    return Err(damaged(Damage::TABLE));
-                }
-                let Ok(_) = (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id)
-                else {
+                let (keyspace, key) = KeyPrefix::split(record.key)
+                    .filter(|(id, key)| *id < manifest.next_keyspace && key.len() <= MAX_KEY_LEN)
+                    .ok_or_else(|| damaged(Damage::TABLE))?;
+                let live = (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id);
+                if live.is_err() {
                     continue;
-                };
+                }
                 parts[partition_key.partition_of(key, partitions)].push(record);
                 let value_len = match record.value {
                     Value::Bytes(bytes) => bytes.len(),
