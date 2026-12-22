@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+A checkpoint could succeed and then fail to open with
+`ErrorKind::Corruption`, although its data was whole. This could happen
+when a keyspace held a few large values that were replaced often, and the
+checkpoint was taken while workers were merging them. Such checkpoints
+now open with all their data, including those written by 0.7.0. The file
+format is unchanged.
+
 ## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys

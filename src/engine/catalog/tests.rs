@@ -110,7 +110,10 @@ struct Table {
 
 struct Model {
     pool: ChunkPool,
+    limits: Limits,
     planner: Planner,
+    keys: usize,
+    padding: usize,
     catalog: Catalog,
     space: SpaceId,
     model: Records,
@@ -124,7 +127,9 @@ struct Model {
 }
 
 impl Model {
-    fn new(seed: u64) -> Self {
+    /// Unordered tables update `keys` keys with less than `padding` spare
+    /// bytes each. Jobs are cut into intervals of at most `piece` bytes.
+    fn new(seed: u64, keys: usize, padding: usize, piece: u64) -> Self {
         let pool = ChunkPool::new(0);
         let limits = Limits {
             tables: 4,
@@ -132,6 +137,7 @@ impl Model {
             wave: 14,
             runs: 24,
             stripes: 16,
+            piece,
             ..Limits::new(TABLE, WORKERS)
         };
         let mut planner = Planner::new(limits);
@@ -140,7 +146,10 @@ impl Model {
         Self {
             catalog: Catalog::new(&pool, 1),
             pool,
+            limits,
             planner,
+            keys,
+            padding,
             space: 1,
             model: Records::new(),
             pin: None,
@@ -160,12 +169,12 @@ impl Model {
             let k = if ordered {
                 100 + n * 16 + i
             } else {
-                self.rng.below(80) as u32
+                self.rng.below(self.keys) as u32
             };
             self.sequence += 1;
             let v = (self.rng.below(4) != 0).then(|| {
                 let mut bytes = self.sequence.to_be_bytes().to_vec();
-                bytes.extend(vec![0; self.rng.below(10)]);
+                bytes.extend(vec![0; self.rng.below(self.padding)]);
                 bytes
             });
             data.insert(k, (self.sequence, v));
@@ -279,6 +288,11 @@ impl Model {
             self.complete_flush(p);
         }
         check(&self.catalog.current, &self.model, 0);
+        // Deleted keys stay in the oracle, so its last key is the high key.
+        let high = self.model.keys().next_back().map(|k| k.to_be_bytes());
+        let high = high.as_ref().map(|k| k.as_slice());
+        let saved = reload(&self.pool, self.limits, &self.planner, &self.catalog, high);
+        check(&saved.expect("a state to resume").current, &self.model, 0);
         if let Some((pinned, map)) = &self.pin {
             check(pinned, map, self.rng.below(32) as u32);
         }
@@ -342,19 +356,55 @@ impl Model {
     }
 }
 
+/// What recovery makes of the planner and the only catalog it schedules.
+fn reload(
+    pool: &ChunkPool,
+    limits: Limits,
+    planner: &Planner,
+    catalog: &Catalog,
+    high: Option<&[u8]>,
+) -> Option<Catalog> {
+    use crate::persist::{Decoder, Encoder};
+    let space = catalog.current.space;
+    let mut saved = Encoder::default();
+    planner.save_space(space, &mut saved);
+    catalog.save_jobs(planner, &mut saved);
+    let (mut runs, mut objects) = (vec![], BTreeMap::new());
+    catalog
+        .current
+        .save_files(&mut saved, &mut runs, &mut objects);
+    let mut keys = objects
+        .into_iter()
+        .filter_map(|(id, object)| match object {
+            waiting::persist::Object::Keys(keys) => Some((id, keys)),
+            waiting::persist::Object::Pages(_) => None,
+        })
+        .collect();
+    let mut reader = Planner::new(limits);
+    reader.start_at(planner.watermark())?;
+    let mut input = Decoder(&saved.0);
+    let restored = Catalog::restore(pool, space, &mut reader, &mut input, runs, &mut keys, high)?;
+    let (tables, bytes) = planner.wave_progress();
+    reader.restore_progress(tables, bytes)?;
+    (input.0.is_empty() && keys.is_empty()).then_some(restored)
+}
+
 #[test]
-fn partial_jobs_and_retries_preserve_current_and_pinned_maps() {
-    let mut model = Model::new(0x1234);
-    model.drive(66);
-    assert_eq!(
-        model.partial,
-        BTreeSet::from([Kind::Merge, Kind::Gather, Kind::Fold])
-    );
-    assert_eq!(model.failed.len(), 4);
-    model.drop_with_work();
-    let ledger = model.pool.ledger().clone();
-    drop(model);
-    assert_eq!(ledger.used(), 0);
+fn partial_jobs_and_retries_preserve_current_pinned_and_saved_maps() {
+    // With three keys and small intervals most of a job's are empty.
+    for (keys, padding, piece) in [(80, 10, u64::MAX), (3, 100, 200)] {
+        let mut model = Model::new(0x1234, keys, padding, piece);
+        model.drive(66);
+        assert_eq!(
+            model.partial,
+            BTreeSet::from([Kind::Merge, Kind::Gather, Kind::Fold])
+        );
+        assert_eq!(model.failed.len(), 4);
+        model.drop_with_work();
+        let ledger = model.pool.ledger().clone();
+        drop(model);
+        assert_eq!(ledger.used(), 0);
+    }
 }
 
 fn piece(job: Id, kind: Kind, of: u32) -> Piece {
@@ -801,13 +851,13 @@ fn a_fold_counts_only_the_keys_left_after_the_first_interval() {
 
 #[test]
 fn recovery_checks_stripe_sizes_and_partial_output_against_the_files() {
-    use crate::persist::{Decoder, Encoder};
+    let limits = Limits::new(4096, 1);
     for (fold, wrong) in [(true, false), (true, true), (false, false), (false, true)] {
         let pool = ChunkPool::new(0);
         let mut catalog = Catalog::new(&pool, 1);
         let run = packed(&pool, &data(0..128, 1));
         let size = run.logical_len() as u64;
-        let mut planner = Planner::new(Limits::new(4096, 1));
+        let mut planner = Planner::new(limits);
         let sizes = if fold {
             vec![size, size]
         } else {
@@ -829,24 +879,43 @@ fn recovery_checks_stripe_sizes_and_partial_output_against_the_files() {
             planner.finish(p, built.size - u64::from(wrong), 0);
             catalog.apply(built).unwrap();
         }
-        let mut saved = Encoder::default();
-        planner.save_space(1, &mut saved);
-        catalog.save_jobs(&planner, &mut saved);
-        let mut runs = vec![];
-        catalog
-            .current
-            .save_files(&mut saved, &mut runs, &mut BTreeMap::new());
-        let mut reader = Planner::new(Limits::new(4096, 1));
-        reader.start_at(planner.watermark()).unwrap();
-        let restored = Catalog::restore(
-            &pool,
-            1,
-            &mut reader,
-            &mut Decoder(&saved.0),
-            runs,
-            &mut Default::default(),
-            Some(&[255]),
-        );
+        let restored = reload(&pool, limits, &planner, &catalog, Some(&[255]));
         assert_eq!(restored.is_some(), !wrong, "fold {fold}, wrong {wrong}");
     }
+}
+
+#[test]
+fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
+    let pool = ChunkPool::new(0);
+    let limits = Limits::new(4096, 1);
+    let mut catalog = Catalog::new(&pool, 1);
+    let mut planner = Planner::new(limits);
+    let rows: Records = (0..2).map(|k| (k, (1, Some(vec![7; 15000])))).collect();
+    let run = packed(&pool, &rows);
+    let ids = planner.add_space(1, &[run.logical_len() as u64; 2]);
+    for &id in &ids {
+        catalog
+            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+            .unwrap();
+    }
+    planner.set_writers(1, Writers::Still);
+    let p = planner.claim().unwrap();
+    start(&mut catalog, &pool, p, &ids, true);
+    let opens = |planner: &Planner, catalog: &Catalog| {
+        reload(&pool, limits, planner, catalog, Some(&[255])).is_some()
+    };
+    // Two keys in four intervals leave nothing between the first and last.
+    assert_eq!(p.of, 4);
+    for (index, empty) in [false, true, true, false].into_iter().enumerate() {
+        catalog.jobs[0].done[index] = true;
+        assert_eq!(opens(&planner, &catalog), empty, "interval {index}");
+        catalog.jobs[0].done[index] = false;
+    }
+    let built = catalog.take(p).unwrap().build(&pool).unwrap();
+    planner.finish(p, built.size, 0);
+    catalog.apply(built).unwrap();
+    assert!(opens(&planner, &catalog));
+    // An output belongs to a finished interval, whatever lies beside it.
+    catalog.jobs[0].done = vec![false, true, true, false];
+    assert!(!opens(&planner, &catalog));
 }

@@ -254,7 +254,7 @@ impl Row {
 
     /// Positions of the files that reach into a span.
     fn touched(&self, span: Span<'_>) -> Range<usize> {
-        if span.hi.is_some_and(|hi| hi <= span.lo) {
+        if span.is_empty() {
             return 0..0;
         }
         let start = self.files.partition_point(|f| f.bounds().1 < span.lo);

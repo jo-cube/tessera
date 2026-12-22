@@ -1418,6 +1418,135 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
     }
 }
 
+/// Writes the same few keys again and again, until a job over them has more
+/// intervals than keys. The last write opens the merge, and the next settling
+/// the gather or the fold.
+fn few_large_keys(e: &Engine, kind: Kind, keys: u8, bottom: bool, model: &mut Map) {
+    let ks = e.ks();
+    for version in 0..8 + u8::from(!bottom) - u8::from(kind == Kind::Gather) {
+        let value = vec![version; 7000 / usize::from(keys)];
+        model.extend((0..keys).map(|key| (vec![0, key], value.clone())));
+        let put = |key| ks.put(&[0, key], &value).unwrap();
+        if kind == Kind::Fold {
+            let mut batch = WriteBatch::new();
+            (0..keys).for_each(|key| batch.put(&ks, &[0, key], &value));
+            e.ingest_sorted(&batch).unwrap();
+            continue;
+        }
+        // Keys that ascend in an empty store go straight to a stripe, below
+        // all that is gathered later.
+        if version == 0 && !bottom {
+            (0..keys).for_each(put);
+        } else {
+            (0..keys).rev().for_each(put);
+        }
+        e.flush().unwrap();
+    }
+}
+
+/// Publishes the intervals of a job one by one, beginning with each in turn
+/// and going on in a random order. Before each, and after the last, the store
+/// must reopen from a checkpoint.
+fn reopen_between_intervals(kind: Kind) {
+    use crate::test_support::{HANG_GUARD, Rng, Scratch, wait_until};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    thread_local!(static PIECE: Cell<Option<Piece>> = const { Cell::new(None) });
+    let mut rng = Rng(5);
+    let mut stepped = BTreeSet::new();
+    for first in 0..4 {
+        let mut model = Map::new();
+        // A large pool cuts jobs into smaller intervals.
+        let e = engine(64);
+        let ks = e.ks();
+        let pool = e.core.waves.as_ref();
+        // Every interval of a job with more than two waits to be published.
+        let (tx, built) = mpsc::channel();
+        let settled = tx.clone();
+        *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+            PIECE.set(Some(piece));
+            Ok(())
+        }));
+        *e.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+            let piece = PIECE.get().unwrap();
+            let (publish, turn) = mpsc::channel::<()>();
+            if piece.of > 2 && tx.send(Some((piece, publish))).is_ok() {
+                let _ = turn.recv();
+            }
+        }));
+        let keys = 2 + rng.below(2) as u8;
+        few_large_keys(&e, kind, keys, rng.below(2) == 0, &mut model);
+        let scratch = Scratch::new("intervals");
+        let options = Options {
+            background_threads: 2,
+            memtable_size: 8 << 10,
+            ..Options::default()
+        };
+        let reopen = |model: &Map| {
+            e.checkpoint_to(&scratch.0).unwrap();
+            let recovered = Engine::open(&scratch.0, options).unwrap();
+            let space = recovered.ks();
+            check(&mut recovered.reader(), &space, model);
+            recovered.wait_for_compaction().unwrap();
+            check(&mut recovered.reader(), &space, model);
+        };
+        std::thread::scope(|scope| {
+            // A failed check drops these first, which lets the workers go on.
+            let built = built;
+            let mut held = Vec::new();
+            if kind == Kind::Merge {
+                held.extend(built.recv_timeout(HANG_GUARD).unwrap());
+            }
+            scope.spawn(|| {
+                e.wait_for_compaction().unwrap();
+                let _ = settled.send(None);
+            });
+            while let Some(step) = built.recv_timeout(HANG_GUARD).unwrap() {
+                held.push(step);
+                let (job, of) = (held[0].0.job, held[0].0.of as usize);
+                if held.iter().filter(|(p, _)| p.job == job).count() < of {
+                    continue;
+                }
+                stepped.insert(held[0].0.kind);
+                held.sort_by_key(|(p, _)| (p.job != job, p.index));
+                for left in (1..=of).rev() {
+                    reopen(&model);
+                    let at = if left == of {
+                        first % of
+                    } else {
+                        rng.below(left)
+                    };
+                    let (piece, publish) = held.remove(at);
+                    publish.send(()).unwrap();
+                    wait_until(|| {
+                        let s = pool.state.lock().unwrap();
+                        s.spaces[&ks.id()].catalog.take(piece).is_err()
+                    });
+                }
+                reopen(&model);
+            }
+        });
+        check(&mut e.reader(), &ks, &model);
+    }
+    assert_eq!(stepped, BTreeSet::from([kind]));
+}
+
+#[test]
+fn a_store_reopens_between_any_two_intervals_of_a_merge_over_few_keys() {
+    reopen_between_intervals(Kind::Merge);
+}
+
+#[test]
+fn a_store_reopens_between_any_two_intervals_of_a_gather_over_few_keys() {
+    reopen_between_intervals(Kind::Gather);
+}
+
+#[test]
+fn a_store_reopens_between_any_two_intervals_of_a_fold_over_few_keys() {
+    reopen_between_intervals(Kind::Fold);
+}
+
 #[test]
 fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
     let e = engine(1);

@@ -241,6 +241,12 @@ pub(crate) struct Span<'a> {
     pub(crate) lo: &'a [u8],
     pub(crate) hi: Option<&'a [u8]>,
 }
+impl Span<'_> {
+    /// Whether no key can lie within, as between two equal cuts.
+    pub(crate) fn is_empty(self) -> bool {
+        self.hi.is_some_and(|hi| hi <= self.lo)
+    }
+}
 
 /// One output file of a merge. Its sources are numbered on first use, once
 /// even if two inputs share one, and `used` holds the pages it refers to in

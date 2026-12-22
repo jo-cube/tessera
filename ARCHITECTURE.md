@@ -361,7 +361,9 @@ into it and looks up the keys next to it in those that cross its ends.
 Publication takes the interval out of each input row: covered files go,
 crossing ones are replaced by views of what is left, and the output enters at
 the inputs' age. Directory entries therefore grow only with unfinished
-intervals. Beginning verifies the original roots. Only a gather or fold
+intervals. With fewer distinct keys than intervals the last cut repeats. The
+intervals between equal cuts are empty and finish without dividing a file,
+so recovery lets an input reach across them. Beginning verifies the original roots. Only a gather or fold
 covering the oldest data can discard deletions. A bottom fold can reuse
 a whole file. It rewrites a partial file so the output counts only the
 remaining records. Replaced pictures can be released outside publication.

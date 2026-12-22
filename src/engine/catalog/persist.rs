@@ -260,15 +260,16 @@ impl Catalog {
                 }
             }
             // Every visible endpoint must be on the proper side of the
-            // frontier. A retained file may cross several unfinished cuts.
+            // frontier. A retained file may cross several unfinished cuts,
+            // and finished intervals that are empty: those divide no file.
             for row in &current.rows[at..=end] {
+                let output = row.id == job.id;
                 for file in row.files.iter() {
                     let (lo, hi) = file.bounds();
                     let start = job.cuts.partition_point(|k| k.as_slice() <= lo);
                     let stop = job.cuts.partition_point(|k| k.as_slice() <= hi);
-                    if active.done[start..=stop]
-                        .iter()
-                        .any(|&done| done != (row.id == job.id))
+                    if (start..=stop)
+                        .any(|i| active.done[i] != output && (output || !job.span(i).is_empty()))
                     {
                         return None;
                     }
