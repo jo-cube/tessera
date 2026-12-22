@@ -251,12 +251,8 @@ impl Model {
             } else {
                 assert_eq!(self.planner.job_space(p.job), Some(self.space));
                 if !self.catalog.active(p.job) {
-                    let (ids, bottom) = self.planner.inputs(p.job).unwrap();
-                    let prepared = self
-                        .catalog
-                        .current
-                        .prepare(&self.pool, p, ids, bottom)
-                        .unwrap();
+                    let plan = self.planner.plan(p.job).unwrap().clone();
+                    let prepared = self.catalog.current.prepare(&self.pool, p, plan).unwrap();
                     self.catalog.begin(prepared).unwrap();
                     check(&self.catalog.current, &self.model, 0);
                 }
@@ -279,7 +275,7 @@ impl Model {
             let (retired, finished) = self.catalog.apply(output).unwrap();
             assert!(matches!(self.catalog.apply(again), Err(Error::Stale)));
             assert!(self.planner.finish(p, size, 0));
-            assert_eq!(finished.is_some(), self.planner.inputs(p.job).is_none());
+            assert_eq!(finished.is_some(), self.planner.plan(p.job).is_none());
             if finished.is_none() {
                 self.partial.insert(p.kind);
             }
@@ -416,8 +412,27 @@ fn piece(job: Id, kind: Kind, of: u32) -> Piece {
     }
 }
 
+impl Picture {
+    fn prepare_rows(
+        &self,
+        pool: &ChunkPool,
+        piece: Piece,
+        ids: &[Id],
+        bottom: bool,
+    ) -> Result<Prepared, Error> {
+        let plan = Arc::new(Plan {
+            id: piece.job,
+            space: self.space,
+            kind: piece.kind,
+            inputs: ids.to_vec(),
+            bottom: bottom && piece.kind != Kind::Merge,
+        });
+        self.prepare(pool, piece, plan)
+    }
+}
+
 fn start(c: &mut Catalog, pool: &ChunkPool, p: Piece, ids: &[Id], bottom: bool) {
-    let prepared = c.current.prepare(pool, p, ids, bottom).unwrap();
+    let prepared = c.current.prepare_rows(pool, p, ids, bottom).unwrap();
     c.begin(prepared).unwrap();
 }
 
@@ -485,7 +500,7 @@ fn stale_roots_and_missing_inputs_are_refused() {
     let batch = |key| Batch::packed(&pool, vec![packed(&pool, &data(std::iter::once(key), 1))]);
     c.flush(1, 1, Some(1), batch(0)).unwrap();
     let p = piece(4, Kind::Fold, 2);
-    let old = c.current.prepare(&pool, p, &[1], true).unwrap();
+    let old = c.current.prepare_rows(&pool, p, &[1], true).unwrap();
     c.flush(1, 2, Some(1), batch(1)).unwrap();
     assert!(matches!(c.begin(old), Err(Error::Stale)));
     assert!(matches!(
@@ -497,10 +512,10 @@ fn stale_roots_and_missing_inputs_are_refused() {
         Err(Error::Stale)
     ));
     assert!(matches!(
-        c.current.prepare(&pool, p, &[2], true),
+        c.current.prepare_rows(&pool, p, &[2], true),
         Err(Error::Stale)
     ));
-    let stale = c.current.prepare(&pool, p, &[1], true).unwrap();
+    let stale = c.current.prepare_rows(&pool, p, &[1], true).unwrap();
     start(&mut c, &pool, p, &[1], true);
     finish(&mut c, &pool, p);
     finish(&mut c, &pool, Piece { index: 1, ..p });
@@ -658,7 +673,7 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
     );
     let p = piece(2, Kind::Fold, 16);
     assert!(matches!(
-        c.current.prepare(&pool, p, &[1], true),
+        c.current.prepare_rows(&pool, p, &[1], true),
         Err(Error::Data(waiting::Error::Read(_)))
     ));
 }

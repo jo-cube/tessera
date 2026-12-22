@@ -190,13 +190,14 @@ impl Model {
             return true;
         }
         // The first piece: the inputs are neighbours no other job has.
-        let (inputs, _) = self.planner.inputs(piece.job).unwrap();
-        let space = self.planner.jobs[&piece.job].space;
+        let plan = self.planner.plan(piece.job).unwrap();
+        let inputs = &plan.inputs;
+        let space = plan.space;
         let shelf = self.shelves.get_mut(&space).unwrap();
         let first = shelf.position(inputs[0]).unwrap();
         let found = &shelf.sequences[first..first + inputs.len()];
         let names: Vec<_> = found.iter().map(|run| run.id).collect();
-        assert_eq!(names, inputs, "{:?} skips a neighbour", piece.kind);
+        assert_eq!(&names, inputs, "{:?} skips a neighbour", piece.kind);
         let keys: BTreeSet<_> = found.iter().flat_map(|run| run.records.keys()).collect();
         let keys: Vec<_> = keys.into_iter().copied().collect();
         // Uneven intervals, some of them empty.
@@ -292,12 +293,13 @@ impl Model {
 
     /// Replaces the inputs by the output within the piece's interval.
     fn finish_piece(&mut self, piece: Piece) {
-        let Some((inputs, bottom)) = self.planner.inputs(piece.job) else {
+        let Some(plan) = self.planner.plan(piece.job) else {
             assert!(!self.planner.finish(piece, 1, 0), "the keyspace is gone");
             return;
         };
-        let inputs = inputs.to_vec();
-        let space = self.planner.jobs[&piece.job].space;
+        let inputs = plan.inputs.clone();
+        let space = plan.space;
+        let bottom = plan.bottom;
         let shelf = self.shelves.get_mut(&space).unwrap();
         let cuts = &self.cuts[&piece.job];
         let index = piece.index as usize;
@@ -331,7 +333,7 @@ impl Model {
             0
         };
         assert!(self.planner.finish(piece, size, replaced));
-        if self.planner.inputs(piece.job).is_none() {
+        if self.planner.plan(piece.job).is_none() {
             *self.finished_jobs.entry(piece.kind).or_default() += 1;
             let shelf = self.shelves.get_mut(&space).unwrap();
             for input in inputs {
@@ -400,7 +402,7 @@ impl Model {
             let claimed = self.claimed.entry(*id).or_insert(self.added);
             if !job.pieces.claimable() {
                 *claimed = self.added;
-            } else if job.kind != Kind::Fold {
+            } else if job.plan.kind != Kind::Fold {
                 let age = self.added - *claimed;
                 assert!(
                     age <= 2 * limits.wave as u64 + 16,
@@ -813,8 +815,8 @@ fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
         if expected == 1 {
             let piece = p.claim().unwrap();
             let job = &p.jobs[&piece.job];
-            assert!(job.bottom);
-            assert_eq!(job.inputs, [first.table, second.table]);
+            assert!(job.plan.bottom);
+            assert_eq!(job.plan.inputs, [first.table, second.table]);
             p.give_back(piece);
         }
         work(&mut p);
@@ -1020,7 +1022,7 @@ fn a_queued_fold_cannot_keep_taking_new_stripes_while_other_work_runs() {
     // arrivals. Each gather goes first and enlarges the unclaimed fold.
     let slow = p.claim().unwrap();
     assert_eq!(slow.kind, Kind::Fold);
-    assert_eq!(p.jobs[&slow.job].space, 1);
+    assert_eq!(p.jobs[&slow.job].plan.space, 1);
     for _ in 0..=2 * FOLD_WIDTH {
         assert_eq!(p.flush_stop(), None);
         flush(&mut p, 32, false);

@@ -16,16 +16,6 @@ fn read_stripe(input: &mut Decoder<'_>) -> Option<Stripe> {
     })
 }
 
-pub(in crate::engine) struct Resume {
-    pub id: Id,
-    pub kind: Kind,
-    pub inputs: Vec<Id>,
-    pub bottom: bool,
-    pub output: u64,
-    pub replaced: u64,
-    pub rate: u64,
-}
-
 impl Planner {
     pub(in crate::engine) fn limits(&self) -> Limits {
         self.limits
@@ -114,7 +104,7 @@ impl Planner {
         let job = &self.jobs[&id];
         out.word(job.output);
         out.word(job.replaced);
-        let tidy = job.kind == Kind::Fold && !self.spaces[&job.space].writers_pay_for(id);
+        let tidy = job.plan.kind == Kind::Fold && !self.spaces[&job.plan.space].writers_pay_for(id);
         out.word(if tidy { 0 } else { job.rate });
     }
 
@@ -220,25 +210,28 @@ impl Planner {
 
     pub(in crate::engine) fn resume(
         &mut self,
-        space: SpaceId,
-        r: Resume,
+        plan: Arc<Plan>,
         done: &[bool],
+        output: u64,
+        replaced: u64,
+        rate: u64,
     ) -> Option<u64> {
-        let id = r.id;
-        if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || r.inputs.is_empty() {
+        let id = plan.id;
+        if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || plan.inputs.is_empty() {
             return None;
         }
-        let s = self.spaces.get_mut(&space)?;
-        let size = match r.kind {
+        let s = self.spaces.get_mut(&plan.space)?;
+        let size = match plan.kind {
             Kind::Flush => return None,
             Kind::Fold => {
-                let start = s.stripes.iter().position(|t| t.id == r.inputs[0])?;
-                let range = start..start + r.inputs.len();
+                let start = s.stripes.iter().position(|t| t.id == plan.inputs[0])?;
+                let range = start..start + plan.inputs.len();
                 let stripes = s.stripes.get(range.clone())?;
-                if s.fold.is_some() || !stripes.iter().map(|t| t.id).eq(r.inputs.iter().copied()) {
+                if s.fold.is_some() || !stripes.iter().map(|t| t.id).eq(plan.inputs.iter().copied())
+                {
                     return None;
                 }
-                let reason = match r.rate {
+                let reason = match rate {
                     0 => Reason::Tidy,
                     1 => Reason::Stripes,
                     RECLAIM_RATE => Reason::Space,
@@ -258,12 +251,11 @@ impl Planner {
                 stripes.iter().map(|t| t.size).sum()
             }
             Kind::Gather => {
-                let (at, part) = s
-                    .sealed
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, p)| p.runs.iter().map(|r| r.id).eq(r.inputs.iter().copied()))?;
-                if r.bottom && at != 0
+                let (at, part) =
+                    s.sealed.iter_mut().enumerate().find(|(_, p)| {
+                        p.runs.iter().map(|r| r.id).eq(plan.inputs.iter().copied())
+                    })?;
+                if plan.bottom && at != 0
                     || part.stage != Stage::Collecting
                     || part.runs.iter().any(|run| run.merge.is_some())
                 {
@@ -274,11 +266,11 @@ impl Planner {
                 part.size
             }
             Kind::Merge => {
-                if r.bottom || r.inputs.len() != MERGE_WIDTH {
+                if plan.bottom || plan.inputs.len() != MERGE_WIDTH {
                     return None;
                 }
                 let runs = s.sealed.iter_mut().chain([&mut s.open]).find_map(|p| {
-                    let at = p.runs.iter().position(|t| t.id == r.inputs[0])?;
+                    let at = p.runs.iter().position(|t| t.id == plan.inputs[0])?;
                     (p.stage == Stage::Collecting).then_some(())?;
                     p.runs.get_mut(at..at + MERGE_WIDTH)
                 })?;
@@ -286,7 +278,7 @@ impl Planner {
                 if level >= MERGE_LEVELS {
                     return None;
                 }
-                for (run, &name) in runs.iter_mut().zip(&r.inputs) {
+                for (run, &name) in runs.iter_mut().zip(&plan.inputs) {
                     if run.level != level || run.id != name || run.merge.replace(id).is_some() {
                         return None;
                     }
@@ -297,7 +289,7 @@ impl Planner {
         };
         let of = u32::try_from(done.len()).ok()?;
         let returned: Vec<u32> = (0..of).rev().filter(|i| !done[*i as usize]).collect();
-        if returned.is_empty() || r.output > size || (r.kind != Kind::Fold && r.rate != 1) {
+        if returned.is_empty() || output > size || (plan.kind != Kind::Fold && rate != 1) {
             return None;
         }
         let pieces = Pieces {
@@ -308,17 +300,14 @@ impl Planner {
             preparing: false,
         };
         let job = Job {
-            space,
-            kind: r.kind,
-            inputs: r.inputs,
+            plan,
             size,
-            bottom: r.bottom,
-            rate: r.rate.max(1),
+            rate: rate.max(1),
             pieces,
-            output: r.output,
-            replaced: r.replaced,
+            output,
+            replaced,
         };
-        if r.kind == Kind::Gather {
+        if job.plan.kind == Kind::Gather {
             self.waiting -= size - job.left();
         }
         self.jobs.insert(id, job);
@@ -406,19 +395,17 @@ mod tests {
                 ..Part::default()
             });
         }
-        let request = Resume {
+        let request = Arc::new(Plan {
+            space: 1,
             id: 3,
             kind: Kind::Gather,
             bottom: true,
             inputs: vec![2],
-            output: 0,
-            replaced: 0,
-            rate: 1,
-        };
+        });
         assert!(
             restored(space)
                 .unwrap()
-                .resume(1, request, &[false])
+                .resume(request, &[false], 0, 0, 1)
                 .is_none()
         );
     }
@@ -440,16 +427,14 @@ mod tests {
             space.open.cost = 100;
             space.open.records = space.open.tables as u64;
             let mut planner = restored(space).unwrap();
-            let request = Resume {
+            let request = Arc::new(Plan {
+                space: 1,
                 id: 20,
                 kind: Kind::Merge,
                 inputs,
                 bottom: false,
-                output: 0,
-                replaced: 0,
-                rate: 1,
-            };
-            assert_eq!(planner.resume(1, request, &[false]).is_some(), valid);
+            });
+            assert_eq!(planner.resume(request, &[false], 0, 0, 1).is_some(), valid);
         }
     }
 }

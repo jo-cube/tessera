@@ -81,7 +81,7 @@ impl Work {
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
         let mut replaced = 0u64;
-        let (data, size) = if self.job.kind == Kind::Fold {
+        let (data, size) = if self.job.plan.kind == Kind::Fold {
             scratch.release_gather();
             self.fold(scratch, &builder, span)?
         } else {
@@ -92,9 +92,9 @@ impl Work {
                 .map(|f| f.keys().clone())
                 .collect();
             let data = waiting::split_full(&inputs, span, &mut |span| {
-                if self.job.kind == Kind::Merge {
+                if self.job.plan.kind == Kind::Merge {
                     scratch.release_gather();
-                    let target = (self.job.size / FILES).max(SMALLEST_FILE);
+                    let target = (self.job.raw / FILES).max(SMALLEST_FILE);
                     return Ok(
                         waiting::merge(pool, &inputs, span, target, prefix, |_| true)?
                             .into_iter()
@@ -102,7 +102,7 @@ impl Work {
                             .collect(),
                     );
                 }
-                let keep = |_: &[u8]| !self.job.bottom;
+                let keep = |_: &[u8]| !self.job.plan.bottom;
                 let mut sampled = 0u64;
                 let mut rows = 0u64;
                 let mut shadowed = 0u64;
@@ -110,7 +110,7 @@ impl Work {
                 // Count retained markers exactly. Sample the size of the
                 // *previous* record: a short delete may hide a large value.
                 let sample = |key: &[u8], delete: bool| {
-                    if self.job.bottom {
+                    if self.job.plan.bottom {
                         return;
                     }
                     if delete {
@@ -243,14 +243,14 @@ impl Work {
             let last = previous.get_or_insert_default();
             last.clear();
             last.extend_from_slice(key);
-            if delete && self.job.bottom {
+            if delete && self.job.plan.bottom {
                 continue;
             }
             #[cfg(test)]
             let original = stripes.run(cursor.current_input().unwrap()).original(key);
             #[cfg(not(test))]
             let original = 0;
-            if self.job.bottom
+            if self.job.plan.bottom
                 && let Some(weight) = out.copy_large_winner(
                     &cursor,
                     original,
@@ -299,7 +299,7 @@ impl Work {
         let mut out = builder();
         out.batch_accounting();
         let target_dict = out.dictionary_id();
-        let want_filter = !self.job.bottom;
+        let want_filter = !self.job.plan.bottom;
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         let mut files = Vec::new();
         let mut size = 0u64;
@@ -311,7 +311,7 @@ impl Work {
             let fresh = interior
                 && run.dictionary().map(|d| d.id) == target_dict
                 && run.filter().is_some() == want_filter
-                && (!self.job.bottom || !run.reclaimable());
+                && (!self.job.plan.bottom || !run.reclaimable());
             if fresh {
                 if bytes > 0 {
                     files.push(Data::Packed(out.finish()));
@@ -332,7 +332,7 @@ impl Work {
             cursor.seek_range(span.lo, hi, None)?;
             while cursor.advance()? {
                 let (key, _, delete) = cursor.current_key().unwrap();
-                if delete && self.job.bottom {
+                if delete && self.job.plan.bottom {
                     continue;
                 }
                 #[cfg(test)]

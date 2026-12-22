@@ -1176,11 +1176,10 @@ impl Pool {
         };
         let old = if !s.spaces[&id].catalog.active(piece.job) {
             let picture = s.spaces[&id].catalog.pin();
-            let (ids, bottom) = s.planner.inputs(piece.job).unwrap();
-            let ids = ids.to_vec();
+            let plan = s.planner.plan(piece.job).unwrap().clone();
             drop(s);
             let prepared = picture
-                .prepare(&core.chunks, piece, &ids, bottom)
+                .prepare(&core.chunks, piece, plan)
                 .map_err(catalog_error)?;
             drop(picture);
             s = self.state.lock().unwrap();

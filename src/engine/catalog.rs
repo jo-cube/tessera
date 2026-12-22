@@ -12,7 +12,7 @@
 //! lock. Release replaced pictures and finished jobs after unlocking.
 
 use super::pages::{Entry, Pages};
-use super::planner::{Id, Kind, Piece, SpaceId};
+use super::planner::{Id, Kind, Piece, Plan, SpaceId};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use crate::run::{
@@ -264,6 +264,25 @@ impl Row {
             .map(|r| r.id)
             .eq(ids.iter().copied())
             .then_some(at)
+    }
+
+    /// Only a disjoint ordered extension can appear below a bottom
+    /// gather after planning. Include its published output in the proof.
+    fn at_bottom(kind: Kind, older: &[Self], owned: &[Self]) -> bool {
+        if older.is_empty() {
+            return matches!(kind, Kind::Gather | Kind::Fold);
+        }
+        let highest = owned
+            .iter()
+            .filter_map(|r| r.files.last().map(File::max_key))
+            .max();
+        kind == Kind::Gather
+            && older.iter().all(|r| {
+                r.form == Form::Stripe
+                    && r.files
+                        .first()
+                        .is_none_or(|f| highest.is_none_or(|h| f.bounds().0 > h))
+            })
     }
 
     /// The first file that can contain this or a later probe.
@@ -765,10 +784,13 @@ impl Picture {
         &self,
         pool: &ChunkPool,
         piece: Piece,
-        ids: &[Id],
-        bottom: bool,
+        plan: Arc<Plan>,
     ) -> Result<Prepared, Error> {
-        if piece.of == 0
+        let ids = &plan.inputs;
+        if plan.space != self.space
+            || piece.job != plan.id
+            || piece.kind != plan.kind
+            || piece.of == 0
             || piece.index >= piece.of
             || piece.kind == Kind::Flush
             || ids.is_empty()
@@ -783,42 +805,25 @@ impl Picture {
         } else {
             Form::Waiting
         };
-        if inputs
-            .iter()
-            .any(|r| r.owner.is_some() || r.form != expected)
+        if plan.bottom && !Row::at_bottom(plan.kind, &self.rows[..at], inputs)
+            || inputs
+                .iter()
+                .any(|r| r.owner.is_some() || r.form != expected)
         {
             return Err(Error::Stale);
         }
-        let (cuts, size) = cuts::choose(pool, inputs, piece.of as usize)?;
-        let bytes = size_of::<Job>()
-            + size_of::<Active>()
-            + size_of_val(ids)
-            + piece.of as usize
-            + size_of_val(&*cuts)
-            + cuts.iter().map(Vec::len).sum::<usize>();
-        let job = Arc::new(Job {
-            space: self.space,
-            id: piece.job,
-            kind: piece.kind,
-            ids: ids.into(),
-            // A newly extended stripe below a sealed part is disjoint.
-            // Being conservative also protects against an incorrect hint.
-            bottom: bottom && at == 0 && piece.kind != Kind::Merge,
+        let (cuts, raw) = cuts::choose(pool, inputs, piece.of as usize)?;
+        let active = Active::new(
+            pool.ledger(),
+            plan,
             cuts,
-            #[cfg(feature = "diagnostics")]
-            started: std::time::Instant::now(),
-            #[cfg(any(test, feature = "diagnostics"))]
-            stored: Self::inventory(inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
-            size,
-            _charge: pool.ledger().charge(Account::Directory, bytes),
-        });
+            raw,
+            vec![false; piece.of as usize],
+            inputs,
+        );
         Ok(Prepared {
             inputs: inputs.iter().map(|r| r.files.clone()).collect(),
-            active: Active {
-                job,
-                done: vec![false; piece.of as usize],
-                left: piece.of,
-            },
+            active,
         })
     }
 }
@@ -834,23 +839,19 @@ impl From<waiting::Error> for Error {
     }
 }
 
-struct Job {
-    space: SpaceId,
-    id: Id,
-    kind: Kind,
-    ids: Box<[Id]>,
-    bottom: bool,
+struct Intervals {
+    plan: Arc<Plan>,
     cuts: Vec<Vec<u8>>,
     #[cfg(any(test, feature = "diagnostics"))]
     stored: u64,
     #[cfg(feature = "diagnostics")]
     started: std::time::Instant,
-    /// Raw bytes of all inputs.
-    size: u64,
+    /// Cut weight. Packed blocks and logical records have different sizes.
+    raw: u64,
     _charge: Charge,
 }
 
-impl Job {
+impl Intervals {
     fn span(&self, index: usize) -> Span<'_> {
         Span {
             lo: index.checked_sub(1).map_or(&[], |i| &self.cuts[i]),
@@ -865,20 +866,52 @@ pub(super) struct Prepared {
 }
 
 pub(super) struct Active {
-    job: Arc<Job>,
+    job: Arc<Intervals>,
     done: Vec<bool>,
     left: u32,
 }
 
-#[cfg(feature = "diagnostics")]
 impl Active {
+    fn new(
+        ledger: &Arc<Ledger>,
+        plan: Arc<Plan>,
+        cuts: Vec<Vec<u8>>,
+        raw: u64,
+        done: Vec<bool>,
+        _inputs: &[Row],
+    ) -> Self {
+        let bytes = size_of::<Plan>()
+            + size_of::<Intervals>()
+            + size_of::<Self>()
+            + size_of_val(plan.inputs.as_slice())
+            + done.len()
+            + size_of_val(cuts.as_slice())
+            + cuts.iter().map(Vec::len).sum::<usize>();
+        let job = Arc::new(Intervals {
+            plan,
+            cuts,
+            raw,
+            #[cfg(any(test, feature = "diagnostics"))]
+            stored: Picture::inventory(_inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
+            #[cfg(feature = "diagnostics")]
+            started: std::time::Instant::now(),
+            _charge: ledger.charge(Account::Directory, bytes),
+        });
+        Self {
+            job,
+            left: done.iter().filter(|d| !**d).count() as u32,
+            done,
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
     pub(super) fn elapsed_ns(&self) -> u64 {
         self.job.started.elapsed().as_nanos() as u64
     }
 }
 
 pub(super) struct Work {
-    job: Arc<Job>,
+    job: Arc<Intervals>,
     index: usize,
     /// Of each input row, the files that reach into the interval.
     inputs: Vec<Vec<File>>,
@@ -887,12 +920,12 @@ pub(super) struct Work {
 
 impl Work {
     pub(super) fn is_bottom(&self) -> bool {
-        self.job.bottom
+        self.job.plan.bottom
     }
 }
 
 pub(super) struct Output {
-    job: Arc<Job>,
+    job: Arc<Intervals>,
     index: usize,
     files: Vec<File>,
     edges: Vec<Edges>,
@@ -907,8 +940,8 @@ impl Output {
         let stored = Picture::inventory(self.files.iter()).1;
         #[cfg(feature = "diagnostics")]
         {
-            let slot = crate::chunk::work_slot(Some(1), self.job.bottom);
-            let raw_in = if self.index == 0 { self.job.size } else { 0 };
+            let slot = crate::chunk::work_slot(Some(1), self.job.plan.bottom);
+            let raw_in = if self.index == 0 { self.job.raw } else { 0 };
             let raw_out = self
                 .files
                 .iter()
@@ -1049,8 +1082,10 @@ impl Catalog {
     pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
         let Prepared { inputs, active } = prepared;
         let job = &active.job;
-        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
-        if job.space != self.current.space || self.current.rows.iter().any(|r| r.id == job.id) {
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        if job.plan.space != self.current.space
+            || self.current.rows.iter().any(|r| r.id == job.plan.id)
+        {
             return Err(Error::Stale);
         }
         let mut rows = self.current.rows.clone();
@@ -1059,15 +1094,15 @@ impl Catalog {
             if r.owner.is_some() || !r.files.same_root(seen) {
                 return Err(Error::Stale);
             }
-            r.owner = Some(job.id);
+            r.owner = Some(job.plan.id);
         }
-        let form = Form::output(job.kind);
+        let form = Form::output(job.plan.kind);
         rows.insert(
             end,
             Row {
-                id: job.id,
+                id: job.plan.id,
                 form,
-                owner: Some(job.id),
+                owner: Some(job.plan.id),
                 files: Pages::default(),
                 start: 0,
             },
@@ -1077,7 +1112,7 @@ impl Catalog {
     }
 
     pub(super) fn active(&self, id: Id) -> bool {
-        self.jobs.iter().any(|a| a.job.id == id)
+        self.jobs.iter().any(|a| a.job.plan.id == id)
     }
 
     pub(super) fn take(&self, piece: Piece) -> Result<Work, Error> {
@@ -1085,17 +1120,17 @@ impl Catalog {
         let active = self
             .jobs
             .iter()
-            .find(|a| a.job.id == piece.job)
+            .find(|a| a.job.plan.id == piece.job)
             .ok_or(Error::Stale)?;
         let job = &active.job;
-        if job.kind != piece.kind
+        if job.plan.kind != piece.kind
             || active.done.len() != piece.of as usize
             || active.done.get(index) != Some(&false)
         {
             return Err(Error::Stale);
         }
-        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
-        let inputs = self.current.rows[at..at + job.ids.len()]
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        let inputs = self.current.rows[at..at + job.plan.inputs.len()]
             .iter()
             .map(|r| r.files.range(r.touched(job.span(index))).cloned().collect())
             .collect();
@@ -1137,11 +1172,11 @@ impl Catalog {
         if active.done.get(index) != Some(&false) {
             return Err(Error::Stale);
         }
-        let at = Row::find(&self.current.rows, &job.ids).ok_or(Error::Stale)?;
-        let end = at + job.ids.len();
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        let end = at + job.plan.inputs.len();
         let mut rows = self.current.rows.clone();
-        if rows.get(end).is_none_or(|r| r.id != job.id)
-            || rows[at..=end].iter().any(|r| r.owner != Some(job.id))
+        if rows.get(end).is_none_or(|r| r.id != job.plan.id)
+            || rows[at..=end].iter().any(|r| r.owner != Some(job.plan.id))
         {
             return Err(Error::Stale);
         }
@@ -1159,7 +1194,7 @@ impl Catalog {
         active.left -= 1;
         let finished = (active.left == 0).then(|| {
             rows[end].owner = None;
-            let empty = rows[end].files.is_empty() && job.kind != Kind::Merge;
+            let empty = rows[end].files.is_empty() && job.plan.kind != Kind::Merge;
             rows.drain(at..end + usize::from(empty));
             self.jobs.swap_remove(slot)
         });

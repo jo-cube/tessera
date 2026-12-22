@@ -279,7 +279,7 @@ impl World {
                 let each = match kind {
                     Kind::Merge => MERGE,
                     Kind::Gather => GATHER,
-                    _ => FOLD + WIDER_FOLD * (job.inputs.len() as f64 / 8.0).log2().max(0.0),
+                    _ => FOLD + WIDER_FOLD * (job.plan.inputs.len() as f64 / 8.0).log2().max(0.0),
                 };
                 (job.share(1), each)
             }
@@ -309,7 +309,7 @@ impl World {
             return;
         }
         let job = &self.planner.jobs[&piece.job];
-        let space = &self.planner.spaces[&job.space];
+        let space = &self.planner.spaces[&job.plan.space];
         let of = f64::from(piece.of);
         let (size, replaced) = match piece.kind {
             Kind::Fold => {
@@ -320,9 +320,9 @@ impl World {
                 let mut runs = space.sealed.iter().chain([&space.open]);
                 let runs = runs
                     .find_map(|part| {
-                        let first = job.inputs[0];
+                        let first = job.plan.inputs[0];
                         let at = part.runs.iter().position(|run| run.id == first)?;
-                        Some(&part.runs[at..at + job.inputs.len()])
+                        Some(&part.runs[at..at + job.plan.inputs.len()])
                     })
                     .unwrap();
                 let size = self.union(runs.iter().map(|run| run.size));

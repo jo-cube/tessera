@@ -121,7 +121,13 @@ impl Load {
     }
 
     fn watch(&self, p: Piece) -> Started {
-        let job = &self.c.jobs.iter().find(|a| a.job.id == p.job).unwrap().job;
+        let job = &self
+            .c
+            .jobs
+            .iter()
+            .find(|a| a.job.plan.id == p.job)
+            .unwrap()
+            .job;
         let mut values = BTreeMap::new();
         let mut keys = vec![];
         let mut key_bytes = 0;
@@ -130,7 +136,7 @@ impl Load {
             .current
             .rows
             .iter()
-            .filter(|r| job.ids.contains(&r.id))
+            .filter(|r| job.plan.inputs.contains(&r.id))
         {
             for file in row.files.iter() {
                 let file = file.keys();

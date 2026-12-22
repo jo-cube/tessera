@@ -1,10 +1,7 @@
 //! The order and bounds of visible files and the disjoint intervals
 //! already exchanged by a job. A partial output is itself a visible row.
 use super::*;
-use crate::engine::{
-    checkpoint,
-    planner::{Planner, Resume},
-};
+use crate::engine::{checkpoint, planner::Planner};
 use crate::persist::{Decoder, Encoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use waiting::persist::Object;
@@ -16,18 +13,18 @@ impl Catalog {
         out.count(self.jobs.len());
         for a in &self.jobs {
             let j = &a.job;
-            out.word(j.id);
-            out.word(match j.kind {
+            out.word(j.plan.id);
+            out.word(match j.plan.kind {
                 Kind::Merge => 1,
                 Kind::Gather => 2,
                 Kind::Fold => 3,
                 Kind::Flush => unreachable!(),
             });
-            out.word(u64::from(j.bottom));
-            out.word(j.size);
-            planner.save_progress(j.id, out);
-            out.count(j.ids.len());
-            for id in &j.ids {
+            out.word(u64::from(j.plan.bottom));
+            out.word(j.raw);
+            planner.save_progress(j.plan.id, out);
+            out.count(j.plan.inputs.len());
+            for id in &j.plan.inputs {
                 out.word(*id);
             }
             out.count(j.cuts.len());
@@ -167,49 +164,20 @@ impl Schedule {
                 }
             }
             outputs.insert(id, output);
-            let input_size = planner.resume(
+            let plan = Arc::new(Plan {
                 space,
-                Resume {
-                    id,
-                    kind,
-                    bottom,
-                    inputs: ids.clone(),
-                    output,
-                    replaced,
-                    rate,
-                },
-                &done,
-            )?;
+                id,
+                kind,
+                inputs: ids,
+                bottom,
+            });
+            let input_size = planner.resume(plan.clone(), &done, output, replaced, rate)?;
             // Waiting jobs choose cuts by logical input size. Folds use
             // raw block bytes instead.
             if kind != Kind::Fold && size != input_size {
                 return None;
             }
-            let bytes = size_of::<Job>()
-                + size_of::<Active>()
-                + size_of_val(ids.as_slice())
-                + count
-                + size_of_val(cuts.as_slice())
-                + cuts.iter().map(Vec::len).sum::<usize>();
-            let job = Arc::new(Job {
-                space,
-                id,
-                kind,
-                ids: ids.into(),
-                bottom,
-                cuts,
-                size,
-                #[cfg(any(test, feature = "diagnostics"))]
-                stored: 0,
-                #[cfg(feature = "diagnostics")]
-                started: std::time::Instant::now(),
-                _charge: ledger.charge(Account::Directory, bytes),
-            });
-            jobs.push(Active {
-                job,
-                left: done.iter().filter(|d| !**d).count() as u32,
-                done,
-            });
+            jobs.push(Active::new(ledger, plan, cuts, size, done, &[]));
         }
         Some(Self {
             watermark: planner.watermark(),
@@ -301,36 +269,21 @@ impl Schedule {
         }
         for active in &self.jobs {
             let job = &active.job;
-            let at = Row::find(rows, &job.ids)?;
-            let end = at + job.ids.len();
+            let plan = &job.plan;
+            let at = Row::find(rows, &plan.inputs)?;
+            let end = at + plan.inputs.len();
             let out = rows.get(end)?;
-            if out.id != job.id
-                || job.bottom && at != 0 && job.kind != Kind::Gather
-                || out.form != Form::output(job.kind)
+            if out.id != plan.id
+                || out.form != Form::output(plan.kind)
+                || plan.bottom && !Row::at_bottom(plan.kind, &rows[..at], &rows[at..=end])
             {
                 return None;
-            }
-            // A packed extension installed below an already started
-            // bottom gather must be strictly above all its keys.
-            if job.bottom && at != 0 {
-                let highest = rows[at..=end]
-                    .iter()
-                    .filter_map(|r| r.files.last().map(File::max_key))
-                    .max();
-                if rows[..at].iter().any(|r| {
-                    r.form != Form::Stripe
-                        || r.files
-                            .first()
-                            .is_some_and(|f| highest.is_some_and(|h| f.bounds().0 <= h))
-                }) {
-                    return None;
-                }
             }
             // Every visible endpoint must be on the proper side of the
             // frontier. A retained file may cross several unfinished cuts,
             // and finished intervals that are empty: those divide no file.
             for row in &rows[at..=end] {
-                let output = row.id == job.id;
+                let output = row.id == plan.id;
                 for file in row.files.iter() {
                     let (lo, hi) = file.bounds();
                     let start = job.cuts.partition_point(|k| k.as_slice() <= lo);

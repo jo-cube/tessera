@@ -133,7 +133,7 @@ fn publication_copies_only_paths_at_both_scales() {
         let flush = page_count() - before;
         let p = piece(2, Kind::Merge, n);
         let before = page_count();
-        let prep = c.current.prepare(&pool, p, &[1], false).unwrap();
+        let prep = c.current.prepare_rows(&pool, p, &[1], false).unwrap();
         let prepared = page_count() - before;
         let before = page_count();
         c.begin(prep).unwrap();

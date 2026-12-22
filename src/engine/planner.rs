@@ -60,11 +60,11 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 mod persist;
 #[cfg(test)]
 mod simulation;
-pub(super) use persist::Resume;
 #[cfg(test)]
 mod tests;
 
@@ -286,15 +286,23 @@ impl Pieces {
     }
 }
 
-/// A merge, gather or fold. It owns its inputs until all pieces are finished.
+/// A merge, gather or fold reserves these neighbours until the last piece.
+/// The scheduler, workers and catalog share this identity even after a retry.
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub(super) id: Id,
+    pub(super) space: SpaceId,
+    pub(super) kind: Kind,
+    pub(super) inputs: Vec<Id>,
+    /// No older row can contain any of these keys.
+    pub(super) bottom: bool,
+}
+
 #[derive(Debug)]
 struct Job {
-    space: SpaceId,
-    kind: Kind,
-    inputs: Vec<Id>,
+    plan: Arc<Plan>,
+    /// Logical input bytes, including the fixed charge per record.
     size: u64,
-    /// Nothing older lies below the inputs.
-    bottom: bool,
     /// Bytes of it that writers owe for each they write.
     rate: u64,
     pieces: Pieces,
@@ -345,7 +353,7 @@ impl Lane {
         let index = job.pieces.claim()?;
         self.owed -= job.share(1) as i64;
         Some(Piece {
-            kind: job.kind,
+            kind: job.plan.kind,
             job: id,
             index,
             of: job.pieces.of,
@@ -664,7 +672,7 @@ impl Planner {
                 Stage::Gathered { .. } => 0,
             };
         }
-        self.jobs.retain(|_, job| job.space != space);
+        self.jobs.retain(|_, job| job.plan.space != space);
         self.wave.remove(&space);
         self.pressing -= usize::from(gone.writers == Writers::Pressing);
         self.count_ceiling(gone.stop, None);
@@ -916,14 +924,11 @@ impl Planner {
     /// Routes a claimed merge, gather or fold to its catalog. A flush
     /// spans keyspaces and a dropped keyspace no longer owns a job.
     pub(super) fn job_space(&self, job: Id) -> Option<SpaceId> {
-        self.jobs.get(&job).map(|job| job.space)
+        self.plan(job).map(|plan| plan.space)
     }
 
-    /// What a merge, gather or fold reads, oldest first, and whether nothing
-    /// older lies below, so that deletions end there.
-    pub(super) fn inputs(&self, job: Id) -> Option<(&[Id], bool)> {
-        let job = self.jobs.get(&job)?;
-        Some((&job.inputs, job.bottom))
+    pub(super) fn plan(&self, id: Id) -> Option<&Arc<Plan>> {
+        self.jobs.get(&id).map(|job| &job.plan)
     }
 
     /// The last slice keeps its worker until it hands back the assembled
@@ -973,11 +978,11 @@ impl Planner {
         job.output += size;
         job.replaced = job.replaced.saturating_add(replaced);
         let last = job.pieces.finish();
-        if job.kind == Kind::Gather {
+        if job.plan.kind == Kind::Gather {
             self.waiting -= before - job.left();
         }
         if last && let Some(job) = self.jobs.remove(&piece.job) {
-            let space = job.space;
+            let space = job.plan.space;
             self.replace_inputs(piece.job, job);
             self.review(space);
         }
@@ -995,9 +1000,11 @@ impl Planner {
             return;
         };
         job.pieces.returned.push(piece.index);
-        let lane = match job.kind {
+        let lane = match job.plan.kind {
             Kind::Gather => &mut self.gathers,
-            Kind::Fold if self.spaces[&job.space].writers_pay_for(piece.job) => &mut self.folds,
+            Kind::Fold if self.spaces[&job.plan.space].writers_pay_for(piece.job) => {
+                &mut self.folds
+            }
             Kind::Fold => &mut self.tidy,
             Kind::Merge | Kind::Flush => &mut self.merges,
         };
@@ -1190,7 +1197,7 @@ impl Planner {
 
     /// Puts a finished job's output where its inputs were.
     fn replace_inputs(&mut self, id: Id, job: Job) {
-        let Some(space) = self.spaces.get_mut(&job.space) else {
+        let Some(space) = self.spaces.get_mut(&job.plan.space) else {
             return;
         };
         let output = Stripe {
@@ -1198,7 +1205,7 @@ impl Planner {
             size: job.output,
             stale: 0,
         };
-        match job.kind {
+        match job.plan.kind {
             Kind::Flush => {}
             Kind::Merge => {
                 let mut parts = space.sealed.iter_mut().chain([&mut space.open]);
@@ -1214,7 +1221,7 @@ impl Planner {
                     size: job.output,
                     merge: None,
                 };
-                part.runs.splice(at..at + job.inputs.len(), [merged]);
+                part.runs.splice(at..at + job.plan.inputs.len(), [merged]);
                 part.size = part.size - job.size + job.output;
                 self.waiting = self.waiting - job.size + job.output;
             }
@@ -1295,11 +1302,14 @@ impl Planner {
     ) {
         let id = self.new_id();
         let job = Job {
-            space,
-            kind,
-            inputs,
+            plan: Arc::new(Plan {
+                id,
+                space,
+                kind,
+                inputs,
+                bottom,
+            }),
             size,
-            bottom,
             rate,
             // A long last interval holds the whole reservation. Leave
             // several intervals per worker even in a large pool.
