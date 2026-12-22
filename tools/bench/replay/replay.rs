@@ -269,7 +269,7 @@ fn metric(name: &str, value: impl std::fmt::Display) {
 
 // Take these samples with the replay writers stopped. The background worker
 // may still publish between samples at the end of the write window.
-fn cut(engine: &Engine, phase: &str) {
+fn cut(engine: &Engine, phase: &str) -> bool {
     let stats = engine.engine_stats();
     let status = engine.background_status();
     let build = stats.build;
@@ -287,15 +287,37 @@ fn cut(engine: &Engine, phase: &str) {
     report("encoded_raw_bytes", build.raw_bytes_compressed);
     report("encoded_frame_bytes", build.bytes_compressed);
     report("reused_frame_bytes", build.bytes_reused);
+    report("memtable", stats.memtable_bytes as u64);
+    report("charged", stats.used as u64);
+    for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
+        println!("phase_stripe,{phase},{i},{}", stripe_row(l));
+    }
     let pending = diagnostics::pending_folds(engine);
     let drained =
         status.running && !status.busy && stats.frozen_tables == 0 && stats.waiting_files == 0;
     report("pending_folds", pending);
     report("drained", u64::from(drained));
-    report(
-        "tidy",
-        u64::from(drained && stats.max_stripes <= 1 && pending == 0),
-    );
+    let tidy = drained && stats.max_stripes <= 1 && pending == 0;
+    report("tidy", u64::from(tidy));
+    tidy
+}
+
+fn stripe_row(l: &diagnostics::StripeMemory) -> String {
+    let filters = l.filters + l.prefix_filters;
+    [
+        l.runs,
+        l.records,
+        l.raw,
+        l.frames,
+        l.dictionaries,
+        l.index,
+        filters,
+        l.footer,
+        l.physical,
+        l.blocks,
+    ]
+    .map(|n| n.to_string())
+    .join(",")
 }
 
 pub fn run() {
@@ -306,6 +328,10 @@ pub fn run() {
     }
     // Prepared raw path, writers, limit bytes (0=off), scale, oracle, rule, names...
     let data = std::fs::read(&args[1]).unwrap();
+    // A staged input on a RAM disk would otherwise stay in memory twice.
+    if std::env::var_os("TESSERA_BENCH_REPLAY_UNLINK").is_some() {
+        std::fs::remove_file(&args[1]).unwrap();
+    }
     let threads: usize = args[2].parse().unwrap();
     assert!(threads > 0);
     let limit: usize = args[3].parse().unwrap();
@@ -528,7 +554,12 @@ pub fn run() {
             }
             last = Some(signature);
         }
-        cut(&engine, "settled");
+        let tidy = cut(&engine, "settled");
+        if !tidy && std::env::var_os("TESSERA_BENCH_REPLAY_TIDY").is_some() {
+            while diagnostics::advance_folds(engine).unwrap() {}
+            engine.wait_for_compaction().unwrap();
+            cut(&engine, "tidied");
+        }
         metric("settle_stable", u8::from(stable));
         metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         let compacted = engine.background_status().input_bytes;
@@ -837,19 +868,7 @@ fn footprint(
         "stripe,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
     );
     for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
-        println!(
-            "stripe,{i},{},{},{},{},{},{},{},{},{},{}",
-            l.runs,
-            l.records,
-            l.raw,
-            l.frames,
-            l.dictionaries,
-            l.index,
-            l.filters,
-            l.footer,
-            l.physical,
-            l.blocks
-        );
+        println!("stripe,{i},{}", stripe_row(l));
     }
     let do_reads = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
     let scan_spec = if do_reads { ScanSpec::from_env() } else { None };
@@ -869,6 +888,7 @@ fn footprint(
     {
         let mut reader = engine.reader();
         for (ks_idx, ks) in spaces.iter().enumerate() {
+            let before = (keys, key_bytes, value_bytes);
             last_prefix.clear();
             let mut scan = reader.prefix(ks, b"");
             while let Some((k, v)) = scan.next().unwrap() {
@@ -904,6 +924,12 @@ fn footprint(
                     }
                 }
             }
+            println!(
+                "space,{ks_idx},{},{},{}",
+                keys - before.0,
+                key_bytes - before.1,
+                value_bytes - before.2
+            );
         }
     }
     metric("live_keys", keys);

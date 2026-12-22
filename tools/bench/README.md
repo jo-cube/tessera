@@ -159,6 +159,16 @@ resident, dirty, allocated and fragmented bytes, rounded by `vmmap`; and
 `footprint -f bytes` (`footprint,...` lines): the physical footprint by
 category in exact bytes.
 
+`phase_stripe` lines give the same split at each of the points above, and
+`space` lines the live keys, key bytes and value bytes of each keyspace.
+These variables add measurements that need no clock:
+
+- `TESSERA_BENCH_REPLAY_TIDY=1` advances the folds until none is left if the
+  settled store is not `tidy`, and reports that state with a `tidied_` prefix.
+  The footprint, the reads and everything below then describe the tidy store.
+- `TESSERA_BENCH_REPLAY_UNLINK=1` deletes the staged oplog once it is in
+  memory. Use it with one cell per workload.
+
 `--engine rocksdb` (or `tessera,rocksdb`) replays the same oplog into
 RocksDB through the regular harness's adapter, so it needs the RocksDB build
 above and runs on a RAM disk, which `run.sh` attaches (4 GiB, or
