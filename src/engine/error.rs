@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::checkpoint::CheckpointReport;
-use super::{BackgroundError, CompactionError, ConfigError, ReadError, UpdateError};
+use super::{BackgroundError, CompactionError, ReadError, UpdateError};
 
 /// `Result` with Tessera's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -209,12 +209,6 @@ impl From<Error> for io::Error {
     }
 }
 
-impl From<ConfigError> for Error {
-    fn from(error: ConfigError) -> Self {
-        Self::new(ErrorKind::Config, error.to_string())
-    }
-}
-
 impl From<UpdateError> for Error {
     fn from(error: UpdateError) -> Self {
         let kind = match &error {
@@ -224,7 +218,6 @@ impl From<UpdateError> for Error {
             UpdateError::Rejected(_) => ErrorKind::InvalidInput,
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
-            UpdateError::Keyspaces => ErrorKind::InvalidInput,
             UpdateError::Stopped => ErrorKind::Stopped,
             UpdateError::Worker | UpdateError::ApplierPanicked => ErrorKind::Background,
         };

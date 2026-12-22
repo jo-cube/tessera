@@ -57,7 +57,6 @@ use compaction::CompactionError;
 pub use error::{Error, ErrorKind, Result};
 use errors::{UpdateError, WriteError};
 pub use handle::{Engine, Keyspace, KeyspaceStats, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Stats};
-use options::ConfigError;
 pub use options::{Compression, Options};
 use read::View;
 pub use read::{KeyRange, MultiGet, Reader, Scan, Snapshot};

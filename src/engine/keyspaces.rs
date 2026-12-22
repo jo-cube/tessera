@@ -440,12 +440,25 @@ impl SharedState {
         name: &str,
         prefix_filter: PrefixFilter,
         dir_version: &AtomicU64,
-    ) -> Result<u32, UpdateError> {
+    ) -> Result<u32> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
-            return Err(UpdateError::Keyspaces);
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot create {name:?} with {MAX_KEYSPACES} live keyspaces. Reuse a keyspace or drop an unused one"
+                ),
+            ));
         }
         let id = self.next_keyspace;
-        self.next_keyspace = id.checked_add(1).ok_or(UpdateError::Keyspaces)?;
+        self.next_keyspace = id.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot create {name:?} because all keyspace IDs have been used. \
+                     Move the data to a new store"
+                ),
+            )
+        })?;
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces

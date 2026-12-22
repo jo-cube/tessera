@@ -157,127 +157,74 @@ impl Options {
     }
 
     /// The one check of these options, made before an engine starts a
-    /// worker, allocates or touches a file. See [`ConfigError`].
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+    /// worker or touches a file.
+    pub(super) fn validate(&self) -> Result<()> {
         if let Some(limit) = self.memory_limit {
-            ConfigError::check(
+            check(
                 "Options::memory_limit",
-                limit as u64,
-                MIN_MEMORY_LIMIT as u64,
-                usize::MAX as u64,
-                "the active memtable takes memory in 1 MiB chunks, so the limit must leave room to fill one",
+                limit,
+                MIN_MEMORY_LIMIT,
+                usize::MAX,
+                "the active memtable needs room to fill a 1 MiB chunk",
             )?;
         }
-        ConfigError::check(
+        check(
             "Options::memtable_size",
-            self.memtable_size as u64,
-            (ENTRY_OVERHEAD + MAX_PREFIX_LEN) as u64,
-            (usize::MAX / 2) as u64,
-            "it must admit the smallest record in any keyspace, and twice it must not overflow",
+            self.memtable_size,
+            ENTRY_OVERHEAD + MAX_PREFIX_LEN,
+            usize::MAX / 2,
+            "it must fit an empty record in any keyspace and be safe to double",
         )?;
-        ConfigError::check(
+        check(
             "Options::background_threads",
-            self.background_threads as u64,
+            self.background_threads,
             1,
-            usize::MAX as u64,
+            usize::MAX,
             "at least one background worker is required",
         )?;
-        ConfigError::check(
+        check(
             "Options::block_size",
-            self.block_size as u64,
+            self.block_size,
             1,
-            MAX_BLOCK_SIZE as u64,
-            "stored targets are from 1 byte to 4 KiB, bounding the raw cap at 256 KiB",
+            MAX_BLOCK_SIZE,
+            "the raw block cap is 64 times the target and cannot exceed 256 KiB",
         )?;
-        ConfigError::check(
-            "Options::record_cache_size",
-            self.record_cache_size as u64,
-            0,
-            (usize::MAX / 2) as u64,
-            "the cache's charges must not overflow the memory usage",
-        )?;
-        ConfigError::check(
-            "Options::block_cache_size",
-            self.block_cache_size as u64,
-            0,
-            (usize::MAX / 2) as u64,
-            "the cache's charges must not overflow the memory usage",
-        )?;
+        for (setting, bytes) in [
+            ("Options::record_cache_size", self.record_cache_size),
+            ("Options::block_cache_size", self.block_cache_size),
+        ] {
+            check(
+                setting,
+                bytes,
+                0,
+                usize::MAX / 2,
+                "the cache's charges must not overflow the memory usage",
+            )?;
+        }
         if let PartitionKey::Segments { count, .. } = self.partition_key {
-            ConfigError::check(
-                "Options::partition_key",
-                count as u64,
+            check(
+                "Options::partition_key segment count",
+                count,
                 1,
-                usize::MAX as u64,
-                "segment count must be at least one",
+                usize::MAX,
+                "a routing prefix needs at least one segment",
             )?;
         }
         Ok(())
     }
 }
 
-/// An option lies outside its supported range. Nothing was started or written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ConfigError {
-    /// The setting, as `Type::field`.
-    pub setting: &'static str,
-    /// Its value.
-    pub value: u64,
-    /// The least value accepted, given the other settings.
-    pub min: u64,
-    /// The greatest value accepted.
-    pub max: u64,
-    /// Why the range is what it is.
-    pub reason: &'static str,
-}
-
-impl ConfigError {
-    /// Refuses `value` outside `min..=max`. Callers widen `usize` settings,
-    /// which fit in `u64` on every target.
-    fn check(
-        setting: &'static str,
-        value: u64,
-        min: u64,
-        max: u64,
-        reason: &'static str,
-    ) -> Result<(), Self> {
-        if (min..=max).contains(&value) {
-            return Ok(());
-        }
-        Err(Self {
-            setting,
-            value,
-            min,
-            max,
-            reason,
-        })
+fn check(setting: &str, value: usize, min: usize, max: usize, reason: &str) -> Result<()> {
+    if (min..=max).contains(&value) {
+        return Ok(());
     }
+    let message = if max == usize::MAX {
+        format!("{setting} is {value} but must be at least {min} because {reason}")
+    } else {
+        format!("{setting} is {value} but must be from {min} to {max} because {reason}")
+    };
+    Err(Error::new(ErrorKind::Config, message))
 }
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            setting,
-            value,
-            min,
-            max,
-            reason,
-        } = self;
-        if *max == u64::MAX {
-            write!(
-                f,
-                "{setting} is {value} but must be at least {min}: {reason}"
-            )
-        } else {
-            write!(
-                f,
-                "{setting} is {value} but must be from {min} to {max}: {reason}"
-            )
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 /// How new packed blocks and waiting value pages are stored. Zstandard trains a shared dictionary per
 /// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
@@ -320,6 +267,27 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_small_limit_caps_both_caches_but_a_record_can_still_exceed_it() {
+        let options = Options {
+            memory_limit: Some(MIN_MEMORY_LIMIT),
+            memtable_size: 64 * MIB,
+            record_cache_size: usize::MAX / 2,
+            block_cache_size: usize::MAX / 2,
+            ..Options::default()
+        };
+        let cap = Some(MIN_MEMORY_LIMIT / 16);
+        assert_eq!(options.record_cache_bytes(), cap);
+        assert_eq!(options.block_cache_bytes(), cap);
+        let engine = Engine::in_memory(options).unwrap();
+        assert_eq!(engine.core.rotation_budget(), MIN_MEMORY_LIMIT / 24);
+        let space = engine.ks();
+        space.put(b"k", b"small").unwrap();
+        let error = space.put(b"k", &vec![0; MIN_MEMORY_LIMIT]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+        assert_eq!(space.get(b"k").unwrap().as_deref(), Some(&b"small"[..]));
+    }
 
     #[test]
     fn partitions_follow_cpus_memtable_and_limit() {

@@ -411,6 +411,8 @@ fn the_live_keyspace_limit_and_the_name_rules_hold() {
     let error = engine.keyspace("one-more").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(error.to_string().contains("4096"), "{error}");
+    assert!(error.to_string().contains("one-more"), "{error}");
+    assert!(error.to_string().contains("drop"), "{error}");
     // An existing name is still opened at the limit.
     assert_eq!(engine.keyspace("k7").unwrap().name(), "k7");
     assert!(engine.drop_keyspace("k0").unwrap());
@@ -427,6 +429,19 @@ fn the_live_keyspace_limit_and_the_name_rules_hold() {
         );
     }
     assert_eq!(engine.keyspaces().len(), 5);
+}
+
+#[test]
+fn exhausted_keyspace_ids_cannot_be_reclaimed_by_dropping_names() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    engine.core.write_shared().next_keyspace = u32::MAX - 1;
+    engine.keyspace("last").unwrap();
+    assert!(engine.drop_keyspace("last").unwrap());
+    let error = engine.keyspace("next").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("next"), "{error}");
+    assert!(error.to_string().contains("IDs"), "{error}");
+    assert!(engine.keyspaces().is_empty());
 }
 
 /// What a snapshot held: each keyspace it may read and its records, if live.
