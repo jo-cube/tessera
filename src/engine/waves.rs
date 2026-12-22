@@ -514,7 +514,10 @@ impl Pool {
         if !core.cohorts.failed() {
             return Ok(());
         }
-        let mut s = self.lock();
+        self.check_locked(core, &mut self.lock())
+    }
+
+    fn check_locked(&self, core: &Core, s: &mut State) -> Result<(), UpdateError> {
         let answer = match &s.mode {
             // Another writer has taken the answer.
             Mode::Working | Mode::Parked => return Ok(()),
@@ -527,7 +530,7 @@ impl Pool {
                 BackgroundError::Failed(error) => UpdateError::Compaction(error.clone()),
             }),
         };
-        self.resume(core, &mut s);
+        self.resume(core, s);
         answer
     }
 
@@ -597,12 +600,17 @@ impl Pool {
         core: &Core,
         shared: &SharedState,
         batches: Vec<(u32, catalog::Batch)>,
-        commit: impl FnOnce(),
-    ) -> Vec<Arc<Picture>> {
+        commit: impl FnOnce(u64),
+    ) -> Result<(u64, Vec<Arc<Picture>>), UpdateError> {
         let _witness = Witness(self, core);
-        // The caller has just asked `check_writing`. It holds a sequence and
-        // cannot turn back if the pool broke since.
-        let mut s = self.state.lock().expect(LOCK);
+        let mut s = self.lock();
+        // The pool can fail between the last admission and taking its
+        // lock. Check under the lock before spending a sequence.
+        self.check_locked(core, &mut s)?;
+        let Some(seq) = core.try_alloc_seqs(1) else {
+            drop(s);
+            panic!("{SEQUENCES}");
+        };
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();
@@ -635,12 +643,12 @@ impl Pool {
         for (id, picture) in next {
             pictures.insert(id, picture);
         }
-        commit();
+        commit(seq);
         core.gates.dir_version.fetch_add(1, Ordering::Release);
         drop(pictures);
         s.unpark();
         self.work.notify_one();
-        retired
+        Ok((seq, retired))
     }
 
     /// Equality means the picture covers all writes at the second load.

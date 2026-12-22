@@ -1803,3 +1803,30 @@ fn a_panic_removing_a_space_signals_pool_failure_to_writers() {
     assert!(e.core.cohorts.failed());
     assert_eq!(e.core.check_writing(), Err(UpdateError::Worker));
 }
+
+#[test]
+fn a_broken_pool_refuses_ingest_before_numbering_or_publication() {
+    let e = engine(1);
+    let ks = e.ks();
+    let mut batch = WriteBatch::new();
+    batch.put(&ks, b"k", b"v");
+    let core = e.core.clone();
+    *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        // Catch publication in the interval between poisoning the pool
+        // lock and telling the writers that the pool broke.
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _state = core.waves.lock();
+                        panic!("injected under the pool lock");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+    }));
+    assert_eq!(e.ingest_sorted(&batch), Err(UpdateError::Worker));
+    assert_eq!(e.core.current_seq(), 0);
+    assert_eq!(ks.get(b"k").unwrap(), None);
+}

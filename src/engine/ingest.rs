@@ -302,10 +302,11 @@ impl Core {
             }
             guards = self.write_partitions(touched);
         }
-        // Each drain freezes any active copy of a batch key and flushes every
-        // cohort frozen so far. Batch keys found again after a drain were
-        // rewritten meanwhile, so the gate holds back writes of the batch
-        // keys and the next drain is the last.
+        // Allow one drain while writers can still replace batch keys.
+        // If a copy remains, close the key gate and freeze it once.
+        // Once no active copy remains, stop new freezes while draining
+        // even disjoint cohorts (their stripe plans precede ours).
+        // With both gates closed neither kind of overlap can return.
         loop {
             self.check_writing()?;
             let visible = self.cohorts.visible();
@@ -451,13 +452,12 @@ impl Core {
             self.ingest_room(0)?;
         };
         let shared = self.write_shared();
-        let seq = self.alloc_seqs(1);
-        let retired = self.waves.ingest(self, &shared, batches, || {
+        let (seq, retired) = self.waves.ingest(self, &shared, batches, |seq| {
             for part in &mut guards {
                 part.last_seq = seq;
             }
             self.commit_parts(&touched, &guards);
-        });
+        })?;
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
