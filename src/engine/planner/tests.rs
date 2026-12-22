@@ -239,6 +239,11 @@ impl Model {
         if !self.planner.finish_slice(piece) {
             return;
         }
+        if self.chance(10) {
+            self.finished.remove(&piece);
+            self.planner.give_back(piece);
+            return;
+        }
         let table = self
             .tables
             .iter()

@@ -287,7 +287,11 @@ impl Bounds {
     }
 }
 
-pub(super) type Slice = Vec<(u32, catalog::Data)>;
+type Files = Vec<(u32, catalog::Data)>;
+
+/// The files of one key interval, by keyspace. Shared, as they stay with
+/// their table until it is published.
+pub(super) type Slice = Arc<Files>;
 
 struct SpaceRows<'a, 'm> {
     merge: &'m mut PartitionMerge<'a>,
@@ -336,9 +340,9 @@ impl Plan {
         cohort: &Cohort,
         index: usize,
     ) -> Result<Slice, waiting::Error> {
-        let mut slice = Slice::new();
+        let mut slice = Files::new();
         if index > self.cuts.len() {
-            return Ok(slice);
+            return Ok(slice.into());
         }
         let lo = index.checked_sub(1).map_or(&[][..], |i| &self.cuts[i]);
         let end = self.cuts.get(index).map(Vec::as_slice);
@@ -365,7 +369,7 @@ impl Plan {
             for _ in rows {}
         }
         std::hint::black_box(merge.touch);
-        Ok(slice)
+        Ok(slice.into())
     }
 
     fn encode_stream<'a>(
@@ -373,7 +377,7 @@ impl Plan {
         core: &Core,
         id: u32,
         rows: impl Iterator<Item = Record<'a>>,
-        slice: &mut Slice,
+        slice: &mut Files,
     ) -> Result<(), waiting::Error> {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
@@ -424,10 +428,13 @@ impl Plan {
 pub(super) type Batches = Vec<(u32, u64, FlushReport, catalog::Batch)>;
 
 /// Account from the sealed files, once per table and outside the pool lock.
-pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<Flushed>, Batches) {
+pub(super) fn assemble(pool: &ChunkPool, slices: &[Slice]) -> (Vec<Flushed>, Batches) {
     let mut spaces = BTreeMap::new();
-    for (id, file) in slices.into_values().flatten() {
-        spaces.entry(id).or_insert_with(Vec::new).push(file);
+    for (id, file) in slices.iter().flat_map(|slice| slice.iter()) {
+        spaces
+            .entry(*id)
+            .or_insert_with(Vec::new)
+            .push(file.clone());
     }
     spaces
         .into_iter()

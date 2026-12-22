@@ -116,6 +116,8 @@ impl Pool {
                 #[cfg(test)]
                 before: Mutex::new(None),
                 #[cfg(test)]
+                before_flush_publish: Mutex::new(None),
+                #[cfg(test)]
                 after_fold_publish: Mutex::new(None),
                 #[cfg(test)]
                 on_memory_wait: Mutex::new(None),
@@ -154,6 +156,9 @@ pub(super) struct Pool {
     large: Mutex<()>,
     #[cfg(test)]
     pub(super) before: Mutex<Option<Hook>>,
+    /// Runs once a whole table is built, before it is published.
+    #[cfg(test)]
+    pub(super) before_flush_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(super) after_fold_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -281,12 +286,26 @@ impl Space {
     }
 }
 
+/// A frozen table on its way into the catalogs. Readers and waiting writers
+/// see it in the [`cohorts::CohortQueue`] until it is published. The planner
+/// says which slice to build next and which tables may be published.
 struct Table {
+    /// Every write up to this one is in the catalogs once it is published.
     through: u64,
     cohort: Arc<Cohort>,
-    plan: Option<Arc<flush::Plan>>,
-    slices: BTreeMap<u32, flush::Slice>,
-    batches: flush::Batches,
+    built: Built,
+}
+
+/// How far the files of a table are. A step that fails is repeated from the
+/// state before it.
+enum Built {
+    /// No worker has chosen where to cut it.
+    Uncut,
+    /// Some slices are built. The last one stays claimed until all are
+    /// assembled, so there is always a worker or a claim to finish the table.
+    Slices(Arc<flush::Plan>, BTreeMap<u32, flush::Slice>),
+    /// Waits for older tables to be published, or for nothing.
+    Whole(Arc<flush::Plan>, flush::Batches),
 }
 
 #[derive(Clone, Copy)]
@@ -582,9 +601,7 @@ impl Pool {
                 // reserves its sequences under those locks.
                 through,
                 cohort,
-                plan: None,
-                slices: BTreeMap::new(),
-                batches: Vec::new(),
+                built: Built::Uncut,
             },
         );
         drop(s);
@@ -881,7 +898,7 @@ impl Pool {
                 }
                 let prepare = match s.planner.job_space(piece.job) {
                     Some(id) => !s.spaces[&id].catalog.active(piece.job),
-                    None => s.tables[&piece.job].plan.is_none(),
+                    None => matches!(s.tables[&piece.job].built, Built::Uncut),
                 };
                 if prepare {
                     s.planner.preparing(piece, true);
@@ -1322,69 +1339,89 @@ impl Pool {
     fn flush(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
         #[cfg(test)]
         core.cohorts.wait_unpaused();
-        let mut s = self.state.lock().unwrap();
-        let table = s.tables.get_mut(&piece.job).unwrap();
-        let cohort = table.cohort.clone();
-        let plan = if let Some(plan) = &table.plan {
-            let plan = plan.clone();
-            drop(s);
-            plan
-        } else {
-            drop(s);
-            let bounds = flush::Bounds::choose(&cohort, piece.of);
-            let mut s = self.state.lock().unwrap();
-            let plan = Arc::new(bounds.install(&mut s));
-            s.tables.get_mut(&piece.job).unwrap().plan = Some(plan.clone());
-            s.planner.preparing(piece, false);
-            drop(s);
-            self.work.notify_all();
-            plan
-        };
+        let (cohort, plan) = self.cut_table(piece);
         let slice = plan
             .build(core, &cohort, piece.index as usize)
             .map_err(data_error)?;
         drop(cohort);
         let mut s = self.state.lock().unwrap();
-        #[cfg(feature = "diagnostics")]
-        if s.tables[&piece.job].slices.len() + 1 == piece.of as usize {
-            // Observers can unwind. Keep this slice claimed and its peers
-            // intact until the last fallible callback has returned.
-            drop(s);
-            diagnostics::observe_flush(core);
-            s = self.state.lock().unwrap();
-        }
-        let last = s.planner.finish_slice(piece);
-        let table = s.tables.get_mut(&piece.job).unwrap();
-        table.slices.insert(piece.index, slice);
-        if !last {
+        let State {
+            planner, tables, ..
+        } = &mut *s;
+        let Built::Slices(_, slices) = &mut tables.get_mut(&piece.job).unwrap().built else {
+            unreachable!("a claimed slice keeps its table from being whole");
+        };
+        slices.insert(piece.index, slice);
+        if !planner.finish_slice(piece) {
             // No cohort can publish yet. At most one additional worker
             // may now work ahead, and this worker asks again immediately.
             return Ok(());
         }
-        let slices = std::mem::take(&mut table.slices);
+        let slices: Vec<_> = slices.values().cloned().collect();
         drop(s);
-        let (held, batches) = flush::assemble(&core.chunks, slices);
+        let (held, batches) = flush::assemble(&core.chunks, &slices);
+        #[cfg(feature = "diagnostics")]
+        diagnostics::observe_flush(core);
+        #[cfg(test)]
+        {
+            let hook = self.before_flush_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.publish(core, piece.job, held, batches);
+        Ok(())
+    }
+
+    /// The table of a slice and the plan to build it by, which the first
+    /// worker makes while the other slices are held back.
+    fn cut_table(&self, piece: Piece) -> (Arc<Cohort>, Arc<flush::Plan>) {
+        let s = self.state.lock().unwrap();
+        let table = &s.tables[&piece.job];
+        let cohort = table.cohort.clone();
+        if let Built::Slices(plan, _) = &table.built {
+            return (cohort, plan.clone());
+        }
+        drop(s);
+        let bounds = flush::Bounds::choose(&cohort, piece.of);
+        let mut s = self.state.lock().unwrap();
+        let plan = Arc::new(bounds.install(&mut s));
+        let table = s.tables.get_mut(&piece.job).unwrap();
+        table.built = Built::Slices(plan.clone(), BTreeMap::new());
+        s.planner.preparing(piece, false);
+        drop(s);
+        self.work.notify_all();
+        (cohort, plan)
+    }
+
+    /// Hands over an assembled table, and publishes every table that has only
+    /// published ones before it.
+    fn publish(&self, core: &Core, id: Id, held: Vec<Flushed>, batches: flush::Batches) {
         let mut shared = core.write_shared();
         let mut s = self.state.lock().unwrap();
-        s.tables.get_mut(&piece.job).unwrap().batches = batches;
+        let table = s.tables.get_mut(&id).unwrap();
+        let Built::Slices(plan, _) = &table.built else {
+            unreachable!("a table is assembled once");
+        };
+        let whole = Built::Whole(plan.clone(), batches);
+        let slices = std::mem::replace(&mut table.built, whole);
         let mut retired = vec![];
         let mut released = vec![];
         let mut discarded = vec![];
         let mut refresh = vec![];
         let mut hold = vec![];
-        for published in s.planner.flushed(piece.job, held) {
+        for published in s.planner.flushed(id, held) {
             let table = s.tables.remove(&published.table).unwrap();
-            table.plan.as_ref().unwrap().publish_bounds(&mut s);
-            let claim = core
-                .cohorts
-                .claim(table.cohort.epoch)
-                .expect("publish oldest cohort");
+            let Built::Whole(plan, batches) = table.built else {
+                unreachable!("the planner publishes assembled tables");
+            };
+            plan.publish_bounds(&mut s);
             let mut report = FlushReport {
                 tables: table.cohort.tables().count(),
                 records: table.cohort.tables().map(|t| t.len()).sum(),
                 ..Default::default()
             };
-            for (id, size, part, batch) in table.batches {
+            for (id, size, part, batch) in batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
                     discarded.push(batch);
                     continue;
@@ -1423,13 +1460,14 @@ impl Pool {
             // Invalidate before removing the frozen table. Readers that
             // miss it must already see the new picture generation.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            let (visible, release) = claim.publish();
+            let claim = core.cohorts.claim(table.cohort.epoch);
+            let (_, release) = claim.expect("publish oldest cohort").publish();
             self.published.store(table.through, Ordering::Release);
-            for t in visible.tables() {
+            for t in table.cohort.tables() {
                 t.retire();
                 shared.retire(t.retained_credit());
             }
-            released.push((visible, release));
+            released.push((table.cohort, release));
         }
         for id in hold {
             s.planner.set_hold_gather(id, true);
@@ -1451,10 +1489,8 @@ impl Pool {
                 }
             }
         }
-        drop(retired);
-        drop(discarded);
+        drop((slices, retired, discarded));
         drop(released);
-        Ok(())
     }
 }
 

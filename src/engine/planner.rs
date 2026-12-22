@@ -285,12 +285,6 @@ impl Pieces {
     fn untouched(&self) -> bool {
         self.next == 0
     }
-
-    /// Returns whether this was the last piece.
-    fn finish(&mut self) -> bool {
-        self.unfinished -= 1;
-        self.unfinished == 0
-    }
 }
 
 /// A merge, gather or fold reserves these neighbours until the last piece.
@@ -966,12 +960,16 @@ impl Planner {
         self.jobs.get(&id).map(|job| &job.plan)
     }
 
-    /// The last slice keeps its worker until it hands back the assembled
-    /// table. A younger table may finish assembly first.
+    /// Returns `true` for the last slice of a table. It stays claimed until
+    /// its worker hands over the assembled table, or gives it back.
     pub(super) fn finish_slice(&mut self, piece: Piece) -> bool {
-        let last = self.table(piece.job).pieces.finish();
-        self.running -= usize::from(!last);
-        last
+        let pieces = &mut self.table(piece.job).pieces;
+        if pieces.unfinished == 1 {
+            return true;
+        }
+        pieces.unfinished -= 1;
+        self.running -= 1;
+        false
     }
 
     fn table(&mut self, id: Id) -> &mut Table {
@@ -981,12 +979,13 @@ impl Planner {
             .expect("claimed table")
     }
 
-    /// Returns the assembled tables ready to publish, oldest first.
+    /// Ends the last slice of a table. Returns the assembled tables ready to
+    /// publish, oldest first: a younger one may be assembled before.
     pub(super) fn flushed(&mut self, id: Id, held: Vec<Flushed>) -> Vec<Published> {
         self.running -= 1;
         let table = self.table(id);
+        table.pieces.unfinished -= 1;
         debug_assert_eq!(table.pieces.unfinished, 0);
-        debug_assert!(table.held.is_none());
         table.held = Some(held);
         let mut published = Vec::new();
         while self
@@ -1023,7 +1022,8 @@ impl Planner {
         let before = job.left();
         job.output += size;
         job.replaced = job.replaced.saturating_add(replaced);
-        let last = job.pieces.finish();
+        job.pieces.unfinished -= 1;
+        let last = job.pieces.unfinished == 0;
         if job.plan.kind == Kind::Gather {
             self.waiting -= before - job.left();
         }

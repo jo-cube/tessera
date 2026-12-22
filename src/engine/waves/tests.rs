@@ -241,6 +241,27 @@ fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
 }
 
 #[test]
+fn a_table_whose_publication_panicked_is_published_by_the_next_attempt() {
+    let e = engine(2);
+    let ks = e.ks();
+    let pool = e.core.waves.as_ref();
+    for i in 0..64u8 {
+        ks.put(&[i], &[1; 50]).unwrap();
+    }
+    // A put would resume the pool, so only the flush may meet the panic.
+    *pool.before_flush_publish.lock().unwrap() = Some(Box::new(|| panic!("injected")));
+    assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
+    assert_eq!(ks.get(&[7]).unwrap().unwrap(), [1; 50]);
+    ks.put(&[7], b"next").unwrap();
+    e.flush().unwrap();
+    assert!(!e.core.cohorts.has_frozen());
+    for i in 0..64u8 {
+        let expected = if i == 7 { &b"next"[..] } else { &[1; 50] };
+        assert_eq!(ks.get(&[i]).unwrap().unwrap(), expected);
+    }
+}
+
+#[test]
 fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
     let e = engine(1);
     let ks = e.ks();
