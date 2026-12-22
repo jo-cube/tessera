@@ -12,6 +12,12 @@
 //! Nodes are never freed or reused, a leaf's keys only ever move to new
 //! leaves on its right, and each leaf links to the next. A cursor that copied
 //! a leaf therefore goes on along the links, whatever was split meanwhile.
+//!
+//! Release stores of the root, children, next leaf and record addresses
+//! publish their targets to acquire loads, even on a discarded walk.
+//! Counts, prefixes and heads can be relaxed. Counts stay within the
+//! arrays, a short probe is padded and a missing separator compares low.
+//! The version fences catch mixtures. Only the writer copies whole nodes.
 use std::cmp::Ordering as Order;
 use std::sync::atomic::{AtomicU8, AtomicU16};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -660,7 +666,14 @@ impl Tree {
     fn add_branch(&self, parts: &BranchParts, counts: &mut NodeCounts) -> u32 {
         let id = counts.branches;
         counts.branches += 1;
-        self.branches.add(id).store(parts);
+        let branch = self.branches.add(id);
+        branch.store(parts);
+        // A reader may see a larger count before the new child. Give even
+        // unused slots a child one level down. The link that first makes
+        // this branch reachable publishes these stores too.
+        for child in &branch.children[parts.count..] {
+            child.store(parts.children[0], Ordering::Relaxed);
+        }
         id
     }
 
@@ -802,4 +815,39 @@ impl Position {
             Some(arena::copied(&self.copy))
         }
     }
+}
+
+/// A reader can see the next count before it sees the corresponding
+/// child store. Follow the old contents of that slot, as it would do
+/// before checking the split version.
+#[test]
+fn a_stale_child_slot_still_leads_down_one_level() {
+    let mut table = super::Memtable::new(8 << 20, None);
+    let n = NODE_CAPACITY.pow(3) as u64 + 1;
+    for i in 0..n {
+        table.put(&(2 * i).to_be_bytes(), i, b"").unwrap();
+    }
+    // A split near the start gives branch zero a child whose leaf id
+    // is beyond the end of the much smaller array of branches.
+    let middle = 2 * (NODE_CAPACITY / 2 - 2) * NODE_CAPACITY + 1;
+    table.put(&(middle as u64).to_be_bytes(), n, b"").unwrap();
+    let tree = &table.0.tree.0;
+    let (depth, top) = tree.root();
+    assert_eq!(depth, 3);
+    let root = tree.branches.get(top);
+    let slot = root.len();
+    let stale = root.child(slot);
+    for i in n..2 * n {
+        table.put(&(2 * i).to_be_bytes(), i + 1, b"").unwrap();
+    }
+    let tree = &table.0.tree.0;
+    let arena = &tree.arena.reading();
+    let key = Key::plain(&[0xff; 8]);
+    assert_eq!(tree.branches.get(top).route(key, arena), slot);
+    let mut id = stale;
+    for _ in 1..depth {
+        let branch = tree.branches.get(id);
+        id = branch.child(branch.route(key, arena));
+    }
+    tree.leaves.get(id);
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A lookup or scan racing a split in a deep memory table could panic on
+processors that expose stores out of order. Every child slot now leads
+to the right level, even during a split.
+
 After a pure bulk load, reads skip empty tables. Short scans avoid
 unnecessary prefix checks and multi-gets use the reader's private lock.
 
