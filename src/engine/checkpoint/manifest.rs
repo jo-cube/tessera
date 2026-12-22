@@ -2,6 +2,16 @@
 
 use super::*;
 
+const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
+pub(super) const CURRENT_LEN: usize = 20;
+const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
+pub(super) const MANIFEST_VERSION: u32 = 6;
+/// The manifest flag for application metadata, which may be empty.
+const MANIFEST_METADATA: u32 = 1;
+pub(super) const MANIFEST_HEADER_LEN: usize = 96;
+pub(super) const MANIFEST_ENTRY_LEN: usize = 80;
+pub(super) const TABLE_ENTRY_LEN: usize = 68;
+
 pub(super) fn encode_current(generation: u64) -> [u8; CURRENT_LEN] {
     let mut bytes = [0; CURRENT_LEN];
     bytes[..8].copy_from_slice(&CURRENT_MAGIC);

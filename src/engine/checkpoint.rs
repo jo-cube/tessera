@@ -73,15 +73,6 @@ const CURRENT_TMP: &str = "CURRENT.tmp";
 const MANIFEST: &str = "MANIFEST";
 const PREFIX: &str = "ckpt-";
 
-const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
-const CURRENT_LEN: usize = 20;
-const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 6;
-/// The manifest flag for application metadata, which may be empty.
-const MANIFEST_METADATA: u32 = 1;
-const MANIFEST_HEADER_LEN: usize = 96;
-const MANIFEST_ENTRY_LEN: usize = 80;
-const TABLE_ENTRY_LEN: usize = 68;
 /// The namespace and the counter of new file IDs. The namespace is random and
 /// the counter is saved with each checkpoint, so that an ID is not given twice
 /// even if a copy of a directory goes its own way. A counter that runs out
