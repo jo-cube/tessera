@@ -334,10 +334,16 @@ impl Core {
         (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
     }
 
-    pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
+    pub(super) fn write_batch_multi(
+        &self,
+        batch: &WriteBatch,
+        charge: usize,
+    ) -> Result<u64, UpdateError> {
         self.check_writing()?;
         let max_bytes = self.wide_group_max_bytes();
-        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes || self.memory_limit.is_some()
+        if batch.len() > MAX_OPS
+            || batch.payload_bytes() > max_bytes
+            || charge > self.small_write_limit()
         {
             return self.wide_alone(batch);
         }
@@ -633,6 +639,9 @@ impl Core {
         } else {
             0
         };
+        if !wait && need > self.small_write_limit() {
+            return Ok(None);
+        }
         let _turn = self.large_write(need);
         loop {
             self.check_writing()?;
@@ -645,10 +654,12 @@ impl Core {
                 return Err(UpdateError::KeyspaceDropped);
             }
             if self.memory_limit.is_some()
-                && batches.iter().any(|batch| {
-                    !self.memory_admits(
+                && !(if batches.len() > 1 {
+                    self.admits_group(&guards, need)
+                } else {
+                    self.memory_admits(
                         &guards,
-                        resources::WriteKind::for_batch(batch),
+                        resources::WriteKind::for_batch(batches[0]),
                         ceiling,
                         need,
                     )

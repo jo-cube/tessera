@@ -10,8 +10,8 @@
 //! group once, applies every live, ungated request in one sequence range per
 //! fitting run, and hands [`Reply::Lead`] to the next waiting ticket (or
 //! returns to [`Phase::Idle`]). Requests larger than [`GROUP_MAX_BYTES`] (or
-//! batches at or above `bulk_ingest_min`) and all requests under a memory
-//! limit queue without a copy and apply only when promoted to [`Reply::Lead`].
+//! batches at or above `bulk_ingest_min`) and writes needing the large-write
+//! turn queue without a copy and apply only when promoted to [`Reply::Lead`].
 //! A request held by an ingest gate receives
 //! [`Reply::Held`] with the observed gate generation, waits outside the queue
 //! until the gate advances, and resubmits while other keys proceed.
@@ -200,7 +200,7 @@ impl Waiter {
 }
 
 struct Ticket {
-    /// `None` for capped stores and for requests too large to group,
+    /// `None` for requests too large to group,
     /// which are never drained into another applier's group and apply only
     /// when promoted to [`Reply::Lead`].
     request: Option<Request>,
@@ -692,14 +692,8 @@ impl Core {
         can_group: bool,
         to_owned: impl Fn() -> Request,
     ) -> Result<u64, UpdateError> {
-        // A waiting caller already owns its input. At a memory limit
-        // hand it the turn without copying its batch into a ticket.
-        let can_group = can_group && self.memory_limit.is_none();
-        let _turn = if can_group {
-            None
-        } else {
-            self.large_write(op.base_charge())
-        };
+        let _turn = self.large_write(op.base_charge());
+        let can_group = can_group && _turn.is_none();
         let queue = &self.partition_at(p).write_queue;
         loop {
             match queue.submit(can_group, &to_owned) {
@@ -763,52 +757,72 @@ impl Core {
                 hook();
             }
         }
-        let part = self.write_partition_at(p);
+        let mut part = self.write_partition_at(p);
         if groupable {
             queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
         }
 
-        let mut first_outcome: Option<Outcome> = None;
-        let mut part_opt = self.admit_remaining(p, part, first, &mut first_outcome, &mut guard);
-
-        while let Some(mut part) = part_opt.take() {
-            if first_outcome.is_some() && guard.pending.is_empty() {
-                drop(part);
-                break;
-            }
+        let mut first_outcome = None;
+        let mut ceiling = None;
+        while first_outcome.is_none() || !guard.pending.is_empty() {
+            let leader = first_outcome.is_none();
+            let front_op = if leader {
+                first
+            } else {
+                guard.pending.front().unwrap().request.as_op()
+            };
+            let needed = front_op.base_charge();
             let has_gates = !part.ingest_gates.is_empty();
-            // Complete any leading non-live or gated items without touching room
-            // or allocating sequence numbers.
-            loop {
-                let op = if first_outcome.is_none() {
-                    first
-                } else if let Some(front) = guard.pending.front() {
-                    front.request.as_op()
-                } else {
-                    break;
-                };
-                let outcome = if let Err(error) = op.check_live() {
+            let followers = guard.pending.iter().skip(usize::from(!leader));
+            // Admit the run once. A private grant, including the delete
+            // reserve, covers only the request that obtained it.
+            let combine = self.memory_limit.is_none()
+                || (followers.len() != 0
+                    && self.admits_group(
+                        std::slice::from_ref(&part),
+                        needed
+                            + followers
+                                .clone()
+                                .map(|t| t.request.as_op().base_charge())
+                                .sum::<usize>(),
+                    ));
+            let blocked =
+                if let Err(error) = self.check_writing().and_then(|()| front_op.check_live()) {
                     Some(Outcome::Done(Err(error)))
-                } else if has_gates && op.gated(&part) {
+                } else if has_gates && front_op.gated(&part) {
                     Some(Outcome::Held {
                         gate: self.ingest_gate.generation(),
                     })
+                } else if !combine
+                    && !self.memory_admits(
+                        std::slice::from_ref(&part),
+                        front_op.write_kind(),
+                        ceiling,
+                        needed,
+                    )
+                {
+                    drop(part);
+                    let admitted = self.admit_sized(front_op.write_kind(), needed);
+                    part = self.write_partition_at(p);
+                    match admitted {
+                        Ok(granted) => {
+                            ceiling = Some(granted);
+                            continue;
+                        }
+                        Err(error) => Some(Outcome::Done(Err(error))),
+                    }
                 } else {
                     None
                 };
-                let Some(outcome) = outcome else {
-                    break;
-                };
-                if first_outcome.is_none() {
+            ceiling = None;
+            if let Some(outcome) = blocked {
+                if leader {
                     first_outcome = Some(outcome);
                 } else {
                     let ticket = guard.pending.pop_front().unwrap();
                     guard.completed.push((ticket.reply, outcome.into_reply()));
                 }
-            }
-            if first_outcome.is_some() && guard.pending.is_empty() {
-                drop(part);
-                break;
+                continue;
             }
 
             let mem = part.active.memory();
@@ -823,43 +837,32 @@ impl Core {
             };
             let room = local_room.min(global_room);
 
-            let front_op = if first_outcome.is_none() {
-                first
-            } else {
-                guard.pending.front().unwrap().request.as_op()
-            };
-            let needed = front_op.base_charge();
             if needed > room {
                 let force = needed > local_room;
                 let seen = self.cohorts.current_epoch();
                 drop(part);
                 self.rotate_all(Some(seen), needed, force);
-                part_opt = self.admit_remaining(
-                    p,
-                    self.write_partition_at(p),
-                    first,
-                    &mut first_outcome,
-                    &mut guard,
-                );
+                part = self.write_partition_at(p);
                 continue;
             }
 
             let mut remaining = room - needed;
             let mut run_ops = front_op.op_count();
             let mut run_count = 1usize;
-            let start_idx = usize::from(first_outcome.is_some());
-            for ticket in guard.pending.iter().skip(start_idx) {
-                let op = ticket.request.as_op();
-                if op.check_live().is_err() || (has_gates && op.gated(&part)) {
-                    break;
+            if combine {
+                for ticket in followers {
+                    let op = ticket.request.as_op();
+                    if op.check_live().is_err() || (has_gates && op.gated(&part)) {
+                        break;
+                    }
+                    let need = op.base_charge();
+                    if need > remaining {
+                        break;
+                    }
+                    remaining -= need;
+                    run_ops += op.op_count();
+                    run_count += 1;
                 }
-                let need = op.base_charge();
-                if need > remaining {
-                    break;
-                }
-                remaining -= need;
-                run_ops += op.op_count();
-                run_count += 1;
             }
 
             let mut next_seq = self.alloc_seqs(run_ops);
@@ -889,8 +892,8 @@ impl Core {
             if groupable && guard.pending.is_empty() {
                 queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
             }
-            part_opt = Some(part);
         }
+        drop(part);
 
         #[cfg(any(test, feature = "diagnostics"))]
         if group_requests > 1 || was_contended {
@@ -901,59 +904,6 @@ impl Core {
 
         guard.finish();
         first_outcome.expect("applier request always produces an outcome")
-    }
-
-    /// Checks memory under the partition lock and releases it for relief.
-    /// Callers check their keys against the ingestion gate after admission.
-    fn admit_at<'s>(
-        &'s self,
-        mut part: PartWriteGuard<'s>,
-        p: usize,
-        first: OpRef<'_>,
-    ) -> Result<PartWriteGuard<'s>, UpdateError> {
-        let kind = first.write_kind();
-        let need = first.base_charge();
-        let mut ceiling = None;
-        loop {
-            self.check_writing()?;
-            if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling, need) {
-                // Only a single request can need relief. A dropped
-                // keyspace cannot be made writable by freeing memory.
-                first.check_live()?;
-                drop(part);
-                ceiling = Some(self.admit_sized(kind, need)?);
-            } else {
-                return Ok(part);
-            }
-            part = self.write_partition_at(p);
-        }
-    }
-
-    /// A capped store admits one request at a time, including deletes
-    /// that use the reserve. An unlimited group only checks worker health
-    /// and shutdown, so neither the charge nor the kind affects admission.
-    fn admit_remaining<'s>(
-        &'s self,
-        p: usize,
-        part: PartWriteGuard<'s>,
-        first: OpRef<'_>,
-        first_outcome: &mut Option<Outcome>,
-        guard: &mut ApplierGuard<'_>,
-    ) -> Option<PartWriteGuard<'s>> {
-        debug_assert!(self.memory_limit.is_none() || guard.pending.is_empty());
-        let error = match self.admit_at(part, p, first) {
-            Ok(admitted) => return Some(admitted),
-            Err(error) => error,
-        };
-        if first_outcome.is_none() {
-            *first_outcome = Some(Outcome::Done(Err(error.clone())));
-        }
-        for ticket in guard.pending.drain(..) {
-            guard
-                .completed
-                .push((ticket.reply, Reply::Done(Err(error.clone()))));
-        }
-        None
     }
 
     fn write_preallocated(
@@ -1223,6 +1173,50 @@ mod tests {
             }
         }
         engine.close().unwrap();
+    }
+
+    #[test]
+    fn limited_writers_share_a_turn_and_only_eligible_deletes_use_the_reserve() {
+        for pinned in [false, true] {
+            let engine = Engine::in_memory(Options {
+                memory_limit: Some(64 << 20),
+                ..one_partition()
+            })
+            .unwrap();
+            let ks = engine.ks();
+            ks.put(b"k", b"v").unwrap();
+            let ledger = engine.core.chunks.ledger();
+            let (ceiling, reserve) = ledger.writer_limits();
+            let _pin = pinned.then(|| {
+                ledger.charge(
+                    crate::ledger::Account::Runs,
+                    ceiling + reserve / 2 - ledger.used(),
+                )
+            });
+            let (entered, resume) = pause_before_drain(&engine.core);
+            let (a, b, c) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| ks.delete_seq(b"k"));
+                entered.recv().unwrap();
+                let b = scope.spawn(|| ks.put_seq(b"b", b"new"));
+                wait_for_queued(&engine.core, 1);
+                let c = scope.spawn(|| ks.delete_seq(b"c"));
+                wait_for_queued(&engine.core, 2);
+                resume.send(()).unwrap();
+                (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+            });
+            assert_eq!(a, Ok(2));
+            if pinned {
+                assert!(matches!(b, Err(UpdateError::MemoryLimit { .. })));
+                assert_eq!(c, Ok(3));
+                assert_eq!(ks.get(b"b").unwrap(), None);
+            } else {
+                assert_eq!((b, c), (Ok(3), Ok(4)));
+            }
+            assert_eq!(
+                engine.core.resources.grouped_writes.load(Ordering::Relaxed),
+                3
+            );
+        }
     }
 
     #[test]
@@ -1671,13 +1665,9 @@ mod tests {
     /// admitted one by one.
     #[test]
     fn a_panic_writing_a_queued_request_fails_it_and_the_rest_of_its_group() {
-        // A limited catalog admits requests individually, outside the group.
         for at_capacity in [false, true] {
-            if at_capacity {
-                continue;
-            }
             let engine = Engine::in_memory(Options {
-                memory_limit: None,
+                memory_limit: at_capacity.then_some(64 << 20),
                 ..one_partition()
             })
             .unwrap();

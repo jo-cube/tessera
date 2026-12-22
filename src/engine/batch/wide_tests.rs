@@ -7,8 +7,6 @@ use std::time::Instant;
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
-        // Limited catalog writes run alone and do not form helper groups.
-        memory_limit: None,
         ..Options::default()
     })
     .unwrap();
@@ -582,4 +580,51 @@ fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
         total_ops.load(Ordering::Relaxed) as u64
     );
     assert!(!engine.core.wide.lock().busy);
+}
+
+#[test]
+fn limited_wide_writers_share_a_group_and_split_at_the_reserve() {
+    for pinned in [false, true] {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(4),
+            memory_limit: Some(64 << 20),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let keys = partition_keys(&ks);
+        let puts = batch(&ks, &keys, 1);
+        engine.write(&puts).unwrap();
+        let mut deletes = WriteBatch::new();
+        for key in &keys {
+            deletes.delete(&ks, key);
+        }
+        let ledger = engine.core.chunks.ledger();
+        let (ceiling, reserve) = ledger.writer_limits();
+        let _pin = pinned.then(|| {
+            ledger.charge(
+                crate::ledger::Account::Runs,
+                ceiling + reserve / 2 - ledger.used(),
+            )
+        });
+        let (rx, release) = pause(&engine, |_| {});
+        thread::scope(|scope| {
+            let first = scope.spawn(|| engine.write_seq(&puts));
+            expect(&rx, Event::Leading);
+            let next = scope.spawn(|| engine.write_seq(&deletes));
+            expect(&rx, Event::Queued);
+            release.send(()).unwrap();
+            let result = first.join().unwrap();
+            if pinned {
+                assert!(matches!(result, Err(UpdateError::MemoryLimit { .. })));
+                assert_eq!(next.join().unwrap(), Ok(68));
+            } else {
+                assert_eq!(result, Ok(128));
+                assert_eq!(next.join().unwrap(), Ok(132));
+            }
+        });
+        for key in &keys {
+            assert_eq!(ks.get(key).unwrap(), None);
+        }
+    }
 }

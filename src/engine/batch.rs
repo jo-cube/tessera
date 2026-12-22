@@ -337,7 +337,7 @@ impl Core {
             }
         }
         if batch.multi_partition {
-            return self.write_batch_multi(batch);
+            return self.write_batch_multi(batch, charge);
         }
         let p = usize::from(batch.first_partition.unwrap());
         if batch.len() == 1 {

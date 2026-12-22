@@ -281,6 +281,14 @@ impl Core {
         }
     }
 
+    /// A group may spend only ordinary writer headroom. If it would
+    /// need the large-write turn or the delete reserve, try its members
+    /// separately, each with its own charge and keyspaces.
+    pub(super) fn admits_group(&self, parts: &[PartWriteGuard<'_>], charge: usize) -> bool {
+        charge <= self.small_write_limit()
+            && self.memory_admits(parts, WriteKind::Put, None, charge)
+    }
+
     /// Whether memory admits a write to the locked `parts`: under the ceiling
     /// `admit_unlocked` granted, or without one under `W`, or `W + D` for a
     /// delete of data held in `parts`, frozen cohorts or runs.
