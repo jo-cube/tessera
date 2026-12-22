@@ -73,8 +73,8 @@ their original rule for verification.
 The planner allows two frozen cohorts. The first
 worker chooses cuts outside the scheduler lock and records the highest key
 per keyspace in cohort order, including deletions. A range wholly above that
-watermark extends packed data directly, omitting deletions that cannot
-shadow any older key. With no watermark the worker
+watermark extends packed data directly. See [publishing an interval](#publishing-an-interval)
+for the deletion rule. With no watermark the worker
 checks whether the first few keys in each partition have ascending write
 sequences. If they do, it predicts an append and writes packed data.
 Otherwise the first table joins the waiting runs, avoiding a separate
@@ -213,8 +213,9 @@ Waiting files can reserve at most half the usable memory per wave.
 
 Before each interval, subtract live charges and the reservations of other
 workers. Allow two mean intervals of raw output, an open chunk, codec
-scratch and a gather cache. The mean interval is at most `min(L / 48,
-64 MiB)`. The cache holds at most `min(L / 32, 40 MiB)` and is released
+scratch and a gather cache. The planner targets at most `min(L / 48,
+64 MiB)` per interval. Fewer distinct boundaries can raise the actual mean.
+The cache holds at most `min(L / 32, 40 MiB)` and is released
 between intervals in a memory-limited engine. Each cohort in a wave needs one ordinary page slot.
 For inputs averaging more than half a page per 64 waiting records, the
 planner limits wave width to the slots in `L / 64` (at least one).
@@ -351,23 +352,37 @@ with page addresses valid only within a pinned read. The
 
 ### Publishing an interval
 
-Starting a job only chooses weighted key boundaries. Both kinds of index
-know the raw bytes before each fence, exactly or by share of the stored bytes,
-so sample count scales with the number of intervals times the number of
-rows. Each interval stays
-below twice the mean unless single fences or records weigh more. The input
-rows stay as they are. A worker reads its interval out of the files that reach
-into it and looks up the keys next to it in those that cross its ends.
-Publication takes the interval out of each input row: covered files go,
-crossing ones are replaced by views of what is left, and the output enters at
-the inputs' age. Directory entries therefore grow only with unfinished
-intervals. If few keys hold nearly all the bytes, fewer keys than intervals
-are sampled and the last cut repeats. The intervals between equal cuts are
-empty and finish without dividing a file, so recovery lets an input reach
-across them. Beginning verifies the original roots. Only a gather or fold
-covering the oldest data can discard deletions. A bottom fold can reuse
-a whole file. It rewrites a partial file so the output counts only the
-remaining records. Replaced pictures can be released outside publication.
+A merge, gather or fold reserves neighbouring rows. The planner and catalog
+share one [plan](src/engine/planner.rs) naming the keyspace, job and inputs
+in age order. The planner counts unfinished pieces and logical bytes. The
+[catalog](src/engine/catalog.rs) records the cuts and which pieces finished.
+
+The first worker pins the inputs and chooses weighted cuts outside the
+scheduler lock. Each index supplies the weight before a fence. Waiting rows
+use logical bytes and packed rows use raw block bytes. Many versions of one
+key can outweigh a piece, so only distinct sampled boundaries survive.
+Under the lock the worker verifies the original roots, adds an empty output
+row at the inputs' age and installs the actual count before siblings start.
+
+Workers build disjoint half-open intervals. The newest version wins, even
+when it is a deletion. `Coverage::may_forget` lets a flush omit a deletion
+if there is no earlier high key or the whole range starts above it.
+The high key includes earlier unpublished cohorts. Key merges keep markers.
+A gather or fold can drop them when it covers the oldest data. Any stripes
+added below such a gather must start above all its keys.
+A younger gather that finishes first waits
+for older parts to settle before its row can join a fold or an extension.
+
+Publication checks the job identity and the unfinished bit. Cumulative
+output cannot exceed logical input since each winner came from one input,
+with the same key, value and fixed charge. One picture swap removes the
+interval from the inputs and makes its output visible. Boundary files lend
+views of the surviving keys. A bottom fold can reuse a whole file, but
+must rewrite a slice to count only its remaining records. The
+[file index](src/engine/pages.rs) copies only edited paths, so older
+pictures keep their original files. The last piece releases the inputs and
+any empty packed output. A dropped keyspace has no publisher and its
+replacement has a different ID.
 
 ### Measuring work
 
@@ -416,7 +431,14 @@ Each keyspace records its high key, row order and visible ranges. A
 partial job saves its cuts, completed intervals, remaining inputs and
 output row. Recovery rebuilds scheduler counts from open and sealed waves
 and queues only unfinished intervals. Worker claims, reservations and
-quiet deadlines start fresh.
+quiet deadlines start fresh. Saved jobs can have repeated cuts. An
+interval between equal cuts contains no key, so even after it finishes an
+input file may still cross it.
+
+After releasing the writer locks, the checkpoint writer decodes the saved
+schedule and checks it against the pinned rows. Recovery applies the same
+[checks](src/engine/catalog/persist.rs) to the rows rebuilt from files.
+A disagreement fails the checkpoint before it replaces `CURRENT`.
 
 The catalog names waiting key files and their shared value backings.
 Recovery checks the restart groups, filters and page references, and
@@ -463,9 +485,9 @@ of a group, but the commit logs expose the whole group at one cut.
 separately. Direct ingestion builds private files, then installs every
 affected picture together.
 
-A worker chooses intervals under the planner lock and builds outside it.
-See [catalog](#catalog) for publication order. A failed build leaves its
-inputs readable and returns its claim. [Writer admission](src/engine/waves.rs)
+Workers claim pieces under the planner lock and build outside it.
+See [publishing an interval](#publishing-an-interval) for publication order.
+A failed build leaves its inputs readable and returns its claim. [Writer admission](src/engine/waves.rs)
 can restart the pool at unfinished intervals. See [errors](docs/guide.md#errors)
 for failure reporting. On shutdown
 the engine wakes waiters and joins the workers before releasing the
