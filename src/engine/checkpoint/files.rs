@@ -245,6 +245,8 @@ pub(super) fn split_filters(file: &[u8], run_len: usize) -> (&[u8], u64, usize) 
 /// The length of a dictionary's file beyond the dictionary.
 pub(super) const DICTIONARY_OVERHEAD: usize = 24;
 
+const DICTIONARY_MAGIC: &[u8; 8] = b"TSRDICT1";
+
 /// A file that ends with the CRC-32 of the bytes before has this CRC-32
 /// itself, whatever it holds.
 const SEALED: u32 = 0x2144_df1c;
@@ -260,14 +262,14 @@ pub(super) fn dictionary_stamp(dictionary: &SharedDictionary) -> Stamp {
 /// `dictionary`'s file: the magic number, its ID `u64`, its length `u32`, the
 /// dictionary and a CRC-32 of all that.
 pub(super) fn dictionary_file(dictionary: &SharedDictionary) -> Vec<u8> {
-    let mut out = Vec::with_capacity(dictionary.bytes.len() + DICTIONARY_OVERHEAD);
-    out.extend_from_slice(b"TSRDICT1");
-    out.extend_from_slice(&dictionary.id.to_le_bytes());
-    out.extend_from_slice(&(dictionary.bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&dictionary.bytes);
-    let sum = crc(&[&out]);
-    out.extend_from_slice(&sum.to_le_bytes());
-    out
+    let len = dictionary.bytes.len();
+    let mut out = Encoder(Vec::with_capacity(len + DICTIONARY_OVERHEAD));
+    out.0.extend_from_slice(DICTIONARY_MAGIC);
+    out.word(dictionary.id);
+    out.int(len as u32);
+    out.0.extend_from_slice(&dictionary.bytes);
+    out.int(crc(&[&out.0]));
+    out.0
 }
 
 /// The dictionary in a file that has passed its checksum.
@@ -276,9 +278,9 @@ pub(super) fn recover_dictionary(
     id: u64,
     ledger: Arc<crate::ledger::Ledger>,
 ) -> Option<Arc<SharedDictionary>> {
-    let mut input = Decoder(bytes.strip_prefix(b"TSRDICT1")?);
+    let mut input = Decoder(bytes.strip_prefix(DICTIONARY_MAGIC)?);
     let same_id = input.word()? == id;
-    let len = u32::from_le_bytes(input.0.split_off(..4)?.try_into().ok()?) as usize;
+    let len = input.int()? as usize;
     let dictionary = input.0.split_off(..len)?;
     if !same_id || input.0.len() != 4 {
         return None;
