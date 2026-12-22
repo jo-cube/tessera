@@ -65,6 +65,8 @@ existing files readable and affects future builds.
 A target for compressed packed blocks. Smaller targets reduce the data a
 random read has to decode. Larger ones can improve compression and amortize
 the index over more records. The normal raw cap is 64 times the target.
+With a dictionary, [the builder](../ARCHITECTURE.md#runs) may cut blocks
+earlier to reduce the bytes decoded for a single value.
 [Workers building prefix-filtered files](../ARCHITECTURE.md#packed-files-and-filters)
 use a tighter bound. A single oversized record can occupy a block alone.
 Uncompressed blocks target 16 KiB raw. Waiting value pages have their own

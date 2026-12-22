@@ -36,6 +36,31 @@ pub(crate) fn builder_workspace(block_size: usize) -> usize {
         .saturating_add(BlockBuilder::metadata_allowance(raw_cap))
 }
 
+/// The raw bytes of recent blocks that decide the next cut, in raw caps. One
+/// block says little: a cut that follows each block's own ratio makes blocks
+/// of very different lengths, which costs both space and decoded bytes.
+const RECENT_CAPS: usize = 16;
+
+/// Totals of sealed blocks.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    raw: usize,
+    stored: usize,
+    records: usize,
+    values: usize,
+}
+impl Seen {
+    /// Adds a block, giving older ones half the weight whenever the total
+    /// exceeds `window` raw bytes.
+    fn add(&mut self, block: Self, window: usize) {
+        let shift = u32::from(self.raw > window);
+        self.raw = (self.raw >> shift) + block.raw;
+        self.stored = (self.stored >> shift) + block.stored;
+        self.records = (self.records >> shift) + block.records;
+        self.values = (self.values >> shift) + block.values;
+    }
+}
+
 /// Encodes sorted records with bounded single-block buffering. Rejected records
 /// leave the builder unchanged. A single oversized record is stored in its own
 /// block.
@@ -60,6 +85,8 @@ pub struct RunBuilder<'d> {
     compressor: Compressor<'d>,
     /// The open block, sealed one block at a time into its scratch buffer.
     block: BlockBuilder,
+    /// The recent blocks that decide where the next one is cut.
+    recent: Seen,
     last_seq: u64,
     /// Key bytes of the records in the open block.
     pending_key_bytes: usize,
@@ -132,6 +159,7 @@ impl<'d> RunBuilder<'d> {
             hint_len: 0,
             compressor,
             block: BlockBuilder::new(),
+            recent: Seen::default(),
             last_seq: 0,
             pending_key_bytes: 0,
             frames: Vec::new(),
@@ -189,20 +217,39 @@ impl<'d> RunBuilder<'d> {
         builder.calibrated = true;
         builder
     }
-    /// Estimate the raw length that will reach the stored target.
-    /// After training, also aim to expand at most twice that target
-    /// in other rows' values when a lookup must read the whole frame.
-    fn target_for(&self, raw: usize, stored: usize, layout: Layout) -> usize {
-        let cost = if self.compressor.dictionary.is_some() && !layout.is_split() {
-            stored.max(self.block.extra_value_bytes().div_ceil(2))
+    /// The raw length to cut at next, judged by the blocks in `seen`. It is
+    /// the length that reaches the stored target. A dictionary lets blocks
+    /// reach that target with many times more raw bytes, all of which a hit
+    /// decodes, so with one a block is cut earlier:
+    ///
+    /// - Small values: once the values besides the one a hit wants take up
+    ///   twice the target.
+    /// - Values so large that this would leave fewer than four records to
+    ///   share the cost of a block: at four fifths of the stored target.
+    fn target_for(&self, seen: Seen) -> usize {
+        let filled = self.target.saturating_mul(seen.raw) / seen.stored.max(1);
+        let others = 2 * self.target;
+        let target = if self.compressor.dictionary.is_none() || seen.values == 0 {
+            filled
+        } else if others.saturating_mul(seen.records) < 3 * seen.values {
+            filled / 5 * 4
+        } else if self.block.sealed_gains_from_length() {
+            filled
         } else {
-            stored
+            let record = seen.raw / seen.records;
+            filled.min(record + others.saturating_mul(seen.raw) / seen.values)
         };
-        self.target
-            .saturating_mul(raw)
-            .checked_div(cost)
-            .unwrap_or(1)
-            .clamp(1, self.raw_cap)
+        target.clamp(1, self.raw_cap)
+    }
+    /// What the block just sealed tells about the next cut.
+    fn seen(&self, raw: usize, stored: usize) -> Seen {
+        let (records, values) = self.block.sealed_values();
+        Seen {
+            raw,
+            stored,
+            records,
+            values,
+        }
     }
     /// Catalog rows are disjoint within an age. Keep original sequences
     /// only as witnesses for tests, outside everything the merge can see.
@@ -602,7 +649,7 @@ impl<'d> RunBuilder<'d> {
             &mut self.frames,
         );
         let stored_len = frame::HEADER_LEN + self.frames.len();
-        self.block_target = self.target_for(projected, stored_len, layout);
+        self.block_target = self.target_for(self.seen(projected, stored_len));
         self.calibrated = true;
         if self.block_target >= projected {
             let number = self.table.len() / TABLE_ENTRY_LEN;
@@ -773,7 +820,9 @@ impl<'d> RunBuilder<'d> {
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         if adapt && self.raw_target.is_none() {
-            self.block_target = self.target_for(projected, frame_len, layout);
+            let seen = self.seen(projected, frame_len);
+            self.recent.add(seen, RECENT_CAPS * self.raw_cap);
+            self.block_target = self.target_for(self.recent);
         }
         self.record_emitted_block(number, offset, len, frame_len, true);
     }
@@ -1010,8 +1059,8 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274793, 3294149549),
-        (105257, 3197865511),
+        (274386, 532494698),
+        (107426, 4118018429),
         (116, 4179795577),
         (33863, 565932349),
         (1343413, 4192008440),
@@ -1021,17 +1070,17 @@ mod tests {
         (2104692, 2851792111),
         (507345, 1739940496),
         (116, 4179795577),
-        (34160, 102473892),
-        (211575, 1294876790),
-        (52291, 3013487830),
+        (33752, 3054698601),
+        (212170, 2575246534),
+        (51512, 2199115792),
         (116, 4179795577),
         (32001, 1814317537),
         (929783, 435814064),
         (507840, 2995168412),
         (116, 4179795577),
         (33905, 1049134005),
-        (273857, 2830295794),
-        (110375, 2465940586),
+        (274083, 1749971037),
+        (111259, 748342853),
         (116, 4179795577),
         (34119, 181164706),
     ];

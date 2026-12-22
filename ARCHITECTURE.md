@@ -49,13 +49,14 @@ leaving repeated text available for training.
 The reader assembles one value at a time in reusable scratch. The ordinary
 prefix layout still sets the limit on how many records enter a block.
 The [run builder](src/run/builder.rs) measures the first compressed block,
-cuts it again if necessary and adjusts later block sizes from the observed
-ratio. With a dictionary, an unsplit block of at least four rows with
-variable values or ordinary byte planes also guides the next cut by
-how much a hit must expand. The builder subtracts one mean value from
-the value bytes and uses half the remainder if it exceeds the stored
-size. This leaves room for key-heavy blocks. Series and wide fixed
-values keep their own layouts and use the stored size alone.
+cuts it again if necessary and sizes later blocks by the ratio of the
+last mebibyte or so, so that one unusual block does not move the next cut.
+With a dictionary a block could reach the stored target with many times
+more raw bytes, all of which a hit decodes. Small values therefore end a
+block once those besides the one wanted take up twice the target. Values
+too large for four records to fit that limit are cut at four fifths of the
+stored target. Series and small values of one length that share an ending
+gain from length and use the stored target alone.
 The index uses shortened separators and periodic full keys.
 Checksummed frames can split off the keys so a merge can compare candidates
 before decoding the winning value. If the final Zstandard block holds

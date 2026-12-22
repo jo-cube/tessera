@@ -105,6 +105,61 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
     assert_eq!(memory.held(crate::ledger::Account::Dictionaries), 0);
 }
 
+/// The records and decoded bytes of every full block of a run whose values,
+/// of about `len` bytes, are made of the dictionary's vocabulary.
+fn blocks_of_vocabulary(len: usize) -> Vec<(usize, usize)> {
+    let dictionary = trained(7, std::sync::Arc::default());
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    builder.set_dictionary(Some(&dictionary));
+    for i in 0..(2 << 20) / len as u32 {
+        let mut value = format!("{{\"kind\":\"record-7\",\"id\":{i},\"text\":\"");
+        let mut seed = i;
+        while value.len() < len + (i as usize * 7) % (len / 8) {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            value +=
+                ["dictionary vocabulary ", "reusable metadata ", "entry-"][seed as usize >> 8 & 1];
+            value += &(seed >> 24).to_string();
+        }
+        let value = Value::Bytes(value.as_bytes());
+        builder.add(&i.to_be_bytes(), 0, value).unwrap();
+    }
+    let run = builder.finish();
+    let view = run.view();
+    (0..run.block_count() - 1)
+        .map(|block| {
+            let (records, _) = view.settled_block(block).unwrap();
+            (records, view.frame(block).unwrap().decoded_len)
+        })
+        .collect()
+}
+
+#[test]
+fn blocks_of_large_values_hold_similar_numbers_of_records() {
+    for len in [700, 900, 1_100] {
+        let blocks = blocks_of_vocabulary(len);
+        let fewest = blocks.iter().map(|b| b.0).min().unwrap();
+        let most = blocks.iter().map(|b| b.0).max().unwrap();
+        assert!(
+            fewest >= 4 && most <= 2 * fewest,
+            "{len} byte values: {fewest} to {most} records per block"
+        );
+    }
+}
+
+#[test]
+fn a_hit_on_a_small_value_decodes_about_twice_the_target_besides_it() {
+    for len in [100, 250, 500] {
+        let blocks = blocks_of_vocabulary(len);
+        let hits: usize = blocks.iter().map(|b| b.0).sum();
+        let decoded: usize = blocks.iter().map(|b| b.0 * b.1).sum();
+        let others = decoded / hits - len;
+        assert!(
+            (1_500..3_000).contains(&others),
+            "{len} byte values: a hit decodes {others} other bytes"
+        );
+    }
+}
+
 #[test]
 fn trained_dictionaries_preserve_uncompressed_literal_encoding() {
     let dictionary = trained(9, std::sync::Arc::default());
@@ -350,8 +405,8 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     );
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
-const DEFAULT_TEXT_LEN: usize = 1_587_068;
-const DEFAULT_TEXT_CRC: u32 = 3_435_878_062;
+const DEFAULT_TEXT_LEN: usize = 1_588_725;
+const DEFAULT_TEXT_CRC: u32 = 3_292_404_356;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {

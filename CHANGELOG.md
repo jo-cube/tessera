@@ -24,6 +24,10 @@ the fast compression tables for waiting pages.
 Dictionaries can grow to 512 KiB. Version 0.7.0 cannot open a checkpoint
 with a dictionary larger than 256 KiB.
 
+Packed blocks now follow the compression ratio of several recent blocks.
+This reduces swings in block length and can save space on records of
+about a kilobyte.
+
 ## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys
