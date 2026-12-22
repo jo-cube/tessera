@@ -430,6 +430,10 @@ impl Core {
         reserve_eligible: bool,
     ) -> Result<(), UpdateError> {
         let ledger = self.chunks.ledger();
+        // Nothing, even an empty engine, can get below zero.
+        if ceiling == 0 {
+            return Err(UpdateError::MemoryLimit { used, limit });
+        }
         // Cache charges can grow between the sample and eviction. A
         // drain can return more than we sampled, so check current usage.
         if used < ceiling
@@ -459,6 +463,26 @@ mod tests {
             progress.held(Account::BuildOutput),
             progress.held(Account::BuildWorkspace),
         )
+    }
+
+    #[test]
+    fn an_impossible_request_does_not_flush_unrelated_data() {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(8 << 20),
+            partitions: Some(1),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        ks.put(b"old", &[1; 32 << 10]).unwrap();
+        let before = engine.engine_stats();
+        let result = ks.put(b"huge", &vec![2; 4 << 20]);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::MemoryLimit);
+        let after = engine.engine_stats();
+        assert_eq!(after.last_seq, before.last_seq);
+        assert_eq!(after.active, before.active);
+        assert_eq!(after.flushes, before.flushes);
+        assert_eq!(ks.get(b"huge").unwrap(), None);
     }
 
     #[test]
