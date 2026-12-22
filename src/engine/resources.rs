@@ -302,12 +302,14 @@ impl Core {
             return true;
         }
         let ledger = self.chunks.ledger();
-        let used = ledger.totals().used();
         if let Some(ceiling) = ceiling {
-            return used < ceiling;
+            return ledger.admission_used(ceiling) < ceiling;
         }
         let (writer_ceiling, delete_reserve) = ledger.writer_limits();
-        let used = used.saturating_add(self.request_bytes(need));
+        let extra = self.request_bytes(need);
+        let used = ledger
+            .admission_used(writer_ceiling.saturating_sub(extra))
+            .saturating_add(extra);
         used < writer_ceiling
             || kind.is_delete()
                 && used < writer_ceiling.saturating_add(delete_reserve)

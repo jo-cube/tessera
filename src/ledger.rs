@@ -86,11 +86,27 @@ impl Ledger {
         self.pool_slots.set(slots).expect("one pool per ledger");
     }
 
-    pub(crate) fn return_chunk(&self, slot: usize, used: usize, capacity: usize) {
-        self.pool_slots.get().expect("pool is registered")[slot].returned(used, capacity);
+    // The PoolSlack cell holds an upper bound, the entire checked-out
+    // capacity. Only checkout and return write it. Exact samples replace
+    // it with the sum of the slots, which change on every append.
+    pub(crate) fn checked_out(&self) -> usize {
+        self.held[Account::PoolSlack as usize].0.load(SeqCst)
     }
 
-    fn pool_slack(&self) -> usize {
+    pub(crate) fn checkout(&self, capacity: usize) {
+        self.held[Account::PoolSlack as usize]
+            .0
+            .fetch_add(capacity, SeqCst);
+    }
+
+    pub(crate) fn return_chunk(&self, slot: usize, used: usize, capacity: usize) {
+        self.pool_slots.get().expect("pool is registered")[slot].returned(used, capacity);
+        self.held[Account::PoolSlack as usize]
+            .0
+            .fetch_sub(capacity, SeqCst);
+    }
+
+    pub(crate) fn pool_slack(&self) -> usize {
         self.pool_slots.get().map_or(0, |slots| {
             slots
                 .iter()
@@ -149,14 +165,15 @@ impl Ledger {
 
     /// Whether `bytes` more fit at or below the writer ceiling `W`. Caches
     /// admit an entry only then, so they never hold memory that writers
-    /// need. Without a limit this reads one atomic; with one, every account
-    /// once.
+    /// need. Without a limit this reads only the ceiling.
     pub(crate) fn has_cache_room(&self, bytes: usize) -> bool {
         let ceiling = self.writer_ceiling.load(SeqCst);
         if ceiling == usize::MAX {
             return true;
         }
-        self.totals().used().saturating_add(bytes) <= ceiling
+        self.admission_used(ceiling.saturating_sub(bytes))
+            .saturating_add(bytes)
+            <= ceiling
     }
 
     /// Resets the highest build workspace charged at once to the current
@@ -199,15 +216,28 @@ impl Ledger {
         self.held[account as usize].0.load(SeqCst)
     }
 
+    /// If counting checked-out chunks in full still leaves room, skip
+    /// reading every partition's append counter. Only a result at or
+    /// above the ceiling needs the exact slack.
+    pub(crate) fn admission_used(&self, ceiling: usize) -> usize {
+        let mut totals = self.sample(|held| held.0.load(SeqCst));
+        let bound = totals.used();
+        if bound < ceiling {
+            return bound;
+        }
+        totals.0[Account::PoolSlack as usize] = self.pool_slack();
+        totals.used()
+    }
+
     /// The bytes charged to every account, each read once.
     pub(crate) fn totals(&self) -> Totals {
-        self.sample(|held| held.0.load(SeqCst))
+        let mut totals = self.sample(|held| held.0.load(SeqCst));
+        totals.0[Account::PoolSlack as usize] = self.pool_slack();
+        totals
     }
 
     fn sample(&self, load: impl FnMut(&Held) -> usize) -> Totals {
-        let mut totals = self.held.each_ref().map(load);
-        totals[Account::PoolSlack as usize] = self.pool_slack();
-        Totals(totals)
+        Totals(self.held.each_ref().map(load))
     }
 
     /// The bytes charged to every account.
