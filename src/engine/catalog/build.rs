@@ -30,6 +30,72 @@ impl RunList for Stripes<'_> {
     }
 }
 
+/// A fold can mix re-encoded winners, copied blocks and whole files.
+/// Only a nonempty builder can be sealed or retried after RunFull.
+struct FoldOutput<'a, B> {
+    build: B,
+    out: RunBuilder<'a>,
+    files: Vec<Data>,
+    bytes: usize,
+    size: u64,
+}
+
+impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
+    fn new(build: B) -> Self {
+        let mut out = build();
+        out.batch_accounting();
+        Self {
+            build,
+            out,
+            files: Vec::new(),
+            bytes: 0,
+            size: 0,
+        }
+    }
+
+    fn seal(&mut self) {
+        if self.bytes != 0 {
+            let next = (self.build)();
+            let full = std::mem::replace(&mut self.out, next);
+            self.files.push(Data::Packed(full.finish()));
+            self.out.batch_accounting();
+            self.bytes = 0;
+        }
+    }
+
+    fn room(&self) -> usize {
+        super::super::TARGET_RUN_LEN.saturating_sub(self.bytes)
+    }
+
+    fn count(&mut self, weight: usize) {
+        self.size += weight as u64;
+        self.bytes += weight;
+    }
+
+    fn add(&mut self, r: crate::block::Record<'_>, original: u64) -> Result<(), waiting::Error> {
+        let weight = input_len(r.key, r.value);
+        if weight > self.room() {
+            self.seal();
+        }
+        match self.out.add_catalog(r.key, original, r.value) {
+            Err(crate::block::BuildError::RunFull) if self.bytes != 0 => {
+                self.seal();
+                self.out.add_catalog(r.key, original, r.value)?;
+            }
+            result => result?,
+        }
+        self.count(weight);
+        Ok(())
+    }
+
+    fn finish(mut self) -> (Vec<Data>, u64) {
+        if self.bytes != 0 {
+            self.files.push(Data::Packed(self.out.finish()));
+        }
+        (self.files, self.size)
+    }
+}
+
 /// Per-worker scratch reused across consecutive gathers and folds so page
 /// buffers and decompression contexts are not reallocated per piece.
 #[derive(Default)]
@@ -227,12 +293,8 @@ impl Work {
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         cursor.seek_range(span.lo, hi, None)?;
 
-        let mut out = builder();
-        out.batch_accounting();
-        let mut files = vec![];
+        let mut output = FoldOutput::new(builder);
         let mut previous = None::<Vec<u8>>;
-        let mut size = 0;
-        let mut bytes = 0;
         while cursor.advance()? {
             // Equal keys are different ages. The first input wins, even
             // for a tombstone that is itself discarded at the bottom.
@@ -251,41 +313,17 @@ impl Work {
             #[cfg(not(test))]
             let original = 0;
             if self.job.plan.bottom
-                && let Some(weight) = out.copy_large_winner(
-                    &cursor,
-                    original,
-                    super::super::TARGET_RUN_LEN.saturating_sub(bytes),
-                )?
+                && let Some(weight) =
+                    output
+                        .out
+                        .copy_large_winner(&cursor, original, output.room())?
             {
-                size += weight as u64;
-                bytes += weight;
+                output.count(weight);
                 continue;
             }
-            let r = cursor.current()?.unwrap();
-            let weight = input_len(r.key, r.value);
-            if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
-                files.push(Data::Packed(out.finish()));
-                out = builder();
-                out.batch_accounting();
-                bytes = 0;
-            }
-            match out.add_catalog(r.key, original, r.value) {
-                Err(crate::block::BuildError::RunFull) if bytes > 0 => {
-                    files.push(Data::Packed(out.finish()));
-                    out = builder();
-                    out.batch_accounting();
-                    bytes = 0;
-                    out.add_catalog(r.key, original, r.value)?;
-                }
-                result => result?,
-            }
-            size += weight as u64;
-            bytes += weight;
+            output.add(cursor.current()?.unwrap(), original)?;
         }
-        if bytes > 0 {
-            files.push(Data::Packed(out.finish()));
-        }
-        Ok((files, size))
+        Ok(output.finish())
     }
 
     /// Re-encodes one stripe in place, passing through whole interior files
@@ -296,14 +334,10 @@ impl Work {
         builder: impl Fn() -> RunBuilder<'a>,
         span: Span<'_>,
     ) -> Result<(Vec<Data>, u64), waiting::Error> {
-        let mut out = builder();
-        out.batch_accounting();
-        let target_dict = out.dictionary_id();
+        let mut output = FoldOutput::new(builder);
+        let target_dict = output.out.dictionary_id();
         let want_filter = !self.job.plan.bottom;
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut files = Vec::new();
-        let mut size = 0u64;
-        let mut bytes = 0usize;
         for file in &self.inputs[0] {
             let run = file.run();
             let interior =
@@ -313,14 +347,9 @@ impl Work {
                 && run.filter().is_some() == want_filter
                 && (!self.job.plan.bottom || !run.reclaimable());
             if fresh {
-                if bytes > 0 {
-                    files.push(Data::Packed(out.finish()));
-                    out = builder();
-                    out.batch_accounting();
-                    bytes = 0;
-                }
-                size += run.logical_len() as u64;
-                files.push(Data::Packed(run.clone()));
+                output.seal();
+                output.size += run.logical_len() as u64;
+                output.files.push(Data::Packed(run.clone()));
                 continue;
             }
             let stripes = Stripes {
@@ -342,32 +371,10 @@ impl Work {
                     let _ = key;
                     0
                 };
-                let r = cursor.current()?.unwrap();
-                let weight = input_len(r.key, r.value);
-                if bytes != 0 && bytes + weight > super::super::TARGET_RUN_LEN {
-                    files.push(Data::Packed(out.finish()));
-                    out = builder();
-                    out.batch_accounting();
-                    bytes = 0;
-                }
-                match out.add_catalog(r.key, original, r.value) {
-                    Err(crate::block::BuildError::RunFull) if bytes > 0 => {
-                        files.push(Data::Packed(out.finish()));
-                        out = builder();
-                        out.batch_accounting();
-                        bytes = 0;
-                        out.add_catalog(r.key, original, r.value)?;
-                    }
-                    result => result?,
-                }
-                size += weight as u64;
-                bytes += weight;
+                output.add(cursor.current()?.unwrap(), original)?;
             }
         }
-        if bytes > 0 {
-            files.push(Data::Packed(out.finish()));
-        }
-        Ok((files, size))
+        Ok(output.finish())
     }
 }
 
