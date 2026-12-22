@@ -345,7 +345,7 @@ impl Core {
         let max_bytes = self.wide_group_max_bytes();
         if batch.len() > MAX_OPS
             || batch.payload_bytes() > max_bytes
-            || charge > self.small_write_limit()
+            || self.needs_large_turn(charge)
         {
             return self.wide_alone(batch);
         }
@@ -638,10 +638,8 @@ impl Core {
         } else {
             0
         };
-        if !wait && need > self.small_write_limit() {
-            return Ok(None);
-        }
-        let _turn = self.large_write(need);
+        // A combined charge needing the turn splits in admits_group.
+        let _turn = if wait { self.large_write(need) } else { None };
         loop {
             self.check_writing()?;
             let mut guards = self.write_partitions(parts);

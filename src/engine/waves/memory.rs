@@ -46,11 +46,14 @@ pub(super) fn filter_workspace(limit: usize) -> usize {
 }
 
 impl Core {
-    /// The largest charge that can proceed on every partition at once.
-    pub(in crate::engine) fn small_write_limit(&self) -> usize {
-        self.waves.budget.map_or(usize::MAX, |budget| {
-            (budget.usable / (64 * self.partitions.len())).max(crate::memtable::credit::STEP)
-        })
+    /// One credit step always fits the small-write allowance. Only
+    /// larger writes need to divide the available room among partitions.
+    pub(in crate::engine) fn needs_large_turn(&self, bytes: usize) -> bool {
+        bytes > crate::memtable::credit::STEP
+            && self
+                .waves
+                .budget
+                .is_some_and(|budget| bytes > budget.usable / (64 * self.partitions.len()))
     }
 
     /// Large requests on disjoint partitions must not all spend the same
@@ -60,7 +63,7 @@ impl Core {
         bytes: usize,
     ) -> Option<std::sync::MutexGuard<'_, ()>> {
         // The turn protects no data, so a writer that panicked left none broken.
-        (bytes > self.small_write_limit()).then(|| {
+        self.needs_large_turn(bytes).then(|| {
             self.waves
                 .large
                 .lock()

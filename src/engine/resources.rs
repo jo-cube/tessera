@@ -285,8 +285,7 @@ impl Core {
     /// need the large-write turn or the delete reserve, try its members
     /// separately, each with its own charge and keyspaces.
     pub(super) fn admits_group(&self, parts: &[PartWriteGuard<'_>], charge: usize) -> bool {
-        charge <= self.small_write_limit()
-            && self.memory_admits(parts, WriteKind::Put, None, charge)
+        !self.needs_large_turn(charge) && self.memory_admits(parts, WriteKind::Put, None, charge)
     }
 
     /// Whether memory admits a write to the locked `parts`: under the ceiling
