@@ -179,20 +179,7 @@ impl Picture {
         if let Some((file, start, end)) = files.first()
             && let Some(mut pos) = waiting::Position::seek_with(file, start, *end, &mut key_buf)?
         {
-            loop {
-                let val = values.load(&pos)?;
-                let (key, _, _) = pos.head();
-                if !block.is_empty() && block.encoded_len() >= SAMPLE_CHUNK {
-                    break;
-                }
-                let p = block.project(key, 0, val);
-                if block.append_projected(key, 0, val, p).is_err() {
-                    break;
-                }
-                if block.encoded_len() >= SAMPLE_CHUNK || !pos.advance()? {
-                    break;
-                }
-            }
+            fill_block(&mut pos, &mut values, &mut block, SAMPLE_CHUNK)?;
             key_buf = pos.take_key();
             if !block.is_empty() {
                 let count = block.len();
@@ -207,8 +194,7 @@ impl Picture {
                 block.clear_sealed();
             }
         }
-        let total_weight: u64 = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
-        let mut remaining_weight = total_weight;
+        let mut remaining_weight = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
         let mut ordinal = 0usize;
         for (file, start, end) in files {
             if sample.bytes() >= limit {
@@ -232,31 +218,8 @@ impl Picture {
             let mut file_bytes = 0usize;
             let mut more = true;
             while more && file_bytes < file_budget && sample.bytes() < limit {
-                let mut added = 0usize;
-                while more {
-                    let val = values.load(&pos)?;
-                    if matches!(val, crate::engine::Value::Tombstone) {
-                        added += 1;
-                        more = pos.advance()?;
-                        continue;
-                    }
-                    let (key, _, _) = pos.head();
-                    if !block.is_empty() && block.encoded_len() >= block_target {
-                        break;
-                    }
-                    let p = block.project(key, 0, val);
-                    if block.append_projected(key, 0, val, p).is_err() {
-                        if block.is_empty() {
-                            more = pos.advance()?;
-                        }
-                        break;
-                    }
-                    added += 1;
-                    more = pos.advance()?;
-                    if block.encoded_len() >= block_target {
-                        break;
-                    }
-                }
+                let (added, next) = fill_block(&mut pos, &mut values, &mut block, block_target)?;
+                more = next;
                 if !block.is_empty() {
                     block.seal();
                     let sealed = block.sealed();
@@ -264,26 +227,48 @@ impl Picture {
                         .len()
                         .min(SAMPLE_CHUNK)
                         .min(limit.saturating_sub(sample.bytes()));
-                    let offset = if sealed.len() > take {
-                        ordinal.saturating_mul(SAMPLE_CHUNK) % (sealed.len() - take + 1)
-                    } else {
-                        0
-                    };
+                    let offset = ordinal.saturating_mul(SAMPLE_CHUNK) % (sealed.len() - take + 1);
                     sample.push(sealed, offset..offset + take);
                     file_bytes += take;
                     ordinal += 1;
                     block.clear_sealed();
                 }
-                if stride > added {
-                    let mut skip = stride - added;
-                    while skip > 0 && more {
-                        more = pos.advance()?;
-                        skip -= 1;
+                for _ in added..stride {
+                    if !more {
+                        break;
                     }
+                    more = pos.advance()?;
                 }
             }
             key_buf = pos.take_key();
         }
         Ok(())
     }
+}
+
+/// Fill one calibration or sample block. Return rows visited and whether
+/// another remains. Skip oversized waiting records before decoding them:
+/// the fixed scratch must fit a page and the block being built. Packed
+/// blocks have an explicit allowance for the largest one.
+fn fill_block(
+    pos: &mut waiting::Position<'_>,
+    values: &mut waiting::Values,
+    block: &mut crate::block::BlockBuilder,
+    target: usize,
+) -> Result<(usize, bool), crate::run::CorruptRun> {
+    let mut visited = 0;
+    let mut more = true;
+    while more && (block.is_empty() || block.encoded_len() < target) {
+        let (key, _, deleted) = pos.head();
+        if !deleted
+            && pos.weight() <= 1 << 20
+            && block.append(key, 0, values.load(pos)?).is_err()
+            && !block.is_empty()
+        {
+            break;
+        }
+        visited += 1;
+        more = pos.advance()?;
+    }
+    Ok((visited, more))
 }

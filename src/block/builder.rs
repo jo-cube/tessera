@@ -187,7 +187,6 @@ impl BlockBuilder {
             single: Shape::default().with(0, key.len(), seq, value).len(),
         }
     }
-    #[cfg(test)]
     pub(crate) fn append(
         &mut self,
         key: &[u8],

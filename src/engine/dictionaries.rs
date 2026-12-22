@@ -1,11 +1,5 @@
-//! Chooses the dictionary that a keyspace's files share.
-//!
-//! A training samples all that the keyspace holds, packed or waiting, and
-//! lets blocks it keeps back decide between a new dictionary,
-//! the current one and none. The next is due once as much has arrived as the
-//! sample stood for, or when writes pause after the keyspace has grown. So
-//! the choice always rests on most of the data, at a cost that falls with
-//! every byte written.
+//! Re-evaluate a keyspace dictionary on growth or turnover. Keep every
+//! tenth sampled block out of Zstandard's training data for scoring.
 
 use super::*;
 use crate::run::{
@@ -35,7 +29,6 @@ pub(super) struct Sample {
     train: Vec<u8>,
     sizes: Vec<usize>,
     held: Vec<Vec<u8>>,
-    count: usize,
     bytes: usize,
 }
 
@@ -45,7 +38,6 @@ impl Sample {
             train: Vec::with_capacity(limit),
             sizes: Vec::new(),
             held: Vec::new(),
-            count: 0,
             bytes: 0,
         }
     }
@@ -60,16 +52,16 @@ impl Sample {
         if chunk.is_empty() {
             return;
         }
-        self.bytes += if self.count.is_multiple_of(HELD_OUT_EVERY) {
+        self.bytes += if (self.sizes.len() + self.held.len()).is_multiple_of(HELD_OUT_EVERY) {
             let block = &block[..block.len().min(MAX_HELD_OUT)];
             self.held.push(block.to_vec());
             block.len()
         } else {
-            self.sizes.push(chunk.len());
-            self.train.extend_from_slice(&block[chunk.clone()]);
-            chunk.len()
+            let bytes = &block[chunk];
+            self.sizes.push(bytes.len());
+            self.train.extend_from_slice(bytes);
+            bytes.len()
         };
-        self.count += 1;
     }
 }
 
@@ -86,16 +78,15 @@ pub(super) fn due(
     picture: &catalog::Picture,
     still: bool,
 ) -> Option<catalog::Holding> {
-    let state = || context.state.lock().unwrap_or_else(PoisonError::into_inner);
-    let trained = state().trained;
+    let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let trained = state.trained;
     let arrived = context.arrived();
     let full = trained.is_none_or(|last| arrived >= last.due);
     if !full && !still {
         return None;
     }
     let holding = picture.holding();
-    let mut state = state();
-    if state.active.is_none() && holding.stored < MIN_STORED {
+    if holding.raw() == 0 || state.active.is_none() && holding.stored < MIN_STORED {
         return None;
     }
     let Some(last) = trained else {
@@ -106,7 +97,7 @@ pub(super) fn due(
         }
         return Some(holding);
     };
-    (full || holding.raw() >= last.held + last.held / 4).then_some(holding)
+    (full || holding.raw() >= last.held + last.held.div_ceil(4)).then_some(holding)
 }
 
 /// Training costs several times as much per byte as encoding. Waiting for
@@ -130,8 +121,6 @@ pub(super) struct Training {
     arrived: u64,
     previous: Option<Trained>,
     sample: usize,
-    /// Target size of the candidate dictionary.
-    target: usize,
     _charge: crate::ledger::Charge,
 }
 
@@ -183,9 +172,6 @@ impl Core {
         Some(Training {
             arrived,
             previous,
-            target: (holding.stored / crate::run::DICTIONARY_MULTIPLE)
-                .min(sample / 8)
-                .clamp(MIN_DICTIONARY, MAX_DICTIONARY),
             context,
             live,
             picture,
@@ -214,7 +200,6 @@ impl Core {
             arrived,
             previous,
             sample: limit,
-            target,
             _charge,
         } = job;
         let superseded = || {
@@ -251,7 +236,15 @@ impl Core {
         let Sample {
             train, sizes, held, ..
         } = sample;
-        if sizes.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
+        if superseded() || sizes.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE).min(limit / 8);
+        let candidate =
+            SharedDictionary::train(&train, &sizes, target, Arc::clone(self.chunks.ledger()));
+        drop(train);
+        drop(sizes);
+        if superseded() {
             return Ok(false);
         }
         let raw: usize = held.iter().map(Vec::len).sum();
@@ -262,25 +255,10 @@ impl Core {
             let own = dictionary.map_or(0, |d| d.memory());
             crate::run::dictionary_size(&held, dictionary, self.encoding) as f64 + own as f64 * part
         };
-        if superseded() {
-            return Ok(false);
-        }
-        let candidate =
-            SharedDictionary::train(&train, &sizes, target, Arc::clone(self.chunks.ledger()));
-        drop(train);
-        drop(sizes);
-        if superseded() {
-            return Ok(false);
-        }
         let none = cost(None);
         let current = context.active().map_or(none, |d| cost(Some(&d)));
         let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
-        let choice =
-            if let Some(new) = candidate.filter(|d| better(cost(Some(d)), current.min(none))) {
-                Some(Some(new))
-            } else {
-                better(none, current).then_some(None)
-            };
+        let active = candidate.filter(|d| better(cost(Some(d)), current.min(none)));
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
@@ -289,9 +267,9 @@ impl Core {
         self.resources
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
-        let Some(active) = choice else {
+        if active.is_none() && !better(none, current) {
             return Ok(false);
-        };
+        }
         #[cfg(any(test, feature = "diagnostics"))]
         if active.is_some() {
             self.resources

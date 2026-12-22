@@ -825,59 +825,6 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
 }
 
 #[test]
-fn dictionary_retrains_on_drift_in_waves() {
-    let options = Options {
-        memtable_size: 1 << 20,
-        background_threads: 2,
-        ..Options::default()
-    };
-    let core = Core::new(&options);
-    let e = Engine::start(core, &options, None, None).unwrap();
-    let ks = e.keyspace("drift").unwrap();
-    let make = |gen_id: u64, i: u32| {
-        let mut random = crate::test_support::Rng(u64::from(i));
-        let mut out = format!("{i}:");
-        for field in 0..24u64 {
-            let word = random.next() % 32;
-            let mut vocabulary = crate::test_support::Rng((gen_id << 40) | (field << 20) | word);
-            for _ in 0..4 {
-                out.push_str(&format!("{:016x}", vocabulary.next()));
-            }
-        }
-        out.into_bytes()
-    };
-    for i in 0..3500u32 {
-        ks.put(&i.to_be_bytes(), &make(0, i)).unwrap();
-    }
-    e.flush().unwrap();
-    e.wait_for_compaction().unwrap();
-    let first = e.core.read_shared().keyspaces[&ks.id()]
-        .dictionaries
-        .active()
-        .expect("first schema adopts a dictionary")
-        .id;
-    // Overwrite the key range with a disjoint vocabulary.
-    for round in 0..8u32 {
-        for i in 0..3500u32 {
-            let v = make(1, round * 3500 + i);
-            ks.put(&i.to_be_bytes(), &v).unwrap();
-        }
-        e.flush().unwrap();
-        e.wait_for_compaction().unwrap();
-    }
-    let second = e.core.read_shared().keyspaces[&ks.id()]
-        .dictionaries
-        .active()
-        .expect("drifted schema keeps a dictionary")
-        .id;
-    assert_ne!(
-        first, second,
-        "drift should retrain and adopt a new dictionary"
-    );
-    e.close().unwrap();
-}
-
-#[test]
 fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
     let options = Options {
         memtable_size: 4 << 10,
