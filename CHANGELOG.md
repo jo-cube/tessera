@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-<!-- curated -->
+## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys
 first and packs surviving values together. **Rebuild existing stores in a
