@@ -46,10 +46,6 @@ pub struct WriteBatch {
     foreign: Option<Arc<str>>,
     /// Distinct keyspaces referenced by this batch and their live flags.
     live: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
-    /// Whether operations name more than one keyspace.
-    mixed: bool,
-    /// Partition of the first operation, if any.
-    first_partition: Option<u16>,
     /// Whether operations target more than one partition.
     pub(super) multi_partition: bool,
     /// Whether any operation in this batch is a put.
@@ -124,8 +120,6 @@ impl WriteBatch {
             dst.live.clear();
             dst.live.extend(self.live.iter().cloned());
         }
-        dst.mixed = self.mixed;
-        dst.first_partition = self.first_partition;
         dst.multi_partition = self.multi_partition;
         dst.has_put = self.has_put;
     }
@@ -143,8 +137,6 @@ impl WriteBatch {
         self.engine = None;
         self.foreign = None;
         self.live.clear();
-        self.mixed = false;
-        self.first_partition = None;
         self.multi_partition = false;
         self.has_put = false;
     }
@@ -157,29 +149,24 @@ impl WriteBatch {
             self.foreign = Some(keyspace.shared_name());
         }
         let id = keyspace.id();
-        self.mixed |= self
-            .operations
-            .first()
-            .is_some_and(|first| first.keyspace != id);
         if !self.live.iter().any(|(seen, _)| *seen == id) {
             self.live.push((id, keyspace.shared_live()));
         }
         let partition = keyspace.partition_of(key) as u16;
-        match self.first_partition {
-            None => self.first_partition = Some(partition),
-            Some(first) if first != partition => self.multi_partition = true,
-            Some(_) => {}
-        }
+        self.multi_partition |= self
+            .operations
+            .first()
+            .is_some_and(|op| op.partition != partition);
         partition
     }
 
     /// Distinct partitions touched by this batch, in ascending order.
     pub(super) fn partitions(&self) -> Vec<usize> {
-        let Some(first) = self.first_partition else {
+        let Some(first) = self.operations.first() else {
             return Vec::new();
         };
         if !self.multi_partition {
-            return vec![usize::from(first)];
+            return vec![usize::from(first.partition)];
         }
         let mut parts = Vec::new();
         for op in &self.operations {
@@ -339,7 +326,7 @@ impl Core {
         if batch.multi_partition {
             return self.write_batch_multi(batch, charge);
         }
-        let p = usize::from(batch.first_partition.unwrap());
+        let p = usize::from(batch.operations[0].partition);
         if batch.len() == 1 {
             let (keyspace, key, value) = batch.records().next().unwrap();
             return self.write_single(p, keyspace, &batch.live[0].1, key, value);
@@ -377,14 +364,7 @@ impl Core {
         payload: usize,
         start: u64,
     ) -> u64 {
-        let single_prefix = (!batch.mixed)
-            .then(|| {
-                batch
-                    .operations
-                    .first()
-                    .map(|op| KeyPrefix::new(op.keyspace))
-            })
-            .flatten();
+        let single_prefix = (batch.live.len() == 1).then(|| KeyPrefix::new(batch.live[0].0));
         for (offset, op) in ops.enumerate() {
             let seq = start + offset as u64;
             let (keyspace, key, value) = batch.operation_record(op);
