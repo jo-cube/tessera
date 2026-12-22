@@ -227,21 +227,28 @@ thread_local! {
     static SYNCED_PARENTS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Creates `dir` and any missing ancestors. When `dir` did not exist, its
-/// parent is synced once, so the new entry survives a power loss along with
-/// the first commit inside it.
+/// Creates `dir` and every missing folder above it, then syncs the folder
+/// that holds each of them, so that the whole path survives a power loss
+/// along with the first commit inside it.
 pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !path.is_dir())
+        .collect();
+    if missing.is_empty() {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
-    let parent = match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    #[cfg(test)]
-    SYNCED_PARENTS.with(|synced| synced.borrow_mut().push(parent.to_owned()));
-    sync_dir(parent)
+    for path in missing {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        #[cfg(test)]
+        SYNCED_PARENTS.with(|synced| synced.borrow_mut().push(parent.to_owned()));
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// Opens and locks `LOCK`, which is released when the file is dropped.

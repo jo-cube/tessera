@@ -252,23 +252,33 @@ fn a_rename_error_after_its_effect_keeps_the_new_generation() {
     }
 }
 
-/// Opening or checkpointing into a missing directory creates it and syncs
-/// its parent once; an existing directory syncs no parent. What a power
-/// loss would do is not tested.
+/// Opening or checkpointing into a missing directory creates it and every
+/// missing folder above it, and syncs the folder that holds each new entry;
+/// an existing directory syncs none. What a power loss would do is not tested.
 #[test]
-fn creating_the_directory_syncs_its_parent_once() {
+fn creating_the_directory_syncs_the_parent_of_every_new_folder() {
     let root = scratch("create-dir");
-    let opened = root.join("open").join("store");
-    let copied = root.join("copy").join("store");
+    fs::create_dir(&root).unwrap();
+    let opened = root.join("open").join("deep").join("store");
+    let copied = root.join("copy");
     let synced = || SYNCED_PARENTS.with(|synced| std::mem::take(&mut *synced.borrow_mut()));
     synced();
 
     let engine = Engine::open(&opened, Options::default()).unwrap();
-    assert_eq!(synced(), [root.join("open")]);
+    let mut parents = synced();
+    parents.sort();
+    assert_eq!(
+        parents,
+        [
+            root.clone(),
+            root.join("open"),
+            root.join("open").join("deep")
+        ]
+    );
     engine.ks().put(b"key", b"value").unwrap();
     engine.checkpoint().unwrap();
     engine.checkpoint_to(&copied).unwrap();
-    assert_eq!(synced(), [root.join("copy")]);
+    assert_eq!(synced(), [root.as_path()]);
     engine.checkpoint_to(&copied).unwrap();
     drop(engine);
     for dir in [&opened, &copied] {
