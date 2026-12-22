@@ -118,10 +118,6 @@ pub struct EngineStats {
     pub flushes: u64,
     /// Stored bytes those flushes published.
     pub flushed_bytes: u64,
-    /// Live keyspaces. The file, byte and stripe figures above are totals,
-    /// or for `max_overlap`, `max_waiting_rows` and `max_stripes` the most, over
-    /// them; [`KeyspaceDetail`] gives each one's.
-    pub keyspaces: usize,
 }
 
 /// One keyspace's files and stripes, with the same interpretation of
@@ -308,7 +304,6 @@ impl Core {
             partitions: self.partitions.len(),
             flushes: shared.flushes,
             flushed_bytes: shared.flushed_bytes,
-            keyspaces: spaces.len(),
         }
     }
 
@@ -361,7 +356,7 @@ impl Core {
 #[cfg(any(test, feature = "diagnostics"))]
 #[derive(Default)]
 #[repr(align(128))]
-struct ReadLocks(std::sync::atomic::AtomicU64);
+struct ReadLocks(AtomicU64);
 
 /// Aligned so that waits and background builds, which write it, share no
 /// line with the engine's read-only settings.
@@ -370,57 +365,51 @@ struct ReadLocks(std::sync::atomic::AtomicU64);
 #[cfg(any(test, feature = "diagnostics"))]
 pub(super) struct Progress {
     #[cfg(feature = "diagnostics")]
-    pub(super) writer_wait_ns: std::sync::atomic::AtomicU64,
+    pub(super) writer_wait_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
-    pub(super) flush_wait_ns: std::sync::atomic::AtomicU64,
+    pub(super) flush_wait_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
-    pub(super) flush_busy_ns: std::sync::atomic::AtomicU64,
+    pub(super) flush_busy_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
-    pub(super) merge_busy_ns: std::sync::atomic::AtomicU64,
+    pub(super) merge_busy_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
-    pub(super) merge_thread_busy_ns: std::sync::atomic::AtomicU64,
+    pub(super) merge_thread_busy_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
-    pub(super) memory_wait_ns: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) gate_waits: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) write_locks: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) write_lock_wait_ns: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) memory_wait_ns: AtomicU64,
+    pub(super) gate_waits: AtomicU64,
+    pub(super) write_locks: AtomicU64,
+    pub(super) write_lock_wait_ns: AtomicU64,
     read_locks: [ReadLocks; super::handle::OPEN_STRIPES],
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) catalog_read_locks: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) read_lock_wait_ns: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) write_groups: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) grouped_writes: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) write_group_sizes: [std::sync::atomic::AtomicU64; write_queue::GROUP_SIZE_BUCKETS],
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) dictionary_trainings: std::sync::atomic::AtomicU64,
-    #[cfg(any(test, feature = "diagnostics"))]
-    pub(super) dictionary_adoptions: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(super) catalog_read_locks: AtomicU64,
+    pub(super) read_lock_wait_ns: AtomicU64,
+    pub(super) write_groups: AtomicU64,
+    pub(super) grouped_writes: AtomicU64,
+    pub(super) write_group_sizes: [AtomicU64; write_queue::GROUP_SIZE_BUCKETS],
+    pub(super) dictionary_trainings: AtomicU64,
+    pub(super) dictionary_adoptions: AtomicU64,
 }
 
 #[cfg(feature = "diagnostics")]
 pub(super) struct AtomicWaitCharge<'a> {
-    counter: &'a std::sync::atomic::AtomicU64,
+    counter: &'a AtomicU64,
     started: std::time::Instant,
 }
 #[cfg(feature = "diagnostics")]
 impl Drop for AtomicWaitCharge<'_> {
     fn drop(&mut self) {
-        let nanos = self.started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        self.counter.fetch_add(nanos, Ordering::Relaxed);
+        self.counter
+            .fetch_add(elapsed_ns(self.started), Ordering::Relaxed);
     }
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
+fn elapsed_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
 impl Progress {
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn record_write_group(&self, size: usize) {
         self.write_groups.fetch_add(1, Ordering::Relaxed);
         self.grouped_writes
@@ -429,17 +418,15 @@ impl Progress {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts one exclusive state-lock acquisition and the time from `start`
+    /// Counts one exclusive partition-lock acquisition and the time from `start`
     /// until it held the lock, the writer-priority gate included.
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn note_write_lock(&self, start: std::time::Instant) {
-        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let ns = elapsed_ns(start);
         self.write_locks.fetch_add(1, Ordering::Relaxed);
         self.write_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
-    /// Counts one shared state-lock acquisition on the thread's stripe.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// Counts one shared partition-lock acquisition on the thread's stripe.
     pub(super) fn note_read_lock(&self) {
         self.read_locks[super::handle::open_stripe()]
             .0
@@ -447,11 +434,10 @@ impl Progress {
     }
 
     /// Adds the time since `waiting`, if the shared acquisition had to wait.
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn note_read_wait(&self, waiting: Option<std::time::Instant>) {
         if let Some(start) = waiting {
-            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.read_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
+            self.read_lock_wait_ns
+                .fetch_add(elapsed_ns(start), Ordering::Relaxed);
         }
     }
 

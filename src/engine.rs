@@ -1086,7 +1086,7 @@ impl Core {
     }
 
     fn read_shared(&self) -> SharedReadGuard<'_> {
-        #[cfg(any(test, feature = "diagnostics"))]
+        #[cfg(test)]
         self.resources
             .catalog_read_locks
             .fetch_add(1, Ordering::Relaxed);

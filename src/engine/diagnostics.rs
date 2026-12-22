@@ -297,8 +297,6 @@ pub struct StreamingShape {
     pub waiting_files: usize,
     /// Number of physical bottom runs.
     pub bottom_runs: usize,
-    /// Mean serialized bytes per physical bottom run.
-    pub bottom_mean_stored_bytes: usize,
     /// Published bounded views (aliases of a physical run).
     pub bounded_views: usize,
     /// Serialized bytes of all published physical runs.
@@ -322,12 +320,10 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         .map(|run| run.stored_len())
         .sum();
     seen.clear();
-    let physical_bottom: Vec<_> = bottom
+    let bottom_runs = bottom
         .iter()
         .filter(|run| seen.insert(run.storage_id()))
-        .collect();
-    let bottom_runs = physical_bottom.len();
-    let bottom_bytes: usize = physical_bottom.iter().map(|run| run.stored_len()).sum();
+        .count();
     let mut counts: Vec<_> = stripes.iter().map(Vec::len).collect();
     let max_overlap = {
         counts[0] = pictures
@@ -355,7 +351,6 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         waiting_files: counts[0],
         runs_per_stripe: counts,
         bottom_runs,
-        bottom_mean_stored_bytes: bottom_bytes.checked_div(bottom_runs).unwrap_or(0),
         bounded_views: stripes
             .iter()
             .flatten()
@@ -420,17 +415,15 @@ pub struct Maintenance {
     pub memory_wait_ns: u64,
     /// Reader acquisitions that entered the writer-priority gate.
     pub gate_waits: u64,
-    /// Exclusive state-lock acquisitions.
+    /// Exclusive partition-lock acquisitions.
     pub write_locks: u64,
     /// Nanoseconds exclusive acquisitions spent from entry until they held
-    /// the state lock, the writer-priority gate included. Timing costs two
+    /// the partition lock, the writer-priority gate included. Timing costs two
     /// clock reads per acquisition in diagnostics builds.
     pub write_lock_wait_ns: u64,
-    /// Shared state-lock acquisitions.
+    /// Shared partition-lock acquisitions.
     pub read_locks: u64,
-    /// Catalog read-lock acquisitions, including writer admission and readers.
-    pub catalog_read_locks: u64,
-    /// Nanoseconds shared acquisitions spent waiting for the state lock, the
+    /// Nanoseconds shared acquisitions spent waiting for the partition lock, the
     /// writer-priority gate included. A lock that was free at once adds
     /// nothing and reads no clock.
     pub read_lock_wait_ns: u64,
@@ -468,7 +461,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_locks: p.write_locks.load(Relaxed),
         write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
         read_locks: p.read_locks(),
-        catalog_read_locks: p.catalog_read_locks.load(Relaxed),
         read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),

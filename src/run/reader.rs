@@ -49,8 +49,6 @@ pub struct BlockDecode {
     pub block: usize,
     /// Decoded raw block length in bytes.
     pub decoded_bytes: usize,
-    /// Stored frame payload bytes (excluding the frame header).
-    pub stored_bytes: usize,
     /// Whether the frame was compressed (and CRC-checked on decode).
     pub compressed: bool,
 }
@@ -132,13 +130,7 @@ mod observer {
     }
 
     #[inline]
-    pub(super) fn record(
-        run_id: usize,
-        block: usize,
-        decoded_bytes: usize,
-        stored_bytes: usize,
-        compressed: bool,
-    ) {
+    pub(super) fn record(run_id: usize, block: usize, decoded_bytes: usize, compressed: bool) {
         if ACTIVE.with(Cell::get) {
             SINK.with(|slot| {
                 if let Some(sink) = slot.borrow_mut().as_mut() {
@@ -146,7 +138,6 @@ mod observer {
                         run_id,
                         block,
                         decoded_bytes,
-                        stored_bytes,
                         compressed,
                     });
                 }
@@ -1977,7 +1968,6 @@ impl<'a> RunCursor<'a> {
             self.view.storage_id,
             index,
             frame.decoded_len,
-            frame.stored.len(),
             frame.codec != Codec::None,
         );
         let raw_values = frame.layout.raw_values(frame.stored);
@@ -2361,7 +2351,6 @@ impl<'a> RunView<'a> {
                 self.storage_id,
                 block,
                 frame.decoded_len,
-                frame.stored.len(),
                 frame.codec != Codec::None,
             );
             let raw_values = frame.layout.raw_values(frame.stored);
@@ -2534,7 +2523,6 @@ impl<'a> RunView<'a> {
                 self.storage_id,
                 block,
                 frame.decoded_len,
-                frame.stored.len(),
                 frame.codec != Codec::None,
             );
         }
