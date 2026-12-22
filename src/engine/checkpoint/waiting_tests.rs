@@ -1,4 +1,4 @@
-use super::tests::{manifest, state};
+use super::tests::{CRASHES, crash_at, manifest, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -29,19 +29,13 @@ fn waiting_store(dir: &Path) -> Engine {
 
 #[test]
 fn a_crash_while_saving_a_waiting_wave_never_mixes_generations() {
-    for (crash, committed) in [
-        (Crash::PartialRun, false),
-        (Crash::AfterFirstRun, false),
-        (Crash::BeforeManifestSync, false),
-        (Crash::BeforeRename, false),
-        (Crash::AfterRename, true),
-        (Crash::BeforeReclaim, true),
-    ] {
+    for (crash, committed) in CRASHES {
         let dir = Scratch::new(&format!("waiting-{crash:?}"));
         let e = waiting_store(&dir.0);
-        CRASH_AT.with(|at| at.set(Some(crash)));
-        let failure = e.checkpoint_to_with(&dir.0, Some(b"full")).unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
+        let failure = crash_at(&dir.0, crash, || {
+            e.checkpoint_to_with(&dir.0, Some(b"full"))
+        })
+        .unwrap_err();
         assert_eq!(failure.checkpoint_committed(), committed);
         let (core, offset) = recover(&dir.0, &Options::default()).unwrap().unwrap();
         let expected = if committed {

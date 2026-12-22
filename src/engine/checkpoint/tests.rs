@@ -3,6 +3,8 @@
 use super::*;
 use crate::engine::{Engine, ErrorKind};
 use crate::test_support::{HANG_GUARD, Rng, Scratch};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 #[test]
 fn recovery_gives_the_same_engine_at_any_thread_count() {
@@ -166,6 +168,113 @@ fn a_worker_that_cannot_start_leaves_the_directory_as_it_was() {
     fs::remove_dir_all(&checkpoint).unwrap();
 }
 
+/// Calls `hook` at each [`Step`] of this thread's commits while `run` runs.
+pub(super) fn on_step<T>(
+    hook: impl FnMut(Step) -> io::Result<()> + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    ON_STEP.with(|at| *at.borrow_mut() = Some(Box::new(hook)));
+    let out = run();
+    ON_STEP.with(|at| *at.borrow_mut() = None);
+    out
+}
+
+/// Runs `commit` in a thread of its own, where it waits once the state is
+/// pinned. The receiver tells when it does, the sender lets it go on.
+fn paused_when_pinned<T: Send + 'static>(
+    commit: impl FnOnce() -> T + Send + 'static,
+) -> (JoinHandle<T>, Receiver<()>, Sender<()>) {
+    let (ready_tx, ready_rx) = channel();
+    let (resume_tx, resume_rx) = channel::<()>();
+    let hook = move |step| {
+        if step == Step::Pinned {
+            ready_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        }
+        Ok(())
+    };
+    let thread = std::thread::spawn(move || on_step(hook, commit));
+    (thread, ready_rx, resume_tx)
+}
+
+/// Every step at which a crash can stop a commit, and whether the new
+/// generation is then committed.
+pub(super) const CRASHES: [(Step, bool); 6] = [
+    (Step::FileWritten, false),
+    (Step::FileNamed, false),
+    (Step::Manifest, false),
+    (Step::Rename, false),
+    (Step::Renamed, true),
+    (Step::Reclaim, true),
+];
+
+/// Runs `commit` in `dir` as a process that dies at `step`: neither that
+/// step nor any later one succeeds, and a file it was writing is cut short.
+pub(super) fn crash_at<T>(dir: &Path, step: Step, commit: impl FnOnce() -> T) -> T {
+    let runs = dir.join(RUNS);
+    let hook = move |at| {
+        if at < step {
+            return Ok(());
+        }
+        if at == Step::FileWritten {
+            for entry in fs::read_dir(&runs)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|name| name == "tmp") {
+                    OpenOptions::new().write(true).open(path)?.set_len(1)?;
+                }
+            }
+        }
+        Err(io::Error::other("the process died"))
+    };
+    on_step(hook, commit)
+}
+
+/// How the rename of CURRENT fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameFault {
+    /// Nothing changes.
+    Fails,
+    /// It takes effect, then reports an error.
+    FailsAfterEffect,
+    /// Nothing changes, and CURRENT cannot be read back.
+    FailsUnread,
+    /// It takes effect, then reports an error, and CURRENT cannot be read
+    /// back.
+    FailsAfterEffectUnread,
+}
+
+/// Runs `commit` in `dir` with files moved right before the rename, so that
+/// the real one fails as `fault` says. An unreadable CURRENT is back after it.
+fn failing_rename<T>(dir: &Path, fault: RenameFault, commit: impl FnOnce() -> T) -> T {
+    let (tmp, current) = (dir.join(CURRENT_TMP), dir.join(CURRENT));
+    let aside = dir.join("CURRENT.aside");
+    let hook = {
+        let (current, aside) = (current.clone(), aside.clone());
+        move |step| {
+            if step == Step::Rename {
+                match fault {
+                    RenameFault::Fails => fs::remove_file(&tmp)?,
+                    RenameFault::FailsAfterEffect => fs::rename(&tmp, &current)?,
+                    RenameFault::FailsUnread => {
+                        fs::remove_file(&tmp)?;
+                        fs::rename(&current, &aside)?;
+                    }
+                    RenameFault::FailsAfterEffectUnread => {
+                        fs::rename(&tmp, &aside)?;
+                        fs::remove_file(&current)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    };
+    let out = on_step(hook, commit);
+    if aside.exists() {
+        fs::rename(aside, current).unwrap();
+    }
+    out
+}
+
 pub(super) fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("tessera-crash-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
@@ -222,9 +331,7 @@ fn a_rename_error_after_its_effect_keeps_the_new_generation() {
         engine.ks().put(b"b", b"new").unwrap();
         let new = state(&engine);
 
-        RENAME_FAULT.with(|at| at.set(Some(fault)));
-        let error = engine.checkpoint_to(&dir).unwrap_err();
-        RENAME_FAULT.with(|at| at.set(None));
+        let error = failing_rename(&dir, fault, || engine.checkpoint_to(&dir)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Io, "{fault:?}: {error}");
         assert_eq!(error.checkpoint_committed(), committed, "{fault:?}");
         assert_eq!(manifest(&dir).generation, if committed { 2 } else { 1 });
@@ -390,14 +497,7 @@ fn rich_engine() -> Engine {
 /// checkpoint removes what the crash left and commits normally.
 #[test]
 fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
-    for (crash, committed) in [
-        (Crash::PartialRun, false),
-        (Crash::AfterFirstRun, false),
-        (Crash::BeforeManifestSync, false),
-        (Crash::BeforeRename, false),
-        (Crash::AfterRename, true),
-        (Crash::BeforeReclaim, true),
-    ] {
+    for (crash, committed) in CRASHES {
         let dir = scratch(&format!("rich-{crash:?}"));
         let engine = rich_engine();
         // Include the recreated keyspace in the first set of files.
@@ -416,9 +516,7 @@ fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
         engine.flush().unwrap();
         let new = every_keyspace(&engine);
 
-        CRASH_AT.with(|at| at.set(Some(crash)));
-        let error = engine.checkpoint_to(&dir).unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
+        let error = crash_at(&dir, crash, || engine.checkpoint_to(&dir)).unwrap_err();
         assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
         let attempted = shape(&engine);
         let (expected, expected_shape) = if committed {
@@ -798,26 +896,19 @@ fn metadata_commits_with_its_checkpoint_and_carries_forward() {
 fn metadata_follows_the_commit_point_at_each_fault() {
     #[derive(Clone, Copy, Debug)]
     enum Fault {
-        Crash(Crash),
+        Crash(Step),
         Rename(RenameFault),
     }
     // The fault, whether the error reports a commit, and whether CURRENT
     // names the new generation.
-    for (fault, reported, committed) in [
-        (Fault::Crash(Crash::PartialRun), false, false),
-        (Fault::Crash(Crash::AfterFirstRun), false, false),
-        (Fault::Crash(Crash::BeforeManifestSync), false, false),
-        (Fault::Crash(Crash::BeforeRename), false, false),
-        (Fault::Crash(Crash::AfterRename), true, true),
-        (Fault::Crash(Crash::BeforeReclaim), true, true),
-        (Fault::Rename(RenameFault::Fails), false, false),
-        (Fault::Rename(RenameFault::FailsAfterEffect), true, true),
-        (
-            Fault::Rename(RenameFault::FailsAfterEffectUnread),
-            false,
-            true,
-        ),
-    ] {
+    let crashes = CRASHES.map(|(step, committed)| (Fault::Crash(step), committed, committed));
+    let renames = [
+        (RenameFault::Fails, false, false),
+        (RenameFault::FailsAfterEffect, true, true),
+        (RenameFault::FailsAfterEffectUnread, false, true),
+    ]
+    .map(|(fault, reported, committed)| (Fault::Rename(fault), reported, committed));
+    for (fault, reported, committed) in crashes.into_iter().chain(renames) {
         let dir = scratch(&format!("metadata-{fault:?}"));
         let engine = Engine::open(&dir, Options::default()).unwrap();
         engine.ks().put(b"a", b"one").unwrap();
@@ -825,13 +916,12 @@ fn metadata_follows_the_commit_point_at_each_fault() {
         engine.ks().put(b"b", b"two").unwrap();
         // Flushed, so that the checkpoint writes a run to crash in.
         engine.flush().unwrap();
-        match fault {
-            Fault::Crash(crash) => CRASH_AT.with(|at| at.set(Some(crash))),
-            Fault::Rename(rename) => RENAME_FAULT.with(|at| at.set(Some(rename))),
+        let commit = || engine.checkpoint_with(b"two");
+        let error = match fault {
+            Fault::Crash(step) => crash_at(&dir, step, commit),
+            Fault::Rename(fault) => failing_rename(&dir, fault, commit),
         }
-        let error = engine.checkpoint_with(b"two").unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
-        RENAME_FAULT.with(|at| at.set(None));
+        .unwrap_err();
         assert_eq!(error.checkpoint_committed(), reported, "{fault:?}");
         let shown: &[u8] = if reported { b"two" } else { b"one" };
         assert_eq!(engine.metadata().as_deref(), Some(shown), "{fault:?}");
@@ -863,19 +953,10 @@ fn a_paused_checkpoint_retains_its_ceiling_while_writes_ingestion_and_compaction
     let pin = engine.snapshot();
     let expected = state(&engine);
     let ceiling = engine.engine_stats().last_seq;
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    let checkpoint_engine = Arc::clone(&engine);
-    let checkpoint_dir = dir.clone();
-    let checkpoint = std::thread::spawn(move || {
-        AFTER_IMAGE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                ready_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-            }))
-        });
-        checkpoint_engine.checkpoint_to_with(&checkpoint_dir, Some(b"offset=1010"))
-    });
+    let (checkpoint, ready_rx, resume_tx) = {
+        let (engine, dir) = (Arc::clone(&engine), dir.clone());
+        paused_when_pinned(move || engine.checkpoint_to_with(&dir, Some(b"offset=1010")))
+    };
     ready_rx.recv_timeout(HANG_GUARD).unwrap();
     engine.ks().put(b"after-ceiling", b"excluded").unwrap();
     engine.flush().unwrap();
@@ -907,26 +988,15 @@ fn paused_checkpoint(
     engine: &Engine,
     metadata: Option<&'static [u8]>,
 ) -> (
-    std::thread::JoinHandle<crate::engine::Result<()>>,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
+    JoinHandle<crate::engine::Result<()>>,
+    Receiver<()>,
+    Sender<()>,
 ) {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
     let engine = engine.clone();
-    let thread = std::thread::spawn(move || {
-        AFTER_IMAGE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                ready_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-            }))
-        });
-        match metadata {
-            Some(metadata) => engine.checkpoint_with(metadata),
-            None => engine.checkpoint(),
-        }
-    });
-    (thread, ready_rx, resume_tx)
+    paused_when_pinned(move || match metadata {
+        Some(metadata) => engine.checkpoint_with(metadata),
+        None => engine.checkpoint(),
+    })
 }
 
 /// Checkpoints serialize: while the first is paused after its image it
@@ -1041,19 +1111,9 @@ fn a_drop_and_recreate_during_a_paused_checkpoint_stays_after_its_cut() {
     let id_of = |engine: &Engine, name: &str| *engine.core.read_state().names.get(name).unwrap();
     let old_id = id_of(&engine, "named");
     let old = snapshot_state(&engine.snapshot(), &named);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
-    let checkpoint = {
+    let (checkpoint, ready_rx, resume_tx) = {
         let (engine, dir) = (engine.clone(), dir.clone());
-        std::thread::spawn(move || {
-            AFTER_IMAGE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    ready_tx.send(()).unwrap();
-                    resume_rx.recv().unwrap();
-                }))
-            });
-            engine.checkpoint_to(&dir)
-        })
+        paused_when_pinned(move || engine.checkpoint_to(&dir))
     };
     ready_rx.recv().unwrap();
     assert!(engine.drop_keyspace("named").unwrap());
@@ -1130,19 +1190,10 @@ fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
     doomed.put(b"e", b"active only").unwrap();
     let expected = every_keyspace(&engine);
     let ceiling = engine.engine_stats().last_seq;
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
-    let checkpoint_engine = Arc::clone(&engine);
-    let checkpoint_dir = dir.clone();
-    let checkpoint = std::thread::spawn(move || {
-        AFTER_IMAGE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                ready_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-            }))
-        });
-        checkpoint_engine.checkpoint_to(&checkpoint_dir)
-    });
+    let (checkpoint, ready_rx, resume_tx) = {
+        let (engine, dir) = (Arc::clone(&engine), dir.clone());
+        paused_when_pinned(move || engine.checkpoint_to(&dir))
+    };
     ready_rx.recv().unwrap();
     assert!(engine.drop_keyspace("doomed").unwrap());
     assert!(
@@ -1228,9 +1279,9 @@ mod diagnostics_tests {
         let first = engine.last_checkpoint().unwrap().generation;
 
         ks.put(b"k", b"new").unwrap();
-        RENAME_FAULT.with(|fault| fault.set(Some(RenameFault::FailsAfterEffect)));
-        let result = engine.checkpoint_with(b"two");
-        RENAME_FAULT.with(|fault| fault.set(None));
+        let result = failing_rename(&dir, RenameFault::FailsAfterEffect, || {
+            engine.checkpoint_with(b"two")
+        });
         let error = result.unwrap_err();
         let reported = engine.last_checkpoint().unwrap().generation;
         let (_, _, manifest) = committed_manifest(&dir).unwrap();

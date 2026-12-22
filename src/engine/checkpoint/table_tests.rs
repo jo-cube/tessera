@@ -1,6 +1,6 @@
 //! Checkpoints of unflushed memtables through table files.
 
-use super::tests::{every_keyspace, manifest, scratch, state};
+use super::tests::{CRASHES, crash_at, every_keyspace, manifest, scratch, state};
 use super::*;
 use crate::engine::Engine;
 
@@ -210,12 +210,7 @@ fn table_files_are_collected_once_their_cohort_is_flushed() {
 /// previous commit's files.
 #[test]
 fn a_crash_between_two_checkpoints_recovers_one_of_them() {
-    for (crash, committed) in [
-        (Crash::BeforeManifestSync, false),
-        (Crash::BeforeRename, false),
-        (Crash::AfterRename, true),
-        (Crash::BeforeReclaim, true),
-    ] {
+    for (crash, committed) in CRASHES {
         let dir = scratch(&format!("tables-{crash:?}"));
         let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..100u32 {
@@ -228,9 +223,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         }
         engine.ks().delete(&7u32.to_be_bytes()).unwrap();
         let new = state(&engine);
-        CRASH_AT.with(|at| at.set(Some(crash)));
-        let error = engine.checkpoint_to(&dir).unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
+        let error = crash_at(&dir, crash, || engine.checkpoint_to(&dir)).unwrap_err();
         assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
 
         let recovered = Engine::open(&dir, Options::default()).unwrap();

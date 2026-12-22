@@ -6,115 +6,62 @@ use crate::block::Record;
 use crate::memtable::{Key, TableView};
 use crate::run::waiting::persist::Object;
 
-/// Places where a test can stop a checkpoint as a crash would: returning at
-/// once, removing nothing.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Crash {
-    PartialRun,
-    AfterFirstRun,
-    BeforeManifestSync,
-    BeforeRename,
-    AfterRename,
-    BeforeReclaim,
+/// The boundaries of a commit, in the order they are reached. Production code
+/// only passes them. A test can stop at one as a crash would, or change the
+/// directory there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Step {
+    /// The state is pinned and writers continue.
+    Pinned,
+    /// A file of `runs` is written under its temporary name.
+    FileWritten,
+    /// A file of `runs` has its final name.
+    FileNamed,
+    /// The manifest is synced, the directories that lead to it are not.
+    Manifest,
+    /// Only the rename of `CURRENT.tmp` is missing.
+    Rename,
+    /// `CURRENT` names the new generation.
+    Renamed,
+    /// The commit is durable. Older files can go.
+    Reclaim,
+    /// A failed commit is about to remove what it wrote.
+    Discard,
 }
+
+#[cfg(not(test))]
+fn reached(_: Step) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+type Hook = Box<dyn FnMut(Step) -> io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static CRASH_AT: std::cell::Cell<Option<Crash>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether a test asked to crash here, which also makes the caller skip all
-/// cleanup.
-#[cfg(test)]
-pub(super) fn crash(at: Crash) -> bool {
-    CRASH_AT.with(|crash| crash.get() == Some(at))
-}
-
-/// Stands for the crash a test asked for.
-#[cfg(test)]
-pub(super) fn crashed(path: &Path, committed: Option<Box<CheckpointReport>>) -> CheckpointError {
-    CheckpointError::Io {
-        path: path.to_owned(),
-        error: io::Error::other("crash injected by a test"),
-        committed,
-    }
-}
-
-/// An error a test makes the rename of CURRENT report.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RenameFault {
-    /// The rename fails and nothing changes.
-    Fails,
-    /// The rename takes effect, then reports an error.
-    FailsAfterEffect,
-    /// The rename fails and nothing changes, and CURRENT cannot be read back.
-    FailsUnread,
-    /// The rename takes effect, then reports an error, and CURRENT cannot be
-    /// read back.
-    FailsAfterEffectUnread,
+    pub(super) static ON_STEP: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-thread_local! {
-    pub(super) static RENAME_FAULT: std::cell::Cell<Option<RenameFault>> = const { std::cell::Cell::new(None) };
-}
-
-/// Renames `tmp` over CURRENT in `dir`.
-fn rename_current(tmp: &Path, dir: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    if let Some(fault) = RENAME_FAULT.with(std::cell::Cell::get) {
-        if matches!(
-            fault,
-            RenameFault::FailsAfterEffect | RenameFault::FailsAfterEffectUnread
-        ) {
-            fs::rename(tmp, dir.join(CURRENT))?;
-        }
-        return Err(io::Error::other("rename error injected by a test"));
-    }
-    fs::rename(tmp, dir.join(CURRENT))
+fn reached(step: Step) -> io::Result<()> {
+    ON_STEP.with(|hook| match hook.borrow_mut().as_mut() {
+        Some(hook) => hook(step),
+        None => Ok(()),
+    })
 }
 
 /// The generation CURRENT in `dir` names, or `None` if it cannot be read.
 fn current_generation(dir: &Path) -> Option<u64> {
-    #[cfg(test)]
-    if matches!(
-        RENAME_FAULT.with(std::cell::Cell::get),
-        Some(RenameFault::FailsUnread | RenameFault::FailsAfterEffectUnread)
-    ) {
-        return None;
-    }
     let bytes = read_bounded(&dir.join(CURRENT), CURRENT_LEN as u64).ok()?;
     decode_current(&bytes).ok()
 }
 
-#[cfg(test)]
-macro_rules! crash_point {
-    ($at:expr, $path:expr) => {
-        if crash($at) {
-            return Err(Failure::Crashed(crashed($path, None)));
-        }
-    };
-}
-
-#[cfg(not(test))]
-macro_rules! crash_point {
-    ($at:expr, $path:expr) => {};
-}
-
-/// A failure while building the new checkpoint directory.
-enum Failure {
-    /// Clean up and report.
-    Error(CheckpointError),
-    /// A test's crash: report without cleaning up.
-    #[cfg(test)]
-    Crashed(CheckpointError),
-}
-
-impl From<CheckpointError> for Failure {
-    fn from(error: CheckpointError) -> Self {
-        Self::Error(error)
+/// Removes what a commit that did not reach the rename holds for itself. Its
+/// data files stay: the next attempt reuses them or removes them.
+fn discard(dir: &Path, generation: u64) {
+    if reached(Step::Discard).is_ok() {
+        let _ = fs::remove_file(dir.join(CURRENT_TMP));
+        let _ = fs::remove_dir_all(checkpoint_dir(dir, generation));
     }
 }
 
@@ -416,7 +363,7 @@ fn write_tables(
     dir: &Path,
     previous: Option<&Manifest>,
     written: &mut Written,
-) -> Result<(), Failure> {
+) -> Result<(), CheckpointError> {
     let tables_dir = dir.join(TABLES);
     fs::create_dir_all(&tables_dir).map_err(io_error(&tables_dir))?;
     let live: HashSet<u32> = image.keyspaces.iter().map(|space| space.id).collect();
@@ -438,7 +385,7 @@ fn write_tables(
                     carried.clear();
                     break;
                 }
-                Err(e) => return Err(io_error(&path)(e).into()),
+                Err(e) => return Err(io_error(&path)(e)),
             }
         }
         let from = carried.last().map_or(0, |entry| entry.to);
@@ -493,7 +440,7 @@ fn write_runs(
     generation: u64,
     previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
-) -> Result<Written, Failure> {
+) -> Result<Written, CheckpointError> {
     let catalog = image
         .waves
         .encode(
@@ -588,7 +535,7 @@ fn write_runs(
             let reuse = match fs::metadata(&path) {
                 Ok(m) => m.len() == bytes.len() as u64,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_error(&path)(e).into()),
+                Err(e) => return Err(io_error(&path)(e)),
             };
             if reuse {
                 written.bytes_reused += bytes.len() as u64;
@@ -597,7 +544,7 @@ fn write_runs(
                 match fs::remove_file(&tmp) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(&tmp)(e).into()),
+                    Err(e) => return Err(io_error(&tmp)(e)),
                 }
                 write_synced(&tmp, &bytes)?;
                 fs::rename(&tmp, &path).map_err(io_error(&path))?;
@@ -625,7 +572,7 @@ fn write_runs(
                 // through a temporary file and a rename, like a missing one.
                 Ok(_) => false,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_error(&file)(e).into()),
+                Err(e) => return Err(io_error(&file)(e)),
             };
             let sum = if exists {
                 written.bytes_reused += len;
@@ -645,16 +592,9 @@ fn write_runs(
                 match fs::remove_file(&tmp) {
                     Ok(()) => written.files_deleted += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(&tmp)(e).into()),
+                    Err(e) => return Err(io_error(&tmp)(e)),
                 }
                 let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
-                #[cfg(test)]
-                if crash(Crash::PartialRun) {
-                    output
-                        .write_all(&run.chunks().next().unwrap()[..1])
-                        .map_err(io_error(&tmp))?;
-                    return Err(Failure::Crashed(crashed(&tmp, None)));
-                }
                 let mut sum = Hasher::new();
                 run_parts(run, |bytes| {
                     output.write_all(bytes)?;
@@ -664,10 +604,11 @@ fn write_runs(
                 .map_err(io_error(&tmp))?;
                 output.flush().map_err(io_error(&tmp))?;
                 output.get_ref().sync_all().map_err(io_error(&tmp))?;
+                reached(Step::FileWritten).map_err(io_error(&tmp))?;
                 fs::rename(&tmp, &file).map_err(io_error(&file))?;
                 written.bytes += len;
                 written.runs_written += 1;
-                crash_point!(Crash::AfterFirstRun, &file);
+                reached(Step::FileNamed).map_err(io_error(&file))?;
                 sum.finalize()
             };
             let _ = checksum.set(sum);
@@ -720,13 +661,17 @@ fn write_runs(
     let total = written.bytes.saturating_add(manifest.len() as u64);
     write_synced(&file, &manifest)?;
     written.bytes = total;
-    crash_point!(Crash::BeforeManifestSync, &file);
+    reached(Step::Manifest).map_err(io_error(&file))?;
     sync_dir(&path).map_err(io_error(&path))?;
     sync_dir(dir).map_err(io_error(dir))?;
     Ok(written)
 }
 
-fn write_waiting(dir: &Path, object: &Object, written: &mut Written) -> Result<(), Failure> {
+fn write_waiting(
+    dir: &Path,
+    object: &Object,
+    written: &mut Written,
+) -> Result<(), CheckpointError> {
     let disk = object.disk();
     let id = disk.id();
     let path = dir.join(run_name(id));
@@ -734,7 +679,7 @@ fn write_waiting(dir: &Path, object: &Object, written: &mut Written) -> Result<(
     let reuse = match fs::metadata(&path) {
         Ok(meta) => stamp.filter(|(len, _)| meta.len() == *len),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(&path)(e).into()),
+        Err(e) => return Err(io_error(&path)(e)),
     };
     let (len, sum) = if let Some((len, sum)) = reuse {
         written.runs_reused += 1;
@@ -746,19 +691,19 @@ fn write_waiting(dir: &Path, object: &Object, written: &mut Written) -> Result<(
         match fs::remove_file(&tmp) {
             Ok(()) => written.files_deleted += 1,
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(io_error(&tmp)(e).into()),
+            Err(e) => return Err(io_error(&tmp)(e)),
         }
         let mut file = File::create_new(&tmp).map_err(io_error(&tmp))?;
         file.write_all(&header).map_err(io_error(&tmp))?;
-        crash_point!(Crash::PartialRun, &tmp);
         file.write_all(data).map_err(io_error(&tmp))?;
         file.sync_all().map_err(io_error(&tmp))?;
+        reached(Step::FileWritten).map_err(io_error(&tmp))?;
         fs::rename(&tmp, &path).map_err(io_error(&path))?;
         let stamp = ((header.len() + data.len()) as u64, crc(&[&header, data]));
         let _ = disk.stamp.set(stamp);
         written.runs_written += 1;
         written.bytes += stamp.0;
-        crash_point!(Crash::AfterFirstRun, &path);
+        reached(Step::FileNamed).map_err(io_error(&path))?;
         stamp
     };
     written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
@@ -824,77 +769,44 @@ impl Core {
         let path = checkpoint_dir(dir, generation);
         fs::create_dir(&path).map_err(io_error(&path))?;
         let mut image = self.checkpoint_image();
-        #[cfg(test)]
-        AFTER_IMAGE.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
-        let built = write_runs(&mut image, dir, generation, previous.as_ref(), metadata);
-        let written = match built {
-            Ok(written) => written,
-            Err(Failure::Error(error)) => {
-                let _ = fs::remove_dir_all(&path);
-                return Err(error);
-            }
-            #[cfg(test)]
-            Err(Failure::Crashed(error)) => return Err(error),
-        };
+        reached(Step::Pinned).map_err(io_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
-        let current = encode_current(generation);
-        #[cfg(test)]
-        if crash(Crash::BeforeRename) {
-            write_synced(&tmp, &current)?;
-            return Err(crashed(&tmp, None));
-        }
-        write_synced(&tmp, &current).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            let _ = fs::remove_dir_all(&path);
-        })?;
-        if let Err(error) = rename_current(&tmp, dir) {
-            // A rename can report an error after it took effect. If CURRENT
-            // names the new generation, the commit is done: removing that
-            // generation would lose the checkpoint, and reclamation waits
-            // for the next one. If CURRENT cannot be read back, the outcome
-            // is unknown, so the new generation is kept and reported as not
-            // committed; the next commit reclaims it unless CURRENT names it.
+        let written = write_runs(&mut image, dir, generation, previous.as_ref(), metadata)
+            .and_then(|written| {
+                write_synced(&tmp, &encode_current(generation))?;
+                reached(Step::Rename).map_err(io_error(&tmp))?;
+                Ok(written)
+            })
+            .inspect_err(|_| discard(dir, generation))?;
+        let renamed = fs::rename(&tmp, dir.join(CURRENT));
+        if let Err(error) = renamed {
+            // A rename can report an error after it took effect, so CURRENT
+            // decides. If it names the new generation, the commit is done.
+            // If it cannot be read, the outcome is unknown: the generation
+            // stays and is reported as not committed, and the next commit
+            // removes it unless CURRENT names it.
             let named = current_generation(dir);
-            let after_commit_point = named == Some(generation);
-            if after_commit_point {
+            let committed = named == Some(generation);
+            if committed {
                 let _ = sync_dir(dir);
-            } else {
-                let _ = fs::remove_file(&tmp);
-                if named.is_some() {
-                    let _ = fs::remove_dir_all(&path);
-                }
+            } else if named.is_some() {
+                discard(dir, generation);
             }
             return Err(CheckpointError::Io {
                 path: dir.to_owned(),
                 error,
-                committed: after_commit_point
-                    .then(|| Box::new(written.report(generation, 0, 0, 0))),
+                committed: committed.then(|| Box::new(written.report(generation, 0, 0, 0))),
             });
         }
-        #[cfg(test)]
-        if crash(Crash::AfterRename) {
-            return Err(crashed(
-                dir,
-                Some(Box::new(written.report(generation, 0, 0, 0))),
-            ));
-        }
-        if let Err(error) = sync_dir(dir) {
+        let synced = reached(Step::Renamed)
+            .and_then(|()| sync_dir(dir))
+            .and_then(|()| reached(Step::Reclaim));
+        if let Err(error) = synced {
             return Err(CheckpointError::Io {
                 path: dir.to_owned(),
                 error,
                 committed: Some(Box::new(written.report(generation, 0, 0, 0))),
             });
-        }
-        #[cfg(test)]
-        if crash(Crash::BeforeReclaim) {
-            return Err(crashed(
-                dir,
-                Some(Box::new(written.report(generation, 0, 0, 0))),
-            ));
         }
         let (files_deleted, reclaimed, unreclaimed) =
             reclaim(dir, &found, &written.manifest, previous.as_ref());
@@ -904,9 +816,4 @@ impl Core {
         let _ = sync_dir(dir);
         Ok(written.report(generation, files_deleted, reclaimed, unreclaimed))
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static AFTER_IMAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
