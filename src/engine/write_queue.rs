@@ -6,14 +6,14 @@
 //! copying or allocating a ticket. When the queue is already
 //! [`Phase::Applying`], the caller enqueues a FIFO [`Ticket`] and waits on its
 //! [`Waiter`]; the current applier drains up to [`GROUP_MAX_REQUESTS`]
-//! groupable tickets (capped at [`GROUP_MAX_BYTES`] of payload), admits the
-//! group once, applies every live, ungated request in one sequence range per
+//! groupable tickets (capped at [`GROUP_MAX_BYTES`] of payload), and admits
+//! and applies live, ungated requests in one sequence range per
 //! fitting run, and hands [`Reply::Lead`] to the next waiting ticket (or
 //! returns to [`Phase::Idle`]). Requests larger than [`GROUP_MAX_BYTES`] (or
 //! batches at or above `bulk_ingest_min`) and writes needing the large-write
 //! turn queue without a copy and apply only when promoted to [`Reply::Lead`].
 //! A request held by an ingest gate receives
-//! [`Reply::Held`] with the observed gate generation, waits outside the queue
+//! [`Outcome::Held`] with the observed gate generation, waits outside the queue
 //! until the gate advances, and resubmits while other keys proceed.
 
 use super::*;
@@ -128,22 +128,12 @@ impl Default for WriteQueue {
 enum Reply {
     Waiting,
     Lead,
-    Held { gate: u64 },
-    Done(Result<u64, UpdateError>),
+    Finished(Outcome),
 }
 
 enum Outcome {
     Done(Result<u64, UpdateError>),
     Held { gate: u64 },
-}
-
-impl Outcome {
-    fn into_reply(self) -> Reply {
-        match self {
-            Self::Done(res) => Reply::Done(res),
-            Self::Held { gate } => Reply::Held { gate },
-        }
-    }
 }
 
 struct WaiterState {
@@ -384,8 +374,8 @@ struct ApplierGuard<'a> {
     core: &'a Core,
     queue: &'a WriteQueue,
     pending: VecDeque<DrainedTicket>,
-    completed: Vec<(Arc<Waiter>, Reply)>,
-    active: bool,
+    completed: Vec<(Arc<Waiter>, Outcome)>,
+    first: Option<Outcome>,
 }
 
 impl<'a> ApplierGuard<'a> {
@@ -395,31 +385,38 @@ impl<'a> ApplierGuard<'a> {
             queue,
             pending: VecDeque::new(),
             completed: Vec::new(),
-            active: true,
+            first: None,
         }
     }
 
-    fn finish(&mut self) {
-        for (waiter, reply) in self.completed.drain(..) {
-            waiter.complete(reply);
+    fn front<'b>(&'b self, first: OpRef<'b>) -> Option<OpRef<'b>> {
+        if self.first.is_none() {
+            Some(first)
+        } else {
+            self.pending.front().map(|ticket| ticket.request.as_op())
         }
-        self.queue.finish_group(self.core);
-        self.active = false;
+    }
+
+    // Keep the ticket until the operation has an answer, even during unwind.
+    fn complete(&mut self, outcome: Outcome) {
+        if self.first.is_none() {
+            self.first = Some(outcome);
+        } else {
+            let ticket = self.pending.pop_front().unwrap();
+            self.completed.push((ticket.reply, outcome));
+        }
     }
 }
 
 impl Drop for ApplierGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        for (waiter, reply) in self.completed.drain(..) {
-            waiter.complete(reply);
+        for (waiter, outcome) in self.completed.drain(..) {
+            waiter.complete(Reply::Finished(outcome));
         }
         for ticket in self.pending.drain(..) {
-            ticket
-                .reply
-                .complete(Reply::Done(Err(UpdateError::ApplierPanicked)));
+            ticket.reply.complete(Reply::Finished(Outcome::Done(Err(
+                UpdateError::ApplierPanicked,
+            ))));
         }
         self.queue.finish_group(self.core);
     }
@@ -621,7 +618,7 @@ impl WriteQueue {
         for ticket in waiting {
             ticket
                 .reply
-                .complete(Reply::Done(Err(UpdateError::Stopped)));
+                .complete(Reply::Finished(Outcome::Done(Err(UpdateError::Stopped))));
         }
     }
 
@@ -696,12 +693,9 @@ impl Core {
         let can_group = can_group && _turn.is_none();
         let queue = &self.partition_at(p).write_queue;
         loop {
-            match queue.submit(can_group, &to_owned) {
+            let outcome = match queue.submit(can_group, &to_owned) {
                 Submit::Closed => return Err(UpdateError::Stopped),
-                Submit::Lead => match self.apply_group(p, op, can_group, false) {
-                    Outcome::Done(result) => return result,
-                    Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
-                },
+                Submit::Lead => self.apply_group(p, op, can_group, false),
                 Submit::Wait(waiter) => {
                     #[cfg(test)]
                     {
@@ -711,22 +705,22 @@ impl Core {
                         }
                     }
                     match waiter.wait() {
-                        Reply::Done(result) => return result,
-                        Reply::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
-                        Reply::Lead => match self.apply_group(p, op, can_group, true) {
-                            Outcome::Done(result) => return result,
-                            Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
-                        },
+                        Reply::Finished(outcome) => outcome,
+                        Reply::Lead => self.apply_group(p, op, can_group, true),
                         Reply::Waiting => unreachable!("waiter returned Waiting"),
                     }
                 }
+            };
+            match outcome {
+                Outcome::Done(result) => return result,
+                Outcome::Held { gate } => self.wait_for_ingest_gate_since(gate)?,
             }
         }
     }
 
     /// The one write function for every single-partition write (a single write
     /// is a group of one). Drains up to [`GROUP_MAX_REQUESTS`] /
-    /// [`GROUP_MAX_BYTES`] queued tickets, admits the group once, applies each
+    /// [`GROUP_MAX_BYTES`] queued tickets, admits and applies each
     /// run of fitting live ungated requests in one sequence range, rotates on
     /// misfits, and hands off to the next waiting ticket.
     fn apply_group(
@@ -762,18 +756,14 @@ impl Core {
             queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
         }
 
-        let mut first_outcome = None;
         let mut ceiling = None;
-        while first_outcome.is_none() || !guard.pending.is_empty() {
-            let leader = first_outcome.is_none();
-            let front_op = if leader {
-                first
-            } else {
-                guard.pending.front().unwrap().request.as_op()
-            };
+        while let Some(front_op) = guard.front(first) {
             let needed = front_op.base_charge();
             let has_gates = !part.ingest_gates.is_empty();
-            let followers = guard.pending.iter().skip(usize::from(!leader));
+            let followers = guard
+                .pending
+                .iter()
+                .skip(usize::from(guard.first.is_some()));
             // Admit the run once. A private grant, including the delete
             // reserve, covers only the request that obtained it.
             let combine = self.memory_limit.is_none()
@@ -816,12 +806,7 @@ impl Core {
                 };
             ceiling = None;
             if let Some(outcome) = blocked {
-                if leader {
-                    first_outcome = Some(outcome);
-                } else {
-                    let ticket = guard.pending.pop_front().unwrap();
-                    guard.completed.push((ticket.reply, outcome.into_reply()));
-                }
+                guard.complete(outcome);
                 continue;
             }
 
@@ -871,20 +856,11 @@ impl Core {
                 p,
                 last: None,
             };
-            if first_outcome.is_none() {
-                let end = self.write_preallocated(p, &mut part, first, &mut next_seq);
-                whole.last = Some(end);
-                first_outcome = Some(Outcome::Done(Ok(end)));
-                run_count -= 1;
-            }
             for _ in 0..run_count {
-                // The guard owns the ticket until it has a reply, so that a
-                // panic while writing it still completes it.
-                let op = guard.pending.front().unwrap().request.as_op();
+                let op = guard.front(first).unwrap();
                 let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
                 whole.last = Some(end);
-                let ticket = guard.pending.pop_front().unwrap();
-                guard.completed.push((ticket.reply, Reply::Done(Ok(end))));
+                guard.complete(Outcome::Done(Ok(end)));
             }
             drop(whole);
             let after = self.note_active_charged(&mut part);
@@ -902,8 +878,10 @@ impl Core {
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (group_requests, was_contended);
 
-        guard.finish();
-        first_outcome.expect("applier request always produces an outcome")
+        guard
+            .first
+            .take()
+            .expect("applier request always produces an outcome")
     }
 
     fn write_preallocated(
@@ -1719,7 +1697,10 @@ mod tests {
             for (i, waiter) in waiters.iter().enumerate() {
                 let reply = &waiter.state.lock().unwrap().reply;
                 assert!(
-                    matches!(reply, Reply::Done(Err(UpdateError::ApplierPanicked))),
+                    matches!(
+                        reply,
+                        Reply::Finished(Outcome::Done(Err(UpdateError::ApplierPanicked)))
+                    ),
                     "ticket {i}, at capacity: {at_capacity}"
                 );
             }
