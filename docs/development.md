@@ -20,6 +20,7 @@ The `justfile` is the single list of checks invoked by CI and
 | `just doc` | rustdoc with warnings and `missing_docs` denied |
 | `just examples` | runs every example in `examples/`; each asserts its own output |
 | `just long` | ignored long correctness campaigns on 2 test threads |
+| `just work-counts` | [catalog measurements and planner simulations](#work-counts), one at a time |
 | `just repeat N FILTER... [--load]` | builds library test binary once, repeats matching tests in fresh processes |
 | `just build` | release build of the library |
 | `just package` | `cargo package --locked` + `scripts/release.py check-package` |
@@ -43,6 +44,21 @@ reproducibly, for example:
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
 Large-allocation boundary tests run only in the container via
 `scripts/validate.sh limits`.
+
+### Work counts
+
+Run `scripts/validate.sh exec 900 just work-counts` to print the results of
+these ignored tests. They run on demand, outside the correctness campaigns.
+
+| Test | What to look for |
+| --- | --- |
+| `catalog_work_counts` | Compare lookup and scan work at rest, after a burst and midway through a fold and gather. |
+| `publication_copies_only_paths_at_both_scales` | Check that publishing an edit copies few index pages even in a large catalog. |
+| `job_start_work_counts` | Check merge and gather startup costs, piece sizes and how much input remains pinned. |
+| `fold_start_work_counts` | Check startup work and piece balance for a fold across many files. |
+| `loads_of_all_sizes` | Check planner bounds across load sizes, write patterns and worker counts. |
+| `settings_compared` | Compare simulated compaction work at different stripe limits and wave sizes. |
+| `steady_arrivals_and_frozen_tables` | Inspect folds under steady arrivals and compare limits on frozen tables. |
 
 ## Repeat gate and CI tiers
 

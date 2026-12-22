@@ -37,6 +37,11 @@ examples:
 long:
     cargo test --locked --lib long_ -- --ignored --test-threads=2
 
+# Print catalog work counts and planner simulations, one at a time.
+work-counts:
+    cargo test --locked --lib -- --ignored --nocapture --test-threads=1 \
+        catalog::tests::counts:: catalog::tests::start:: planner::simulation::
+
 # Repeat selected library tests in fresh processes; --load adds CPU ballast.
 repeat +args:
     python3 scripts/repeat.py {{args}}
