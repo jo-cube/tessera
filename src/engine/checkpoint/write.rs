@@ -2,6 +2,9 @@
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
+use crate::block::Record;
+use crate::memtable::{Key, TableView};
+use crate::run::waiting::persist::Object;
 
 /// Places where a test can stop a checkpoint as a crash would: returning at
 /// once, removing nothing.
@@ -167,6 +170,7 @@ fn reclaim(
     let keep_runs: HashSet<_> = manifests()
         .flat_map(|m| &m.runs)
         .map(|r| run_name(r.id))
+        .chain(manifests().flat_map(|m| &m.waiting).map(|w| run_name(w.id)))
         .collect();
     let keep_tables: HashSet<_> = manifests()
         .flat_map(|m| &m.tables)
@@ -241,22 +245,29 @@ fn reclaim(
 
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
+    waiting: std::collections::BTreeMap<u128, Object>,
     active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
-    depth: usize,
-    runs: Vec<(usize, u64, SharedRun)>,
+    runs: catalog::Runs,
+}
+
+/// A table of a checkpoint image and the last sequence number in it.
+struct ImageTable {
+    table: TableView,
+    last: Option<u64>,
 }
 
 /// One unflushed cohort of a checkpoint image: its frozen tables, or
-/// snapshots of the active tables.
+/// views of the active tables.
 struct ImageCohort {
     id: u128,
-    tables: Vec<Arc<crate::memtable::FrozenMemtable>>,
+    tables: Vec<ImageTable>,
 }
 
 struct Image {
+    waves: crate::engine::waves::Checkpoint,
     /// The keyspaces live at the ceiling, by ID.
     keyspaces: Vec<ImageKeyspace>,
     /// The cohorts not yet flushed at the ceiling, oldest first, the active
@@ -270,7 +281,6 @@ struct Image {
 impl Core {
     /// The runs and unflushed tables at one sequence ceiling, taken in one
     /// section that writers, flush publication and ingestion cannot enter.
-    /// Level 0 is left as it is.
     fn checkpoint_image(&self) -> Image {
         let parts = self.write_all_partitions();
         let shared = self.read_shared();
@@ -283,13 +293,21 @@ impl Core {
             .iter()
             .map(|cohort| ImageCohort {
                 id: cohort.id,
-                tables: cohort.tables().cloned().collect(),
+                tables: (cohort.tables())
+                    .map(|table| ImageTable {
+                        table: table.view(),
+                        last: table.last_seq(),
+                    })
+                    .collect(),
             })
             .collect();
         let active: Vec<_> = parts
             .iter()
             .filter(|part| !part.active.is_empty())
-            .map(|part| part.active.snapshot())
+            .map(|part| ImageTable {
+                table: part.active.view(),
+                last: part.active.last_seq(),
+            })
             .collect();
         if !active.is_empty() {
             cohorts.push(ImageCohort {
@@ -298,16 +316,17 @@ impl Core {
             });
         }
         Image {
+            waves: self.waves.checkpoint(),
             keyspaces: shared
                 .keyspaces
                 .iter()
                 .map(|(&id, space)| ImageKeyspace {
+                    waiting: Default::default(),
                     active_dictionary: space.dictionaries.active(),
                     prefix_filter: space.prefix_filter(),
                     id,
                     name: Arc::clone(&space.name),
-                    depth: space.levels.depth(),
-                    runs: space.levels.checkpoint_runs(),
+                    runs: Vec::new(),
                 })
                 .collect(),
             cohorts,
@@ -375,7 +394,7 @@ impl Written {
             last_seq: self.manifest.last_seq,
             records: self.manifest.records
                 + self.manifest.tables.iter().map(|t| t.records).sum::<u64>(),
-            runs: self.manifest.runs.len(),
+            runs: self.manifest.runs.len() + self.manifest.waiting.len(),
             bytes_written: self.bytes,
             bytes_reused: self.bytes_reused,
             runs_written: self.runs_written,
@@ -431,22 +450,27 @@ fn write_tables(
         if cohort
             .tables
             .iter()
-            .all(|table| table.last_seq().is_none_or(|last| last <= from))
+            .all(|table| table.last.is_none_or(|last| last <= from))
         {
             continue;
         }
-        let mut records = cohort
-            .tables
-            .iter()
-            .flat_map(|table| table.iter())
-            .filter(|record| {
-                record.seq > from
-                    && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
-            })
-            .peekable();
-        if records.peek().is_none() {
+        let listed = |record: &Record<'_>| {
+            record.seq > from
+                && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
+        };
+        let start = Key::plain(&[]);
+        if !(cohort.tables.iter()).any(|image| {
+            let found = image.table.find_from(start, |r| listed(&r).then_some(()));
+            found.is_some()
+        }) {
             continue;
         }
+        let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
+            let failed = cohort.tables.iter().find_map(|image| {
+                (image.table).find_from(start, |r| if listed(&r) { write(r).err() } else { None })
+            });
+            failed.map_or(Ok(()), Err)
+        };
         let id = new_run_id();
         let file = tables_dir.join(run_name(id));
         let tmp = tables_dir.join(format!("{}.tmp", run_name(id)));
@@ -464,12 +488,18 @@ fn write_tables(
 }
 
 fn write_runs(
-    image: &Image,
+    image: &mut Image,
     dir: &Path,
     generation: u64,
     previous: Option<&Manifest>,
     metadata: Option<&[u8]>,
 ) -> Result<Written, Failure> {
+    let catalog = image.waves.encode(
+        image
+            .keyspaces
+            .iter_mut()
+            .map(|space| (space.id, &mut space.runs, &mut space.waiting)),
+    );
     let dicts_dir = dir.join(DICTS);
     fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let runs_dir = dir.join(RUNS);
@@ -479,22 +509,24 @@ fn write_runs(
             space
                 .runs
                 .iter()
-                .map(move |(level, flush, run)| (space.id, *level, *flush, run))
+                .map(move |(row, run)| (space.id, *row, run))
         })
     };
     let mut written = Written {
         manifest: Manifest {
+            catalog,
+            waiting: Vec::new(),
             generation,
             last_seq: image.ceiling,
             records: {
                 let mut seen = HashSet::new();
                 image_runs()
-                    .filter(|(_, _, _, r)| seen.insert(r.id))
-                    .map(|(_, _, _, r)| r.run.len() as u64)
+                    .filter(|(_, _, r)| seen.insert(r.checkpoint(new_run_id).0))
+                    .map(|(_, _, r)| r.len() as u64)
                     .sum()
             },
             next_run_id: image_runs()
-                .map(|(_, _, _, run)| (run.id as u64) + 1)
+                .map(|(_, _, run)| (run.checkpoint(new_run_id).0 as u64) + 1)
                 .chain(std::iter::once(
                     RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1,
                 ))
@@ -511,7 +543,6 @@ fn write_runs(
                     dictionaries: Vec::new(),
                     id: space.id,
                     name: space.name.to_string(),
-                    depth: space.depth,
                 })
                 .collect(),
             metadata: metadata.map(<[u8]>::to_vec),
@@ -529,7 +560,17 @@ fn write_runs(
         let dictionaries: std::collections::BTreeMap<_, _> = space
             .active_dictionary
             .iter()
-            .chain(space.runs.iter().filter_map(|(_, _, r)| r.run.dictionary()))
+            .chain(space.runs.iter().filter_map(|(_, r)| r.dictionary()))
+            .chain(
+                space
+                    .waiting
+                    .values()
+                    .filter_map(|obj| match obj {
+                        Object::Keys(k) => Some(k),
+                        _ => None,
+                    })
+                    .flat_map(|k| k.dictionaries()),
+            )
             .map(|d| (d.id, d))
             .collect();
         for dictionary in dictionaries.values() {
@@ -562,92 +603,90 @@ fn write_runs(
     }
     sync_dir(&dicts_dir).map_err(io_error(&dicts_dir))?;
     let mut physical_sums = HashMap::new();
-    for (keyspace, level, flush, published) in image_runs() {
-        let run = &published.run;
+    for (keyspace, row, run) in image_runs() {
+        let (id, checksum) = run.checkpoint(new_run_id);
         let len = run_file_len(run);
-        if let Some(&sum) = physical_sums.get(&published.id) {
-            written.manifest.runs.push(RunEntry {
-                dictionary: run.dictionary().map_or(0, |d| d.id),
-                id: published.id,
-                keyspace,
-                level,
-                flush,
-                seq_override: run.seq_override(),
-                len,
-                run_len: run.stored_len() as u64,
-                sum,
-                bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
-            });
-            continue;
-        }
-        let file = runs_dir.join(run_name(published.id));
-        let exists = match fs::metadata(&file) {
-            Ok(found) if found.len() == len => true,
-            // Memory holds the exact bytes, so a damaged file is replaced
-            // through a temporary file and a rename, like a missing one.
-            Ok(_) => false,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io_error(&file)(e).into()),
-        };
-        let sum = if exists {
-            written.bytes_reused += len;
-            written.runs_reused += 1;
-            *published.checkpoint_crc.get_or_init(|| {
+        let sum = if let Some(&sum) = physical_sums.get(id) {
+            sum
+        } else {
+            let file = runs_dir.join(run_name(*id));
+            let exists = match fs::metadata(&file) {
+                Ok(found) if found.len() == len => true,
+                // Memory holds the exact bytes, so a damaged file is replaced
+                // through a temporary file and a rename, like a missing one.
+                Ok(_) => false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io_error(&file)(e).into()),
+            };
+            let sum = if exists {
+                written.bytes_reused += len;
+                written.runs_reused += 1;
+                *checksum.get_or_init(|| {
+                    let mut sum = Hasher::new();
+                    run_parts(run, |bytes| {
+                        sum.update(bytes);
+                        Ok(())
+                    })
+                    .expect("hashing cannot fail");
+                    sum.finalize()
+                })
+            } else {
+                let tmp = runs_dir.join(format!("{}.tmp", run_name(*id)));
+                // An interrupted temporary file is never a reusable final file.
+                match fs::remove_file(&tmp) {
+                    Ok(()) => written.files_deleted += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&tmp)(e).into()),
+                }
+                let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
+                #[cfg(test)]
+                if crash(Crash::PartialRun) {
+                    output
+                        .write_all(&run.chunks().next().unwrap()[..1])
+                        .map_err(io_error(&tmp))?;
+                    return Err(Failure::Crashed(crashed(&tmp, None)));
+                }
                 let mut sum = Hasher::new();
                 run_parts(run, |bytes| {
+                    output.write_all(bytes)?;
                     sum.update(bytes);
                     Ok(())
                 })
-                .expect("hashing cannot fail");
+                .map_err(io_error(&tmp))?;
+                output.flush().map_err(io_error(&tmp))?;
+                output.get_ref().sync_all().map_err(io_error(&tmp))?;
+                fs::rename(&tmp, &file).map_err(io_error(&file))?;
+                written.bytes += len;
+                written.runs_written += 1;
+                crash_point!(Crash::AfterFirstRun, &file);
                 sum.finalize()
-            })
-        } else {
-            let tmp = runs_dir.join(format!("{}.tmp", run_name(published.id)));
-            // An interrupted temporary file is never a reusable final file.
-            match fs::remove_file(&tmp) {
-                Ok(()) => written.files_deleted += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(&tmp)(e).into()),
-            }
-            let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
-            #[cfg(test)]
-            if crash(Crash::PartialRun) {
-                output
-                    .write_all(&run.chunks().next().unwrap()[..1])
-                    .map_err(io_error(&tmp))?;
-                return Err(Failure::Crashed(crashed(&tmp, None)));
-            }
-            let mut sum = Hasher::new();
-            run_parts(run, |bytes| {
-                output.write_all(bytes)?;
-                sum.update(bytes);
-                Ok(())
-            })
-            .map_err(io_error(&tmp))?;
-            output.flush().map_err(io_error(&tmp))?;
-            output.get_ref().sync_all().map_err(io_error(&tmp))?;
-            fs::rename(&tmp, &file).map_err(io_error(&file))?;
-            written.bytes += len;
-            written.runs_written += 1;
-            let sum = sum.finalize();
-            let _ = published.checkpoint_crc.set(sum);
-            crash_point!(Crash::AfterFirstRun, &file);
+            };
+            let _ = checksum.set(sum);
+            physical_sums.insert(*id, sum);
+            written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
             sum
         };
-        physical_sums.insert(published.id, sum);
-        written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
         written.manifest.runs.push(RunEntry {
             dictionary: run.dictionary().map_or(0, |d| d.id),
-            id: published.id,
+            id: *id,
             keyspace,
-            level,
-            flush,
-            seq_override: run.seq_override(),
+            row,
             len,
             run_len: run.stored_len() as u64,
             sum,
             bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
         });
+    }
+    // Value backings precede every stream referring to them.
+    for values in [true, false] {
+        for object in image
+            .keyspaces
+            .iter()
+            .flat_map(|s| s.waiting.values())
+            .filter(|o| (o.records() == 0) == values)
+        {
+            write_waiting(&runs_dir, object, &mut written)?;
+        }
     }
     sync_dir(&runs_dir).map_err(io_error(&runs_dir))?;
     write_tables(image, dir, previous, &mut written)?;
@@ -656,6 +695,7 @@ fn write_runs(
     let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
     written.manifest.next_run_id = (written.manifest.tables.iter())
         .map(|table| table.id as u64 + 1)
+        .chain(written.manifest.waiting.iter().map(|w| w.id as u64 + 1))
         .chain([written.manifest.next_run_id, counter])
         .max()
         .unwrap();
@@ -675,6 +715,53 @@ fn write_runs(
     sync_dir(&path).map_err(io_error(&path))?;
     sync_dir(dir).map_err(io_error(dir))?;
     Ok(written)
+}
+
+fn write_waiting(dir: &Path, object: &Object, written: &mut Written) -> Result<(), Failure> {
+    let disk = object.disk();
+    let id = disk.id();
+    let path = dir.join(run_name(id));
+    let stamp = disk.stamp.get().copied();
+    let reuse = match fs::metadata(&path) {
+        Ok(meta) => stamp.filter(|(len, _)| meta.len() == *len),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(&path)(e).into()),
+    };
+    let (len, sum) = if let Some((len, sum)) = reuse {
+        written.runs_reused += 1;
+        written.bytes_reused += len;
+        (len, sum)
+    } else {
+        let (header, data) = object.parts();
+        let tmp = path.with_extension("tmp");
+        match fs::remove_file(&tmp) {
+            Ok(()) => written.files_deleted += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(io_error(&tmp)(e).into()),
+        }
+        let mut file = File::create_new(&tmp).map_err(io_error(&tmp))?;
+        file.write_all(&header).map_err(io_error(&tmp))?;
+        crash_point!(Crash::PartialRun, &tmp);
+        file.write_all(data).map_err(io_error(&tmp))?;
+        file.sync_all().map_err(io_error(&tmp))?;
+        fs::rename(&tmp, &path).map_err(io_error(&path))?;
+        let stamp = ((header.len() + data.len()) as u64, crc(&[&header, data]));
+        let _ = disk.stamp.set(stamp);
+        written.runs_written += 1;
+        written.bytes += stamp.0;
+        crash_point!(Crash::AfterFirstRun, &path);
+        stamp
+    };
+    written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
+    let records = object.records() as u64;
+    written.manifest.records += records;
+    written.manifest.waiting.push(WaitingEntry {
+        id,
+        len,
+        records,
+        sum,
+    });
+    Ok(())
 }
 
 /// The application metadata a checkpoint commits.
@@ -727,14 +814,14 @@ impl Core {
         let _ = fs::remove_file(dir.join(CURRENT_TMP));
         let path = checkpoint_dir(dir, generation);
         fs::create_dir(&path).map_err(io_error(&path))?;
-        let image = self.checkpoint_image();
+        let mut image = self.checkpoint_image();
         #[cfg(test)]
         AFTER_IMAGE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
                 hook();
             }
         });
-        let built = write_runs(&image, dir, generation, previous.as_ref(), metadata);
+        let built = write_runs(&mut image, dir, generation, previous.as_ref(), metadata);
         let written = match built {
             Ok(written) => written,
             Err(Failure::Error(error)) => {

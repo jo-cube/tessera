@@ -5,15 +5,11 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Condvar;
 use std::sync::atomic::AtomicU8;
-use std::time::{Duration, Instant};
 
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
 pub(in crate::engine) const PARALLEL_OPS: usize = 32;
-// Spin briefly while waiting off-lock for a short group to finish, then park.
-const SPIN_BUDGET: Duration = Duration::from_micros(20);
-const SPIN_POLLS: usize = 32;
 
 const OUTCOME_PENDING: u8 = 0;
 const OUTCOME_COMMITTED: u8 = 1;
@@ -128,12 +124,29 @@ fn recycle_slot(slot: Arc<WaitSlot>) {
     });
 }
 
-fn copy_batch_for_queue(src: &WriteBatch) -> WriteBatch {
-    let mut dst = LOCAL_CACHE
-        .with(|cache| cache.borrow_mut().batch.take())
+/// Largest pooled queue batch retained between wide groups.
+const MAX_SPARE_BYTES: usize = 2 << 20;
+const MAX_SPARE_BATCHES: usize = 4;
+
+fn copy_batch_for_queue(spares: &Mutex<Vec<WriteBatch>>, src: &WriteBatch) -> WriteBatch {
+    let mut dst = spares
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .or_else(|| LOCAL_CACHE.with(|cache| cache.borrow_mut().batch.take()))
         .unwrap_or_default();
     src.copy_for_queue(&mut dst);
     dst
+}
+
+fn recycle_spare(spares: &Mutex<Vec<WriteBatch>>, mut batch: WriteBatch) {
+    if batch.bytes.capacity() <= MAX_SPARE_BYTES && batch.operations.capacity() <= MAX_OPS {
+        batch.clear();
+        let mut pool = spares.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_SPARE_BATCHES {
+            pool.push(batch);
+        }
+    }
 }
 
 fn recycle_batch(batch: WriteBatch) {
@@ -144,29 +157,8 @@ fn recycle_batch(batch: WriteBatch) {
     }
 }
 
-fn spin_until(ready: impl Fn() -> bool) {
-    if ready() {
-        return;
-    }
-    let start = Instant::now();
-    loop {
-        for _ in 0..SPIN_POLLS {
-            if ready() {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        if start.elapsed() >= SPIN_BUDGET {
-            return;
-        }
-    }
-}
-
 impl WaitSlot {
-    fn recv(&self, queue: &Queue) -> Result<Reply, ()> {
-        if !queue.skip_poll() {
-            spin_until(|| self.ready.load(Ordering::Acquire));
-        }
+    fn recv(&self) -> Result<Reply, ()> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(reply) = s.reply.take() {
@@ -180,6 +172,15 @@ impl WaitSlot {
 }
 
 impl ReplySender {
+    // Only a split group may retry. An admission error belongs to every
+    // writer still waiting for this group to apply.
+    fn unapplied(&self, error: Option<&UpdateError>, batch: Option<WriteBatch>) {
+        self.send(match error {
+            Some(error) => Reply::Done(Err(error.clone()), batch),
+            None => Reply::Retry(batch),
+        });
+    }
+
     fn send(&self, reply: Reply) -> bool {
         if Arc::strong_count(&self.slot) == 1 {
             return false;
@@ -241,71 +242,16 @@ struct State {
     current: Option<(Weak<Group>, u64)>,
 }
 
-// A scheduling hint only. Any contended reader making progress clears it,
-// even if other readers are still waiting. No lock or reply depends on it.
-const NO_READER: u8 = 0;
-const READER_WAITING: u8 = 1;
-const BACK_OFF: u8 = 2;
-
 #[repr(align(128))]
 #[derive(Default)]
 pub(in crate::engine) struct Queue {
-    reader: AtomicU8,
     state: Mutex<State>,
+    spares: Arc<Mutex<Vec<WriteBatch>>>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
 }
 
 impl Queue {
-    // A lent partition stays exclusively locked until the leader empties
-    // its job slot. Under that slot's mutex an older record is still the
-    // pre-group value, even if a later job will overwrite it. Never return
-    // a group record (including a delete) or wait here for a busy job.
-    pub(in crate::engine) fn try_get(
-        &self,
-        partition: usize,
-        live: &AtomicBool,
-        key: Key<'_>,
-        copy: &mut impl FnMut(Version<'_>) -> bool,
-    ) -> Option<bool> {
-        let (group, start) = {
-            shared_writes::note(Scope::Global, 1);
-            let state = self.state.try_lock().ok()?;
-            let (group, start) = state.current.as_ref()?;
-            (group.upgrade()?, *start)
-        };
-        let i = group.order.parts.binary_search(&partition).ok()?;
-        let slot = group.jobs[i].try_lock().ok()?;
-        if !live.load(Ordering::Acquire) {
-            return None;
-        }
-        let version = slot.as_ref()?.active.get_in(key)?;
-        (version.seq < start).then(|| copy(version))
-    }
-
-    pub(in crate::engine) fn with_waiting_reader<T>(&self, acquire: impl FnOnce() -> T) -> T {
-        self.reader.store(READER_WAITING, Ordering::Relaxed);
-        let result = acquire();
-        self.reader.store(NO_READER, Ordering::Relaxed);
-        result
-    }
-
-    // Only back off if another wide write starts while a reader is blocked.
-    fn before_group(&self) {
-        if self.reader.load(Ordering::Relaxed) == READER_WAITING {
-            let _ = self.reader.compare_exchange(
-                READER_WAITING,
-                BACK_OFF,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    fn skip_poll(&self) -> bool {
-        self.reader.load(Ordering::Relaxed) == BACK_OFF
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         shared_writes::note(Scope::Global, 1);
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -318,6 +264,10 @@ impl Queue {
                 .reply
                 .send(Reply::Done(Err(UpdateError::Stopped), None));
         }
+        self.spares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     #[cfg(test)]
@@ -357,7 +307,13 @@ impl Drop for Leader<'_> {
 }
 
 impl Leader<'_> {
-    fn drain(&self, max_batches: usize, mut ops: usize, mut bytes: usize) -> Vec<Ticket> {
+    fn drain(
+        &self,
+        max_batches: usize,
+        mut ops: usize,
+        mut bytes: usize,
+        max_bytes: usize,
+    ) -> Vec<Ticket> {
         let mut state = self.0.lock();
         let count = state
             .waiting
@@ -366,7 +322,7 @@ impl Leader<'_> {
             .take_while(|t| {
                 ops += t.batch.len();
                 bytes += t.batch.payload_bytes();
-                ops <= MAX_OPS && bytes <= write_queue::GROUP_MAX_BYTES
+                ops <= MAX_OPS && bytes <= max_bytes
             })
             .count();
         state.waiting.drain(..count).collect()
@@ -374,9 +330,15 @@ impl Leader<'_> {
 }
 
 impl Core {
+    fn wide_group_max_bytes(&self) -> usize {
+        (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
+    }
+
     pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         self.check_writing()?;
-        if batch.len() > MAX_OPS || batch.payload_bytes() > write_queue::GROUP_MAX_BYTES {
+        let max_bytes = self.wide_group_max_bytes();
+        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes || self.memory_limit.is_some()
+        {
             return self.wide_alone(batch);
         }
         let mut state = self.wide.lock();
@@ -384,7 +346,7 @@ impl Core {
             drop(state);
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
-                batch: copy_batch_for_queue(batch),
+                batch: copy_batch_for_queue(&self.wide.spares, batch),
                 reply,
             };
             state = self.wide.lock();
@@ -402,7 +364,7 @@ impl Core {
                         self,
                     );
                 }
-                let received = slot.recv(&self.wide);
+                let received = slot.recv();
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
                     Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
@@ -447,7 +409,13 @@ impl Core {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.wide.notify(Event::Leading);
-        let tickets = leader.drain(MAX_BATCHES - 1, batch.len(), batch.payload_bytes());
+        let max_bytes = self.wide_group_max_bytes();
+        let tickets = leader.drain(
+            MAX_BATCHES - 1,
+            batch.len(),
+            batch.payload_bytes(),
+            max_bytes,
+        );
         if tickets.is_empty() && batch.len() < PARALLEL_OPS {
             if let Some(owned) = owned {
                 recycle_batch(owned);
@@ -459,20 +427,18 @@ impl Core {
             };
             // After a small singleton batch, drain one warm follow-up group
             // before handing off so two-writer small batches reuse hot trees.
-            let follow = leader.drain(MAX_BATCHES, 0, 0);
+            let follow = leader.drain(MAX_BATCHES, 0, 0, max_bytes);
             if !follow.is_empty() {
                 let total_ops: usize = follow.iter().map(|t| t.batch.len()).sum();
                 if total_ops >= PARALLEL_OPS {
-                    let group = Group::new(None, follow, self.partitions.len());
-                    let batches = group.batches();
-                    if !matches!(
-                        self.apply_wide(&batches, &group.order, Some(&group), false),
-                        Ok(Some(_))
-                    ) {
-                        for ticket in &group.tickets {
-                            ticket.reply.send(Reply::Retry(None));
-                        }
-                    }
+                    let group = Group::new(
+                        None,
+                        follow,
+                        self.partitions.len(),
+                        Arc::clone(&self.wide.spares),
+                    );
+                    // The leader's own batch already committed.
+                    let _ = self.apply_grouped(&group);
                 } else {
                     let batches: Vec<_> = follow.iter().map(|t| &t.batch).collect();
                     let order = Order::new(&batches, self.partitions.len());
@@ -484,9 +450,10 @@ impl Core {
                                 ticket.reply.send(Reply::Done(Ok(last), Some(ticket.batch)));
                             }
                         }
-                        Ok(None) | Err(_) => {
+                        unapplied => {
+                            let error = unapplied.err();
                             for ticket in follow {
-                                ticket.reply.send(Reply::Retry(Some(ticket.batch)));
+                                ticket.reply.unapplied(error.as_ref(), Some(ticket.batch));
                             }
                         }
                     }
@@ -494,21 +461,30 @@ impl Core {
             }
             return Ok(start + (batch.len() - 1) as u64);
         }
-        let own = owned.unwrap_or_else(|| copy_batch_for_queue(batch));
-        let group = Group::new(Some(own), tickets, self.partitions.len());
+        let own = owned.unwrap_or_else(|| copy_batch_for_queue(&self.wide.spares, batch));
+        let group = Group::new(
+            Some(own),
+            tickets,
+            self.partitions.len(),
+            Arc::clone(&self.wide.spares),
+        );
         #[cfg(test)]
         self.wide.notify(Event::Grouped);
-        let batches = group.batches();
-        match self.apply_wide(&batches, &group.order, Some(&group), false) {
-            Ok(Some(start)) => Ok(start + (batch.len() - 1) as u64),
-            Ok(None) | Err(_) => {
-                for ticket in &group.tickets {
-                    ticket.reply.send(Reply::Retry(None));
-                }
-                drop(leader);
-                self.wide_alone(batch)
+        if let Some(start) = self.apply_grouped(&group)? {
+            return Ok(start + (batch.len() - 1) as u64);
+        }
+        drop(leader);
+        self.wide_alone(batch)
+    }
+
+    fn apply_grouped(&self, group: &Arc<Group>) -> Result<Option<u64>, UpdateError> {
+        let result = self.apply_wide(&group.batches(), &group.order, Some(group), false);
+        if !matches!(result, Ok(Some(_))) {
+            for ticket in &group.tickets {
+                ticket.reply.unapplied(result.as_ref().err(), None);
             }
         }
+        result
     }
 
     fn wide_alone(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
@@ -589,62 +565,27 @@ impl Order {
         &self.rows[self.buckets[p].range.clone()]
     }
 
-    // Try bounds first. Revisit shared trees only when their combined
-    // bound exceeds the remaining budget.
+    // The charges are upper bounds, so a batch they admit fits.
     fn check_room(
         &self,
         batches: &[&WriteBatch],
-        guards: &mut [PartWriteGuard<'_>],
+        guards: &[PartWriteGuard<'_>],
         est: usize,
         budget: usize,
     ) -> Result<(), (usize, bool)> {
-        for exact in [false, true] {
-            let mut local_full = false;
-            let mut total = 0usize;
-            for (&p, part) in self.parts.iter().zip(&mut *guards) {
-                let mem = part.active.memory();
-                let room = mem.budget.saturating_sub(mem.charged);
-                let needed = self.needed(p, part, batches, if exact { 0 } else { room });
-                local_full |= needed > room;
-                total = total.saturating_add(needed);
-            }
-            if (est.saturating_add(total) <= budget || est == 0 && batches.len() == 1)
-                && !local_full
-            {
-                return Ok(());
-            }
-            if exact || local_full {
-                return Err((total, local_full));
-            }
+        let (mut local_full, mut total) = (false, 0usize);
+        for (&p, part) in self.parts.iter().zip(guards) {
+            let mem = part.active.memory();
+            let needed = self.buckets[p].charge;
+            local_full |= needed > mem.budget.saturating_sub(mem.charged);
+            total = total.saturating_add(needed);
         }
-        unreachable!()
-    }
-
-    fn needed(
-        &self,
-        p: usize,
-        part: &mut PartState,
-        batches: &[&WriteBatch],
-        room: usize,
-    ) -> usize {
-        let base = self.buckets[p].charge;
-        if !part.active.has_shared_storage() {
-            return base;
+        let fits = est.saturating_add(total) <= budget || est == 0 && batches.len() == 1;
+        if fits && !local_full {
+            Ok(())
+        } else {
+            Err((total, local_full))
         }
-        let rows = self.rows(p);
-        let bound = base.saturating_add(part.active.shared_write_bound(rows.len()));
-        if bound <= room {
-            return bound;
-        }
-        let mut cost = 0usize;
-        let mut copy = 0;
-        for row in rows {
-            let (ks, key, val) = batches[usize::from(row.batch)].record(row.op);
-            let (bytes, chunk) = part.active.write_charge(KeyPrefix::new(ks).key(key), val);
-            cost = cost.saturating_add(bytes);
-            copy = copy.max(chunk);
-        }
-        cost.saturating_add(copy)
     }
 
     fn insert<'a>(
@@ -687,37 +628,38 @@ impl Core {
     ) -> Result<Option<u64>, UpdateError> {
         let mut ceiling = None;
         let parts = &order.parts;
+        let need = if self.memory_limit.is_some() {
+            parts.iter().map(|&p| order.buckets[p].charge).sum()
+        } else {
+            0
+        };
+        let _turn = self.large_write(need);
         loop {
             self.check_writing()?;
-            self.wide.before_group();
             let mut guards = self.write_partitions(parts);
             self.check_writing()?;
-            let hold = if self.level0_full() {
-                Some(Hold::Stop)
-            } else {
-                guards
-                    .iter_mut()
-                    .find_map(|part| self.pacing_due(part))
-                    .map(Hold::Credit)
-            };
-            if let Some(hold) = hold {
+            if batches.iter().any(|batch| batch.check_live().is_err()) {
                 if !wait {
                     return Ok(None);
                 }
-                drop(guards);
-                self.wait_for_progress(hold)?;
-                continue;
+                return Err(UpdateError::KeyspaceDropped);
             }
             if self.memory_limit.is_some()
                 && batches.iter().any(|batch| {
-                    !self.memory_admits(&guards, resources::WriteKind::for_batch(batch), ceiling)
+                    !self.memory_admits(
+                        &guards,
+                        resources::WriteKind::for_batch(batch),
+                        ceiling,
+                        need,
+                    )
                 })
             {
                 if !wait {
                     return Ok(None);
                 }
                 drop(guards);
-                ceiling = Some(self.admit_unlocked(resources::WriteKind::for_batch(batches[0]))?);
+                ceiling =
+                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
                 continue;
             }
             if parts.iter().zip(&guards).any(|(&p, part)| {
@@ -733,23 +675,16 @@ impl Core {
                 self.wait_for_ingest_gate(guards)?;
                 continue;
             }
-            if batches.iter().any(|batch| batch.check_live().is_err()) {
-                if !wait {
-                    return Ok(None);
-                }
-                return Err(UpdateError::KeyspaceDropped);
-            }
             let est = self.est_active_charged_multi(&guards);
             if let Err((total, local_full)) =
-                order.check_room(batches, &mut guards, est, self.memtable_budget)
+                order.check_room(batches, &guards, est, self.rotation_budget())
             {
                 if !wait {
                     return Ok(None);
                 }
                 let seen = self.cohorts.current_epoch();
-                let timing = guards.iter_mut().any(|p| p.active.has_shared_storage());
                 drop(guards);
-                self.rotate_all(Some(seen), total, local_full, timing);
+                self.rotate_all(Some(seen), total, local_full);
                 continue;
             }
             self.check_writing()?;
@@ -773,6 +708,7 @@ impl Core {
             let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
                 let guard = CommitGuard(group);
                 outcome = group.run(self, &mut guards, start);
+                self.commit_parts(parts, &guards);
                 // `run` returns only after every job is applied, so a later
                 // unwind cannot fail helpers whose writes are in place.
                 guard.commit();
@@ -788,6 +724,7 @@ impl Core {
                         }
                     }
                 }
+                self.commit_parts(parts, &guards);
                 false
             };
             for (&p, guard) in parts.iter().zip(&mut guards) {
@@ -834,6 +771,7 @@ impl Drop for CommitGuard<'_> {
 struct Group {
     own: Option<WriteBatch>,
     tickets: Vec<Ticket>,
+    spares: Arc<Mutex<Vec<WriteBatch>>>,
     order: Order,
     next: AtomicUsize,
     jobs: Vec<Mutex<Option<PartState>>>,
@@ -842,8 +780,24 @@ struct Group {
     commit_cv: Condvar,
 }
 
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(own) = self.own.take() {
+            recycle_spare(&self.spares, own);
+        }
+        for ticket in self.tickets.drain(..) {
+            recycle_spare(&self.spares, ticket.batch);
+        }
+    }
+}
+
 impl Group {
-    fn new(own: Option<WriteBatch>, tickets: Vec<Ticket>, partitions: usize) -> Arc<Self> {
+    fn new(
+        own: Option<WriteBatch>,
+        tickets: Vec<Ticket>,
+        partitions: usize,
+        spares: Arc<Mutex<Vec<WriteBatch>>>,
+    ) -> Arc<Self> {
         let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
@@ -854,6 +808,7 @@ impl Group {
         Arc::new(Self {
             own,
             tickets,
+            spares,
             order,
             jobs,
             next: AtomicUsize::new(0),
@@ -886,7 +841,6 @@ impl Group {
     }
 
     fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
-        spin_until(|| self.outcome.load(Ordering::Acquire) != OUTCOME_PENDING);
         let mut outcome = self.outcome.load(Ordering::Acquire);
         if outcome == OUTCOME_PENDING {
             let mut g = self
@@ -1004,7 +958,6 @@ impl Group {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::engine) enum Event {
-    ReadBlocked,
     Between,
     Leading,
     Queued,

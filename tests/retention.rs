@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-use tessera::diagnostics::{self, EngineDiagnostics, MergeWorkspace};
+use tessera::diagnostics::{self, EngineDiagnostics};
 use tessera::{Engine, Keyspace, Options, Snapshot};
 
 fn options() -> Options {
@@ -94,8 +94,7 @@ const OWN: usize = 1 << 10;
 /// backing structure, so each is allowed this many bytes.
 const HANDLE: usize = 512;
 
-/// An engine whose memtable never fills in these tests, so that only the
-/// history its snapshots pin is retained.
+/// An engine whose memtable never fills in these tests.
 fn memtable_only() -> (Engine, Keyspace) {
     let mut options = options();
     options.memtable_size = 64 << 20;
@@ -106,7 +105,7 @@ fn memtable_only() -> (Engine, Keyspace) {
     (engine, ks)
 }
 
-/// The active table's pinned bytes cover what only its snapshots hold.
+/// Snapshots of an active table keep nothing that the table does not.
 fn memtable_checkpoints(seed: u64) -> usize {
     let mut rng = Rng(seed);
     let (engine, ks) = memtable_only();
@@ -127,55 +126,17 @@ fn memtable_checkpoints(seed: u64) -> usize {
         }
         if step % 1_500 == 1_499 {
             let stats = engine.engine_stats();
-            assert_eq!(stats.runs, 0);
-            let (pinned, count) = (stats.active.pinned, held.len());
-            assert_eq!(stats.retained_bytes, pinned);
+            assert_eq!((stats.runs, stats.retained_bytes), (0, 0));
+            let count = held.len();
             let freed = freed_by(|| held.clear());
             assert!(
-                freed <= pinned + count * (OWN + 8),
-                "seed {seed} step {step}: dropping {count} snapshots freed {freed} bytes, \
-                 {pinned} were pinned"
+                freed <= count * OWN,
+                "seed {seed} step {step}: dropping {count} snapshots freed {freed} bytes"
             );
-            assert_eq!(engine.engine_stats().active.pinned, 0);
             checked += 1;
         }
     }
     checked
-}
-
-/// The tight case: one snapshot of a whole table, then every entry replaced
-/// once. Dropping it frees the detached nodes and returns the copied partial
-/// chunk to the pool. Used arena bytes and chunk capacity are accounted separately.
-fn whole_table_replaced() {
-    let (engine, ks) = memtable_only();
-    let keys: Vec<Vec<u8>> = (0..20_000u32)
-        .map(|i| format!("key{i:06}").into_bytes())
-        .collect();
-    for key in &keys {
-        ks.put(key, b"12345678").unwrap();
-    }
-    let arena_used = engine.engine_stats().active.arena_bytes;
-    let snapshot = engine.snapshot();
-    for key in &keys {
-        ks.put(key, b"abcdefgh").unwrap();
-    }
-    let before = engine.engine_stats();
-    let pinned = before.active.pinned;
-    let freed = freed_by(|| drop(snapshot));
-    let after = engine.engine_stats();
-    assert_eq!(before.pool_in_use_bytes - after.pool_in_use_bytes, 1 << 20);
-    assert_eq!(
-        after.pool_reserve_bytes - before.pool_reserve_bytes,
-        1 << 20
-    );
-    assert!(
-        freed <= pinned + OWN + 8,
-        "freed {freed} bytes, {pinned} were pinned"
-    );
-    assert!(
-        freed * 100 >= (pinned - arena_used) * 95,
-        "freed {freed} bytes, {pinned} were pinned"
-    );
 }
 
 /// A view surviving overwrites and publication is charged close to its used
@@ -185,14 +146,13 @@ fn a_snapshot_outlives_its_flushed_table() {
     for key in 0..512u128 {
         ks.put(&key.to_be_bytes(), &[1; 1007]).unwrap();
     }
-    let arena = engine.engine_stats().active.arena_bytes;
     let snapshot = engine.snapshot();
     for key in 0..512u128 {
         ks.put(&key.to_be_bytes(), &[2; 1007]).unwrap();
     }
+    let arena = engine.engine_stats().active.arena_bytes;
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
-    let hold = diagnostics::hold_compaction(&engine);
     let before = engine.engine_stats();
     let freed = freed_by(|| drop(snapshot));
     let after = engine.engine_stats();
@@ -206,7 +166,6 @@ fn a_snapshot_outlives_its_flushed_table() {
         "charged {charged}, held {held}"
     );
     assert_eq!(after.snapshot_bytes, 0);
-    drop(hold);
 }
 
 fn engine_options() -> Options {
@@ -215,22 +174,21 @@ fn engine_options() -> Options {
     options
 }
 
-fn compact_some(engine: &Engine, rng: &mut Rng, workspace: &mut MergeWorkspace) {
+fn advance_some_folds(engine: &Engine, rng: &mut Rng) {
     for _ in 0..rng.below(4) {
-        if !diagnostics::compact_step(engine, workspace).unwrap() {
+        if !diagnostics::advance_folds(engine).unwrap() {
             break;
         }
     }
 }
 
-/// The engine's retained bytes cover what only its snapshots hold: pinned
-/// memtable history and released tables and runs.
+/// The engine's retained bytes cover what only its snapshots hold: released
+/// tables and runs.
 fn engine_checkpoints(seed: u64) -> usize {
     let mut rng = Rng(seed);
     let engine = Engine::in_memory(engine_options()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     let mut held: Vec<Snapshot> = Vec::with_capacity(64);
-    let mut merge = MergeWorkspace::new();
     let mut checked = 0;
     for step in 0..8_000 {
         let key = key(&mut rng, 2_000);
@@ -242,7 +200,7 @@ fn engine_checkpoints(seed: u64) -> usize {
         }
         // The write flushed a full table.
         if engine.engine_stats().flushes != flushes {
-            compact_some(&engine, &mut rng, &mut merge);
+            advance_some_folds(&engine, &mut rng);
         }
         if rng.chance(3) && held.len() < 48 {
             held.push(engine.snapshot());
@@ -254,13 +212,12 @@ fn engine_checkpoints(seed: u64) -> usize {
             engine.flush().unwrap();
         }
         if rng.chance(1) {
-            compact_some(&engine, &mut rng, &mut merge);
+            advance_some_folds(&engine, &mut rng);
         }
         if step % 1_000 == 999 {
             // The allocator counts every thread: settle background
             // compaction and hold it off, so the drop alone is measured.
             engine.wait_for_compaction().unwrap();
-            let hold = diagnostics::hold_compaction(&engine);
             // Fill the pooled reader buffers now, so that the check frees
             // none of them.
             for snapshot in &held {
@@ -271,7 +228,6 @@ fn engine_checkpoints(seed: u64) -> usize {
             let allowance = held.len() * (OWN + 8 * sources) + stats.retained_sources * HANDLE;
             let freed = freed_by(|| held.clear());
             let dropped = engine.engine_stats();
-            drop(hold);
             // Retained tables return their whole chunks to the pool, which
             // frees those its full reserve cannot keep. Retained bytes count
             // what a chunk holds, not its capacity, so the chunks the pool
@@ -304,7 +260,6 @@ fn engine_checkpoints(seed: u64) -> usize {
 #[test]
 fn dropping_snapshots_frees_no_more_than_was_reported_retained() {
     a_snapshot_outlives_its_flushed_table();
-    whole_table_replaced();
     let mut checked = 0;
     for seed in 1..=6 {
         checked += memtable_checkpoints(seed * 0x9e37_79b9);

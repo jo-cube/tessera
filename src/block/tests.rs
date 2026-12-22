@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::block::{
     Block, BlockBuilder, BlockPosition, BlockView, BuildError, CorruptBlock, Corruption,
-    MAX_KEY_LEN, MAX_VALUE_LEN, PlaneBuffer, RESTART_INTERVAL, Record, Value, Version,
+    MAX_KEY_LEN, MAX_VALUE_LEN, RESTART_INTERVAL, Record, Value, ValueBuffer, Version,
 };
 
 type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
@@ -68,7 +68,7 @@ fn empty_block_is_valid_and_has_no_records() {
     let block = Block::new(bytes).unwrap();
     assert!(block.is_empty());
     assert_eq!(block.len(), 0);
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     assert_eq!(block.get(b"", &mut scratch), None);
     assert_eq!(block.get(b"anything", &mut scratch), None);
     assert_eq!(block.cursor().next_record(), None);
@@ -146,7 +146,7 @@ fn block_works_over_any_byte_storage() {
         value: Value::Bytes(b"v"),
     });
 
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     assert_eq!(
         Block::new(&bytes[..]).unwrap().get(b"k", &mut scratch),
         expected
@@ -181,7 +181,7 @@ fn walk(view: BlockView<'_>) -> Result<Vec<Owned>, CorruptBlock> {
 /// Any bytes `Block::new` accepts must then be fully readable, and a view must
 /// be panic free and terminate whether or not the bytes are valid.
 fn assert_reads_are_safe(bytes: &[u8], probes: &[&[u8]]) {
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     if let Ok(block) = Block::new(bytes) {
         assert_eq!(collect(&block).len(), block.len());
         for probe in probes {
@@ -399,7 +399,7 @@ fn assert_reads_like(bytes: &[u8], records: &[Owned], position: &mut BlockPositi
     let mut probes: Vec<Vec<u8>> = newest.keys().cloned().collect();
     let keys = probes.clone();
     probes.extend((0..100).map(|_| crate::test_support::near(rng, &keys)));
-    let mut scratch = PlaneBuffer::default();
+    let mut scratch = ValueBuffer::default();
     for probe in &probes {
         let expected = newest
             .get(probe)
@@ -457,6 +457,126 @@ fn blocks_read_like_their_records_in_every_flag_shape() {
 #[ignore = "long block model campaign"]
 fn long_blocks_read_like_their_records_in_every_flag_shape() {
     blocks(crate::test_support::campaign_seed(0x626c_6f63), 4_000);
+}
+
+#[test]
+fn consecutive_ranges_seek_across_gaps_and_carries() {
+    let mut builder = BlockBuilder::new();
+    let mut pos = BlockPosition::new();
+    let mut rng = Rng(0x72616e6765);
+    for (width, rising, change_prefix) in [
+        (4, true, false),
+        (8, false, false),
+        (64, true, false),
+        (8, false, true),
+    ] {
+        let mut records = Vec::new();
+        for key in (240..272u32)
+            .chain(600..670)
+            .chain(u32::MAX - 18..=u32::MAX)
+        {
+            let mut value = vec![0; width];
+            value[width - 4..]
+                .copy_from_slice(&key.wrapping_mul(if rising { 1 } else { 3 }).to_be_bytes());
+            let prefix = if change_prefix && key >= 600 {
+                b"second"
+            } else {
+                b"prefix"
+            };
+            let key = [prefix.as_slice(), &key.to_be_bytes()].concat();
+            builder.add(&key, 0, Value::Bytes(&value)).unwrap();
+            records.push((key, 0, Some(value)));
+        }
+        builder.seal_packed(false);
+        let bytes = builder.sealed();
+        assert_ne!(bytes[0] & super::SERIES, 0);
+        assert_eq!(bytes[0] & super::SERIES_VALUES != 0, rising);
+        assert_reads_like(bytes, &records, &mut pos, &mut rng);
+        // Move off a partially consumed range, then across a prefix change.
+        let view = BlockView::open(bytes).unwrap();
+        for start in [44, 12, 31, 0] {
+            pos.seek(view, &records[start].0).unwrap();
+            for (key, _, _) in records.iter().skip(start).take(22) {
+                assert_eq!(pos.next_record(view).unwrap().unwrap().key, key);
+            }
+        }
+        let probes = [records[0].0.as_slice(), b"prefix", &records[41].0];
+        // Neither a rising value nor a key may wrap inside its range.
+        if rising {
+            let mut overflow = bytes.to_vec();
+            let last = overflow.last_chunk_mut::<4>().unwrap();
+            *last = (u32::MAX - 17).to_be_bytes();
+            assert!(Block::new(&overflow).is_err());
+            assert_reads_are_safe(&overflow, &probes);
+        }
+        let mut overflow = bytes.to_vec();
+        let end = super::HEADER_LEN + 1 + 2 + records[0].0.len();
+        overflow[end - 4..end].copy_from_slice(&u32::MAX.to_be_bytes());
+        let view = BlockView::open(&overflow).unwrap();
+        pos.reset();
+        assert!(pos.next_record(view).unwrap().is_some());
+        assert!(pos.next_record(view).is_err());
+        assert!(Block::new(&overflow).is_err());
+        assert_reads_are_safe(&overflow, &probes);
+        for (at, byte) in [
+            (1, 0),
+            (5, 3),
+            (9, 255),
+            (13, 0),
+            (14, 1),
+            (26, 0),
+            (38, 255),
+        ] {
+            let mut changed = bytes.to_vec();
+            changed[at] = byte;
+            assert!(Block::new(&changed).is_err(), "byte {at}");
+            assert_reads_are_safe(&changed, &probes);
+        }
+        builder.clear_sealed();
+    }
+}
+
+#[test]
+fn shared_value_suffixes_reconstruct_only_the_requested_rows() {
+    let mut builder = BlockBuilder::new();
+    let mut pos = BlockPosition::new();
+    let mut rng = Rng(0x7461696c);
+    for (width, front) in [(65, 1), (512, 256), (4096, 1024), (512, 257), (4097, 100)] {
+        let mut records = Vec::new();
+        for i in 0..48u32 {
+            let mut value = vec![9u8; width];
+            value[0] = i as u8;
+            if width == 512 {
+                value[511] = 42;
+            }
+            if i == 47 {
+                value[front - 1] = 11;
+            }
+            let mut key = vec![1; if width == 512 { 1024 } else { 4 }];
+            key.extend_from_slice(&i.to_be_bytes());
+            builder
+                .add(&key, u64::from(i), Value::Bytes(&value))
+                .unwrap();
+            records.push((key, u64::from(i), Some(value)));
+        }
+        let original = builder.encoded_len();
+        builder.seal_packed(width == 512);
+        let bytes = builder.sealed();
+        let shared = front <= width / 2 && width <= super::MAX_SHARED_WIDTH;
+        assert_eq!(bytes[0] & super::SHARED_SUFFIX != 0, shared);
+        if shared {
+            assert_eq!(original - bytes.len(), 47 * (width - front));
+            let mut walk = super::RecordWalk::default();
+            walk.validate_block(bytes).unwrap();
+            assert_eq!(walk.payload_bytes, 48 * (records[0].0.len() + width));
+            assert!(Block::new(&bytes[..bytes.len() - 1]).is_err());
+            let mut damaged = bytes.to_vec();
+            damaged[0] |= super::BYTE_PLANES;
+            assert!(Block::new(&damaged).is_err());
+        }
+        assert_reads_like(bytes, &records, &mut pos, &mut rng);
+        builder.clear_sealed();
+    }
 }
 
 // Seeking within one block.
@@ -771,6 +891,61 @@ fn byte_plane_truncation_and_bit_flips_never_panic() {
             let mut mutated = bytes.clone();
             mutated[position] ^= mask;
             assert_reads_are_safe(&mutated, &probes);
+        }
+    }
+}
+
+#[test]
+fn reused_block_builder_handles_in_place_headroom_and_fallbacks() {
+    type Row = (Vec<u8>, u64, Option<Vec<u8>>);
+    let mut builder = BlockBuilder::new();
+    let cases: Vec<Vec<Row>> = vec![
+        // In-place headroom path with large values.
+        (0..12u32)
+            .map(|i| (format!("k{i:04}").into_bytes(), 0, Some(vec![i as u8; 256])))
+            .collect(),
+        // Tombstone-only block (no value bytes).
+        (0..8u32)
+            .map(|i| (format!("t{i:04}").into_bytes(), 1, None))
+            .collect(),
+        // Fallback when keys/metadata exceed the 2048-byte headroom.
+        (0..8u32)
+            .map(|i| {
+                let mut k = vec![b'a' + (i as u8); 400];
+                k[0] = b'a' + (i as u8);
+                (k, 0, Some(vec![i as u8; 128]))
+            })
+            .collect(),
+        // Byte-plane fallback after in-place sealing.
+        (0..8u32)
+            .map(|i| (format!("p{i:04}").into_bytes(), 0, Some(vec![i as u8; 16])))
+            .collect(),
+        // Back to in-place after trim_empty.
+        (0..6u32)
+            .map(|i| (format!("z{i:04}").into_bytes(), 0, Some(vec![i as u8; 300])))
+            .collect(),
+    ];
+    for (idx, rows) in cases.iter().enumerate() {
+        for (k, seq, v) in rows {
+            let val = v.as_deref().map_or(Value::Tombstone, Value::Bytes);
+            builder.add(k, *seq, val).unwrap();
+        }
+        builder.seal();
+        let view = BlockView::open(builder.sealed()).unwrap();
+        let mut cursor = BlockPosition::new();
+        for (k, seq, v) in rows {
+            let rec = cursor.next_record(view).unwrap().unwrap();
+            assert_eq!(rec.key, k.as_slice());
+            assert_eq!(rec.seq, *seq);
+            assert_eq!(
+                rec.value,
+                v.as_deref().map_or(Value::Tombstone, Value::Bytes)
+            );
+        }
+        assert!(cursor.next_record(view).unwrap().is_none());
+        builder.clear_sealed();
+        if idx == 3 {
+            builder.trim_empty(64);
         }
     }
 }

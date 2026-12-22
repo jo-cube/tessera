@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-BALLAST = "engine::ballast_tests::tiny_runs_fit_the_default_concurrent_allowance"
+BALLAST = "block::tests::blocks_read_like_their_records_in_every_flag_shape"
 
 
 def main():
@@ -33,12 +33,12 @@ def main():
     if len(binaries) != 1:
         parser.error("expected one library test binary")
     binary = str(Path(binaries[0]).resolve())
-    # Check each requested filter before adding ballast: a typo must not pass.
-    for value in args.filters:
+    # A stale name must not silently remove either coverage or load.
+    filters = args.filters + ([BALLAST] if args.load else [])
+    for value in filters:
         listing = subprocess.check_output([binary, value, "--list"], text=True)
         if not any(line.endswith(": test") for line in listing.splitlines()):
             parser.error(f"no library tests match {value!r}")
-    filters = args.filters + ([BALLAST] if args.load else [])
     seed = os.environ.get("TESSERA_TEST_SEED", "fixed")
     for iteration in range(1, args.count + 1):
         print(f"repeat iteration={iteration}/{args.count} seed={seed}", flush=True)

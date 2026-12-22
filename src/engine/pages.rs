@@ -4,7 +4,6 @@
 use std::ops::{Bound, Index, RangeBounds};
 use std::sync::Arc;
 
-use super::SharedRun;
 use crate::ledger::{Account, Charge, Ledger};
 
 const LEAF: usize = 64;
@@ -14,67 +13,23 @@ pub(super) trait Entry: Clone {
     fn ledger(&self) -> Option<&Arc<Ledger>> {
         None
     }
-    fn sequence(&self) -> u64;
-    fn touches(count: usize);
-    fn min_key(&self) -> &[u8] {
-        &[]
-    }
-    fn max_key(&self) -> &[u8] {
-        &[]
-    }
+    #[cfg(test)]
     fn weight(&self) -> usize {
         1
     }
-    fn nested_heap(&self) -> usize {
-        0
-    }
-    #[cfg(test)]
-    fn allocations(&self, _: &mut std::collections::BTreeMap<usize, usize>) {}
 }
 
-impl Entry for SharedRun {
-    fn ledger(&self) -> Option<&Arc<Ledger>> {
-        self.run.ledger()
-    }
+#[cfg(test)]
+impl Entry for u64 {}
 
-    fn sequence(&self) -> u64 {
-        self.run.max_seq()
-    }
-
-    fn touches(count: usize) {
-        note(count);
-    }
-    fn min_key(&self) -> &[u8] {
-        self.run.key_range().expect(super::NOT_EMPTY).min
-    }
-    fn max_key(&self) -> &[u8] {
-        self.run.key_range().expect(super::NOT_EMPTY).max
-    }
-}
-
-impl Entry for u64 {
-    fn sequence(&self) -> u64 {
-        0
-    }
-
-    fn touches(_: usize) {}
+#[cfg(test)]
+pub(super) fn page_count() -> usize {
+    CREATED.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 thread_local! {
-    static TOUCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts entry inspections and copies, excluding explicit invariant oracles.
-#[inline]
-pub(super) fn note(_count: usize) {
-    #[cfg(test)]
-    TOUCHED.with(|n| n.set(n.get() + _count));
-}
-
-#[cfg(test)]
-pub(super) fn touched() -> usize {
-    TOUCHED.with(std::cell::Cell::get)
+    static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone)]
@@ -87,21 +42,17 @@ struct Page<T> {
     body: Body<T>,
     first: T,
     last: T,
-    max_end: T,
     len: usize,
+    #[cfg(test)]
     weight: usize,
-    max_seq: u64,
-    heap: usize,
     // Own allocation only: shared children and nested pages charge themselves.
     charge: Option<Charge>,
 }
 
 impl<T: Entry> Clone for Page<T> {
     fn clone(&self) -> Self {
-        T::touches(match &self.body {
-            Body::Leaf(entries) => entries.len() + 3,
-            Body::Branch(_) => 3,
-        });
+        #[cfg(test)]
+        CREATED.with(|n| n.set(n.get() + 1));
         let mut page = Self {
             body: self.body.clone(),
             charge: self
@@ -110,11 +61,9 @@ impl<T: Entry> Clone for Page<T> {
                 .map(|c| c.ledger().charge(Account::Directory, 0)),
             first: self.first.clone(),
             last: self.last.clone(),
-            max_end: self.max_end.clone(),
             len: 0,
+            #[cfg(test)]
             weight: 0,
-            max_seq: 0,
-            heap: 0,
         };
         page.refresh();
         page
@@ -127,60 +76,42 @@ impl<T: Entry> Page<T> {
             Body::Leaf(entries) => entries.last().unwrap().clone(),
             Body::Branch(children) => children.last().unwrap().last.clone(),
         };
+        #[cfg(test)]
+        CREATED.with(|n| n.set(n.get() + 1));
         let mut page = Self {
             body,
             charge: ledger.map(|l| l.charge(Account::Directory, 0)),
             first: last.clone(),
-            max_end: last.clone(),
             last,
             len: 0,
+            #[cfg(test)]
             weight: 0,
-            max_seq: 0,
-            heap: 0,
         };
         page.refresh();
         page
     }
 
     fn refresh(&mut self) {
-        let (len, weight, seq, heap, first, last, max_end) = match &self.body {
-            Body::Leaf(entries) => {
-                T::touches(entries.len());
-                (
-                    entries.len(),
-                    entries.iter().map(Entry::weight).sum(),
-                    entries.iter().map(Entry::sequence).max().unwrap_or(0),
-                    entries.capacity() * size_of::<T>()
-                        + entries.iter().map(Entry::nested_heap).sum::<usize>(),
-                    entries.first(),
-                    entries.last(),
-                    entries.iter().max_by(|a, b| a.max_key().cmp(b.max_key())),
-                )
-            }
+        let (len, first, last) = match &self.body {
+            Body::Leaf(entries) => (entries.len(), entries.first(), entries.last()),
             Body::Branch(children) => (
                 children.iter().map(|p| p.len).sum(),
-                children.iter().map(|p| p.weight).sum(),
-                children.iter().map(|p| p.max_seq).max().unwrap_or(0),
-                children.capacity() * size_of::<Arc<Page<T>>>()
-                    + children.iter().map(|p| p.heap).sum::<usize>(),
                 children.first().map(|p| &p.first),
                 children.last().map(|p| &p.last),
-                children
-                    .iter()
-                    .max_by(|a, b| a.max_end.max_key().cmp(b.max_end.max_key()))
-                    .map(|p| &p.max_end),
             ),
         };
-        if let (Some(first), Some(last), Some(max_end)) = (first, last, max_end) {
-            T::touches(3);
+        if let (Some(first), Some(last)) = (first, last) {
             self.first = first.clone();
             self.last = last.clone();
-            self.max_end = max_end.clone();
         }
         self.len = len;
-        self.weight = weight;
-        self.max_seq = seq;
-        self.heap = size_of::<Self>() + heap;
+        #[cfg(test)]
+        {
+            self.weight = match &self.body {
+                Body::Leaf(entries) => entries.iter().map(Entry::weight).sum(),
+                Body::Branch(children) => children.iter().map(|p| p.weight).sum(),
+            };
+        }
         if let Some(charge) = &mut self.charge {
             let capacity = match &self.body {
                 Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
@@ -193,7 +124,6 @@ impl<T: Entry> Page<T> {
     fn set(&mut self, mut at: usize, entry: T) {
         match &mut self.body {
             Body::Leaf(entries) => {
-                T::touches(1);
                 entries[at] = entry;
             }
             Body::Branch(children) => {
@@ -211,6 +141,7 @@ impl<T: Entry> Page<T> {
         self.refresh();
     }
 
+    #[cfg(test)]
     fn by_weight(&self, mut at: usize) -> (&T, usize) {
         match &self.body {
             Body::Leaf(entries) => {
@@ -233,6 +164,7 @@ impl<T: Entry> Page<T> {
         unreachable!("weight within a page");
     }
 
+    #[cfg(test)]
     fn prefix_weight(&self, mut at: usize) -> usize {
         match &self.body {
             Body::Leaf(entries) => entries[..at].iter().map(Entry::weight).sum(),
@@ -267,7 +199,6 @@ impl<T: Entry> Page<T> {
     fn insert(&mut self, mut at: usize, entry: T) -> Option<Arc<Self>> {
         match &mut self.body {
             Body::Leaf(entries) => {
-                T::touches(entries.len() - at + 1);
                 entries.insert(at, entry);
             }
             Body::Branch(children) => {
@@ -299,10 +230,7 @@ impl<T: Entry> Page<T> {
 
     fn remove(&mut self, mut at: usize) -> T {
         let removed = match &mut self.body {
-            Body::Leaf(entries) => {
-                T::touches(entries.len() - at);
-                entries.remove(at)
-            }
+            Body::Leaf(entries) => entries.remove(at),
             Body::Branch(children) => {
                 let mut child = 0;
                 while at >= children[child].len {
@@ -318,7 +246,6 @@ impl<T: Entry> Page<T> {
                     let limit = a.limit();
                     match (&mut a.body, &mut b.body) {
                         (Body::Leaf(a), Body::Leaf(b)) => {
-                            T::touches(a.len() + b.len());
                             a.append(b);
                             if a.len() > limit {
                                 *b = a.split_off(a.len() / 2);
@@ -343,21 +270,6 @@ impl<T: Entry> Page<T> {
         };
         self.refresh();
         removed
-    }
-
-    fn at_range(&self, mut start: usize, len: usize) -> &Self {
-        if start == 0 && len == self.len {
-            return self;
-        }
-        if let Body::Branch(children) = &self.body {
-            for child in children {
-                if start < child.len {
-                    return child.at_range(start, len);
-                }
-                start -= child.len;
-            }
-        }
-        unreachable!("a pending page has an exact rank range");
     }
 
     fn leaf(&self, mut at: usize) -> (&[T], usize) {
@@ -397,20 +309,9 @@ impl<T> Default for Pages<T> {
 }
 
 impl<T: Entry> Pages<T> {
-    pub(super) fn ledger(&self) -> Option<&Arc<Ledger>> {
-        self.0.as_ref()?.charge.as_ref().map(Charge::ledger)
-    }
-
     pub(super) fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.len)
     }
-    pub(super) fn max_seq(&self) -> u64 {
-        self.0.as_ref().map_or(0, |p| p.max_seq)
-    }
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |p| p.heap)
-    }
-    #[cfg(test)]
     pub(super) fn same_root(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,
@@ -437,16 +338,9 @@ impl<T: Entry> Pages<T> {
             if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
                 return;
             }
-            match &page.body {
-                Body::Branch(children) => {
-                    for child in children {
-                        visit(child, out);
-                    }
-                }
-                Body::Leaf(entries) => {
-                    for entry in entries {
-                        entry.allocations(out);
-                    }
+            if let Body::Branch(children) = &page.body {
+                for child in children {
+                    visit(child, out);
                 }
             }
         }
@@ -465,13 +359,16 @@ impl<T: Entry> Pages<T> {
     pub(super) fn first(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.first)
     }
+    #[cfg(test)]
     pub(super) fn weight(&self) -> usize {
         self.0.as_ref().map_or(0, |p| p.weight)
     }
+    #[cfg(test)]
     pub(super) fn by_weight(&self, at: usize) -> (&T, usize) {
         assert!(at < self.weight());
         self.0.as_ref().unwrap().by_weight(at)
     }
+    #[cfg(test)]
     pub(super) fn prefix_weight(&self, at: usize) -> usize {
         assert!(at <= self.len());
         self.0.as_ref().map_or(0, |p| p.prefix_weight(at))
@@ -479,61 +376,6 @@ impl<T: Entry> Pages<T> {
     pub(super) fn set(&mut self, at: usize, entry: T) {
         assert!(at < self.len());
         Arc::make_mut(self.0.as_mut().unwrap()).set(at, entry);
-    }
-    /// Enqueue a page's admitted children or containing runs, by rank.
-    pub(super) fn expand_intervals(
-        &self,
-        start: usize,
-        end: usize,
-        key: &[u8],
-        floor: Option<u64>,
-        queue: &mut crate::run::LookupQueue,
-        check: &mut impl FnMut(),
-    ) {
-        let page = self.0.as_ref().unwrap().at_range(start, end - start);
-        check();
-        if page.first.min_key() > key {
-            return;
-        }
-        check();
-        if page.max_end.max_key() < key {
-            return;
-        }
-        match &page.body {
-            Body::Leaf(entries) => {
-                for (offset, entry) in entries.iter().enumerate() {
-                    if floor.is_some_and(|seq| entry.sequence() < seq) {
-                        continue;
-                    }
-                    check();
-                    if entry.min_key() > key {
-                        break;
-                    }
-                    check();
-                    if entry.max_key() >= key {
-                        queue.push((entry.sequence(), start + offset, start + offset));
-                    }
-                }
-            }
-            Body::Branch(children) => {
-                let mut at = start;
-                for child in children {
-                    let lo = at;
-                    at += child.len;
-                    if floor.is_some_and(|seq| child.max_seq < seq) {
-                        continue;
-                    }
-                    check();
-                    if child.first.min_key() > key {
-                        break;
-                    }
-                    check();
-                    if child.max_end.max_key() >= key {
-                        queue.push((child.max_seq, lo, at));
-                    }
-                }
-            }
-        }
     }
     pub(super) fn last(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.last)
@@ -597,20 +439,8 @@ impl<T: Entry> Pages<T> {
         }
         removed
     }
-    pub(super) fn splice(
-        &mut self,
-        range: std::ops::Range<usize>,
-        entries: impl IntoIterator<Item = T>,
-    ) {
-        let start = range.start;
-        for at in range.rev() {
-            self.remove(at);
-        }
-        for (offset, entry) in entries.into_iter().enumerate() {
-            self.insert(start + offset, entry);
-        }
-    }
 
+    #[cfg(test)]
     pub(super) fn to_vec(&self) -> Vec<T> {
         self.iter().cloned().collect()
     }

@@ -2,16 +2,22 @@ use super::*;
 use crate::test_support::HANG_GUARD;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
-        memory_limit: Some(64 << 20),
-        background_compaction: None,
+        // Limited catalog writes run alone and do not form helper groups.
+        memory_limit: None,
         ..Options::default()
     })
     .unwrap();
     let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    (engine, ks, keys)
+}
+
+fn partition_keys(ks: &Keyspace) -> Vec<Vec<u8>> {
     let mut keys = BTreeMap::new();
     for i in 0..1000u32 {
         let key = i.to_le_bytes().to_vec();
@@ -21,7 +27,7 @@ fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
         }
     }
     assert_eq!(keys.len(), 4);
-    (engine, ks, keys.into_values().collect())
+    keys.into_values().collect()
 }
 
 fn batch(ks: &Keyspace, keys: &[Vec<u8>], value: u8) -> WriteBatch {
@@ -59,97 +65,74 @@ fn expect(rx: &Receiver<Event>, event: Event) {
     assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), event);
 }
 
+/// While a batch is in some of its partitions and not yet in others, every
+/// read answers without waiting, as if the batch did not exist; once the
+/// write returns, every read sees all of it.
 #[test]
-fn wide_only_pre_group_point_hits_can_pass_a_partial_insert() {
-    let (engine, ks, keys) = setup();
-    engine.write(&batch(&ks, &keys, 1)).unwrap();
+fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
+    let options = Options {
+        partitions: Some(4),
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    // One key is in a run, the others are in the active tables.
+    ks.put(&keys[1], b"packed").unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let mut old = BTreeMap::from([(keys[1].clone(), b"packed".to_vec())]);
+    for key in [&keys[0], &keys[2], &keys[3]] {
+        ks.put(key, b"active").unwrap();
+        old.insert(key.clone(), b"active".to_vec());
+    }
+    let new: BTreeMap<_, _> = keys.iter().map(|key| (key.clone(), vec![2, 15])).collect();
+    let check = |expected: &BTreeMap<Vec<u8>, Vec<u8>>| {
+        for key in &keys {
+            assert_eq!(ks.get(key).unwrap().as_ref(), expected.get(key));
+        }
+        let snapshot = engine.snapshot();
+        let (mut latest, mut pinned) = (engine.reader(), snapshot.reader());
+        for reader in [&mut latest, &mut pinned] {
+            let mut scan = reader.range(&ks, ..);
+            for (key, value) in expected {
+                let found = scan.next().unwrap().unwrap();
+                assert_eq!((found.0, found.1), (&key[..], &value[..]));
+            }
+            assert!(scan.next().unwrap().is_none());
+        }
+        drop((latest, pinned));
+        snapshot
+    };
+
     let update = batch(&ks, &keys, 2);
-    let dir = std::env::temp_dir().join(format!("wide-{}", checkpoint::new_run_id()));
     let (events, seen) = mpsc::channel();
     let (resume, go) = mpsc::channel();
     let go = Mutex::new(go);
     let first = AtomicBool::new(true);
-    let notify = events.clone();
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| match event {
-        Event::Between if first.swap(false, Ordering::Relaxed) => {
-            notify.send(Some(event)).unwrap();
+    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| {
+        if event == Event::Between && first.swap(false, Ordering::Relaxed) {
+            events.send(event).unwrap();
             let _ = go.lock().unwrap().recv();
         }
-        Event::ReadBlocked => notify.send(Some(event)).unwrap(),
-        _ => {}
     }));
-    thread::scope(|s| {
+    let before = thread::scope(|s| {
         let release = resume;
         let writer = s.spawn(|| engine.write(&update).unwrap());
-        let next = || seen.recv_timeout(HANG_GUARD).unwrap();
-        assert_eq!(next(), Some(Event::Between));
-        // The first job has returned its mutex, but the second has not begun.
-        let old = s.spawn(|| {
-            let result = ks.get(&keys[1]).unwrap();
-            events.send(None).unwrap();
-            result
-        });
-        assert_eq!(next(), None);
-        assert_eq!(old.join().unwrap(), Some(vec![1, 15]));
-
-        let point = s.spawn(|| {
-            let result = ks.get(&keys[0]).unwrap();
-            events.send(None).unwrap();
-            result
-        });
-        assert_eq!(next(), Some(Event::ReadBlocked));
-        let multi = s.spawn(|| {
-            let mut r = engine.reader();
-            let values = r.multi_get(&ks, &keys).unwrap();
-            for i in 0..keys.len() {
-                assert_eq!(values[i], Some([2, 15].as_slice()));
-            }
-        });
-        let scan = s.spawn(|| {
-            let mut r = engine.reader();
-            let mut scan = r.range(&ks, ..);
-            for _ in &keys {
-                assert_eq!(scan.next().unwrap().unwrap().1, &[2, 15]);
-            }
-        });
-        let snapshot = s.spawn(|| engine.snapshot());
-        for _ in 0..3 {
-            assert_eq!(next(), Some(Event::ReadBlocked));
-        }
-        let checkpoint = s.spawn(|| engine.checkpoint_to(&dir).unwrap());
-        let rotate = s.spawn(|| engine.core.rotate_all(None, 0, true, false));
-        crate::test_support::wait_until(|| {
-            engine
-                .core
-                .partition_at(0)
-                .waiting_writers
-                .load(Ordering::Acquire)
-                == 2
-        });
+        assert_eq!(seen.recv().unwrap(), Event::Between);
+        // This thread is the only one that can let the writer go on.
+        let before = check(&old);
         release.send(()).unwrap();
-        assert_eq!(point.join().unwrap(), Some(vec![2, 15]));
-        assert_eq!(ks.get(&keys[1]).unwrap(), Some(vec![2, 15]));
         writer.join().unwrap();
-        multi.join().unwrap();
-        scan.join().unwrap();
-        let view = snapshot.join().unwrap();
-        for key in &keys {
-            assert_eq!(
-                view.reader().get(&ks, key).unwrap(),
-                Some([2, 15].as_slice())
-            );
-        }
-        checkpoint.join().unwrap();
-        rotate.join().unwrap();
+        before
     });
-    *engine.core.wide.hook.lock().unwrap() = None;
-    let recovered = Engine::open(&dir, Options::default()).unwrap();
-    for key in &keys {
-        assert_eq!(ks.get(key).unwrap(), Some(vec![2, 15]));
-        assert_eq!(recovered.ks().get(key).unwrap(), Some(vec![2, 15]));
+    check(&new);
+    let mut reader = before.reader();
+    for (key, value) in &old {
+        assert_eq!(reader.get(&ks, key).unwrap(), Some(&value[..]));
     }
-    recovered.close().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -190,11 +173,21 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
+        {
+            // A catalog snapshot can finish before either writer commits.
+            let pinned = snap.join().unwrap();
+            for key in &keys {
+                assert_eq!(
+                    pinned.reader().get(&ks, key).unwrap(),
+                    Some([1, 15].as_slice())
+                );
+            }
+        }
         resume.send(()).unwrap();
         resume.send(()).unwrap();
         a.join().unwrap();
         b.join().unwrap();
-        let after = snap.join().unwrap();
+        let after = engine.snapshot();
         for key in &keys {
             assert_eq!(
                 before.reader().get(&ks, key).unwrap(),
@@ -206,6 +199,39 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
             );
         }
     });
+}
+
+#[test]
+fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
+    let (engine, ks, keys) = setup();
+    ks.put(b"earlier", b"safe").unwrap();
+    let (leader, follower) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
+    let (rx, release) = pause(&engine, |_| {});
+    thread::scope(|scope| {
+        let first = scope.spawn(|| engine.write(&leader));
+        expect(&rx, Event::Leading);
+        let second = scope.spawn(|| engine.write(&follower));
+        expect(&rx, Event::Queued);
+        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| {
+            Err(CompactionError::OutputLimit { bytes: 2, limit: 1 })
+        }));
+        assert!(matches!(engine.flush(), Err(BackgroundError::Failed(_))));
+        *engine.core.waves.before.lock().unwrap() = None;
+        release.send(()).unwrap();
+        for writer in [first, second] {
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                ErrorKind::MemoryLimit
+            );
+        }
+    });
+    assert_eq!(engine.core.current_seq(), 1);
+    for key in &keys {
+        assert_eq!(ks.get(key).unwrap(), None);
+    }
+    engine.write(&leader).unwrap();
+    engine.flush().unwrap();
+    assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
 }
 
 #[test]
@@ -320,7 +346,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
 }
 
 #[test]
-fn wide_late_helper_joins_leaders_own_group_while_snapshot_waits() {
+fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
     let (engine, ks, keys) = setup();
     let (init, first, late_batch) = (
         batch(&ks, &keys, 1),
@@ -366,12 +392,22 @@ fn wide_late_helper_joins_leaders_own_group_while_snapshot_waits() {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
+        {
+            // A catalog snapshot can finish before either writer commits.
+            let pinned = snap.join().unwrap();
+            for key in &keys {
+                assert_eq!(
+                    pinned.reader().get(&ks, key).unwrap(),
+                    Some([1, 15].as_slice())
+                );
+            }
+        }
         lgo_tx.send(()).unwrap();
         hgo_tx.send(()).unwrap();
         let leader_seq = leader.join().unwrap();
         let late_seq = late.join().unwrap();
         assert_eq!(late_seq, leader_seq + 64);
-        let after = snap.join().unwrap();
+        let after = engine.snapshot();
         let seen: Vec<_> = keys
             .iter()
             .map(|k| after.reader().get(&ks, k).unwrap().map(<[u8]>::to_vec))
@@ -449,28 +485,13 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
 }
 
 #[test]
-fn wide_waiters_back_off_when_a_group_starts_during_a_reader_wait() {
-    let (engine, ks, keys) = setup();
-    let queue = &engine.core.wide;
-    let write = batch(&ks, &keys, 1);
-    engine.write(&write).unwrap();
-    assert!(!queue.skip_poll());
-    queue.with_waiting_reader(|| {
-        assert!(!queue.skip_poll());
-        engine.write(&write).unwrap();
-        assert!(queue.skip_poll());
-    });
-    assert!(!queue.skip_poll());
-}
-
-#[test]
 fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
     // Deterministically exercise the park -> notify_one wake path on WaitSlot.
     let (sender, slot) = wait_pair();
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
     thread::scope(|s| {
-        let waiter = s.spawn(|| slot.recv(&Queue::default()));
+        let waiter = s.spawn(|| slot.recv());
         let deadline = Instant::now() + HANG_GUARD;
         while !slot.state.lock().unwrap().parked {
             assert!(Instant::now() < deadline, "waiter failed to park");

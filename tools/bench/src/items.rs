@@ -227,8 +227,8 @@ pub fn run(engine: &str, out: &Out) {
     if let Some(e) = store.engine() {
         let s = e.engine_stats();
         out.emit(case, "partitions", s.partitions);
-        out.emit(case, "level0_runs", s.level0_runs);
-        out.emit(case, "levels", s.levels);
+        out.emit(case, "waiting_files", s.waiting_files);
+        out.emit(case, "max_stripes", s.max_stripes);
         out.emit(case, "runs", s.runs);
         out.emit(
             case,
@@ -237,8 +237,8 @@ pub fn run(engine: &str, out: &Out) {
         );
         out.emit(case, "held_bytes", s.held_bytes);
         let shape = tessera::diagnostics::streaming_shape(e);
-        let per_level: Vec<String> = shape.runs_per_level.iter().map(usize::to_string).collect();
-        out.emit(case, "runs_per_level", per_level.join("|"));
+        let per_stripe: Vec<String> = shape.runs_per_stripe.iter().map(usize::to_string).collect();
+        out.emit(case, "runs_per_stripe", per_stripe.join("|"));
         out.emit(case, "max_overlap", s.max_overlap);
     }
 
@@ -462,20 +462,14 @@ pub fn run(engine: &str, out: &Out) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Bytes the engine's memtable writes copied since their oldest live views.
-fn pinned_bytes(e: &tessera::Engine) -> usize {
-    let st = e.engine_stats();
-    st.active.pinned + st.frozen.map_or(0, |f| f.pinned)
-}
-
-/// Distinct runs and blocks decoded per scan by level, through the block
+/// Distinct runs and blocks decoded per scan by stripe, through the block
 /// observer, outside the timed scans.
 fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
     let e = store.engine().unwrap();
-    let (depth, levels) = tessera::diagnostics::run_levels(e);
+    let (depth, stripes) = tessera::diagnostics::run_stripes(e);
     let seen: Rc<RefCell<Vec<usize>>> = Rc::default();
     let sink = Rc::clone(&seen);
-    let (mut runs, mut by_level) = (0usize, vec![0usize; depth + 1]);
+    let (mut runs, mut by_stripe) = (0usize, vec![0usize; depth + 1]);
     tessera::diagnostics::with_block_observer(
         Box::new(move |ev| sink.borrow_mut().push(ev.run_id)),
         || {
@@ -485,7 +479,7 @@ fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
                 let ids = seen.borrow();
                 runs += ids.iter().collect::<HashSet<_>>().len();
                 for id in ids.iter() {
-                    by_level[levels.get(id).copied().unwrap_or(0)] += 1;
+                    by_stripe[stripes.get(id).copied().unwrap_or(0)] += 1;
                 }
             }
         },
@@ -496,11 +490,11 @@ fn counted(store: &Store, r: &mut Reader, picks: &[u32], row: &str, out: &Out) {
         "runs_decoded_per_scan",
         format!("{:.2}", runs as f64 / scans),
     );
-    let per: Vec<String> = by_level
+    let per: Vec<String> = by_stripe
         .iter()
         .map(|&b| format!("{:.2}", b as f64 / scans))
         .collect();
-    out.emit(row, "blocks_by_level", per.join("|"));
+    out.emit(row, "blocks_by_stripe", per.join("|"));
 }
 
 /// One writer phase in `mode`: the writer writes `quota` records (whole
@@ -532,9 +526,7 @@ fn writer_phase(
         scanning || pin.is_some() || mode.starts_with("write_only"),
         "unknown items mode {mode}"
     );
-    // Sampling takes every partition lock while the previous scan's view
-    // is still held, so it can make a write copy for that view: 0 turns it
-    // off.
+    // Sampling takes every partition lock: 0 turns it off.
     let sample_every: usize =
         std::env::var("TESSERA_BENCH_ITEM_SAMPLE").map_or(8, |s| s.parse().unwrap());
     let before = store.engine().map(|e| (maintenance(e), e.engine_stats()));
@@ -546,14 +538,10 @@ fn writer_phase(
         let pinner = pin.map(|every| {
             s.spawn(move || {
                 let e = store.engine().expect("pin mode needs Tessera");
-                let (mut pinned, mut samples, mut taken) = (0usize, 0usize, 0usize);
+                let mut taken = 0usize;
                 let mut held = None;
                 while !stop.load(Ordering::Relaxed) {
-                    // `pin0` replaces its snapshot without pause or samples.
-                    if held.is_some() && !every.is_zero() {
-                        pinned += pinned_bytes(e);
-                        samples += 1;
-                    }
+                    // `pin0` replaces its snapshot without pause.
                     held = Some(e.snapshot());
                     taken += 1;
                     VIEW_HELD.store(true, Ordering::SeqCst);
@@ -563,7 +551,7 @@ fn writer_phase(
                 }
                 VIEW_HELD.store(false, Ordering::SeqCst);
                 drop(held);
-                (pinned, samples, taken)
+                taken
             })
         });
         let writer = s.spawn(|| {
@@ -584,9 +572,8 @@ fn writer_phase(
                 // One histogram and block count per bin, then the absent item.
                 let mut hs: Vec<Histogram<u64>> = (0..=BINS.len()).map(|_| hist()).collect();
                 let mut per_bin = vec![0u64; BINS.len() + 1];
-                let (mut bad, mut scans, mut pinned, mut samples) =
-                    (0usize, 0usize, 0usize, 0usize);
-                let (mut tables, mut parts, mut l0) = (0usize, 0usize, 0usize);
+                let (mut bad, mut scans, mut samples) = (0usize, 0usize, 0usize);
+                let (mut tables, mut parts, mut waiting) = (0usize, 0usize, 0usize);
                 let (mut blocks, mut decoded) = (0u64, 0u64);
                 let mut r = Some(store.reader());
                 while !stop.load(Ordering::Relaxed) {
@@ -594,11 +581,9 @@ fn writer_phase(
                         && sample_every > 0
                         && scans % sample_every == 0
                     {
-                        // What writes copied since the previous scan's view.
                         let st = e.engine_stats();
-                        pinned += st.active.pinned + st.frozen.map_or(0, |f| f.pinned);
                         tables += st.frozen_tables;
-                        l0 += st.level0_runs;
+                        waiting += st.waiting_files;
                         parts = st.partitions;
                         samples += 1;
                     }
@@ -633,8 +618,8 @@ fn writer_phase(
                     bad += usize::from(got != want);
                     scans += 1;
                 }
-                let shape = (samples, tables, parts, l0, blocks, decoded, per_bin);
-                (hs, bad, scans, pinned, shape)
+                let shape = (samples, tables, parts, waiting, blocks, decoded, per_bin);
+                (hs, bad, scans, shape)
             })
         });
         // The phase ends when the writer has written its records.
@@ -689,11 +674,6 @@ fn writer_phase(
             "memory_wait_ms",
             ms(m0.memory_wait_ns, m1.memory_wait_ns),
         );
-        out.emit(
-            &row,
-            "level0_wait_ms",
-            ms(m0.level0_wait_ns, m1.level0_wait_ns),
-        );
         out.emit(&row, "flushes", s1.flushes - s0.flushes);
         out.emit(
             &row,
@@ -704,16 +684,11 @@ fn writer_phase(
             ),
         );
     }
-    if let Some((pinned, samples, taken)) = pins {
+    if let Some(taken) = pins {
         out.emit(&row, "pins", taken);
-        out.emit(
-            &row,
-            "pinned_kib_at_pin",
-            format!("{:.0}", pinned as f64 / samples.max(1) as f64 / 1024.0),
-        );
     }
-    if let Some((hs, bad, scans, pinned, shape)) = scanner {
-        let (samples, tables, parts, l0, blocks, decoded, per_bin) = shape;
+    if let Some((hs, bad, scans, shape)) = scanner {
+        let (samples, tables, parts, waiting, blocks, decoded, per_bin) = shape;
         out.emit(&row, "scan_ops_s", format!("{:.0}", scans as f64 / wall));
         out.emit(&row, "scans", scans);
         let names = BINS.iter().map(|b| b.0).chain(["miss_out"]);
@@ -733,19 +708,14 @@ fn writer_phase(
         if samples > 0 {
             out.emit(
                 &row,
-                "pinned_kib_at_scan",
-                format!("{:.0}", pinned as f64 / samples as f64 / 1024.0),
-            );
-            out.emit(
-                &row,
                 "frozen_tables",
                 format!("{:.2}", tables as f64 / samples as f64),
             );
             out.emit(&row, "partitions", parts);
             out.emit(
                 &row,
-                "level0_runs",
-                format!("{:.2}", l0 as f64 / samples as f64),
+                "waiting_files",
+                format!("{:.2}", waiting as f64 / samples as f64),
             );
             out.emit(
                 &row,
@@ -764,7 +734,7 @@ fn writer_phase(
     store.drain();
 }
 
-/// Two-level `<item>/<location>/<date>` keys scanned at both levels, absent and
+/// Two-level `<item>/<location>/<date>` keys scanned at both depths, absent and
 /// present, plus point reads, shuffled load and sorted bulk ingest.
 pub fn run_levels(out: &Out) {
     let scale: usize = std::env::var("TESSERA_BENCH_SCALE").map_or(1, |s| s.parse().unwrap());
@@ -873,8 +843,7 @@ pub fn run_levels(out: &Out) {
     store.drain();
     span.finish(out, "items_levels_load", n, raw);
     if let Some(e) = store.engine() {
-        let mut ws = tessera::diagnostics::MergeWorkspace::new();
-        while tessera::diagnostics::compact_step(e, &mut ws).unwrap() {}
+        while tessera::diagnostics::advance_folds(e).unwrap() {}
         e.wait_for_compaction().unwrap();
     }
     peak_stop.store(true, Ordering::Relaxed);
@@ -887,10 +856,10 @@ pub fn run_levels(out: &Out) {
     );
     mem.report(&store, out, "items_levels_settled", raw);
     if let Some(e) = store.engine() {
-        let levels = tessera::diagnostics::levels(e);
-        let pf_bytes: usize = levels.iter().map(|m| m.prefix_filters).sum();
-        let stored_recs: usize = levels.iter().map(|m| m.records).sum();
-        let stored_ex: usize = levels
+        let stripes = tessera::diagnostics::stripes(e);
+        let pf_bytes: usize = stripes.iter().map(|m| m.prefix_filters).sum();
+        let stored_recs: usize = stripes.iter().map(|m| m.records).sum();
+        let stored_ex: usize = stripes
             .iter()
             .map(|m| m.frames + m.dictionaries + m.segment_table + m.index + m.footer)
             .sum();
@@ -903,7 +872,7 @@ pub fn run_levels(out: &Out) {
         out.emit(case, "stored_ex_filters", stored_ex);
     }
 
-    // 2. Settled scans at both levels, absent and present (8,000 scans each).
+    // 2. Settled scans at both depths, absent and present (8,000 scans each).
     const LEVEL_SCANS: usize = 8_000;
     let mut r = store.reader();
     let mut rng = Rng(0x7365_6773 ^ u64::from(items));

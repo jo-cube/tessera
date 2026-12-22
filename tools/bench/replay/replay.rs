@@ -267,6 +267,37 @@ fn metric(name: &str, value: impl std::fmt::Display) {
     println!("metric,{name},{value}");
 }
 
+// Take these samples with the replay writers stopped. The background worker
+// may still publish between samples at the end of the write window.
+fn cut(engine: &Engine, phase: &str) {
+    let stats = engine.engine_stats();
+    let status = engine.background_status();
+    let build = stats.build;
+    let report = |field: &str, value: u64| metric(&format!("{phase}_{field}"), value);
+    report("running", u64::from(status.running));
+    report("busy", u64::from(status.busy));
+    report("frozen", stats.frozen_tables as u64);
+    report("max_waiting_rows", stats.max_waiting_rows as u64);
+    report("waiting_files", stats.waiting_files as u64);
+    report("max_stripes", stats.max_stripes as u64);
+    report("files", stats.runs as u64);
+    report("run_bytes", stats.run_bytes as u64);
+    report("flushes", stats.flushes);
+    report("ingested_bytes", build.raw_bytes_ingested);
+    report("encoded_raw_bytes", build.raw_bytes_compressed);
+    report("encoded_frame_bytes", build.bytes_compressed);
+    report("reused_frame_bytes", build.bytes_reused);
+    let pending = diagnostics::pending_folds(engine);
+    let drained =
+        status.running && !status.busy && stats.frozen_tables == 0 && stats.waiting_files == 0;
+    report("pending_folds", pending);
+    report("drained", u64::from(drained));
+    report(
+        "tidy",
+        u64::from(drained && stats.max_stripes <= 1 && pending == 0),
+    );
+}
+
 pub fn run() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "delete-probe") {
@@ -296,13 +327,16 @@ pub fn run() {
         _ => panic!("unknown partition rule"),
     };
     let specs = &args[7..];
+    let prepare_cpu = cpu_seconds();
     let (queues, oracle) = load(&data, specs.len(), threads, scale, check);
+    metric("prepare_cpu_s", cpu_seconds() - prepare_cpu);
     let mut hists: Vec<_> = (0..threads)
         .map(|_| Histogram::<u64>::new_with_bounds(1, 3_600_000_000_000, 3).unwrap())
         .collect();
     let progress: Vec<_> = (0..threads).map(|_| Progress(AtomicU64::new(0))).collect();
     let mut results = vec![(0u64, 0u64, 0u64); threads];
     let base_heap = super::memory::live();
+    super::memory::reset_peak();
     let base_rss = rss();
     let base_footprint = phys_footprint_bytes();
     let base_cpu = cpu_seconds();
@@ -310,6 +344,9 @@ pub fn run() {
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
+    if let Ok(mib) = std::env::var("TESSERA_BENCH_REPLAY_MEMTABLE_MIB") {
+        options.memtable_size = mib.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap();
+    }
     if let Ok(mib) = std::env::var("TESSERA_BENCH_BLOCK_CACHE_MIB") {
         options.block_cache_size = mib
             .parse::<usize>()
@@ -332,7 +369,7 @@ pub fn run() {
         .map(|name| engine.keyspace(name).unwrap())
         .collect();
     let before = diagnostics::maintenance(&engine);
-    let compacted_before = engine.background_status().unwrap().input_bytes;
+    let compacted_before = engine.background_status().input_bytes;
     let ready = Barrier::new(threads + 1);
     let go = Barrier::new(threads + 1);
     let phase = AtomicU8::new(0);
@@ -388,7 +425,7 @@ pub fn run() {
         let sampler = scope.spawn(move || {
             let mut peak = 0;
             let mut previous = (started, 0u64);
-            println!("series,phase,seconds,ops,ops_s,runs,l0_flushes,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
+            println!("series,phase,seconds,ops,ops_s,runs,max_waiting_rows,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
             loop {
                 let heap = super::memory::live().saturating_sub(base_heap);
                 peak = peak.max(heap);
@@ -398,7 +435,7 @@ pub fn run() {
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
                 println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{},{},{},{},{},{},{}",
                     phase.load(Relaxed), now.duration_since(started).as_secs_f64(), stats.runs,
-                    stats.level0_flushes, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
+                    stats.max_waiting_rows, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
                     stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss),
                     stats.snapshot_bytes, stats.pool_unaccounted_bytes, stats.build_output_bytes,
                     stats.build_workspace_bytes, stats.directory_bytes, stats.reader_bytes);
@@ -415,6 +452,7 @@ pub fn run() {
         }
         let elapsed = started.elapsed();
         phase.store(1, Relaxed);
+        cut(&engine, "accepted");
         let after = diagnostics::maintenance(&engine);
         for (name, value) in [
             (
@@ -426,10 +464,6 @@ pub fn run() {
                 after.writer_wait_ns - before.writer_wait_ns,
             ),
             ("flush_wait_ns", after.flush_wait_ns - before.flush_wait_ns),
-            (
-                "level0_wait_ns",
-                after.level0_wait_ns - before.level0_wait_ns,
-            ),
             ("read_locks", after.read_locks - before.read_locks),
             ("write_locks", after.write_locks - before.write_locks),
             (
@@ -451,10 +485,11 @@ pub fn run() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let drained = started.elapsed().as_secs_f64();
+        cut(&engine, "drain");
         metric("drained_stored", engine.engine_stats().run_bytes);
         // Compaction work over the whole replay, the drain included.
         let settled = diagnostics::maintenance(&engine);
-        let compacted = engine.background_status().unwrap().input_bytes;
+        let compacted = engine.background_status().input_bytes;
         metric(
             "drained_merge_thread_busy_ns",
             settled.merge_thread_busy_ns - before.merge_thread_busy_ns,
@@ -463,16 +498,11 @@ pub fn run() {
             "drained_compaction_input_bytes",
             compacted - compacted_before,
         );
-        metric(
-            "piece_retries",
-            settled.piece_retries - before.piece_retries,
-        );
         let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
         metric("drained_seconds", drained);
         metric("drained_ops_s", ops as f64 / drained);
         metric("load_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
-        // The engine promotes level-0 residue after 5 idle seconds, so the
-        // state counts as settled only once it has held still for longer.
+        // Watch for quiet work after draining the runnable queue.
         let mut last = None;
         let mut still = 0;
         let mut stable = false;
@@ -486,7 +516,7 @@ pub fn run() {
                 s.build_output_bytes,
                 s.build_workspace_bytes,
             );
-            let idle = s.build_output_bytes == 0 && s.build_workspace_bytes == 0;
+            let idle = !engine.background_status().busy;
             still = if idle && last == Some(signature) {
                 still + 1
             } else {
@@ -498,8 +528,10 @@ pub fn run() {
             }
             last = Some(signature);
         }
+        cut(&engine, "settled");
         metric("settle_stable", u8::from(stable));
-        let compacted = engine.background_status().unwrap().input_bytes;
+        metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
+        let compacted = engine.background_status().input_bytes;
         metric(
             "settled_compaction_input_bytes",
             compacted - compacted_before,
@@ -546,6 +578,10 @@ pub fn run() {
     metric("runs", stats.runs);
     metric("rust_heap", settled_heap);
     metric("sampled_peak_rust_heap", peak);
+    metric(
+        "peak_rust_heap",
+        super::memory::peak().saturating_sub(base_heap),
+    );
     metric("errors", errors.len());
     footprint(&engine, &spaces, base_rss, base_footprint);
     for error in &errors {
@@ -639,6 +675,7 @@ fn run_scan_phase(
     sample: &[(u8, Vec<u8>)],
     threads: usize,
     label: &str,
+    short: bool,
 ) {
     let before = engine.stats();
     let barrier = Barrier::new(threads + 1);
@@ -658,8 +695,15 @@ fn run_scan_phase(
                     let (ks, ref pre) = sample[idx];
                     let (mut cnt, mut bytes) = (0u64, 0u64);
                     let t0 = Instant::now();
-                    let mut scan = reader.prefix(&spaces[usize::from(ks)], pre);
-                    while let Some((k, v)) = scan.next().unwrap() {
+                    let space = &spaces[usize::from(ks)];
+                    let mut scan = if short {
+                        reader.range(space, pre.as_slice()..)
+                    } else {
+                        reader.prefix(space, pre)
+                    };
+                    while (!short || cnt < 10)
+                        && let Some((k, v)) = scan.next().unwrap()
+                    {
                         cnt += 1;
                         bytes += (k.len() + v.len()) as u64;
                     }
@@ -702,7 +746,57 @@ fn run_scan_phase(
     });
 }
 
-/// The settled footprint, split: engine accounting, each level's runs and
+/// Read the same live keys while a single writer replaces a fixed sample
+/// with its existing values. Bound the offered rate in both records and bytes.
+fn steady_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Vec<u8>)]) {
+    let updates: Vec<_> = {
+        let mut reader = engine.reader();
+        sample
+            .iter()
+            .take(256)
+            .map(|(id, key)| {
+                (
+                    *id,
+                    key,
+                    reader
+                        .get(&spaces[usize::from(*id)], key)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec(),
+                )
+            })
+            .collect()
+    };
+    let bytes: usize = updates.iter().map(|(_, k, v)| k.len() + v.len()).sum();
+    let rate = (20_000usize)
+        .min((16 << 20) * updates.len() / bytes.max(1))
+        .max(1);
+    metric("steady_target_ops_s", rate);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let start = Instant::now();
+            let mut written = 0;
+            while !stop.load(Relaxed) && start.elapsed() < READ_WINDOW * 3 {
+                let (id, key, value) = &updates[written % updates.len()];
+                spaces[usize::from(*id)].put(key, value).unwrap();
+                written += 1;
+                if written % 16 == 0 {
+                    let due = Duration::from_secs_f64(written as f64 / rate as f64);
+                    std::thread::sleep(due.saturating_sub(start.elapsed()));
+                }
+            }
+            (written, start.elapsed().as_secs_f64())
+        });
+        run_get_phase(engine, spaces, sample, 1, "steady_get_1t");
+        run_scan_phase(engine, spaces, sample, 1, "steady_short_scan_1t", true);
+        stop.store(true, Relaxed);
+        let (written, elapsed) = writer.join().unwrap();
+        metric("steady_write_ops_s", written as f64 / elapsed);
+    });
+}
+
+/// The settled footprint, split: engine accounting, each stripe's runs and
 /// the live logical data they hold; optionally runs the settled read phase.
 fn footprint(
     engine: &Engine,
@@ -733,17 +827,18 @@ fn footprint(
         ("reader", s.reader_bytes),
         ("build_output", s.build_output_bytes),
         ("build_workspace", s.build_workspace_bytes),
-        ("level0_runs", s.level0_runs),
-        ("levels", s.levels),
+        ("max_waiting_rows", s.max_waiting_rows),
+        ("waiting_files", s.waiting_files),
+        ("max_stripes", s.max_stripes),
     ] {
         metric(name, value);
     }
     println!(
-        "level,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
+        "stripe,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
     );
-    for (i, l) in diagnostics::levels(engine).iter().enumerate() {
+    for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
         println!(
-            "level,{i},{},{},{},{},{},{},{},{},{},{}",
+            "stripe,{i},{},{},{},{},{},{},{},{},{},{}",
             l.runs,
             l.records,
             l.raw,
@@ -841,10 +936,18 @@ fn footprint(
 
         if !get_sample.is_empty() {
             run_get_phase(engine, spaces, &get_sample, 1, "get_1t");
-            run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
+            if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none() {
+                run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
+            }
         }
 
-        if !scan_sample.is_empty() {
+        if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some() && !get_sample.is_empty()
+        {
+            run_scan_phase(engine, spaces, &get_sample, 1, "short_scan_1t", true);
+        }
+
+        if !scan_sample.is_empty() && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
+        {
             {
                 let mut reader = engine.reader();
                 let mut rec_sum = 0u64;
@@ -859,8 +962,12 @@ fn footprint(
                 metric("scan_check_records", rec_sum);
                 metric("scan_check_bytes", bytes_sum);
             }
-            run_scan_phase(engine, spaces, &scan_sample, 1, "scan_1t");
-            run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t");
+            run_scan_phase(engine, spaces, &scan_sample, 1, "scan_1t", false);
+            run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t", false);
+        }
+
+        if std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some() && !get_sample.is_empty() {
+            steady_reads(engine, spaces, &get_sample);
         }
 
         drop(get_sample);

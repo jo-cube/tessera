@@ -10,12 +10,6 @@ pub struct TreeWork {
     pub comparisons: usize,
     /// Probes that fetch a key from the arena, excluding result fetching.
     pub arena_reads: usize,
-    /// Tree nodes actually cloned on write.
-    pub cow_nodes: usize,
-    /// Requested node and buffer bytes for those clones.
-    pub cow_node_bytes: usize,
-    /// Used payload bytes copied from shared partial chunks.
-    pub cow_chunk_bytes: usize,
 }
 
 thread_local! {
@@ -45,15 +39,4 @@ pub(super) fn compare(arena: bool) {
         w.comparisons += 1;
         w.arena_reads += usize::from(arena);
     });
-}
-
-pub(super) fn copied(bytes: usize) {
-    count(|w| {
-        w.cow_nodes += 1;
-        w.cow_node_bytes += bytes;
-    });
-}
-
-pub(super) fn chunk(bytes: usize) {
-    count(|w| w.cow_chunk_bytes += bytes);
 }

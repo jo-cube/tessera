@@ -1,0 +1,1474 @@
+use super::*;
+
+fn engine(threads: usize) -> Engine {
+    let options = Options {
+        memtable_size: 8 << 10,
+        background_threads: threads,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    Engine::start(core, &options, None, None).unwrap()
+}
+
+#[test]
+fn ordered_and_overlapping_tables_publish_in_every_space() {
+    for workers in [1, 5] {
+        let engine = engine(workers);
+        let a = engine.keyspace("a").unwrap();
+        let b = engine.keyspace("b").unwrap();
+        for i in 0..48u32 {
+            let k = i.to_be_bytes();
+            let mut batch = WriteBatch::new();
+            batch.put(&a, &k, &[i as u8; 500]);
+            batch.put(&b, b"k", &k);
+            if i % 3 == 0 {
+                batch.delete(&b, b"k");
+            }
+            if i % 2 == 0 {
+                engine.write(&batch).unwrap()
+            } else {
+                engine.write_each(&batch).unwrap()
+            }
+            engine.flush().unwrap();
+            assert_eq!(a.get(&k).unwrap(), Some(vec![i as u8; 500]));
+            assert_eq!(b.get(b"k").unwrap(), (i % 3 != 0).then(|| k.to_vec()));
+        }
+        engine.wait_for_compaction().unwrap();
+        for i in 0..48u32 {
+            assert_eq!(a.get(&i.to_be_bytes()).unwrap(), Some(vec![i as u8; 500]));
+        }
+        assert_eq!(b.get(b"k").unwrap(), Some(47u32.to_be_bytes().to_vec()));
+        engine.close().unwrap();
+    }
+}
+
+type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn check(reader: &mut Reader<'_>, ks: &Keyspace, expected: &Map) {
+    let mut scan = reader.range(ks, ..);
+    for (key, value) in expected {
+        assert_eq!(
+            scan.next().unwrap(),
+            Some((key.as_slice(), value.as_slice()))
+        );
+    }
+    assert_eq!(scan.next().unwrap(), None);
+    drop(scan);
+    let keys: Vec<_> = (0..3).flat_map(|a| (0..24).map(move |b| [a, b])).collect();
+    for k in &keys {
+        assert_eq!(
+            reader.get(ks, k).unwrap(),
+            expected.get(&k[..]).map(Vec::as_slice)
+        );
+    }
+    let hits = reader.multi_get(ks, &keys).unwrap();
+    for (k, v) in keys.iter().zip(hits.iter()) {
+        assert_eq!(*v, expected.get(&k[..]).map(Vec::as_slice));
+    }
+}
+
+#[test]
+fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
+    use crate::test_support::Rng;
+    let e = engine(4);
+    let pool = e.core.waves.as_ref();
+    let mut spaces = ["a", "b", "c"].map(|n| e.keyspace(n).unwrap());
+    let mut maps = [Map::new(), Map::new(), Map::new()];
+    for round in 0..9u64 {
+        let snap = e.snapshot();
+        let old = spaces.clone();
+        let before = maps.clone();
+        // Each writer owns a disjoint prefix. Replay in any writer order.
+        let logs = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..3u8)
+                .map(|writer| {
+                    let (e, spaces) = (&e, &spaces);
+                    scope.spawn(move || {
+                        let mut rng = Rng(round * 3 + u64::from(writer) + 35);
+                        let mut log = Vec::new();
+                        for _ in 0..28 {
+                            let mut b = WriteBatch::new();
+                            for _ in 0..4 {
+                                let i = rng.below(spaces.len());
+                                let k = vec![writer, rng.below(24) as u8];
+                                let v = (rng.below(5) != 0)
+                                    .then(|| vec![rng.next() as u8; rng.below(180)]);
+                                if let Some(value) = &v {
+                                    b.put(&spaces[i], &k, value)
+                                } else {
+                                    b.delete(&spaces[i], &k)
+                                }
+                                log.push((i, k, v));
+                            }
+                            if rng.below(2) == 0 {
+                                e.write_each(&b).unwrap()
+                            } else {
+                                e.write(&b).unwrap()
+                            }
+                        }
+                        log
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .flat_map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (i, k, v) in logs {
+            if let Some(value) = v {
+                maps[i].insert(k, value);
+            } else {
+                maps[i].remove(&k);
+            }
+        }
+        e.flush().unwrap();
+        if round == 3 {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counter = attempts.clone();
+            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+                if piece.kind == Kind::Flush && counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(CompactionError::Stale);
+                }
+                Ok(())
+            }));
+            spaces[1].put(b"retry", b"kept").unwrap();
+            maps[1].insert(b"retry".to_vec(), b"kept".to_vec());
+            assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
+            check(&mut e.reader(), &spaces[1], &maps[1]);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            e.wait_for_compaction().unwrap();
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            *pool.before.lock().unwrap() = None;
+        }
+        if round % 3 == 2 {
+            assert!(e.drop_keyspace("a").unwrap());
+            assert_eq!(
+                old[0].get(b"").unwrap_err().kind(),
+                ErrorKind::KeyspaceDropped
+            );
+            spaces[0] = e.keyspace("a").unwrap();
+            maps[0].clear();
+        }
+        for i in 0..3 {
+            check(&mut snap.reader(), &old[i], &before[i]);
+            check(&mut e.reader(), &spaces[i], &maps[i]);
+        }
+    }
+    e.wait_for_compaction().unwrap();
+    let s = pool.state.lock().unwrap();
+    assert!(s.deadlines.is_empty() && s.planner.idle());
+    assert_eq!(s.violations, 0);
+    drop(s);
+    let snap = e.snapshot();
+    e.close().unwrap();
+    for (ks, map) in spaces.iter().zip(maps.iter()) {
+        check(&mut snap.reader(), ks, map);
+    }
+}
+
+#[test]
+fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
+    use std::sync::mpsc;
+    let e = engine(1);
+    let ks = e.keyspace("g").unwrap();
+    let mut map = Map::new();
+    // These compressible values span multiple raw intervals while
+    // reserving less than a table, so the gather starts at settle.
+    for n in 0..14u8 {
+        for i in 0..4u8 {
+            let key = vec![0, i, n];
+            let value = vec![n; 1500];
+            ks.put(&key, &value).unwrap();
+            map.insert(key, value);
+        }
+        e.flush().unwrap();
+    }
+    let (ready, here) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let finished = ready.clone();
+    let go = Mutex::new(go);
+    let pool = e.core.waves.as_ref();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        if piece.kind == Kind::Gather && piece.index == 1 {
+            ready.send(true).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    }));
+    let snap = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let result = e.wait_for_compaction();
+            let _ = finished.send(false);
+            result
+        });
+        assert!(here.recv().unwrap(), "the gather needs a second interval");
+        let snap = e.snapshot();
+        let removed = e.drop_keyspace("g");
+        resume.send(()).unwrap();
+        drain.join().unwrap().unwrap();
+        assert!(removed.unwrap());
+        snap
+    });
+    let new = e.keyspace("g").unwrap();
+    assert_eq!(new.get(&[0, 0]).unwrap(), None);
+    check(&mut snap.reader(), &ks, &map);
+    e.close().unwrap();
+}
+
+#[test]
+fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
+    let e = engine(2);
+    let ks = e.keyspace("panic").unwrap();
+    let pool = e.core.waves.as_ref();
+    *pool.before.lock().unwrap() = Some(Arc::new(|_| panic!("injected wave failure")));
+    ks.put(b"k", b"v").unwrap();
+    assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(pool.status().failures, 1);
+    assert!(!pool.status().running);
+    *pool.before.lock().unwrap() = None;
+    ks.put(b"next", b"ok").unwrap();
+    e.flush().unwrap();
+    assert!(matches!(
+        e.wait_for_compaction(),
+        Err(BackgroundError::Panicked(_))
+    ));
+    assert!(pool.status().running);
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(ks.get(b"next").unwrap().unwrap(), b"ok");
+    assert_eq!(e.clone().close().unwrap_err().kind(), ErrorKind::Background);
+    e.close().unwrap();
+}
+
+#[test]
+fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
+    let e = engine(1);
+    let ks = e.ks();
+    let pool = e.core.waves.as_ref();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+        }
+        Ok(())
+    }));
+    ks.put(b"k", b"v").unwrap();
+    assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        ks.put(b"next", b"lost").unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert_eq!(ks.get(b"next").unwrap(), None);
+    assert_eq!(ks.put_seq(b"next", b"ok").unwrap(), 2);
+    e.flush().unwrap();
+    assert!(pool.status().running);
+    assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
+    assert_eq!(ks.get(b"next").unwrap().unwrap(), b"ok");
+    e.close().unwrap();
+}
+
+#[test]
+fn a_damaged_fold_reports_corruption_to_the_next_writer() {
+    let e = engine(1);
+    let ks = e.ks();
+    for value in [1, 2] {
+        let mut batch = WriteBatch::new();
+        for i in 0..128u8 {
+            batch.put(&ks, &[i], &[value; 1500]);
+        }
+        e.ingest_sorted(&batch).unwrap();
+        if value == 1 {
+            e.damage_largest_run(&ks);
+        }
+    }
+    let err = e.wait_for_compaction().unwrap_err();
+    assert_eq!(Error::from(err).kind(), ErrorKind::Corruption);
+    assert_eq!(
+        ks.put(b"next", b"lost").unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(e.core.current_seq(), 2);
+}
+
+#[test]
+fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
+    use crate::test_support::wait_until;
+    use std::sync::mpsc;
+    for kind in [Kind::Flush, Kind::Merge, Kind::Gather, Kind::Fold] {
+        for close in [true, false] {
+            let e = engine(1);
+            let core = e.core.clone();
+            let ks = e.ks();
+            let pool = core.waves.as_ref();
+            let (entered, here) = mpsc::channel();
+            let (resume, go) = mpsc::channel();
+            let go = Mutex::new(go);
+            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+                if piece.kind == kind {
+                    entered.send(()).unwrap();
+                    go.lock().unwrap().recv().unwrap();
+                }
+                Ok(())
+            }));
+            match kind {
+                Kind::Flush => {
+                    for n in 0..2 {
+                        ks.put(b"k", &[n]).unwrap();
+                        assert_eq!(core.freeze_if(|_| true), Some(true));
+                    }
+                    assert!(!core.cohorts.has_room());
+                }
+                Kind::Merge | Kind::Gather => {
+                    for n in 0..if kind == Kind::Merge { 8 } else { 1 } {
+                        for i in (0..4).rev() {
+                            ks.put(&[i], &[n]).unwrap();
+                        }
+                        e.flush().unwrap();
+                    }
+                    if kind == Kind::Gather {
+                        pool.quiet_now();
+                    }
+                }
+                Kind::Fold => {
+                    for n in 0..2 {
+                        let mut batch = WriteBatch::new();
+                        for i in 0..128 {
+                            batch.put(&ks, &[i], &[n; 1500]);
+                        }
+                        e.ingest_sorted(&batch).unwrap();
+                    }
+                    pool.quiet_now();
+                }
+            }
+            here.recv().unwrap();
+            let blocked = if close && kind == Kind::Flush {
+                ks.put(b"active", &[1; 6000]).unwrap();
+                let writer = ks.clone();
+                let seq = core.current_seq();
+                let task = std::thread::spawn(move || writer.put(b"next", &[2; 4000]));
+                wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) != 0);
+                Some((task, seq))
+            } else {
+                None
+            };
+            drop(ks);
+            let shutdown = std::thread::spawn(move || {
+                if close {
+                    e.close().unwrap();
+                } else {
+                    drop(e);
+                }
+            });
+            wait_until(|| pool.state.lock().unwrap().stop);
+            if let Some((writer, seq)) = blocked {
+                assert_eq!(
+                    writer.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::Stopped
+                );
+                assert_eq!(core.current_seq(), seq);
+            }
+            assert!(!shutdown.is_finished());
+            resume.send(()).unwrap();
+            shutdown.join().unwrap();
+            assert_eq!(Arc::strong_count(&core), 1);
+        }
+    }
+}
+
+#[test]
+fn full_outputs_split_between_distinct_winners() {
+    let e = engine(1);
+    let mut f = waiting::values::Flush::new(Codec::None, None);
+    let keys = [b"a", b"a", b"b", b"c"];
+    let input = f
+        .flush(
+            &e.core.chunks,
+            keys.iter().enumerate().map(|(i, k)| Record {
+                key: *k,
+                seq: 4 - i as u64,
+                value: Value::Tombstone,
+            }),
+        )
+        .unwrap();
+    let parts = waiting::split_full(&[input], waiting::Span::default(), &mut |span| {
+        if span.hi.is_none() && span.lo.is_empty() {
+            return Err(crate::block::BuildError::RunFull.into());
+        }
+        Ok(vec![span.lo.to_vec()])
+    })
+    .unwrap();
+    assert_eq!(parts, vec![vec![], b"b".to_vec()]);
+}
+
+#[test]
+fn a_single_slice_advances_the_high_key_before_the_next_table_starts() {
+    let mut p = Planner::new(Limits::new(4096, 2));
+    let first = p.add_table(1);
+    let second = p.add_table(1);
+    let piece = p.claim().unwrap();
+    assert_eq!((piece.job, piece.of), (first, 1));
+    p.preparing(piece, true);
+    assert!(!p.ready());
+    assert!(p.claim().is_none());
+    p.preparing(piece, false);
+    assert_eq!(p.claim().unwrap().job, second);
+}
+
+#[test]
+fn deleted_high_keys_prevent_an_ordered_extension() {
+    let e = engine(2);
+    let ks = e.keyspace("above").unwrap();
+    ks.delete(b"z").unwrap();
+    e.flush().unwrap();
+    ks.put(b"a", b"valid").unwrap();
+    e.flush().unwrap();
+    let pool = e.core.waves.as_ref();
+    assert_eq!(
+        pool.state.lock().unwrap().spaces[&ks.id()].high.as_deref(),
+        Some(&b"z"[..])
+    );
+    e.wait_for_compaction().unwrap();
+    assert_eq!(ks.get(b"a").unwrap().unwrap(), b"valid");
+    assert_eq!(ks.get(b"z").unwrap(), None);
+    e.close().unwrap();
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostics_settled_reads_share_no_writes_after_warmup() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    a.put(b"k", b"value").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let mut reader = e.reader();
+    let mut probe = || {
+        assert_eq!(reader.get(&a, b"k").unwrap(), Some(&b"value"[..]));
+        assert!(reader.get(&b, b"k").unwrap().is_none());
+        assert!(reader.range(&a, ..).next().unwrap().is_some());
+        assert!(reader.prefix(&b, b"k").next().unwrap().is_none());
+    };
+    probe();
+    let before = shared_writes::this_thread();
+    for _ in 0..100 {
+        probe();
+    }
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
+}
+
+/// A new reader, which has every source still to find, reads while the
+/// scheduler's lock and the engine's state lock are held.
+#[test]
+fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
+    let e = engine(2);
+    let ks = e.keyspace("a").unwrap();
+    ks.put(b"run", b"1").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    for table in [false, true] {
+        if table {
+            ks.put(b"table", b"2").unwrap();
+        }
+        let partitions = e.core.write_all_partitions();
+        let shared = e.core.write_shared();
+        let scheduler = e.core.waves.as_ref().state.lock().unwrap();
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut reader = e.reader();
+                let hit = reader.get(&ks, b"run").unwrap().is_some();
+                let keys: &[&[u8]] = &[b"run", b"table", b"run"];
+                let values = reader.multi_get(&ks, keys).unwrap();
+                assert_eq!(values[0], Some(b"1".as_slice()));
+                assert_eq!(values[1], table.then_some(b"2".as_slice()));
+                assert_eq!(values[2], values[0]);
+                drop(values);
+                let mut scan = reader.range(&ks, ..);
+                let mut rows = 0;
+                while scan.next().unwrap().is_some() {
+                    rows += 1;
+                }
+                done.send((hit, rows)).unwrap();
+            });
+            let seen = read.recv_timeout(crate::test_support::HANG_GUARD);
+            drop(scheduler);
+            drop(shared);
+            drop(partitions);
+            assert_eq!(seen, Ok((true, 1 + usize::from(table))));
+        });
+    }
+}
+
+#[test]
+fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    a.put(b"k", b"one").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let old = Arc::downgrade(&e.core.waves.as_ref().picture(a.id()).unwrap());
+    let mut idle = e.reader();
+    let mut reader = e.reader();
+    assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"one"[..]));
+    let mut scan = reader.range(&a, ..);
+    a.delete(b"k").unwrap();
+    let pause = e.core.cohorts.pause_worker();
+    assert_eq!(e.core.freeze_if(|_| true), Some(true));
+    let deleted = e.snapshot();
+    assert!(idle.get(&a, b"k").unwrap().is_none());
+    assert!(deleted.reader().range(&a, ..).next().unwrap().is_none());
+    a.put(b"k", b"two").unwrap();
+    assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    drop(pause);
+    e.flush().unwrap();
+    assert!(deleted.reader().get(&a, b"k").unwrap().is_none());
+    drop(deleted);
+    let mut latest = e.reader().unpooled();
+    assert_eq!(latest.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    assert_eq!(latest.counters().blocks_loaded, 1);
+    drop(latest);
+    assert_eq!(scan.next().unwrap().unwrap().1, b"one");
+    drop(scan);
+    assert_eq!(reader.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    crate::test_support::wait_until(|| old.upgrade().is_none());
+    assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"two"[..]));
+    e.drop_keyspace("a").unwrap();
+    assert_eq!(
+        idle.get(&a, b"k").unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    assert_eq!(
+        reader.range(&a, ..).next().unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+}
+
+#[test]
+fn consecutive_scans_follow_an_active_tail_and_keep_frozen_cuts() {
+    use crate::test_support::Rng;
+    let e = engine(2);
+    let ks = e.keyspace("tail").unwrap();
+    let other = e.keyspace("other").unwrap();
+    ks.put(b"a", b"old").unwrap();
+    other.put(b"a", b"other").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let mut reader = e.reader();
+    let mut map = Map::from([(b"a".to_vec(), b"old".to_vec())]);
+    let mut rng = Rng(460);
+    for round in 0..60 {
+        let k = vec![b'a' + rng.below(12) as u8];
+        if rng.below(4) == 0 {
+            ks.delete(&k).unwrap();
+            map.remove(&k);
+        } else {
+            ks.put(&k, &[round]).unwrap();
+            map.insert(k, vec![round]);
+        }
+        let mut scan = reader.range(&ks, ..);
+        if round % 7 == 0 {
+            e.flush().unwrap();
+        }
+        for (key, value) in &map {
+            assert_eq!(scan.next().unwrap(), Some((&key[..], &value[..])));
+        }
+        assert_eq!(scan.next().unwrap(), None);
+        drop(scan);
+        assert_eq!(
+            reader.range(&other, ..).next().unwrap().unwrap().1,
+            b"other"
+        );
+        let lo = vec![b'a' + rng.below(6) as u8];
+        let hi = vec![b'g' + rng.below(6) as u8];
+        {
+            let mut range = reader.range(&ks, lo.clone()..hi.clone());
+            for (key, value) in map.range(lo..hi) {
+                assert_eq!(range.next().unwrap(), Some((&key[..], &value[..])));
+            }
+            assert_eq!(range.next().unwrap(), None);
+        }
+        for _ in 0..2 {
+            let mut scan = reader.prefix(&ks, b"");
+            for (key, value) in &map {
+                assert_eq!(scan.next().unwrap(), Some((&key[..], &value[..])));
+            }
+            assert_eq!(scan.next().unwrap(), None);
+        }
+    }
+    e.drop_keyspace("tail").unwrap();
+    assert_eq!(
+        reader.range(&ks, ..).next().unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    e.clone().close().unwrap();
+    assert_eq!(
+        reader.range(&other, ..).next().unwrap_err().kind(),
+        ErrorKind::Stopped
+    );
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostics_unchanged_tail_scans_reuse_their_table_and_picture_pins() {
+    let e = engine(2);
+    let ks = e.keyspace("tail").unwrap();
+    ks.put(b"a", b"old").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    ks.put(b"b", b"new").unwrap();
+    let mut reader = e.reader();
+    let mut probe = || {
+        let mut scan = reader.range(&ks, ..);
+        assert_eq!(scan.next().unwrap().unwrap().1, b"old");
+        assert_eq!(scan.next().unwrap().unwrap().1, b"new");
+    };
+    probe();
+    let before = shared_writes::this_thread();
+    for _ in 0..100 {
+        probe();
+    }
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
+}
+
+#[test]
+fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
+    // Inspect the just-published file before this worker can gather it.
+    let e = engine(1);
+    let flush = |space: &Keyspace, waiting: bool| {
+        let id = space.id();
+        let core = e.core.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+            let picture = core.waves.as_ref().picture(id).unwrap();
+            tx.send(picture.waiting_rows() > 0).unwrap();
+        }));
+        assert!(e.flush().unwrap().held_bytes > 0);
+        assert_eq!(rx.recv().unwrap(), waiting);
+    };
+    let random = e.keyspace("random").unwrap();
+    let ordered = e.keyspace("ordered").unwrap();
+    for i in (0..64u8).rev() {
+        random.put(&[i], &[i]).unwrap();
+    }
+    flush(&random, true);
+    for i in 0..64u8 {
+        ordered.put(&[i], &[i]).unwrap();
+    }
+    flush(&ordered, false);
+    for i in 0..64u8 {
+        random.put(&[i], &[i + 1]).unwrap();
+    }
+    flush(&random, true);
+    e.wait_for_compaction().unwrap();
+    for i in 0..64u8 {
+        assert_eq!(random.get(&[i]).unwrap(), Some(vec![i + 1]));
+        assert_eq!(ordered.get(&[i]).unwrap(), Some(vec![i]));
+    }
+}
+
+#[test]
+fn a_single_piece_gather_invalidates_readers_once() {
+    let e = engine(2);
+    let ks = e.keyspace("changes").unwrap();
+    ks.put(b"z", b"first").unwrap();
+    e.flush().unwrap();
+    let before = e.core.dir_version();
+    ks.put(b"a", b"second").unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    // The freeze, its publication, one gather and one fold of two equally
+    // sized stripes.
+    assert_eq!(e.core.dir_version() - before, 4);
+    assert_eq!(ks.get(b"a").unwrap().unwrap(), b"second");
+    assert_eq!(ks.get(b"z").unwrap().unwrap(), b"first");
+}
+
+#[test]
+fn ordered_deletions_above_the_watermark_need_no_packed_file() {
+    let e = engine(2);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    a.put(b"a", b"value").unwrap();
+    e.flush().unwrap();
+    let before = e.engine_stats().run_bytes;
+    assert!(before > 0);
+    for key in [b"b", b"c", b"d"] {
+        a.delete(key).unwrap();
+        b.delete(key).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    assert_eq!(e.engine_stats().run_bytes, before);
+    assert_eq!(a.get(b"a").unwrap(), Some(b"value".to_vec()));
+    for key in [b"b", b"c", b"d"] {
+        assert_eq!(a.get(key).unwrap(), None);
+        assert_eq!(b.get(key).unwrap(), None);
+    }
+}
+
+#[test]
+fn bottom_stripes_omit_key_filters() {
+    let e = engine(2);
+    let ordered = e.keyspace("ordered").unwrap();
+    let random = e.keyspace("random").unwrap();
+    for i in 0..64u8 {
+        ordered.put(&[i], &[i; 64]).unwrap();
+    }
+    for i in (0..64u8).rev() {
+        random.put(&[i], &[i; 64]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pool = e.core.waves.as_ref();
+    for ks in [&ordered, &random] {
+        let pic = pool.picture(ks.id()).unwrap();
+        assert_eq!(pic.filtered_files(), vec![(true, 0)]);
+    }
+    e.close().unwrap();
+
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let captured = Arc::new(DictionaryContext::default()).capture();
+    for count in [1_000u32, 10_000] {
+        let mut builder = packed(&e.core, &captured, false, crate::PrefixFilter::None);
+        for i in 0..count {
+            builder
+                .add_catalog(&i.to_be_bytes(), 1, Value::Tombstone)
+                .unwrap();
+        }
+        let run = builder.finish();
+        assert_eq!(run.filter().is_some(), count == 1_000);
+        assert!(run.filter_build_bytes() + run.filter_bytes() <= filter_workspace(limit));
+        for i in 0..count {
+            assert!(!run.excludes(&i.to_be_bytes(), &mut None));
+        }
+    }
+    e.close().unwrap();
+}
+
+#[test]
+fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
+    let options = Options {
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("views").unwrap();
+    // Key-heavy records (keys composed of distinct random vocabulary tokens
+    // and 4-byte values) where values alone cannot train a useful dictionary.
+    let vocab: Vec<String> = (0..256u64)
+        .map(|w| {
+            let mut r = crate::test_support::Rng(w + 1);
+            format!("{:016x}{:016x}", r.next(), r.next())
+        })
+        .collect();
+    let mut rng = crate::test_support::Rng(7);
+    let mut sample_key = Vec::new();
+    for i in 0..16_000u32 {
+        let key = format!(
+            "{:08x}/{}/{}/{}",
+            rng.next() as u32,
+            vocab[rng.below(vocab.len())],
+            vocab[rng.below(vocab.len())],
+            vocab[rng.below(vocab.len())],
+        );
+        if i == 0 {
+            sample_key = key.as_bytes().to_vec();
+        }
+        ks.put(key.as_bytes(), &i.to_be_bytes()).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pool = e.core.waves.as_ref();
+    let active = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("key-heavy records should adopt a packed-block dictionary");
+    let pic = pool.picture(ks.id()).unwrap();
+    assert!(
+        pic.stale_dict_stripes(Some(active.id))
+            .iter()
+            .all(|&(_, stale)| stale == 0),
+        "files written before adoption should be refreshed with the new dictionary"
+    );
+    assert_eq!(
+        ks.get(&sample_key).unwrap(),
+        Some(0u32.to_be_bytes().to_vec())
+    );
+    drop(ks);
+    let dir = crate::test_support::Scratch::new("bounded-dictionary");
+    e.checkpoint_to(&dir.0).unwrap();
+    e.close().unwrap();
+
+    // A bounded open inspects compressed frame headers before decoding.
+    let limited = Options {
+        memory_limit: Some(64 << 20),
+        ..options
+    };
+    let (core, _) = checkpoint::recover(&dir.0, &limited).unwrap().unwrap();
+    let reopened = Engine::start(core, &limited, None, None).unwrap();
+    let views = reopened.existing_keyspace("views").unwrap().unwrap();
+    assert_eq!(
+        views.get(&sample_key).unwrap(),
+        Some(0u32.to_be_bytes().to_vec())
+    );
+}
+
+#[test]
+fn dictionary_retrains_on_drift_in_waves() {
+    let options = Options {
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    core.dictionary_window_min
+        .store(512 << 10, Ordering::Relaxed);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("drift").unwrap();
+    let make = |gen_id: u64, i: u32| {
+        let mut random = crate::test_support::Rng(u64::from(i));
+        let mut out = format!("{i}:");
+        for field in 0..24u64 {
+            let word = random.next() % 128;
+            let mut vocabulary = crate::test_support::Rng((gen_id << 40) | (field << 20) | word);
+            out.push_str(&format!("{:016x} ", vocabulary.next()));
+        }
+        out.into_bytes()
+    };
+    for i in 0..3500u32 {
+        ks.put(&i.to_be_bytes(), &make(0, i)).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let first = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("first schema adopts a dictionary")
+        .id;
+    // Overwrite the key range with a disjoint vocabulary until enough
+    // encoded bytes accumulate past the drift window.
+    for round in 0..8u32 {
+        for i in 0..3500u32 {
+            let v = make(1, round * 3500 + i);
+            ks.put(&i.to_be_bytes(), &v).unwrap();
+        }
+        e.flush().unwrap();
+        e.wait_for_compaction().unwrap();
+    }
+    let second = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .active()
+        .expect("drifted schema keeps a dictionary")
+        .id;
+    assert_ne!(
+        first, second,
+        "drift should retrain and adopt a new dictionary"
+    );
+    e.close().unwrap();
+}
+
+#[test]
+fn kept_tombstones_in_upper_stripe_count_as_dead_and_fold_to_bottom() {
+    let options = Options {
+        memtable_size: 4 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("tombstones").unwrap();
+    // Create a small bottom stripe first.
+    for i in 0..32u32 {
+        ks.put(&i.to_be_bytes(), &[b'a'; 64]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    // Write and delete many keys overlapping the bottom stripe's range so the
+    // second wave keeps tombstones before folding to the bottom.
+    for i in 0..2048u32 {
+        let k = [0u8, 0, (i >> 8) as u8, i as u8];
+        if i >= 32 {
+            ks.delete(&k).unwrap();
+        }
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let pic = e.core.waves.as_ref().picture(ks.id()).unwrap();
+    assert_eq!(pic.filtered_files(), vec![(true, 0)]);
+    let mut reader = e.reader();
+    let mut count = 0;
+    let mut scan = reader.prefix(&ks, b"");
+    while scan.next().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 32);
+    drop(scan);
+    drop(reader);
+    e.close().unwrap();
+}
+
+#[test]
+fn settling_does_not_advance_the_quiet_fold_deadline() {
+    for limit in [None, Some(32 << 20)] {
+        check_quiet_fold(limit);
+    }
+}
+
+fn check_quiet_fold(memory_limit: Option<usize>) {
+    let options = Options {
+        memory_limit,
+        memtable_size: 1 << 20,
+        background_threads: 2,
+        compression: crate::Compression::Uncompressed,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("timed").unwrap();
+    let id = ks.id();
+    let pool = e.core.waves.as_ref();
+    for i in 0..512u32 {
+        ks.put(&i.to_be_bytes(), &[0; 128]).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let key = 1u32.to_be_bytes();
+    let old = e.snapshot();
+    for value in [1, 2] {
+        ks.put(&key, &[value]).unwrap();
+        e.flush().unwrap();
+        e.wait_for_compaction().unwrap();
+    }
+    let deadline = || pool.state.lock().unwrap().spaces[&id].tidy.unwrap().0;
+    let first = deadline();
+    assert!(!pool.status().busy);
+    assert_eq!(pool.pending_folds(), 1);
+    assert_eq!(e.engine_stats().waiting_files, 0);
+    assert!(e.engine_stats().max_stripes > 1);
+    let files = pool.picture(id).unwrap().filtered_files();
+    assert_eq!(files[0], (true, 0));
+    assert!(files[1..].iter().all(|&(_, count)| count > 0));
+    e.wait_for_compaction().unwrap();
+    assert_eq!(deadline(), first);
+    ks.put(&key, &[3]).unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    let at = deadline();
+    {
+        let mut state = pool.state.lock().unwrap();
+        assert_eq!(state.tidies.len(), 1);
+        state.quiet(Some(at - Duration::from_nanos(1)), None);
+        assert!(state.planner.idle());
+        state.quiet(Some(at), None);
+        assert!(!state.planner.idle());
+        assert!(state.tidies.is_empty());
+    }
+    e.wait_for_compaction().unwrap();
+    assert_eq!(pool.picture(id).unwrap().depth(), 1);
+    assert!(!pool.status().busy);
+    assert_eq!(pool.pending_folds(), 0);
+    assert!(pool.status().passes > 0);
+    assert_eq!(
+        old.reader().get(&ks, &key).unwrap(),
+        Some([0; 128].as_slice())
+    );
+    assert_eq!(ks.get(&key).unwrap().unwrap(), [3]);
+    {
+        let shared = e.core.read_shared();
+        let mut state = pool.state.lock().unwrap();
+        let start = Instant::now();
+        let seq = e.core.current_seq();
+        let live = &shared.keyspaces[&id];
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(Some(start + SILENCE), Some(seq + 1));
+        assert_eq!(state.earliest_deadline(), Some(start + 2 * SILENCE));
+        state.quiet(Some(start + 2 * SILENCE), Some(seq + 1));
+        assert!(state.deadlines.is_empty());
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(Some(start + TAIL_PERIOD), Some(seq + 2));
+        assert!(state.deadlines.is_empty());
+        state.writing(&e.core, id, live, start, Writers::Light);
+        state.quiet(None, None);
+        assert!(state.deadlines.is_empty());
+    }
+    e.close().unwrap();
+}
+
+#[test]
+fn quiet_active_tail_flushes_and_settles_after_silence() {
+    for partitions in [None, Some(8)] {
+        let options = Options {
+            memtable_size: 32 << 10,
+            background_threads: 2,
+            partition_key: if partitions.is_some() {
+                PartitionKey::WholeKey
+            } else {
+                PartitionKey::Prefix(0)
+            },
+            partitions,
+            ..Options::default()
+        };
+        let mut core = Core::new(&options);
+        core.waves.as_mut().tail_period = Duration::from_millis(25);
+        let e = Engine::start(core, &options, None, None).unwrap();
+        let ks = e.keyspace("quiet").unwrap();
+        // Cross 1/8 of the 32 KiB budget with single-key puts across all
+        // partitions without filling the table.
+        for i in 0..80u32 {
+            ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
+        }
+        let stats = e.engine_stats();
+        assert!(stats.active.charged >= e.core.quiet_tail_min());
+        crate::test_support::wait_until(|| {
+            let s = e.engine_stats();
+            s.active.charged == 0 && s.memtable_bytes == 0
+        });
+        for i in 0..80u32 {
+            assert_eq!(ks.get(&i.to_be_bytes()).unwrap(), Some(vec![b'q'; 100]));
+        }
+        e.close().unwrap();
+    }
+}
+
+#[test]
+fn low_rate_trickle_flushes_at_tail_floor_without_silence() {
+    let options = Options {
+        memtable_size: 64 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let mut core = Core::new(&options);
+    core.waves.as_mut().tail_period = Duration::from_millis(40);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let ks = e.keyspace("trickle").unwrap();
+    // Cross the 8 KiB tail floor, then trickle tiny writes so the store is
+    // never silent; the trickle rule must flush before reaching 64 KiB.
+    for i in 0..100u32 {
+        ks.put(&i.to_be_bytes(), &[b't'; 100]).unwrap();
+    }
+    let before_flushes = e.core.read_shared().flushes;
+    let mut tick = 0u32;
+    crate::test_support::wait_until(|| {
+        ks.put(b"tick", &tick.to_be_bytes()).unwrap();
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(5));
+        e.core.read_shared().flushes > before_flushes
+    });
+    assert!(
+        e.engine_stats().active.charged < options.memtable_size / 2,
+        "trickle must flush well below the full memtable budget"
+    );
+    assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![b't'; 100]));
+    e.close().unwrap();
+}
+
+#[test]
+fn streaming_flush_drops_empty_space_tombstones_and_preserves_multi_space_rows() {
+    let options = Options {
+        memtable_size: 32 << 10,
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let e = Engine::start(core, &options, None, None).unwrap();
+    let deletes_only = e.keyspace("deletes_only").unwrap();
+    let ordered = e.keyspace("ordered").unwrap();
+    let random = e.keyspace("random").unwrap();
+
+    // Cohort 0: tombstones only in deletes_only, ascending keys in ordered,
+    // descending/unordered keys + tombstones in random.
+    for i in 0..500u32 {
+        let k = i.wrapping_mul(2654435761).to_be_bytes();
+        deletes_only.delete(&k).unwrap();
+    }
+    for i in 0..100u32 {
+        ordered.put(&i.to_be_bytes(), &[b'o'; 64]).unwrap();
+    }
+    for i in (0..100u32).rev() {
+        random.put(&i.to_be_bytes(), &[b'r'; 64]).unwrap();
+    }
+    random.delete(&50u32.to_be_bytes()).unwrap();
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+
+    assert_eq!(deletes_only.stats().unwrap().stored_bytes, 0);
+    assert!(
+        e.core.read_shared().keyspaces[&deletes_only.id()]
+            .dictionaries
+            .active()
+            .is_none()
+    );
+    assert_eq!(random.get(&50u32.to_be_bytes()).unwrap(), None);
+    assert_eq!(
+        random.get(&49u32.to_be_bytes()).unwrap(),
+        Some(vec![b'r'; 64])
+    );
+
+    // Cohort 1: deletes in random must still hide keys written in cohort 0.
+    for i in 0..50u32 {
+        random.delete(&i.to_be_bytes()).unwrap();
+    }
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+
+    for i in 0..100u32 {
+        let expected = (i > 50).then(|| vec![b'r'; 64]);
+        assert_eq!(random.get(&i.to_be_bytes()).unwrap(), expected);
+        assert_eq!(ordered.get(&i.to_be_bytes()).unwrap(), Some(vec![b'o'; 64]));
+    }
+    e.close().unwrap();
+}
+
+#[test]
+#[cfg(feature = "diagnostics")]
+fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
+    let e = engine(1);
+    let ks = e
+        .keyspace_with(
+            "groups",
+            crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Prefix(1)),
+        )
+        .unwrap();
+    for i in (0..64u8).rev() {
+        ks.put(&[i / 32, i], b"location").unwrap();
+    }
+    // A delayed observer must still see the waiting file even when
+    // the idle deadline would already allow its gather to complete.
+    let (resume, paused) = std::sync::mpsc::channel::<()>();
+    let paused = Mutex::new(paused);
+    let pool = e.core.waves.as_ref();
+    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        if piece.kind == Kind::Gather {
+            let _ = paused.lock().unwrap().recv();
+        }
+        Ok(())
+    }));
+    let flush = e.flush().unwrap();
+    let waiting = diagnostics::stripes(&e);
+    assert_eq!(waiting[0].records, 64);
+    assert!(waiting[0].filters > 0 && waiting[0].prefix_filters > 0);
+    assert_eq!(flush.held_bytes, e.engine_stats().held_bytes);
+    assert!(pool.status().busy);
+    let mut r = e.reader();
+    assert!(r.get(&ks, &[1, 48]).unwrap().is_some());
+    assert!(r.counters().filter_probes > 0);
+    assert_eq!(r.counters().blocks_loaded, 1);
+    *pool.before.lock().unwrap() = None;
+    drop(resume);
+    e.wait_for_compaction().unwrap();
+    let stripes = diagnostics::stripes(&e);
+    let bottom = stripes.last().unwrap();
+    assert_eq!(bottom.records, 64);
+    assert!(bottom.blocks > 0 && bottom.prefix_filters > 0);
+    let stats = e.engine_stats();
+    assert_eq!(stats.build_output_bytes, 0);
+    assert_eq!(stats.filter_bytes, bottom.prefix_filters);
+    assert_eq!(stats.index_bytes, bottom.index);
+    assert_eq!(
+        diagnostics::streaming_shape(&e).stored_bytes,
+        stats.run_bytes
+    );
+    assert_eq!(diagnostics::run_stripes(&e).1.len(), stats.runs);
+    let status = e.background_status();
+    assert_eq!(status.input_bytes, flush.run_bytes as u64);
+    assert_eq!(status.output_bytes, stats.run_bytes as u64);
+    let work = diagnostics::work(&e);
+    assert!(work[0].raw_out > 0 && work[9].raw_in > 0 && work[9].raw_out > 0);
+
+    // Even a group with one repeating value must leave a short first
+    // read bounded, both in the calibration block and in later blocks.
+    let captured = Arc::new(DictionaryContext::default()).capture();
+    let mut builder = packed(&e.core, &captured, true, crate::PrefixFilter::Prefix(1));
+    for i in 0..2048u32 {
+        builder
+            .add_catalog(&i.to_be_bytes(), 1, Value::Bytes(&[0; 128]))
+            .unwrap();
+    }
+    let run = builder.finish();
+    assert!(run.largest_block() <= 24 * e.core.target_block_compressed);
+}
+
+#[test]
+fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
+    let options = Options {
+        background_threads: 2,
+        memory_limit: Some(32 << 20),
+        memtable_size: 1 << 20,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.keyspace("test").unwrap();
+    for i in (0..100u32).rev() {
+        ks.put(&i.to_be_bytes(), &[1; 256]).unwrap();
+    }
+    let ledger = engine.core.chunks.ledger();
+    let pin = ledger.charge(Account::Retained, (31 << 20) - ledger.used());
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let pool = engine.core.waves.as_ref();
+    assert!(pool.state.lock().unwrap().parked);
+    assert!(pool.status().busy);
+    assert!(!pool.eager(&engine.core).unwrap());
+    let scratch = crate::test_support::Scratch::new("parked-wave");
+    let (core, _) = checkpoint_round_trip(&engine, &options, &scratch.0);
+    assert_eq!(
+        core.waves.as_ref().picture(ks.id()).unwrap().waiting_rows(),
+        1
+    );
+    assert!(pool.state.lock().unwrap().parked);
+    let recovered = Engine::start(core, &options, None, None).unwrap();
+    assert_eq!(
+        recovered.ks().get(&0u32.to_be_bytes()).unwrap(),
+        Some(vec![1; 256])
+    );
+    recovered.wait_for_compaction().unwrap();
+    assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![1; 256]));
+    drop(pin);
+    engine.wait_for_compaction().unwrap();
+    assert!(!pool.state.lock().unwrap().parked);
+    assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 0);
+}
+
+fn limited_engine(limit: usize) -> Engine {
+    let options = Options {
+        memory_limit: Some(limit),
+        compression: Compression::Uncompressed,
+        partitions: Some(2),
+        background_threads: 2,
+        ..Options::default()
+    };
+    let core = Core::new(&options);
+    Engine::start(core, &options, None, None).unwrap()
+}
+
+#[test]
+fn a_full_store_refuses_atomically_and_a_dropped_space_releases_only_unpinned_data() {
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let a = e.keyspace("a").unwrap();
+    let b = e.keyspace("b").unwrap();
+    let value = vec![42; 32 << 10];
+    let mut end = 0u32;
+    loop {
+        if let Err(error) = a.put(&end.to_be_bytes(), &value) {
+            assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+            break;
+        }
+        end += 1;
+        assert!(end < 1024);
+    }
+    assert!(end > 512);
+    let seq = e.core.current_seq();
+    let mut batch = WriteBatch::new();
+    batch.delete(&a, &0u32.to_be_bytes());
+    batch.put(&b, b"extra", &value);
+    assert_eq!(e.write(&batch).unwrap_err().kind(), ErrorKind::MemoryLimit);
+    assert_eq!(e.core.current_seq(), seq);
+    assert_eq!(b.get(b"extra").unwrap(), None);
+    let snap = e.snapshot();
+    a.delete(&0u32.to_be_bytes()).unwrap();
+    assert_eq!(a.get(&0u32.to_be_bytes()).unwrap(), None);
+    assert!(e.drop_keyspace("a").unwrap());
+    e.flush().unwrap();
+    e.wait_for_compaction().unwrap();
+    assert_eq!(
+        b.put(b"x", &vec![0; 8 << 20]).unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert_eq!(
+        snap.reader().get(&a, &0u32.to_be_bytes()).unwrap(),
+        Some(&value[..])
+    );
+    assert_eq!(snap.reader().get(&a, &end.to_be_bytes()).unwrap(), None);
+    drop(snap);
+    b.put(b"x", &vec![0; 8 << 20]).unwrap();
+    assert!(e.stats().memory_used < limit);
+}
+
+#[test]
+fn deletes_reopen_a_full_store_while_readers_and_writers_share_it() {
+    let limit = 32 << 20;
+    let e = limited_engine(limit);
+    let budget = e.core.waves.as_ref().budget.unwrap();
+    assert_eq!(budget.cache / (32 << 10), 32);
+    assert!(budget.slot >= 2 * budget.piece + budget.cache + crate::chunk::CHUNK_BYTES);
+    let k = e.keyspace("rows").unwrap();
+    let value = vec![19; 32 << 10];
+    let mut count = 0u32;
+    while k.put(&count.to_be_bytes(), &value).is_ok() {
+        count += 1;
+        assert!(count < 1024);
+    }
+    assert!(count > 512);
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for lane in 0..2 {
+            let (keyspace, start) = (&k, &barrier);
+            scope.spawn(move || {
+                start.wait();
+                for i in (lane..count / 2).step_by(2) {
+                    keyspace.delete(&i.to_be_bytes()).unwrap();
+                }
+            });
+        }
+        barrier.wait();
+        let mut reader = e.reader();
+        for i in count / 2..count {
+            assert_eq!(reader.get(&k, &i.to_be_bytes()).unwrap(), Some(&value[..]));
+        }
+    });
+    // Trigger relief without forcing a manual flush or compaction.
+    k.put(b"extra", &vec![1; 1 << 20]).unwrap();
+    for i in 0..count / 2 {
+        assert_eq!(k.get(&i.to_be_bytes()).unwrap(), None);
+    }
+    assert!(e.stats().memory_used <= limit);
+    let peak = e.core.chunks.ledger().peak_used.load(Ordering::SeqCst);
+    assert!(peak <= limit + limit / 20, "charged {peak} bytes");
+}
+
+/// Inspect recovery before a worker can replace even one interval.
+fn checkpoint_round_trip(e: &Engine, options: &Options, dir: &std::path::Path) -> (Core, u64) {
+    let blocks = || e.core.chunks.counters().blocks_compressed;
+    let before = blocks();
+    let report = e.checkpoint_to(dir).unwrap();
+    assert_eq!(blocks(), before);
+    let (core, _) = checkpoint::recover(dir, options).unwrap().unwrap();
+    assert_eq!(core.chunks.counters().blocks_compressed, 0);
+    let saved = core
+        .checkpoint_into(dir, checkpoint::Metadata::New(b"same"))
+        .unwrap();
+    assert_eq!(saved.runs_written, 0);
+    assert_eq!(saved.runs_reused, report.runs_written);
+    assert!(saved.bytes_reused > 0);
+    (core, report.last_seq)
+}
+
+#[test]
+fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
+    for kind in [Kind::Gather, Kind::Fold] {
+        let e = engine(1);
+        let ks = e.ks();
+        let mut model = Map::new();
+        if kind == Kind::Gather {
+            for n in 0..14u8 {
+                for i in 0..4u8 {
+                    let k = vec![0, i, n];
+                    let v = vec![n; 1500];
+                    ks.put(&k, &v).unwrap();
+                    model.insert(k, v);
+                }
+                e.flush().unwrap();
+            }
+        } else {
+            for v in [1, 2] {
+                let mut batch = WriteBatch::new();
+                for i in 0..128u8 {
+                    batch.put(&ks, &[i], &[v; 1500]);
+                    model.insert(vec![i], vec![v; 1500]);
+                }
+                e.ingest_sorted(&batch).unwrap();
+            }
+        }
+        let pool = e.core.waves.as_ref();
+        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            if piece.kind == kind && piece.index == 1 {
+                Err(CompactionError::Stale)
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(
+            e.wait_for_compaction().is_err(),
+            "{kind:?} needs a second interval"
+        );
+        let snap = e.snapshot();
+        let scratch = crate::test_support::Scratch::new("unfinished-wave");
+        let options = Options {
+            background_threads: 2,
+            memtable_size: 8 << 10,
+            ..Options::default()
+        };
+        let (core, seq) = checkpoint_round_trip(&e, &options, &scratch.0);
+        let resumed = core.waves.as_ref();
+        *resumed.before.lock().unwrap() = Some(Arc::new(move |p| {
+            assert!(p.kind != kind || p.index > 0, "repeated completed interval");
+            Ok(())
+        }));
+        let recovered = Engine::start(core, &options, None, None).unwrap();
+        let space = recovered.ks();
+        check(&mut recovered.reader(), &space, &model);
+        recovered.wait_for_compaction().unwrap();
+        check(&mut recovered.reader(), &space, &model);
+        assert_eq!(space.put_seq(b"new", b"after"), Ok(seq + 1));
+        check(&mut snap.reader(), &ks, &model);
+    }
+}
+
+#[test]
+fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
+    let e = engine(1);
+    let ks = e.ks();
+    let pool = e.core.waves.as_ref();
+    let before = e.snapshot();
+    for turn in 0..3u32 {
+        let mut batch = WriteBatch::new();
+        for i in 0..256u32 {
+            batch.put(&ks, &(turn * 256 + i).to_be_bytes(), &[42; 256]);
+        }
+        let building = e.clone();
+        *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+            assert_eq!(
+                building.engine_stats().build_workspace_bytes,
+                crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED)
+            );
+        }));
+        e.write(&batch).unwrap();
+        let picture = pool.picture(ks.id()).unwrap();
+        assert_eq!(picture.depth(), 1);
+        assert_eq!(picture.waiting_rows(), 0);
+        assert_eq!(
+            picture.packed_runs().iter().map(Run::len).sum::<usize>(),
+            (turn as usize + 1) * 256
+        );
+    }
+    let blocks = || e.core.chunks.counters().blocks_compressed;
+    let built = blocks();
+    assert_ne!(built, 0);
+    e.wait_for_compaction().unwrap();
+    assert_eq!(blocks(), built);
+    assert_eq!(before.reader().get(&ks, &0u32.to_be_bytes()).unwrap(), None);
+    assert_eq!(ks.get(&767u32.to_be_bytes()).unwrap(), Some(vec![42; 256]));
+}
+
+#[test]
+fn refusing_a_bulk_build_releases_all_its_unpublished_runs() {
+    let limit = 8 << 20;
+    let e = limited_engine(limit);
+    let ks = e.ks();
+    let mut batch = WriteBatch::new();
+    for i in 0..256u32 {
+        batch.put(&ks, &i.to_be_bytes(), &[9; 32 << 10]);
+    }
+    let err = e.ingest_sorted(&batch).unwrap_err();
+    assert!(matches!(err, UpdateError::MemoryLimit { .. }));
+    assert_eq!(e.core.current_seq(), 0);
+    assert!(ks.get(&0u32.to_be_bytes()).unwrap().is_none());
+    assert_eq!(e.engine_stats().build_workspace_bytes, 0);
+    let peak = e.core.chunks.ledger().peak_used.load(Ordering::SeqCst);
+    assert!(peak <= limit + limit / 20, "charged {peak} bytes");
+    assert_eq!(ks.put_seq(b"k", b"ok"), Ok(1));
+}

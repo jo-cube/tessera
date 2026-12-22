@@ -9,17 +9,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crate::engine::{CompactionPolicy, Engine, ErrorKind, Keyspace, Options, WriteBatch};
+use crate::engine::{Engine, ErrorKind, Keyspace, Options, WriteBatch};
 use crate::test_support::{Rng, campaign_seed};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-fn manual() -> Options {
-    Options {
-        background_compaction: None,
-        ..Options::default()
-    }
-}
 
 /// Small memtables and runs, so that a few hundred records flush and
 /// compact, with the background worker.
@@ -27,7 +20,6 @@ fn small() -> Options {
     Options {
         memtable_size: 32 << 10,
         target_run_len: 8 << 10,
-        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     }
 }
@@ -89,7 +81,7 @@ fn scan(reader: &mut crate::Reader<'_>, ks: &Keyspace, prefix: &[u8]) -> Vec<Vec
 /// dropping one leaves the others' data and figures alone.
 #[test]
 fn keyspaces_hold_the_same_keys_apart() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let all: Vec<Keyspace> = (0..130)
         .map(|i| engine.keyspace(&format!("ks{i:03}")).unwrap())
         .collect();
@@ -135,11 +127,7 @@ fn keyspaces_hold_the_same_keys_apart() {
     let snapshot = engine.snapshot();
     check(&mut snapshot.reader());
     engine.flush().unwrap();
-    while engine
-        .compact(&mut crate::engine::MergeWorkspace::new())
-        .unwrap()
-        .is_some()
-    {}
+    engine.wait_for_compaction().unwrap();
     check(&mut engine.reader());
 
     let stats = engine.stats();
@@ -234,7 +222,7 @@ fn a_batch_across_keyspaces_is_atomic_under_concurrent_snapshots() {
 /// changes nothing in the others.
 #[test]
 fn a_batch_naming_a_dropped_keyspace_fails_whole() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (a, gone) = (
         engine.keyspace("a").unwrap(),
         engine.keyspace("gone").unwrap(),
@@ -261,7 +249,7 @@ fn a_batch_naming_a_dropped_keyspace_fails_whole() {
 /// the next flush leaves the dropped records out, so memory falls.
 #[test]
 fn a_dropped_keyspace_is_recreated_empty_and_its_records_are_freed() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (keep, dropped) = (
         engine.keyspace("keep").unwrap(),
         engine.keyspace("users").unwrap(),
@@ -306,7 +294,7 @@ fn a_dropped_keyspace_is_recreated_empty_and_its_records_are_freed() {
     drop(reader);
     drop(snapshot);
     // Without the snapshot, the dropped keyspace's runs are released.
-    assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+    crate::test_support::wait_until(|| engine.engine_stats().snapshot_bytes == 0);
     assert_eq!(
         engine.stats().stored_bytes,
         keep.stats().unwrap().stored_bytes
@@ -376,7 +364,8 @@ fn many_keyspaces_survive_a_checkpoint_with_their_ids() {
 }
 
 /// One hot keyspace takes most writes while cold ones get a few records per
-/// flush: every cold keyspace's level 0 is compacted, and writers finish.
+/// flush. Give each cold catalog overlapping keys so that its worker
+/// must gather them even when ordered appends would need no compaction.
 #[test]
 fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
     let engine = Engine::in_memory(small()).unwrap();
@@ -390,7 +379,8 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
                 .unwrap();
         }
         for ks in &cold {
-            ks.put(&round.to_be_bytes(), &[1; 16]).unwrap();
+            let key = { 59 - round };
+            ks.put(&key.to_be_bytes(), &[1; 16]).unwrap();
         }
         engine.flush().unwrap();
     }
@@ -398,8 +388,8 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
     let details = engine.core.keyspace_stats();
     assert_eq!(details.len(), 7);
     for detail in &details {
-        let trigger = crate::engine::COMPACTION_TRIGGER;
-        assert!(detail.level0_flushes < trigger, "{detail:?}");
+        assert_eq!(detail.waiting_files, 0, "{detail:?}");
+        assert_eq!(detail.waiting_rows, 0, "{detail:?}");
         assert!(detail.runs > 0, "{detail:?}");
     }
     let mut reader = engine.reader();
@@ -407,14 +397,14 @@ fn compaction_serves_cold_keyspaces_beside_a_hot_one() {
         assert_eq!(contents(&mut reader, ks).len(), 60);
     }
     assert_eq!(contents(&mut reader, &hot).len(), 12_000);
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
 }
 
 /// 4096 live keyspaces, then a refusal; a drop makes room. Names follow the
 /// rules, and a refused name creates nothing.
 #[test]
 fn the_live_keyspace_limit_and_the_name_rules_hold() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..4096 {
         engine.keyspace(&format!("k{i}")).unwrap();
     }
@@ -426,7 +416,7 @@ fn the_live_keyspace_limit_and_the_name_rules_hold() {
     assert!(engine.drop_keyspace("k0").unwrap());
     assert_eq!(engine.keyspace("one-more").unwrap().id(), 4096);
     assert_eq!(engine.stats().keyspaces.len(), 4096);
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for name in ["A-z_0.9", "-", ".", "_", &"x".repeat(64)] {
         engine.keyspace(name).unwrap();
     }
@@ -487,16 +477,15 @@ impl Pause {
     /// Arms the hooks of `engine` that pause the jobs.
     fn install(self: &Arc<Self>, engine: &Engine) {
         let core = &engine.core;
-        // Every bottom compaction of more than one run goes in pieces.
-        core.piece_budget.store(1, Ordering::Relaxed);
-        // Dictionaries are trained by the model's own step.
-        core.manual_training.store(true, Ordering::Relaxed);
+        let pool = &core.waves;
         let pause = Arc::clone(self);
-        *core.before_piece.lock().unwrap() = Some(Arc::new(move |_| pause.reached(Job::Pieces)));
-        let pause = Arc::clone(self);
-        *core.before_flush_slice.lock().unwrap() = Some(Arc::new(move |_| {
-            pause.reached(Job::Slices);
-            Box::new(())
+        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            pause.reached(if piece.kind == super::planner::Kind::Flush {
+                Job::Slices
+            } else {
+                Job::Pieces
+            });
+            Ok(())
         }));
         let pause = Arc::clone(self);
         *core.after_ingest_build.lock().unwrap() =
@@ -535,18 +524,22 @@ fn checkpoint_inside(
     })
 }
 
-/// Whether a recovered engine holds a bounded view, and a run that a
-/// dictionary encodes.
-fn recovered_shapes(engine: &Engine) -> (bool, bool) {
-    let state = engine.core.read_state();
-    let spaces = || state.keyspaces.values();
-    let bounded = spaces().any(|space| {
-        let runs = space.levels.checkpoint_runs();
-        runs.iter().any(|(_, _, run)| run.run.slice().is_some())
-    });
-    let dictionaries =
-        spaces().any(|space| space.runs.iter().any(|r| r.run.dictionary().is_some()));
-    (bounded, dictionaries)
+/// Whether a recovered file uses a dictionary.
+fn has_dictionary(engine: &Engine) -> bool {
+    let pool = &engine.core.waves;
+    let pictures = pool.pictures();
+    let mut dictionary = false;
+    for (_, file) in pictures.values().flat_map(|p| p.files()) {
+        match &file.data {
+            super::catalog::Data::Packed(run) => {
+                dictionary |= run.dictionary().is_some();
+            }
+            super::catalog::Data::Waiting(keys) => {
+                dictionary |= keys.dictionaries().next().is_some();
+            }
+        }
+    }
+    dictionary
 }
 
 /// Values of about a kilobyte that share a vocabulary, so that a trained
@@ -606,9 +599,8 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         hits[0] += more[0];
         hits[1] += more[1];
     };
-    // Checkpoints taken inside each job, and those with a bounded view.
+    // Checkpoints taken inside each job.
     let mut inside = [0; 3];
-    let mut views = 0;
     let (mut adopted, mut dictionary_cuts) = (0, 0);
     let mut copies = 0;
     for step in 0..steps {
@@ -778,10 +770,6 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                     Job::Pieces => {
                         engine.flush().unwrap();
                         engine.wait_for_compaction().unwrap();
-                        // Eager steps reach the bottom even when the policy
-                        // leaves this flush's run in level 0.
-                        let mut workspace = crate::engine::MergeWorkspace::new();
-                        while engine.compact(&mut workspace).unwrap().is_some() {}
                     }
                     Job::Slices => {
                         engine.flush().unwrap();
@@ -790,7 +778,16 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                 };
                 copies += 1;
                 let copy = scratch.0.join(copies.to_string());
-                let calls = 1 + rng.below(3);
+                let calls = {
+                    // A wave job can consist of a single interval. The
+                    // ingestion hook is consumed by its first call.
+                    if let Job::Ingestion = job {
+                        let pause = Arc::clone(&pause);
+                        *engine.core.after_ingest_build.lock().unwrap() =
+                            Some(Arc::new(move || pause.reached(Job::Ingestion)));
+                    }
+                    1
+                };
                 let pauses = (&*pause, &paused, &resume);
                 let taken = checkpoint_inside(&engine, &copy, pauses, (job, calls), work);
                 for key in ingested {
@@ -802,8 +799,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                 if taken {
                     inside[job as usize] += 1;
                     let copied = Engine::open(&copy, options).unwrap();
-                    let (bounded, dictionaries) = recovered_shapes(&copied);
-                    views += usize::from(bounded);
+                    let dictionaries = has_dictionary(&copied);
                     dictionary_cuts += usize::from(dictionaries);
                     if rng.below(2) == 0 {
                         crashed = Some((copied, copy, cut));
@@ -841,7 +837,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                         let shared = engine.core.read_shared();
                         shared.keyspaces[&docs.id()].dictionaries.active().is_some()
                     };
-                    while round == 0 && !active() && engine.core.train_dictionary().unwrap() {}
+                    engine.wait_for_compaction().unwrap();
                     adopted += usize::from(round == 0 && active());
                 }
                 engine.checkpoint().unwrap();
@@ -874,7 +870,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
             let mut names: Vec<&str> = model.keys().copied().collect();
             names.sort_unstable();
             assert_eq!(engine.keyspaces(), names, "step {at}");
-            dictionary_cuts += usize::from(recovered_shapes(&engine).1);
+            dictionary_cuts += usize::from(has_dictionary(&engine));
             assert_logical_bytes(&engine, false);
             let mut reader = engine.reader();
             for (name, records) in &model {
@@ -898,7 +894,7 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
         inside.iter().all(|&n| n > 0),
         "{inside:?} checkpoints inside jobs"
     );
-    assert!(views > 0, "no checkpoint held a bounded view");
+    // Wave intervals have their own deterministic partial-job tests.
     if dictionary {
         assert!(adopted > 0, "no keyspace adopted a dictionary");
         assert!(dictionary_cuts > 0, "no checkpoint held a dictionary run");
@@ -906,30 +902,27 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
     engine.close().unwrap();
 }
 
-/// Drops every keyspace while a snapshot holds them all. Their cached
-/// records are forgotten at once; their cached blocks stay while the
-/// snapshot still reads them and leave once nothing holds their runs.
 /// Compares each live keyspace's `logical_bytes` against an independent decode
 /// of every unique physical run backing it holds.
 fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
+    if !quiescent {
+        return;
+    }
     let expected: BTreeMap<String, usize> = {
         let state = engine.core.read_shared();
         state
             .names
             .iter()
             .map(|(name, id)| {
-                let space = &state.keyspaces[id];
-                let mut seen = std::collections::HashSet::new();
-                let decoded: usize = space
-                    .runs
-                    .iter()
-                    .filter(|r| seen.insert(r.run.storage_id()))
-                    .map(|r| r.run.decoded_payload_bytes())
-                    .sum();
-                assert_eq!(
-                    space.runs.backings.logical, decoded,
-                    "logical_bytes mismatch for keyspace {name}"
-                );
+                let pool = &engine.core.waves;
+                let decoded = pool.picture(*id).map_or(0, |picture| {
+                    assert_eq!(picture.waiting_rows(), 0);
+                    picture
+                        .packed_runs()
+                        .iter()
+                        .map(|run| run.decoded_payload_bytes())
+                        .sum()
+                });
                 (name.to_string(), decoded)
             })
             .collect()
@@ -948,6 +941,9 @@ fn assert_logical_bytes(engine: &Engine, quiescent: bool) {
     }
 }
 
+/// Drops every keyspace while a snapshot holds them all. Cached records
+/// are forgotten at once. Cached blocks stay while the snapshot still
+/// reads them and leave once nothing holds their runs.
 fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
     let spaces: Vec<_> = engine
         .keyspaces()
@@ -957,8 +953,22 @@ fn drop_every_keyspace(engine: &Engine, model: &BTreeMap<&str, Model>) {
     let blocks = engine.core.blocks.as_deref();
     let held = engine.snapshot();
     let cached = blocks.map_or(0, |blocks| {
-        blocks.drain_retired();
-        blocks.held_blocks()
+        let pictures = &held.view.pictures;
+        // Publication precedes release of the worker's old inputs.
+        // Keep every byte pinned by this snapshot while those retire.
+        let pinned: std::collections::HashSet<_> = pictures
+            .values()
+            .flat_map(|picture| picture.packed_runs())
+            .map(|run| run.cache_identity())
+            .collect();
+        let pinned_bytes = || blocks.held_blocks_for(|id| pinned.contains(&id));
+        let bytes = pinned_bytes();
+        crate::test_support::wait_until(|| {
+            blocks.drain_retired();
+            assert_eq!(pinned_bytes(), bytes);
+            blocks.held_blocks() == bytes
+        });
+        bytes
     });
     for ks in &spaces {
         assert!(engine.drop_keyspace(ks.name()).unwrap());

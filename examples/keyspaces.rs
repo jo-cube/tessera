@@ -47,7 +47,7 @@ fn customer_total(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-keyspaces-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
 
     // Route by customer prefix (`{customer}/...`) so per-customer batches and
     // prefix scans touch one memtable partition, and enable a matching prefix
@@ -95,6 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.write(&batch)?;
 
     engine.checkpoint()?;
+    drop((orders, by_customer));
     engine.close()?;
 
     let engine = Engine::open(&dir, options)?;

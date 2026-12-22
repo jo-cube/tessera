@@ -437,6 +437,16 @@ impl BlockCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
+        self.retired
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == cache_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
         *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
     }
@@ -502,11 +512,21 @@ impl BlockCache {
     /// Decoded bytes held, without overheads.
     #[cfg(test)]
     pub(crate) fn held_blocks(&self) -> usize {
+        self.held_blocks_for(|_| true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
         self.shards
             .iter()
             .map(|shard| {
                 let shard = lock(&shard.0);
-                shard.entries.iter().map(|e| e.block.len()).sum::<usize>()
+                shard
+                    .entries
+                    .iter()
+                    .filter(|e| include(e.key.0))
+                    .map(|e| e.block.len())
+                    .sum::<usize>()
             })
             .sum()
     }

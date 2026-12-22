@@ -5,7 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Use an application-owned directory for persistent checkpoints.
     let dir = std::env::temp_dir().join(format!("tessera-basic-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
     let mut options = Options::default();
     options.memory_limit = Some(256 << 20);
     let engine = Engine::open(&dir, options)?;
@@ -40,11 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(snapshot);
 
     engine.checkpoint_with(b"schema=1")?;
+    drop(users);
     engine.close()?;
 
     let recovered = Engine::open(&dir, options)?;
     assert_eq!(recovered.metadata().as_deref(), Some(&b"schema=1"[..]));
-    let users = recovered.keyspace("users")?;
+    let users = recovered.existing_keyspace("users")?.expect("recovered");
     assert_eq!(users.get(b"user/1")?, None);
     assert_eq!(users.get(b"user/3")?.as_deref(), Some(&b"katherine"[..]));
     recovered.close()?;

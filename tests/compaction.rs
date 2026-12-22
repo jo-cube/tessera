@@ -1,39 +1,11 @@
-//! Compaction in the engine: which runs it selects,
-//! and how it replaces runs while reads, writes and flushes continue.
-//!
-//! The merge itself is tested beside it in `src/run`, and compactions staged
-//! between other operations in `src/engine/staged_tests.rs`.
-//! Expected results come from maps maintained by the tests. Concurrency tests
-//! use barriers and shared flags and never sleep.
+//! Compare concurrent writes, flushes, compactions and reads with a map.
 
 use std::collections::BTreeMap;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::engine::{CompactionKind, CompactionPolicy, Engine, MergeWorkspace, Options};
-
-/// The defaults without the background worker: these tests flush and
-/// compact by hand and count what each step leaves.
-fn manual() -> Options {
-    Options {
-        background_compaction: None,
-        ..Options::default()
-    }
-}
-
-/// Merges any overlap, up to `max_inputs` runs at a time.
-fn options(max_inputs: usize) -> CompactionPolicy {
-    CompactionPolicy {
-        max_inputs,
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    }
-}
-
-fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
-    engine.ks().get(key).unwrap()
-}
+use crate::engine::{Engine, Options};
 
 fn everything(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut reader = engine.reader();
@@ -45,237 +17,11 @@ fn everything(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
 fn compact_fully(engine: &Engine) {
-    let mut workspace = MergeWorkspace::new();
-    let options = CompactionPolicy {
-        max_inputs: usize::MAX,
-        max_input_bytes: usize::MAX,
-        max_workspace_bytes: usize::MAX,
-        ..options(0)
-    };
-    while engine
-        .core
-        .compact(options, &mut workspace)
-        .unwrap()
-        .is_some()
-    {}
+    let pool = &engine.core.waves;
+    pool.tidy(&engine.core);
 }
 
-/// The resurrection hazard: a tombstone merged without a run that could
-/// hold the value it hides must be kept, and may go only once no such run is
-/// left outside the merge.
-#[test]
-fn a_tombstone_hiding_an_unselected_run_survives_until_that_run_is_merged() {
-    let engine = Engine::in_memory(manual()).unwrap();
-    for i in 0..500 {
-        engine
-            .ks()
-            .put(format!("k{i:03}").as_bytes(), b"old")
-            .unwrap();
-    }
-    engine.flush().unwrap();
-    engine.ks().delete(b"k100").unwrap();
-    engine.ks().put(b"k150", b"new").unwrap();
-    engine.flush().unwrap();
-    engine.ks().put(b"k099", b"new").unwrap();
-    engine.ks().put(b"k151", b"new").unwrap();
-    engine.flush().unwrap();
-
-    // Merge the two newer runs while leaving the oldest run (which holds the
-    // shadowed k100) unselected: the tombstone must survive until it merges.
-    let mut workspace = MergeWorkspace::new();
-    let report = engine
-        .compact_picked(options(8), vec![1, 2], &mut workspace)
-        .unwrap();
-    assert_eq!(report.kind, CompactionKind::Merge);
-    assert_eq!((report.inputs, report.outputs), (2, 1));
-    assert!(!report.complete);
-    assert_eq!(report.stats.tombstones_dropped, 0);
-    assert_eq!(get(&engine, b"k100"), None);
-    assert_eq!(engine.engine_stats().runs, 2);
-
-    let report = engine
-        .core
-        .compact(
-            CompactionPolicy {
-                max_overlap: 2,
-                ..options(8)
-            },
-            &mut workspace,
-        )
-        .unwrap()
-        .unwrap();
-    assert!(report.complete);
-    assert_eq!(report.stats.tombstones_dropped, 1);
-    assert_eq!(get(&engine, b"k100"), None);
-    assert_eq!(get(&engine, b"k150").unwrap(), b"new");
-    assert_eq!(get(&engine, b"k151").unwrap(), b"new");
-    assert_eq!(everything(&engine).len(), 499);
-    assert_eq!(engine.engine_stats().runs, 1);
-    assert!(
-        engine
-            .core
-            .compact(options(8), &mut workspace)
-            .unwrap()
-            .is_none()
-    );
-}
-
-/// Level 0 waits for its trigger: small flushes over a large run are left
-/// alone until the first generation threshold, and are then merged together
-/// in one generation job.
-#[test]
-fn first_level_0_generation_is_compacted_at_its_trigger_in_one_job() {
-    let engine = Engine::in_memory(manual()).unwrap();
-    for i in 0..2_000 {
-        engine
-            .ks()
-            .put(format!("k{i:04}").as_bytes(), b"base")
-            .unwrap();
-    }
-    engine.flush().unwrap();
-    let mut workspace = MergeWorkspace::new();
-    let options = CompactionPolicy::default();
-    let trigger = options.max_overlap.min(4);
-    // Alone in level 0, below the trigger: nothing is due.
-    assert!(
-        engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .is_none()
-    );
-    let base = engine.engine_stats().run_bytes;
-    for round in 0..trigger - 2 {
-        engine
-            .ks()
-            .put(b"k0000", format!("{round}").as_bytes())
-            .unwrap();
-        engine
-            .ks()
-            .put(b"k1999", format!("{round}").as_bytes())
-            .unwrap();
-        engine.flush().unwrap();
-    }
-    assert_eq!(engine.engine_stats().max_overlap, trigger - 1);
-    assert!(
-        engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .is_none()
-    );
-    engine.ks().put(b"k0000", b"final").unwrap();
-    engine.ks().put(b"k1999", b"final").unwrap();
-    engine.flush().unwrap();
-    let report = engine
-        .core
-        .compact(options, &mut workspace)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (report.kind, report.inputs),
-        (CompactionKind::Merge, trigger)
-    );
-    assert!(report.input_bytes > base);
-    assert!(report.complete);
-    assert!(
-        engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .is_none()
-    );
-    let stats = engine.engine_stats();
-    assert_eq!(
-        (stats.runs, stats.max_overlap, stats.level0_flushes),
-        (1, 1, 0)
-    );
-    assert_eq!(get(&engine, b"k0000").unwrap(), b"final");
-    assert_eq!(get(&engine, b"k1999").unwrap(), b"final");
-    assert_eq!(get(&engine, b"k1000").unwrap(), b"base");
-    assert_eq!(everything(&engine).len(), 2_000);
-}
-
-/// Every flushed or compacted run, including each part of a split output,
-/// gets a filter covering its own keys. Filters are counted beside the stored
-/// bytes, charged to snapshots that hold replaced runs, and released with them.
-#[test]
-fn filters_follow_runs_through_flushes_splits_compactions_and_snapshots() {
-    let engine = Engine::in_memory(Options {
-        target_run_len: 4_096,
-
-        ..manual()
-    })
-    .unwrap();
-    let key = |i: u32| format!("key{i:04}").into_bytes();
-    let mut model = Model::new();
-    for i in 0..1_000 {
-        engine.ks().put(&key(i), b"old").unwrap();
-        model.insert(key(i), b"old".to_vec());
-    }
-    let flushed = engine.flush().unwrap();
-    assert!(flushed.runs > 1);
-    assert!(flushed.held_bytes > 0 && flushed.filter_build_bytes > 0);
-    // Newer tombstones and values over the same range.
-    for i in (0..1_000).step_by(3) {
-        engine.ks().delete(&key(i)).unwrap();
-        model.remove(&key(i));
-    }
-    for i in (1..1_000).step_by(7) {
-        engine.ks().put(&key(i), b"new").unwrap();
-        model.insert(key(i), b"new".to_vec());
-    }
-    let second = engine.flush().unwrap();
-    let stats = engine.engine_stats();
-    assert_eq!(stats.held_bytes, flushed.held_bytes + second.held_bytes);
-
-    let snapshot = engine.snapshot();
-    let mut workspace = MergeWorkspace::new();
-    let mut inputs = (0, 0usize);
-    let options = CompactionPolicy {
-        max_inputs: usize::MAX,
-        max_input_bytes: usize::MAX,
-        max_workspace_bytes: usize::MAX,
-        ..options(0)
-    };
-    while let Some(report) = engine.core.compact(options, &mut workspace).unwrap() {
-        assert!(report.outputs == 0 || report.output_held_bytes > 0);
-        inputs.0 += report.input_bytes;
-        inputs.1 += report.input_held_bytes;
-    }
-    let compacted = engine.engine_stats();
-    assert!(compacted.runs > 1, "the output was split");
-    assert!(compacted.held_bytes > 0 && inputs.1 > 0);
-    // Every run published when the snapshot was taken overlapped another, so
-    // all were replaced; the snapshot keeps exactly those, filters included.
-    // Intermediate runs no snapshot saw were freed.
-    assert_eq!(
-        (compacted.retained_run_bytes, compacted.retained_held_bytes),
-        (stats.run_bytes, stats.held_bytes)
-    );
-    assert!(inputs.1 >= stats.held_bytes);
-    // Every key, deleted ones included, reads as the model says, from the
-    // compacted runs and from the snapshot's replaced ones.
-    for i in 0..1_000 {
-        let expected = model.get(&key(i)).cloned();
-        assert_eq!(get(&engine, &key(i)), expected);
-        assert_eq!(snapshot.value(&key(i)), expected);
-    }
-    drop(snapshot);
-    let released = engine.engine_stats();
-    assert_eq!(
-        (released.retained_run_bytes, released.retained_held_bytes),
-        (0, 0)
-    );
-}
-
-/// Writers, a flusher, a manual compactor and the background worker run
-/// beside a reader. Each key's value only moves forward, a deleted key never
-/// returns, and the final state is exactly what was written.
-/// Flushes, waiting for the worker whenever level 0 is at its stop.
 fn flush_waiting(engine: &Engine) {
     engine.flush().unwrap();
 }
@@ -289,11 +35,7 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
     let engine = Engine::in_memory(Options {
         target_run_len: 4 << 10,
 
-        background_compaction: Some(CompactionPolicy {
-            max_overlap: 2,
-            ..CompactionPolicy::default()
-        }),
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let key = |writer: usize, i: usize| format!("w{writer}/{i:03}").into_bytes();
@@ -334,14 +76,8 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
         });
         scope.spawn(|| {
             barrier.wait();
-            let mut workspace = MergeWorkspace::new();
             while writing.load(Ordering::Acquire) {
-                if engine
-                    .core
-                    .compact(options(3), &mut workspace)
-                    .unwrap()
-                    .is_some()
-                {
+                if engine.core.waves.eager(&engine.core).unwrap() {
                     compactions.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -391,7 +127,7 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
     }
     engine.wait_for_compaction().unwrap();
     assert!(engine.engine_stats().max_overlap <= 2);
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
     compact_fully(&engine);
     let expected: Vec<_> = (0..WRITERS)
         .flat_map(|writer| (0..KEYS).step_by(2).map(move |i| (writer, i)))
@@ -409,16 +145,10 @@ fn concurrent_compaction_loses_and_resurrects_nothing() {
     );
 }
 
-// Reference model.
-
-/// Waiting for compaction returns once none is due: each keyspace's level
-/// 0 holds at most its tail run, the policy finds nothing to do, and reads
-/// are unchanged. Without a background worker it returns at once.
 #[test]
 fn waiting_for_compaction_returns_once_none_is_due() {
     let engine = Engine::in_memory(Options {
         memtable_size: 32 << 10,
-        background_compaction: Some(CompactionPolicy::default()),
         ..Options::default()
     })
     .unwrap();
@@ -434,17 +164,12 @@ fn waiting_for_compaction_returns_once_none_is_due() {
     }
     engine.wait_for_compaction().unwrap();
     for detail in engine.core.keyspace_stats() {
-        assert!(detail.level0_runs <= 1, "{}: {detail:?}", detail.name);
+        assert!(detail.waiting_files <= 1, "{}: {detail:?}", detail.name);
     }
-    let mut workspace = MergeWorkspace::new();
-    let policy = CompactionPolicy::default();
-    assert!(
-        engine
-            .core
-            .compact(policy, &mut workspace)
-            .unwrap()
-            .is_none()
-    );
+    let pool = &engine.core.waves;
+    let status = pool.status();
+    assert!(status.running && !status.busy);
+    assert_eq!(engine.engine_stats().waiting_files, 0);
     for (n, ks) in spaces.iter().enumerate() {
         let mut reader = engine.reader();
         let mut scan = reader.range(ks, ..);
@@ -458,9 +183,9 @@ fn waiting_for_compaction_returns_once_none_is_due() {
         assert_eq!(count, 200);
     }
 
-    let manual = Engine::in_memory(manual()).unwrap();
-    manual.ks().put(b"k", b"v").unwrap();
-    manual.flush().unwrap();
-    manual.wait_for_compaction().unwrap();
-    assert_eq!(manual.engine_stats().runs, 1);
+    let single = Engine::in_memory(Options::default()).unwrap();
+    single.ks().put(b"k", b"v").unwrap();
+    single.flush().unwrap();
+    single.wait_for_compaction().unwrap();
+    assert_eq!(single.engine_stats().runs, 1);
 }

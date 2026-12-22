@@ -6,28 +6,43 @@ use crate::test_support::{Scratch, wait_until};
 use std::sync::Barrier;
 use std::sync::atomic::Ordering;
 
-fn manual() -> Options {
-    Options {
-        background_compaction: None,
+#[test]
+fn a_full_store_still_reports_a_dropped_keyspace() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        partitions: Some(2),
         ..Options::default()
-    }
+    })
+    .unwrap();
+    let old = engine.keyspace("rows").unwrap();
+    engine.drop_keyspace("rows").unwrap();
+    let new = engine.keyspace("rows").unwrap();
+    let ledger = engine.core.chunks.ledger();
+    let pin = ledger.charge(crate::ledger::Account::Retained, ledger.writer_limits().0);
+    let mut batch = WriteBatch::new();
+    batch.put(&new, b"a", b"uncommitted");
+    batch.delete(&old, b"a");
+    let dropped = |error: crate::Error| assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
+    dropped(engine.write(&batch).unwrap_err());
+    dropped(old.put(b"a", b"x").unwrap_err());
+    dropped(old.delete(b"a").unwrap_err());
+    let other = (0..=255u8)
+        .find(|k| new.partition_of(&[*k]) != new.partition_of(b"a"))
+        .unwrap();
+    batch.put(&new, &[other], b"x");
+    dropped(engine.write(&batch).unwrap_err());
+    let err = engine.write_each(&batch).unwrap_err();
+    assert!(err.unapplied_indices().eq(0..3));
+    dropped(err);
+    let mut sorted = WriteBatch::new();
+    sorted.put(&old, b"a", b"x");
+    dropped(engine.ingest_sorted(&sorted).unwrap_err().into());
+    assert_eq!(engine.core.current_seq(), 0);
+    assert_eq!(new.get(b"a").unwrap(), None);
+    drop(pin);
+    new.put(b"a", b"live").unwrap();
 }
 
-fn policy() -> CompactionPolicy {
-    CompactionPolicy {
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    }
-}
-
-fn background(policy: CompactionPolicy) -> Options {
-    Options {
-        background_compaction: Some(policy),
-        ..manual()
-    }
-}
-
-/// Three overlapping level-0 runs in "doomed", one run in "kept".
 fn fill_runs(engine: &Engine) -> (Keyspace, Keyspace) {
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();
@@ -72,25 +87,17 @@ fn pause_first() -> Pause {
     }
 }
 
-/// Releases a paused hook when dropped.
-struct ReleaseOnDrop(Arc<Barrier>);
-
-impl Drop for ReleaseOnDrop {
-    fn drop(&mut self) {
-        self.0.wait();
-    }
-}
-
 fn retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
-    let shared = engine.core.read_shared();
-    let runs = &shared.keyspaces[&id].runs;
-    physical_runs(runs)
-        .map(|run| run.run.retirement())
+    let pool = &engine.core.waves;
+    pool.picture(id)
+        .unwrap()
+        .packed_runs()
+        .iter()
+        .map(|run| run.retirement())
         .collect()
 }
 
 /// No reader, cached directory or snapshot reaches the dropped keyspace,
-/// and the level-0 mirror matches the live keyspaces.
 fn assert_invisible(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>) {
     let dropped = |error: crate::Error| assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
     dropped(handle.get(b"a").unwrap_err());
@@ -98,11 +105,8 @@ fn assert_invisible(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>)
     dropped(engine.snapshot().reader().get(handle, b"a").unwrap_err());
     let shared = engine.core.read_shared();
     assert!(!shared.keyspaces.contains_key(&handle.id()));
-    assert!(keyspaces::directory_of(&shared.directories, handle.id()).is_none());
-    assert_eq!(
-        engine.core.gates.level0_flushes.load(Ordering::Acquire),
-        shared.level0_flushes
-    );
+    assert!(!shared.live_ids.contains(&handle.id()));
+    assert!(engine.core.waves.picture(handle.id()).is_none());
 }
 
 /// Checks in-memory invisibility and that a checkpoint omits the dropped keyspace.
@@ -110,7 +114,7 @@ fn assert_gone(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>) {
     assert_invisible(engine, handle, cached);
     let scratch = Scratch::new("drop-during-job");
     engine.checkpoint_to(&scratch.0).unwrap();
-    let recovered = Engine::open(&scratch.0, manual()).unwrap();
+    let recovered = Engine::open(&scratch.0, Options::default()).unwrap();
     let names = engine.keyspaces();
     assert_eq!(recovered.keyspaces(), names);
     // Only a keyspace re-created under the name is there, with its own data.
@@ -134,7 +138,7 @@ fn assert_settled(engine: &Engine, retired: &[Weak<dyn Send + Sync>]) {
 
 #[test]
 fn a_drop_returns_while_a_compaction_build_is_paused() {
-    let engine = Engine::in_memory(background(policy())).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let Pause {
         hook,
         paused,
@@ -142,23 +146,24 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
         calls: builds,
     } = pause_first();
     *engine.core.after_build.lock().unwrap() = Some(hook);
-    let slot = engine.core.compacting.lock().unwrap();
     let (doomed, kept) = fill_runs(&engine);
     let retired = retirements(&engine, doomed.id());
     let mut cached = engine.reader();
     assert_eq!(cached.get(&doomed, b"a").unwrap(), Some(&b"3"[..]));
-    drop(slot);
+    let pool = &engine.core.waves;
+    // Sealing the overlapping wave starts the gather.
+    pool.quiet_now();
     paused.wait();
     assert!(engine.drop_keyspace("doomed").unwrap());
     assert!(
-        engine.background_status().unwrap().busy,
+        engine.background_status().busy,
         "the drop returned before the build"
     );
     assert_gone(&engine, &doomed, &mut cached);
     *engine.core.after_build.lock().unwrap() = None;
     release.wait();
     engine.wait_for_compaction().unwrap();
-    let status = engine.background_status().unwrap();
+    let status = engine.background_status();
     assert_eq!(
         (status.failures, status.last_failure, status.panic),
         (0, None, None)
@@ -171,7 +176,7 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
 
 #[test]
 fn a_drop_returns_while_a_flush_build_is_paused() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();
     doomed.put(b"a", b"flushed").unwrap();
@@ -203,7 +208,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     let shared = engine.core.read_shared();
     let kept_space = &shared.keyspaces[&kept.id()];
     assert_eq!(
-        kept_space.runs.len(),
+        engine.core.storage(kept.id(), kept_space).0,
         1,
         "the flush published the live keyspace"
     );
@@ -212,173 +217,10 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     assert!(!engine.core.cohorts.has_frozen());
 }
 
-/// A keyspace created under the same name while the old one's job is
-/// paused keeps its own runs when the job ends.
-#[test]
-fn a_keyspace_recreated_during_a_paused_compaction_is_untouched() {
-    let engine = Engine::in_memory(manual()).unwrap();
-    let (doomed, _kept) = fill_runs(&engine);
-    let retired = retirements(&engine, doomed.id());
-    let mut cached = engine.reader();
-    let Pause {
-        hook,
-        paused,
-        release,
-        ..
-    } = pause_first();
-    *engine.core.after_build.lock().unwrap() = Some(hook);
-    std::thread::scope(|scope| {
-        let job = scope.spawn(|| {
-            let job = engine
-                .core
-                .begin_job(CompactionPolicy {
-                    max_overlap: 2,
-                    ..policy()
-                })
-                .unwrap()
-                .unwrap();
-            assert_eq!(job.keyspace, doomed.id());
-            job.execute(&mut MergeWorkspace::new())
-        });
-        paused.wait();
-        assert!(engine.drop_keyspace("doomed").unwrap());
-        assert!(!job.is_finished(), "the drop returned before the build");
-        let again = engine.keyspace("doomed").unwrap();
-        assert_ne!(again.id(), doomed.id());
-        for value in [&b"new1"[..], b"new2"] {
-            again.put(b"a", value).unwrap();
-            engine.flush().unwrap();
-        }
-        let before: Vec<SharedRun> = engine.core.read_shared().keyspaces[&again.id()]
-            .runs
-            .to_vec();
-        assert_eq!(before.len(), 2);
-        assert_gone(&engine, &doomed, &mut cached);
-        release.wait();
-        let report = job.join().unwrap().unwrap();
-        assert_eq!(report.output_bytes, 0);
-        let shared = engine.core.read_shared();
-        let after = &shared.keyspaces[&again.id()].runs;
-        assert_eq!(after.len(), before.len());
-        assert!(after.iter().zip(&before).all(|(a, b)| Arc::ptr_eq(a, b)));
-        drop(shared);
-        assert_eq!(again.get(b"a").unwrap().as_deref(), Some(&b"new2"[..]));
-    });
-    *engine.core.after_build.lock().unwrap() = None;
-    assert_settled(&engine, &retired);
-    assert_gone(&engine, &doomed, &mut cached);
-}
-
-/// Dropping a keyspace while a compaction or quiet flush is paused
-/// updates the level-0 mirror immediately and leaves level-0 waits and
-/// quiet settle neither hung nor failed.
-#[test]
-fn a_drop_unblocks_level0_wait_and_quiet_settle_when_job_is_discarded() {
-    // 1) Level-0 writer wait across a discarded compaction.
-    let engine = Engine::in_memory(Options {
-        memtable_size: 4096,
-        background_compaction: Some(policy()),
-        ..manual()
-    })
-    .unwrap();
-    let Pause {
-        hook,
-        paused,
-        release,
-        ..
-    } = pause_first();
-    *engine.core.after_build.lock().unwrap() = Some(hook);
-    let slot = engine.core.compacting.lock().unwrap();
-    let (doomed, kept) = fill_runs(&engine);
-    let retired = retirements(&engine, doomed.id());
-    engine.set_level0_stop(2);
-    drop(slot);
-    paused.wait();
-    *engine.core.after_build.lock().unwrap() = None;
-    // "doomed" still has 2 level-0 runs (one moved to level 1), at the stop.
-    assert!(engine.core.level0_full());
-    let written = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        // Ends the pause even when an assertion below fails, so the writer,
-        // held again once its own flushes fill level 0, can finish.
-        let release = ReleaseOnDrop(release);
-        let writer = scope.spawn(|| {
-            for i in 0..256u32 {
-                kept.put(format!("w{i:03}").as_bytes(), &[7; 128]).unwrap();
-                written.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-        wait_until(|| engine.core.level0_waits.load(Ordering::SeqCst) > 0);
-        assert_eq!(written.load(Ordering::SeqCst), 0);
-        assert!(engine.drop_keyspace("doomed").unwrap());
-        {
-            let shared = engine.core.read_shared();
-            let level0 = shared.level0_flushes;
-            assert_eq!(
-                engine.core.gates.level0_flushes.load(Ordering::Acquire),
-                level0,
-                "the level-0 mirror updated"
-            );
-            assert_eq!(level0, shared.keyspaces[&kept.id()].levels.level0_flushes());
-        }
-        // The drop alone lifts the stop: the writer resumes while the
-        // discarded compaction is still paused, and its flushes then fill
-        // level 0 of "kept" up to the stop, which only compaction lifts.
-        wait_until(|| written.load(Ordering::SeqCst) > 0);
-        wait_until(|| engine.core.level0_full());
-        drop(release);
-        writer.join().unwrap();
-    });
-    engine.wait_for_compaction().unwrap();
-    assert_settled(&engine, &retired);
-    assert_eq!(kept.get(b"w255").unwrap().as_deref(), Some(&[7; 128][..]));
-
-    // 2) Quiet tail flush + quiet compaction when the keyspace drops mid-flush.
-    let engine = Engine::in_memory(Options {
-        memtable_size: 4096,
-        ..manual()
-    })
-    .unwrap();
-    let doomed = engine.keyspace("doomed").unwrap();
-    for i in 0..8u32 {
-        doomed
-            .put(format!("q{i:02}").as_bytes(), &[9; 128])
-            .unwrap();
-    }
-    let activity = engine.core.idle_activity().expect("quiet tail is ready");
-    let Pause {
-        hook,
-        paused,
-        release,
-        ..
-    } = pause_first();
-    *engine.core.before_flush_build.lock().unwrap() = Some(hook);
-    std::thread::scope(|scope| {
-        let settle = scope.spawn(|| {
-            let next = engine.core.flush_quiet_tail(activity).unwrap();
-            engine
-                .core
-                .compact_when(
-                    CompactionPolicy::default(),
-                    &mut MergeWorkspace::new(),
-                    Some(next),
-                )
-                .unwrap()
-        });
-        paused.wait();
-        assert!(engine.drop_keyspace("doomed").unwrap());
-        assert!(!settle.is_finished(), "the drop returned before the build");
-        release.wait();
-        assert_eq!(settle.join().unwrap(), None);
-    });
-    assert_settled(&engine, &[]);
-    assert_eq!(engine.core.gates.level0_flushes.load(Ordering::Acquire), 0);
-}
-
 /// A scan that cannot start returns its error at every step, never an end.
 #[test]
 fn a_scan_of_a_dropped_keyspace_fails_at_every_step() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (doomed, _kept) = fill_runs(&engine);
     let snapshot = engine.snapshot();
     assert!(engine.drop_keyspace("doomed").unwrap());
@@ -403,7 +245,7 @@ fn a_scan_of_a_dropped_keyspace_fails_at_every_step() {
 /// idle reader does not keep sources the engine has since replaced.
 #[test]
 fn a_failed_scan_pins_nothing() {
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let (doomed, kept) = fill_runs(&engine);
     kept.put(b"m", &[7; 4096]).unwrap();
     let mut reader = engine.reader();
@@ -411,6 +253,6 @@ fn a_failed_scan_pins_nothing() {
     let error = reader.range(&doomed, ..).next().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
     engine.flush().unwrap();
-    assert_eq!(engine.engine_stats().snapshot_bytes, 0);
+    wait_until(|| engine.engine_stats().snapshot_bytes == 0);
     drop(reader);
 }

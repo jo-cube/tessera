@@ -455,7 +455,6 @@ pub fn report(
             (m1.grouped_writes - m0.grouped_writes) as f64 / groups,
         ),
         ("writer_wait_ms", ms(m1.writer_wait_ns - m0.writer_wait_ns)),
-        ("level0_wait_ms", ms(m1.level0_wait_ns - m0.level0_wait_ns)),
         ("flush_wait_ms", ms(m1.flush_wait_ns - m0.flush_wait_ns)),
         ("memory_wait_ms", ms(m1.memory_wait_ns - m0.memory_wait_ns)),
         (
@@ -567,13 +566,12 @@ pub fn crash<L: Workload>(
 ) -> (Store, usize) {
     let heap_now = || live_heap().saturating_sub(base);
     let heap_crash = heap_now();
-    // `drain()` waits for `Tail::Level0` only and may leave a level-0 tail run;
-    // it does not wait for the quiet-period promotion to deeper levels.
+    // Draining can leave folds scheduled for a later quiet period.
     store.drain();
     amp(row, mark, store.counters(), plan.logical, "drained_");
     row.v("stored_bytes_state", "drained");
     if let Some(engine) = store.engine() {
-        row.v("drained_level0_runs", engine.engine_stats().level0_runs);
+        row.v("drained_waiting_files", engine.engine_stats().waiting_files);
     }
     row.v("settled_heap_bytes", heap_now());
     let stored_crash = store.counters()[2];

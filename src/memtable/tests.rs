@@ -4,24 +4,23 @@
 //! tests, never from the structure under test.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
 use crate::chunk::ChunkPool;
 use crate::ledger::Account;
 use crate::memtable::credit::STEP;
 use crate::memtable::{
-    ENTRY_OVERHEAD, FlushCuts, FlushSpace, FrozenMemtable, Key, MAX_TARGET_RUN_LEN, MemoryUsage,
-    Memtable, TARGET_RUN_LEN, TableError, descents, flush_merged,
+    ENTRY_OVERHEAD, FrozenMemtable, Key, MAX_TARGET_RUN_LEN, MemoryUsage, Memtable, TARGET_RUN_LEN,
+    TableError, TableView, arena,
 };
-use crate::run::{
-    Codec, LogicalWorkspace, RECORD_INPUT_OVERHEAD, ReadWorkspace, Run, RunBuilder, RunSet,
-    RunView, TARGET_BLOCK_LEN,
-};
+use crate::run::{LogicalWorkspace, ReadWorkspace, Run, RunBuilder, RunSet, RunView};
 
 type Entry = (Vec<u8>, u64, Option<Vec<u8>>);
 
 const ROOMY: usize = 1 << 24;
+/// What a table is charged for an update of a key it holds, besides the
+/// update's bytes.
+const REPLACING: usize = arena::REPLACING;
 
 fn table() -> Memtable {
     Memtable::new(ROOMY, None)
@@ -40,7 +39,27 @@ fn owned(record: Record<'_>) -> Entry {
 }
 
 fn contents(table: &Memtable) -> Vec<Entry> {
-    table.iter().map(owned).collect()
+    seen_from(&table.view(), &[], usize::MAX)
+}
+
+/// The first `count` entries of `view` at or above `start`.
+fn seen_from(view: &TableView, start: &[u8], count: usize) -> Vec<Entry> {
+    let mut out = Vec::new();
+    view.find_from(Key::plain(start), |record| {
+        out.push(owned(record));
+        (out.len() == count).then_some(())
+    });
+    out
+}
+
+fn seen(view: &TableView, key: &[u8]) -> Option<(u64, Option<Vec<u8>>)> {
+    view.read(Key::plain(key), |version| {
+        let value = match version.value {
+            Value::Bytes(bytes) => Some(bytes.to_vec()),
+            Value::Tombstone => None,
+        };
+        (version.seq, value)
+    })
 }
 
 fn frozen_contents(table: &FrozenMemtable) -> Vec<Entry> {
@@ -107,7 +126,7 @@ fn the_largest_sequence_number_is_usable_and_ends_the_table() {
         assert_rejected(&mut table, expected, b"b", seq, b"v");
     }
     assert_eq!(table.last_seq(), Some(u64::MAX));
-    assert_eq!(table.get(b"a").unwrap().seq, u64::MAX);
+    assert_eq!(seen(&table.view(), b"a").unwrap().0, u64::MAX);
 }
 
 #[test]
@@ -161,7 +180,6 @@ fn an_entry_is_charged_its_key_value_and_overhead() {
             payload: 3 + 5 + 4,
             arena_bytes: 3 + 5 + 4,
             charged: 3 + 5 + 4 + 2 * ENTRY_OVERHEAD,
-            pinned: 0,
             budget: ROOMY
         }
     );
@@ -199,7 +217,7 @@ fn an_extreme_budget_does_not_overflow_the_accounting() {
     let mut table = Memtable::new(usize::MAX, None);
     table.put(b"k", 1, b"abc").unwrap();
     table.put(b"k", 2, b"abcdef").unwrap();
-    assert_eq!(table.memory().charged, charge(b"k", b"abc") + 7);
+    assert_eq!(table.memory().charged, charge(b"k", b"abc") + 7 + REPLACING);
 }
 
 // Freezing.
@@ -226,24 +244,6 @@ fn freezing_preserves_contents_and_accounting() {
     assert_eq!(frozen.get(b"a").unwrap().value, Value::Bytes(b"one"));
     assert_eq!(frozen.get(b"c").unwrap().value, Value::Tombstone);
     assert_eq!(frozen.get(b"d"), None);
-}
-
-/// Pushes the entry count of each leaf below `node`, left to right, and
-/// returns its height.
-fn leaves(node: &super::Node, sizes: &mut Vec<usize>) -> usize {
-    match node {
-        super::Node::Leaf(leaf) => {
-            sizes.push(leaf.len());
-            1
-        }
-        super::Node::Branch(branch) => {
-            let heights: Vec<_> = (0..branch.len())
-                .map(|i| leaves(branch.child(i), sizes))
-                .collect();
-            assert!(heights.iter().all(|&h| h == heights[0]));
-            heights[0] + 1
-        }
-    }
 }
 
 /// A table built from key-sorted records in any sequence order holds what
@@ -287,9 +287,7 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
         for record in &records {
             assert_eq!(built.get(record.key).unwrap().seq, record.seq);
         }
-        let mut sizes = Vec::new();
-        let height = leaves(&built.table.root, &mut sizes);
-        assert_eq!(height, built.table.depth);
+        let sizes = built.table.tree.0.leaf_sizes();
         let (last, full) = sizes.split_last().unwrap();
         assert!(full.iter().all(|&size| size == 32), "{count}");
         assert!(*last <= 32 && (*last > 0 || count == 0));
@@ -511,7 +509,8 @@ fn expected_outcome(
         });
     }
     let new = !model.contains_key(key);
-    let needed = key.len() + value.map_or(0, <[u8]>::len) + usize::from(new) * ENTRY_OVERHEAD;
+    let overhead = if new { ENTRY_OVERHEAD } else { REPLACING };
+    let needed = key.len() + value.map_or(0, <[u8]>::len) + overhead;
     let available = budget - (arena_bytes + model.len() * ENTRY_OVERHEAD);
     if needed > available {
         return Err(TableError::BudgetExceeded { needed, available });
@@ -551,23 +550,13 @@ fn assert_table_matches(
     assert_eq!(contents(table), sorted);
     for _ in 0..2 {
         let probe = near(rng, pool);
-        let found: Vec<Entry> = table
-            .iter_from_in(Key::plain(&probe))
-            .take(4)
-            .map(owned)
-            .collect();
+        let found = seen_from(&table.latest(), &probe, 4);
         let at = sorted.partition_point(|entry| entry.0 < probe);
         let want = &sorted[at..(at + 4).min(sorted.len())];
         assert_eq!(found, want, "seek {probe:02x?}");
     }
     for key in pool {
-        let found = table.get(key).map(|version| {
-            let value = match version.value {
-                Value::Bytes(bytes) => Some(bytes.to_vec()),
-                Value::Tombstone => None,
-            };
-            (version.seq, value)
-        });
+        let found = seen(&table.latest(), key);
         assert_eq!(found.as_ref(), model.get(key));
     }
     let memory = table.memory();
@@ -683,6 +672,7 @@ fn updates_across_flushes(base: u64, seeds: u64) {
                     Ok(()) => {
                         accepted += 1;
                         arena_bytes += key.len() + value.map_or(0, <[u8]>::len);
+                        arena_bytes += usize::from(model.contains_key(key)) * REPLACING;
                         let update = (seq, value.map(<[u8]>::to_vec));
                         model.insert(key.to_vec(), update.clone());
                         history.insert(key.to_vec(), update);
@@ -739,8 +729,8 @@ fn entries_from(table: &FrozenMemtable, start: &[u8]) -> Vec<Entry> {
 
 /// Snapshots of a table under random writes, across enough keys for the tree
 /// to split several levels deep. Each snapshot must keep exactly the model it
-/// was taken with, whatever is written, rejected or dropped after it, and the
-/// pinned charge must stay within the budget and vanish with the snapshots.
+/// was taken with, whatever is written, rejected or dropped after it, and
+/// none of them changes what the table is charged.
 #[test]
 fn snapshots_keep_their_state_through_random_writes() {
     const SEEDS: u64 = 12;
@@ -754,18 +744,19 @@ fn snapshots_keep_their_state_through_random_writes() {
         let mut table = Memtable::new(budget, None);
         let mut model = Model::new();
         let mut arena_bytes = 0;
-        let mut held: Vec<(Arc<FrozenMemtable>, Vec<Entry>)> = Vec::new();
+        let mut held: Vec<(TableView, Vec<Entry>)> = Vec::new();
         let mut seq = 0;
 
         for op in 0..OPERATIONS {
             match rng.below(100) {
                 0..=1 if held.len() < 8 => {
-                    held.push((table.snapshot(), sorted_entries(&model)));
+                    held.push((table.view(), sorted_entries(&model)));
                     taken += 1;
                 }
                 2..=3 if !held.is_empty() => {
                     let (snapshot, then) = held.swap_remove(rng.below(held.len()));
-                    assert_eq!(frozen_contents(&snapshot), then, "seed {seed}");
+                    let found = seen_from(&snapshot, &[], usize::MAX);
+                    assert_eq!(found, then, "seed {seed}");
                 }
                 _ => {
                     let key = &pool[rng.below(pool.len())];
@@ -781,6 +772,7 @@ fn snapshots_keep_their_state_through_random_writes() {
                     match result {
                         Ok(()) => {
                             arena_bytes += key.len() + value.as_ref().map_or(0, Vec::len);
+                            arena_bytes += usize::from(model.contains_key(key)) * REPLACING;
                             model.insert(key.clone(), (seq, value));
                         }
                         Err(TableError::BudgetExceeded { .. }) => {
@@ -795,22 +787,16 @@ fn snapshots_keep_their_state_through_random_writes() {
             let memory = table.memory();
             assert!(memory.charged <= memory.budget, "seed {seed}");
             assert_eq!(memory.arena_bytes, arena_bytes);
-            assert_eq!(
-                memory.charged,
-                arena_bytes + model.len() * ENTRY_OVERHEAD + memory.pinned
-            );
-            if held.is_empty() {
-                assert_eq!(memory.pinned, 0, "seed {seed}");
-            }
+            assert_eq!(memory.charged, arena_bytes + model.len() * ENTRY_OVERHEAD);
             if op % 250 == 0 {
                 assert_eq!(contents(&table), sorted_entries(&model), "seed {seed}");
                 for (snapshot, then) in &held {
-                    assert_eq!(&frozen_contents(snapshot), then, "seed {seed}");
+                    assert_eq!(&seen_from(snapshot, &[], usize::MAX), then, "seed {seed}");
                     let start = &pool[rng.below(pool.len())];
                     let from: Vec<Entry> = then.iter().filter(|e| e.0 >= *start).cloned().collect();
-                    assert_eq!(entries_from(snapshot, start), from, "seed {seed}");
+                    assert_eq!(seen_from(snapshot, start, usize::MAX), from, "seed {seed}");
                     let probe = &pool[rng.below(pool.len())];
-                    let found = snapshot.get(probe).map(|version| version.seq);
+                    let found = seen(snapshot, probe).map(|(seq, _)| seq);
                     let wanted = then.iter().find(|e| &e.0 == probe).map(|e| e.1);
                     assert_eq!(found, wanted, "seed {seed}");
                 }
@@ -818,293 +804,160 @@ fn snapshots_keep_their_state_through_random_writes() {
         }
         let final_entries = sorted_entries(&model);
         for (snapshot, then) in &held {
-            assert_eq!(&frozen_contents(snapshot), then, "seed {seed}");
+            assert_eq!(&seen_from(snapshot, &[], usize::MAX), then, "seed {seed}");
         }
-        drop(held);
-        assert_eq!(table.memory().pinned, 0);
-        assert_eq!(
-            table.memory().charged,
-            arena_bytes + model.len() * ENTRY_OVERHEAD
-        );
         let frozen = table.freeze();
         assert_eq!(frozen_contents(&frozen), final_entries);
+        // The snapshots outlive their table.
+        drop(frozen);
+        for (snapshot, then) in &held {
+            assert_eq!(&seen_from(snapshot, &[], usize::MAX), then, "seed {seed}");
+        }
     }
     assert!(taken > 200, "{taken}");
     assert!(refused > 0, "{refused}");
 }
 
-/// A snapshot of an untouched table pins nothing, an overwrite pins its
-/// leaf and old value once, and a write the budget refuses pins nothing.
+/// Views add nothing to what their table is charged; a table that its owner
+/// let go of is charged whole, as retained, until its last view is dropped.
 #[test]
-fn a_snapshot_pins_copied_nodes_and_the_partial_arena_chunk() {
-    let mut table = Memtable::new(4_000, None);
-    table.put(b"a", 1, &[1; 100]).unwrap();
-    table.put(b"b", 2, &[1; 100]).unwrap();
-    let charged = table.memory().charged;
-    let snapshot = table.snapshot();
-    assert_eq!(table.memory().pinned, 0);
-    assert_eq!(snapshot.memory().charged, charged);
-
-    table.put(b"a", 3, &[2; 100]).unwrap();
-    let once = table.memory().pinned;
-    assert!(once > 100);
-    // The leaf and partial chunk are now private; later appends pin no more.
-    table.put(b"b", 4, &[2; 100]).unwrap();
-    let twice = table.memory().pinned;
-    assert_eq!(twice, once);
-    // Overwriting a value no snapshot shares pins nothing more.
-    table.put(b"b", 5, &[3; 100]).unwrap();
-    assert_eq!(table.memory().pinned, twice);
-
-    let before = state(&table);
-    let large = vec![0; 4_000 - table.memory().charged];
-    assert!(matches!(
-        table.put(b"c", 6, &large),
-        Err(TableError::BudgetExceeded { .. })
-    ));
-    assert_eq!(state(&table), before);
-    assert_eq!(
-        frozen_contents(&snapshot),
-        vec![put(b"a", 1, &[1; 100]), put(b"b", 2, &[1; 100])]
-    );
-    drop(snapshot);
-    assert_eq!(table.memory().pinned, 0);
-    assert_eq!(table.memory().charged, charged + 3 * 101);
-}
-
-/// Once the owner is gone, only history between surviving views is charged.
-#[test]
-fn snapshots_that_outlive_their_table_are_charged_for_their_history() {
+fn views_keep_their_table_charged_until_the_last_is_dropped() {
     let pool = ChunkPool::new(0);
     let ledger = pool.ledger();
     let mut table = Memtable::in_pool(ROOMY, None, &pool);
     table.put(b"key", 1, &[1; 4096]).unwrap();
-    let first = table.snapshot();
+    let first = table.view();
     table.put(b"key", 2, &[2; 4096]).unwrap();
-    let middle = table.snapshot();
-    table.put(b"key", 3, &[3; 4096]).unwrap();
-    let newest = table.snapshot();
-    let history = table.0.detached;
-    table.put(b"key", 4, &[4; 4096]).unwrap();
-    let owner = table.freeze();
-    let held = newest.memory().charged + history;
-    drop(owner);
-    assert_eq!(ledger.held(Account::Retained), held);
-    drop(middle);
-    assert_eq!(ledger.held(Account::Retained), held);
-    drop(newest);
-    assert_eq!(ledger.held(Account::Retained), first.memory().charged);
-    assert_eq!(first.get(b"key").unwrap().seq, 1);
-    drop(first);
-    assert_eq!(ledger.held(Account::Retained), 0);
-}
-
-/// What an exact plan says a write will be charged: its appended bytes, its
-/// entry if the key is new, every shared node on its path and the shared
-/// partial chunk it copies.
-fn planned_charge(table: &Memtable, key: &[u8], value: &[u8]) -> usize {
-    let (op, copy) = table.write_charge(Key::plain(key), Value::Bytes(value));
-    let held = if table.get(key).is_some() {
-        ENTRY_OVERHEAD
-    } else {
-        0
-    };
-    op - held + copy
-}
-
-/// While snapshots share a table, each write descends its tree once and is
-/// charged, in the table and the ledger, exactly what its plan predicts.
-#[test]
-fn a_write_under_a_snapshot_descends_once_and_is_charged_as_planned() {
-    let pool = ChunkPool::new(0);
-    let mut table = Memtable::in_pool(ROOMY, None, &pool);
-    let mut held = Vec::new();
-    for i in 0..6_000u32 {
-        if i % 400 == 0 {
-            held.push(table.snapshot());
-        }
-        let key = (i.wrapping_mul(2_654_435_761) % 4_000).to_be_bytes();
-        let value = [i as u8; 24];
-        let planned = planned_charge(&table, &key, &value);
-        let (charged, before) = (table.memory().charged, descents());
-        table.put(&key, u64::from(i), &value).unwrap();
-        assert_eq!(descents() - before, 1, "write {i}");
-        let memory = table.memory();
-        assert_eq!(memory.charged - charged, planned, "write {i}");
-        let ledger = pool.ledger().held(Account::Memtables);
-        assert_eq!(ledger, memory.charged.div_ceil(STEP) * STEP, "write {i}");
-    }
-    assert!(table.memory().pinned > 0);
-    drop(held);
-    assert_eq!(table.memory().pinned, 0);
-}
-
-/// Near a full budget under a snapshot, a write is admitted exactly when its
-/// planned charge fits and charged that, and a refusal reports it and
-/// changes nothing.
-#[test]
-fn a_write_under_a_snapshot_is_refused_only_when_its_planned_charge_does_not_fit() {
-    let mut table = Memtable::new(120_000, None);
-    let mut held = Vec::new();
-    let (mut admitted, mut refused) = (0, 0);
-    for i in 0..3_000u32 {
-        if i % 50 == 0 {
-            held.truncate(2);
-            held.insert(0, table.snapshot());
-        }
-        let key = (i.wrapping_mul(2_654_435_761) % 1_500).to_be_bytes();
-        let value = vec![i as u8; i as usize % 40];
-        let planned = planned_charge(&table, &key, &value);
-        let before = state(&table);
-        let available = before.1.budget - before.1.charged;
-        match table.put(&key, u64::from(i), &value) {
-            Ok(()) => {
-                assert!(planned <= available, "write {i}");
-                assert_eq!(table.memory().charged - before.1.charged, planned);
-                admitted += 1;
-            }
-            Err(error) => {
-                let needed = planned;
-                assert_eq!(error, TableError::BudgetExceeded { needed, available });
-                assert_eq!(state(&table), before, "write {i}");
-                refused += 1;
-            }
-        }
-    }
-    assert!(admitted > 100 && refused > 100, "{admitted} {refused}");
-}
-
-// Flush splitting.
-
-/// Flushes `tables` with `cuts` and returns each run's records, checking
-/// that together they are the merged tables' newest records in order.
-fn split_flush(tables: &[&FrozenMemtable], target: usize, cuts: &FlushCuts) -> Vec<Vec<Entry>> {
-    let mut spaces = flush_merged(
-        tables,
-        target,
-        Codec::None.into(),
-        TARGET_BLOCK_LEN,
-        &[FlushSpace {
-            dictionaries: None,
-            prefix: &[],
-            cuts,
-            prefix_filter: crate::PrefixFilter::None,
-        }],
-        (&[], None),
-        &crate::chunk::ChunkPool::new(0),
-    );
-    let runs = spaces.pop().unwrap().runs;
-    let pieces: Vec<Vec<Entry>> = runs.iter().map(run_contents).collect();
-    let mut newest: std::collections::BTreeMap<Vec<u8>, Entry> = Default::default();
-    for table in tables {
-        for entry in frozen_contents(table) {
-            newest.insert(entry.0.clone(), entry);
-        }
-    }
-    let flat: Vec<Entry> = pieces.iter().flatten().cloned().collect();
+    let second = table.view();
+    let charged = charge(b"key", &[0; 4096]) + 3 + 4096 + REPLACING;
+    assert_eq!(table.memory().charged, charged);
     assert_eq!(
-        flat,
-        newest.into_values().collect::<Vec<_>>(),
-        "nothing lost or doubled"
+        ledger.held(Account::Memtables),
+        charged.div_ceil(STEP) * STEP
     );
-    assert!(pieces.iter().all(|piece| !piece.is_empty()), "no empty run");
-    pieces
-}
-
-fn cuts_at(keys: &[&[u8]], min_piece: usize, max_pieces: usize) -> FlushCuts {
-    FlushCuts {
-        at: keys.iter().map(|key| key.to_vec()).collect(),
-        min_piece,
-        max_pieces,
+    let owner = table.freeze();
+    assert_eq!(ledger.held(Account::Memtables), charged);
+    let credit = owner.retained_credit();
+    drop(owner);
+    for (view, seq) in [(second, 2), (first, 1)] {
+        assert_eq!(ledger.held(Account::Retained), charged);
+        assert_eq!(credit.bytes(), charged);
+        assert_eq!(seen(&view, b"key").unwrap().0, seq);
     }
+    assert_eq!(ledger.held(Account::Retained), 0);
+    assert!(!credit.is_alive());
 }
 
-fn counts(pieces: &[Vec<Entry>]) -> Vec<usize> {
-    pieces.iter().map(Vec::len).collect()
-}
-
-/// Pieces end before the first key at or above a cut, only while the piece
-/// and the rest of the flush both hold the least piece size, and a run
-/// length of input is cut into at most `max_pieces` runs.
 #[test]
-fn a_flush_is_cut_at_given_keys_into_bounded_pieces() {
-    let frozen = numbered(100, 100);
-    let record = 8 + 100 + RECORD_INPUT_OVERHEAD;
-    let tens: Vec<String> = (1..10).map(|i| format!("key{:05}", i * 10)).collect();
-    let tens: Vec<&[u8]> = tens.iter().map(|key| key.as_bytes()).collect();
-    let big = 1 << 20;
-    let pieces = |min: usize, max: usize, target: usize| {
-        counts(&split_flush(&[&frozen], target, &cuts_at(&tens, min, max)))
-    };
-    assert_eq!(pieces(1, 100, big), [10; 10]);
-    // At most eight pieces: the rest of the cuts are passed over.
-    assert_eq!(pieces(1, 8, big), [10, 10, 10, 10, 10, 10, 10, 30]);
-    // A piece of at least 15 records: every other cut.
-    assert_eq!(pieces(15 * record, 8, big), [20, 20, 20, 20, 20]);
-    // ... and 25 after it: no cut leaves fewer at the end.
-    assert_eq!(pieces(25 * record, 8, big), [30, 30, 40]);
-    // Each run length of input starts its own count of pieces.
-    assert_eq!(pieces(1, 2, 50 * record), [10, 40, 10, 40]);
-    // Cuts between keys that are not in the table, before and after them.
-    let around: [&[u8]; 3] = [b"a", b"key00042x", b"zz"];
-    let pieces = split_flush(&[&frozen], big, &cuts_at(&around, 1, 8));
-    assert_eq!(counts(&pieces), [43, 57]);
-}
+fn a_short_key_moves_right_while_a_reader_is_searching_its_old_leaf() {
+    use std::sync::mpsc;
 
-/// Binary keys: the empty key, keys ending in 0xFF and a cut equal to a key
-/// all split where byte order says, and a record longer than a run length
-/// is a run of its own between cuts.
-#[test]
-fn flush_cuts_follow_byte_order_and_keep_large_records_whole() {
     let mut table = table();
-    let keys: [&[u8]; 6] = [b"", b"a", b"a\xff", b"a\xff\xff", b"b", b"\xff"];
-    for (seq, key) in keys.iter().enumerate() {
-        table.put(key, seq as u64 + 1, b"v").unwrap();
+    let n = 2 * super::tree::NODE_CAPACITY as u8;
+    for i in 1..n {
+        table.put(&[1, 2, 3, i], u64::from(i), b"").unwrap();
     }
-    let frozen = table.freeze();
-    let cuts = cuts_at(&[b"a\xff", b"a\xff\x00", b"\xff"], 1, 8);
-    let pieces = split_flush(&[&frozen], 1 << 20, &cuts);
-    let firsts: Vec<&[u8]> = pieces.iter().map(|piece| piece[0].0.as_slice()).collect();
-    assert_eq!(firsts, [&b""[..], b"a\xff", b"a\xff\xff", b"\xff"]);
-
-    let mut large = self::table();
-    large.put(b"a", 1, b"small").unwrap();
-    large.put(b"m", 2, &[7; 3_000]).unwrap();
-    large.put(b"z", 3, b"small").unwrap();
-    let frozen = large.freeze();
-    let pieces = split_flush(&[&frozen], 1_000, &cuts_at(&[b"b", b"n"], 1, 8));
-    assert_eq!(counts(&pieces), [1, 1, 1]);
+    table.put(b"z", u64::from(n), b"found").unwrap();
+    let view = table.view();
+    let (routed, here) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            super::tree::AFTER_ROUTE.set(Some(Box::new(move || {
+                routed.send(()).unwrap();
+                go.recv().unwrap();
+            })));
+            seen(&view, b"z")
+        });
+        here.recv().unwrap();
+        // Both ends of the old leaf now share three bytes. The reader
+        // still has its address and a one-byte search key.
+        table.put(&[1, 2, 3, n], u64::from(n) + 1, b"").unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            Some((u64::from(n), Some(b"found".to_vec())))
+        );
+    });
 }
 
-/// Tables merged in one flush, sharing keys and tombstones: the newest
-/// update of each key is written once, wherever the cuts fall.
+/// One thread writes while others read without any lock between them. A
+/// reader that limits itself to what it knows was written finds exactly that:
+/// the newest version of each key up to its bound, in order, whatever the
+/// tree does meanwhile.
 #[test]
-fn split_flushes_of_several_tables_keep_each_newest_update_once() {
-    let mut older = table();
-    for i in 0..40u32 {
-        older
-            .put(format!("k{i:02}").as_bytes(), u64::from(i) + 1, b"old")
-            .unwrap();
+fn readers_beside_the_writer_see_exactly_what_their_bound_admits() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const KEYS: u64 = 3_000;
+    const WRITES: u64 = if cfg!(debug_assertions) {
+        60_000
+    } else {
+        400_000
+    };
+    // Write `seq` goes to this key and is its seq / KEYS'th version.
+    let place = |seq: u64| (seq * 1_237) % KEYS;
+    let key = |place: u64| [&b"shared prefix "[..], &(place * 7).to_be_bytes()].concat();
+    let value = |seq: u64| vec![seq as u8; (seq % 90) as usize];
+    let mut first = vec![0; KEYS as usize];
+    for seq in 0..KEYS {
+        first[place(seq) as usize] = seq;
     }
-    let older = older.freeze();
-    let mut newer = Memtable::new(ROOMY, Some(40));
-    for i in (0..40u32).step_by(3) {
-        let key = format!("k{i:02}");
-        if i % 2 == 0 {
-            newer.delete(key.as_bytes(), u64::from(i) + 100).unwrap();
-        } else {
-            newer
-                .put(key.as_bytes(), u64::from(i) + 100, b"new")
-                .unwrap();
+    let first = &first;
+    // The newest write to `place` up to `bound`.
+    let newest = |place: u64, bound: u64| {
+        let first = first[place as usize];
+        (bound >= first).then(|| first + (bound - first) / KEYS * KEYS)
+    };
+    let mut table = Memtable::new(1 << 28, None);
+    table.put(&key(0), 0, &value(0)).unwrap();
+    let written = AtomicU64::new(0);
+    let latest = table.latest();
+    let reads = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3u64)
+            .map(|reader| {
+                let (mut view, written) = (latest.clone(), &written);
+                scope.spawn(move || {
+                    let mut rng = Rng(reader + 1);
+                    let mut reads = 0;
+                    let mut cursor = super::Cursor::default();
+                    loop {
+                        let bound = written.load(Ordering::Acquire);
+                        view.set_bound(bound);
+                        for _ in 0..8 {
+                            let at = rng.next() % KEYS;
+                            let found = seen(&view, &key(at));
+                            let want = newest(at, bound).map(|seq| (seq, Some(value(seq))));
+                            assert_eq!(found, want, "place {at} bound {bound}");
+                        }
+                        let start = rng.next() % KEYS;
+                        let mut want = (start..KEYS)
+                            .filter_map(|at| Some((key(at), newest(at, bound)?)))
+                            .take(200);
+                        let from = key(start);
+                        view.seek(Key::plain(&from), &mut cursor);
+                        for (key, seq) in &mut want {
+                            assert!(view.advance(&mut cursor), "bound {bound}");
+                            let record = view.record(&cursor).unwrap();
+                            assert_eq!((record.key, record.seq), (&key[..], seq));
+                            assert_eq!(record.value, Value::Bytes(&value(seq)));
+                        }
+                        reads += 1;
+                        if bound == WRITES {
+                            return reads;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for seq in 1..=WRITES {
+            table.put(&key(place(seq)), seq, &value(seq)).unwrap();
+            written.store(seq, Ordering::Release);
         }
-    }
-    let newer = newer.freeze();
-    let cuts = cuts_at(&[b"k05", b"k12", b"k12", b"k30"], 1, 8);
-    let pieces = split_flush(&[&older, &newer], 1 << 20, &cuts);
-    let firsts: Vec<&[u8]> = pieces.iter().map(|piece| piece[0].0.as_slice()).collect();
-    assert_eq!(firsts, [&b"k00"[..], b"k05", b"k12", b"k30"]);
-    let k12 = pieces[2].iter().find(|entry| entry.0 == b"k12").unwrap();
-    assert_eq!(k12, &del(b"k12", 112));
+        let reads: Vec<u64> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+        reads
+    });
+    assert!(reads.iter().all(|&reads| reads > 0), "{reads:?}");
 }
 
 #[test]
@@ -1115,113 +968,24 @@ fn arena_overwrites_deletes_and_large_records_survive_the_last_owning_snapshot()
     let large = vec![9; CHUNK_BYTES + 13];
     table.put(b"large", 1, &large).unwrap();
     table.put(b"small", 2, b"old").unwrap();
-    let snapshot = table.snapshot();
+    let snapshot = table.view();
     table.put(b"small", 3, b"new").unwrap();
     table.delete(b"large", 4).unwrap();
-    let used = 5 + large.len() + 8 + 8 + 5;
+    let used = 5 + large.len() + 8 + 8 + 5 + 2 * REPLACING;
     let memory = table.memory();
     assert_eq!(memory.arena_bytes, used);
-    assert_eq!(memory.charged, used + 2 * ENTRY_OVERHEAD + memory.pinned);
+    assert_eq!(memory.charged, used + 2 * ENTRY_OVERHEAD);
     assert_eq!(memory.payload, 5 + 8);
-    assert_eq!(pool.stats().1, 2 * CHUNK_BYTES);
-    assert_eq!(table.get(b"large").unwrap().value, Value::Tombstone);
+    assert_eq!(pool.stats().1, CHUNK_BYTES);
+    assert_eq!(seen(&table.view(), b"large"), Some((4, None)));
     let frozen = table.freeze();
     drop(frozen);
     assert_eq!(pool.stats().1, CHUNK_BYTES);
-    assert_eq!(snapshot.get(b"large").unwrap().value, Value::Bytes(&large));
-    assert_eq!(snapshot.get(b"small").unwrap().value, Value::Bytes(b"old"));
+    assert_eq!(seen(&snapshot, b"large"), Some((1, Some(large))));
+    assert_eq!(seen(&snapshot, b"small"), Some((2, Some(b"old".to_vec()))));
     drop(snapshot);
     assert_eq!(pool.stats().1, 0);
-    assert_eq!(pool.stats().0, 2 * CHUNK_BYTES);
-}
-
-/// A flush builds each prefix's records into runs of their own, without
-/// the prefix, counts each space's input over every table, and leaves out
-/// records under no listed prefix.
-#[test]
-fn a_flush_splits_spaces_strips_prefixes_and_leaves_out_the_rest() {
-    let mut older = Memtable::new(1 << 20, None);
-    let mut newer_seq = 0;
-    for (prefix, key) in [
-        (&b"\x01"[..], &b"a"[..]),
-        (b"\x01", b"b"),
-        (b"\x02", b"a"),
-        (b"\x03", b"z"),
-    ] {
-        newer_seq += 1;
-        older
-            .write(Key { prefix, key }, newer_seq, Value::Bytes(b"old"))
-            .unwrap();
-    }
-    let older = older.freeze();
-    let mut newer = Memtable::new(1 << 20, Some(newer_seq));
-    newer
-        .write(
-            Key {
-                prefix: b"\x01",
-                key: b"a",
-            },
-            newer_seq + 1,
-            Value::Bytes(b"new"),
-        )
-        .unwrap();
-    let newer = newer.freeze();
-    let cuts = FlushCuts::default();
-    let spaces = [
-        FlushSpace {
-            dictionaries: None,
-            prefix: b"\x01",
-            cuts: &cuts,
-            prefix_filter: crate::PrefixFilter::None,
-        },
-        FlushSpace {
-            dictionaries: None,
-            prefix: b"\x03",
-            cuts: &cuts,
-            prefix_filter: crate::PrefixFilter::None,
-        },
-    ];
-    let built = flush_merged(
-        &[&older, &newer],
-        TARGET_RUN_LEN,
-        Codec::None.into(),
-        TARGET_BLOCK_LEN,
-        &spaces,
-        (&[], None),
-        &crate::chunk::ChunkPool::new(0),
-    );
-    let contents: Vec<Vec<Entry>> = built
-        .iter()
-        .map(|space| space.runs.iter().flat_map(run_contents).collect())
-        .collect();
-    assert_eq!(
-        contents[0]
-            .iter()
-            .map(|entry| entry.0.as_slice())
-            .collect::<Vec<_>>(),
-        [b"a", b"b"]
-    );
-    assert_eq!(contents[0][0].2, Some(b"new".to_vec()));
-    assert_eq!(
-        contents[1]
-            .iter()
-            .map(|entry| entry.0.as_slice())
-            .collect::<Vec<_>>(),
-        [b"z"]
-    );
-    assert_eq!(
-        built
-            .iter()
-            .map(|space| space.runs.len())
-            .collect::<Vec<_>>(),
-        [1, 1]
-    );
-    let input = |key: &[u8], value: &[u8]| crate::run::input_len(key, Value::Bytes(value));
-    assert_eq!(
-        built[0].logical,
-        input(b"a", b"old") + input(b"b", b"old") + input(b"a", b"new")
-    );
-    assert_eq!(built[1].logical, input(b"z", b"old"));
+    assert_eq!(pool.stats().0, CHUNK_BYTES);
 }
 
 /// Prefixed keys order, search and seek as their concatenation, including
@@ -1243,6 +1007,7 @@ fn prefixed_keys_behave_as_their_concatenation() {
             model.insert([*prefix, *key].concat(), value.to_vec());
         }
     }
+    let table = table.freeze();
     let stored: Vec<Vec<u8>> = table.iter().map(|record| record.key.to_vec()).collect();
     assert_eq!(stored, model.keys().cloned().collect::<Vec<_>>());
     for prefix in prefixes {
@@ -1263,21 +1028,6 @@ fn prefixed_keys_behave_as_their_concatenation() {
             assert_eq!(from, expected);
         }
     }
-}
-
-/// A writer cannot still see a view whose credit has already been returned.
-#[test]
-fn a_snapshot_releases_its_pin_before_returning_credit() {
-    let mut table = Memtable::new(ROOMY, None);
-    table.put(b"key", 1, b"value").unwrap();
-    let mut snapshot = Arc::try_unwrap(table.snapshot()).unwrap();
-    let pin = Arc::downgrade(snapshot.table._pin.as_ref().unwrap());
-    table.put(b"key", 2, b"later").unwrap();
-    snapshot.table.credit.after_drop = Some(Box::new(move || {
-        assert_eq!(pin.strong_count(), 0, "returned credit has no live view");
-    }));
-    drop(snapshot);
-    assert_eq!(table.memory().pinned, 0);
 }
 
 #[test]
@@ -1326,7 +1076,7 @@ fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
             });
             map.insert(bytes, entry);
             if matches!(step, 31 | 1023 | 2047 | 4095) {
-                views.push((table.snapshot(), map.clone()));
+                views.push((table.view(), map.clone()));
             }
         }
 
@@ -1340,22 +1090,23 @@ fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
             table.delete(key, seq).unwrap();
             map.insert(key.to_vec(), (key.to_vec(), seq, None));
         }
-        views.push((table.snapshot(), map));
+        views.push((table.view(), map.clone()));
+        let written = map;
         for (view, model) in views {
             assert_eq!(
-                frozen_contents(&view),
+                seen_from(&view, &[], usize::MAX),
                 model.values().cloned().collect::<Vec<_>>()
             );
             for (bytes, (_, seq, _)) in &model {
-                assert_eq!(view.get(bytes).unwrap().seq, *seq);
+                assert_eq!(seen(&view, bytes).unwrap().0, *seq);
                 let mut start = bytes.clone();
                 start.push(0);
                 let (prefix, key) = start.split_at(start.len().min(5));
-                let got = view
-                    .iter_from_in(Key { prefix, key })
-                    .take(3)
-                    .map(owned)
-                    .collect::<Vec<_>>();
+                let mut got = Vec::new();
+                view.find_from(Key { prefix, key }, |record| {
+                    got.push(owned(record));
+                    (got.len() == 3).then_some(())
+                });
                 let want = model
                     .range(start..)
                     .take(3)
@@ -1363,9 +1114,9 @@ fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
                     .collect::<Vec<_>>();
                 assert_eq!(got, want);
             }
-            for cut in view.split_keys(64) {
-                assert!(model.contains_key(cut));
-            }
+        }
+        for cut in table.freeze().split_keys(64) {
+            assert!(written.contains_key(cut));
         }
     }
 }

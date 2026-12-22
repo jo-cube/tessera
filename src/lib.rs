@@ -37,6 +37,8 @@
 //! assert_eq!(values[..], [None, Some(&b"grace"[..])]);
 //! drop(values);
 //! drop(reader);
+//! drop(snapshot);
+//! drop(users);
 //!
 //! engine.checkpoint_with(b"offset=42")?;
 //! engine.close()?;
@@ -64,9 +66,8 @@
 //!
 //! Two opt-in caches serve point reads that miss the memtables. The record
 //! cache ([`Options::record_cache_size`]) keeps the results of exact keys,
-//! tagged with the keyspace's run-directory generation, which every
-//! publication that changes the runs replaces, so stale entries are never
-//! served; snapshots skip it. The block cache
+//! tagged with the keyspace's publication generation. Rewriting files keeps
+//! that generation. Snapshots skip this cache. The block cache
 //! ([`Options::block_cache_size`]) shares decompressed blocks between reader
 //! threads and snapshots, for threads reading keys stored near each other.
 //! Both are off by default; see `docs/guide.md` for which fits a workload,
@@ -74,8 +75,8 @@
 //!
 //! # Snapshots
 //!
-//! [`Engine::snapshot`] briefly takes shared partition locks to capture
-//! every keyspace at one moment. The snapshot holds no locks and remains
+//! [`Engine::snapshot`] pins the published files and any tables needed to
+//! read all keyspaces at one moment. It holds no locks and remains
 //! readable after [`Engine::close`]. It keeps alive the
 //! memtables and runs it sees ([`Stats::snapshot_bytes`]), so drop it once
 //! read.
@@ -100,9 +101,9 @@
 //! # Panics
 //!
 //! A panic while an internal state lock is held poisons that lock, causing
-//! later operations on it to panic. A panicking background worker stops; the
-//! engine falls back to synchronous work where needed and [`Engine::close`]
-//! returns [`ErrorKind::Background`].
+//! later operations on it to panic. After a background build panics, the
+//! next writer can resume the pending work. [`Engine::close`] reports
+//! the panic as [`ErrorKind::Background`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -116,7 +117,9 @@ extern crate self as tessera;
 mod engine;
 mod ledger;
 mod memtable;
+mod persist;
 mod run;
+mod seqlock;
 
 pub use engine::{
     Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceOptions, KeyspaceStats,

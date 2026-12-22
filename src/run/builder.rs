@@ -3,8 +3,7 @@
 //! Buffered blocks are re-cut using real compression observations; compatible
 //! settled input frames can be copied with their checksums unchanged.
 
-use super::OutputBudget;
-use super::codec::{Codec, Compressor, Encoding};
+use super::codec::{Codec, Compressor, Encoding, KeysPart, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
 use super::filter::{KeyHashes, PrefixEntry, PrefixHashes};
 use super::frame::Frame;
@@ -22,37 +21,19 @@ use crate::block::{
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 
-/// Held metadata reserved beside each block's stored bytes: its share of
-/// storage segments, settled counts and restart heads.
-const BLOCK_HELD: usize = 64;
-/// Reserved when a run's output is first limited: its footer and fixed
-/// held fields.
-const RUN_HELD: usize = FOOTER_LEN + 192;
-
-/// The most a builder limited by an [`OutputBudget`] reserves for runs that
-/// store `stored` bytes in `blocks` blocks and `runs` runs, with no key
-/// longer than `key_len`.
-///
-/// A builder reserves each block's frame and index entry as appended (so
-/// `stored` covers them), [`BLOCK_HELD`] per block, and per run [`RUN_HELD`],
-/// its first key and, at finish, the growth of its last index entry to a
-/// whole key: at most `2 × (key_len + 2)`. A caller that knows its output
-/// only from its inputs estimates each argument; no input-relative bound
-/// covers recompressed frames.
-pub(crate) fn reservation_bound(
-    stored: usize,
-    blocks: usize,
-    runs: usize,
-    key_len: usize,
-) -> usize {
-    let key_len = key_len.min(MAX_KEY_LEN);
-    let per_run = RUN_HELD + 2 * (key_len + 2);
-    stored
-        .saturating_add(blocks.saturating_mul(BLOCK_HELD))
-        .saturating_add(runs.saturating_mul(per_run))
+/// Reserve space for a streaming builder and its compression context.
+pub(crate) fn builder_workspace(block_size: usize) -> usize {
+    const CONTEXT_ALLOWANCE: usize = 2 << 20;
+    let raw_cap = raw_block_cap(block_size);
+    // Streaming single-block builder: open block, sealed/re-cut scratch and
+    // frame buffer sized from the configured raw cap, plus open-block
+    // metadata entries. A block holding one record longer than the raw cap
+    // is charged by its builder while it holds it.
+    (CONTEXT_ALLOWANCE + super::codec::CDICT_ALLOWANCE)
+        .saturating_add(raw_cap.saturating_mul(6))
+        .saturating_add(BlockBuilder::metadata_allowance(raw_cap))
 }
 
 /// Encodes sorted records with bounded single-block buffering. Rejected records
@@ -63,7 +44,9 @@ pub(crate) fn reservation_bound(
 /// captured dictionary, bounded by the raw cap. The first multi-record Zstd
 /// block calibrates the raw length and is re-cut if it exceeds the target;
 /// subsequent blocks stream directly and update the ratio.
-pub struct RunBuilder {
+pub struct RunBuilder<'d> {
+    #[cfg(test)]
+    originals: std::collections::BTreeMap<Vec<u8>, u64>,
     target: usize,
     /// Raw block cap derived from the stored target.
     raw_cap: usize,
@@ -74,7 +57,7 @@ pub struct RunBuilder {
     calibrated: bool,
     /// Source-size hint last passed to the compressor (0 before init).
     hint_len: usize,
-    compressor: Compressor,
+    compressor: Compressor<'d>,
     /// The open block, sealed one block at a time into its scratch buffer.
     block: BlockBuilder,
     last_seq: u64,
@@ -99,8 +82,6 @@ pub struct RunBuilder {
     key_hashes: KeyHashes,
     /// The key prefixes' hashes, if the run gets a prefix filter.
     prefix_hashes: Option<PrefixHashes>,
-    output_budget: Option<Arc<OutputBudget>>,
-    output_refused: bool,
     /// Per indexed block, its `(records, payload_bytes)` if all have
     /// sequence 0 and a value, otherwise `(0, 0)`.
     settled: Vec<(u32, usize)>,
@@ -115,12 +96,16 @@ pub struct RunBuilder {
     oversized: Option<Charge>,
 }
 
-impl Default for RunBuilder {
+impl Default for RunBuilder<'_> {
     fn default() -> Self {
         Self::new(Codec::default())
     }
 }
-impl RunBuilder {
+impl<'d> RunBuilder<'d> {
+    pub(crate) fn batch_accounting(&mut self) {
+        self.storage.batch_accounting();
+    }
+
     pub fn new(encoding: impl Into<Encoding>) -> Self {
         Self::with_target_block_compressed(encoding, TARGET_BLOCK_COMPRESSED)
     }
@@ -130,7 +115,11 @@ impl RunBuilder {
     pub(crate) fn in_pool(encoding: impl Into<Encoding>, target: usize, pool: &ChunkPool) -> Self {
         let encoding = encoding.into();
         let target = target.clamp(1, MAX_BLOCK_SIZE);
+        let mut compressor = Compressor::new(encoding);
+        compressor.keys_limit = target / SPLIT_SHARE;
         Self {
+            #[cfg(test)]
+            originals: Default::default(),
             target,
             raw_cap: raw_block_cap(target),
             raw_target: None,
@@ -141,7 +130,7 @@ impl RunBuilder {
             },
             calibrated: encoding.codec != Codec::Zstd,
             hint_len: 0,
-            compressor: Compressor::new(encoding),
+            compressor,
             block: BlockBuilder::new(),
             last_seq: 0,
             pending_key_bytes: 0,
@@ -163,13 +152,32 @@ impl RunBuilder {
             max_seq: 0,
             key_hashes: KeyHashes::new(),
             prefix_hashes: None,
-            output_budget: None,
-            output_refused: false,
             settled: Vec::new(),
             open_settled: true,
             open_payload_bytes: 0,
             ledger: Arc::clone(pool.ledger()),
             oversized: None,
+        }
+    }
+    /// Allows split blocks whose compressed keys exceed the share limit, up to
+    /// what a frame header can describe. Used where overlapping files
+    /// make it worth decoding keys alone even for a larger key stream.
+    pub(crate) fn split_any_keys(&mut self) {
+        self.compressor.keys_limit = KeysPart::MAX_LEN;
+    }
+    /// Leave at least two thirds of the target for values while
+    /// accommodating a larger key section on unfiltered bottom misses.
+    pub(crate) fn split_bottom_keys(&mut self) {
+        self.compressor.keys_limit = self.target / 3;
+    }
+
+    /// Leave less work for a short prefix seek on very dense data.
+    /// Apply the bound both to calibration and to later adaptive cuts.
+    pub(crate) fn bound_prefix_blocks(&mut self) {
+        debug_assert!(!self.has_records());
+        if self.compressor.codec() == Codec::Zstd {
+            self.raw_cap = self.raw_cap.min(24 * self.target);
+            self.block_target = self.raw_cap;
         }
     }
     /// Fixed targets used by physical reader tests, including tiny blocks.
@@ -181,14 +189,36 @@ impl RunBuilder {
         builder.calibrated = true;
         builder
     }
-    /// The raw block length expected to compress to the target.
-    fn target_for(&self, raw: usize, stored: usize) -> usize {
+    /// Estimate the raw length that will reach the stored target.
+    /// After training, also aim to expand at most twice that target
+    /// in other rows' values when a lookup must read the whole frame.
+    fn target_for(&self, raw: usize, stored: usize, layout: Layout) -> usize {
+        let cost = if self.compressor.dictionary.is_some() && !layout.is_split() {
+            stored.max(self.block.extra_value_bytes().div_ceil(2))
+        } else {
+            stored
+        };
         self.target
             .saturating_mul(raw)
-            .checked_div(stored)
+            .checked_div(cost)
             .unwrap_or(1)
             .clamp(1, self.raw_cap)
     }
+    /// Catalog rows are disjoint within an age. Keep original sequences
+    /// only as witnesses for tests, outside everything the merge can see.
+    pub(crate) fn add_catalog(
+        &mut self,
+        key: &[u8],
+        original: u64,
+        value: Value<'_>,
+    ) -> Result<(), BuildError> {
+        self.add(key, 0, value)?;
+        #[cfg(test)]
+        self.originals.insert(key.to_vec(), original);
+        let _ = original;
+        Ok(())
+    }
+
     pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
         let (common, duplicate) = if self.record_count > 0 {
@@ -234,25 +264,13 @@ impl RunBuilder {
         ) {
             return Err(BuildError::RunFull);
         }
-        if self.output_refused {
-            return Ok(());
-        }
         if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
             self.flush_open_block(true);
-            if self.output_refused {
-                return Ok(());
-            }
             projection = self.block.project_with_common(key, seq, value, common);
             if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
                 self.emit_open_block(true);
-                if self.output_refused {
-                    return Ok(());
-                }
                 projection = projection.in_new_block();
             }
-        }
-        if self.record_count == 0 && !self.reserve_output(key.len()) {
-            return Ok(());
         }
         if self.block.is_empty() {
             self.shorten_index(key);
@@ -334,7 +352,7 @@ impl RunBuilder {
     pub(super) fn has_records(&self) -> bool {
         self.record_count > 0
     }
-    pub(crate) fn set_dictionary(&mut self, dictionary: Option<Arc<SharedDictionary>>) {
+    pub(crate) fn set_dictionary(&mut self, dictionary: Option<&'d Arc<SharedDictionary>>) {
         assert!(
             !self.has_records(),
             "dictionary fixed before the first record"
@@ -345,18 +363,42 @@ impl RunBuilder {
             None
         };
     }
-    pub(crate) fn set_context(&mut self, context: &Arc<super::dictionary::DictionaryContext>) {
-        self.set_dictionary(context.active());
-        self.compressor.context = Some(context.clone());
-    }
-    pub(crate) fn set_captured(&mut self, captured: &super::CapturedDictionary) {
-        self.set_dictionary(captured.active.clone());
+    pub(crate) fn set_captured(&mut self, captured: &'d super::CapturedDictionary) {
+        self.set_dictionary(captured.active.as_ref());
         self.compressor.context = Some(captured.context.clone());
+    }
+    pub(crate) fn dictionary_id(&self) -> Option<u64> {
+        self.compressor.dictionary.map(|d| d.id)
     }
     pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
         self.compressor.codec() == Codec::Zstd
             && self.key_hashes.disabled()
-            && self.compressor.dictionary.as_ref().map(|d| d.id) == frame.dictionary.map(|d| d.id)
+            && self.compressor.dictionary.map(|d| d.id) == frame.dictionary.map(|d| d.id)
+    }
+
+    /// After the fold has resolved age and deletions, an oversized
+    /// singleton would form a block of its own again. Keep its frame.
+    pub(crate) fn copy_large_winner(
+        &mut self,
+        merge: &super::MergeCursor<'_>,
+        original: u64,
+        room: usize,
+    ) -> Result<Option<usize>, CorruptRun> {
+        if self.prefix_hashes.is_some() {
+            return Ok(None);
+        }
+        let Some((frame, payload)) = merge.current_run().oversized_singleton(self.raw_cap) else {
+            return Ok(None);
+        };
+        let weight = payload + super::RECORD_INPUT_OVERHEAD;
+        let (key, _, _) = merge.current_key().unwrap();
+        if weight > room || !self.copy_frame(&frame, key, 1, payload, Some(key), &[])? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        self.originals.insert(key.to_vec(), original);
+        let _ = original;
+        Ok(Some(weight))
     }
 
     /// Builds a prefix filter over the key prefixes `rule` finds, as
@@ -384,8 +426,7 @@ impl RunBuilder {
         first_key: Option<&[u8]>,
         prefixes: &[PrefixEntry],
     ) -> Result<bool, CorruptRun> {
-        if self.output_refused
-            || !self.copy_compatible(frame)
+        if !self.copy_compatible(frame)
             || frame.codec != Codec::Zstd
             || records == 0
             || (self.record_count == 0 && first_key.is_none())
@@ -411,27 +452,11 @@ impl RunBuilder {
             .saturating_add(self.keys.len())
             .saturating_add(frame::HEADER_LEN + frame.stored.len());
         let key_bytes = last_key.len() + first_key.map_or(0, <[u8]>::len);
-        if self.output_refused
-            || !index_has_room(
-                self.table.len() / TABLE_ENTRY_LEN,
-                self.keys.len().saturating_add(key_bytes),
-            )
-            || !run_has_room(stored, 0, 1, key_bytes)
+        if !index_has_room(
+            self.table.len() / TABLE_ENTRY_LEN,
+            self.keys.len().saturating_add(key_bytes),
+        ) || !run_has_room(stored, 0, 1, key_bytes)
         {
-            return Ok(false);
-        }
-        // The first key opens the key area; shortening the previous index
-        // key never lengthens this block's entry (see `index_entry_len`).
-        let first_bytes = first_key
-            .filter(|_| self.record_count == 0)
-            .map_or(0, <[u8]>::len);
-        if !self.reserve_output(
-            frame::HEADER_LEN
-                + frame.stored.len()
-                + first_bytes
-                + index_entry_len(&self.table, &self.index_last_key, last_key)
-                + BLOCK_HELD,
-        ) {
             return Ok(false);
         }
         let header = frame.verified_header()?;
@@ -479,53 +504,8 @@ impl RunBuilder {
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
     }
-    /// Lowers the bytes prefix hashes may hold; a run past it gets no prefix
-    /// filter.
-    pub(crate) fn limit_prefix_build_bytes(&mut self, bytes: usize) {
-        if let Some(hashes) = &mut self.prefix_hashes {
-            hashes.limit_to(bytes / size_of::<u64>());
-        }
-    }
-    pub(super) fn limit_output(&mut self, budget: Arc<OutputBudget>) {
-        self.output_budget = Some(budget);
-        self.reserve_output(RUN_HELD);
-    }
-    pub(super) fn output_refused(&self) -> bool {
-        self.output_refused
-    }
-    #[cfg(test)]
-    pub(super) fn open_block_len(&self) -> usize {
-        self.block.len()
-    }
-    fn reserve_output(&mut self, bytes: usize) -> bool {
-        if self.output_refused {
-            return false;
-        }
-        if self
-            .output_budget
-            .as_ref()
-            .is_some_and(|budget| !budget.reserve(bytes))
-        {
-            self.output_refused = true;
-            return false;
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub fn context_bytes(&self) -> usize {
-        self.compressor.context_bytes()
-    }
-    pub fn finish(self) -> Run<Vec<u8>> {
-        self.finish_checked()
-            .expect("unlimited builders cannot exhaust output")
-    }
-
-    pub(super) fn finish_checked(mut self) -> Result<Run<Vec<u8>>, ()> {
+    pub fn finish(mut self) -> Run<Vec<u8>> {
         self.flush_open_block(false);
-        if self.output_refused {
-            return Err(());
-        }
         // Store the upper bound whole as well, so range pruning can borrow it.
         // All other restart keys occur exactly every sixteen entries.
         if !self.table.is_empty() {
@@ -539,11 +519,6 @@ impl RunBuilder {
                         .unwrap(),
                 ) as usize
             };
-            // The last entry grows by the prefix it shared.
-            let whole = 2 + self.index_last_key.len();
-            if !self.reserve_output(whole.saturating_sub(self.keys.len() - start)) {
-                return Err(());
-            }
             self.keys.truncate(start);
             self.keys.extend_from_slice(&0u16.to_le_bytes());
             self.keys.extend_from_slice(&self.index_last_key);
@@ -552,7 +527,7 @@ impl RunBuilder {
             self.table[at..].copy_from_slice(&end.to_le_bytes());
         }
         let index_offset = self.storage.frames_len;
-        let dictionary_id = self.compressor.dictionary.as_ref().map_or(0, |d| d.id);
+        let dictionary_id = self.compressor.dictionary.map_or(0, |d| d.id);
         let total = index_offset + self.table.len() + self.keys.len() + FOOTER_LEN;
         assert!(u32::try_from(total).is_ok(), "bounded run size");
         let mut checksum = crc32fast::Hasher::new();
@@ -573,10 +548,10 @@ impl RunBuilder {
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
         let (data, charge) = self.storage.finish(data.into_boxed_slice());
-        Ok(Run::from_builder(
+        let run = Run::from_builder(
             RunData::Segmented(data),
             charge,
-            self.compressor.dictionary.clone(),
+            self.compressor.dictionary.cloned(),
             (
                 self.key_hashes.finish(),
                 (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
@@ -594,7 +569,10 @@ impl RunBuilder {
                 raw_block_bytes: self.raw_block_bytes,
                 settled: SettledCounts::from_blocks(&self.settled),
             },
-        ))
+        );
+        #[cfg(test)]
+        let run = run.with_originals(self.originals);
+        run
     }
     /// Calibrates the adaptive target on the first multi-record Zstd block,
     /// reusing the compressed bytes if they already fit the target and
@@ -607,7 +585,7 @@ impl RunBuilder {
             self.emit_open_block(false);
             return;
         }
-        self.compressor.begin_segment(&[], self.raw_cap);
+        self.compressor.begin_segment(self.raw_cap);
         self.hint_len = self.raw_cap;
         let settled = if self.open_settled {
             (
@@ -620,22 +598,17 @@ impl RunBuilder {
         self.open_settled = true;
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
-        self.block.seal();
-        let raw_len = self.block.sealed().len();
-        let single = self
-            .compressor
-            .encode(self.block.sealed(), &mut self.frames);
+        let projected = self.block.encoded_len();
+        self.block.seal_packed(self.compressor.dictionary.is_some());
+        let layout = self.compressor.encode(
+            self.block.sealed(),
+            self.block.sealed_keys_len(),
+            &mut self.frames,
+        );
         let stored_len = frame::HEADER_LEN + self.frames.len();
-        self.block_target = self.target_for(raw_len, stored_len);
+        self.block_target = self.target_for(projected, stored_len, layout);
         self.calibrated = true;
-        if self.block_target >= raw_len {
-            let entry = index_entry_len(&self.table, &self.index_last_key, self.block.last_key());
-            if !self.reserve_output(entry + BLOCK_HELD) {
-                self.block.clear_sealed();
-                self.block.trim_empty(2 * self.raw_cap);
-                retain_scratch(&mut self.frames, 2 * self.raw_cap);
-                return;
-            }
+        if self.block_target >= projected {
             let number = self.table.len() / TABLE_ENTRY_LEN;
             push_index(
                 &mut self.keys,
@@ -645,7 +618,7 @@ impl RunBuilder {
                 0,
             );
             self.settled.push(settled);
-            let _ = self.emit_zstd_frame(number, raw_len, single, true);
+            self.emit_zstd_frame(number, projected, layout, true);
             self.block.clear_sealed();
             self.block.trim_empty(2 * self.raw_cap);
             return;
@@ -665,9 +638,6 @@ impl RunBuilder {
             if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
                 self.emit_open_block(true);
                 p = p.in_new_block();
-            }
-            if self.output_refused {
-                break;
             }
             if !first_record && self.block.is_empty() {
                 self.shorten_index(record.key);
@@ -723,7 +693,7 @@ impl RunBuilder {
     }
     /// Flushes the open block, calibrating on the first multi-record Zstd block.
     fn flush_open_block(&mut self, keep_tail: bool) {
-        if self.block.is_empty() || self.output_refused {
+        if self.block.is_empty() {
             return;
         }
         if !self.calibrated {
@@ -735,12 +705,12 @@ impl RunBuilder {
     /// Seals, indexes and emits the open block directly into frame storage.
     /// When `adapt` is false, the emitted block does not update `block_target`.
     fn emit_open_block(&mut self, adapt: bool) {
-        if self.block.is_empty() || self.output_refused {
+        if self.block.is_empty() {
             return;
         }
         if self.compressor.codec() == Codec::Zstd {
             if self.hint_len == 0 {
-                self.compressor.begin_segment(&[], self.block_target);
+                self.compressor.begin_segment(self.block_target);
                 self.hint_len = self.block_target;
             } else if self.block_target > self.hint_len.saturating_mul(2)
                 || self.block_target.saturating_mul(2) < self.hint_len
@@ -748,10 +718,6 @@ impl RunBuilder {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
             }
-        }
-        let entry = index_entry_len(&self.table, &self.index_last_key, self.block.last_key());
-        if !self.reserve_output(entry + BLOCK_HELD) {
-            return;
         }
         let settled = if self.open_settled {
             (
@@ -773,60 +739,49 @@ impl RunBuilder {
         self.open_settled = true;
         self.open_payload_bytes = 0;
         self.pending_key_bytes = 0;
-        self.block.seal();
-        let len = self.block.sealed().len();
-        let _ = self.compress_block(number, 0..len, adapt);
+        let projected = self.block.encoded_len();
+        if self.compressor.codec() == Codec::Zstd {
+            self.block.seal_packed(self.compressor.dictionary.is_some());
+        } else {
+            self.block.seal();
+        }
+        self.compress_block(number, adapt, projected);
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
         self.oversized = None;
     }
-    /// Compresses the pending bytes of block `number` into its frame and
-    /// records the frame's offset in the index. Returns the stored frame
-    /// length, or `None` if the output budget refused the frame.
-    fn compress_block(&mut self, number: usize, bytes: Range<usize>, adapt: bool) -> Option<usize> {
-        let len = bytes.len();
+    /// Compresses the sealed block, number `number`, into its frame and
+    /// records its offset in the index.
+    fn compress_block(&mut self, number: usize, adapt: bool, projected: usize) {
+        let block = self.block.sealed();
+        let len = block.len();
         let codec = self.compressor.codec();
         if codec == Codec::None {
             let offset = self.storage.frames_len;
             let frame_len = frame::HEADER_LEN + len;
-            if !self.reserve_output(frame_len) {
-                return None;
-            }
-            let block = &self.block.sealed()[bytes];
-            let header = frame::header(codec, false, len, block);
+            let header = frame::header(codec, Layout::default(), len, block);
             self.storage.frame_parts(&header, block);
             self.record_emitted_block(number, offset, len, frame_len, false);
-            Some(frame_len)
         } else {
-            let block = &self.block.sealed()[bytes];
-            let single = self.compressor.encode(block, &mut self.frames);
-            self.emit_zstd_frame(number, len, single, adapt)
+            let keys_len = self.block.sealed_keys_len();
+            let layout = self.compressor.encode(block, keys_len, &mut self.frames);
+            self.emit_zstd_frame(number, projected, layout, adapt)
         }
     }
     /// Observes and writes an already-encoded Zstd payload in `self.frames`.
-    fn emit_zstd_frame(
-        &mut self,
-        number: usize,
-        len: usize,
-        single: bool,
-        adapt: bool,
-    ) -> Option<usize> {
+    fn emit_zstd_frame(&mut self, number: usize, projected: usize, layout: Layout, adapt: bool) {
+        let len = self.block.sealed().len();
         let offset = self.storage.frames_len;
-        let header = frame::header(Codec::Zstd, single, len, &self.frames);
+        let header = frame::header(Codec::Zstd, layout, len, &self.frames);
         let frame_len = frame::HEADER_LEN + self.frames.len();
-        if !self.reserve_output(frame_len) {
-            retain_scratch(&mut self.frames, 2 * self.raw_cap);
-            return None;
-        }
         self.compressor
             .observe(self.block.sealed(), self.frames.len());
         self.storage.frame_parts(&header, &self.frames);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         if adapt && self.raw_target.is_none() {
-            self.block_target = self.target_for(len, frame_len);
+            self.block_target = self.target_for(projected, frame_len, layout);
         }
         self.record_emitted_block(number, offset, len, frame_len, true);
-        Some(frame_len)
     }
     fn charge_output(&mut self) {
         self.storage.metadata(
@@ -890,15 +845,6 @@ fn index_shared(table: &[u8], index_last_key: &[u8], last: &[u8]) -> usize {
     }
 }
 
-/// The bytes [`push_index`] appends for a block whose last key is `last`: a
-/// table entry, the shared length and the unshared suffix. Shortening the
-/// previous key before the push keeps at least the prefix it shared with
-/// `last` and never lengthens the previous entry, so this bounds the entry
-/// whenever it is computed before the block is indexed.
-fn index_entry_len(table: &[u8], index_last_key: &[u8], last: &[u8]) -> usize {
-    TABLE_ENTRY_LEN + 2 + last.len() - index_shared(table, index_last_key, last)
-}
-
 /// Keep ordinary scratch, but do not retain a singleton oversized record.
 fn retain_scratch(bytes: &mut Vec<u8>, limit: usize) {
     if bytes.capacity() > limit {
@@ -930,7 +876,7 @@ fn run_has_room(stored: usize, raw: usize, records: usize, keys: usize) -> bool 
     bound <= u32::MAX as usize
 }
 
-impl fmt::Debug for RunBuilder {
+impl fmt::Debug for RunBuilder<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunBuilder")
             .field("codec", &self.compressor.codec())
@@ -1013,8 +959,9 @@ mod tests {
     #[test]
     fn calibration_and_oversized_singletons_observe_each_block_once() {
         let context = Arc::new(crate::run::DictionaryContext::default());
+        let captured = context.capture();
         let mut builder = RunBuilder::new(Codec::Zstd);
-        builder.set_context(&context);
+        builder.set_captured(&captured);
         let mut state = 0x1234_5678_9abc_def0u64;
         for i in 0..400u32 {
             let mut value = vec![0u8; 300];
@@ -1032,8 +979,9 @@ mod tests {
         assert_eq!(context.observation().raw, run.raw_block_bytes());
 
         let singleton_ctx = Arc::new(crate::run::DictionaryContext::default());
+        let singleton_captured = singleton_ctx.capture();
         let mut single = RunBuilder::new(Codec::Zstd);
-        single.set_context(&singleton_ctx);
+        single.set_captured(&singleton_captured);
         let big = vec![b'z'; 200 << 10];
         single.add(b"big", 0, Value::Bytes(&big)).unwrap();
         let single_run = single.finish();
@@ -1055,7 +1003,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let builders: [fn() -> RunBuilder; 6] = [
+        let builders: [fn() -> RunBuilder<'static>; 6] = [
             || RunBuilder::new(Codec::Zstd),
             || RunBuilder::new(Codec::None),
             || RunBuilder::with_target_block_compressed(Codec::Zstd, 1),
@@ -1103,29 +1051,29 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274793, 1558019088),
-        (105257, 3579354285),
-        (116, 228009423),
-        (33863, 1284768580),
-        (1343413, 313564872),
-        (1643154, 2979749697),
-        (123, 999562337),
-        (18047657, 3329823054),
-        (2104692, 1033567384),
-        (507345, 1337027343),
-        (116, 228009423),
-        (34160, 1742920635),
-        (211575, 3285886777),
-        (52291, 401251810),
-        (116, 228009423),
-        (32001, 3734155376),
-        (929783, 2550377343),
-        (507840, 3852235249),
-        (116, 228009423),
-        (33905, 744357463),
-        (273857, 2288937111),
-        (110375, 2675753124),
-        (116, 228009423),
-        (34119, 380703471),
+        (274793, 3294149549),
+        (105257, 3197865511),
+        (116, 4179795577),
+        (33863, 565932349),
+        (1343413, 4192008440),
+        (1643154, 886101861),
+        (123, 2548938947),
+        (18047657, 2827884619),
+        (2104692, 2851792111),
+        (507345, 1739940496),
+        (116, 4179795577),
+        (34160, 102473892),
+        (211575, 1294876790),
+        (52291, 3013487830),
+        (116, 4179795577),
+        (32001, 1814317537),
+        (929783, 435814064),
+        (507840, 2995168412),
+        (116, 4179795577),
+        (33905, 1049134005),
+        (273857, 2830295794),
+        (110375, 2465940586),
+        (116, 4179795577),
+        (34119, 181164706),
     ];
 }

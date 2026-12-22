@@ -4,11 +4,13 @@
 
 use std::fmt;
 use std::ops::{Bound, Range};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 
 use crate::block::{
-    BlockLayout, BlockPosition, BlockView, LocatedValue, MAX_KEY_LEN, PlaneBuffer,
-    RESTART_INTERVAL, Record, RecordWalk, Value, Version, common_prefix_len,
+    BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
+    Record, RecordWalk, Value, ValueBuffer, Version, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -29,12 +31,13 @@ use super::{
 };
 use crate::chunk::ChunkPool;
 
-/// Called with each key of a block the copy path walks.
-pub(super) type KeyVisitor<'a> = &'a mut dyn FnMut(&[u8]);
-
 #[cfg(test)]
 #[path = "tests/memo.rs"]
 mod memo_tests;
+
+#[cfg(test)]
+#[path = "tests/split.rs"]
+mod split_tests;
 
 /// One block decoded by a reader lookup, multi-get or scan.
 #[cfg(feature = "diagnostics")]
@@ -161,7 +164,7 @@ pub use observer::with_block_observer;
 ///
 /// Holding a `Run` is proof of validity: it comes from
 /// [`RunBuilder::finish`](super::RunBuilder::finish) or from a full check by
-/// [`recover_with_dictionary`](Self::recover_with_dictionary). Reads never repeat
+/// [`recover_persisted`](Self::recover_persisted). Reads never repeat
 /// that check. They still return errors, because a checksum mismatch in
 /// memory is a detectable event and not a programming error. The storage must
 /// keep returning the same bytes from `as_ref`.
@@ -180,12 +183,15 @@ pub struct Run<B> {
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
     seqs: Seqs,
-    seq_override: Option<u64>,
     reclaimable: bool,
 }
 
 #[derive(Debug)]
 struct RunBacking<B> {
+    /// All catalog views of this physical file share one disk identity.
+    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
+    #[cfg(test)]
+    originals: std::collections::BTreeMap<Vec<u8>, u64>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
@@ -261,6 +267,7 @@ impl RunLayout {
         RunView {
             cache_id: 0,
             residency: None,
+            filtered: false,
             dictionary_id: self.dictionary_id,
             dictionary: None,
             frames,
@@ -268,7 +275,6 @@ impl RunLayout {
             keys,
             min_key: &keys[..self.min_key_len],
             record_count: self.record_count,
-            seq_override: None,
             restart_heads: None,
             largest_block: None,
             settled: None,
@@ -350,6 +356,9 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         Ok(Self {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
+                #[cfg(test)]
+                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),
@@ -369,7 +378,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: None,
             seqs,
-            seq_override: None,
             reclaimable,
         })
     }
@@ -389,6 +397,9 @@ impl<B: AsRef<[u8]>> Run<B> {
         let restart_heads = Self::restart_heads_from(view);
         let mut run = Self {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
+                #[cfg(test)]
+                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),
@@ -408,7 +419,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: None,
             seqs,
-            seq_override: None,
             reclaimable,
         };
         charge.resize(run.stored_len() + run.held_bytes());
@@ -469,27 +479,23 @@ impl<B: AsRef<[u8]>> Run<B> {
         total
     }
 
+    /// A slice still holds the records outside its bounds. Passing it
+    /// through a bottom fold would count the entire file again.
     pub(crate) fn reclaimable(&self) -> bool {
-        self.reclaimable
+        self.reclaimable || self.slice.is_some()
     }
 
     /// Returns the largest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is newer.
     pub fn max_seq(&self) -> u64 {
-        self.seq_override.unwrap_or(self.seqs.max)
+        self.seqs.max
     }
 
     /// Returns the smallest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is older.
+    #[cfg(test)]
     pub(crate) fn min_seq(&self) -> u64 {
-        self.seq_override.unwrap_or(self.seqs.min)
-    }
-
-    /// Assigns the effective sequence once, before a placeholder run is shared.
-    /// A valid run whose stored sequences are all zero has unique user keys.
-    pub(crate) fn set_seq_override(&mut self, seq: u64) {
-        assert!(self.seq_override.is_none() && self.seqs.max == 0);
-        self.seq_override = Some(seq);
+        self.seqs.min
     }
 
     /// Returns the bytes of the run's key filter, held beside the stored
@@ -539,6 +545,22 @@ impl<B: AsRef<[u8]>> Run<B> {
             .is_some_and(|filter| filter.excludes(probe))
     }
 
+    #[cfg(test)]
+    pub(super) fn with_originals(
+        mut self,
+        originals: std::collections::BTreeMap<Vec<u8>, u64>,
+    ) -> Self {
+        Arc::get_mut(&mut self.backing)
+            .expect("new backing")
+            .originals = originals;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn original(&self, key: &[u8]) -> u64 {
+        self.backing.originals.get(key).copied().unwrap_or(0)
+    }
+
     /// The run with one stored byte inverted and everything found at
     /// validation kept, as memory damaged after a run was published would
     /// read.
@@ -570,6 +592,9 @@ impl<B: AsRef<[u8]>> Run<B> {
         }
         Run {
             backing: Arc::new(RunBacking {
+                checkpoint: Default::default(),
+                #[cfg(test)]
+                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),
@@ -589,7 +614,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             }),
             slice: self.slice.clone(),
             seqs: self.seqs,
-            seq_override: self.seq_override,
             reclaimable: self.reclaimable,
         }
     }
@@ -699,13 +723,12 @@ impl<B: AsRef<[u8]>> Run<B> {
         workspace.load(&self.view().frame(block)?)
     }
 
-    /// Returns a view with this run's effective sequences.
     pub fn view(&self) -> RunView<'_> {
         RunView {
             cache_id: self.backing.cache_id,
             residency: Some(&self.backing.residency),
+            filtered: self.backing.filter.is_some(),
             dictionary: self.backing.dictionary.as_deref(),
-            seq_override: self.seq_override,
             restart_heads: Some(&self.backing.restart_heads),
             largest_block: Some(self.backing.largest_block),
             settled: self.backing.settled.as_ref(),
@@ -759,23 +782,31 @@ impl<B: AsRef<[u8]>> Run<B> {
             last.clone_from(&first);
             loop {
                 cursor.fill_head()?;
-                let Some(record) = cursor.head_record() else {
+                let Some((key, _)) = cursor.head_key() else {
                     break;
                 };
-                if record.key >= hi {
+                if key >= hi {
                     break;
                 }
-                if record.key > first.as_slice() {
+                if key > first.as_slice() {
                     last.clear();
-                    last.extend_from_slice(record.key);
+                    last.extend_from_slice(key);
                 }
                 cursor.head = None;
             }
         }
         last = last.min(range.max.to_vec());
-        let mut bounded = self.clone();
-        bounded.slice = Some(Box::new((first, last)));
-        Ok(Some(bounded))
+        Ok(Some(self.within(first, last)))
+    }
+
+    /// A view of the same immutable bytes between two of its keys.
+    pub(crate) fn within(&self, first: Vec<u8>, last: Vec<u8>) -> Self
+    where
+        B: Clone,
+    {
+        let mut view = self.clone();
+        view.slice = Some(Box::new((first, last)));
+        view
     }
 
     pub(crate) fn slice(&self) -> Option<(&[u8], &[u8])> {
@@ -805,97 +836,43 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(())
     }
 
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn cache_identity(&self) -> u64 {
         self.backing.cache_id
+    }
+
+    pub(crate) fn checkpoint(
+        &self,
+        id: impl FnOnce() -> u128,
+    ) -> &(u128, std::sync::OnceLock<u32>) {
+        self.backing
+            .checkpoint
+            .get_or_init(|| (id(), Default::default()))
     }
 
     pub(crate) fn storage_id(&self) -> usize {
         Arc::as_ptr(&self.backing).addr()
     }
 
-    /// Compressed input touching the visible range, plus the physical index
-    /// and dictionaries, and the number of blocks touching it. This
-    /// estimates output reservations, not admission.
-    pub(crate) fn range_estimate(&self) -> (usize, usize) {
+    /// Raw bytes of the physical run up to the end of `block`, placed by its
+    /// share of the stored bytes.
+    pub(crate) fn raw_through(&self, block: usize) -> u64 {
         let view = self.view();
-        let whole = (self.stored_len(), view.block_count());
-        let Some((min, max)) = self.slice() else {
-            return whole;
-        };
-        let bounds = (|| {
-            let start = view.locate(min)?.unwrap_or(view.block_count());
-            let mut after = max.to_vec();
-            after.push(0);
-            let end = view.locate(&after)?.map_or(view.block_count(), |b| b + 1);
-            let bytes = (start..end).map(|b| view.block_bytes(b)).sum::<usize>();
-            Ok::<_, CorruptRun>((bytes, end.saturating_sub(start)))
-        })();
-        bounds.map_or(whole, |(bytes, blocks)| {
-            (bytes + self.stored_len() - self.frame_bytes(), blocks)
-        })
+        let stored = view.frames.len();
+        let end = view
+            .table
+            .get(block + 1)
+            .map_or(stored, |entry| frame_offset(*entry));
+        (u128::from(self.raw_block_bytes()) * end as u128 / stored.max(1) as u128) as u64
     }
 
-    /// Stored block weights at index fence keys, clipped to this run's view.
-    pub(crate) fn block_weights(&self) -> impl Iterator<Item = (Vec<u8>, usize)> + '_ {
-        let view = self.view();
-        (0..view.block_count()).filter_map(move |block| {
-            let range = self.key_range()?;
-            let key = view.last_key(block).expect(VALIDATED);
-            let previous = view.last_key(block.saturating_sub(1)).expect(VALIDATED);
-            let before_end = block == 0 || previous.cmp(range.max).is_le();
-            let admitted = key.cmp(range.min).is_ge() && before_end;
-            let key = key.to_vec().min(range.max.to_vec());
-            admitted.then_some((key, view.block_bytes(block)))
-        })
-    }
-
-    /// Visits each visible block's index fence key (clipped to this run's
-    /// view) and compressed frame bytes without allocating per block.
-    pub(crate) fn visit_block_weights(&self, mut visit: impl FnMut(&[u8], usize)) {
-        let Some(range) = self.key_range() else {
-            return;
-        };
-        let view = self.view();
-        let mut key = IndexKey::new();
-        let mut scratch = Vec::new();
-        let mut prev_le_max = true;
-        for block in 0..view.block_count() {
-            view.append_index_key(block, &mut key).expect(VALIDATED);
-            let cur_le_max = key.cmp(range.max).is_le();
-            if prev_le_max && key.cmp(range.min).is_ge() {
-                let bytes = view.block_bytes(block);
-                if cur_le_max {
-                    scratch.clear();
-                    key.extend_into(&mut scratch);
-                    visit(&scratch, bytes);
-                } else {
-                    visit(range.max, bytes);
-                }
-            }
-            if !cur_le_max {
-                break;
-            }
-            prev_le_max = true;
-        }
-    }
-
-    /// The ledger that owns this run backing.
-    pub(crate) fn ledger(&self) -> Option<&Arc<crate::ledger::Ledger>> {
-        self.backing
-            .charge
-            .as_ref()
-            .map(crate::ledger::Charge::ledger)
-    }
-
-    /// Moves the backing's charge when its last live alias is removed.
-    pub(crate) fn retire(&self) {
-        if let Some(charge) = &self.backing.charge {
-            charge.move_to(crate::ledger::Account::Retained);
-        }
+    /// The index key of `block`: no key in it is larger, every later one is.
+    pub(crate) fn separator(&self, block: usize) -> Result<Vec<u8>, CorruptRun> {
+        Ok(self.view().last_key(block)?.to_vec())
     }
 
     /// The lifetime of physical storage, shared by all its bounded views.
+    #[cfg(test)]
     pub(crate) fn retirement(&self) -> Weak<dyn Send + Sync>
     where
         B: Send + Sync + 'static,
@@ -923,10 +900,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Regions in checkpoint file order, without materializing a whole run.
     pub(crate) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.backing.data.chunks()
-    }
-
-    pub(crate) fn seq_override(&self) -> Option<u64> {
-        self.seq_override
     }
 
     pub(crate) fn filter_words(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
@@ -1013,47 +986,7 @@ impl Run<Vec<u8>> {
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
     ) -> Result<(Self, u64), CorruptRun> {
-        let decode = |bytes: &[u8]| {
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            KeyFilter::decode(bytes)
-                .map(Some)
-                .ok_or(corrupt(data.len(), RunCorruption::InvalidFilter))
-        };
-        let filter = decode(filters.keys)?;
-        let (prefix_filter, rule) = if filters.prefix.is_empty() {
-            if filters.tag != 0 {
-                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-            }
-            (None, None)
-        } else {
-            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
-                .filter(|&rule| rule != crate::PrefixFilter::None)
-            else {
-                return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-            };
-            let pf = match rule {
-                crate::PrefixFilter::SegmentsUpTo { count, .. } => {
-                    let Some((head, body)) = filters.prefix.split_first_chunk::<8>() else {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    };
-                    let levels = u64::from_le_bytes(*head);
-                    if levels == 0 || (levels & !allowed_levels_mask(count)) != 0 {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    }
-                    let Some(decoded) = decode(body)? else {
-                        return Err(corrupt(data.len(), RunCorruption::InvalidFilter));
-                    };
-                    RunPrefixFilter::with_levels(decoded, filters.tag, levels)
-                }
-                _ => {
-                    let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
-                    RunPrefixFilter::new(decoded, filters.tag)
-                }
-            };
-            (Some(pf), Some(rule))
-        };
+        let (filter, prefix_filter, rule) = filters.decode(data.len())?;
         let checked = prefix_filter
             .as_ref()
             .zip(rule)
@@ -1109,6 +1042,59 @@ pub(crate) struct PersistedFilters<'a> {
     /// prefix filter (0 when `prefix` is empty).
     pub(crate) tag: u64,
 }
+type DecodedFilters = (
+    Option<KeyFilter>,
+    Option<RunPrefixFilter>,
+    Option<crate::PrefixFilter>,
+);
+impl PersistedFilters<'_> {
+    pub(super) fn decode(self, offset: usize) -> Result<DecodedFilters, CorruptRun> {
+        let filters = self;
+        let decode = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            KeyFilter::decode(bytes)
+                .map(Some)
+                .ok_or(corrupt(offset, RunCorruption::InvalidFilter))
+        };
+        let filter = decode(filters.keys)?;
+        let (prefix_filter, rule) = if filters.prefix.is_empty() {
+            if filters.tag != 0 {
+                return Err(corrupt(offset, RunCorruption::InvalidFilter));
+            }
+            (None, None)
+        } else {
+            let Some(rule) = crate::PrefixFilter::from_tag(filters.tag)
+                .filter(|&rule| rule != crate::PrefixFilter::None)
+            else {
+                return Err(corrupt(offset, RunCorruption::InvalidFilter));
+            };
+            let pf = match rule {
+                crate::PrefixFilter::SegmentsUpTo { count, .. } => {
+                    let Some((head, body)) = filters.prefix.split_first_chunk::<8>() else {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    };
+                    let levels = u64::from_le_bytes(*head);
+                    if levels == 0 || (levels & !allowed_levels_mask(count)) != 0 {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    }
+                    let Some(decoded) = decode(body)? else {
+                        return Err(corrupt(offset, RunCorruption::InvalidFilter));
+                    };
+                    RunPrefixFilter::with_levels(decoded, filters.tag, levels)
+                }
+                _ => {
+                    let decoded = decode(filters.prefix)?.expect("non-empty prefix filter bytes");
+                    RunPrefixFilter::new(decoded, filters.tag)
+                }
+            };
+            (Some(pf), Some(rule))
+        };
+
+        Ok((filter, prefix_filter, rule))
+    }
+}
 
 /// A run's smallest and largest user keys, bytewise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1133,13 +1119,15 @@ pub struct ReadWorkspace {
     scratch: Vec<u8>,
     decompressor: Decompressor,
     position: BlockPosition,
-    #[cfg(test)]
-    gathered: PlaneBuffer,
+    gathered: ValueBuffer,
     prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     end: Vec<u8>,
     end_bound: EndBound,
+    /// Consecutive empty blocks in unfiltered runs; see [`ABSENT_STREAK`].
+    absent_streak: u8,
     blocks_loaded: u64,
+    values_loaded: u64,
     decoded_bytes: u64,
     #[cfg(feature = "diagnostics")]
     crc_bytes: u64,
@@ -1150,6 +1138,7 @@ impl ReadWorkspace {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.scratch.capacity()
             + self.position.retained_bytes()
+            + self.gathered.capacity()
             + self.prefix.capacity()
             + self.end.capacity()
     }
@@ -1158,16 +1147,6 @@ impl ReadWorkspace {
     /// compressed block.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// An upper estimate of what a workspace retains once it has read runs
-    /// whose largest decoded block is `largest_block`: that block, a
-    /// decompression context, its retained frame buffer and a cursor's keys.
-    pub(crate) fn estimate(largest_block: usize) -> usize {
-        largest_block
-            + super::compact::CONTEXT_ALLOWANCE
-            + super::codec::BLOCK_SIZE_MAX
-            + 2 * MAX_KEY_LEN
     }
 
     /// Returns the bytes retained for decoded blocks.
@@ -1192,7 +1171,14 @@ impl ReadWorkspace {
         self.blocks_loaded
     }
 
-    /// Raw bytes in blocks loaded through this workspace.
+    /// Returns how many of those blocks had their values decoded too, or
+    /// were stored uncompressed.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub fn values_loaded(&self) -> u64 {
+        self.values_loaded
+    }
+
+    /// Raw bytes decoded by loads through this workspace.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn decoded_bytes(&self) -> u64 {
         self.decoded_bytes
@@ -1205,15 +1191,50 @@ impl ReadWorkspace {
     }
 
     /// Returns a frame's block, decoding and verifying it if it is compressed.
-    /// The frame borrows its raw segment dictionary from the stored run.
     pub(super) fn load<'r>(&'r mut self, frame: &Frame<'r>) -> Result<&'r [u8], CorruptRun> {
         self.blocks_loaded += 1;
-        self.decoded_bytes += frame.decoded_len as u64;
-        #[cfg(feature = "diagnostics")]
-        if frame.codec != Codec::None {
-            self.crc_bytes += 8 + frame.stored.len() as u64;
+        self.decode(frame, false, false)?;
+        Ok(loaded_bytes(&self.scratch, frame))
+    }
+
+    /// Opens a frame's block, decoding its lengths and keys alone if
+    /// `keys_only`, which needs a split frame. Its values must then not be
+    /// read before [`load_values`](Self::load_values).
+    fn open<'r>(
+        &'r mut self,
+        frame: &Frame<'r>,
+        keys_only: bool,
+    ) -> Result<BlockView<'r>, CorruptRun> {
+        self.blocks_loaded += 1;
+        let decoded = self.decode(frame, keys_only, false)?;
+        open_decoded(frame, loaded_bytes(&self.scratch, frame), decoded)
+    }
+
+    /// Decodes the whole of a block [`open`](Self::open) decoded the keys of,
+    /// whose checksum has already been verified.
+    fn load_values(&mut self, frame: &Frame<'_>) -> Result<(), CorruptRun> {
+        self.decode(frame, false, true).map(|_| ())
+    }
+
+    /// Verifies (unless `verified`) and decodes a frame, returning the bytes
+    /// decoded.
+    fn decode(
+        &mut self,
+        frame: &Frame<'_>,
+        keys_only: bool,
+        verified: bool,
+    ) -> Result<usize, CorruptRun> {
+        if frame.codec != Codec::None && !verified {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.crc_bytes += 8 + frame.stored.len() as u64;
+            }
+            frame.verify_checksum()?;
         }
-        decode(frame, &mut self.scratch, &mut self.decompressor)
+        let decoded = decode(frame, keys_only, &mut self.scratch, &mut self.decompressor)?;
+        self.decoded_bytes += decoded as u64;
+        self.values_loaded += u64::from(!keys_only);
+        Ok(decoded)
     }
 
     /// Releases a decoding buffer larger than `bytes`.
@@ -1258,40 +1279,61 @@ impl ReadWorkspace {
     }
 }
 
-/// [`ReadWorkspace::load`], with the buffer and the decompression context
-/// given separately so that a [`LookupWorkspace`] can share one context
-/// between its buffers.
-fn decode<'r>(
-    frame: &Frame<'r>,
-    scratch: &'r mut Vec<u8>,
+/// Decodes a frame whose checksum has been verified into the front of
+/// `scratch`, which grows to the block's length, and returns the bytes
+/// decoded: the whole block, or with `keys_only`, for a split frame, its
+/// lengths and keys. An uncompressed block is read in place.
+fn decode(
+    frame: &Frame<'_>,
+    keys_only: bool,
+    scratch: &mut Vec<u8>,
     decompressor: &mut Decompressor,
-) -> Result<&'r [u8], CorruptRun> {
-    if frame.codec == Codec::None {
-        return Ok(frame.stored);
-    }
-    frame.verify_checksum()?;
-    // Both checks precede sizing the buffer from a declared length.
+) -> Result<usize, CorruptRun> {
     let len = frame.decoded_len;
-    if !plausible_decoded_len(frame.codec, frame.single, frame.stored, len) {
+    if frame.codec == Codec::None {
+        return Ok(len);
+    }
+    // This check precedes sizing the buffer from a declared length.
+    if !plausible_decoded_len(frame.codec, frame.layout, frame.stored, len) {
         return Err(frame.error(RunCorruption::InvalidFrame));
     }
-    // Only growth needs initializing, and stale bytes past `len` are never
-    // exposed.
+    // Only growth needs initializing, and stale bytes are never exposed:
+    // those past `len` are cut off, and a block's values are read only once
+    // it is decoded whole.
     if scratch.len() < len {
         scratch.reserve_exact(len - scratch.len());
         scratch.resize(len, 0);
     }
-    let written = decompressor.decompress(
-        frame.codec,
-        frame.single,
-        frame.stored,
-        &mut scratch[..len],
-        frame.dictionary,
-    );
-    if written != Some(len) {
+    decompressor
+        .decompress(
+            frame.layout,
+            keys_only,
+            frame.stored,
+            &mut scratch[..len],
+            frame.dictionary,
+        )
+        .filter(|&written| keys_only || written == len)
+        .ok_or_else(|| frame.error(RunCorruption::CorruptPayload))
+}
+
+/// Opens a block of which the first `decoded` bytes have been decoded into
+/// `bytes`: all of it, or its lengths and keys, which must then end where its
+/// values start, so that no stale byte is read as a length or key.
+fn open_decoded<'r>(
+    frame: &Frame<'r>,
+    bytes: &'r [u8],
+    decoded: usize,
+) -> Result<BlockView<'r>, CorruptRun> {
+    let mut view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+    if decoded < bytes.len() && view.values_start() != decoded {
         return Err(frame.error(RunCorruption::CorruptPayload));
     }
-    Ok(&scratch[..len])
+    if let Some(raw) = frame.layout.raw_values(frame.stored) {
+        view = view
+            .with_values(raw)
+            .ok_or_else(|| frame.error(RunCorruption::CorruptPayload))?;
+    }
+    Ok(view)
 }
 
 /// Returns a block already decoded into `scratch` by [`ReadWorkspace::load`].
@@ -1311,6 +1353,11 @@ impl fmt::Debug for ReadWorkspace {
     }
 }
 
+/// Consecutive misses in unfiltered runs before a reader starts decoding split
+/// blocks' keys alone. One or two stray misses in a hit-mostly workload keep
+/// whole-block reads instead of paying double decodes.
+const ABSENT_STREAK: u8 = 3;
+
 /// Reusable storage for point lookups across any number of runs, created
 /// once per reader: two decoded-block buffers and one decompression context.
 ///
@@ -1323,15 +1370,29 @@ pub(crate) struct LookupWorkspace {
     /// Reused directory traversal scratch, storing ranks rather than sources.
     pub(super) candidates: super::logical::LookupQueue,
     buffers: [DecodeSlot; 2],
-    gathered: [PlaneBuffer; 2],
+    gathered: [ValueBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// winner while checking another run. Neither entry owns its source.
-    memo: [Option<(u64, usize)>; 2],
+    memo: [Option<Memo>; 2],
+    /// Consecutive keys absent from unfiltered runs. Once this reaches
+    /// [`ABSENT_STREAK`], the next lookup starts with a split block's keys
+    /// alone; a present key resets it, as whole-block decode is cheaper then.
+    absent_streak: u8,
     decompressor: Decompressor,
     blocks_loaded: u64,
+    values_loaded: u64,
     decoded_bytes: u64,
     #[cfg(feature = "diagnostics")]
     crc_bytes: u64,
+}
+
+/// The block a lookup buffer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Memo {
+    cache_id: u64,
+    block: usize,
+    /// Whether only its lengths and keys have been decoded.
+    keys_only: bool,
 }
 
 /// Decoded bytes borrowed by a point lookup: a block the slot decoded into
@@ -1400,8 +1461,8 @@ enum Located<'a> {
     Stored(&'a [u8]),
     /// At these offsets in the buffer.
     Decoded(usize, usize),
-    /// Gathered into the slot's inline plane buffer.
-    Gathered(u8),
+    /// Assembled in the slot's value buffer.
+    Gathered(u16),
 }
 
 impl LookupWorkspace {
@@ -1411,7 +1472,12 @@ impl LookupWorkspace {
 
     /// Returns owned decoding capacity; shared block bytes are excluded.
     pub(crate) fn capacity(&self) -> usize {
-        self.buffers.iter().map(DecodeSlot::capacity).sum()
+        self.buffers.iter().map(DecodeSlot::capacity).sum::<usize>()
+            + self
+                .gathered
+                .iter()
+                .map(ValueBuffer::capacity)
+                .sum::<usize>()
     }
 
     /// Returns the bytes held by the decompression context, outside the Rust
@@ -1425,6 +1491,12 @@ impl LookupWorkspace {
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn blocks_loaded(&self) -> u64 {
         self.blocks_loaded
+    }
+
+    /// Returns how many times they decoded a block's values.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(crate) fn values_loaded(&self) -> u64 {
+        self.values_loaded
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
@@ -1455,15 +1527,24 @@ impl LookupWorkspace {
             scratch,
             gathered,
             &mut self.memo[buffer],
+            self.absent_streak >= ABSENT_STREAK,
             cache,
             &mut self.decompressor,
             &mut self.blocks_loaded,
+            &mut self.values_loaded,
             &mut self.decoded_bytes,
             #[cfg(feature = "diagnostics")]
             buffer,
             #[cfg(feature = "diagnostics")]
             &mut self.crc_bytes,
         )?;
+        if !view.filtered {
+            if found.is_none() {
+                self.absent_streak = self.absent_streak.saturating_add(1);
+            } else {
+                self.absent_streak = 0;
+            }
+        }
         Ok(found.map(|(seq, value)| (seq, Found { buffer, value })))
     }
 
@@ -1527,12 +1608,10 @@ pub struct RunCursor<'a> {
     /// buffer and its value ends at the position's offset, so holding it
     /// borrows and copies nothing.
     head: Option<Head>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Head {
-    seq: u64,
-    value_len: Option<usize>,
+    /// Whether the next block is decoded whole at once rather than its keys
+    /// first, because its values are probably wanted: the last block gave up
+    /// one, or the reader said so.
+    expects_values: bool,
 }
 
 /// The block a cursor is walking.
@@ -1542,6 +1621,22 @@ struct LoadedBlock<'a> {
     /// The decoded block's sections, found once when it was loaded.
     layout: BlockLayout,
     entries_len: usize,
+    /// Whether only its lengths and keys have been decoded.
+    keys_only: bool,
+    raw_values: Option<&'a [u8]>,
+}
+
+impl<'a> LoadedBlock<'a> {
+    fn view<'r>(&self, scratch: &'r [u8]) -> BlockView<'r>
+    where
+        'a: 'r,
+    {
+        let view = self.layout.view(loaded_bytes(scratch, &self.frame));
+        match self.raw_values {
+            Some(values) => view.with_values(values).expect("checked on load"),
+            None => view,
+        }
+    }
 }
 
 impl<'a> RunCursor<'a> {
@@ -1643,14 +1738,12 @@ impl<'a> RunCursor<'a> {
             self.finish();
             return Ok(());
         };
-        let block = match self.loaded {
-            Some(block) if self.next_block == index + 1 => block,
-            _ => self.load_block(index)?,
-        };
+        if self.loaded.is_none() || self.next_block != index + 1 {
+            self.load_block(index)?;
+        }
+        let block = self.loaded.as_ref().expect("block at seek target");
         let workspace = &mut *self.workspace;
-        let view = block
-            .layout
-            .view(loaded_bytes(&workspace.scratch, &block.frame));
+        let view = block.view(&workspace.scratch);
         workspace
             .position
             .seek(view, target)
@@ -1696,9 +1789,9 @@ impl<'a> RunCursor<'a> {
 
     /// Advances to the next record, or returns `None` at the end of the run or
     /// of the prefix. After `None`, it keeps returning `None` until a seek.
-    #[cfg(test)]
     pub fn next_record(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
         self.fill_head()?;
+        self.load_value()?;
         let head = self.head.take();
         Ok(head.map(|head| self.record_of(head)))
     }
@@ -1708,6 +1801,7 @@ impl<'a> RunCursor<'a> {
     #[cfg(test)]
     pub fn peek(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
         self.fill_head()?;
+        self.load_value()?;
         Ok(self.head.map(|head| self.record_of(head)))
     }
 
@@ -1719,35 +1813,36 @@ impl<'a> RunCursor<'a> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        let Some(block) = self.block_with_records()? else {
+        if self
+            .loaded
+            .as_ref()
+            .is_none_or(|b| self.workspace.position.offset() == b.entries_len)
+        {
+            self.next_nonempty_block()?;
+        }
+        let Some(block) = &self.loaded else {
             return Ok(());
         };
         let workspace = &mut *self.workspace;
-        let view = block
-            .layout
-            .view(loaded_bytes(&workspace.scratch, &block.frame));
-        let Some(record) = workspace
+        let view = block.view(&workspace.scratch);
+        let Some(head) = workspace
             .position
-            .next_record(view)
+            .next_head(view)
             .map_err(|error| block.frame.block_error(error))?
         else {
             return Ok(());
         };
-        let head = Head {
-            seq: self.view.seq_override.unwrap_or(record.seq),
-            value_len: match record.value {
-                Value::Bytes(bytes) => Some(bytes.len()),
-                Value::Tombstone => None,
-            },
-        };
-        if admits(
-            &workspace.prefix,
-            &workspace.end,
-            workspace.end_bound,
-            record.key,
-        ) && self.view.slice.is_none_or(|range| record.key <= range.max)
+        if !block.keys_only {
+            workspace.position.fetch_value(view);
+        }
+        let key = workspace.position.key();
+        if admits(&workspace.prefix, &workspace.end, workspace.end_bound, key)
+            && self.view.slice.is_none_or(|range| key <= range.max)
         {
-            self.head = Some(head);
+            self.head = Some(Head {
+                seq: head.seq,
+                ..head
+            });
         } else {
             self.finish();
         }
@@ -1766,11 +1861,35 @@ impl<'a> RunCursor<'a> {
             .map(|head| (self.workspace.position.key(), head.seq))
     }
 
-    /// Returns the next record's user key without advancing, decoding at most
-    /// one block if no head is held.
-    pub(crate) fn peek_key(&mut self) -> Result<Option<&[u8]>, CorruptRun> {
-        self.fill_head()?;
-        Ok(self.head.map(|_| self.workspace.position.key()))
+    /// Whether the head, if one is held, is a tombstone.
+    pub(super) fn head_is_tombstone(&self) -> bool {
+        self.head.is_some_and(|head| head.tombstone)
+    }
+
+    /// Sets whether the next block is expected to give up a value.
+    pub(super) fn expect_values(&mut self, expected: bool) {
+        self.expects_values = expected;
+    }
+
+    /// Decodes the head's value if only its block's keys have been decoded.
+    /// Must precede [`head_record`](Self::head_record).
+    pub(super) fn load_value(&mut self) -> Result<(), CorruptRun> {
+        if self.head.is_none_or(|head| head.tombstone) {
+            return Ok(());
+        }
+        self.expects_values = true;
+        let Some(block) = self.loaded.as_mut().filter(|block| block.keys_only) else {
+            return Ok(());
+        };
+        let workspace = &mut *self.workspace;
+        if let Err(error) = workspace.load_values(&block.frame) {
+            self.failure = Some(error);
+            return Err(error);
+        }
+        block.keys_only = false;
+        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
+        workspace.position.fetch_value(block.layout.view(bytes));
+        Ok(())
     }
 
     /// Returns the run's first key if nothing has been decoded since the
@@ -1781,55 +1900,21 @@ impl<'a> RunCursor<'a> {
         (self.next_block == 0).then_some(self.view.slice.map_or(self.view.min_key, |r| r.min))
     }
 
-    /// Whether the head is the last record of the loaded block and another
-    /// block follows it.
-    pub(super) fn head_ends_block(&self) -> bool {
-        self.head.is_some()
-            && self.next_block < self.view.table.len()
-            && self
-                .loaded
-                .is_some_and(|block| self.workspace.position.offset() >= block.entries_len)
+    /// The held record must occupy the entire physical block. A seek
+    /// into the last record of a larger block does not suffice.
+    pub(super) fn oversized_singleton(&self, cap: usize) -> Option<(Frame<'a>, usize)> {
+        let frame = self.loaded?.frame;
+        if frame.decoded_len <= cap || !self.view.copies_forward() {
+            return None;
+        }
+        let (1, payload) = self.view.settled_block(self.next_block - 1)? else {
+            return None;
+        };
+        Some((frame, payload))
     }
 
-    /// Consumes the head without decoding further, so that the next block
-    /// stays undecoded until [`fill_head`](Self::fill_head) or
-    /// [`skip_block`](Self::skip_block).
-    pub(super) fn consume_head(&mut self) {
-        self.head = None;
-    }
-
-    /// The block the cursor reads next, once the loaded one is consumed.
-    pub(super) fn next_block(&self) -> usize {
-        self.next_block
-    }
-
-    /// Passes over the next block without decoding it. The cursor must hold
-    /// no head and have consumed its loaded block.
-    pub(super) fn skip_block(&mut self) {
-        debug_assert!(self.head.is_none());
-        self.loaded = None;
-        self.workspace.position.reset();
-        self.next_block += 1;
-    }
-
-    pub(super) fn block_max(
-        &mut self,
-        out: &mut Vec<u8>,
-        keys: Option<KeyVisitor<'_>>,
-    ) -> Result<(), CorruptRun> {
-        // Loading the next frame overwrites the previous frame's scratch.
-        // A declined copy must resume by loading the next frame again.
-        self.loaded = None;
-        self.workspace.position.reset();
-        self.view
-            .exact_block_max(self.next_block, self.workspace, out, keys)
-    }
-
-    pub(super) fn view(&self) -> RunView<'a> {
-        self.view
-    }
-
-    /// Returns the held head, if any.
+    /// Returns the held head, if any, once its value is
+    /// [loaded](Self::load_value).
     pub(super) fn head_record(&self) -> Option<Record<'_>> {
         self.head.map(|head| self.record_of(head))
     }
@@ -1838,12 +1923,20 @@ impl<'a> RunCursor<'a> {
     fn record_of(&self, head: Head) -> Record<'_> {
         let block = self
             .loaded
+            .as_ref()
             .expect("a head is decoded from the loaded block");
         let workspace = &*self.workspace;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        let value = head.value_len.map_or(Value::Tombstone, |_| {
-            Value::Bytes(workspace.position.value_bytes(bytes))
-        });
+        let value = if head.tombstone {
+            Value::Tombstone
+        } else {
+            assert!(!block.keys_only, "a value is loaded before it is read");
+            let values = block.raw_values.unwrap_or_else(|| {
+                block
+                    .layout
+                    .values(loaded_bytes(&workspace.scratch, &block.frame))
+            });
+            Value::Bytes(workspace.position.value_bytes(values))
+        };
         Record {
             key: workspace.position.key(),
             seq: head.seq,
@@ -1851,31 +1944,32 @@ impl<'a> RunCursor<'a> {
         }
     }
 
-    /// Returns the block holding the next record, decoding blocks as needed.
-    fn block_with_records(&mut self) -> Result<Option<LoadedBlock<'a>>, CorruptRun> {
+    /// Leave a block with an unread row in place, or none at end of run.
+    fn next_nonempty_block(&mut self) -> Result<(), CorruptRun> {
         if self.next_block == 0
             && let Some(range) = self.view.slice.filter(|r| r.min > self.view.min_key)
         {
             self.position_at(range.min)?;
         }
         loop {
-            if let Some(block) = self.loaded {
+            if let Some(block) = &self.loaded {
                 if self.workspace.position.offset() < block.entries_len {
-                    return Ok(Some(block));
+                    return Ok(());
                 }
                 self.loaded = None;
                 self.workspace.position.reset();
             }
             if self.next_block >= self.view.table.len() {
-                return Ok(None);
+                return Ok(());
             }
             self.load_block(self.next_block)?;
         }
     }
 
-    /// Decodes block `index` and makes it the one being walked. The previous
-    /// block is forgotten first, because decoding overwrites it.
-    fn load_block(&mut self, index: usize) -> Result<LoadedBlock<'a>, CorruptRun> {
+    /// Decodes block `index`, or its keys alone for a filtered run unless a
+    /// value is expected of it, and makes it the one being walked. The
+    /// previous block is forgotten first, because decoding overwrites it.
+    fn load_block(&mut self, index: usize) -> Result<(), CorruptRun> {
         self.loaded = None;
         let frame = self.view.frame(index)?;
         #[cfg(feature = "diagnostics")]
@@ -1886,16 +1980,25 @@ impl<'a> RunCursor<'a> {
             frame.stored.len(),
             frame.codec != Codec::None,
         );
-        let bytes = self.workspace.load(&frame)?;
-        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
+        let raw_values = frame.layout.raw_values(frame.stored);
+        let keys_only = raw_values.is_none()
+            && frame.layout.is_split()
+            && !self.expects_values
+            && self.view.filtered;
+        let view = self
+            .workspace
+            .open(&frame, keys_only || raw_values.is_some())?;
         let block = LoadedBlock {
             frame,
             layout: view.layout(),
             entries_len: view.entries_len(),
+            keys_only,
+            raw_values,
         };
+        self.expects_values = false;
         self.next_block = index + 1;
         self.loaded = Some(block);
-        Ok(block)
+        Ok(())
     }
 }
 
@@ -1925,6 +2028,9 @@ pub struct RunView<'a> {
     /// Zero for borrowed validation views, which cannot populate a memo.
     cache_id: u64,
     residency: Option<&'a Residency>,
+    /// Whether a key filter has let through the keys looked up here, so that
+    /// nearly all of them are present.
+    filtered: bool,
     pub(crate) dictionary_id: u64,
     pub(crate) dictionary: Option<&'a SharedDictionary>,
     frames: Region<'a>,
@@ -1932,7 +2038,6 @@ pub struct RunView<'a> {
     keys: &'a [u8],
     min_key: &'a [u8],
     record_count: usize,
-    seq_override: Option<u64>,
     // Raw borrowed views used during validation allocate nothing. Owned runs
     // attach their once-built heads to every view used for reads.
     restart_heads: Option<&'a [u64]>,
@@ -1997,6 +2102,7 @@ impl<'a> RunView<'a> {
         let view = Self {
             cache_id: 0,
             residency: None,
+            filtered: false,
             dictionary_id,
             dictionary: None,
             frames,
@@ -2004,7 +2110,6 @@ impl<'a> RunView<'a> {
             keys,
             min_key,
             record_count,
-            seq_override: None,
             restart_heads: None,
             largest_block: None,
             settled: None,
@@ -2030,46 +2135,6 @@ impl<'a> RunView<'a> {
         Ok(view)
     }
 
-    /// Decodes the final restart interval to recover a block's exact maximum,
-    /// or every record if `keys` is given, which sees each key in order.
-    pub(super) fn exact_block_max(
-        self,
-        block: usize,
-        workspace: &mut ReadWorkspace,
-        out: &mut Vec<u8>,
-        mut keys: Option<KeyVisitor<'_>>,
-    ) -> Result<(), CorruptRun> {
-        let mut position = std::mem::take(&mut workspace.position);
-        let result = (|| {
-            let frame = self.frame(block)?;
-            let bytes = workspace.load(&frame)?;
-            let view = BlockView::open(bytes).map_err(|e| frame.block_error(e))?;
-            let count = view.entries_len();
-            if count == 0 {
-                return Err(frame.error(RunCorruption::EmptyBlock));
-            }
-            let restart = if keys.is_some() {
-                0
-            } else {
-                (count - 1) / RESTART_INTERVAL
-            };
-            position
-                .seek_restart(view, restart)
-                .map_err(|e| frame.block_error(e))?;
-            while let Some(key) = position.next_key(view).map_err(|e| frame.block_error(e))? {
-                if let Some(keys) = keys.as_mut() {
-                    keys(key);
-                }
-                out.clear();
-                out.extend_from_slice(key);
-            }
-            Ok(())
-        })();
-        position.reset();
-        workspace.position = position;
-        result
-    }
-
     /// Returns the number of stored records, as declared by the footer.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub fn len(self) -> usize {
@@ -2081,14 +2146,6 @@ impl<'a> RunView<'a> {
         self.frames.len()
     }
 
-    pub(super) fn block_bytes(self, block: usize) -> usize {
-        let end = self
-            .table
-            .get(block + 1)
-            .map_or(self.frames.len(), |entry| frame_offset(*entry));
-        end.saturating_sub(frame_offset(self.table[block]))
-    }
-
     /// Returns the number of blocks.
     pub fn block_count(self) -> usize {
         self.table.len()
@@ -2096,6 +2153,7 @@ impl<'a> RunView<'a> {
 
     /// Returns the number of segments.
     #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(crate) fn segment_count(self) -> usize {
         0
     }
@@ -2111,12 +2169,7 @@ impl<'a> RunView<'a> {
     /// output: it shows the whole run with its stored sequences, and some
     /// block is settled.
     pub(super) fn copies_forward(self) -> bool {
-        self.settled.is_some() && self.slice.is_none() && self.seq_override.is_none_or(|s| s == 0)
-    }
-
-    /// The user key of the first record, or empty for an empty run.
-    pub(super) fn min_key(self) -> &'a [u8] {
-        self.min_key
+        self.settled.is_some() && self.slice.is_none()
     }
 
     /// Returns the decoded length of the largest block, which is the most a
@@ -2237,6 +2290,7 @@ impl<'a> RunView<'a> {
             gathered,
             decompressor,
             blocks_loaded,
+            values_loaded,
             decoded_bytes,
             #[cfg(feature = "diagnostics")]
             crc_bytes,
@@ -2251,9 +2305,11 @@ impl<'a> RunView<'a> {
             &mut slot,
             gathered,
             &mut None,
+            false,
             None,
             decompressor,
             blocks_loaded,
+            values_loaded,
             decoded_bytes,
             #[cfg(feature = "diagnostics")]
             0,
@@ -2282,6 +2338,7 @@ impl<'a> RunView<'a> {
         workspace: &mut ReadWorkspace,
         mut found: impl FnMut(usize, Option<Version<'_>>),
     ) -> Result<(), CorruptRun> {
+        let mut gathered = std::mem::take(&mut workspace.gathered);
         let mut next = 0;
         while next < indices.len() {
             let key = keys[indices[next]].as_ref();
@@ -2307,21 +2364,100 @@ impl<'a> RunView<'a> {
                 frame.stored.len(),
                 frame.codec != Codec::None,
             );
-            let bytes = workspace.load(&frame)?;
-            let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
-            let mut gathered = PlaneBuffer::default();
-            for &index in &indices[start..next] {
-                let key = keys[index].as_ref();
-                if self.slice.is_some_and(|r| key < r.min || key > r.max) {
-                    found(index, None);
-                    continue;
+            let raw_values = frame.layout.raw_values(frame.stored);
+            let keys_only = raw_values.is_none()
+                && workspace.absent_streak >= ABSENT_STREAK
+                && !self.filtered
+                && frame.layout.is_split();
+            let mut absent = true;
+            if !keys_only {
+                let view = workspace.open(&frame, raw_values.is_some())?;
+                for &index in &indices[start..next] {
+                    let key = keys[index].as_ref();
+                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                        found(index, None);
+                        continue;
+                    }
+                    let version = view
+                        .get(key, &mut gathered)
+                        .map_err(|error| frame.block_error(error))?;
+                    absent &= version.is_none();
+                    found(index, version);
                 }
-                let version = view
-                    .get(key, &mut gathered)
-                    .map_err(|error| frame.block_error(error))?;
-                found(index, version.map(|version| self.effective(version)));
+            } else {
+                let layout = workspace.open(&frame, true)?.layout();
+                let bytes = loaded_bytes(&workspace.scratch, &frame);
+                let view = layout.view(bytes);
+                let probes = &indices[start..next];
+                let mut upgrade = None;
+                for (offset, &index) in probes.iter().enumerate() {
+                    let key = keys[index].as_ref();
+                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                        found(index, None);
+                        continue;
+                    }
+                    match view.locate(key).map_err(|error| frame.block_error(error))? {
+                        None => found(index, None),
+                        Some((seq, LocatedValue::Tombstone)) => {
+                            absent = false;
+                            found(
+                                index,
+                                Some(Version {
+                                    seq,
+                                    value: Value::Tombstone,
+                                }),
+                            );
+                        }
+                        Some((seq, value)) => {
+                            absent = false;
+                            let located = match value {
+                                LocatedValue::Bytes(value) => {
+                                    let range =
+                                        subslice(bytes, value).expect("a value lies in its block");
+                                    Ok(range)
+                                }
+                                LocatedValue::Gather(at) => Err(at),
+                                LocatedValue::Tombstone => unreachable!(),
+                            };
+                            upgrade = Some((offset, index, seq, located));
+                            break;
+                        }
+                    }
+                }
+                if let Some((offset, index, seq, located)) = upgrade {
+                    workspace.load_values(&frame)?;
+                    let bytes = loaded_bytes(&workspace.scratch, &frame);
+                    let view = layout.view(bytes);
+                    let value = match located {
+                        Ok(range) => Value::Bytes(&bytes[range]),
+                        Err(at) => {
+                            let len = view.gather_value(at, &mut gathered);
+                            Value::Bytes(gathered.as_slice(len))
+                        }
+                    };
+                    found(index, Some(Version { seq, value }));
+                    for &index in &probes[offset + 1..] {
+                        let key = keys[index].as_ref();
+                        if self.slice.is_some_and(|r| key < r.min || key > r.max) {
+                            found(index, None);
+                            continue;
+                        }
+                        let version = view
+                            .get(key, &mut gathered)
+                            .map_err(|error| frame.block_error(error))?;
+                        found(index, version);
+                    }
+                }
+            }
+            if !self.filtered {
+                if absent {
+                    workspace.absent_streak = workspace.absent_streak.saturating_add(1);
+                } else {
+                    workspace.absent_streak = 0;
+                }
             }
         }
+        workspace.gathered = gathered;
         Ok(())
     }
 
@@ -2333,11 +2469,13 @@ impl<'a> RunView<'a> {
         self,
         target: &[u8],
         scratch: &mut DecodeSlot,
-        gathered: &mut PlaneBuffer,
-        memo: &mut Option<(u64, usize)>,
+        gathered: &mut ValueBuffer,
+        memo: &mut Option<Memo>,
+        expects_absent: bool,
         cache: Option<&BlockCache>,
         decompressor: &mut Decompressor,
         blocks_loaded: &mut u64,
+        values_loaded: &mut u64,
         decoded_bytes: &mut u64,
         #[cfg(feature = "diagnostics")] buffer: usize,
         #[cfg(feature = "diagnostics")] crc_bytes: &mut u64,
@@ -2349,22 +2487,28 @@ impl<'a> RunView<'a> {
             return Ok(None);
         };
         let frame = self.frame(block)?;
-        let identity = (self.cache_id, block);
-        let mut hit = self.cache_id != 0 && *memo == Some(identity);
+        let whole = Memo {
+            cache_id: self.cache_id,
+            block,
+            keys_only: false,
+        };
+        let mut held = memo.filter(|memo| {
+            self.cache_id != 0 && (memo.cache_id, memo.block) == (self.cache_id, block)
+        });
         // Uncompressed values borrow from the run, so only decoded blocks
         // are shared.
         let cache = cache.filter(|cache| {
             self.cache_id != 0 && frame.codec != Codec::None && cache.admits(frame.decoded_len)
         });
         let mut admit = None;
-        if !hit {
+        if held.is_none() {
             // A failed decode must never leave an identity for overwritten bytes.
             *memo = None;
             match cache.map(|cache| (cache, cache.get(self.cache_id, block))) {
                 Some((_, Probe::Hit(shared))) => {
                     scratch.share(shared);
-                    *memo = Some(identity);
-                    hit = true;
+                    *memo = Some(whole);
+                    held = Some(whole);
                 }
                 Some((cache, Probe::Admit)) => admit = Some(cache),
                 Some((_, Probe::Miss)) | None => {}
@@ -2379,13 +2523,12 @@ impl<'a> RunView<'a> {
                     decoded_bytes: frame.decoded_len,
                     compressed: frame.codec != Codec::None,
                     buffer,
-                    memo_hit: hit,
+                    memo_hit: held.is_some(),
                 });
             }
         });
-        if !hit {
+        if held.is_none() {
             *blocks_loaded += 1;
-            *decoded_bytes += frame.decoded_len as u64;
             #[cfg(feature = "diagnostics")]
             observer::record(
                 self.storage_id,
@@ -2396,70 +2539,111 @@ impl<'a> RunView<'a> {
             );
         }
         if frame.codec == Codec::None {
+            *decoded_bytes += frame.decoded_len as u64;
+            *values_loaded += 1;
             let view = BlockView::open(frame.stored).map_err(|error| frame.block_error(error))?;
             let found = view
                 .locate(target)
                 .map_err(|error| frame.block_error(error))?;
             return Ok(found.map(|(seq, value)| {
-                let seq = self.seq_override.unwrap_or(seq);
                 let located = match value {
                     LocatedValue::Tombstone => Located::Tombstone,
                     LocatedValue::Bytes(bytes) => Located::Stored(bytes),
-                    LocatedValue::Planed(index) => {
-                        let len = view.gather_plane(index, gathered);
-                        Located::Gathered(len as u8)
+                    LocatedValue::Gather(index) => {
+                        let len = view.gather_value(index, gathered);
+                        Located::Gathered(len as u16)
                     }
                 };
                 (seq, located)
             }));
         }
-        let bytes = if hit {
-            &scratch.bytes()[..frame.decoded_len]
-        } else {
-            #[cfg(feature = "diagnostics")]
-            {
-                *crc_bytes += 8 + frame.stored.len() as u64;
+        let mut load = |scratch: &mut DecodeSlot, keys_only: bool, verified: bool| {
+            // A shared block is let go before anything can fail.
+            let bytes = scratch.scratch();
+            if !verified {
+                #[cfg(feature = "diagnostics")]
+                {
+                    *crc_bytes += 8 + frame.stored.len() as u64;
+                }
+                frame.verify_checksum()?;
             }
-            let bytes = decode(&frame, scratch.scratch(), decompressor)?;
-            if let Some(cache) = admit {
-                cache.admit_run(
-                    self.cache_id,
-                    block,
-                    bytes,
-                    self.residency.expect("an owned view has residency"),
-                    self.block_count(),
-                );
-            }
-            *memo = (self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES)
-                .then_some(identity);
-            bytes
+            let decoded = decode(&frame, keys_only, bytes, decompressor)?;
+            *decoded_bytes += decoded as u64;
+            *values_loaded += u64::from(!keys_only);
+            Ok::<_, CorruptRun>(decoded)
         };
-        let view = BlockView::open(bytes).map_err(|error| frame.block_error(error))?;
-        let found = view
+        let retained = self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES;
+        let raw_values = frame.layout.raw_values(frame.stored);
+        let mut decoded = frame.decoded_len;
+        let keys_only = match held {
+            Some(memo) => memo.keys_only,
+            None => {
+                // A filter's answer is nearly always right, and the cache
+                // takes whole blocks.
+                let keys_only = admit.is_none()
+                    && (raw_values.is_some()
+                        || (expects_absent && !self.filtered && frame.layout.is_split()));
+                decoded = load(scratch, keys_only, false)?;
+                if let Some(cache) = admit {
+                    cache.admit_run(
+                        self.cache_id,
+                        block,
+                        &scratch.bytes()[..frame.decoded_len],
+                        self.residency.expect("an owned view has residency"),
+                        self.block_count(),
+                    );
+                }
+                keys_only
+            }
+        };
+        let bytes = &scratch.bytes()[..frame.decoded_len];
+        let view = open_decoded(&frame, bytes, decoded)?;
+        // Only now is it known that the keys decoded are all of them.
+        if held.is_none() {
+            *memo = retained.then_some(Memo { keys_only, ..whole });
+        }
+        let Some((seq, value)) = view
             .locate(target)
-            .map_err(|error| frame.block_error(error))?;
-        Ok(found.map(|(seq, value)| {
-            let seq = self.seq_override.unwrap_or(seq);
+            .map_err(|error| frame.block_error(error))?
+        else {
+            return Ok(None);
+        };
+        if !keys_only || raw_values.is_some() {
             let located = match value {
                 LocatedValue::Tombstone => Located::Tombstone,
                 LocatedValue::Bytes(value) => {
-                    let range = subslice(bytes, value).expect("a value lies in its block");
-                    Located::Decoded(range.start, range.end)
+                    if let Some(raw) = raw_values {
+                        Located::Stored(&raw[subslice(raw, value).expect("value in raw section")])
+                    } else {
+                        let range = subslice(bytes, value).expect("a value lies in its block");
+                        Located::Decoded(range.start, range.end)
+                    }
                 }
-                LocatedValue::Planed(index) => {
-                    let len = view.gather_plane(index, gathered);
-                    Located::Gathered(len as u8)
+                LocatedValue::Gather(index) => {
+                    let len = view.gather_value(index, gathered);
+                    Located::Gathered(len as u16)
                 }
             };
-            (seq, located)
-        }))
-    }
-
-    fn effective(self, version: Version<'_>) -> Version<'_> {
-        Version {
-            seq: self.seq_override.unwrap_or(version.seq),
-            ..version
+            return Ok(Some((seq, located)));
         }
+        // Where the value lies does not depend on its bytes being there yet.
+        let layout = view.layout();
+        let located = match value {
+            LocatedValue::Tombstone => return Ok(Some((seq, Located::Tombstone))),
+            LocatedValue::Bytes(value) => {
+                let range = subslice(bytes, value).expect("a value lies in its block");
+                Ok(Located::Decoded(range.start, range.end))
+            }
+            LocatedValue::Gather(index) => Err(index),
+        };
+        *memo = None;
+        load(scratch, false, held.is_none())?;
+        *memo = retained.then_some(whole);
+        let located = located.unwrap_or_else(|index| {
+            let view = layout.view(&scratch.bytes()[..frame.decoded_len]);
+            Located::Gathered(view.gather_value(index, gathered) as u16)
+        });
+        Ok(Some((seq, located)))
     }
 
     /// Returns a cursor positioned before the first record.
@@ -2476,6 +2660,7 @@ impl<'a> RunView<'a> {
             loaded: None,
             failure: None,
             head: None,
+            expects_values: true,
         }
     }
 
@@ -2629,6 +2814,9 @@ fn validate(
         if frame.codec == Codec::None {
             frame.verify_checksum()?;
         }
+        if frame.layout.is_split() {
+            workspace.open(&frame, true)?;
+        }
         let decoded = workspace.load(&frame)?;
 
         let records_before = walk.record_count;
@@ -2731,7 +2919,7 @@ mod storage_tests;
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Debug)]
 pub struct SegmentSample {
-    /// The raw-content dictionary stored for the segment.
+    /// The shared dictionary bytes, empty if the run uses no dictionary.
     pub dictionary: Vec<u8>,
     /// Raw length predicted from the first stored block at the default target.
     pub hint: usize,
@@ -2740,7 +2928,7 @@ pub struct SegmentSample {
     /// Magicless Zstandard frames in the same order as the decoded blocks,
     /// with the headers their stored payloads imply.
     pub frames: Vec<Vec<u8>>,
-    /// Dictionary-free encoding of the first block, for diagnostic comparisons.
+    /// Dictionary-free payload of the first block, with implied headers stripped.
     pub probe: Vec<u8>,
 }
 
@@ -2751,7 +2939,7 @@ fn segment_observation(blocks: &[Vec<u8>], frames: &[Vec<u8>]) -> (usize, Vec<u8
     let hint = super::TARGET_BLOCK_COMPRESSED.saturating_mul(raw.len())
         / (frames[0].len() + frame::HEADER_LEN);
     let mut encoder = super::codec::Compressor::new(Codec::Zstd);
-    encoder.begin_segment(&[], raw.len());
+    encoder.begin_segment(raw.len());
     let mut comparison = Vec::new();
     encoder.compress(raw, &mut comparison);
     (hint.clamp(1, super::RAW_BLOCK_CAP), comparison)
@@ -2782,36 +2970,8 @@ impl<B: AsRef<[u8]>> Run<B> {
             .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
             .sum()
     }
-    /// Raw bytes of the blocks a merge of this view decodes, from frame
-    /// headers: every block, or for a bounded view only the blocks from the
-    /// one holding its first key through the last holding its final key.
-    pub(crate) fn merged_raw_len(&self) -> usize {
-        let view = self.view();
-        let blocks = match self.slice() {
-            None => 0..view.block_count(),
-            Some((min, max)) => {
-                let first = view.locate(min).expect(VALIDATED);
-                let mut last = view.locate(max).expect(VALIDATED);
-                // Older versions of the final key may continue in later blocks.
-                while let Some(block) = last
-                    && block + 1 < view.block_count()
-                    && view.last_key(block).expect(VALIDATED).cmp(max).is_eq()
-                {
-                    last = Some(block + 1);
-                }
-                match (first, last) {
-                    (Some(first), Some(last)) => first..last + 1,
-                    (Some(first), None) => first..view.block_count(),
-                    _ => 0..0,
-                }
-            }
-        };
-        blocks
-            .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
-            .sum()
-    }
-    /// Each segment's raw blocks, its dictionary and the block-size hint its
-    /// builder used, for segments `keep` accepts by their ordinal.
+    /// Raw blocks, dictionary and estimated block-size hint for each
+    /// Zstandard run that `keep` accepts.
     pub(crate) fn segment_samples(
         &self,
         keep: &mut dyn FnMut() -> bool,
@@ -2834,11 +2994,12 @@ impl<B: AsRef<[u8]>> Run<B> {
                     blocks.push(workspace.load(&frame).expect(VALIDATED).to_vec());
                     let mut rebuilt = Vec::new();
                     super::codec::rebuild_frame(
-                        frame.single,
+                        frame.layout,
                         frame.decoded_len,
                         frame.stored,
                         &mut rebuilt,
-                    );
+                    )
+                    .expect(VALIDATED);
                     frames.push(rebuilt);
                 }
                 let (hint, probe) = segment_observation(&blocks, &frames);

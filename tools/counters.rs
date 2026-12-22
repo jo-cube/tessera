@@ -1,13 +1,13 @@
-//! Work and memory counters by level over deterministic inputs, using the
+//! Work and memory counters by stripe over deterministic inputs, using the
 //! hidden `diagnostics` feature. Each scenario loads keys in random order with
 //! automatic flushes, updates half of them at random, waits for background
 //! compaction, checks every read path against a version oracle and prints
 //! long-format CSV rows. See tools/README.md.
 //!
-//! `counters [--variant LABEL] [--settle] [--scale SHIFT] [--copy-audit]
-//! [--c2] [--dict-scope] [--write-only] [--memtable VALUE_LEN]
+//! `counters [--variant LABEL] [--settle] [--scale SHIFT]
+//! [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [--shared-writes] [--tree] [SCENARIO...]`
+//! [--shared-writes] [--segment-levels] [SCENARIO...]`
 //!
 //! `--cache-trace OPLOG` exports settled live-key block probes and publication
 //! events; `--cache-mixed` also replays writes with ten read-back gets each.
@@ -23,12 +23,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
-use tessera::diagnostics::{
-    self, EngineDiagnostics, MergeWorkspace, ReaderDiagnostics, SegmentSample,
-};
+use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics, SegmentSample};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
-pub(crate) mod c2;
 mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
@@ -174,8 +171,9 @@ fn ratio(a: u64, b: u64) -> f64 {
 fn slot_name(slot: usize) -> String {
     match slot {
         0 => "flush".into(),
-        1..8 => format!("L{slot}"),
-        _ => format!("L{}-bottom", slot - 8),
+        1 => "upper".into(),
+        9 => "bottom".into(),
+        _ => unreachable!("unused work slot"),
     }
 }
 
@@ -197,9 +195,6 @@ const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 type SampleProbe = fn(&str, &[SegmentSample]);
 
 struct Flags {
-    copy_audit: bool,
-    c2: bool,
-    dict_scope: bool,
     sample_probe: Option<SampleProbe>,
     write_only: bool,
     worst: bool,
@@ -213,9 +208,6 @@ struct Flags {
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            copy_audit: false,
-            c2: false,
-            dict_scope: false,
             sample_probe: None,
             write_only: false,
             worst: false,
@@ -228,17 +220,17 @@ impl Default for Flags {
     }
 }
 
-static BOTTOM_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn level_label(level: usize, depth: usize) -> String {
-    if level == depth {
-        format!("L{level}-bottom")
+fn stripe_label(stripe: usize, depth: usize) -> String {
+    if stripe == 0 {
+        "waiting".into()
+    } else if stripe == depth {
+        format!("{stripe}-bottom")
     } else {
-        format!("L{level}")
+        format!("{stripe}")
     }
 }
 
-fn emit_per_record(name: &str, variant: &str, levels: &[diagnostics::LevelMemory]) {
+fn emit_per_record(name: &str, variant: &str, stripes: &[diagnostics::StripeMemory]) {
     let mut records = 0usize;
     let (
         mut raw,
@@ -252,14 +244,14 @@ fn emit_per_record(name: &str, variant: &str, levels: &[diagnostics::LevelMemory
     ) = (
         0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
     );
-    for m in levels {
+    for m in stripes {
         records += m.records;
         raw += m.raw;
         frames += m.frames;
         dicts += m.dictionaries;
         seg_table += m.segment_table;
         index += m.index;
-        filters += m.filters;
+        filters += m.filters + m.prefix_filters;
         footer += m.footer;
         phys += m.physical;
     }
@@ -336,16 +328,17 @@ fn probe_reads(
         scan_blocks += ws.counters().blocks_loaded - before;
     }
     let stats = engine.engine_stats();
-    let levels = diagnostics::levels(engine);
-    let stored_records: usize = levels.iter().map(|m| m.records).sum();
-    let l0 = levels[0];
-    let l0_stored = l0.frames
-        + l0.dictionaries
-        + l0.segment_table
-        + l0.index
-        + l0.filters
-        + l0.footer
-        + l0.physical;
+    let stripes = diagnostics::stripes(engine);
+    let stored_records: usize = stripes.iter().map(|m| m.records).sum();
+    let waiting = stripes[0];
+    let waiting_bytes = waiting.frames
+        + waiting.dictionaries
+        + waiting.segment_table
+        + waiting.index
+        + waiting.filters
+        + waiting.prefix_filters
+        + waiting.footer
+        + waiting.physical;
     let per = |n: u64, d: usize| n as f64 / d as f64;
     println!(
         "probe,{name},{variant},{point},{:.3},{:.3},{:.1},{:.3},{:.3},{:.1},{},{:.3},{:.3},{},{},{},{},{},{:.4}",
@@ -358,10 +351,10 @@ fn probe_reads(
         stats.max_overlap + stats.frozen_tables + 1,
         per(seek_blocks, SEEKS),
         per(scan_blocks, SEEKS),
-        diagnostics::level0_flushes(engine),
-        l0.runs,
+        diagnostics::max_waiting_rows(engine),
+        waiting.runs,
         stats.run_bytes,
-        l0_stored,
+        waiting_bytes,
         stored_records,
         if stored_records == 0 {
             0.0
@@ -372,7 +365,7 @@ fn probe_reads(
 }
 
 /// Miss-heavy point gets (0%, 50%, 100% misses) and scan shapes (absent prefix
-/// and short scans of 1, 5, 10 records), with per-level decode breakdowns.
+/// and short scans of 1, 5, 10 records), with per-stripe decode breakdowns.
 fn probe_read_shapes(
     engine: &Engine,
     ks: &Keyspace,
@@ -383,15 +376,15 @@ fn probe_read_shapes(
     let (name, kind, records) = (s.name, s.kind, s.records);
     const GETS: usize = 10_000;
     const SCANS: usize = 500;
-    let (depth, run_map) = diagnostics::run_levels(engine);
-    let levels = depth + 1;
+    let (depth, run_map) = diagnostics::run_stripes(engine);
+    let stripes = depth + 1;
 
     for (mix_name, miss_pct) in [("miss_0", 0usize), ("miss_50", 50), ("miss_100", 100)] {
-        let per_level = Rc::new(RefCell::new(vec![(0u64, 0u64); levels]));
+        let per_stripe = Rc::new(RefCell::new(vec![(0u64, 0u64); stripes]));
         let miss_decoded = Rc::new(RefCell::new(0u64));
         let in_miss = Rc::new(RefCell::new(false));
         let map_ref = Rc::new(run_map.clone());
-        let lvl_sink = Rc::clone(&per_level);
+        let lvl_sink = Rc::clone(&per_stripe);
         let miss_sink = Rc::clone(&miss_decoded);
         let flag_sink = Rc::clone(&in_miss);
         let map_sink = Rc::clone(&map_ref);
@@ -451,10 +444,10 @@ fn probe_read_shapes(
             dec_per_miss,
             c.crc_bytes as f64 / GETS as f64,
         );
-        for (lvl, &(blocks, bytes)) in per_level.borrow().iter().enumerate() {
+        for (lvl, &(blocks, bytes)) in per_stripe.borrow().iter().enumerate() {
             println!(
-                "miss_get_level,{name},{variant},{mix_name},{},{:.4},{:.1}",
-                level_label(lvl, depth),
+                "miss_get_stripe,{name},{variant},{mix_name},{},{:.4},{:.1}",
+                stripe_label(lvl, depth),
                 blocks as f64 / GETS as f64,
                 bytes as f64 / GETS as f64,
             );
@@ -469,8 +462,8 @@ fn probe_read_shapes(
         ("prefix_10", 10),
     ];
     for &(shape, take_n) in shapes {
-        let per_level = Rc::new(RefCell::new(vec![(0u64, 0u64); levels]));
-        let lvl_sink = Rc::clone(&per_level);
+        let per_stripe = Rc::new(RefCell::new(vec![(0u64, 0u64); stripes]));
+        let lvl_sink = Rc::clone(&per_stripe);
         let map_sink = run_map.clone();
         let mut reader = engine.reader();
         let mut yielded = 0usize;
@@ -533,10 +526,10 @@ fn probe_read_shapes(
             c.decoded_bytes as f64 / SCANS as f64,
             c.crc_bytes as f64 / SCANS as f64,
         );
-        for (lvl, &(blocks, bytes)) in per_level.borrow().iter().enumerate() {
+        for (lvl, &(blocks, bytes)) in per_stripe.borrow().iter().enumerate() {
             println!(
-                "scan_shape_level,{name},{variant},{shape},{},{:.4},{:.1}",
-                level_label(lvl, depth),
+                "scan_shape_stripe,{name},{variant},{shape},{},{:.4},{:.1}",
+                stripe_label(lvl, depth),
                 blocks as f64 / SCANS as f64,
                 bytes as f64 / SCANS as f64,
             );
@@ -622,7 +615,7 @@ fn probe_reuse(
 ) {
     settle_bottom(engine);
     let (name, kind, records) = (s.name, s.kind, s.records);
-    let (depth, run_map) = diagnostics::run_levels(engine);
+    let (depth, run_map) = diagnostics::run_stripes(engine);
     let stored = engine.engine_stats().run_bytes as f64;
     let charge = |i: usize, miss: bool| {
         key_bytes(i, kind).len() + RECORD_OVERHEAD + if miss { 1 } else { expect(i).len() }
@@ -664,7 +657,7 @@ fn probe_reuse(
                 .then(|| zipf::ScrambledZipfian::new(records, theta, seed(theta, miss)));
             let mut rng = Rng(seed(theta, miss));
             let before = reader.counters();
-            let mut levels = vec![(0u64, 0u64); depth + 1];
+            let mut stripes = vec![(0u64, 0u64); depth + 1];
             let mut curves = zipf::Curves::new(if reuse { gets * (depth + 1) } else { 0 });
             for at in 0..gets {
                 let i = zipf
@@ -681,9 +674,9 @@ fn probe_reuse(
                 }
                 let mut all = [[true; 5]; 2];
                 for ev in seen.borrow_mut().drain(..) {
-                    let level = run_map.get(&ev.run_id).copied().unwrap_or(depth);
-                    levels[level].0 += 1;
-                    levels[level].1 += ev.decoded_bytes as u64;
+                    let stripe = run_map.get(&ev.run_id).copied().unwrap_or(depth);
+                    stripes[stripe].0 += 1;
+                    stripes[stripe].1 += ev.decoded_bytes as u64;
                     if reuse {
                         let block = ((ev.run_id as u64) << 32) | ev.block as u64;
                         let hit = curves.access(block, ev.decoded_bytes as u32);
@@ -704,10 +697,10 @@ fn probe_reuse(
                 per(c.crc_bytes, before.crc_bytes),
                 per(c.filter_probes, before.filter_probes),
             );
-            for (level, &(blocks, bytes)) in levels.iter().enumerate() {
+            for (stripe, &(blocks, bytes)) in stripes.iter().enumerate() {
                 println!(
-                    "get_work_level,{name},{variant},{stream},{theta:.2},{},{:.4},{:.1},{:.1}",
-                    level_label(level, depth),
+                    "get_work_stripe,{name},{variant},{stream},{theta:.2},{},{:.4},{:.1},{:.1}",
+                    stripe_label(stripe, depth),
                     blocks as f64 / gets as f64,
                     bytes as f64 / gets as f64,
                     ratio(bytes, blocks),
@@ -750,28 +743,6 @@ fn probe_reuse(
     }
 }
 
-/// One row per audited bottom input segment, then the bottom work totals.
-fn print_copy_audit(name: &str, variant: &str) {
-    let (segments, other_raw) = diagnostics::take_copy_audit();
-    println!("copy_other,{name},{variant},{other_raw}");
-    for s in segments {
-        println!(
-            "copy_segment,{name},{variant},{},{},{},{},{},{},{},{},{},{},{}",
-            s.blocks,
-            s.raw,
-            s.stored,
-            s.copyable_blocks,
-            s.copyable_raw,
-            s.copyable_stored,
-            s.only_seq,
-            s.only_tombstone,
-            s.seq_and_tombstone,
-            s.touched,
-            s.edge
-        );
-    }
-}
-
 fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
     const RAW_TARGET: usize = 64 << 20;
     let raw = diagnostics::bottom_raw(engine);
@@ -785,9 +756,29 @@ fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
     }
 }
 
+fn wave_state(engine: &Engine, name: &str, variant: &str, phase: &str) {
+    let status = engine.background_status();
+    let stats = engine.engine_stats();
+    let pending = diagnostics::pending_folds(engine);
+    let drained =
+        status.running && !status.busy && stats.frozen_tables == 0 && stats.waiting_files == 0;
+    let tidy = drained && stats.max_stripes <= 1 && pending == 0;
+    let cache = engine.stats();
+    let maintenance = diagnostics::maintenance(engine);
+    println!(
+        "wave_state,{name},{variant},{phase},{drained},{tidy},{},{},{},{pending},{},{},{},{}",
+        stats.frozen_tables,
+        stats.waiting_files,
+        stats.max_stripes,
+        maintenance.record_cache_hits,
+        maintenance.record_cache_misses,
+        cache.block_cache_hits,
+        cache.block_cache_misses
+    );
+}
+
 fn settle_bottom(engine: &Engine) {
-    let mut merge = MergeWorkspace::new();
-    while diagnostics::compact_step(engine, &mut merge).unwrap() {}
+    while diagnostics::advance_folds(engine).unwrap() {}
     engine.wait_for_compaction().unwrap();
 }
 
@@ -803,6 +794,21 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                     .expect("integer memtable MiB")
                     .checked_mul(1 << 20)
                     .expect("memtable size fits usize");
+            }
+            for (var, size) in [
+                ("TESSERA_COUNTERS_BLOCK_BYTES", &mut options.block_size),
+                (
+                    "TESSERA_COUNTERS_RECORD_CACHE_BYTES",
+                    &mut options.record_cache_size,
+                ),
+                (
+                    "TESSERA_COUNTERS_BLOCK_CACHE_BYTES",
+                    &mut options.block_cache_size,
+                ),
+            ] {
+                if let Ok(value) = std::env::var(var) {
+                    *size = value.parse().expect("integer byte count");
+                }
             }
             options.background_threads = threads;
             options.compression = flags.compression;
@@ -860,26 +866,18 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     memory::phase_end(&engine, "update_end", 2);
     drop(updates);
-    // Steady state: the final memtable flushes on its own only when full,
-    // so publish it, then let the worker settle without eager compaction.
+    // Include the active tail without advancing future fold deadlines.
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     memory::phase_end(&engine, "drain_end", 3);
     let load_seconds = started.elapsed().as_secs_f64();
     if flags.write_only {
+        wave_state(&engine, name, variant, "load");
         eprintln!("write_only,{name},{load_seconds:.1}");
-        std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
-        return;
-    }
-
-    if flags.dict_scope {
-        settle_bottom(&engine);
-        let samples = diagnostics::bottom_segments(&engine, 1);
         #[cfg(all(feature = "tools-memory", target_os = "linux"))]
         sampler.stop();
         std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
-        c2::run_dict_scope(name, &samples);
         return;
     }
 
@@ -949,10 +947,11 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     let stats = engine.engine_stats();
     assert_eq!(stats.build.raw_bytes_ingested, ingested);
-    let background = engine.background_status().unwrap();
+    let background = engine.background_status();
     assert_eq!(background.failures, 0);
     assert!(background.panic.is_none());
 
+    wave_state(&engine, name, variant, "end");
     let work = diagnostics::work(&engine);
     for (slot, w) in work.iter().enumerate() {
         if w.raw_out > 0 {
@@ -965,29 +964,12 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             );
         }
     }
-    let c = diagnostics::copy_forward(&engine);
-    println!(
-        "copy,{name},{variant},{},{},{},{},{},{},{},{}",
-        c.blocks,
-        c.raw,
-        c.stored,
-        c.segments,
-        c.inherited,
-        c.input_blocks,
-        c.input_raw,
-        c.input_segments
-    );
-    let e = diagnostics::erasure(&engine);
-    println!(
-        "erasure,{name},{variant},{},{},{},{},{}",
-        e.records, e.erased, e.probes, e.kept_unfiltered, e.kept_filtered
-    );
-    let levels = diagnostics::levels(&engine);
-    let depth = levels.len() - 1;
-    for (level, m) in levels.iter().enumerate() {
+    let stripes = diagnostics::stripes(&engine);
+    let depth = stripes.len() - 1;
+    for (stripe, m) in stripes.iter().enumerate() {
         println!(
-            "level,{name},{variant},{level}{},{},{},{},{},{},{},{},{},{},{},{}",
-            if level == depth { "-bottom" } else { "" },
+            "stripe,{name},{variant},{},{},{},{},{},{},{},{},{},{},{},{}",
+            stripe_label(stripe, depth),
             m.runs,
             m.records,
             m.raw,
@@ -1001,13 +983,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             m.blocks
         );
     }
-    emit_per_record(name, variant, &levels);
-    if flags.copy_audit {
-        print_copy_audit(name, variant);
-    }
-    if flags.c2 {
-        c2::run(name, &sample_bottom(&engine));
-    }
+    emit_per_record(name, variant, &stripes);
     let flush_raw = work[0].raw_out;
     let raw: u64 = work.iter().map(|w| w.raw_out).sum();
     let stored: u64 = work.iter().map(|w| w.stored).sum();
@@ -1026,12 +1002,9 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     );
     let m = diagnostics::maintenance(&engine);
     println!(
-        "waits,{name},{variant},{},{:.3},{:.3},{},{},{:.3},{:.3},{},{}",
-        m.level0_waits,
-        m.level0_wait_ns as f64 / 1e9,
+        "waits,{name},{variant},{:.3},{},{:.3},{:.3},{},{}",
         m.writer_wait_ns as f64 / 1e9,
         background.compactions,
-        BOTTOM_JOBS.load(std::sync::atomic::Ordering::Relaxed),
         m.flush_wait_ns as f64 / 1e9,
         m.memory_wait_ns as f64 / 1e9,
         m.gate_waits,
@@ -1059,7 +1032,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     if flags.zipf && single {
         let work_before = diagnostics::work(&engine);
-        let copy_before = diagnostics::copy_forward(&engine);
         let zipf_updates = (records / 4).max(1_024);
         let zipf_gen = zipf::ScrambledZipfian::new(records, 0.99, 0x5a69_7066_0002);
         let mut zrng = Rng(0x7a69_7066_9999);
@@ -1073,7 +1045,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let work_after = diagnostics::work(&engine);
-        let copy_after = diagnostics::copy_forward(&engine);
         let raw_in_delta: u64 = work_after
             .iter()
             .zip(&work_before)
@@ -1100,9 +1071,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         }
         let zstats = engine.engine_stats();
         println!(
-            "zipf_update,{name},{variant},0.99,{zipf_updates},{raw_in_delta},{raw_out_delta},{stored_delta},{},{},{},{},{:.1}",
-            copy_after.blocks - copy_before.blocks,
-            copy_after.input_blocks - copy_before.input_blocks,
+            "zipf_update,{name},{variant},0.99,{zipf_updates},{raw_in_delta},{raw_out_delta},{stored_delta},{},{},{:.1}",
             zstats.run_bytes,
             zstats.held_bytes,
             ratio(check_r.counters().decoded_bytes, 10_000),
@@ -1111,8 +1080,8 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     let expect = |i: usize| value(i, version[i], kind, len);
     if settle {
-        // A control without timing effects: rewrite everything into the
-        // bottom level, where sequences are erased, then measure again.
+        // Request eager compaction. A pinned budget can still leave work
+        // parked, so report the observed state alongside the measurements.
         settle_bottom(&engine);
         let mut hits = engine.reader();
         for at in 0..10_000 {
@@ -1129,12 +1098,12 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                 assert!(scan.next().unwrap().is_some());
             }
         }
-        let levels = diagnostics::levels(&engine);
-        let depth = levels.len() - 1;
-        for (level, m) in levels.iter().enumerate() {
+        let stripes = diagnostics::stripes(&engine);
+        let depth = stripes.len() - 1;
+        for (stripe, m) in stripes.iter().enumerate() {
             println!(
-                "level,{name},{variant}+settled,{level}{},{},{},{},{},{},{},{},{},{},{},{}",
-                if level == depth { "-bottom" } else { "" },
+                "stripe,{name},{variant}+settled,{},{},{},{},{},{},{},{},{},{},{},{}",
+                stripe_label(stripe, depth),
                 m.runs,
                 m.records,
                 m.raw,
@@ -1148,21 +1117,8 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                 m.blocks
             );
         }
-        emit_per_record(name, &format!("{variant}+settled"), &levels);
-        if flags.copy_audit {
-            print_copy_audit(name, &format!("{variant}+settled"));
-            for (slot, w) in diagnostics::work(&engine).iter().enumerate() {
-                if w.raw_out > 0 {
-                    println!(
-                        "work,{name},{variant}+settled,{},{},{},{}",
-                        slot_name(slot),
-                        w.raw_in,
-                        w.raw_out,
-                        w.stored
-                    );
-                }
-            }
-        }
+        wave_state(&engine, name, variant, "settled");
+        emit_per_record(name, &format!("{variant}+settled"), &stripes);
         println!(
             "settled,{name},{variant},{},{},{:.1},{:.3}",
             engine.engine_stats().run_bytes,
@@ -1172,7 +1128,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         );
     }
     if flags.worst && single {
-        worst_point(&engine, ks, s, variant, &version);
+        burst_point(&engine, ks, s, variant, &version);
     }
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
     {
@@ -1194,52 +1150,30 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
 }
 
-/// The engine's writer stop at level 0, in flush groups.
-const LEVEL0_STOP: usize = 12;
-
-/// Level 0 at its fullest before a job: with new jobs held off, update
-/// random keys until level 0 holds `LEVEL0_STOP` flush groups, staying below
-/// the stop (a writer at the stop would wait for the held compaction), then
-/// measure reads and memory.
-fn worst_point(
+/// Sample a burst of random updates while workers run.
+fn burst_point(
     engine: &Engine,
     ks: &Keyspace,
     s: &Scenario,
     variant: &str,
     initial_version: &[u8],
 ) {
-    let stop = LEVEL0_STOP;
     let (name, kind, records, len) = (s.name, s.kind, s.records, s.value_len);
     let mut version: Vec<u8> = initial_version.to_vec();
-    let held = diagnostics::hold_compaction(engine);
     let mut rng = Rng(0xfeed_face_cafe_f00d);
-    let mut written = 0usize;
-    loop {
-        let frozen = engine.engine_stats().frozen_tables;
-        let flushes = diagnostics::level0_flushes(engine);
-        if flushes >= stop {
-            break;
-        }
-        if flushes + frozen >= stop {
-            // Let the frozen tables publish, then look again.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            continue;
-        }
-        // At most one rotation between checks: a memtable holds far more.
-        for _ in 0..256 {
-            let i = rng.next() as usize % records;
-            ks.put(&key_bytes(i, kind), &value(i, 3, kind, len))
-                .unwrap();
-            version[i] = 3;
-            written += 1;
-        }
+    let written = 12 * 256;
+    for _ in 0..written {
+        let i = rng.next() as usize % records;
+        ks.put(&key_bytes(i, kind), &value(i, 3, kind, len))
+            .unwrap();
+        version[i] = 3;
     }
     let expect = |i: usize| value(i, version[i], kind, len);
-    probe_reads(engine, ks, s, variant, "worst", &expect);
-    eprintln!("worst,{name},{variant},written={written}");
+    let point = "burst";
+    probe_reads(engine, ks, s, variant, point, &expect);
+    eprintln!("{point},{name},{variant},written={written}");
     #[cfg(all(feature = "tools-memory", target_os = "linux"))]
-    memory::sample_stats("worst", engine.engine_stats());
-    drop(held);
+    memory::sample_stats(point, engine.engine_stats());
 }
 
 /// Active-table operations with structured keys and grouped item batches.
@@ -1247,8 +1181,8 @@ fn tree() {
     fn emit(shape: &str, op: &str, n: usize) {
         let w = diagnostics::take_tree_work();
         println!(
-            "tree,{shape},{op},{n},{},{},{},{},{},{}",
-            w.nodes, w.comparisons, w.arena_reads, w.cow_nodes, w.cow_node_bytes, w.cow_chunk_bytes
+            "tree,{shape},{op},{n},{},{},{}",
+            w.nodes, w.comparisons, w.arena_reads
         );
     }
     fn mix(mut z: u64) -> u64 {
@@ -1256,7 +1190,7 @@ fn tree() {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    println!("tree,shape,op,count,nodes,comparisons,arena_reads,cow_nodes,node_bytes,chunk_bytes");
+    println!("tree,shape,op,count,nodes,comparisons,arena_reads");
     let mut rng = Rng(0x7472_6565);
     for shape in ["C", "items"] {
         let mut opts = Options::default();
@@ -1333,7 +1267,7 @@ fn tree() {
             ks.put(k, v).unwrap();
         }
         emit(shape, "overwrite", 50_000);
-        assert_eq!(diagnostics::level0_flushes(&engine), 0);
+        assert_eq!(diagnostics::max_waiting_rows(&engine), 0);
     }
 }
 
@@ -1412,14 +1346,6 @@ fn shared_writes() {
 }
 
 pub fn entry(sample_probe: Option<SampleProbe>) {
-    diagnostics::set_bottom_job_observer(|job| {
-        BOTTOM_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "bottom_job,{},{},{},{}",
-            job.pieces, job.bottom_bytes, job.output_bytes, job.peak_output_bytes
-        )
-    });
-
     let mut cache_mixed = false;
     let mut cache_trace = None;
     let mut cache_requests = None;
@@ -1461,9 +1387,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
                 };
             }
             "--scale" => scale = args.next().expect("SHIFT").parse().unwrap(),
-            "--copy-audit" => flags.copy_audit = true,
-            "--c2" => flags.c2 = true,
-            "--dict-scope" => flags.dict_scope = true,
             "--write-only" => flags.write_only = true,
             "--worst" => flags.worst = true,
             "--zipf" => flags.zipf = true,
@@ -1491,6 +1414,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
                     other => panic!("--compression zstd|fast-decode|uncompressed, not {other:?}"),
                 }
             }
+            _ if arg.starts_with('-') => panic!("unknown option {arg}"),
             _ => names.push(arg),
         }
     }
@@ -1581,54 +1505,36 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         memtable_overhead(memtable_key, len);
         return;
     }
-    if flags.copy_audit {
-        diagnostics::enable_copy_audit();
-        println!(
-            "copy_segment,scenario,variant,blocks,raw,stored,copyable_blocks,copyable_raw,copyable_stored,only_seq,only_tombstone,seq_and_tombstone,touched,edge"
-        );
-    }
-    if flags.c2 {
-        println!(
-            "c2,scenario,setting,stored,stored_ratio,decoded_per_record,zstd_blocks_per_frame,decompress_time_ratio,raw_per_record"
-        );
-    }
-    if flags.dict_scope {
-        println!(
-            "scope_offset,scenario,offset,segs_measured,base_payload,recomp_payload,drift_pct"
-        );
-        println!(
-            "scope_spike,scenario,rule,segments,blocks,records,raw_bytes,scopes,mean_segs,max_segs,frames_payload,frames_hdr,dicts,total_bytes,b_per_rec,delta_pct,frame_drift_pct,decode_ns_per_frame"
-        );
-    }
+    println!(
+        "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,max_stripes,pending_folds,record_hits,record_misses,block_hits,block_misses"
+    );
     println!("work,scenario,variant,destination,raw_in,raw_out,stored");
     println!(
-        "copy,scenario,variant,blocks,raw,stored,segments,inherited,input_blocks,input_raw,input_segments"
-    );
-    println!("erasure,scenario,variant,records,erased,probes,kept_unfiltered,kept_filtered");
-    println!(
-        "level,scenario,variant,level,runs,records,raw,frames,dictionaries,segment_table,index,filters,footer,physical,blocks"
+        "stripe,scenario,variant,stripe,runs,records,raw,frames,dictionaries,segment_table,index,filters,footer,physical,blocks"
     );
     println!(
         "per_record,scenario,variant,records,raw_per_rec,stored_per_rec,frames_per_rec,dicts_per_rec,seg_table_per_rec,index_per_rec,filters_per_rec,footer_per_rec,physical_per_rec,total_per_rec"
     );
     println!(
-        "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,depth,load_seconds,total_seconds"
+        "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,packed_slots,load_seconds,total_seconds"
     );
     println!(
-        "waits,scenario,variant,level0_waits,level0_wait_s,writer_wait_s,compactions,bottom_jobs,flush_wait_s,memory_wait_s,gate_waits,write_locks"
+        "waits,scenario,variant,writer_wait_s,compactions,flush_wait_s,memory_wait_s,gate_waits,write_locks"
     );
     println!(
-        "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,level0_flushes,level0_runs,run_bytes,level0_stored,stored_records,superseded_record_share"
+        "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,max_waiting_rows,waiting_files,run_bytes,waiting_bytes,stored_records,superseded_record_share"
     );
     if flags.read_shapes {
         println!(
             "miss_get,scenario,variant,mix,gets,misses,filter_probes_per_get,filter_fp_per_get,fp_rate,blocks_per_get,decoded_per_get,decoded_per_miss,crc_per_get"
         );
-        println!("miss_get_level,scenario,variant,mix,level,blocks_per_get,decoded_per_get");
+        println!("miss_get_stripe,scenario,variant,mix,stripe,blocks_per_get,decoded_per_get");
         println!(
             "scan_shape,scenario,variant,shape,scans,records_per_scan,blocks_per_scan,decoded_per_scan,crc_per_scan"
         );
-        println!("scan_shape_level,scenario,variant,shape,level,blocks_per_scan,decoded_per_scan");
+        println!(
+            "scan_shape_stripe,scenario,variant,shape,stripe,blocks_per_scan,decoded_per_scan"
+        );
     }
     if flags.zipf {
         println!(
@@ -1638,7 +1544,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "zipf_reuse,scenario,variant,phase,theta,n_blocks,get_hit_rate,block_hit_rate,s3fifo_hit_rate,lru_bytes,mean_n_bytes"
         );
         println!(
-            "zipf_update,scenario,variant,theta,updates,raw_in_delta,raw_out_delta,stored_out_delta,copy_blocks_delta,copy_input_blocks_delta,run_bytes,held_bytes,hit_decoded_per_get"
+            "zipf_update,scenario,variant,theta,updates,raw_in_delta,raw_out_delta,stored_out_delta,run_bytes,held_bytes,hit_decoded_per_get"
         );
     }
     if flags.reuse {
@@ -1646,7 +1552,7 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "get_work,scenario,variant,stream,theta,gets,blocks_per_get,decoded_per_get,crc_per_get,filter_probes_per_get"
         );
         println!(
-            "get_work_level,scenario,variant,stream,theta,level,blocks_per_get,decoded_per_get,mean_block_raw"
+            "get_work_stripe,scenario,variant,stream,theta,stripe,blocks_per_get,decoded_per_get,mean_block_raw"
         );
         println!(
             "reuse,scenario,variant,cache,workload,theta,policy,capacity_mib,pct_stored,hit_rate,accesses"

@@ -8,7 +8,6 @@ use std::thread;
 fn cached() -> Options {
     Options {
         record_cache_size: 1 << 20,
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -47,17 +46,7 @@ fn read(engine: &Engine, ks: &Keyspace, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn compact_all(engine: &Engine) {
-    let options = CompactionPolicy {
-        max_overlap: 1,
-        ..CompactionPolicy::default()
-    };
-    let mut workspace = MergeWorkspace::new();
-    while engine
-        .core
-        .compact(options, &mut workspace)
-        .unwrap()
-        .is_some()
-    {}
+    engine.core.waves.tidy(&engine.core);
 }
 
 #[test]
@@ -98,8 +87,10 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert!(hits(&engine) > before);
     let mut batch = WriteBatch::new();
     batch.put(&ks, b"k", b"ingested");
+    let flushed = records(&engine).entry(b"\0k").unwrap();
     engine.ingest_sorted(&batch).unwrap();
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"ingested"[..]));
+    assert!(records(&engine).entry(b"\0k").unwrap().0 > flushed.0);
     ks.delete(b"k").unwrap();
     engine.flush().unwrap();
     assert_eq!(read(&engine, &ks, b"k"), None);
@@ -110,12 +101,12 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
         engine.flush().unwrap();
     }
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
-    compact_all(&engine);
-    // Compaction keeps the answer but builds a new directory: the first
-    // read misses.
     let entry = records(&engine).entry(b"\0k").unwrap();
+    // A wave rewrite preserves the generation of the last write.
+    engine.wait_for_compaction().unwrap();
     assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"compacted"[..]));
-    assert!(records(&engine).entry(b"\0k").unwrap().0 > entry.0);
+    let generation = records(&engine).entry(b"\0k").unwrap().0;
+    assert_eq!(generation, entry.0);
 }
 
 impl Core {
@@ -254,5 +245,5 @@ fn publication_does_not_wait_for_a_reading_get() {
         assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));
     });
     assert!(!reader.has_cached_dirs());
-    assert_eq!(engine.engine_stats().retained_run_bytes, 0);
+    crate::test_support::wait_until(|| engine.engine_stats().retained_run_bytes == 0);
 }

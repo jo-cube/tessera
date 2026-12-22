@@ -1,14 +1,46 @@
-use crate::counters::c2::{Setting, cctx, dctx, record_ends};
 use crate::frame::{self, Block, Sections};
 use std::hint::black_box;
 use std::time::Instant;
 use tessera::diagnostics::SegmentSample;
-use zstd_safe::{CCtx, CDict, CParameter, DCtx, DDict, ParamSwitch};
+use zstd_safe::{CCtx, CDict, CParameter, DCtx, DDict, DParameter, FrameFormat, ParamSwitch};
 use zstd_sys::{ZDICT_finalizeDictionary, ZDICT_getErrorName, ZDICT_isError, ZDICT_params_t};
 
 const REPEATS: usize = 10;
 const SAMPLE_BYTES: usize = 64 << 10;
-const RAW_CAP: usize = 64 << 10;
+// The same row count follows the flag byte in every packed block layout.
+fn record_count(block: &[u8]) -> usize {
+    u32::from_le_bytes(block[1..5].try_into().unwrap()) as usize
+}
+
+fn cctx<'a>() -> CCtx<'a> {
+    let mut ctx = CCtx::create();
+    for parameter in [
+        CParameter::Format(FrameFormat::Magicless),
+        CParameter::ContentSizeFlag(false),
+        CParameter::ChecksumFlag(false),
+        CParameter::DictIdFlag(false),
+    ] {
+        ctx.set_parameter(parameter).unwrap();
+    }
+    ctx
+}
+
+fn dctx() -> DCtx<'static> {
+    let mut ctx = DCtx::create();
+    ctx.set_parameter(DParameter::Format(FrameFormat::Magicless))
+        .unwrap();
+    ctx
+}
+
+fn max_block(segments: &[SegmentSample]) -> usize {
+    segments
+        .iter()
+        .flat_map(|s| &s.blocks)
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+}
+
 const MAGIC: u32 = 0xec30_a437;
 const DICT_ID: u32 = 32_768;
 const VARIANTS: [&str; 5] = ["V0", "V1", "V2a", "V2b", "V3"];
@@ -62,7 +94,7 @@ fn finalize(
             sizes.as_ptr(),
             sizes.len().try_into().unwrap(),
             ZDICT_params_t {
-                compressionLevel: 1,
+                compressionLevel: 3,
                 notificationLevel: 0,
                 dictID: DICT_ID,
             },
@@ -120,7 +152,7 @@ struct Build {
 
 impl Build {
     fn new(kind: BuildKind, segments: &[SegmentSample]) -> Self {
-        let mut ctx = cctx(Setting::Off);
+        let mut ctx = cctx();
         if matches!(kind, BuildKind::RawLiterals) {
             ctx.set_parameter(CParameter::LiteralCompressionMode(ParamSwitch::Disable))
                 .unwrap();
@@ -129,7 +161,7 @@ impl Build {
             kind,
             ctx,
             segments: segments.iter().map(|_| Encoded::default()).collect(),
-            scratch: Vec::with_capacity(zstd_safe::compress_bound(RAW_CAP)),
+            scratch: Vec::with_capacity(zstd_safe::compress_bound(max_block(segments))),
             samples: Vec::with_capacity(SAMPLE_BYTES),
             sizes: Vec::new(),
             cdict_bytes: 0,
@@ -159,16 +191,15 @@ impl Build {
                 &segment.dictionary
             };
             self.ctx
-                .set_parameter(CParameter::CompressionLevel(1))
+                .set_parameter(CParameter::CompressionLevel(3))
                 .unwrap();
             self.ctx
                 .set_parameter(CParameter::SrcSizeHint(segment.hint as u32))
                 .unwrap();
-            // As in the builder, the first frame digests the dictionary into
-            // a local CDict sized with the block hint; later frames reuse it.
+            // The experiment loads a local dictionary per sample. Production
+            // builders share prepared tables and can split keys from values.
             self.ctx.load_dictionary(dict).unwrap();
             for block in &segment.blocks {
-                assert!(block.len() <= RAW_CAP);
                 self.scratch.clear();
                 self.ctx.compress2(&mut self.scratch, block).unwrap();
                 encoded.bytes.extend_from_slice(&self.scratch);
@@ -319,7 +350,7 @@ impl<'a> Decoder<'a> {
     ) -> Self {
         Self {
             ctx: dctx(),
-            output: vec![0; RAW_CAP],
+            output: vec![0; max_block(segments)],
             segments,
             built,
             digests,
@@ -390,10 +421,15 @@ fn proof_dict(sections: Sections<'_>, content: &[u8]) -> Option<Vec<u8>> {
 fn prove(name: &str, segments: &[SegmentSample]) {
     let (mut extracted, mut loaded, mut verified) = (0, 0, 0);
     let mut layout = Layout::default();
+    let capacity = max_block(segments);
     for segment in segments {
         let mut dict = None;
         let mut first = true;
-        frame::walk(&segment.probe, |block| {
+        // The stored probe omits implied headers. Extract tables from a
+        // complete dictionary-free frame of the same first block.
+        let mut probe = Vec::with_capacity(zstd_safe::compress_bound(segment.blocks[0].len()));
+        cctx().compress2(&mut probe, &segment.blocks[0]).unwrap();
+        frame::walk(&probe, |block| {
             if first && let Block::Compressed(sections) = block {
                 dict = proof_dict(sections, &segment.dictionary);
             }
@@ -406,17 +442,17 @@ fn prove(name: &str, segments: &[SegmentSample]) {
         extracted += 1;
         let (Some(ddict), Some(cdict)) = (
             DDict::try_create(&dict),
-            CDict::try_create_by_reference(&dict, 1),
+            CDict::try_create_by_reference(&dict, 3),
         ) else {
             continue;
         };
         assert_eq!(ddict.get_dict_id().unwrap().get(), DICT_ID);
         loaded += 1;
-        let mut encoder = cctx(Setting::Off);
+        let mut encoder = cctx();
         encoder.ref_cdict(&cdict).unwrap();
         let mut decoder = dctx();
-        let mut stored = Vec::with_capacity(zstd_safe::compress_bound(RAW_CAP));
-        let mut output = vec![0; RAW_CAP];
+        let mut stored = Vec::with_capacity(zstd_safe::compress_bound(capacity));
+        let mut output = vec![0; capacity];
         for block in &segment.blocks {
             stored.clear();
             encoder.compress2(&mut stored, block).unwrap();
@@ -454,7 +490,7 @@ pub fn run(name: &str, segments: &[SegmentSample]) {
     let records: usize = segments
         .iter()
         .flat_map(|s| &s.blocks)
-        .map(|b| record_ends(b).len())
+        .map(|b| record_count(b))
         .sum();
     println!("sample,{name},{},{frames},{raw},{records}", segments.len());
 
@@ -489,12 +525,15 @@ pub fn run(name: &str, segments: &[SegmentSample]) {
     let mut raw_literals = Layout::default();
     for s in segments {
         for frame in &s.frames {
-            original.add(frame, false);
+            original.add(frame, !s.dictionary.is_empty());
         }
     }
-    for (build, layout, full_dict) in [(v2, &mut entropy, true), (v3, &mut raw_literals, false)] {
-        for frame in build.segments.iter().flat_map(Encoded::frames) {
-            layout.add(frame, full_dict);
+    for frame in v2.segments.iter().flat_map(Encoded::frames) {
+        entropy.add(frame, true);
+    }
+    for (source, encoded) in segments.iter().zip(&v3.segments) {
+        for frame in encoded.frames() {
+            raw_literals.add(frame, !source.dictionary.is_empty());
         }
     }
     assert_eq!(

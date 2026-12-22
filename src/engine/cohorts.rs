@@ -1,7 +1,7 @@
-//! Single owner of frozen cohorts, flush scheduling, cohort IDs and
-//! cohort-level waits.
+//! Frozen cohorts, their IDs, and the waits for room and release.
 //!
-//! Lifecycle: `Active -> Frozen -> Building -> Published -> Released`.
+//! The planner dispatches builds. The queue keeps each frozen cohort
+//! visible until the publisher installs its files, oldest cohort first.
 //!
 //! Invariants:
 //! - `0 <= released_epoch <= published_epoch <= frozen_epoch`, and `entries`
@@ -11,9 +11,6 @@
 //! - Each cohort takes the ID its tables had while active; the successors
 //!   get a fresh one at the same freeze. A recovered cohort keeps the ID its
 //!   table files name.
-//! - Every entry into `Frozen` (`freeze`, `restore` or unpublished
-//!   [`FlushClaim::drop`]) wakes `work_cv`; publication wakes `work_cv` if
-//!   another entry waits.
 //! - Publication pops `entries.front()` (`epoch == published_epoch + 1`) under
 //!   `shared.write()` after installing runs and bumping `dir_version`.
 //! - `in_release` and `released_epoch` track table drops via [`ReleaseGuard`]
@@ -32,7 +29,6 @@ pub(super) struct Cohort {
     pub(super) id: u128,
     tables: Box<[Option<Arc<FrozenMemtable>>]>,
     pub(super) accepted: BTreeMap<u32, usize>,
-    pub(super) timing: bool,
 }
 
 impl Cohort {
@@ -46,16 +42,18 @@ impl Cohort {
 
 #[derive(Default)]
 struct QueueState {
-    /// `(cohort, building)` oldest first.
+    /// `(cohort, claimed for publication)` oldest first.
     entries: VecDeque<(Arc<Cohort>, bool)>,
     visible: Arc<[Arc<Cohort>]>,
     frozen_epoch: u64,
     timing_rotations: u64,
+    draining: usize,
     published_epoch: u64,
     in_release: Vec<u64>,
     released_epoch: u64,
     /// The ID the active tables take when they freeze.
     active_id: u128,
+    #[cfg(test)]
     stop: bool,
     failure: Option<BackgroundError>,
     #[cfg(test)]
@@ -73,6 +71,7 @@ pub(super) struct CohortQueue {
     has_frozen: AtomicBool,
     max_frozen: usize,
     state: PaddedState,
+    #[cfg(test)]
     work_cv: Condvar,
     room_cv: Condvar,
     released_cv: Condvar,
@@ -80,7 +79,23 @@ pub(super) struct CohortQueue {
     pub(super) waits: AtomicUsize,
 }
 
+/// Once the ingest gate excludes every conflicting key, new freezes
+/// must not keep extending the set of plans the ingest has to drain.
+pub(super) struct Drain<'a>(&'a CohortQueue);
+
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        self.0.lock().draining -= 1;
+        self.0.room_cv.notify_all();
+    }
+}
+
 impl CohortQueue {
+    pub(super) fn drain(&self) -> Drain<'_> {
+        self.lock().draining += 1;
+        Drain(self)
+    }
+
     pub(super) fn new(max_frozen: usize) -> Self {
         Self {
             has_frozen: AtomicBool::new(false),
@@ -89,6 +104,7 @@ impl CohortQueue {
                 active_id: super::checkpoint::new_run_id(),
                 ..QueueState::default()
             })),
+            #[cfg(test)]
             work_cv: Condvar::new(),
             room_cv: Condvar::new(),
             released_cv: Condvar::new(),
@@ -157,28 +173,26 @@ impl CohortQueue {
         self.lock().active_id
     }
     pub(super) fn has_room(&self) -> bool {
-        self.lock().entries.len() < self.max_frozen
+        let s = self.lock();
+        s.draining == 0 && s.entries.len() < self.max_frozen
     }
     pub(super) fn failure(&self) -> Option<BackgroundError> {
         self.lock().failure.clone()
     }
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     pub(super) fn counts(&self) -> (u64, u64) {
         let s = self.lock();
         (s.frozen_epoch, s.timing_rotations)
     }
 
     /// Freezes tables into a new cohort that takes the active ID, and gives
-    /// their successors a new one. When `claim_now` is true and the queue is
-    /// empty, claims it immediately in `Building`; otherwise wakes the flush
-    /// worker if oldest is `Frozen`.
+    /// their successors a new one.
     pub(super) fn freeze(
         &self,
         tables: Box<[Option<Arc<FrozenMemtable>>]>,
         accepted: BTreeMap<u32, usize>,
         timing: bool,
-        claim_now: bool,
-    ) -> (u64, Option<FlushClaim<'_>>) {
+    ) -> u64 {
         let mut s = self.lock();
         s.frozen_epoch += 1;
         s.timing_rotations += u64::from(timing);
@@ -189,19 +203,14 @@ impl CohortQueue {
             id,
             tables,
             accepted,
-            timing,
         });
-        let claimed = claim_now && s.entries.is_empty();
-        let claim = claimed.then(|| FlushClaim(self, Some(Arc::clone(&cohort))));
-        s.entries.push_back((cohort, claimed));
+        s.entries.push_back((cohort, false));
         self.sync_visible(&mut s);
-        let wake_work = s.entries.front().is_some_and(|(_, b)| !*b);
         drop(s);
-        if wake_work {
-            self.work_cv.notify_one();
-        }
+        #[cfg(test)]
+        self.work_cv.notify_all();
         self.room_cv.notify_all();
-        (epoch, claim)
+        epoch
     }
 
     /// Queues a recovered cohort as `Frozen` under the ID its tables had,
@@ -219,15 +228,15 @@ impl CohortQueue {
             id,
             tables,
             accepted,
-            timing: false,
         });
         s.entries.push_back((cohort, false));
         self.sync_visible(&mut s);
-        drop(s);
-        self.work_cv.notify_one();
+        #[cfg(test)]
+        self.work_cv.notify_all();
     }
 
     /// Blocks the flush worker until the oldest cohort is `Frozen` or stopped.
+    #[cfg(test)]
     pub(super) fn wait_for_frozen(&self) -> bool {
         self.wait_while(&self.work_cv, false, |s| {
             if s.stop {
@@ -240,19 +249,14 @@ impl CohortQueue {
         })
     }
 
-    /// Claims the oldest `Frozen` cohort with `epoch <= max_epoch`.
-    pub(super) fn claim(&self, max_epoch: u64, worker: bool) -> Option<FlushClaim<'_>> {
+    /// Only the oldest cohort can be claimed for publication.
+    pub(super) fn claim(&self, epoch: u64) -> Option<FlushClaim<'_>> {
         let mut s = self.lock();
-        #[cfg(test)]
-        if worker && s.worker_paused {
+        let (cohort, claimed) = s.entries.front_mut()?;
+        if cohort.epoch != epoch || *claimed {
             return None;
         }
-        let _ = worker;
-        let (cohort, building) = s.entries.front_mut()?;
-        if cohort.epoch > max_epoch || *building {
-            return None;
-        }
-        *building = true;
+        *claimed = true;
         Some(FlushClaim(self, Some(Arc::clone(cohort))))
     }
 
@@ -260,7 +264,7 @@ impl CohortQueue {
     /// if the worker failed with a frozen cohort still queued.
     pub(super) fn wait_room(&self, seen: Option<u64>, cancelled: impl Fn() -> bool) -> bool {
         self.wait_while(&self.room_cv, true, |s| {
-            let room = s.entries.len() < self.max_frozen;
+            let room = s.draining == 0 && s.entries.len() < self.max_frozen;
             if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {
@@ -286,22 +290,7 @@ impl CohortQueue {
         })
     }
 
-    /// The oldest queued cohort or, if none, the newest published cohort
-    /// whose tables have not all dropped.
-    pub(super) fn pending(&self) -> Option<u64> {
-        let s = self.lock();
-        s.entries
-            .front()
-            .map(|(c, _)| c.epoch)
-            .or_else(|| (!s.in_release.is_empty()).then_some(s.published_epoch))
-    }
-
-    /// Whether the flush worker failed while a cohort `<= target` is still unpublished.
-    pub(super) fn has_unpublished_failure(&self, target: u64) -> bool {
-        let s = self.lock();
-        s.published_epoch < target && s.failure.is_some()
-    }
-
+    #[cfg(test)]
     pub(super) fn stop(&self) {
         self.lock().stop = true;
         self.work_cv.notify_all();
@@ -312,11 +301,21 @@ impl CohortQueue {
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
+    pub(super) fn resume(&self) {
+        self.lock().failure = None;
+    }
     pub(super) fn mark_failed(&self, error: BackgroundError) {
         self.lock().failure = Some(error);
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
+    #[cfg(test)]
+    pub(super) fn wait_unpaused(&self) {
+        self.wait_while(&self.work_cv, false, |s| {
+            (!s.worker_paused || s.stop).then_some(true)
+        });
+    }
+
     #[cfg(test)]
     pub(super) fn pause_worker(&self) -> WorkerPause<'_> {
         self.lock().worker_paused = true;
@@ -324,32 +323,27 @@ impl CohortQueue {
     }
 }
 
-/// Ownership of the oldest cohort while building; dropping unpublished returns
-/// it to `Frozen` and wakes the flush worker.
+/// Exclusive right to publish the oldest cohort. An abandoned claim
+/// leaves it visible for the next attempt.
 pub(super) struct FlushClaim<'a>(&'a CohortQueue, Option<Arc<Cohort>>);
 impl<'a> FlushClaim<'a> {
-    pub(super) fn cohort(&self) -> &Arc<Cohort> {
-        self.1.as_ref().expect("claim holds cohort")
-    }
-    /// Transitions `Building -> Published` under `shared.write()` after
+    /// Removes the frozen cohort under `shared.write()` after
     /// installing runs and bumping `dir_version`.
     pub(super) fn publish(mut self) -> (Arc<Cohort>, ReleaseGuard<'a>) {
         let cohort = self.1.take().expect("published once");
         let epoch = cohort.epoch;
-        let wake_work = {
+        {
             let mut s = self.0.lock();
-            let (front, building) = s.entries.pop_front().expect("claimed cohort is oldest");
-            debug_assert!(Arc::ptr_eq(&front, &cohort) && building);
+            let (front, claimed) = s.entries.pop_front().expect("claimed cohort is oldest");
+            debug_assert!(Arc::ptr_eq(&front, &cohort) && claimed);
             assert_eq!(epoch, s.published_epoch + 1, "cohorts publish oldest first");
             s.published_epoch = epoch;
             s.in_release.push(epoch);
             self.0.sync_visible(&mut s);
-            s.entries.front().is_some_and(|(_, b)| !*b)
-        };
-        self.0.room_cv.notify_all();
-        if wake_work {
-            self.0.work_cv.notify_one();
         }
+        self.0.room_cv.notify_all();
+        #[cfg(test)]
+        self.0.work_cv.notify_all();
         (cohort, ReleaseGuard(self.0, epoch))
     }
 }
@@ -361,7 +355,7 @@ impl Drop for FlushClaim<'_> {
                 debug_assert!(*b);
                 *b = false;
             }
-            drop(s);
+            #[cfg(test)]
             self.0.work_cv.notify_all();
         }
     }
@@ -401,15 +395,15 @@ mod tests {
     use std::sync::mpsc;
 
     fn empty_cohort(q: &CohortQueue) -> u64 {
-        q.freeze(Box::new([]), BTreeMap::new(), false, false).0
+        q.freeze(Box::new([]), BTreeMap::new(), false)
     }
 
     #[test]
     fn abandoned_claim_requeues_cohort_and_wakes_worker() {
         let q = CohortQueue::new(1);
         assert_eq!(empty_cohort(&q), 1);
-        let claim = q.claim(u64::MAX, false).expect("oldest frozen");
-        assert!(q.claim(u64::MAX, false).is_none());
+        let claim = q.claim(1).expect("oldest frozen");
+        assert!(q.claim(1).is_none());
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let q_ref = &q;
@@ -419,7 +413,7 @@ mod tests {
             drop(claim);
             assert!(rx.recv_timeout(HANG_GUARD).unwrap());
         });
-        assert!(q.claim(u64::MAX, false).is_some());
+        assert!(q.claim(1).is_some());
     }
 
     #[test]
@@ -442,7 +436,7 @@ mod tests {
     fn wait_released_waits_for_published_tables_even_after_worker_failure() {
         let q = CohortQueue::new(2);
         let e1 = empty_cohort(&q);
-        let (_cohort, release) = q.claim(e1, false).unwrap().publish();
+        let (_cohort, release) = q.claim(e1).unwrap().publish();
         q.mark_failed(BackgroundError::Panicked("boom".into()));
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
@@ -462,8 +456,9 @@ mod tests {
         let q = CohortQueue::new(2);
         let e1 = empty_cohort(&q);
         let e2 = empty_cohort(&q);
-        let (_c1, r1) = q.claim(e1, false).unwrap().publish();
-        let (_c2, r2) = q.claim(e2, false).unwrap().publish();
+        assert!(q.claim(e2).is_none());
+        let (_c1, r1) = q.claim(e1).unwrap().publish();
+        let (_c2, r2) = q.claim(e2).unwrap().publish();
         // Dropping r2 first leaves e1 unreleased, so wait_released(e2) still waits.
         drop(r2);
         std::thread::scope(|scope| {

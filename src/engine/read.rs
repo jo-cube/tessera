@@ -3,9 +3,9 @@
 use super::*;
 
 use std::cell::{Cell, RefCell};
+use std::cmp;
 use std::marker::PhantomData;
 use std::ops::{self, Bound, Deref};
-use std::sync::LazyLock;
 
 use crate::ledger::{Account, Charge, Ledger};
 
@@ -17,12 +17,10 @@ mod tests;
 /// latest-state scan pins for its life.
 pub(super) struct View {
     /// Newest first within each partition.
-    pub(super) tables: Vec<Arc<FrozenMemtable>>,
-    /// Per-partition slices into `tables` for full-engine snapshots; `None` for
-    /// single-partition views whose `tables` belong to one partition.
-    pub(super) part_ranges: Option<Box<[ops::Range<usize>]>>,
-    /// The directory of every keyspace live at that moment.
-    pub(super) directories: Directories,
+    pub(super) tables: Vec<TableView>,
+    pub(super) part_ranges: Box<[ops::Range<usize>]>,
+    pub(super) live_ids: Arc<[u32]>,
+    pub(super) pictures: BTreeMap<u32, Arc<catalog::Picture>>,
     #[cfg(test)]
     pub(super) last_seq: u64,
     /// The ID the next keyspace created after that moment gets.
@@ -31,31 +29,34 @@ pub(super) struct View {
 }
 
 /// How a view sees a keyspace.
-enum Visible<'v> {
-    Live(&'v RunDirectory),
+enum Visible {
+    Live,
     /// Created after the view: empty.
     Later,
     Dropped,
 }
 
 impl View {
-    pub(super) fn tables_for(&self, partition: usize) -> &[Arc<FrozenMemtable>] {
-        match &self.part_ranges {
-            Some(ranges) => &self.tables[ranges[partition].clone()],
-            None => &self.tables,
-        }
+    pub(super) fn picture(&self, prefix: KeyPrefix) -> Option<&catalog::Picture> {
+        let pictures = &self.pictures;
+        let (id, _) = KeyPrefix::split(prefix.as_bytes())?;
+        pictures.get(&id).map(Arc::as_ref)
     }
 
-    fn visible(&self, keyspace: u32) -> Visible<'_> {
-        match keyspaces::directory_of(&self.directories, keyspace) {
-            Some(directory) => Visible::Live(directory),
-            None if keyspace >= self.next_keyspace => Visible::Later,
-            None => Visible::Dropped,
+    pub(super) fn tables_for(&self, partition: usize) -> &[TableView] {
+        &self.tables[self.part_ranges[partition].clone()]
+    }
+
+    fn visible(&self, keyspace: u32) -> Visible {
+        match self.live_ids.binary_search(&keyspace) {
+            Ok(_) => Visible::Live,
+            Err(_) if keyspace >= self.next_keyspace => Visible::Later,
+            Err(_) => Visible::Dropped,
         }
     }
 
     /// The value `key` had in live keyspace `keyspace`, or `None` if it was
-    /// absent or deleted, without copying it.
+    /// absent or deleted.
     #[cfg(test)]
     pub(super) fn get<'r>(
         &'r self,
@@ -63,15 +64,15 @@ impl View {
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        let Visible::Live(runs) = self.visible(keyspace) else {
+        let Visible::Live = self.visible(keyspace) else {
             return Ok(None);
         };
         self.get_in_tables(
             &self.tables,
             KeyPrefix::new(keyspace),
-            runs,
             key,
             logical,
+            &mut None,
             None,
         )
     }
@@ -81,59 +82,65 @@ impl View {
         &'r self,
         partition: usize,
         prefix: KeyPrefix,
-        runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        point: &mut Option<Box<catalog::read::Point>>,
         blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         self.get_in_tables(
             self.tables_for(partition),
             prefix,
-            runs,
             key,
             logical,
+            point,
             blocks,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_in_tables<'r>(
         &'r self,
-        tables: &'r [Arc<FrozenMemtable>],
+        tables: &'r [TableView],
         prefix: KeyPrefix,
-        runs: &'r RunDirectory,
         key: &[u8],
         logical: &'r mut LogicalWorkspace,
+        point: &mut Option<Box<catalog::read::Point>>,
         blocks: Option<&BlockCache>,
     ) -> Result<Option<LiveValue<'r>>, ReadError> {
         let stored = prefix.key(key);
-        let in_memory = tables.iter().find_map(|table| table.get_in(stored));
-        resolve(in_memory, runs, key, logical, blocks)
+        let copied = &mut logical.key;
+        let mut copy = |version: Version<'_>| {
+            let Value::Bytes(bytes) = version.value else {
+                return None;
+            };
+            copied.clear();
+            copied.extend_from_slice(bytes);
+            Some(version.seq)
+        };
+        let mut found = tables
+            .iter()
+            .find_map(|table| table.read(stored, &mut copy));
+        if found.is_none()
+            && let Some(picture) = self.picture(prefix)
+        {
+            let point = point.get_or_insert_default();
+            found = Some(point.lookup(picture, key, blocks)?.and_then(copy));
+        }
+        match found {
+            Some(seq) => Ok(seq.map(|seq| LiveValue {
+                seq,
+                value: &logical.key,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// The one keyspace live in the view, for tests of one keyspace, or
     /// `None` if the view was taken before it was created.
     #[cfg(test)]
     pub(super) fn only(&self) -> Option<u32> {
-        assert!(self.directories.len() <= 1, "at most one live keyspace");
-        self.directories.first().map(|(id, _)| *id)
-    }
-}
-
-/// Decides `key` from the newest table update, or else from the runs.
-fn resolve<'r>(
-    in_memory: Option<Version<'r>>,
-    runs: &'r RunDirectory,
-    key: &[u8],
-    logical: &'r mut LogicalWorkspace,
-    blocks: Option<&BlockCache>,
-) -> Result<Option<LiveValue<'r>>, ReadError> {
-    match in_memory {
-        Some(Version {
-            seq,
-            value: Value::Bytes(value),
-        }) => Ok(Some(LiveValue { seq, value })),
-        Some(_) => Ok(None),
-        None => latest_from(runs.lookup(), key, logical, blocks),
+        assert!(self.live_ids.len() <= 1, "at most one live keyspace");
+        self.live_ids.first().copied()
     }
 }
 
@@ -160,7 +167,7 @@ impl Snapshot {
         Self {
             view: Arc::new(view),
             engine: shared.id,
-            pool: Arc::clone(&shared.pool),
+            pool: Arc::clone(&shared.core.reader_pool),
             blocks: shared.core.blocks.clone(),
         }
     }
@@ -182,20 +189,19 @@ impl Snapshot {
     #[cfg(test)]
     pub(crate) fn records(&self, prefix: &[u8]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
         let (mut lower, mut upper) = (Vec::new(), Vec::new());
-        let (mut logical, mut spare) = (LogicalWorkspace::default(), Vec::new());
+        let (mut logical, mut spare) = (LogicalWorkspace::default(), tables::Scratch::default());
         let Some(id) = self.view.only() else {
             return Vec::new();
         };
         let limit = Bounds::Prefix(prefix).copy_into(KeyPrefix::new(id), &mut lower, &mut upper);
-        let Visible::Live(runs) = self.view.visible(id) else {
-            unreachable!("the keyspace is live in the view")
-        };
+        let mut scratch = None;
         let mut scan = Scan::new(
             &self.view.tables,
-            runs,
+            self.view.picture(limit.prefix),
             (limit, None),
             &mut logical,
             &mut spare,
+            &mut scratch,
         );
         let mut out = Vec::new();
         while let Some(record) = scan.next_record().unwrap() {
@@ -230,12 +236,22 @@ impl fmt::Debug for Snapshot {
                 "runs",
                 &self
                     .view
-                    .directories
-                    .iter()
-                    .map(|(_, directory)| directory.len())
+                    .pictures
+                    .values()
+                    .map(|picture| picture.files().count())
                     .sum::<usize>(),
             )
             .finish_non_exhaustive()
+    }
+}
+
+impl ReaderCache {
+    pub(super) fn enter(&self, shared: &handle::Shared) -> Result<MutexGuard<'_, ()>> {
+        let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_closed() {
+            return Err(Error::stopped());
+        }
+        Ok(guard)
     }
 }
 
@@ -243,18 +259,19 @@ impl fmt::Debug for Snapshot {
 #[derive(Default)]
 pub(super) struct Buffers {
     pub(super) logical: LogicalWorkspace,
-    value: Vec<u8>,
+    pub(super) value: Vec<u8>,
+    pub(super) point: Option<Box<catalog::read::Point>>,
     pub(super) multi: multi::Workspace,
     /// Always empty outside a multi-get; keeps only the allocation.
     keys: Vec<&'static [u8]>,
     /// Always empty outside a multi-get; keeps only the allocation.
     results: Vec<Option<&'static [u8]>>,
-    /// Always empty outside a scan; keeps only the allocation.
-    pub(super) scan_tables: Vec<TableCursor<'static>>,
+    pub(super) scan_tables: tables::Scratch,
+    scan_scratch: Option<Box<catalog::read::Scratch>>,
     lower: Vec<u8>,
     upper: Vec<u8>,
     /// Registered directory cache slot, cleared when its runs retire.
-    dir_cache: Option<Arc<ReaderCache>>,
+    pub(super) dir_cache: Option<Arc<ReaderCache>>,
 }
 
 /// Retained capacity above this is released when buffers return to the
@@ -264,13 +281,18 @@ const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 impl Buffers {
     fn retained_bytes(&self) -> usize {
         self.logical.retained_bytes()
+            + self.scan_scratch.as_ref().map_or(0, |s| s.retained_bytes())
+            + self
+                .point
+                .as_ref()
+                .map_or(0, |point| point.retained_bytes())
             + self.multi.retained_bytes()
             + self.value.capacity()
             + self.lower.capacity()
             + self.upper.capacity()
             + self.keys.capacity() * size_of::<&[u8]>()
             + self.results.capacity() * size_of::<Option<&[u8]>>()
-            + self.scan_tables.capacity() * size_of::<TableCursor<'static>>()
+            + self.scan_tables.retained_bytes()
     }
 
     fn trim(&mut self) {
@@ -285,6 +307,17 @@ impl Buffers {
         if self.results.capacity() * size_of::<Option<&'static [u8]>>() > RETAINED_BYTES {
             self.results = Vec::new();
         }
+        if let Some(point) = &mut self.point {
+            point.trim(RETAINED_BYTES);
+        }
+        if self
+            .scan_scratch
+            .as_ref()
+            .is_some_and(|s| s.retained_bytes() > RETAINED_BYTES)
+        {
+            self.scan_scratch = None;
+        }
+        self.scan_tables.trim(RETAINED_BYTES);
         self.logical.trim(RETAINED_BYTES);
         self.multi.trim(RETAINED_BYTES);
     }
@@ -332,16 +365,20 @@ struct IdleBuffers {
 }
 
 impl IdleBuffers {
-    fn resize(&mut self, bytes: usize) {
+    fn reconcile(&mut self) {
+        let bytes = self.buffers.as_ref().map_or(0, Buffers::retained_bytes);
         if self.charge.bytes() != bytes {
             shared_writes::note(Scope::Global, 1);
-            self.charge.resize(bytes);
+            if !self.charge.retain_reader(bytes) {
+                self.buffers = None;
+                self.charge.resize(0);
+            }
         }
     }
 
     fn take(&mut self) -> Option<Buffers> {
         let buffers = self.buffers.take();
-        self.resize(0);
+        self.reconcile();
         buffers
     }
 }
@@ -354,8 +391,7 @@ impl Drop for IdleReturn<'_> {
         if let Some(buffers) = &mut self.0.buffers {
             buffers.trim();
         }
-        self.0
-            .resize(self.0.buffers.as_ref().map_or(0, Buffers::retained_bytes));
+        self.0.reconcile();
     }
 }
 
@@ -448,9 +484,8 @@ impl Pool {
     fn give(&self, mut buffers: Buffers) {
         buffers.trim();
         self.local(|slot| {
-            let bytes = buffers.retained_bytes();
             slot.buffers = Some(buffers);
-            slot.resize(bytes);
+            slot.reconcile();
         });
     }
 
@@ -459,6 +494,25 @@ impl Pool {
     pub(super) fn len(&self) -> usize {
         self.local(|slot| usize::from(slot.buffers.is_some()))
             .unwrap_or(0)
+    }
+
+    /// A writer about to refuse a write can discard idle slots. A
+    /// point lookup borrows its slot in place, so skip locked slots.
+    pub(super) fn reclaim_idle(&self, ceiling: usize) {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            let mut idle = match slot.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if idle.charge.bytes() != 0 {
+                idle.take();
+                if self.ledger.totals().used() < ceiling {
+                    break;
+                }
+            }
+        }
     }
 
     /// Frees every thread's idle buffers. Under [`Pool::with_buffers`] on this
@@ -489,10 +543,12 @@ enum Source<'a> {
 /// snapshot, from [`Snapshot::reader`].
 ///
 /// A reader owns buffers reused from the calling thread and engine. Dropping
-/// it returns one idle set to that thread; engine drop or thread exit frees
-/// idle buffers. Decoding storage, contexts and result vectors are reused
-/// without allocation. Values borrow it until its next call. `Send`, not
-/// `Sync`: use one per thread; a moved reader returns buffers on its new thread.
+/// it returns one idle set to that thread. Memory pressure, engine drop or
+/// thread exit can free idle buffers. The reader reuses decoding storage,
+/// contexts and result vectors without allocation once they have enough
+/// capacity. Values borrow it until its next call. Use one reader per
+/// thread. A moved reader returns buffers on its new thread. A reader
+/// implements `Send` and has no `Sync` implementation.
 /// Point lookups memoize up to two decoded candidate blocks in
 /// their existing buffers, using immutable run identities without owning runs.
 /// Any block up to the retained scratch bound (1 MiB per buffer, at most 2 MiB
@@ -541,8 +597,9 @@ pub struct Reader<'a> {
     source: Source<'a>,
     pool: &'a Pool,
     pub(super) buffers: Buffers,
-    /// The state the current latest-state scan reads.
-    pinned: Option<View>,
+    /// What the current latest-state scan reads instead, if readers take no
+    /// partition lock.
+    pins: Option<pins::Pins>,
     /// The pooled buffers' cumulative counters when this reader took them.
     #[cfg(any(test, feature = "diagnostics"))]
     initial: ReaderCounters,
@@ -551,7 +608,7 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn latest(shared: &'a handle::Shared) -> Self {
-        Self::new(Source::Latest(shared), &shared.pool)
+        Self::new(Source::Latest(shared), &shared.core.reader_pool)
     }
 
     fn new(source: Source<'a>, pool: &'a Pool) -> Self {
@@ -559,7 +616,7 @@ impl<'a> Reader<'a> {
             source,
             pool,
             buffers: pool.take(),
-            pinned: None,
+            pins: None,
             #[cfg(any(test, feature = "diagnostics"))]
             initial: ReaderCounters::default(),
             _not_sync: PhantomData,
@@ -573,9 +630,16 @@ impl<'a> Reader<'a> {
         reader
     }
 
+    fn release_scan(&mut self) {
+        if let Some(pins) = self.pins.take()
+            && let Source::Latest(shared) = self.source
+        {
+            pins.put(&shared.core, self.buffers.dir_cache.as_ref().unwrap());
+        }
+    }
+
     /// The value of `key` in `keyspace`, or `None` if it is absent or
-    /// deleted. It borrows the reader until its next call; a snapshot
-    /// reader returns it in place, a latest-state reader copies it once.
+    /// deleted. The returned slice borrows the reader until its next call.
     ///
     /// # Errors
     /// [`ErrorKind::Corruption`] for damaged data the lookup touches;
@@ -586,13 +650,7 @@ impl<'a> Reader<'a> {
     /// # Panics
     /// A latest-state reader panics if the state lock is poisoned.
     pub fn get(&mut self, keyspace: &Keyspace, key: &[u8]) -> Result<Option<&[u8]>> {
-        self.pinned = None;
-        let Buffers {
-            logical,
-            value,
-            dir_cache,
-            ..
-        } = &mut self.buffers;
+        self.release_scan();
         match self.source {
             Source::Latest(shared) => {
                 // Keep Stopped precedence without a second check on valid reads.
@@ -600,31 +658,23 @@ impl<'a> Reader<'a> {
                     let _open = shared.enter()?;
                     return Err(error);
                 }
-                let (partition, _open) = shared.enter_key(key)?;
+                let partition = shared.core.partition_of(key);
                 shared
                     .core
-                    .get(
-                        partition,
-                        keyspace.id(),
-                        keyspace.live(),
-                        key,
-                        dir_cache,
-                        logical,
-                        value,
-                    )
+                    .get(shared, partition, keyspace, key, &mut self.buffers)
                     .map_err(|error| keyspace.named(error))
             }
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
                 match snapshot.view.visible(keyspace.id()) {
-                    Visible::Live(runs) => Ok(snapshot
+                    Visible::Live => Ok(snapshot
                         .view
                         .get_in(
                             keyspace.partition_of(key),
                             KeyPrefix::new(keyspace.id()),
-                            runs,
                             key,
-                            logical,
+                            &mut self.buffers.logical,
+                            &mut self.buffers.point,
                             snapshot.blocks.as_deref(),
                         )?
                         .map(|found| found.value)),
@@ -652,7 +702,7 @@ impl<'a> Reader<'a> {
         keyspace: &Keyspace,
         keys: &[K],
     ) -> Result<MultiGet<'_>> {
-        self.pinned = None;
+        self.release_scan();
         let Buffers {
             multi,
             keys: spare_keys,
@@ -690,14 +740,13 @@ impl<'a> Reader<'a> {
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
                 match snapshot.view.visible(keyspace.id()) {
-                    Visible::Live(runs) => {
+                    Visible::Live => {
                         let resolved = ResolvedKeys::new(keys, spare_keys);
                         multi.lookup_view(
                             &resolved.keys,
                             &snapshot.view,
                             keyspace.partition_key(),
                             KeyPrefix::new(keyspace.id()),
-                            runs,
                         )?;
                     }
                     Visible::Later => multi.prepare_empty(keys.len()),
@@ -754,13 +803,14 @@ impl<'a> Reader<'a> {
         let Self {
             source,
             buffers,
-            pinned,
+            pins,
             ..
         } = self;
-        *pinned = None;
         let Buffers {
+            dir_cache,
             logical,
             scan_tables,
+            scan_scratch,
             lower,
             upper,
             ..
@@ -772,30 +822,35 @@ impl<'a> Reader<'a> {
         let prefix_probe = shared.and_then(|shared| keyspace.prefix_filter().probe(shared));
         let limit = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
         let view = match *source {
-            Source::Latest(shared) => shared.enter().and_then(|_open| {
-                own(shared.id, keyspace)?;
-                let view = match single_part {
-                    Some(p) => shared.core.snapshot_partition(p),
-                    None => shared.core.snapshot(),
-                };
-                // Pin the view only for a scan that will read it.
-                if !matches!(view.visible(keyspace.id()), Visible::Live(_)) {
-                    return Err(Error::keyspace_dropped(keyspace.name()));
-                }
-                let view = pinned.insert(view);
-                let Visible::Live(runs) = view.visible(keyspace.id()) else {
-                    unreachable!("checked above")
-                };
-                Ok(Some((&view.tables[..], runs)))
-            }),
+            Source::Latest(shared) => {
+                let pool = &shared.core.waves;
+                let core = &shared.core;
+                let cache = core.reader_cache(dir_cache);
+                let previous = pins.take();
+                cache.enter(shared).and_then(|_open| {
+                    own(shared.id, keyspace)?;
+                    let id = keyspace.id();
+                    let slots = single_part.map_or(0..core.partitions.len(), |p| p..p + 1);
+                    let taken = match previous {
+                        Some(pins) => pins.renew(core, pool, id, slots),
+                        None => pins::Pins::take(core, pool, cache, id, slots),
+                    };
+                    if !keyspace.live().load(Ordering::Acquire) {
+                        return Err(Error::keyspace_dropped(keyspace.name()));
+                    }
+                    let pins = pins.insert(taken);
+                    Ok(Some((pins.tables(single_part), pins.picture(id))))
+                })
+            }
+
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
-                    Visible::Live(runs) => {
+                    Visible::Live => {
                         let tables = match single_part {
                             Some(p) => snapshot.view.tables_for(p),
                             None => &snapshot.view.tables[..],
                         };
-                        Ok(Some((tables, runs)))
+                        Ok(Some((tables, snapshot.view.picture(limit.prefix))))
                     }
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
@@ -803,16 +858,18 @@ impl<'a> Reader<'a> {
             }),
         };
         match view {
-            Ok(Some((tables, runs))) => Scan::new(
+            Ok(Some((tables, picture))) => Scan::new(
                 tables,
-                runs,
+                picture,
                 (limit, prefix_probe.as_ref()),
                 logical,
                 scan_tables,
+                scan_scratch,
             ),
-            Ok(None) => Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables),
+            Ok(None) => Scan::new(&[], None, (limit, None), logical, scan_tables, scan_scratch),
             Err(error) => {
-                let mut scan = Scan::new(&[], &EMPTY, (limit, None), logical, scan_tables);
+                let mut scan =
+                    Scan::new(&[], None, (limit, None), logical, scan_tables, scan_scratch);
                 scan.error = Some(error);
                 scan
             }
@@ -825,6 +882,7 @@ impl<'a> Reader<'a> {
         let total = self.cumulative();
         ReaderCounters {
             blocks_loaded: total.blocks_loaded - self.initial.blocks_loaded,
+            values_loaded: total.values_loaded - self.initial.values_loaded,
             decoded_bytes: total.decoded_bytes - self.initial.decoded_bytes,
             filter_probes: total.filter_probes - self.initial.filter_probes,
             filter_false_positives: total.filter_false_positives
@@ -838,8 +896,9 @@ impl<'a> Reader<'a> {
     #[cfg(any(test, feature = "diagnostics"))]
     fn cumulative(&self) -> ReaderCounters {
         let Buffers { logical, multi, .. } = &self.buffers;
-        ReaderCounters {
+        let mut total = ReaderCounters {
             blocks_loaded: logical.blocks_loaded() + multi.blocks_loaded(),
+            values_loaded: logical.values_loaded() + multi.values_loaded(),
             decoded_bytes: logical.decoded_bytes() + multi.decoded_bytes(),
             #[cfg(feature = "diagnostics")]
             filter_probes: logical.filter_probes(),
@@ -855,7 +914,17 @@ impl<'a> Reader<'a> {
             crc_bytes: 0,
             capacity: logical.capacity() + multi.capacity(),
             context_bytes: logical.context_bytes() + multi.context_bytes(),
+        };
+        if let Some(point) = &self.buffers.point {
+            point.count(&mut total);
         }
+        if let Some(scan) = &self.buffers.scan_scratch {
+            scan.count(&mut total);
+        }
+        if let Some(values) = &multi.waiting {
+            total.add_pages(values);
+        }
+        total
     }
 
     /// As [`ReaderDiagnostics::counters`](super::diagnostics::ReaderDiagnostics::counters).
@@ -899,7 +968,7 @@ impl<'a> Reader<'a> {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        self.pinned = None;
+        self.release_scan();
         self.pool.give(std::mem::take(&mut self.buffers));
     }
 }
@@ -924,25 +993,11 @@ pub(super) fn get_latest(
     keyspace: &Keyspace,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let (partition, _open) = shared.enter_key(key)?;
-    shared.pool.with_buffers(|buffers| {
-        let Buffers {
-            logical,
-            value,
-            dir_cache,
-            ..
-        } = buffers;
+    let partition = shared.core.partition_of(key);
+    shared.core.reader_pool.with_buffers(|buffers| {
         shared
             .core
-            .get(
-                partition,
-                keyspace.id(),
-                keyspace.live(),
-                key,
-                dir_cache,
-                logical,
-                value,
-            )
+            .get(shared, partition, keyspace, key, buffers)
             .map(|found| found.map(<[u8]>::to_vec))
             .map_err(|error| keyspace.named(error))
     })
@@ -962,10 +1017,12 @@ fn own(engine: u64, keyspace: &Keyspace) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReaderCounters {
-    /// Run blocks loaded, each a decompression for a compressed run. Memo and
-    /// block-cache hits do not load a block.
+    /// Run blocks and waiting value pages loaded, each a decompression
+    /// when compressed. Memo and block-cache hits do not load a block.
     pub blocks_loaded: u64,
-    /// Raw bytes in the blocks loaded, excluding memo and block-cache hits.
+    /// Blocks loaded or completed with their values, not their keys alone.
+    pub values_loaded: u64,
+    /// Raw bytes decoded by those loads, excluding memo and block-cache hits.
     pub decoded_bytes: u64,
     /// Bloom-filter probes by point reads, including probes that rule a run
     /// out. Scans and multi-gets are excluded.
@@ -981,6 +1038,22 @@ pub struct ReaderCounters {
     pub capacity: usize,
     /// Bytes held by Zstandard decompression contexts, outside the Rust heap.
     pub context_bytes: usize,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl ReaderCounters {
+    pub(super) fn add_pages(&mut self, values: &crate::run::waiting::Values) {
+        let work = values.work();
+        self.blocks_loaded += work.loads;
+        self.values_loaded += work.loads;
+        self.decoded_bytes += work.decoded;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.crc_bytes += work.crc;
+        }
+        self.capacity += values.capacity();
+        self.context_bytes += values.context_bytes();
+    }
 }
 
 /// The values of one [`Reader::multi_get`], one per key in input order.
@@ -1133,6 +1206,7 @@ impl<'a> Bounds<'a> {
     ) -> Limit<'r> {
         lower.clear();
         upper.clear();
+        let shared = self.shared_prefix().map_or(0, <[u8]>::len);
         match *self {
             Bounds::Prefix(prefix) => {
                 lower.extend_from_slice(prefix);
@@ -1140,8 +1214,8 @@ impl<'a> Bounds<'a> {
                     prefix: keyspace,
                     start: lower,
                     after: false,
-                    end: End::Prefix,
-                    upper,
+                    end: End::Prefix(lower),
+                    shared,
                 }
             }
             Bounds::Range(start, end) => {
@@ -1150,26 +1224,26 @@ impl<'a> Bounds<'a> {
                     lower.extend_from_slice(key);
                 }
                 let end = match end {
-                    Bound::Unbounded => End::Unbounded,
+                    Bound::Unbounded => Bound::Unbounded,
                     Bound::Included(key) | Bound::Excluded(key) if key.len() > MAX_KEY_LEN => {
                         upper.extend_from_slice(&key[..MAX_KEY_LEN]);
-                        End::Through
+                        Bound::Included(&upper[..])
                     }
                     Bound::Included(key) => {
                         upper.extend_from_slice(key);
-                        End::Through
+                        Bound::Included(&upper[..])
                     }
                     Bound::Excluded(key) => {
                         upper.extend_from_slice(key);
-                        End::Below
+                        Bound::Excluded(&upper[..])
                     }
                 };
                 Limit {
                     prefix: keyspace,
                     start: lower,
                     after,
-                    end,
-                    upper,
+                    end: End::Range(end),
+                    shared,
                 }
             }
         }
@@ -1178,51 +1252,33 @@ impl<'a> Bounds<'a> {
 
 /// Where a scan ends, beside its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
-    /// Keys starting with the start key.
-    Prefix,
-    Unbounded,
-    /// Keys below the upper key.
-    Below,
-    /// Keys up to and including the upper key.
-    Through,
+pub(super) enum End<'a> {
+    Prefix(&'a [u8]),
+    Range(Bound<&'a [u8]>),
 }
 
-/// A scan's bounds, borrowed from the reader's buffers.
-#[derive(Clone, Copy)]
-struct Limit<'r> {
-    /// The keyspace's prefix of the memtables' keys.
-    prefix: KeyPrefix,
-    /// The first key, or the prefix.
-    start: &'r [u8],
-    /// Whether `start` itself is excluded.
-    after: bool,
-    end: End,
-    upper: &'r [u8],
-}
-
-impl Limit<'_> {
-    fn admits(&self, key: &[u8]) -> bool {
-        match self.end {
-            End::Prefix => key.starts_with(self.start),
-            End::Unbounded => true,
-            End::Below => key < self.upper,
-            End::Through => key <= self.upper,
+impl End<'_> {
+    pub(super) fn admits(self, key: &[u8]) -> bool {
+        match self {
+            Self::Prefix(prefix) => key.starts_with(prefix),
+            Self::Range(Bound::Unbounded) => true,
+            Self::Range(Bound::Excluded(end)) => key < end,
+            Self::Range(Bound::Included(end)) => key <= end,
         }
     }
 }
 
-/// A directory with no runs, for scans that read nothing.
-static EMPTY: LazyLock<RunDirectory> = LazyLock::new(RunDirectory::empty);
-
-/// The next memtable record in `limit`, with the keyspace prefix removed.
-fn next_within<'a>(records: &mut Records<'a>, limit: &Limit<'_>) -> Option<Record<'a>> {
-    let record = records.next()?;
-    let key = record.key.strip_prefix(limit.prefix.as_bytes())?;
-    limit.admits(key).then_some(Record { key, ..record })
+/// A scan's bounds, borrowed from the reader's buffers.
+#[derive(Clone, Copy)]
+pub(super) struct Limit<'r> {
+    pub(super) prefix: KeyPrefix,
+    pub(super) start: &'r [u8],
+    /// Whether `start` itself is left out.
+    pub(super) after: bool,
+    pub(super) end: End<'r>,
+    /// How many bytes every key within the bounds starts with.
+    pub(super) shared: usize,
 }
-
-type TableCursor<'a> = (Records<'a>, Record<'a>);
 
 /// A lending scan of live keys in ascending order, each once with its
 /// latest value, from [`Reader::prefix`] or [`Reader::range`]. Each record
@@ -1242,59 +1298,95 @@ type TableCursor<'a> = (Records<'a>, Record<'a>);
 /// tables and the runs, so a deletion there hides the key, and no value is
 /// copied.
 pub struct Scan<'r> {
-    /// Each table's records and the next of them, newest table first.
-    pub(super) tables: Vec<TableCursor<'r>>,
-    spare_tables: &'r mut Vec<TableCursor<'static>>,
-    runs: LogicalCursor<'r>,
+    pub(super) tables: tables::Tables<'r>,
+    /// Whether the record the tables stand on has been used.
+    tables_stale: bool,
+    runs: Lower<'r>,
     /// Whether the record the runs stand on has been used.
     runs_stale: bool,
-    limit: Limit<'r>,
     /// An excluded start the runs have not passed yet.
     skip: Option<&'r [u8]>,
     /// A failure found before the first step, returned by every step.
     error: Option<Error>,
 }
 
+enum Lower<'a> {
+    Picture(catalog::read::Scan<'a>),
+    Empty,
+}
+
+impl Lower<'_> {
+    fn advance(&mut self) -> Result<(), ReadError> {
+        match self {
+            Self::Picture(scan) => {
+                while scan.advance()? && scan.head().is_some_and(|(_, _, delete)| delete) {}
+                Ok(())
+            }
+            Self::Empty => Ok(()),
+        }
+    }
+    fn live_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Picture(scan) => scan.head().map(|h| h.0),
+            Self::Empty => None,
+        }
+    }
+    fn live(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        match self {
+            Self::Picture(scan) => {
+                let Record {
+                    key,
+                    seq,
+                    value: Value::Bytes(value),
+                } = scan.record()?
+                else {
+                    unreachable!("deletions skipped")
+                };
+                Ok(Some(LiveRecord { key, seq, value }))
+            }
+            Self::Empty => Ok(None),
+        }
+    }
+}
+
 impl<'r> Scan<'r> {
     /// Starts a scan of `tables`, newest first, and `runs` within `limit`,
     /// where every key matches `prefix_probe`, if known.
     fn new(
-        tables: &'r [Arc<FrozenMemtable>],
-        runs: &'r RunDirectory,
+        tables: &'r [TableView],
+        picture: Option<&'r catalog::Picture>,
         (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
         logical: &'r mut LogicalWorkspace,
-        spare_tables: &'r mut Vec<TableCursor<'static>>,
+        table_scratch: &'r mut tables::Scratch,
+        scratch: &'r mut Option<Box<catalog::read::Scratch>>,
     ) -> Self {
-        let mut cursor = LogicalCursor::grouped(runs, runs.groups(), logical);
-        // A failed seek is repeated by the first read of the cursor.
-        let _ = match limit.end {
-            End::Prefix => cursor.seek_prefix(limit.start, prefix_probe),
-            End::Unbounded => cursor.seek_range(limit.start, Bound::Unbounded, prefix_probe),
-            End::Below => {
-                cursor.seek_range(limit.start, Bound::Excluded(limit.upper), prefix_probe)
+        let mut error = None;
+        let cursor = if let Some(pic) = picture {
+            match catalog::read::Scan::new(
+                pic,
+                limit.start,
+                limit.end,
+                prefix_probe,
+                &mut logical.merge,
+                scratch.get_or_insert_default(),
+            ) {
+                Ok(scan) => Lower::Picture(scan),
+                Err(e) => {
+                    error = Some(ReadError::from(e).into());
+                    Lower::Empty
+                }
             }
-            End::Through => {
-                cursor.seek_range(limit.start, Bound::Included(limit.upper), prefix_probe)
-            }
+        } else {
+            Lower::Empty
         };
         let skip = limit.after.then_some(limit.start);
-        let mut cursors: Vec<TableCursor<'r>> = std::mem::take(spare_tables);
-        cursors.extend(tables.iter().filter_map(|table| {
-            let mut records = table.iter_from_in(limit.prefix.key(limit.start));
-            let mut head = next_within(&mut records, &limit);
-            if head.is_some_and(|record| Some(record.key) == skip) {
-                head = next_within(&mut records, &limit);
-            }
-            head.map(|record| (records, record))
-        }));
         Self {
-            tables: cursors,
-            spare_tables,
+            tables: tables::Tables::new(tables, limit, table_scratch),
+            tables_stale: false,
             runs: cursor,
             runs_stale: true,
-            limit,
             skip,
-            error: None,
+            error,
         }
     }
 
@@ -1318,66 +1410,42 @@ impl<'r> Scan<'r> {
     pub(super) fn next_record(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
         loop {
             if self.runs_stale {
-                self.runs.next_record()?;
+                self.runs.advance()?;
                 if let Some(skip) = self.skip.take()
-                    && self.runs.live().is_some_and(|record| record.key == skip)
+                    && self.runs.live_key() == Some(skip)
                 {
-                    self.runs.next_record()?;
+                    self.runs.advance()?;
                 }
                 self.runs_stale = false;
             }
-            let run_key = self.runs.live().map(|record| record.key);
-            let smallest = self
-                .tables
-                .iter()
-                .map(|(_, head)| head.key)
-                .chain(run_key)
-                .min();
-            let Some(key) = smallest else {
-                return Ok(None);
+            if self.tables_stale {
+                self.tables.pass();
+                self.tables_stale = false;
+            }
+            let order = match (self.tables.key(), self.runs.live_key()) {
+                (Some(table), Some(run)) => table.cmp(run),
+                (Some(_), None) => cmp::Ordering::Less,
+                (None, Some(_)) => cmp::Ordering::Greater,
+                (None, None) => return Ok(None),
             };
-
-            self.runs_stale = run_key == Some(key);
-            // The newest table holding the key decides it; every table
-            // holding it moves past it, and exhausted tables drop out.
-            let mut decided = None;
-            self.tables.retain_mut(|(records, head)| {
-                if head.key == key {
-                    decided.get_or_insert(*head);
-                    match next_within(records, &self.limit) {
-                        Some(next) => {
-                            *head = next;
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    true
-                }
-            });
-
-            match decided {
-                Some(Record {
-                    key,
-                    seq,
-                    value: Value::Bytes(value),
-                }) => return Ok(Some(LiveRecord { key, seq, value })),
-                Some(_) => {}
-                None => return Ok(self.runs.live()),
+            // A table's record hides the same key in the runs.
+            self.tables_stale = order.is_le();
+            self.runs_stale = order.is_ge();
+            if order.is_gt() {
+                return self.runs.live();
+            }
+            if matches!(self.tables.record(), Some(record) if record.value != Value::Tombstone) {
+                break;
             }
         }
-    }
-}
-
-impl Drop for Scan<'_> {
-    fn drop(&mut self) {
-        self.tables.clear();
-        // All borrowed cursors are gone. Vec's in-place collection reuses the
-        // empty allocation while changing its element lifetime, in safe code.
-        *self.spare_tables = std::mem::take(&mut self.tables)
-            .into_iter()
-            .map(|_| unreachable!("scan cursors were cleared"))
-            .collect();
+        Ok(self.tables.record().map(|record| LiveRecord {
+            key: record.key,
+            seq: record.seq,
+            value: match record.value {
+                Value::Bytes(value) => value,
+                Value::Tombstone => unreachable!("deletions are passed over"),
+            },
+        }))
     }
 }
 

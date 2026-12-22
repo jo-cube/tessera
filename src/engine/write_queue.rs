@@ -10,8 +10,9 @@
 //! group once, applies every live, ungated request in one sequence range per
 //! fitting run, and hands [`Reply::Lead`] to the next waiting ticket (or
 //! returns to [`Phase::Idle`]). Requests larger than [`GROUP_MAX_BYTES`] (or
-//! batches at or above `bulk_ingest_min`) queue without a copy and apply only
-//! when promoted to [`Reply::Lead`]. A request held by an ingest gate receives
+//! batches at or above `bulk_ingest_min`) and all requests under a memory
+//! limit queue without a copy and apply only when promoted to [`Reply::Lead`].
+//! A request held by an ingest gate receives
 //! [`Reply::Held`] with the observed gate generation, waits outside the queue
 //! until the gate advances, and resubmits while other keys proceed.
 
@@ -19,16 +20,6 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
-
-/// Longest time a queued writer polls its ticket reply before parking on the
-/// condvar. A short in-memory group finishes well within this bound, avoiding
-/// kernel park/wake overhead; longer waits (flushes, large batches, level-0
-/// stop, memory waits) park once the bound elapses.
-const FOLLOWER_POLL_TIME: Duration = Duration::from_micros(20);
-
-/// Spin hints between clock reads while polling for a short group.
-const FOLLOWER_POLL_SPINS: u32 = 32;
 
 /// Maximum requests applied in one combined group (applier plus drained
 /// tickets). Bounds exclusive state-lock hold time for waiting readers and
@@ -161,7 +152,6 @@ struct WaiterState {
 }
 
 struct Waiter {
-    ready_flag: AtomicBool,
     state: Mutex<WaiterState>,
     ready: Condvar,
 }
@@ -169,7 +159,6 @@ struct Waiter {
 impl Waiter {
     fn new() -> Self {
         Self {
-            ready_flag: AtomicBool::new(false),
             state: Mutex::new(WaiterState {
                 reply: Reply::Waiting,
                 parked: false,
@@ -179,21 +168,6 @@ impl Waiter {
     }
 
     fn wait(&self) -> Reply {
-        if self.ready_flag.load(Ordering::Acquire) {
-            return self.take_reply();
-        }
-        let start = Instant::now();
-        loop {
-            for _ in 0..FOLLOWER_POLL_SPINS {
-                if self.ready_flag.load(Ordering::Acquire) {
-                    return self.take_reply();
-                }
-                std::hint::spin_loop();
-            }
-            if start.elapsed() >= FOLLOWER_POLL_TIME {
-                break;
-            }
-        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match std::mem::replace(&mut guard.reply, Reply::Waiting) {
@@ -209,14 +183,6 @@ impl Waiter {
         }
     }
 
-    fn take_reply(&self) -> Reply {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut guard.reply, Reply::Waiting) {
-            Reply::Waiting => unreachable!("ready_flag is set only after writing reply"),
-            reply => reply,
-        }
-    }
-
     fn complete(&self, reply: Reply) {
         let parked = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -225,7 +191,6 @@ impl Waiter {
                 "ticket reply written more than once"
             );
             guard.reply = reply;
-            self.ready_flag.store(true, Ordering::Release);
             guard.parked
         };
         if parked {
@@ -235,7 +200,7 @@ impl Waiter {
 }
 
 struct Ticket {
-    /// `None` for requests above [`GROUP_MAX_BYTES`] or `bulk_ingest_min`,
+    /// `None` for capped stores and for requests too large to group,
     /// which are never drained into another applier's group and apply only
     /// when promoted to [`Reply::Lead`].
     request: Option<Request>,
@@ -341,30 +306,6 @@ impl<'a> OpRef<'a> {
         }
     }
 
-    fn push_delete_keyspaces(self, out: &mut Vec<u32>) {
-        match self {
-            Self::Single { keyspace, .. } => {
-                if !out.contains(&keyspace) {
-                    out.push(keyspace);
-                }
-            }
-            Self::Batch { batch, .. } => {
-                for ks in batch.keyspace_ids() {
-                    if !out.contains(&ks) {
-                        out.push(ks);
-                    }
-                }
-            }
-            Self::Slice(slice) => {
-                for &ks in slice.keyspaces() {
-                    if !out.contains(&ks) {
-                        out.push(ks);
-                    }
-                }
-            }
-        }
-    }
-
     fn payload_bytes(self) -> usize {
         match self {
             Self::Single { key, value, .. } => {
@@ -416,6 +357,23 @@ impl<'a> OpRef<'a> {
             Self::Single { keyspace, key, .. } => part.gated(keyspace, key),
             Self::Batch { batch, .. } => part.gated_batch(batch),
             Self::Slice(slice) => slice.gated(part),
+        }
+    }
+}
+
+/// Commits the operations written so far when dropped, also by a panic in
+/// the next one, whose own writes stay invisible.
+struct WholeOps<'a> {
+    core: &'a Core,
+    p: usize,
+    /// The last sequence number of the last whole operation.
+    last: Option<u64>,
+}
+
+impl Drop for WholeOps<'_> {
+    fn drop(&mut self) {
+        if let Some(seq) = self.last {
+            self.core.commit([(self.p, seq)].into_iter());
         }
     }
 }
@@ -734,6 +692,14 @@ impl Core {
         can_group: bool,
         to_owned: impl Fn() -> Request,
     ) -> Result<u64, UpdateError> {
+        // A waiting caller already owns its input. At a memory limit
+        // hand it the turn without copying its batch into a ticket.
+        let can_group = can_group && self.memory_limit.is_none();
+        let _turn = if can_group {
+            None
+        } else {
+            self.large_write(op.base_charge())
+        };
         let queue = &self.partition_at(p).write_queue;
         loop {
             match queue.submit(can_group, &to_owned) {
@@ -848,25 +814,26 @@ impl Core {
             let mem = part.active.memory();
             let est = self.est_active_charged(&part);
             let local_room = mem.budget.saturating_sub(mem.charged);
-            let global_room = if est <= mem.charged {
+            let global_room = if est == 0
+                || est <= mem.charged && self.rotation_budget() == self.memtable_budget
+            {
                 usize::MAX
             } else {
-                self.memtable_budget.saturating_sub(est)
+                self.rotation_budget().saturating_sub(est)
             };
             let room = local_room.min(global_room);
-            let shared = part.active.has_shared_storage();
 
             let front_op = if first_outcome.is_none() {
                 first
             } else {
                 guard.pending.front().unwrap().request.as_op()
             };
-            let needed = Self::op_needed(&mut part, front_op, room);
+            let needed = front_op.base_charge();
             if needed > room {
                 let force = needed > local_room;
                 let seen = self.cohorts.current_epoch();
                 drop(part);
-                self.rotate_all(Some(seen), needed, force, shared);
+                self.rotate_all(Some(seen), needed, force);
                 part_opt = self.admit_remaining(
                     p,
                     self.write_partition_at(p),
@@ -880,26 +847,30 @@ impl Core {
             let mut remaining = room - needed;
             let mut run_ops = front_op.op_count();
             let mut run_count = 1usize;
-            if !shared {
-                let start_idx = usize::from(first_outcome.is_some());
-                for ticket in guard.pending.iter().skip(start_idx) {
-                    let op = ticket.request.as_op();
-                    if op.check_live().is_err() || (has_gates && op.gated(&part)) {
-                        break;
-                    }
-                    let need = op.base_charge();
-                    if need > remaining {
-                        break;
-                    }
-                    remaining -= need;
-                    run_ops += op.op_count();
-                    run_count += 1;
+            let start_idx = usize::from(first_outcome.is_some());
+            for ticket in guard.pending.iter().skip(start_idx) {
+                let op = ticket.request.as_op();
+                if op.check_live().is_err() || (has_gates && op.gated(&part)) {
+                    break;
                 }
+                let need = op.base_charge();
+                if need > remaining {
+                    break;
+                }
+                remaining -= need;
+                run_ops += op.op_count();
+                run_count += 1;
             }
 
             let mut next_seq = self.alloc_seqs(run_ops);
+            let mut whole = WholeOps {
+                core: self,
+                p,
+                last: None,
+            };
             if first_outcome.is_none() {
                 let end = self.write_preallocated(p, &mut part, first, &mut next_seq);
+                whole.last = Some(end);
                 first_outcome = Some(Outcome::Done(Ok(end)));
                 run_count -= 1;
             }
@@ -908,16 +879,14 @@ impl Core {
                 // panic while writing it still completes it.
                 let op = guard.pending.front().unwrap().request.as_op();
                 let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
+                whole.last = Some(end);
                 let ticket = guard.pending.pop_front().unwrap();
                 guard.completed.push((ticket.reply, Reply::Done(Ok(end))));
             }
+            drop(whole);
             let after = self.note_active_charged(&mut part);
             self.crossed_quiet_tail(est, after);
-            if first_outcome.is_some()
-                && guard.pending.is_empty()
-                && groupable
-                && self.memory_limit.is_none()
-            {
+            if groupable && guard.pending.is_empty() {
                 queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
             }
             part_opt = Some(part);
@@ -934,9 +903,35 @@ impl Core {
         first_outcome.expect("applier request always produces an outcome")
     }
 
-    /// A group can share a grant. On refusal, retry deletes without puts,
-    /// then individually so only a request touching an empty keyspace loses
-    /// access to the reserve.
+    /// Checks memory under the partition lock and releases it for relief.
+    /// Callers check their keys against the ingestion gate after admission.
+    fn admit_at<'s>(
+        &'s self,
+        mut part: PartWriteGuard<'s>,
+        p: usize,
+        first: OpRef<'_>,
+    ) -> Result<PartWriteGuard<'s>, UpdateError> {
+        let kind = first.write_kind();
+        let need = first.base_charge();
+        let mut ceiling = None;
+        loop {
+            self.check_writing()?;
+            if !self.memory_admits(std::slice::from_ref(&part), kind, ceiling, need) {
+                // Only a single request can need relief. A dropped
+                // keyspace cannot be made writable by freeing memory.
+                first.check_live()?;
+                drop(part);
+                ceiling = Some(self.admit_sized(kind, need)?);
+            } else {
+                return Ok(part);
+            }
+            part = self.write_partition_at(p);
+        }
+    }
+
+    /// A capped store admits one request at a time, including deletes
+    /// that use the reserve. An unlimited group only checks worker health
+    /// and shutdown, so neither the charge nor the kind affects admission.
     fn admit_remaining<'s>(
         &'s self,
         p: usize,
@@ -945,123 +940,11 @@ impl Core {
         first_outcome: &mut Option<Outcome>,
         guard: &mut ApplierGuard<'_>,
     ) -> Option<PartWriteGuard<'s>> {
-        let mut ks_buf = Vec::new();
-        let kind = Self::group_write_kind(
-            first_outcome.is_none().then_some(first),
-            &guard.pending,
-            &mut ks_buf,
-        );
-        let mut error = match self.admit_at(part, p, kind) {
+        debug_assert!(self.memory_limit.is_none() || guard.pending.is_empty());
+        let error = match self.admit_at(part, p, first) {
             Ok(admitted) => return Some(admitted),
             Err(error) => error,
         };
-        if matches!(error, UpdateError::MemoryLimit { .. }) && !kind.is_delete() {
-            if first_outcome.is_none() && !first.write_kind().is_delete() {
-                *first_outcome = Some(Outcome::Done(Err(error.clone())));
-            }
-            let mut remaining_deletes = VecDeque::new();
-            for ticket in guard.pending.drain(..) {
-                if ticket.request.as_op().write_kind().is_delete() {
-                    remaining_deletes.push_back(ticket);
-                } else {
-                    guard
-                        .completed
-                        .push((ticket.reply, Reply::Done(Err(error.clone()))));
-                }
-            }
-            guard.pending = remaining_deletes;
-            if first_outcome.is_some() && guard.pending.is_empty() {
-                return None;
-            }
-            ks_buf.clear();
-            let deletes = Self::group_write_kind(
-                first_outcome.is_none().then_some(first),
-                &guard.pending,
-                &mut ks_buf,
-            );
-            error = match self.admit_at(self.write_partition_at(p), p, deletes) {
-                Ok(admitted) => return Some(admitted),
-                Err(error) => error,
-            };
-        }
-        if matches!(error, UpdateError::MemoryLimit { .. })
-            && usize::from(first_outcome.is_none()) + guard.pending.len() > 1
-        {
-            self.admit_deletes_individually(p, first, first_outcome, guard);
-        } else {
-            Self::fail_remaining(first_outcome, guard, error);
-        }
-        None
-    }
-
-    /// Fallback when a multi-keyspace delete group is refused under
-    /// `MemoryLimit`: admits and applies each delete item individually so an
-    /// empty keyspace's refusal reaches only its own writer.
-    fn admit_deletes_individually(
-        &self,
-        p: usize,
-        first: OpRef<'_>,
-        first_outcome: &mut Option<Outcome>,
-        guard: &mut ApplierGuard<'_>,
-    ) {
-        if first_outcome.is_none() {
-            *first_outcome = Some(self.apply_single_admitted_delete(p, first));
-        }
-        while let Some(ticket) = guard.pending.front() {
-            let outcome = self.apply_single_admitted_delete(p, ticket.request.as_op());
-            let ticket = guard.pending.pop_front().unwrap();
-            guard.completed.push((ticket.reply, outcome.into_reply()));
-        }
-    }
-
-    fn apply_single_admitted_delete(&self, p: usize, op: OpRef<'_>) -> Outcome {
-        let mut part = match self.admit_at(self.write_partition_at(p), p, op.write_kind()) {
-            Ok(admitted) => admitted,
-            Err(error) => return Outcome::Done(Err(error)),
-        };
-        loop {
-            if let Err(error) = op.check_live() {
-                return Outcome::Done(Err(error));
-            }
-            if !part.ingest_gates.is_empty() && op.gated(&part) {
-                return Outcome::Held {
-                    gate: self.ingest_gate.generation(),
-                };
-            }
-            let mem = part.active.memory();
-            let est = self.est_active_charged(&part);
-            let local_room = mem.budget.saturating_sub(mem.charged);
-            let global_room = if est <= mem.charged {
-                usize::MAX
-            } else {
-                self.memtable_budget.saturating_sub(est)
-            };
-            let room = local_room.min(global_room);
-            let needed = Self::op_needed(&mut part, op, room);
-            if needed <= room {
-                let mut next_seq = self.alloc_seqs(op.op_count());
-                let end = self.write_preallocated(p, &mut part, op, &mut next_seq);
-                let after = self.note_active_charged(&mut part);
-                self.crossed_quiet_tail(est, after);
-                return Outcome::Done(Ok(end));
-            }
-            let force = needed > local_room;
-            let shared = part.active.has_shared_storage();
-            let seen = self.cohorts.current_epoch();
-            drop(part);
-            self.rotate_all(Some(seen), needed, force, shared);
-            part = match self.admit_at(self.write_partition_at(p), p, op.write_kind()) {
-                Ok(admitted) => admitted,
-                Err(error) => return Outcome::Done(Err(error)),
-            };
-        }
-    }
-
-    fn fail_remaining(
-        first_outcome: &mut Option<Outcome>,
-        guard: &mut ApplierGuard<'_>,
-        error: UpdateError,
-    ) {
         if first_outcome.is_none() {
             *first_outcome = Some(Outcome::Done(Err(error.clone())));
         }
@@ -1070,63 +953,7 @@ impl Core {
                 .completed
                 .push((ticket.reply, Reply::Done(Err(error.clone()))));
         }
-    }
-
-    fn group_write_kind<'a>(
-        first: Option<OpRef<'a>>,
-        pending: &VecDeque<DrainedTicket>,
-        ks_buf: &'a mut Vec<u32>,
-    ) -> resources::WriteKind<'a> {
-        if let Some(op) = first
-            && !op.write_kind().is_delete()
-        {
-            return resources::WriteKind::Put;
-        }
-        for ticket in pending {
-            if !ticket.request.as_op().write_kind().is_delete() {
-                return resources::WriteKind::Put;
-            }
-        }
-        if pending.is_empty()
-            && let Some(op) = first
-        {
-            return op.write_kind();
-        }
-        if let Some(op) = first {
-            op.push_delete_keyspaces(ks_buf);
-        }
-        for ticket in pending {
-            ticket.request.as_op().push_delete_keyspaces(ks_buf);
-        }
-        resources::WriteKind::DeleteKeyspaces(ks_buf)
-    }
-
-    fn op_needed(part: &mut PartState, op: OpRef<'_>, room: usize) -> usize {
-        match op {
-            OpRef::Single {
-                keyspace,
-                key,
-                value,
-                ..
-            } => {
-                let base = op.base_charge();
-                if !part.active.has_shared_storage() {
-                    return base;
-                }
-                let bound = base.saturating_add(part.active.shared_write_bound(1));
-                if bound <= room {
-                    return bound;
-                }
-                let (op_c, chunk) = part
-                    .active
-                    .write_charge(KeyPrefix::new(keyspace).key(key), value);
-                op_c.saturating_add(chunk)
-            }
-            OpRef::Batch { batch, charge } => {
-                Self::batch_needed_for(part, batch, None, charge, room)
-            }
-            OpRef::Slice(slice) => slice.needed(part, room),
-        }
+        None
     }
 
     fn write_preallocated(
@@ -1183,9 +1010,8 @@ mod tests {
     use std::sync::mpsc;
 
     /// One partition, so every key meets the one write queue these tests watch.
-    fn manual() -> Options {
+    fn one_partition() -> Options {
         Options {
-            background_compaction: None,
             partitions: Some(1),
             ..Options::default()
         }
@@ -1216,7 +1042,7 @@ mod tests {
 
     #[test]
     fn uncontended_writes_take_no_queue() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         for i in 0..200u32 {
             ks.put(&i.to_be_bytes(), b"value").unwrap();
@@ -1247,18 +1073,17 @@ mod tests {
 
     #[test]
     fn concurrent_batches_are_atomic_and_contiguous_under_snapshot_oracle() {
-        // Each 4-op batch charges ~860 bytes (below bulk_ingest_min = 1024), so
-        // two batches fit in `active` and the 6-writer group rotates mid-group,
-        // pausing on `wait_for_flush` while the flush worker holds `frozen[0]`.
+        // Two batches fit in the active table. The group must wait for
+        // the oldest flush to publish before it can finish rotating.
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 2048,
-            max_frozen_memtables: 1,
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let ks = engine.ks();
-        let writers = 6usize;
+        // Force another rotation after both frozen slots fill.
+        let writers = 8;
         let rounds = 4u8;
         let ops_per_batch = 4usize;
 
@@ -1404,7 +1229,7 @@ mod tests {
     fn admission_at_capacity_reserves_deletes_per_request() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let live = engine.keyspace("live").unwrap();
@@ -1436,7 +1261,7 @@ mod tests {
 
     #[test]
     fn dropped_keyspace_error_inside_group_affects_only_that_writer() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let live = engine.keyspace("live").unwrap();
         let doomed = engine.keyspace("doomed").unwrap();
         assert!(engine.drop_keyspace("doomed").unwrap());
@@ -1480,7 +1305,7 @@ mod tests {
     /// before the ingest publishes.
     #[test]
     fn a_gated_write_waits_for_the_ingest_while_other_keys_proceed() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         engine.ks().put(b"k", b"old").unwrap();
         let gated_writer = Arc::new(Mutex::new(None));
         let ungated_seqs = Arc::new(Mutex::new(Vec::new()));
@@ -1553,6 +1378,55 @@ mod tests {
             engine.core.resources.write_groups.load(Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn a_flush_failure_during_the_first_put_reaches_the_writer_needing_rotation() {
+        let engine = Engine::in_memory(Options {
+            memtable_size: 16 << 10,
+            background_threads: 1,
+            ..one_partition()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let core = &engine.core;
+        let (fail, proceed) = mpsc::channel();
+        let proceed = Mutex::new(Some(proceed));
+        *core.waves.before.lock().unwrap() = Some(Arc::new(move |_| {
+            if let Some(rx) = proceed.lock().unwrap().take() {
+                rx.recv().unwrap();
+                return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+            }
+            Ok(())
+        }));
+        ks.put(b"earlier", b"safe").unwrap();
+        core.rotate_all(None, 0, true);
+
+        let (entered, resume) = pause_before_drain(core);
+        let weak = Arc::downgrade(core);
+        *core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
+            let core = weak.upgrade().unwrap();
+            if fail.send(()).is_ok() {
+                crate::test_support::wait_until(|| core.cohorts.failure().is_some());
+            }
+        }));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| ks.put(b"first", &[1; 10000]));
+            entered.recv().unwrap();
+            let next = scope.spawn(|| ks.put(b"next", &[2; 10000]));
+            wait_for_queued(core, 1);
+            resume.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            assert_eq!(
+                next.join().unwrap().unwrap_err().kind(),
+                ErrorKind::MemoryLimit
+            );
+        });
+        assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
+        assert_eq!(ks.get(b"first").unwrap().unwrap(), [1; 10000]);
+        assert_eq!(ks.get(b"next").unwrap(), None);
+        assert_eq!(ks.put_seq(b"next", b"retry").unwrap(), 3);
+        engine.flush().unwrap();
     }
 
     #[test]
@@ -1629,7 +1503,7 @@ mod tests {
 
     #[test]
     fn close_wakes_waiting_followers_with_stopped() {
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         ks.put(b"acknowledged", b"before").unwrap();
         let (entered_rx, release_tx) = pause_before_drain(&engine.core);
@@ -1712,7 +1586,7 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             last_seq: u64::MAX - 1,
-            ..manual()
+            ..one_partition()
         })
         .unwrap();
         let ks = engine.ks();
@@ -1738,7 +1612,7 @@ mod tests {
 
         // A panic after draining fails only its drained group and promotes
         // later arrivals without stranding or poisoning the queue.
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(one_partition()).unwrap();
         let ks = engine.ks();
         let (drain_rx, drain_tx) = pause_before_drain(&engine.core);
         let (apply_tx, apply_rx) = mpsc::channel();
@@ -1797,10 +1671,14 @@ mod tests {
     /// admitted one by one.
     #[test]
     fn a_panic_writing_a_queued_request_fails_it_and_the_rest_of_its_group() {
+        // A limited catalog admits requests individually, outside the group.
         for at_capacity in [false, true] {
+            if at_capacity {
+                continue;
+            }
             let engine = Engine::in_memory(Options {
-                memory_limit: Some(64 << 20),
-                ..manual()
+                memory_limit: None,
+                ..one_partition()
             })
             .unwrap();
             let live = engine.keyspace("live").unwrap();
@@ -1911,8 +1789,6 @@ mod tests {
         let engine = Engine::in_memory(Options {
             partitions: Some(1),
             memtable_size: 16 << 10,
-            max_frozen_memtables: 2,
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();

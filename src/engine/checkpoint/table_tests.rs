@@ -1,6 +1,6 @@
 //! Checkpoints of unflushed memtables through table files.
 
-use super::tests::{every_keyspace, manifest, manual, scratch, state};
+use super::tests::{every_keyspace, manifest, scratch, state};
 use super::*;
 use crate::engine::Engine;
 
@@ -11,8 +11,18 @@ fn live_shape(engine: &Engine) -> (Vec<(u32, Vec<u128>)>, usize, usize) {
         .core
         .read_shared()
         .keyspaces
-        .iter()
-        .map(|(&id, space)| (id, space.runs.iter().map(|run| run.id).collect()))
+        .keys()
+        .map(|&id| {
+            let ids = {
+                let pool = &engine.core.waves;
+                pool.picture(id)
+                    .into_iter()
+                    .flat_map(|p| p.packed_runs())
+                    .map(|r| r.checkpoint(new_run_id).0)
+                    .collect()
+            };
+            (id, ids)
+        })
         .collect();
     let stats = engine.engine_stats();
     (runs, stats.frozen_tables, stats.memtable_bytes)
@@ -30,8 +40,7 @@ fn table_files(dir: &Path) -> Vec<String> {
 fn partitions(count: usize) -> Options {
     Options {
         partitions: Some(count),
-        max_frozen_memtables: 2,
-        ..manual()
+        ..Options::default()
     }
 }
 
@@ -57,7 +66,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     a.delete(&2u32.to_be_bytes()).unwrap();
     b.put(b"x", b"frozen").unwrap();
     doomed.put(b"d", b"frozen").unwrap();
-    drop(engine.core.begin_flush().unwrap());
+    engine.core.rotate_all(None, 0, true);
     a.put(&3u32.to_be_bytes(), b"active").unwrap();
     a.delete(&1u32.to_be_bytes()).unwrap();
     b.delete(b"x").unwrap();
@@ -97,7 +106,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     recovered.checkpoint_to(&dir).unwrap();
     assert!(manifest(&dir).tables.is_empty());
     recovered.close().unwrap();
-    let reopened = Engine::open(&dir, manual()).unwrap();
+    let reopened = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(every_keyspace(&reopened), expected);
     reopened.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -108,7 +117,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
 #[test]
 fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     let dir = scratch("tables-incremental");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..200u32 {
         engine.ks().put(&i.to_be_bytes(), &[7; 100]).unwrap();
     }
@@ -136,10 +145,37 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     assert_eq!(table_files(&dir).len(), 2);
 
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn table_headers_preserve_the_full_sequence_and_length_ranges() {
+    let key = vec![7; 1 << 16];
+    let value = vec![9; 1 << 14];
+    let distance = u64::from(u32::MAX);
+    for (k, v, back, header) in [
+        (key.len() - 1, value.len() - 1, distance, 8),
+        (key.len(), 1, 0, 16),
+        (1, value.len(), 0, 16),
+        (1, 1, distance + 1, 16),
+    ] {
+        let mut bytes = vec![];
+        let record = crate::block::Record {
+            key: &key[..k],
+            seq: u64::MAX - back,
+            value: crate::block::Value::Bytes(&value[..v]),
+        };
+        let entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| write(record)).unwrap();
+        assert_eq!(bytes.len(), 56 + header + k + v + 12);
+        let decoded = decode_table(&bytes, &entry).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].key, record.key);
+        assert_eq!(decoded[0].value, record.value);
+        assert_eq!(decoded[0].seq, record.seq);
+    }
 }
 
 /// Once its cohort is flushed, a table file leaves the manifest, and the
@@ -147,7 +183,7 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
 #[test]
 fn table_files_are_collected_once_their_cohort_is_flushed() {
     let dir = scratch("tables-collected");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     for i in 0..10u32 {
         engine.ks().put(&i.to_be_bytes(), b"value").unwrap();
     }
@@ -162,7 +198,7 @@ fn table_files_are_collected_once_their_cohort_is_flushed() {
     engine.checkpoint_to(&dir).unwrap();
     assert!(table_files(&dir).is_empty());
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -181,7 +217,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         (Crash::BeforeReclaim, true),
     ] {
         let dir = scratch(&format!("tables-{crash:?}"));
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..100u32 {
             engine.ks().put(&i.to_be_bytes(), b"old").unwrap();
         }
@@ -197,7 +233,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         CRASH_AT.with(|at| at.set(None));
         assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
 
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         let expected = if committed { &new } else { &old };
         assert_eq!(&state(&recovered), expected, "{crash:?}");
         recovered.ks().put(b"after", b"reopen").unwrap();
@@ -217,7 +253,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         final_state.push((b"after".to_vec(), b"reopen".to_vec()));
         final_state.sort();
         recovered.close().unwrap();
-        let reopened = Engine::open(&dir, manual()).unwrap();
+        let reopened = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&reopened), final_state, "{crash:?}");
         reopened.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -235,7 +271,7 @@ fn previous_manifest(dir: &Path, current: &Manifest) -> Manifest {
 #[test]
 fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
     let dir = scratch("tables-rollover");
-    let engine = Engine::in_memory(manual()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"a", b"before").unwrap();
     {
         // Far ahead of the fresh namespace's first IDs.
@@ -255,8 +291,42 @@ fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
         "{manifest:?}"
     );
     let expected = state(&engine);
-    let recovered = Engine::open(&dir, manual()).unwrap();
+    let recovered = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&recovered), expected);
     recovered.close().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_table_count_must_fit_the_records_before_allocation() {
+    let mut bytes = vec![];
+    let mut entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| {
+        write(crate::block::Record {
+            key: b"\0k",
+            seq: 1,
+            value: crate::block::Value::Tombstone,
+        })
+    })
+    .unwrap();
+    let trailer = bytes.len() - 12;
+    entry.records = u64::MAX;
+    bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
+    entry.sum = crc(&[&bytes[..trailer + 8]]);
+    bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
+    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::Table)));
+}
+
+#[test]
+fn a_table_cannot_have_more_records_than_sequence_numbers() {
+    let dir = scratch("table-count");
+    let engine = Engine::in_memory(partitions(1)).unwrap();
+    engine.ks().put(b"k", &[0; 32]).unwrap();
+    engine.checkpoint_to(&dir).unwrap();
+    let mut image = manifest(&dir);
+    image.tables[0].records = 2;
+    assert!(matches!(
+        Manifest::decode(&image.encode().unwrap()),
+        Err(Damage::Order)
+    ));
     fs::remove_dir_all(dir).unwrap();
 }

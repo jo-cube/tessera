@@ -3,8 +3,8 @@
 //!
 //! In one section under every partition lock and the shared state lock, a
 //! checkpoint pins the runs, the frozen cohorts not yet published and a
-//! snapshot of each active table, at that section's sequence ceiling. Level
-//! 0 stays as it is. Later writes, flushes and compactions proceed while files
+//! snapshot of each active table at one sequence ceiling. Later writes,
+//! flushes and compactions proceed while checkpoint files
 //! are written, outside those locks.
 //!
 //! Each cohort carries an ID from the run-ID space, taken when its tables
@@ -19,7 +19,7 @@
 //! worker publishes once it starts; records of keyspaces dropped before the
 //! ceiling are left out.
 //!
-//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks (run format 4), followed
+//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks, followed
 //! by the little-endian Bloom words of the key filter, then of the prefix filter, the
 //! prefix filter rule's tag (`u64`, 0 for none),
 //! the key filter's length in bytes (`u32`) and a CRC-32 of everything after the run;
@@ -28,12 +28,13 @@
 //! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
 //! in `run/filter.rs`; recovery validates runs and filter membership (validating each
 //! persisted prefix filter against the rule decoded from its own tag), then
-//! checks copies across runs, without rebuilding filters.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 4; see [`Manifest`])
-//! records the keyspaces with their IDs, names, prefix filter rules and level depths, the next
-//! keyspace ID, each run's keyspace, level and level-0 flush group, effective
-//! sequence overrides, the table files, ceiling, next run ID counter and
-//! application metadata.
+//! restores the saved order. The catalog also names key streams and value backings in
+//! `runs/`. Key files include the encoded keys, restart index, filter
+//! tags and references to the value pages. Recovery validates each key
+//! and its page reference before installing any catalog.
+//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 6; see [`Manifest`])
+//! records keyspaces, dictionary and filter rules, packed and waiting files,
+//! catalog order, unfinished work, tables, sequence ceiling and application metadata.
 //!
 //! Publication uses the LOCK/CURRENT protocol: sync every new run and table
 //! file, their directories, the manifest, its directory and the parent; write
@@ -64,10 +65,9 @@
 //! structural snapshot, but builds no additional copy of an existing run.
 //! Recovered memtables may exceed their budget: they hold what was unflushed
 //! at the ceiling, under the partition count of the opening engine.
-//! Recovery holds at most one contiguous file per validation thread while packing
-//! frames into pool chunks (or one file with a memory limit), plus one merge
-//! workspace per validation thread during parallel copy validation. Application
-//! metadata is bounded at 16 MiB.
+//! Each validator reads one packed file at a time. A memory limit selects
+//! a single validator and disables the waiting page cache during recovery.
+//! Application metadata is bounded at 16 MiB.
 
 use crate::chunk::{ChunkPool, free_reserve};
 
@@ -82,11 +82,9 @@ use crc32fast::Hasher;
 use crate::run::{CorruptRun, Run};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
-use super::levels::Levels;
-use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Published, SharedRun};
+use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, catalog};
 
 mod errors;
 mod manifest;
@@ -112,10 +110,10 @@ const PREFIX: &str = "ckpt-";
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-const MANIFEST_VERSION: u32 = 4;
+const MANIFEST_VERSION: u32 = 6;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
-const MANIFEST_HEADER_LEN: usize = 92;
+const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_ENTRY_LEN: usize = 80;
 const TABLE_ENTRY_LEN: usize = 68;
 const RUNS: &str = "runs";
@@ -140,6 +138,8 @@ pub(super) fn new_run_id() -> u128 {
 }
 
 /// What a committed checkpoint holds and the I/O performed for it.
+/// In a wave checkpoint the run counts and largest file include waiting
+/// key and value files separately. Records count their keys once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckpointReport {
@@ -153,7 +153,7 @@ pub struct CheckpointReport {
     pub records: u64,
     /// Total referenced run files.
     pub runs: usize,
-    /// New run-file, table-file, dictionary-file and manifest bytes,
+    /// New data-file, dictionary-file and manifest bytes,
     /// excluding CURRENT.
     pub bytes_written: u64,
     /// Existing run-file, table-file and dictionary-file bytes skipped,
@@ -270,14 +270,7 @@ mod diagnostics_tests {
             "tessera-committed-rename-report-{:032x}",
             new_run_id()
         ));
-        let engine = Engine::open(
-            &dir,
-            Options {
-                background_compaction: None,
-                ..Options::default()
-            },
-        )
-        .unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         let ks = engine.keyspace("data").unwrap();
         ks.put(b"k", b"old").unwrap();
         engine.checkpoint_with(b"one").unwrap();
@@ -310,6 +303,9 @@ mod robustness;
 mod table_tests;
 
 #[cfg(test)]
+mod waiting_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{Engine, ErrorKind};
@@ -318,7 +314,7 @@ mod tests {
     #[test]
     fn recovery_gives_the_same_engine_at_any_thread_count() {
         let dir = scratch("recovery-threads");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let named = engine.keyspace("named").unwrap();
         for i in 0..8u8 {
             engine.ks().put(&[i], &[i; 256]).unwrap();
@@ -339,7 +335,7 @@ mod tests {
                     Options {
                         background_threads,
                         memory_limit,
-                        ..manual()
+                        ..Options::default()
                     },
                 )
                 .unwrap();
@@ -360,7 +356,7 @@ mod tests {
     #[test]
     fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
         let dir = scratch("recovery-error-order");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..5u8 {
             let mut batch = crate::engine::WriteBatch::new();
             batch.put(&engine.ks(), &[i], &[i; 1024]);
@@ -379,7 +375,7 @@ mod tests {
         fs::write(dir.join(LOCK), []).unwrap();
         for assembly_error in [false, true] {
             if assembly_error {
-                manifest.runs[0].seq_override = Some(manifest.last_seq + 1);
+                manifest.runs[0].bounds = Some((vec![255], vec![255]));
             }
             fs::write(&path, manifest.encode().unwrap()).unwrap();
             let before = files(&dir);
@@ -394,7 +390,7 @@ mod tests {
                     &dir,
                     Options {
                         background_threads,
-                        ..manual()
+                        ..Options::default()
                     },
                 )
                 .unwrap_err();
@@ -411,14 +407,14 @@ mod tests {
     #[test]
     fn recovery_with_an_exhausted_run_counter_can_flush_and_checkpoint() {
         let dir = scratch("exhausted-run-counter");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"old").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         engine.close().unwrap();
         let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
         manifest.next_run_id = u64::MAX;
         fs::write(path, manifest.encode().unwrap()).unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         for key in [b"b", b"c"] {
             recovered.ks().put(key, b"new").unwrap();
             recovered.flush().unwrap();
@@ -426,65 +422,10 @@ mod tests {
         let expected = state(&recovered);
         recovered.checkpoint().unwrap();
         recovered.close().unwrap();
-        let again = Engine::open(&dir, manual()).unwrap();
+        let again = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&again), expected);
         again.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Manifest entries that are each valid but disagree about one update
-    /// are damage: two runs claiming one sequence with different values,
-    /// also when a newer run hides them, and two overlapping runs in one
-    /// level-0 flush. Identical copies of one update are not.
-    #[test]
-    fn recovery_rejects_runs_that_disagree_about_one_update() {
-        for (values, change, accepted) in [
-            (&[&b"old"[..], b"new"][..], "override", false),
-            (&[&b"old"[..], b"bad", b"new"], "override", false),
-            (&[&b"old"[..], b"new"], "flush", false),
-            (&[&b"old"[..], b"old"], "override", true),
-        ] {
-            let dir = scratch(&format!("disagreeing-{}-{change}", values.len()));
-            let engine = Engine::in_memory(manual()).unwrap();
-            for value in values {
-                let mut batch = crate::engine::WriteBatch::new();
-                batch.put(&engine.ks(), b"key", value);
-                engine.ingest_sorted(&batch).unwrap();
-            }
-            engine.checkpoint_to(&dir).unwrap();
-            engine.close().unwrap();
-            let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
-            assert_eq!(manifest.runs.len(), values.len());
-            assert!(manifest.runs.iter().all(|run| run.level == 0));
-            if change == "override" {
-                manifest.runs[1].seq_override = manifest.runs[0].seq_override;
-            } else {
-                manifest.runs[1].flush = manifest.runs[0].flush;
-            }
-            fs::write(path, manifest.encode().unwrap()).unwrap();
-            let result = Engine::open(&dir, manual());
-            if accepted {
-                let recovered = result.unwrap();
-                assert_eq!(state(&recovered), vec![(b"key".to_vec(), b"old".to_vec())]);
-                recovered.close().unwrap();
-            } else {
-                assert_eq!(
-                    result.unwrap_err().kind(),
-                    ErrorKind::Corruption,
-                    "{values:?}"
-                );
-            }
-            fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    /// The defaults without the background worker: these tests flush and
-    /// compact by hand and count what each step leaves.
-    pub(super) fn manual() -> Options {
-        Options {
-            background_compaction: None,
-            ..Options::default()
-        }
     }
 
     /// Every file under `dir` with its length and contents, to show that a
@@ -581,7 +522,7 @@ mod tests {
             (RenameFault::FailsUnread, false, true),
         ] {
             let dir = scratch(&format!("{fault:?}"));
-            let engine = Engine::in_memory(manual()).unwrap();
+            let engine = Engine::in_memory(Options::default()).unwrap();
             engine.ks().put(b"a", b"old").unwrap();
             engine.checkpoint_to(&dir).unwrap();
             let old = state(&engine);
@@ -598,7 +539,7 @@ mod tests {
             assert!(checkpoint_dir(&dir, 1).exists(), "{fault:?}");
             assert_eq!(checkpoint_dir(&dir, 2).exists(), kept, "{fault:?}");
             assert!(!dir.join(CURRENT_TMP).exists(), "{fault:?}");
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             let expected = if committed { &new } else { &old };
             assert_eq!(&state(&recovered), expected, "{fault:?}");
             drop(recovered);
@@ -612,7 +553,7 @@ mod tests {
                 let stale = if committed { 1 } else { 2 };
                 assert!(!checkpoint_dir(&dir, stale).exists(), "{fault:?}");
             }
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(state(&recovered), new, "{fault:?}");
             drop(recovered);
             fs::remove_dir_all(&dir).unwrap();
@@ -630,7 +571,7 @@ mod tests {
         let synced = || SYNCED_PARENTS.with(|synced| std::mem::take(&mut *synced.borrow_mut()));
         synced();
 
-        let engine = Engine::open(&opened, manual()).unwrap();
+        let engine = Engine::open(&opened, Options::default()).unwrap();
         assert_eq!(synced(), [root.join("open")]);
         engine.ks().put(b"key", b"value").unwrap();
         engine.checkpoint().unwrap();
@@ -639,7 +580,7 @@ mod tests {
         engine.checkpoint_to(&copied).unwrap();
         drop(engine);
         for dir in [&opened, &copied] {
-            let recovered = Engine::open(dir, manual()).unwrap();
+            let recovered = Engine::open(dir, Options::default()).unwrap();
             assert_eq!(state(&recovered), [(b"key".to_vec(), b"value".to_vec())]);
         }
         assert_eq!(synced(), Vec::<PathBuf>::new());
@@ -651,7 +592,7 @@ mod tests {
     #[test]
     fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
         let dir = scratch("wrong-length");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         for key in [b"a", b"b"] {
             engine.ks().put(key, b"value").unwrap();
             engine.flush().unwrap();
@@ -663,7 +604,7 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&damaged).unwrap();
         file.set_len(runs[0].len - 1).unwrap();
         drop(file);
-        assert!(Engine::open(&dir, manual()).is_err());
+        assert!(Engine::open(&dir, Options::default()).is_err());
 
         engine.ks().put(b"c", b"later").unwrap();
         let report = engine.checkpoint_to(&dir).unwrap();
@@ -676,7 +617,7 @@ mod tests {
                 .exists()
         );
         let expected = state(&engine);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -698,104 +639,28 @@ mod tests {
             .collect()
     }
 
-    /// Per keyspace: ID, name, depth, level-0 flushes, and each run's level,
-    /// flush group, run ID, bounds and sequence override, in checkpoint order.
-    type RunShape = (usize, u64, u128, Option<(Vec<u8>, Vec<u8>)>, Option<u64>);
-    fn shape(engine: &Engine) -> Vec<(u32, String, usize, usize, Vec<RunShape>)> {
-        let state = engine.core.read_state();
-        state
+    /// Compare the saved IDs and names, including recreated keyspaces.
+    fn shape(engine: &Engine) -> Vec<(u32, String)> {
+        engine
+            .core
+            .read_state()
             .keyspaces
             .iter()
-            .map(|(&id, space)| {
-                let runs = space
-                    .levels
-                    .checkpoint_runs()
-                    .into_iter()
-                    .map(|(level, flush, run)| {
-                        (
-                            level,
-                            flush,
-                            run.id,
-                            run.run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
-                            run.run.seq_override(),
-                        )
-                    })
-                    .collect();
-                (
-                    id,
-                    space.name.to_string(),
-                    space.levels.depth(),
-                    space.levels.level0_flushes(),
-                    runs,
-                )
-            })
+            .map(|(&id, s)| (id, s.name.to_string()))
             .collect()
     }
-
-    /// Level 0 holding bounded views left by a piecewise job stopped after
-    /// two pieces, over a seq-0 bottom; a keyspace with an ingested run's
-    /// sequence override; and a name dropped and created again.
     fn rich_engine() -> Engine {
         let engine = Engine::in_memory(Options {
             memtable_size: 1 << 20,
             target_run_len: 64 << 10,
             background_threads: 1,
-            ..manual()
+            ..Options::default()
         })
         .unwrap();
-        let runs: Vec<_> = (0..8u16)
-            .map(|group| {
-                let mut builder = crate::run::RunBuilder::in_pool(
-                    crate::run::Codec::Zstd,
-                    128,
-                    &engine.core.chunks,
-                );
-                for key in group * 32..(group + 1) * 32 {
-                    builder
-                        .add(&key.to_be_bytes(), 0, crate::block::Value::Bytes(&[0; 128]))
-                        .unwrap();
-                }
-                builder.finish()
-            })
-            .collect();
-        engine.ks();
-        {
-            let mut state = engine.core.write_state();
-            let id = state.only_id();
-            let space = state.only_mut();
-            space.runs = super::super::published(runs).collect();
-            let bottom: Vec<_> = space.runs.iter().map(|r| (1, 0, r.clone())).collect();
-            space.levels = Levels::recovered(&bottom, 1, 10);
-            state.published(
-                [id],
-                &engine.core.gates.level0_flushes,
-                &engine.core.gates.dir_version,
-            );
-            state.split_flushes = false;
-        }
-        for key in 0..256u16 {
+        for key in (0..256u16).rev() {
             engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
         }
         engine.flush().unwrap();
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        engine.core.piece_budget.store(1, relaxed);
-        engine.core.fail_piece.store(3, relaxed);
-        assert!(
-            engine
-                .compact(&mut super::super::MergeWorkspace::new())
-                .is_err()
-        );
-        assert!(
-            engine
-                .core
-                .read_state()
-                .only()
-                .levels
-                .checkpoint_runs()
-                .iter()
-                .any(|(level, _, run)| *level == 0 && run.run.slice().is_some()),
-            "a bounded level-0 view remains"
-        );
         let other = engine.keyspace("other").unwrap();
         other.put(b"o", b"plain").unwrap();
         let mut batch = crate::engine::WriteBatch::new();
@@ -818,11 +683,8 @@ mod tests {
     }
 
     /// A crash at each boundary of a checkpoint leaves `CURRENT` naming one
-    /// complete generation: the previous one before the rename, the new one
-    /// after, as `checkpoint_committed` reports. The image holds bounded
-    /// views, sequence overrides, several keyspaces and a recreated name;
-    /// recovery opens the old or the new generation whole, with the same
-    /// keyspace IDs, levels, flush groups, bounds and overrides. The next
+    /// complete generation. Recovery must return its exact records, keyspace
+    /// names and IDs, including a dropped and recreated keyspace. The next
     /// checkpoint removes what the crash left and commits normally.
     #[test]
     fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
@@ -836,7 +698,7 @@ mod tests {
         ] {
             let dir = scratch(&format!("rich-{crash:?}"));
             let engine = rich_engine();
-            // Flushed, so that the recovered run shapes are the engine's.
+            // Include the recreated keyspace in the first set of files.
             engine.flush().unwrap();
             engine.checkpoint_to(&dir).unwrap();
             let (old, old_shape) = (every_keyspace(&engine), shape(&engine));
@@ -862,7 +724,7 @@ mod tests {
             } else {
                 (&old, &old_shape)
             };
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(&every_keyspace(&recovered), expected, "{crash:?}");
             assert_eq!(&shape(&recovered), expected_shape, "{crash:?}");
             drop(recovered);
@@ -881,7 +743,7 @@ mod tests {
                 ],
                 "{crash:?}"
             );
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(every_keyspace(&recovered), new, "{crash:?}");
             assert_eq!(shape(&recovered), shape(&engine), "{crash:?}");
             drop(recovered);
@@ -894,26 +756,26 @@ mod tests {
     #[test]
     fn the_lock_keeps_a_second_user_out() {
         let dir = scratch("lock");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         // A lock taken through another open file description conflicts like
         // another process's.
         let held = lock(&dir).unwrap().unwrap();
-        let error = Engine::open(&dir, manual()).unwrap_err();
+        let error = Engine::open(&dir, Options::default()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Locked);
         assert_eq!(error.path(), Some(dir.as_path()));
         drop(held);
-        let first = Engine::open(&dir, manual()).unwrap();
+        let first = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(
-            Engine::open(&dir, manual()).unwrap_err().kind(),
+            Engine::open(&dir, Options::default()).unwrap_err().kind(),
             ErrorKind::Locked
         );
         assert_eq!(lock(&dir).unwrap().map(drop), Err(()));
         first.close().unwrap();
-        let second = Engine::open(&dir, manual()).unwrap();
+        let second = Engine::open(&dir, Options::default()).unwrap();
         drop(second);
-        Engine::open(&dir, manual()).unwrap();
+        Engine::open(&dir, Options::default()).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -923,7 +785,7 @@ mod tests {
     #[test]
     fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
         let dir = scratch("error-between-runs");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"committed").unwrap();
         engine.flush().unwrap();
         engine.checkpoint_to(&dir).unwrap();
@@ -932,15 +794,15 @@ mod tests {
             engine.ks().put(key, b"later").unwrap();
             engine.flush().unwrap();
         }
-        let ids: Vec<u128> = engine
-            .core
-            .read_state()
-            .only()
-            .levels
-            .checkpoint_runs()
-            .iter()
-            .map(|(_, _, run)| run.id)
-            .collect();
+        let ids: Vec<u128> = {
+            let pool = &engine.core.waves;
+            pool.picture(engine.ks().id())
+                .unwrap()
+                .packed_runs()
+                .iter()
+                .map(|r| r.checkpoint(new_run_id).0)
+                .collect()
+        };
         assert_eq!(ids.len(), 3);
         // A directory where the last run's temporary file goes cannot be
         // removed as a file, so writing that run fails.
@@ -956,7 +818,7 @@ mod tests {
         assert!(!dir.join(RUNS).join(run_name(ids[2])).exists());
         let expected = state(&engine);
         assert_ne!(expected, old);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), old);
         drop(recovered);
 
@@ -964,7 +826,7 @@ mod tests {
         let report = engine.checkpoint_to(&dir).unwrap();
         assert_eq!(report.generation, 2);
         assert_eq!((report.runs_written, report.runs_reused), (1, 2));
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -975,17 +837,7 @@ mod tests {
     }
 
     fn compact_all(engine: &Engine) {
-        let options = super::super::CompactionPolicy {
-            max_overlap: 1,
-            ..super::super::CompactionPolicy::default()
-        };
-        let mut workspace = super::super::MergeWorkspace::new();
-        while engine
-            .core
-            .compact(options, &mut workspace)
-            .unwrap()
-            .is_some()
-        {}
+        engine.wait_for_compaction().unwrap();
     }
 
     #[test]
@@ -994,29 +846,35 @@ mod tests {
         let options = Options {
             compression: super::super::Compression::Uncompressed,
             target_run_len: 1 << 20,
-            ..manual()
+            ..Options::default()
         };
         let engine = Engine::in_memory(options).unwrap();
         for i in 0..1_000u32 {
             engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
         }
         engine.flush().unwrap();
-        let expected: Vec<_> = engine
-            .core
-            .read_state()
-            .only()
-            .runs
+        let pool = &engine.core.waves;
+        let runs: Vec<_> = pool
+            .picture(engine.ks().id())
+            .unwrap()
+            .packed_runs()
+            .into_iter()
+            .map(|run| (run.checkpoint(new_run_id).0, run))
+            .collect();
+        let expected: Vec<_> = runs
             .iter()
-            .map(|r| {
+            .map(|(id, run)| {
                 let mut bytes = Vec::new();
-                run_parts(&r.run, |part| {
+                run_parts(run, |part| {
                     bytes.extend_from_slice(part);
                     Ok(())
                 })
                 .unwrap();
-                (r.id, bytes)
+                (*id, bytes)
             })
             .collect();
+        assert_eq!(expected.len(), 1);
+        drop(runs);
         let first = engine.checkpoint_to(&dir).unwrap();
         assert_eq!((first.runs_written, first.runs_reused), (1, 0));
         assert_eq!(first.bytes_reused, 0);
@@ -1027,10 +885,19 @@ mod tests {
             );
         }
         let original = manifest(&dir);
+        // Keep the overwrite as a waiting key stream and value file
+        // until the second checkpoint has captured both.
+        *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+            if piece.kind == crate::engine::planner::Kind::Gather {
+                return Err(crate::engine::CompactionError::Stale);
+            }
+            Ok(())
+        }));
         for i in 0..10u32 {
             engine.ks().put(&i.to_be_bytes(), b"changed").unwrap();
         }
         engine.flush().unwrap();
+        assert!(engine.wait_for_compaction().is_err());
         let second = engine.checkpoint_to(&dir).unwrap();
         let second_manifest = manifest(&dir);
         assert_eq!(
@@ -1039,12 +906,19 @@ mod tests {
                 second.runs_reused,
                 second.files_deleted
             ),
-            (1, 1, 0)
+            (2, 1, 0)
         );
         assert_eq!(second.bytes_reused, original.runs[0].len);
         assert_eq!(
             second.bytes_written,
-            second_manifest.runs[1].len + second_manifest.encode().unwrap().len() as u64
+            second_manifest
+                .runs
+                .iter()
+                .skip(1)
+                .map(|r| r.len)
+                .sum::<u64>()
+                + second_manifest.waiting.iter().map(|w| w.len).sum::<u64>()
+                + second_manifest.encode().unwrap().len() as u64
         );
         assert!(second.bytes_written < first.bytes_written / 10);
         for (id, bytes) in &expected {
@@ -1054,7 +928,9 @@ mod tests {
             );
         }
 
-        compact_all(&engine);
+        assert_eq!(second_manifest.waiting.len(), 2);
+        *pool.before.lock().unwrap() = None;
+        pool.tidy(&engine.core);
         let third = engine.checkpoint_to(&dir).unwrap();
         let third_manifest = manifest(&dir);
         assert_eq!(
@@ -1079,7 +955,7 @@ mod tests {
                 fourth.runs_reused,
                 fourth.files_deleted
             ),
-            (0, 1, 2)
+            (0, 1, 3)
         );
         assert_eq!(
             fourth.bytes_written,
@@ -1089,18 +965,16 @@ mod tests {
         for entry in &second_manifest.runs {
             assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
         }
+        for entry in &second_manifest.waiting {
+            assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
+        }
         // Recovery preserves IDs and the persisted filter exactly, allowing a
         // metadata-only checkpoint without rehashing any keys or rewriting files.
         let recovered = Engine::open(&dir, options).unwrap();
-        assert!(
-            recovered
-                .core
-                .read_state()
-                .only()
-                .runs
-                .iter()
-                .all(|r| r.run.filter_build_bytes() == 0)
-        );
+        let pool = &recovered.core.waves;
+        let runs = pool.picture(recovered.ks().id()).unwrap().packed_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].filter_build_bytes(), 0);
         let fifth = recovered.checkpoint_to(&dir).unwrap();
         assert_eq!(
             (fifth.runs_written, fifth.runs_reused, fifth.files_deleted),
@@ -1135,7 +1009,7 @@ mod tests {
     #[test]
     fn a_failed_reclaim_is_retried_after_the_next_commit() {
         let dir = scratch("reclaim-retry");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         let stale = dir.join(RUNS).join("f".repeat(32));
@@ -1153,7 +1027,7 @@ mod tests {
         let report = engine.checkpoint_to(&dir).unwrap();
         assert_eq!(report.unreclaimed, 0);
         assert!(!stale.exists());
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), state(&engine));
         drop(recovered);
         fs::remove_dir_all(&dir).unwrap();
@@ -1164,7 +1038,7 @@ mod tests {
     #[test]
     fn a_damaged_current_fails_the_next_checkpoint_as_corruption() {
         let dir = scratch("damaged-current");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         engine.ks().put(b"a", b"1").unwrap();
         engine.checkpoint_to(&dir).unwrap();
         fs::write(dir.join(CURRENT), b"not a CURRENT file").unwrap();
@@ -1178,7 +1052,7 @@ mod tests {
     #[test]
     fn metadata_commits_with_its_checkpoint_and_carries_forward() {
         let dir = scratch("metadata");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(engine.metadata(), None);
         engine.ks().put(b"offset", b"value").unwrap();
         let metadata = b"kafka/partition-7=12345\0\xff";
@@ -1187,7 +1061,7 @@ mod tests {
         let expected = state(&engine);
         let ceiling = engine.engine_stats().last_seq;
         engine.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&metadata[..]));
         assert_eq!(recovered.engine_stats().last_seq, ceiling);
         assert_eq!(state(&recovered), expected);
@@ -1195,7 +1069,7 @@ mod tests {
         recovered.ks().put(b"more", b"value").unwrap();
         recovered.checkpoint().unwrap();
         recovered.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&metadata[..]));
         recovered.checkpoint_with(b"").unwrap();
         let generation = manifest(&dir).generation;
@@ -1207,7 +1081,7 @@ mod tests {
         assert_eq!(manifest(&dir).generation, generation);
         assert_eq!(recovered.metadata().as_deref(), Some(&b""[..]));
         recovered.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.metadata().as_deref(), Some(&b""[..]));
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -1243,7 +1117,7 @@ mod tests {
             ),
         ] {
             let dir = scratch(&format!("metadata-{fault:?}"));
-            let engine = Engine::open(&dir, manual()).unwrap();
+            let engine = Engine::open(&dir, Options::default()).unwrap();
             engine.ks().put(b"a", b"one").unwrap();
             engine.checkpoint_with(b"one").unwrap();
             engine.ks().put(b"b", b"two").unwrap();
@@ -1265,7 +1139,7 @@ mod tests {
             assert_eq!(engine.metadata().as_deref(), Some(expected), "{fault:?}");
             let contents = state(&engine);
             engine.close().unwrap();
-            let recovered = Engine::open(&dir, manual()).unwrap();
+            let recovered = Engine::open(&dir, Options::default()).unwrap();
             assert_eq!(recovered.metadata().as_deref(), Some(expected), "{fault:?}");
             assert_eq!(state(&recovered), contents, "{fault:?}");
             recovered.close().unwrap();
@@ -1276,7 +1150,7 @@ mod tests {
     #[test]
     fn a_paused_checkpoint_retains_its_ceiling_while_writes_ingestion_and_compaction_continue() {
         let dir = scratch("paused-image");
-        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
         for i in 0..1_000u32 {
             engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
         }
@@ -1306,32 +1180,16 @@ mod tests {
         let mut batch = super::super::WriteBatch::new();
         batch.put(&engine.ks(), b"ingested-later", b"excluded");
         engine.ingest_sorted(&batch).unwrap();
-        let before = engine
-            .core
-            .read_state()
-            .only()
-            .runs
-            .iter()
-            .map(|r| r.id)
-            .collect::<HashSet<_>>();
+        let pool = &engine.core.waves;
+        let before = pool.picture(engine.ks().id()).unwrap();
         compact_all(&engine);
-        let after = engine
-            .core
-            .read_state()
-            .only()
-            .runs
-            .iter()
-            .map(|r| r.id)
-            .collect::<HashSet<_>>();
-        assert_ne!(
-            before, after,
-            "compaction published while the checkpoint was paused"
-        );
-        assert!(engine.engine_stats().retained_run_bytes > 0);
+        let after = pool.picture(engine.ks().id()).unwrap();
+        assert_eq!(after.waiting_rows(), 0);
+        assert!(!Arc::ptr_eq(&before, &after) || before.waiting_rows() == 0);
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         assert_eq!(recovered.metadata().as_deref(), Some(&b"offset=1010"[..]));
         assert_eq!(snapshot_state(&pin, &engine.ks()), expected);
@@ -1375,7 +1233,7 @@ mod tests {
     #[test]
     fn concurrent_checkpoints_commit_one_after_the_other() {
         let dir = scratch("concurrent-checkpoints");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         engine.ks().put(b"a", b"first").unwrap();
         let (first, ready, resume) = paused_checkpoint(&engine, Some(&b"first"[..]));
         ready.recv().unwrap();
@@ -1393,13 +1251,13 @@ mod tests {
         assert_eq!(engine.metadata().as_deref(), Some(&b"second"[..]));
         let expected = state(&engine);
         engine.close().unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), expected);
         assert_eq!(recovered.metadata().as_deref(), Some(&b"second"[..]));
         recovered.close().unwrap();
         // The first generation, still kept, holds only what preceded its image.
         fs::write(dir.join(CURRENT), encode_current(1)).unwrap();
-        let first = Engine::open(&dir, manual()).unwrap();
+        let first = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&first), vec![(b"a".to_vec(), b"first".to_vec())]);
         assert_eq!(first.metadata().as_deref(), Some(&b"first"[..]));
         first.close().unwrap();
@@ -1411,7 +1269,7 @@ mod tests {
     #[test]
     fn close_waits_for_a_checkpoint_in_flight() {
         let dir = scratch("close-during-checkpoint");
-        let engine = Engine::open(&dir, manual()).unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         engine.ks().put(b"a", b"kept").unwrap();
         let (checkpoint, ready, resume) = paused_checkpoint(&engine, None);
         ready.recv().unwrap();
@@ -1427,7 +1285,7 @@ mod tests {
         closer.join().unwrap().unwrap();
         assert_eq!(engine.checkpoint().unwrap_err().kind(), ErrorKind::Stopped);
         drop(engine);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), vec![(b"a".to_vec(), b"kept".to_vec())]);
         assert_eq!(manifest(&dir).generation, 1);
         recovered.close().unwrap();
@@ -1437,14 +1295,14 @@ mod tests {
     /// Recovers `dir` without its lock, as another process holding a
     /// copy of the directory would.
     fn branch(dir: &Path) -> Engine {
-        let (core, _) = recover(dir, &manual()).unwrap().unwrap();
-        Engine::start(core, &manual(), None, None).unwrap()
+        let (core, _) = recover(dir, &Options::default()).unwrap().unwrap();
+        Engine::start(core, &Options::default(), None, None).unwrap()
     }
 
     #[test]
     fn independently_recovered_branches_never_reuse_ids_for_different_outputs() {
         let dir = scratch("recovery-branches");
-        let seed = Engine::in_memory(manual()).unwrap();
+        let seed = Engine::in_memory(Options::default()).unwrap();
         seed.ks().put(b"shared", b"base").unwrap();
         seed.flush().unwrap();
         seed.checkpoint_to(&dir).unwrap();
@@ -1459,8 +1317,9 @@ mod tests {
         right.checkpoint_to(&dir).unwrap();
         let right_manifest = manifest(&dir);
         assert_eq!(left_manifest.runs[0].id, right_manifest.runs[0].id);
-        assert_ne!(left_manifest.runs[1].id, right_manifest.runs[1].id);
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let second_id = |m: &Manifest| m.runs.get(1).map_or_else(|| m.waiting[0].id, |r| r.id);
+        assert_ne!(second_id(&left_manifest), second_id(&right_manifest));
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(state(&recovered), state(&right));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1472,7 +1331,7 @@ mod tests {
     #[test]
     fn a_drop_and_recreate_during_a_paused_checkpoint_stays_after_its_cut() {
         let dir = scratch("drop-during-checkpoint");
-        let engine = Engine::in_memory(manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let named = engine.keyspace("named").unwrap();
         named.put(b"k", b"old").unwrap();
         engine.flush().unwrap();
@@ -1509,7 +1368,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         checkpoint.join().unwrap().unwrap();
 
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.keyspaces(), ["named"]);
         assert_eq!(id_of(&recovered, "named"), old_id);
         let ks = recovered.keyspace("named").unwrap();
@@ -1521,7 +1380,7 @@ mod tests {
         drop(recovered);
 
         engine.checkpoint_to(&dir).unwrap();
-        let recovered = Engine::open(&dir, manual()).unwrap();
+        let recovered = Engine::open(&dir, Options::default()).unwrap();
         assert_eq!(recovered.keyspaces(), ["later", "named"]);
         assert_eq!(id_of(&recovered, "named"), new_id);
         let ks = recovered.keyspace("named").unwrap();
@@ -1533,7 +1392,7 @@ mod tests {
     #[test]
     fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
         let dir = scratch("drop-during-checkpoint-writes");
-        let engine = Arc::new(Engine::in_memory(manual()).unwrap());
+        let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
         let kept = engine.keyspace("kept").unwrap();
         kept.put(b"k", b"kept").unwrap();
         kept.put(b"k2", b"kept2").unwrap();
@@ -1564,7 +1423,7 @@ mod tests {
         engine.flush().unwrap();
         let pause = engine.core.cohorts.pause_worker();
         doomed.put(b"d", b"second run").unwrap();
-        drop(engine.core.begin_flush().unwrap());
+        engine.core.rotate_all(None, 0, true);
         doomed.put(b"b", b"in memory").unwrap();
         doomed.delete(b"c").unwrap();
         doomed.put(b"e", b"active only").unwrap();
@@ -1594,8 +1453,6 @@ mod tests {
             doomed.get(b"a").unwrap_err().kind(),
             ErrorKind::KeyspaceDropped
         );
-        let at_image = engine.engine_stats();
-        assert!(at_image.retained_run_bytes > 0);
         resume_tx.send(()).unwrap();
         let report = checkpoint.join().unwrap().unwrap();
         assert_eq!(report.last_seq, ceiling);
@@ -1604,77 +1461,18 @@ mod tests {
         drop(pause);
         engine.flush().unwrap();
         crate::test_support::wait_until(|| accounting() == baseline);
-        let (core, _) = recover(&dir, &manual()).unwrap().unwrap();
+        let (core, _) = recover(&dir, &Options::default()).unwrap().unwrap();
         // Held until the end, so the recovered cohorts stay unflushed.
         std::mem::forget(core.cohorts.pause_worker());
-        let recovered = Engine::start(core, &manual(), None, None).unwrap();
+        let recovered = Engine::start(core, &Options::default(), None, None).unwrap();
         assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
         assert_eq!(every_keyspace(&recovered), expected);
         let r_doomed = recovered.keyspace("doomed").unwrap();
-        let (groups, doomed_stored, doomed_held) = {
-            let shared = recovered.core.read_shared();
-            let space = &shared.keyspaces[&r_doomed.id()];
-            let groups: Vec<_> = space
-                .levels
-                .checkpoint_runs()
-                .into_iter()
-                .map(|(level, flush, _)| (level, flush))
-                .collect();
-            let stored: usize = space.runs.iter().map(|r| r.run.stored_len()).sum();
-            let held: usize = space.runs.iter().map(|r| r.run.held_bytes()).sum();
-            (groups, stored, held)
-        };
-        // The frozen and active tables' records are frozen cohorts again.
-        assert_eq!(groups, [(0, 0)]);
+        let pool = &recovered.core.waves;
+        assert!(pool.picture(r_doomed.id()).unwrap().storage().1 > 0);
         assert_eq!(recovered.core.cohorts.visible().len(), 2);
-        assert!(
-            at_image.retained_run_bytes >= doomed_stored,
-            "kept runs of dropped keyspace uncharged: retained {} < stored {}",
-            at_image.retained_run_bytes,
-            doomed_stored
-        );
-        assert!(
-            at_image.retained_bytes >= doomed_stored + doomed_held,
-            "kept runs + held of dropped keyspace uncharged: retained {} < {}",
-            at_image.retained_bytes,
-            doomed_stored + doomed_held
-        );
         drop(r_doomed);
         drop(recovered.core.cohorts.pause_worker());
-        recovered.close().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn checkpoint_refuses_to_commit_an_undecodable_manifest() {
-        let dir = scratch("undecodable-manifest");
-        let engine = Engine::in_memory(manual()).unwrap();
-        engine.ks().put(b"a", b"1").unwrap();
-        engine.flush().unwrap();
-        engine.ks().put(b"b", b"2").unwrap();
-        engine.flush().unwrap();
-        let first = engine.checkpoint_to(&dir).unwrap();
-        assert_eq!(first.generation, 1);
-
-        // Invert level-0 flush tags so the encoded manifest fails Manifest::decode.
-        engine
-            .core
-            .write_shared()
-            .only_mut()
-            .levels
-            .reverse_l0_flushes();
-        let err = engine.checkpoint_to(&dir).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Io);
-
-        let recovered = Engine::open(&dir, manual()).unwrap();
-        assert_eq!(
-            recovered.ks().get(b"a").unwrap().as_deref(),
-            Some(&b"1"[..])
-        );
-        assert_eq!(
-            recovered.ks().get(b"b").unwrap().as_deref(),
-            Some(&b"2"[..])
-        );
         recovered.close().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

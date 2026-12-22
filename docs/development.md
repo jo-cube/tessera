@@ -30,6 +30,9 @@ The `justfile` is the single list of checks invoked by CI and
 | `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |
 | `just release-prep X.Y.Z` | prepare release commit; see [Releasing](releases.md#releasing) |
 
+These are the recipes inside CI and validation. Use the
+[container commands](#container-validation) below for local execution.
+
 `just package` inspects the committed tree, so commit before running it.
 
 The default suite includes bounded mutation tests, a concurrent sequence model
@@ -44,17 +47,18 @@ Large-allocation boundary tests run only in the container via
 ## Repeat gate and CI tiers
 
 For concurrency changes, repeat affected tests 20 times alone and under CPU
-load: `scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load` (omit
+load: `scripts/validate.sh repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle --load` (omit
 `--load` for the solo run). Filters are OR-combined substrings of library test
 names; each iteration spawns a fresh process with 2 test threads and stops on
 the first failure. `--load` schedules CPU ballast
-(`engine::ballast_tests::tiny_runs_fit_the_default_concurrent_allowance`). The
+using the block codec model. The runner checks every filter, including
+the load test, against the compiled test list before the first pass. The
 container timeout is `300 + 30 × N` seconds.
 
 PR and push CI run `checks`, `long` and `msrv` in parallel, with the four
 platform jobs depending on `checks`. The weekly Monday `stress` workflow runs
 on Ubuntu: `long` seeded by run number, 20 runs of `just test`, and 20
-`--load` repeats of `write_queue::`, `idle_tests::`, `bounded_concurrent_model`
+`--load` repeats of `write_queue::`, quiet and trickle flushes, `bounded_concurrent_model`
 and `partition_tests::`.
 
 ## Container validation
@@ -63,20 +67,19 @@ Run tests, Clippy, fault injection and any unbounded workload through
 `scripts/validate.sh`, not directly on macOS (macOS cannot enforce a
 per-process memory ceiling). Each step runs in an offline Linux container
 inside Colima (4 GiB VM, 3 GiB cgroup with no swap, 2 CPUs, 256 pids, 512 MiB
-`/tmp` tmpfs and a per-step timeout). Only `image` and `deps` use the network.
-Plain `cargo test` works on Linux, as CI shows; use the container locally to
-enforce the memory and time limits above.
+`/tmp` tmpfs and a per-step timeout). Image builds and dependency fetches use the network. Validation runs offline.
 
 ```sh
 colima start
-scripts/validate.sh verify       # prove memory, pid and time limits hold
 scripts/validate.sh image        # once: build toolchain image (online)
 scripts/validate.sh msrv-image   # once: add Rust 1.89 (online)
-scripts/validate.sh deps         # after Cargo.toml changes (online)
+scripts/validate.sh deps         # after dependency changes (online)
+scripts/validate.sh verify       # prove memory, pid and time limits hold
+scripts/validate.sh exec 300 just examples
 scripts/validate.sh              # `check`: `just all` step by step + release build
 scripts/validate.sh full         # check, then large-allocation `limits`
 scripts/validate.sh msrv         # `just msrv`
-scripts/validate.sh repeat 20 write_queue:: idle_tests:: --load
+scripts/validate.sh repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle --load
 scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
@@ -91,16 +94,18 @@ modules and `tests/`, is left out, so removing a test lowers a number only if
 a library line loses its last test.
 
 Each step prints exit status, peak memory, OOM kills, wall time and bytes
-written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD` (which
-gives it an isolated build cache) and wrap long runs with `caffeinate -i` so
-host idle sleep cannot pause the VM under the step timeout. Check
-`docker --context colima ps -q --filter label=tessera.validate` before starting
-so two containers do not contend for the VM's RAM, and stop Colima when done
-if nothing else is using it.
+written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD`. Each
+git checkout or worktree keeps its own build cache between runs; `check`
+empties it first, and the first run after the checkout is deleted removes it.
+Any other copy gets a cache for that run only. Wrap long runs with
+`caffeinate -i` so host idle sleep cannot pause the VM under the step timeout.
+Check `docker --context colima ps -q --filter label=tessera.validate` before
+starting so two containers do not contend for the VM's RAM, and stop Colima
+when done if nothing else is using it.
 
 ## Tests
 
-The suite documents the engine's contract; each test reads as one behaviour.
+Each test documents one behaviour. The [repository map](../AGENTS.md#where-things-live) distinguishes library modules and integration targets.
 
 1. A test is named for the behaviour it proves, in the present tense, never
    for a bug, a fix or a mechanism.
@@ -124,7 +129,7 @@ The suite documents the engine's contract; each test reads as one behaviour.
 Use two complementary tools before merging performance-sensitive changes:
 
 1. **Work and memory counters (container):** the hidden `diagnostics` feature
-   exposes per-level work, write amplification, erasure, decoded bytes and wait
+   exposes work by destination, write amplification, decoded bytes and wait
    counters. Run `tools/counters.rs` as `--example counters` under container
    limits (add `,tools-memory` on Linux for Rust heap tracking):
    ```sh
@@ -135,9 +140,7 @@ Use two complementary tools before merging performance-sensitive changes:
 2. **Interleaved A/B comparison (macOS host):** `tools/bench/ab.py` compares
    two commits (or one commit with different env settings) in alternating
    `ABBA...` replicates under `caffeinate -i`, excluding runs overlapped by
-   system sleep, and judges every metric by fixed thresholds (`≥ 3%` and
-   `> 3× CoV` for timings/CPU/rates; `≥ 10%` for work/WA/peak heap; `≥ 2%`
-   settled heap; `≥ 1%` stored bytes). Smoke-test new paths first with
+   system sleep, and reports changes using the [metric thresholds](../tools/bench/README.md). Smoke-test new paths first with
    `TESSERA_BENCH_SCALE=32`:
    ```sh
    TESSERA_BENCH_SCALE=32 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
@@ -159,7 +162,13 @@ attribution trailers (`Co-Authored-By`, `Signed-off-by`, etc.).
 - **Scopes:** `engine`, `api`, `memtable`, `run`, `block`, `compaction`,
   `read`, `checkpoint`, `memory`, `bench`, `tools`, `ci`, `docs`, `deps`.
 
-`scripts/release.py` builds `CHANGELOG.md` from commit subjects: `feat`, `fix`
+By default `scripts/release.py` appends grouped commit subjects after any
+hand-written `## Unreleased` notes. For a complete hand-written section,
+start its body with `<!-- curated -->` on its own line. Preparation removes
+the marker, requires nonempty notes and omits the generated list. Preview
+the result as described in [Releasing](releases.md#releasing).
+
+In the generated list, `feat`, `fix`
 and `perf` map to Features, Fixes and Performance; any `api`-scoped commit
 maps to API; `test`, `ci`, `chore` and `docs` are omitted unless scoped `api`;
 all others go under Other. Append `!` after the type or scope for breaking

@@ -9,31 +9,29 @@ The engine is a log-structured merge tree written in safe Rust
 (`#![forbid(unsafe_code)]`) with two dependencies (`crc32fast` and bundled
 Zstandard).
 
-- **Compressed runs** use Zstandard blocks targeting 1 KiB stored by default.
-  Runs in one keyspace can share a trained dictionary.
-- **Named keyspaces and atomic batches:** independent keyspaces share one
-  memory budget; a `WriteBatch` across them commits atomically, and partitioned
-  memtables scale concurrent writers. A keyspace can declare a prefix filter
-  so its prefix scans skip runs that lack the prefix.
-- **Snapshots and borrowed reads:** `Reader` reuses pooled buffers
-  and returns borrowed values; `Snapshot` gives a consistent cross-keyspace
-  view without blocking writers.
-- **Explicit checkpoints:** no write-ahead log (writes since the last
-  checkpoint are lost on exit). One call persists every keyspace incrementally,
-  reusing unchanged run files, with atomic `CURRENT` commit and optional
-  metadata.
+- **Compressed storage.** Overlapping writes can merge by key first. Workers
+  gather the surviving values into sorted runs. Runs in a keyspace can
+  share a trained Zstandard dictionary.
+- **Atomic updates.** One `WriteBatch` can change several named keyspaces
+  together. Use `Engine::write_each` only for independent operations that
+  may become visible separately.
+- **Borrowed reads.** A `Reader` reuses its buffers. A `Snapshot` lets
+  several reads share one view across keyspaces while writes continue.
+- **Incremental checkpoints.** One call saves all keyspaces and optional
+  metadata, reusing unchanged files. There is no write-ahead log. Replay
+  changes since the last checkpoint after a restart.
 
 ## Install
 
 ```toml
 [dependencies]
-tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.5.0" }
+tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.7.0" }
 ```
 
-Requires Rust 1.89+ and a C compiler (for bundled Zstandard) on Linux or macOS
-(x86-64, arm64). Pre-1.0; [MIT](LICENSE) licensed. See
-[docs/releases.md](docs/releases.md) for private-repo setup, compatibility and
-platform details.
+Requires Rust 1.89+ and a C compiler for bundled Zstandard. See the
+[MIT license](LICENSE) and [supported platforms](docs/releases.md#supported-platforms).
+Before upgrading an existing store, check the
+[checkpoint migration procedure](docs/releases.md#moving-to-a-new-format).
 
 ## Quick start
 
@@ -41,6 +39,7 @@ platform details.
 use tessera::{Engine, Options, WriteBatch};
 
 let dir = std::env::temp_dir().join(format!("tessera-readme-{}", std::process::id()));
+# std::fs::create_dir(&dir).unwrap();
 let engine = Engine::open(&dir, Options::default())?; // recovers or starts empty
 let users = engine.keyspace("users")?;
 let emails = engine.keyspace("emails")?;
@@ -59,19 +58,24 @@ while let Some((key, value)) = scan.next()? {
     println!("{} = {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value));
 }
 drop(scan);
+drop(reader);
+drop(snapshot);
 
 engine.checkpoint_with(b"offset=42")?; // incremental, atomic across keyspaces
+drop((users, emails));
 engine.close()?;
 let engine = Engine::open(&dir, Options::default())?;
 assert_eq!(engine.metadata().as_deref(), Some(&b"offset=42"[..]));
+let users = engine.existing_keyspace("users")?.expect("checkpointed users");
+assert_eq!(users.get(b"user/2")?.as_deref(), Some(&b"grace"[..]));
 # engine.close()?;
 # std::fs::remove_dir_all(&dir).unwrap();
 # Ok::<(), tessera::Error>(())
 ```
 
 Runnable programs live in [`examples/`](examples): `materialized_view`,
-`stream_state`, `basic`, `keyspaces` and `hot_reads` (run with
-`cargo run --example materialized_view`).
+`stream_state`, `basic`, `keyspaces` and `hot_reads` (run [all five in the validation
+container](docs/development.md#container-validation)).
 
 ## When to use it, and when not
 
@@ -85,7 +89,7 @@ incompressible data, or Windows.
 
 ## Where to go next
 
-- **Building an application:** start with task recipes and behaviour rules in
+- **Building an application:** start with recipes and behaviour rules in
   [docs/guide.md](docs/guide.md), configure the engine with
   [docs/options.md](docs/options.md), and generate API docs with
   `cargo doc --open`.

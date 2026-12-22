@@ -200,11 +200,11 @@ fn compress(codec: Codec, block: &[u8]) -> Vec<u8> {
 }
 fn decode_frame(frame: &[u8], dictionary: &[u8]) -> Vec<u8> {
     let stored = &frame[HEADER..];
-    let mut out = vec![0; (u32_at(frame, 0) >> 2) as usize];
+    let mut out = vec![0; (u32_at(frame, 0) >> 3) as usize];
     match frame[0] & 3 {
         0 => out.copy_from_slice(stored),
-        layout @ (1 | 2) => {
-            let stored = &super::zstd_frame(layout == 2, out.len(), stored);
+        1 | 2 => {
+            let stored = &super::zstd_frame(u32_at(frame, 0), out.len(), stored);
             let mut ctx = zstd_safe::DCtx::create();
             ctx.set_parameter(zstd_safe::DParameter::Format(
                 zstd_safe::FrameFormat::Magicless,
@@ -337,7 +337,7 @@ fn assemble_frames_with_min(
     let mut keys = min_key.to_vec();
     for (at, ((codec, decoded_len, stored), key)) in frames.iter().zip(last_keys).enumerate() {
         table.extend_from_slice(&(run.len() as u32).to_le_bytes());
-        let header = ((decoded_len << 2) | u32::from(*codec)).to_le_bytes();
+        let header = ((decoded_len << 3) | u32::from(*codec)).to_le_bytes();
         let sum = checksum(&header, stored);
         run.extend_from_slice(&header);
         run.extend_from_slice(&sum.to_le_bytes());
@@ -366,7 +366,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&5u32.to_le_bytes());
+    run.extend_from_slice(&7u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -451,8 +451,8 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
     let block1: &[u8] = &[
         6, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, b'b',
     ];
-    let header0 = [108, 0, 0, 0];
-    let header1 = [104, 0, 0, 0];
+    let header0 = [216, 0, 0, 0];
+    let header1 = [208, 0, 0, 0];
 
     #[rustfmt::skip]
     let expected: Vec<u8> = [
@@ -477,7 +477,7 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         &[0; 8],
         &[0; 4],
         &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[35,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[5, 0, 0, 0],
+        &[7, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -512,8 +512,7 @@ fn compressed_frames_match_independent_codec_output() {
         context.load_dictionary(dictionary).unwrap();
         context.compress2(&mut expected, &decoded).unwrap();
         // Only headers the frame header and index determine are omitted.
-        let single = frame[0] & 3 == 2;
-        let rebuilt = super::zstd_frame(single, decoded.len(), &frame[HEADER..]);
+        let rebuilt = super::zstd_frame(u32_at(frame, 0), decoded.len(), &frame[HEADER..]);
         assert_eq!(rebuilt[2..], expected[2..]);
     }
 }
@@ -774,11 +773,11 @@ fn runs_work_over_shared_and_borrowed_storage() {
     }
 }
 
-/// Views own two pointers plus effective sequence and range metadata; storage
-/// type does not enlarge a view because its immutable backing is shared.
+/// A view holds a backing pointer, an optional range pointer, the sequence
+/// bounds and a reclamation flag. Both storage types share the backing.
 #[test]
-fn runtime_descriptor_owns_its_storage_and_an_optional_filter() {
-    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 7]>());
+fn run_views_take_five_words_for_owned_and_borrowed_storage() {
+    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 5]>());
     assert_eq!(size_of::<Run<&[u8]>>(), size_of::<Run<Vec<u8>>>());
 }
 
@@ -929,8 +928,9 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 47] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 40, 0), UnsupportedVersion),
-        ("previous version", |b, l| put_u32(b, l.footer + 40, 4), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 40, 6), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 40, 6), UnsupportedVersion),
+        ("older version", |b, l| put_u32(b, l.footer + 40, 5), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 40, 8), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 40, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u64(b, l.footer, 1 << 40), InvalidFooter),
         ("index offset overflow", |b, l| put_u64(b, l.footer, u64::MAX), InvalidFooter),
@@ -977,17 +977,22 @@ type HeaderMutation = fn(&mut Vec<u8>);
 fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
     use RunCorruption::*;
 
-    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 4] = [
+    let cases: [(&str, HeaderMutation, [RunCorruption; 2]); 5] = [
         (
             "unknown codec",
             |b| b[0] = (b[0] & !3) | 3,
             [UnsupportedCodec; 2],
         ),
         (
+            "split after an empty first part",
+            |b| b[0] |= 4,
+            [InvalidFrame; 2],
+        ),
+        (
             "decoded length over the limit",
             |b| {
-                let flags = u32_at(b, 0) & 3;
-                put_u32(b, 0, ((MAX_BLOCK_LEN as u32 + 1) << 2) | flags);
+                let flags = u32_at(b, 0) & 7;
+                put_u32(b, 0, ((MAX_BLOCK_LEN as u32 + 1) << 3) | flags);
             },
             [InvalidFrame; 2],
         ),
@@ -995,7 +1000,7 @@ fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
             "decoded length one too long",
             |b| {
                 let n = u32_at(b, 0);
-                put_u32(b, 0, n + 4);
+                put_u32(b, 0, n + 8);
             },
             [InvalidFrame, CorruptPayload],
         ),
@@ -1003,7 +1008,7 @@ fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
             "decoded length one too short",
             |b| {
                 let n = u32_at(b, 0);
-                put_u32(b, 0, n - 4);
+                put_u32(b, 0, n - 8);
             },
             [InvalidFrame, CorruptPayload],
         ),

@@ -1,7 +1,7 @@
 //! Mutate real checkpoint files, then exercise both validation and recovery.
 use super::*;
 use crate::block::Value;
-use crate::engine::{CompactionPolicy, Compression, Engine, ErrorKind};
+use crate::engine::{Compression, Engine, ErrorKind};
 use crate::run::ReadWorkspace;
 use crate::test_support::{Rng, Scratch, campaign_seed, mutate};
 use std::collections::BTreeMap;
@@ -101,17 +101,13 @@ fn validate_run(bytes: &[u8]) -> bool {
 /// A table file's header IDs and range, its first record's lengths and
 /// sequence, and its record count.
 fn table_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let trailer = bytes.len() - 12;
-    vec![
-        (8, 8),
-        (24, 8),
-        (40, 8),
-        (48, 8),
-        (56, 4),
-        (60, 4),
-        (64, 8),
-        (trailer, 8),
-    ]
+    let mut fields = vec![(8, 8), (24, 8), (40, 8), (48, 8), (bytes.len() - 12, 8)];
+    if bytes[59] & 0x40 != 0 {
+        fields.extend([(56, 2), (58, 2), (60, 4)]);
+    } else {
+        fields.extend([(56, 4), (60, 4), (64, 8)]);
+    }
+    fields
 }
 
 fn reseal(bytes: &mut [u8]) {
@@ -210,7 +206,7 @@ fn boundary_lengths(
         check(&run_path, &run_original, &bytes, &manifest_bytes);
     }
 
-    // Table file lengths across header (56), trailer (12) and record-header (16) boundaries.
+    // Table file lengths across header (56), trailer (12) and record-header (8 and 16) boundaries.
     for len in 0..=96 {
         if len == table_original.len() {
             continue;
@@ -252,7 +248,6 @@ fn mutations(iterations: usize, seed: u64) {
                 // cannot change how tables are grouped into checkpoint runs.
                 memtable_size: 64 << 10,
                 target_run_len: 2048,
-                background_compaction: None,
                 ..Options::default()
             };
             let engine = Engine::in_memory(options).unwrap();
@@ -271,17 +266,14 @@ fn mutations(iterations: usize, seed: u64) {
                 engine.ks().put(&key.to_be_bytes(), &[3; 24]).unwrap();
             }
             engine.ks().delete(&4u32.to_be_bytes()).unwrap();
-            if !filters {
-                let policy = CompactionPolicy {
-                    max_overlap: 1,
-                    ..CompactionPolicy::default()
-                };
-                while engine
-                    .core
-                    .compact(policy, &mut crate::run::MergeWorkspace::new())
-                    .unwrap()
-                    .is_some()
-                {}
+            engine.wait_for_compaction().unwrap();
+            if filters {
+                // An upper stripe retains whole-key filters.
+                let mut batch = crate::WriteBatch::new();
+                for key in 16..30u32 {
+                    batch.put(&engine.ks(), &key.to_be_bytes(), &[4; 96]);
+                }
+                engine.ingest_sorted(&batch).unwrap();
             }
             let expected = contents(&engine);
             engine.checkpoint_to(&scratch.0).unwrap();
@@ -312,7 +304,9 @@ fn mutations(iterations: usize, seed: u64) {
                 // A table's entry holds the CRC-32 its file ends with.
                 entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
             }
-            manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
+            if manifest.waiting.is_empty() {
+                manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
+            }
             fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
             assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
@@ -337,7 +331,8 @@ fn mutations(iterations: usize, seed: u64) {
                 (72, 8),
                 (80, 8),
                 (88, 4),
-                // The keyspace: ID, depth, active dictionary, dictionaries,
+                (92, 4),
+                // The keyspace: ID, marker, active dictionary, dictionaries,
                 // name length.
                 (MANIFEST_HEADER_LEN, 4),
                 (MANIFEST_HEADER_LEN + 4, 4),
@@ -502,7 +497,6 @@ fn long_checkpoint_mutations() {
 /// run each and a table file of "a"'s unflushed records.
 fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     let options = Options {
-        background_compaction: None,
         partitions: Some(1),
         ..Options::default()
     };
@@ -579,7 +573,7 @@ fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
 }
 
 /// The message of [`Damage::Order`].
-const ORDER: &str = "run IDs, levels, flush groups, level order or copies of one update disagree";
+const ORDER: &str = "inconsistent file IDs, row order or catalog contents";
 
 /// Checkpoint files whose checksums match but whose fields disagree, one
 /// chosen field per case, each fail recovery as corruption naming why.
@@ -593,11 +587,28 @@ fn recovery_names_each_resealed_inconsistency() {
             runs: manifest.runs.clone(),
             tables: manifest.tables.clone(),
             metadata: manifest.metadata.clone(),
+            catalog: manifest.catalog.clone(),
+            waiting: manifest.waiting.clone(),
             ..manifest
         };
         change(&mut copy);
         copy.encode().unwrap()
     };
+    let mut bytes = manifest.encode().unwrap();
+    bytes[8..12].copy_from_slice(&4u32.to_le_bytes());
+    reseal(&mut bytes);
+    rejected(&scratch, &bytes, "unsupported manifest version 4");
+    let mut bytes = manifest.encode().unwrap();
+    let lengths = manifest::Lengths::of(&bytes);
+    let end = bytes.len() - 4 - lengths.metadata as usize;
+    bytes.drain(end - lengths.catalog as usize..end);
+    bytes[92..96].fill(0);
+    reseal(&mut bytes);
+    rejected(
+        &scratch,
+        &bytes,
+        "unsupported checkpoint layout: missing catalog",
+    );
     // A run whose keyspace is not listed.
     rejected(
         &scratch,
@@ -624,17 +635,25 @@ fn recovery_names_each_resealed_inconsistency() {
         &damaged(&|m| m.next_keyspace = 3),
         "keyspace ID 3 is not below the next keyspace ID 3",
     );
-    // A malformed table: an invalid name, a zero depth, IDs out of order.
+    // A malformed table: an invalid name, a bad marker, IDs out of order.
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces[0].name = "a b".into()),
         "malformed keyspace table",
     );
-    rejected(
-        &scratch,
-        &damaged(&|m| m.keyspaces[0].depth = 0),
-        "malformed keyspace table",
-    );
+    for marker in [0u32, 2, 65] {
+        let mut bytes = manifest.encode().unwrap();
+        bytes[100..104].copy_from_slice(&marker.to_le_bytes());
+        reseal(&mut bytes);
+        rejected(&scratch, &bytes, "malformed keyspace table");
+    }
+    for field in [20, 24, 28] {
+        let mut bytes = manifest.encode().unwrap();
+        let entries = MANIFEST_HEADER_LEN + manifest::Lengths::of(&bytes).table as usize;
+        bytes[entries + field] |= 1;
+        reseal(&mut bytes);
+        rejected(&scratch, &bytes, ORDER);
+    }
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces.swap(0, 1)),
@@ -762,13 +781,16 @@ fn recovery_names_each_resealed_inconsistency() {
     let entry = &manifest.tables[0];
     let path = scratch.0.join(TABLES).join(run_name(entry.id));
     let table_file = fs::read(&path).unwrap();
-    let key_len = u32::from_le_bytes(table_file[56..60].try_into().unwrap()) as usize;
-    let value_len = u32::from_le_bytes(table_file[60..64].try_into().unwrap()) as usize;
-    let second = 56 + 16 + key_len + value_len;
+    assert_ne!(table_file[59] & 0x40, 0);
+    let key_len = u16::from_le_bytes(table_file[56..58].try_into().unwrap()) as usize;
+    let value_len = (u16::from_le_bytes(table_file[58..60].try_into().unwrap()) & 0x3fff) as usize;
+    let second = 56 + 8 + key_len + value_len;
+    let lower = u32::try_from(entry.to - entry.from).unwrap();
     let changes = [
         (24, vec![table_file[24] ^ 1]),
-        (64, entry.from.to_le_bytes().to_vec()),
-        (second + 8, table_file[64..72].to_vec()),
+        (60, lower.to_le_bytes().to_vec()),
+        (60, u32::MAX.to_le_bytes().to_vec()),
+        (second + 4, table_file[60..64].to_vec()),
     ];
     for (at, value) in changes {
         let mut bytes = table_file.clone();
@@ -832,11 +854,13 @@ fn recovery_names_each_resealed_inconsistency() {
             entry.id,
             entry.cohort,
             (0, manifest.last_seq),
-            std::iter::once(crate::block::Record {
-                key: &key,
-                seq: manifest.last_seq,
-                value: Value::Bytes(b"large"),
-            }),
+            |write| {
+                write(crate::block::Record {
+                    key: &key,
+                    seq: manifest.last_seq,
+                    value: Value::Bytes(b"large"),
+                })
+            },
         )
         .unwrap();
         let resealed = damaged(&|m| m.tables[0] = entry.clone());
@@ -872,7 +896,10 @@ fn recovery_names_each_resealed_inconsistency() {
                 entry.id,
                 entry.cohort,
                 (0, manifest.last_seq),
-                records[..if hidden { 2 } else { 1 }].iter().copied(),
+                |write| {
+                    let records = &records[..if hidden { 2 } else { 1 }];
+                    records.iter().copied().try_for_each(write)
+                },
             )
             .unwrap();
             let resealed = damaged(&|m| m.tables[0] = entry.clone());
@@ -918,7 +945,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // truncated trailer or cleared prefix-filter bit is detected at recovery.
     {
         let pf_scratch = Scratch::new("prefix-filter-damage");
-        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine
             .keyspace_with(
                 "items",
@@ -928,8 +955,9 @@ fn recovery_names_each_resealed_inconsistency() {
                 }),
             )
             .unwrap();
-        for i in 0..8u32 {
-            ks.put(format!("item/{i:04}/loc").as_bytes(), b"v").unwrap();
+        for i in 0..256u32 {
+            ks.put(format!("item/{:04}/loc{i:04}", i / 32).as_bytes(), b"v")
+                .unwrap();
         }
         engine.flush().unwrap();
         engine.checkpoint_to(&pf_scratch.0).unwrap();
@@ -946,6 +974,8 @@ fn recovery_names_each_resealed_inconsistency() {
                 runs: pf_manifest.runs.clone(),
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
+                catalog: pf_manifest.catalog.clone(),
+                waiting: pf_manifest.waiting.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;
@@ -1010,7 +1040,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // level bit claimed, and cleared filter bits are all caught at recovery.
     {
         let pf_scratch = Scratch::new("segments-up-to-damage");
-        let engine = Engine::in_memory(super::tests::manual()).unwrap();
+        let engine = Engine::in_memory(Options::default()).unwrap();
         let ks = engine
             .keyspace_with(
                 "items",
@@ -1033,8 +1063,7 @@ fn recovery_names_each_resealed_inconsistency() {
             }
         }
         engine.flush().unwrap();
-        let mut ws = crate::run::MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        engine.wait_for_compaction().unwrap();
         engine.checkpoint_to(&pf_scratch.0).unwrap();
         drop(ks);
         engine.close().unwrap();
@@ -1058,6 +1087,8 @@ fn recovery_names_each_resealed_inconsistency() {
                 runs: pf_manifest.runs.clone(),
                 tables: pf_manifest.tables.clone(),
                 metadata: pf_manifest.metadata.clone(),
+                catalog: pf_manifest.catalog.clone(),
+                waiting: pf_manifest.waiting.clone(),
                 ..pf_manifest
             };
             copy.runs[0].len = bytes.len() as u64;
@@ -1095,12 +1126,6 @@ fn recovery_names_each_resealed_inconsistency() {
             );
         }
     }
-    // A keyspace level depth above 64 is corruption regardless of run count.
-    rejected_files(
-        &scratch,
-        &[(manifest_path, damaged(&|m| m.keyspaces[0].depth = 65))],
-        "malformed keyspace table",
-    );
     // The undamaged checkpoint still opens, with every keyspace.
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     assert_eq!(engine.keyspaces(), ["a", "b", "c"]);
@@ -1122,7 +1147,7 @@ fn recovery_names_each_resealed_inconsistency() {
 fn recovery_names_an_unsupported_manifest_version() {
     let scratch = Scratch::new("manifest-version");
     let manifest = keyspace_checkpoint(&scratch);
-    for version in [0, 1, 3, 5, u32::MAX] {
+    for version in [0, 1, 2, 3, 4, 5, 7, u32::MAX] {
         let mut bytes = manifest.encode().unwrap();
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
         reseal(&mut bytes);

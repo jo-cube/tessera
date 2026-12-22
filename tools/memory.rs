@@ -1,7 +1,7 @@
 //! Linux counters-example instrumentation; never linked into the library.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tessera::Engine;
@@ -14,7 +14,6 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static PHASE: AtomicU8 = AtomicU8::new(0);
 static META: OnceLock<(String, String, Instant)> = OnceLock::new();
 static OUTPUT: Mutex<()> = Mutex::new(());
-static ENGINE: OnceLock<Weak<Engine>> = OnceLock::new();
 static PHASE_STARTED: Mutex<Option<(Instant, f64, u64)>> = Mutex::new(None);
 static TICKS: OnceLock<f64> = OnceLock::new();
 
@@ -33,6 +32,16 @@ fn cpu_seconds() -> f64 {
 /// Live counted Rust heap bytes.
 pub fn live() -> usize {
     LIVE.load(Relaxed)
+}
+
+/// Starts a new peak measurement before starting worker threads.
+#[allow(dead_code)] // Replay resets its peak after staging the input.
+pub fn reset_peak() {
+    PEAK.store(live(), Relaxed);
+}
+
+pub fn peak() -> usize {
+    PEAK.load(Relaxed)
 }
 
 fn add(bytes: usize) {
@@ -85,7 +94,7 @@ pub fn sample_stats(reason: &str, s: EngineStats) {
     // Requested Rust allocation sizes; native Zstd mallocs and allocator
     // bookkeeping are outside this counter. Read before allocating /proc text.
     let live = LIVE.load(Relaxed);
-    let peak = PEAK.load(Relaxed);
+    let peak = peak();
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let proc_bytes = |field: &str| -> usize {
         status
@@ -101,18 +110,6 @@ pub fn sample_stats(reason: &str, s: EngineStats) {
             * 1024
     };
     let phase = ["load", "update", "drain", "reads"][usize::from(PHASE.load(Relaxed))];
-    if let Some(engine) = ENGINE.get().and_then(Weak::upgrade) {
-        let d = tessera::diagnostics::maintenance(&engine);
-        println!(
-            "unpublished,{name},{variant},{phase},{reason},{},{},{},{},{},{}",
-            d.unpublished_bytes,
-            d.peak_unpublished_bytes,
-            d.output_limit,
-            d.peak_reserved_bytes,
-            d.peak_active_pieces,
-            d.piece_retries
-        );
-    }
     println!(
         "memory,{name},{variant},{phase},{reason},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         started.elapsed().as_secs_f64(),
@@ -182,7 +179,6 @@ impl Sampler {
             .parse()
             .unwrap();
         assert!(TICKS.set(ticks).is_ok());
-        assert!(ENGINE.set(Arc::downgrade(&engine)).is_ok());
         *PHASE_STARTED.lock().unwrap() = Some((
             Instant::now(),
             cpu_seconds(),

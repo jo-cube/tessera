@@ -6,16 +6,15 @@
 //!
 //! # Versions
 //!
-//! A table is a copy-on-write B+ tree. Snapshots share every node and the
-//! arena's chunk handles; copying the handles costs O(number of chunks).
-//! Later writes copy shared nodes on their path and, when appending to a
-//! shared partial chunk, copy that chunk first. No record straddles chunks.
-//! Each tree holds only the latest update of each key it saw: the versions are
-//! the trees, not chains inside one.
+//! A table keeps every update it accepted. An update of a key the table holds
+//! replaces the older one in the tree and links to it, so a [`TableView`], which is
+//! the table and a sequence number, reads the state of that moment however
+//! many updates follow. Taking one copies nothing, and a write does not
+//! depend on how many there are. Readers walk the tree beside its writer
+//! without a lock, and meet it only at the page it is filling.
 //!
-//! An update replaces the previous update of its key in the table. A delete is
-//! stored as a tombstone, even when the table holds nothing for that key,
-//! because older runs may.
+//! A delete is stored as a tombstone, even when the table holds nothing for
+//! that key, because older runs may.
 //!
 //! # Sequence numbers
 //!
@@ -35,74 +34,57 @@
 //! # Memory
 //!
 //! A table admits an update only if its charged bytes stay within the budget.
-//! The charge is arena bytes used (including overwritten garbage), plus
-//! [`ENTRY_OVERHEAD`] per live key and any history pinned by snapshots.
-//! Overwrites and deletes append key/value bytes and never free old payloads.
-//! A full table must be rotated even when an overwrite would shrink its value.
+//! The charge is arena bytes used (including replaced updates), plus
+//! [`ENTRY_OVERHEAD`] per key. Overwrites and deletes append their key and
+//! value, and their links to what they replace, and never free anything. A
+//! full table must be rotated even when an overwrite would shrink its value.
 //!
-//! A write descends the tree once, copying shared nodes as it goes. While
-//! snapshots share storage, it is admitted on an upper bound, every node on
-//! its path and the partial arena chunk, and only when that does not fit on
-//! its exact charge, which takes one more descent; a refusal always reports
-//! the exact charge.
-//!
-//! Copied nodes and the used part of a copied arena chunk are charged as
-//! [`MemoryUsage::pinned`] until the oldest snapshot needing them is gone.
-//! This is an upper estimate when snapshots are dropped out of order; it
-//! falls to zero when all snapshots are dropped. Arena garbage remains charged.
+//! A view keeps the whole table, but a table's size is bounded, and so is what
+//! a forgotten view holds.
 //!
 //! The charge estimates used bytes, not resident memory. Chunk padding and
 //! the bounded free reserve are reported by the engine's pool counters.
 //! Records larger than a chunk have exact allocations outside the pool.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
 use crate::chunk::ChunkPool;
 
 #[cfg(test)]
 use crate::run::TARGET_BLOCK_COMPRESSED;
-use crate::run::{Encoding, RECORD_INPUT_OVERHEAD, Run, RunBuilder};
+#[cfg(test)]
+use crate::run::{Encoding, Run, RunBuilder};
 mod arena;
+mod slots;
+mod tree;
 #[cfg(feature = "diagnostics")]
 mod work;
-use arena::{Arena, Location};
+use tree::{NodeCounts, Position, Rows, Tree};
 #[cfg(feature = "diagnostics")]
 pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
-use credit::Credit;
 
 #[cfg(test)]
 mod tests;
 
-/// Bytes charged per entry beyond its key and value.
+/// Bytes charged per key beyond the key and its value.
 ///
-/// On 64-bit targets a half-full leaf costs about 54 bytes per key.
-/// The remaining allowance covers branches and typical allocator rounding.
+/// A half-full leaf and the record's head cost about 37 bytes per key. The
+/// remaining allowance covers branches, nodes allocated ahead and typical
+/// allocator rounding.
 pub const ENTRY_OVERHEAD: usize = 80;
 
 /// Input per output run suggested for [`FrozenMemtable::flush_with`].
 pub const TARGET_RUN_LEN: usize = 64 << 20;
 
+#[cfg(test)]
 pub use crate::run::MAX_TARGET_RUN_LEN;
 
-const FLUSHABLE: &str = "records are ordered, within the limits, and fit in one run";
-
-/// The most entries in a leaf or children in a branch.
-const NODE_CAPACITY: usize = 32;
-
-/// Every node off the right edge holds at least half of [`NODE_CAPACITY`],
-/// so a tree this deep would hold more entries than a budget can charge.
-const MAX_DEPTH: usize = 16;
-
-/// The bytes of a reference-counted allocation's counts.
-const ARC_HEADER: usize = 2 * size_of::<usize>();
-
-/// Each node occupies one allocation, including its arrays.
-const NODE_BYTES: usize = ARC_HEADER + size_of::<Node>();
+#[cfg(test)]
+const FLUSHABLE: &str = "frozen records are ordered and fit";
 
 /// A key as a table stores it: a prefix, such as a keyspace's, followed
 /// by the caller's key. Comparisons treat it as the two concatenated,
@@ -130,7 +112,10 @@ impl<'a> Key<'a> {
         let skip = skip as usize;
         let mut bytes = [0; N];
         if skip >= self.prefix.len() {
-            let suffix = &self.key[skip - self.prefix.len()..];
+            // A split can narrow a node's range after a reader chose it.
+            // The new prefix may exceed the probe. Give the reader a
+            // padded head until the version check sends it back to the root.
+            let suffix = self.key.get(skip - self.prefix.len()..).unwrap_or_default();
             if let Some(head) = suffix.first_chunk() {
                 return *head;
             }
@@ -162,528 +147,52 @@ impl<'a> Key<'a> {
     }
 }
 
-/// High bit of [`Slot::key_len_and_flag`] marks a tombstone; stored keys are
-/// at most `MAX_KEY_LEN + MAX_PREFIX_LEN`, far below `1 << 31`.
-const TOMBSTONE_BIT: u32 = 1 << 31;
+/// The tree as its one owner holds it, to write or to flush. Its charge
+/// counts as memory only readers hold once the owner is gone.
+struct Owned(Arc<Tree>);
 
-/// The latest update of one key in one tree. The arena also keeps overwritten
-/// payloads until its last table or snapshot is dropped.
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    seq: u64,
-    data: Location,
-    key_len_and_flag: u32,
-}
-
-impl Slot {
-    fn new(key: Key<'_>, seq: u64, value: Option<&[u8]>, arena: &mut Arena) -> (Self, usize) {
-        let (data, copied) = arena.append(&[key.prefix, key.key, value.unwrap_or_default()]);
-        let key_len = key.len() as u32;
-        debug_assert!(key_len & TOMBSTONE_BIT == 0);
-        (
-            Self {
-                seq,
-                data,
-                key_len_and_flag: key_len | if value.is_none() { TOMBSTONE_BIT } else { 0 },
-            },
-            copied,
-        )
-    }
-    fn key_len(&self) -> usize {
-        (self.key_len_and_flag & !TOMBSTONE_BIT) as usize
-    }
-    fn key_location(&self) -> Location {
-        self.data.prefix(self.key_len())
-    }
-    fn is_tombstone(&self) -> bool {
-        self.key_len_and_flag & TOMBSTONE_BIT != 0
-    }
-    fn key<'a>(&self, arena: &'a Arena) -> &'a [u8] {
-        &arena.get(self.data)[..self.key_len()]
-    }
-    fn value<'a>(&self, arena: &'a Arena) -> Value<'a> {
-        if self.is_tombstone() {
-            Value::Tombstone
-        } else {
-            Value::Bytes(&arena.get(self.data)[self.key_len()..])
-        }
-    }
-    fn value_len(&self, arena: &Arena) -> usize {
-        arena.get(self.data).len() - self.key_len()
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.0.credit().retire();
     }
 }
 
-/// Every search reaching a node lies between its two split keys. It
-/// therefore shares their common prefix, even on a miss. An open end
-/// uses the empty key (a separator always has a smaller key to its left).
-#[derive(Clone, Copy, Default)]
-struct Bounds {
-    low: Location,
-    high: Location,
-}
-
-impl Bounds {
-    fn skip(self, arena: &Arena) -> u32 {
-        arena
-            .get(self.low)
-            .iter()
-            .zip(arena.get(self.high))
-            .take_while(|(a, b)| a == b)
-            .count() as u32
-    }
-}
-
-enum Node {
-    Leaf(Leaf),
-    Branch(Branch),
-}
-
-/// The occupied prefix of each array has the same order.
-#[derive(Clone, Default)]
-struct Leaf {
-    skip: u32,
-    count: u8,
-    heads: [u16; NODE_CAPACITY],
-    slots: [Slot; NODE_CAPACITY],
-}
-
-/// Children are separated by full keys in the arena. The separator stays
-/// valid on overwrite because the arena is append-only. One extra child
-/// fits during a split.
-#[derive(Clone)]
-struct Branch {
-    skip: u32,
-    count: u8,
-    heads: [u32; NODE_CAPACITY],
-    separators: [Location; NODE_CAPACITY],
-    children: [Option<Arc<Node>>; NODE_CAPACITY + 1],
-}
-
-impl Clone for Node {
-    fn clone(&self) -> Self {
-        #[cfg(feature = "diagnostics")]
-        work::copied(NODE_BYTES);
-        match self {
-            Self::Leaf(leaf) => Self::Leaf(leaf.clone()),
-            Self::Branch(branch) => Self::Branch(branch.clone()),
-        }
-    }
-}
-
-/// Zero padding preserves order for unequal heads. Equal heads, including
-/// a short key and its zero extension, require the full comparison.
-#[inline]
-fn search<H: Ord>(
-    heads: &[H],
-    head: H,
-    compare: impl Fn(usize) -> Ordering,
-) -> Result<usize, usize> {
-    #[cfg(feature = "diagnostics")]
-    work::visit();
-    let (mut low, mut high) = (0, heads.len());
-    while low < high {
-        let mid = (low + high) / 2;
-        let order = heads[mid].cmp(&head);
-        #[cfg(feature = "diagnostics")]
-        work::compare(order.is_eq());
-        match order.then_with(|| compare(mid)) {
-            Ordering::Less => low = mid + 1,
-            Ordering::Greater => high = mid,
-            Ordering::Equal => return Ok(mid),
-        }
-    }
-    Err(low)
-}
-
-impl Leaf {
-    fn len(&self) -> usize {
-        self.count as usize
-    }
-
-    fn search(&self, key: Key<'_>, arena: &Arena) -> Result<usize, usize> {
-        search(
-            &self.heads[..self.len()],
-            u16::from_be_bytes(key.head(self.skip)),
-            |i| key.order(self.slots[i].key(arena)),
-        )
-    }
-
-    fn add(&mut self, at: usize, key: Key<'_>, slot: Slot) {
-        let n = self.len();
-        self.slots.copy_within(at..n, at + 1);
-        self.heads.copy_within(at..n, at + 1);
-        self.slots[at] = slot;
-        self.heads[at] = u16::from_be_bytes(key.head(self.skip));
-        self.count += 1;
-    }
-
-    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
-        let skip = bounds.skip(arena);
-        if self.skip != skip {
-            self.skip = skip;
-            for i in 0..self.len() {
-                let key = Key::plain(self.slots[i].key(arena));
-                self.heads[i] = u16::from_be_bytes(key.head(skip));
-            }
-        }
-    }
-
-    /// Make room before inserting so a leaf needs no overflow slot.
-    fn split(
-        &mut self,
-        at: usize,
-        key: Key<'_>,
-        slot: Slot,
-        bounds: Bounds,
-        arena: &Arena,
-    ) -> Split {
-        let mid = if bounds.high.is_empty() && at == NODE_CAPACITY {
-            NODE_CAPACITY
-        } else {
-            NODE_CAPACITY / 2
-        };
-        let cut = mid - usize::from(at < mid);
-        let mut right = Leaf {
-            skip: self.skip,
-            count: (NODE_CAPACITY - cut) as u8,
-            ..Leaf::default()
-        };
-        let n = right.len();
-        right.slots[..n].copy_from_slice(&self.slots[cut..]);
-        right.heads[..n].copy_from_slice(&self.heads[cut..]);
-        self.count = cut as u8;
-        if at < mid {
-            self.add(at, key, slot);
-        } else {
-            right.add(at - mid, key, slot);
-        }
-        let sep = right.slots[0].key_location();
-        self.set_bounds(
-            Bounds {
-                high: sep,
-                ..bounds
-            },
-            arena,
-        );
-        right.set_bounds(Bounds { low: sep, ..bounds }, arena);
-        (sep, Arc::new(Node::Leaf(right)))
-    }
-}
-
-impl Branch {
-    fn new(first: Arc<Node>) -> Self {
-        let mut children = [const { None }; NODE_CAPACITY + 1];
-        children[0] = Some(first);
-        Self {
-            skip: 0,
-            count: 1,
-            heads: [0; NODE_CAPACITY],
-            separators: [Location::default(); NODE_CAPACITY],
-            children,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.count as usize
-    }
-
-    fn child(&self, at: usize) -> &Arc<Node> {
-        self.children[at].as_ref().expect("occupied child")
-    }
-
-    fn route(&self, key: Key<'_>, arena: &Arena) -> usize {
-        match search(
-            &self.heads[..self.len() - 1],
-            u32::from_be_bytes(key.head(self.skip)),
-            |i| key.order(arena.get(self.separators[i])),
-        ) {
-            Ok(i) => i + 1,
-            Err(i) => i,
-        }
-    }
-
-    fn bounds(&self, at: usize, parent: Bounds) -> Bounds {
-        Bounds {
-            low: if at == 0 {
-                parent.low
-            } else {
-                self.separators[at - 1]
-            },
-            high: if at + 1 == self.len() {
-                parent.high
-            } else {
-                self.separators[at]
-            },
-        }
-    }
-
-    fn add(&mut self, at: usize, sep: Location, right: Arc<Node>, arena: &Arena) {
-        let n = self.len();
-        self.heads.copy_within(at..n - 1, at + 1);
-        self.separators.copy_within(at..n - 1, at + 1);
-        self.children[at + 1..=n].rotate_right(1);
-        self.children[at + 1] = Some(right);
-        self.separators[at] = sep;
-        self.heads[at] = u32::from_be_bytes(Key::plain(arena.get(sep)).head(self.skip));
-        self.count += 1;
-    }
-
-    fn set_bounds(&mut self, bounds: Bounds, arena: &Arena) {
-        let skip = bounds.skip(arena);
-        if self.skip != skip {
-            self.skip = skip;
-            for i in 0..self.len() - 1 {
-                let key = Key::plain(arena.get(self.separators[i]));
-                self.heads[i] = u32::from_be_bytes(key.head(skip));
-            }
-        }
-    }
-
-    fn split(&mut self, at: usize, bounds: Bounds, arena: &Arena) -> Split {
-        let mid = if bounds.high.is_empty() && at + 1 == NODE_CAPACITY {
-            NODE_CAPACITY
-        } else {
-            self.len() / 2
-        };
-        let sep = self.separators[mid - 1];
-        let mut right = Self::new(self.children[mid].take().unwrap());
-        right.set_bounds(Bounds { low: sep, ..bounds }, arena);
-        for i in mid..NODE_CAPACITY {
-            right.add(
-                i - mid,
-                self.separators[i],
-                self.children[i + 1].take().unwrap(),
-                arena,
-            );
-        }
-        self.count = mid as u8;
-        self.set_bounds(
-            Bounds {
-                high: sep,
-                ..bounds
-            },
-            arena,
-        );
-        (sep, Arc::new(Node::Branch(right)))
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Root-to-leaf descents that writes on this thread made: plans and writes.
-    static DESCENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts one descent of a write on this thread.
-fn note_descent() {
-    #[cfg(test)]
-    DESCENTS.with(|count| count.set(count.get() + 1));
-}
-
-/// The descents writes on this thread have made so far.
-#[cfg(test)]
-pub(crate) fn descents() -> usize {
-    DESCENTS.with(std::cell::Cell::get)
-}
-
-/// Returns the node to change in place, copying it first if another tree
-/// shares it, and adds what the copy leaves to the sharers to `detached`.
-///
-/// Snapshots, the only other source of references, need shared access to
-/// the table and so cannot be taken during a write, and nodes have no weak
-/// ones, so a count above one can only fall before the copy is decided. It
-/// then counts a copy that is not made, which overstates `detached`, as the
-/// plan does.
-fn unshare<'n>(node: &'n mut Arc<Node>, detached: &mut usize) -> &'n mut Node {
-    if Arc::strong_count(node) > 1 {
-        *detached += NODE_BYTES;
-    }
-    Arc::make_mut(node)
-}
-
-type Split = (Location, Arc<Node>);
-
-/// Copy shared nodes on the path to the update. Return the old value
-/// length on replacement and the new right sibling on a split.
-fn insert(
-    node: &mut Arc<Node>,
-    key: Key<'_>,
-    slot: Slot,
-    append: bool,
-    bounds: Bounds,
-    detached: &mut usize,
-    arena: &Arena,
-) -> (Option<usize>, Option<Split>) {
-    match unshare(node, detached) {
-        Node::Leaf(leaf) => {
-            let found = if append {
-                Err(leaf.len())
-            } else {
-                leaf.search(key, arena)
-            };
-            match found {
-                Ok(at) => {
-                    let old = std::mem::replace(&mut leaf.slots[at], slot);
-                    (Some(old.value_len(arena)), None)
-                }
-                Err(at) if leaf.len() == NODE_CAPACITY => {
-                    (None, Some(leaf.split(at, key, slot, bounds, arena)))
-                }
-                Err(at) => {
-                    leaf.add(at, key, slot);
-                    (None, None)
-                }
-            }
-        }
-        Node::Branch(branch) => {
-            let at = if append {
-                branch.len() - 1
-            } else {
-                branch.route(key, arena)
-            };
-            let child_bounds = branch.bounds(at, bounds);
-            let (released, split) = insert(
-                branch.children[at].as_mut().expect("occupied child"),
-                key,
-                slot,
-                append,
-                child_bounds,
-                detached,
-                arena,
-            );
-            let Some((separator, right)) = split else {
-                return (released, None);
-            };
-            branch.add(at, separator, right, arena);
-            (
-                released,
-                (branch.len() > NODE_CAPACITY).then(|| branch.split(at, bounds, arena)),
-            )
-        }
-    }
-}
-
-/// A snapshot as its table tracks it.
-struct View {
-    /// Dead once the snapshot is dropped.
-    pin: Weak<()>,
-    /// The table's `detached` when it was taken.
-    mark: usize,
-}
-
-impl View {
-    fn is_alive(&self) -> bool {
-        self.pin.strong_count() > 0
-    }
-}
-
-/// The snapshots taken since the table last changed. All hold the tree as it
-/// is now, so each one's `mark` equals the table's `detached`.
-#[derive(Default)]
-struct Recent {
-    views: Vec<View>,
-    /// The latest of them, handed to every snapshot until the table changes.
-    latest: Weak<FrozenMemtable>,
-}
-
-/// The charge and pins of the trees of one table.
+/// What the writer of a tree knows about it.
 struct Table {
-    arena: Arena,
-    root: Arc<Node>,
-    /// Highest key written, still valid after an overwrite.
-    maximum: Option<Location>,
-    /// A snapshot releases its view after its allocations, before its credit.
-    _pin: Option<Arc<()>>,
-    depth: usize,
+    tree: Owned,
+    counts: NodeCounts,
+    /// Highest key written.
+    highest: Vec<u8>,
     len: usize,
-    /// Charged for the entries of this tree.
-    live: usize,
+    /// Key and value bytes of the latest update of each key.
+    payload: usize,
+    /// Arena bytes charged: every accepted key and value, and the links of
+    /// those that replaced another.
+    used: usize,
+    /// Charged bytes the ledger was told of.
+    granted: usize,
     budget: usize,
     last_seq: Option<u64>,
-    /// Bytes this table has copied or replaced while another tree shared
-    /// them, ever. Only grows.
-    detached: usize,
-    /// Each snapshot not yet seen dropped, oldest first, except those still
-    /// in `recent`. What was detached since the oldest live one may still be
-    /// held. Only the writer changes it.
-    views: VecDeque<View>,
-    /// Snapshots take shared access to the table, so they record themselves
-    /// here; the writer moves them to `views` before it changes anything.
-    /// Leaving them out of `views` until then changes no charge: their marks
-    /// equal `detached`, so they pin nothing yet.
-    recent: Mutex<Recent>,
-    /// Held by the table and by every tree taken from it, so that a source
-    /// handed to others can be followed until the last of them is dropped.
-    /// Keep this after `arena` and `root` so a snapshot drops both before
-    /// releasing the family reference used by batch admission.
-    family: Arc<()>,
-    credit: Credit,
 }
 
 impl Table {
     fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
+        let (tree, counts) = Tree::new(pool, slot);
         Self {
-            arena: Arena::with_slot(pool, slot),
-            root: Arc::new(Node::Leaf(Leaf::default())),
-            maximum: None,
-            _pin: None,
-            depth: 1,
+            tree: Owned(Arc::new(tree)),
+            counts,
+            highest: Vec::new(),
             len: 0,
-            live: 0,
+            payload: 0,
+            used: 0,
+            granted: 0,
             budget,
             last_seq,
-            detached: 0,
-            views: VecDeque::new(),
-            recent: Mutex::default(),
-            family: Arc::new(()),
-            credit: Credit::new(pool.ledger()),
         }
     }
 
-    /// Moves the snapshots taken since the last change to `views`, so that
-    /// none is handed out again once the table changes.
-    fn settle_views(&mut self) {
-        let recent = self
-            .recent
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !recent.views.is_empty() {
-            self.views.retain(View::is_alive);
-            self.views.extend(recent.views.drain(..));
-            recent.latest = Weak::new();
-        }
-    }
-
-    fn pinned(&self) -> usize {
-        self.views
-            .iter()
-            .find(|view| view.is_alive())
-            .map_or(0, |view| self.detached - view.mark)
-    }
-
-    /// Whether `key` has a slot, and what writing it would detach: every
-    /// node from the first shared one down. Others can only drop references,
-    /// so the write itself detaches no more than this.
-    fn plan(&self, key: Key<'_>) -> (bool, usize) {
-        note_descent();
-        let (mut node, mut shared, mut detach) = (&self.root, false, 0);
-        loop {
-            shared |= Arc::strong_count(node) > 1;
-            if shared {
-                detach += NODE_BYTES;
-            }
-            match &**node {
-                Node::Branch(branch) => node = branch.child(branch.route(key, &self.arena)),
-                Node::Leaf(leaf) => return (leaf.search(key, &self.arena).is_ok(), detach),
-            }
-        }
-    }
-
-    /// The most nodes one write can detach: every node on its path. Nodes a
-    /// write creates are its own, so a path holds no more shared nodes than
-    /// the tree had levels before the write.
-    fn detach_bound(&self) -> usize {
-        self.depth * NODE_BYTES
+    fn charged(&self) -> usize {
+        self.used + self.len * ENTRY_OVERHEAD
     }
 
     fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
@@ -703,155 +212,71 @@ impl Table {
             return Err(TableError::SequenceNotIncreasing { seq, last });
         }
         // Both lengths are within the limits above, so this cannot overflow.
-        let appended = key.len() + value_len;
-        let charge = appended + ENTRY_OVERHEAD;
+        let charge = key.len() + value_len + ENTRY_OVERHEAD;
         if charge > self.budget {
             return Err(TableError::RecordExceedsBudget {
                 charge,
                 budget: self.budget,
             });
         }
-        self.settle_views();
-        while self.views.front().is_some_and(|view| !view.is_alive()) {
-            self.views.pop_front();
-        }
-        let available = self.budget.saturating_sub(self.memory().charged);
-        // An upper bound that needs no descent: a new entry and, while another
-        // tree may share storage, every node on the path and the partial
-        // chunk. Only when it does not fit is the exact charge planned, so
-        // refusals follow the exact charge.
-        let shared = !self.views.is_empty() || Arc::get_mut(&mut self.family).is_none();
-        let bound = if shared {
-            charge + self.detach_bound() + self.arena.copy_charge(appended)
-        } else {
-            charge
-        };
-        let reserve = if bound <= available {
-            bound
-        } else {
-            let (found, detach) = self.plan(key);
-            let needed = appended
-                + usize::from(!found) * ENTRY_OVERHEAD
-                + detach
-                + self.arena.copy_charge(appended);
-            if needed > available {
-                return Err(TableError::BudgetExceeded { needed, available });
-            }
-            needed
-        };
-        self.credit.reserve(reserve);
-        note_descent();
-        // One comparison bypasses every search on an ascending write,
-        // including nodes with no upper bound to shorten their heads.
-        let append = self.maximum.is_none_or(|last| {
-            #[cfg(feature = "diagnostics")]
-            work::compare(true);
-            key.order(self.arena.get(last)).is_lt()
-        });
-        let (slot, copied) = Slot::new(key, seq, bytes, &mut self.arena);
-        self.detached += copied;
-        if append {
-            self.maximum = Some(slot.key_location());
-        }
-        let (released, split) = insert(
-            &mut self.root,
-            key,
-            slot,
-            append,
-            Bounds::default(),
-            &mut self.detached,
-            &self.arena,
-        );
-        if let Some((separator, right)) = split {
-            let mut root = Branch::new(Arc::clone(&self.root));
-            root.add(0, separator, right, &self.arena);
-            self.root = Arc::new(Node::Branch(root));
-            self.depth += 1;
-            assert!(self.depth < MAX_DEPTH, "a budget cannot fill a deeper tree");
-        }
-        match released {
-            Some(old_value_len) => self.live = self.live - old_value_len + value_len,
-            None => {
-                self.len += 1;
-                self.live += charge;
-            }
-        }
+        self.add(key, seq, bytes)?;
         self.last_seq = Some(seq);
-        self.credit
-            .spent(self.arena.used() + self.len * ENTRY_OVERHEAD, self.detached);
         Ok(())
     }
 
-    fn get(&self, key: Key<'_>) -> Option<Version<'_>> {
-        let mut node = &*self.root;
-        loop {
-            match node {
-                Node::Branch(branch) => node = branch.child(branch.route(key, &self.arena)),
-                Node::Leaf(leaf) => {
-                    let slot = &leaf.slots[leaf.search(key, &self.arena).ok()?];
-                    return Some(Version {
-                        seq: slot.seq,
-                        value: slot.value(&self.arena),
-                    });
-                }
-            }
+    fn add(&mut self, key: Key<'_>, seq: u64, value: Option<&[u8]>) -> Result<(), TableError> {
+        // One comparison bypasses every search on an ascending write,
+        // including nodes with no upper bound to shorten their heads.
+        let last = self.len == 0 || {
+            #[cfg(feature = "diagnostics")]
+            work::compare(false);
+            key.order(&self.highest).is_lt()
+        };
+        let tree = &self.tree.0;
+        let place = tree.locate(key, last);
+        let payload = key.len() + value.map_or(0, <[u8]>::len);
+        let new = place.row.is_none();
+        let needed = payload
+            + if new {
+                ENTRY_OVERHEAD
+            } else {
+                arena::REPLACING
+            };
+        let available = self.budget.saturating_sub(self.charged());
+        if needed > available {
+            return Err(TableError::BudgetExceeded { needed, available });
         }
-    }
-
-    fn iter_from(&self, start: Key<'_>) -> Records<'_> {
-        let mut path = [None; MAX_DEPTH];
-        let mut depth = 0;
-        let mut node = &*self.root;
-        loop {
-            match node {
-                Node::Branch(branch) => {
-                    let at = branch.route(start, &self.arena);
-                    path[depth] = Some((branch, at));
-                    depth += 1;
-                    node = branch.child(at);
-                }
-                Node::Leaf(leaf) => {
-                    let at = leaf.search(start, &self.arena).unwrap_or_else(|at| at);
-                    return Records {
-                        arena: &self.arena,
-                        path,
-                        depth,
-                        leaf,
-                        at,
-                    };
-                }
-            }
+        let charged = self.charged() + needed;
+        if charged > self.granted {
+            self.granted = tree.credit().grow(charged);
         }
-    }
-
-    /// A tree sharing every node with this one, which this table's later
-    /// writes do not change.
-    fn share(&self, credit: Credit, pin: Arc<()>) -> Self {
-        Self {
-            arena: self.arena.clone(),
-            root: Arc::clone(&self.root),
-            maximum: self.maximum,
-            _pin: Some(pin),
-            depth: self.depth,
-            len: self.len,
-            live: self.live,
-            budget: self.budget,
-            last_seq: self.last_seq,
-            detached: 0,
-            views: VecDeque::new(),
-            recent: Mutex::default(),
-            family: Arc::clone(&self.family),
-            credit,
+        if new {
+            self.len += 1;
+            self.used += payload;
+        } else {
+            self.used += needed;
+            let records = tree.arena().reading();
+            let old = records.record(place.row);
+            self.payload -= match old.value {
+                Value::Bytes(value) => old.key.len() + value.len(),
+                Value::Tombstone => old.key.len(),
+            };
         }
+        self.payload += payload;
+        if last {
+            self.highest.clear();
+            self.highest.extend_from_slice(key.prefix);
+            self.highest.extend_from_slice(key.key);
+        }
+        tree.put(&place, key, seq, value, &mut self.counts);
+        Ok(())
     }
 
     fn memory(&self) -> MemoryUsage {
-        let pinned = self.pinned();
         MemoryUsage {
-            payload: self.live - self.len * ENTRY_OVERHEAD,
-            arena_bytes: self.arena.used(),
-            charged: self.arena.used() + self.len * ENTRY_OVERHEAD + pinned,
-            pinned,
+            payload: self.payload,
+            arena_bytes: self.used,
+            charged: self.charged(),
             budget: self.budget,
         }
     }
@@ -873,15 +298,12 @@ impl fmt::Debug for Table {
 pub struct MemoryUsage {
     /// Key and value bytes of the table's entries.
     pub payload: usize,
-    /// Arena bytes used, including overwritten keys/values and deletes.
-    /// Unused chunk capacity is reported in the engine pool counters.
+    /// Arena bytes used, including replaced keys and values, what links them,
+    /// and deletes. Unused chunk capacity is reported in the engine pool
+    /// counters.
     pub arena_bytes: usize,
-    /// Bytes charged against the budget, pinned bytes included.
+    /// Bytes charged against the budget.
     pub charged: usize,
-    /// The part of `charged` that only snapshots of the table still need:
-    /// nodes and used arena bytes its writes copied since the oldest live
-    /// snapshot. See [Memory](crate::engine#memory).
-    pub pinned: usize,
     /// The table's budget.
     pub budget: usize,
 }
@@ -914,10 +336,10 @@ pub enum TableError {
         /// The table's budget.
         budget: usize,
     },
-    /// The update does not fit now. A new table may admit it, and so may this
-    /// one once its snapshots are dropped; arena garbage is never reclaimed here.
+    /// The update does not fit. A new table may admit it: this one never
+    /// reclaims what was replaced.
     BudgetExceeded {
-        /// Appended bytes and node overhead the update needs, including bytes it would pin.
+        /// Appended bytes and overhead the update needs.
         needed: usize,
         /// Bytes remaining in the budget.
         available: usize,
@@ -1013,29 +435,6 @@ impl Memtable {
         self.0.write(key, seq, value)
     }
 
-    /// Returns the latest update of `key`, which may be a tombstone, or `None`
-    /// if the table holds nothing for it.
-    #[cfg(test)]
-    pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
-        self.0.get(Key::plain(key))
-    }
-
-    /// [`get`](Self::get) for a prefixed key.
-    pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
-        self.0.get(key)
-    }
-
-    /// Returns each key's latest update, in ascending key order.
-    #[cfg(test)]
-    pub fn iter(&self) -> Records<'_> {
-        self.0.iter_from(Key::plain(&[]))
-    }
-
-    /// [`iter_from`](Self::iter_from) for a prefixed key.
-    pub(crate) fn iter_from_in(&self, start: Key<'_>) -> Records<'_> {
-        self.0.iter_from(start)
-    }
-
     /// Returns the number of keys held, including tombstones.
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -1048,7 +447,6 @@ impl Memtable {
     }
 
     /// Returns the sequence number every update must exceed, if any.
-    #[cfg(test)]
     pub fn last_seq(&self) -> Option<u64> {
         self.0.last_seq
     }
@@ -1058,75 +456,144 @@ impl Memtable {
         self.0.memory()
     }
 
-    /// Whether batch admission must allow for copy-on-write storage.
-    pub(crate) fn has_shared_storage(&mut self) -> bool {
-        // The uniqueness check synchronizes with snapshot teardown. Its
-        // family reference is released after its nodes and pages.
-        Arc::get_mut(&mut self.0.family).is_none()
-    }
-
-    /// What `ops` more updates can copy while a snapshot shares the table,
-    /// without descending it: every node on each one's path and the shared
-    /// partial chunk, which is copied at most once.
-    pub(crate) fn shared_write_bound(&self, ops: usize) -> usize {
-        ops.saturating_mul(self.0.detach_bound())
-            .saturating_add(self.0.arena.copy_charge(1))
-    }
-
-    /// A conservative upper bound on the charge of one additional update,
-    /// split into its per-operation cost (including nodes a live snapshot
-    /// could pin) and the one-time copy of a shared active arena chunk.
-    pub(crate) fn write_charge(&self, key: Key<'_>, value: Value<'_>) -> (usize, usize) {
-        let bytes = match value {
-            Value::Bytes(bytes) => bytes.len(),
-            Value::Tombstone => 0,
-        };
-        let len = key.len().saturating_add(bytes);
-        let op = len
-            .saturating_add(ENTRY_OVERHEAD)
-            .saturating_add(self.0.plan(key).1);
-        (op, self.0.arena.copy_charge(len))
-    }
-
-    /// Shares every tree node and copies the arena chunk handles, leaving the
-    /// table writable. Later updates do not change the snapshot; what
-    /// they copy or replace for it is charged to this table as
-    /// [`pinned`](MemoryUsage::pinned) until the snapshot is dropped.
-    ///
-    /// Needs only shared access, so snapshots may be taken concurrently with
-    /// each other and with reads. Until the table changes, every snapshot is
-    /// the same one while any holder keeps it.
-    pub fn snapshot(&self) -> Arc<FrozenMemtable> {
-        let table = &self.0;
-        let mut recent = table.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(snapshot) = recent.latest.upgrade() {
-            return snapshot;
+    /// The table as it is now, whatever is written to it later.
+    pub(crate) fn view(&self) -> TableView {
+        TableView {
+            bound: self.0.last_seq.unwrap_or(0),
+            ..self.latest()
         }
-        recent.views.retain(View::is_alive);
-        let live = table.arena.used() + table.len * ENTRY_OVERHEAD;
-        let pin = Arc::new(());
-        recent.views.push(View {
-            pin: Arc::downgrade(&pin),
-            mark: table.detached,
-        });
-        let credit = table.credit.view(table.detached, live);
-        let snapshot = Arc::new(FrozenMemtable {
-            table: table.share(credit, pin),
-        });
-        recent.latest = Arc::downgrade(&snapshot);
-        snapshot
     }
 
-    /// Ends the table's mutable life, in constant time and without copying.
+    /// The table with every update, also those still to come.
+    pub(crate) fn latest(&self) -> TableView {
+        TableView {
+            tree: Arc::clone(&self.0.tree.0),
+            bound: u64::MAX,
+        }
+    }
+
+    /// Return unused credit and make the next insertion buy its own.
+    pub(crate) fn return_unused_credit(&mut self) {
+        self.0.granted = self.0.charged();
+        self.0.tree.0.credit().settle(self.0.granted);
+    }
+
+    /// Ends the table's mutable life, without copying.
     pub fn freeze(mut self) -> FrozenMemtable {
-        self.0.settle_views();
-        self.0.credit.freeze();
+        self.0.tree.0.arena().seal();
+        self.return_unused_credit();
         FrozenMemtable { table: self.0 }
     }
 }
 
-/// A memtable that cannot change: a frozen table, or a snapshot of a
-/// table that may still be written.
+#[inline]
+fn get<R>(tree: &Tree, bound: u64, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
+    let records = tree.arena().reading();
+    let row = records.version(tree.find(key, &records)?, bound)?;
+    let Record { seq, value, .. } = records.record(row);
+    Some(read(Version { seq, value }))
+}
+
+/// A table as of one sequence number: later updates are not in it. Shares
+/// the table, which may still be written.
+#[derive(Clone)]
+pub(crate) struct TableView {
+    tree: Arc<Tree>,
+    bound: u64,
+}
+
+impl TableView {
+    /// Calls `read` with the latest update of `key` in this view, which may be
+    /// a tombstone, if there is one. The page the table is filling may be
+    /// locked meanwhile, so `read` must not wait for anything.
+    #[inline]
+    pub(crate) fn read<R>(&self, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
+        get(&self.tree, self.bound, key, read)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound(&self) -> u64 {
+        self.bound
+    }
+
+    /// How many handles there are to the table.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.tree)
+    }
+
+    /// Whether both views show the same state of the same table.
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.tree, &other.tree) && self.bound == other.bound
+    }
+
+    /// Limits the view to the updates up to sequence number `bound`.
+    #[inline]
+    pub(crate) fn set_bound(&mut self, bound: u64) {
+        self.bound = bound;
+    }
+
+    /// Puts `cursor` before the first key at or above `start`.
+    #[inline]
+    pub(crate) fn seek(&self, start: Key<'_>, cursor: &mut Cursor) {
+        cursor.0.seek(&self.tree, start);
+    }
+
+    /// Moves `cursor` to its next update and returns whether there was one.
+    #[inline]
+    pub(crate) fn advance(&self, cursor: &mut Cursor) -> bool {
+        cursor.0.advance(&self.tree, self.bound)
+    }
+
+    /// The update `cursor` is at: none before the first
+    /// [`advance`](Self::advance) and after the last.
+    #[inline]
+    pub(crate) fn record<'a>(&'a self, cursor: &'a Cursor) -> Option<Record<'a>> {
+        cursor.0.record(&self.tree)
+    }
+
+    /// Calls `visit` with each update at or above `start`, in ascending key
+    /// order, until it returns an answer.
+    pub(crate) fn find_from<R>(
+        &self,
+        start: Key<'_>,
+        mut visit: impl FnMut(Record<'_>) -> Option<R>,
+    ) -> Option<R> {
+        let mut cursor = Cursor::default();
+        self.seek(start, &mut cursor);
+        while self.advance(&mut cursor) {
+            if let Some(found) = visit(self.record(&cursor)?) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+impl fmt::Debug for TableView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableView")
+            .field("bound", &self.bound)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A position in the updates of a [`TableView`], in ascending key order.
+/// The view lends one update at a time from it, because the table may still
+/// be filling the memory behind it.
+#[derive(Default)]
+pub(crate) struct Cursor(Position);
+
+impl Cursor {
+    /// Heap bytes this keeps for its next use.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
+    }
+}
+
+/// A memtable that cannot change. Its pages are all sealed, so its records
+/// are borrowed from it.
 #[derive(Debug)]
 pub struct FrozenMemtable {
     table: Table,
@@ -1134,139 +601,101 @@ pub struct FrozenMemtable {
 
 impl FrozenMemtable {
     /// A frozen table of `records`, whose stored keys must ascend strictly,
-    /// in any sequence order. It is built leaf by leaf, so every node off the
-    /// right edge is full, and its last sequence number is the highest of
-    /// theirs. Charged like a table that admitted them by writes.
+    /// in any sequence order. Every node off the right edge is full, and its
+    /// last sequence number is the highest of theirs. Charged like a table
+    /// that admitted them by writes.
     pub(crate) fn from_sorted<'a>(
         records: impl IntoIterator<Item = Record<'a>>,
         pool: &ChunkPool,
         slot: usize,
     ) -> Self {
-        let mut table = Table::new(0, None, pool, slot);
-        // One tree level at a time: its nodes and the first key of each but
-        // the first.
-        let mut level = Vec::new();
-        let mut separators = Vec::new();
-        let mut leaf = Leaf::default();
-        let mut low = Location::default();
-        let mut previous: Option<&[u8]> = None;
+        let mut table = Table::new(usize::MAX, None, pool, slot);
         for record in records {
-            assert!(
-                previous.is_none_or(|key| key < record.key),
-                "keys ascend strictly"
-            );
-            previous = Some(record.key);
             let value = match record.value {
                 Value::Bytes(bytes) => Some(bytes),
                 Value::Tombstone => None,
             };
             let key = Key::plain(record.key);
-            let slot = Slot::new(key, record.seq, value, &mut table.arena).0;
-            if leaf.len() == NODE_CAPACITY {
-                let high = slot.key_location();
-                leaf.set_bounds(Bounds { low, high }, &table.arena);
-                level.push(Arc::new(Node::Leaf(std::mem::take(&mut leaf))));
-                separators.push(high);
-                low = high;
-            }
-            leaf.add(leaf.len(), key, slot);
-            table.maximum = Some(slot.key_location());
-            table.len += 1;
-            table.live += key.len() + value.map_or(0, <[u8]>::len) + ENTRY_OVERHEAD;
+            assert!(
+                table.len == 0 || key.order(&table.highest).is_lt(),
+                "keys ascend strictly"
+            );
+            table
+                .add(key, record.seq, value)
+                .expect("the budget is unlimited");
             table.last_seq = table.last_seq.max(Some(record.seq));
         }
-        level.push(Arc::new(Node::Leaf(leaf)));
-        while level.len() > 1 {
-            let (mut children, mut keys) = (level.into_iter(), separators.into_iter());
-            (level, separators) = (Vec::new(), Vec::new());
-            let mut low = Location::default();
-            while let Some(first) = children.next() {
-                let mut branch = Branch::new(first);
-                for child in children.by_ref().take(NODE_CAPACITY - 1) {
-                    branch.add(
-                        branch.len() - 1,
-                        keys.next().expect("separator"),
-                        child,
-                        &table.arena,
-                    );
-                }
-                if let Some(high) = keys.next() {
-                    branch.set_bounds(Bounds { low, high }, &table.arena);
-                    separators.push(high);
-                    low = high;
-                }
-                level.push(Arc::new(Node::Branch(branch)));
-            }
-            table.depth += 1;
-        }
-        assert!(
-            table.depth < MAX_DEPTH,
-            "a budget cannot fill a deeper tree"
-        );
-        table.root = level.pop().expect("a tree has a root");
-        table.budget = table.live;
-        table
-            .credit
-            .spent(table.arena.used() + table.len * ENTRY_OVERHEAD, 0);
+        table.budget = table.charged();
         Memtable(table).freeze()
     }
 
-    /// Moves this family's charge when the table leaves the visible cohorts.
+    /// Moves this table's charge when it leaves the visible cohorts.
     pub(crate) fn retire(&self) {
-        self.table.credit.retire();
+        self.table.tree.0.credit().retire();
     }
+
+    /// The whole table, shared.
+    pub(crate) fn view(&self) -> TableView {
+        TableView {
+            tree: Arc::clone(&self.table.tree.0),
+            bound: u64::MAX,
+        }
+    }
+
     /// Returns the latest update of `key`, which may be a tombstone, or `None`
     /// if the table holds nothing for it.
     #[cfg(test)]
     pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
-        self.table.get(Key::plain(key))
+        self.get_in(Key::plain(key))
     }
 
-    /// [`get`](Self::get) for a prefixed key.
+    /// The latest update of a prefixed key.
+    #[cfg(test)]
     pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
-        self.table.get(key)
+        let tree = &self.table.tree.0;
+        let record = self.borrow(tree.find(key, &tree.arena().reading())?);
+        Some(Version {
+            seq: record.seq,
+            value: record.value,
+        })
+    }
+
+    fn borrow(&self, row: arena::Row) -> Record<'_> {
+        (self.table.tree.0.arena().borrow(row)).expect("a frozen table's pages are sealed")
     }
 
     /// Returns each key's latest update, in ascending key order.
+    #[cfg(test)]
     pub fn iter(&self) -> Records<'_> {
-        self.table.iter_from(Key::plain(&[]))
+        self.iter_from_in(Key::plain(&[]))
     }
 
     /// Returns each update whose key is at or above `start`, in ascending key
     /// order.
     #[cfg(test)]
     pub fn iter_from(&self, start: &[u8]) -> Records<'_> {
-        self.table.iter_from(Key::plain(start))
+        self.iter_from_in(Key::plain(start))
     }
 
-    /// [`iter_from`](Self::iter_from) for a prefixed key.
+    /// Each update at or above a prefixed key, in ascending key order.
     pub(crate) fn iter_from_in(&self, start: Key<'_>) -> Records<'_> {
-        self.table.iter_from(start)
+        Records {
+            table: self,
+            rows: self.table.tree.0.rows_from(start),
+        }
+    }
+
+    /// Greatest stored key strictly below the exclusive end of a prefix.
+    pub(crate) fn before(&self, end: &[u8]) -> Option<&[u8]> {
+        let row = self.table.tree.0.before(Key::plain(end))?;
+        Some(self.borrow(row).key)
     }
 
     /// Stored keys, ascending, that cut it into parts of about equal record
     /// counts: the separators of the first branch level with `want` of them.
     pub(crate) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
-        let (mut level, mut keys) = (vec![&*self.table.root], Vec::new());
-        while keys.len() < want
-            && let Node::Branch(_) = level[0]
-        {
-            let branches = level.iter().map(|node| match node {
-                Node::Branch(branch) => branch,
-                Node::Leaf(_) => unreachable!("every leaf is at one depth"),
-            });
-            keys = (branches.clone())
-                .flat_map(|b| {
-                    b.separators[..b.len() - 1]
-                        .iter()
-                        .map(|&k| self.table.arena.get(k))
-                })
-                .collect();
-            level = branches
-                .flat_map(|b| (0..b.len()).map(move |i| &**b.child(i)))
-                .collect();
-        }
-        keys
+        let rows = self.table.tree.0.separators(want).into_iter();
+        rows.map(|row| self.borrow(row).key).collect()
     }
 
     /// Returns the number of keys held, including tombstones.
@@ -1285,15 +714,14 @@ impl FrozenMemtable {
         self.table.last_seq
     }
 
-    /// Returns the table's memory accounting. A frozen table still reports
-    /// what its earlier snapshots pin; a snapshot reports no pinned bytes.
+    /// Returns the table's memory accounting.
     pub fn memory(&self) -> MemoryUsage {
         self.table.memory()
     }
 
-    /// Observes this family's charge after publication, until its last view drops.
+    /// Observes this table's charge after publication, until its last view drops.
     pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
-        self.table.credit.retained()
+        self.table.tree.0.credit().retained()
     }
 
     /// Returns an iterator that builds this table's runs one at a time, with
@@ -1331,276 +759,32 @@ impl FrozenMemtable {
     }
 }
 
-/// Where a flush ends runs early, beside the target length: before the
-/// first record at or above each of `at`, as long as the run would hold at
-/// least `min_piece` bytes of input and the rest of the flush would too,
-/// and one target length of input is cut into at most `max_pieces` runs.
-/// Cuts change only how records are grouped into runs, never which records
-/// are written, so any keys are correct, current or stale.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlushCuts {
-    /// Ascending keys.
-    pub(crate) at: Vec<Vec<u8>>,
-    pub(crate) min_piece: usize,
-    pub(crate) max_pieces: usize,
-}
-
-/// One key space of a flush: the keys that start with `prefix`, built into
-/// runs of their own, without the prefix, and split at `cuts`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FlushSpace<'a> {
-    pub(crate) dictionaries: Option<&'a crate::run::CapturedDictionary>,
-    pub(crate) prefix: &'a [u8],
-    pub(crate) cuts: &'a FlushCuts,
-    /// The rule runs build their prefix filters by.
-    pub(crate) prefix_filter: crate::PrefixFilter,
-}
-
-/// What a flush built for one [`FlushSpace`].
-#[derive(Debug, Default)]
-pub(crate) struct SpaceRuns {
-    /// In key order.
-    pub(crate) runs: Vec<Run<Vec<u8>>>,
-    /// The input of the space's records in every table, counting a key once
-    /// per table that holds it, as run lengths count input.
-    pub(crate) logical: usize,
-}
-
-/// The space `key` belongs to and the key without its prefix. `spaces` are
-/// sorted by prefix, and no prefix starts another, so the only candidate is
-/// the last prefix at or below `key`. `current` remembers the last space
-/// found, which ascending keys mostly stay in.
-fn locate<'k>(
-    spaces: &[FlushSpace<'_>],
-    current: &mut Option<usize>,
-    key: &'k [u8],
-) -> Option<(usize, &'k [u8])> {
-    if let Some(at) = *current
-        && let Some(rest) = key.strip_prefix(spaces[at].prefix)
-    {
-        return Some((at, rest));
-    }
-    let at = spaces
-        .partition_point(|space| space.prefix <= key)
-        .checked_sub(1)?;
-    let rest = key.strip_prefix(spaces[at].prefix)?;
-    *current = Some(at);
-    Some((at, rest))
-}
-
-/// Min-heap entry for k-way flush merging: smallest key first, newest table wins ties.
-struct HeapEntry<'a>(Record<'a>, usize);
-
-impl PartialEq for HeapEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.1 == other.1 && self.0.key == other.0.key
-    }
-}
-impl Eq for HeapEntry<'_> {}
-impl Ord for HeapEntry<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .0
-            .key
-            .cmp(self.0.key)
-            .then_with(|| self.1.cmp(&other.1))
-    }
-}
-impl PartialOrd for HeapEntry<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn pop_and_advance<'a>(
-    heap: &mut std::collections::BinaryHeap<HeapEntry<'a>>,
-    iters: &mut [Records<'a>],
-) -> Option<Record<'a>> {
-    let mut top = heap.peek_mut()?;
-    let HeapEntry(record, table) = *top;
-    match iters[table].next() {
-        Some(next) => *top = HeapEntry(next, table),
-        None => drop(std::collections::binary_heap::PeekMut::pop(top)),
-    }
-    Some(record)
-}
-
-/// Builds runs from several frozen tables as if they were one, a separate
-/// set for each of `spaces`, splitting them as [`FrozenMemtable::flush_with`]
-/// does and at each space's cuts, from stored key `start` up to `end` (a
-/// narrower range than all keys needs spaces without cuts). `tables` is
-/// ordered oldest first, and where tables share a key the newest update is
-/// the one written. Records
-/// in no space are left out. The result is in the order of `spaces`, which
-/// are sorted by prefix, with prefixes of which none starts another.
-pub(crate) fn flush_merged(
-    tables: &[&FrozenMemtable],
-    target_run_len: usize,
-    encoding: Encoding,
-    target_block_compressed: usize,
-    spaces: &[FlushSpace<'_>],
-    (start, end): (&[u8], Option<&[u8]>),
-    pool: &ChunkPool,
-) -> Vec<SpaceRuns> {
-    let target = target_run_len.min(MAX_TARGET_RUN_LEN);
-    let mut out: Vec<SpaceRuns> = spaces.iter().map(|_| SpaceRuns::default()).collect();
-    // Input still to come in each space, for the rule that a cut leaves a
-    // piece after it: exact for one table, an overestimate where tables
-    // share keys.
-    let rests: Vec<usize> = if spaces.iter().all(|space| space.cuts.at.is_empty()) {
-        vec![0; spaces.len()]
-    } else if let [space] = spaces {
-        vec![
-            tables
-                .iter()
-                .map(|table| {
-                    (table.memory().payload + table.len() * RECORD_INPUT_OVERHEAD)
-                        .saturating_sub(table.len() * space.prefix.len())
-                })
-                .sum(),
-        ]
-    } else {
-        let mut rests = vec![0; spaces.len()];
-        for table in tables {
-            let mut current = None;
-            for record in table.iter() {
-                if let Some((at, key)) = locate(spaces, &mut current, record.key)
-                    && !spaces[at].cuts.at.is_empty()
-                {
-                    rests[at] += crate::run::input_len(key, record.value);
-                }
-            }
-        }
-        rests
-    };
-    let mut iters: Vec<_> = tables
-        .iter()
-        .map(|table| table.iter_from_in(Key::plain(start)))
-        .collect();
-    let mut heap = std::collections::BinaryHeap::with_capacity(iters.len());
-    for (table, iter) in iters.iter_mut().enumerate() {
-        if let Some(record) = iter.next() {
-            heap.push(HeapEntry(record, table));
-        }
-    }
-    let mut current = None;
-    // The space being built, its next cut, the input in the run being
-    // built, in the piece being built and still to come, and the runs
-    // begun in this target length.
-    let mut space = None::<usize>;
-    let (mut next_cut, mut input, mut piece, mut rest, mut pieces) = (0, 0, 0, 0, 1);
-    let mut builder = None::<RunBuilder>;
-    while let Some(record) = pop_and_advance(&mut heap, &mut iters) {
-        let stored = record.key;
-        if end.is_some_and(|end| stored >= end) {
-            break;
-        }
-        let located = locate(spaces, &mut current, stored);
-        while heap.peek().is_some_and(|other| other.0.key == stored) {
-            let older = pop_and_advance(&mut heap, &mut iters).expect("peeked entry");
-            if let Some((at, key)) = located {
-                out[at].logical += crate::run::input_len(key, older.value);
-            }
-        }
-        let Some((at, key)) = located else {
-            continue;
-        };
-        let len = crate::run::input_len(key, record.value);
-        out[at].logical += len;
-        if space != Some(at) {
-            if let Some(done) = space {
-                out[done]
-                    .runs
-                    .extend(builder.take().map(RunBuilder::finish));
-            }
-            space = Some(at);
-            (next_cut, input, piece, rest, pieces) = (0, 0, 0, rests[at], 1);
-        }
-        let cuts = spaces[at].cuts;
-        let mut cut = false;
-        while cuts.at.get(next_cut).is_some_and(|at| at.as_slice() <= key) {
-            next_cut += 1;
-            cut = true;
-        }
-        if cut
-            && builder.is_some()
-            && piece >= cuts.min_piece
-            && rest >= cuts.min_piece
-            && pieces < cuts.max_pieces
-        {
-            out[at].runs.extend(builder.take().map(RunBuilder::finish));
-            piece = 0;
-            pieces += 1;
-        }
-        builder
-            .get_or_insert_with(|| {
-                let mut builder = RunBuilder::in_pool(encoding, target_block_compressed, pool);
-                if let Some(context) = spaces[at].dictionaries {
-                    builder.set_captured(context);
-                }
-                builder.prefix_filter(spaces[at].prefix_filter, false);
-                builder
-            })
-            .add(key, record.seq, record.value)
-            .expect(FLUSHABLE);
-        (input, piece, rest) = (input + len, piece + len, rest.saturating_sub(len));
-        if input >= target {
-            // A full run starts the next target length with its own pieces.
-            out[at].runs.extend(builder.take().map(RunBuilder::finish));
-            (input, piece, pieces) = (0, 0, 1);
-        }
-    }
-    if let Some(done) = space {
-        out[done].runs.extend(builder.map(RunBuilder::finish));
-    }
-    out
-}
-
-/// Iterates a table's latest updates in ascending key order. Holds the path
-/// from the root inline, so creating one allocates nothing.
+/// Iterates a frozen table's latest updates in ascending key order. Holds a
+/// leaf at a time inline, so creating one allocates nothing.
 pub struct Records<'a> {
-    arena: &'a Arena,
-    /// Each branch above the leaf, root first, and the child taken.
-    path: [Option<(&'a Branch, usize)>; MAX_DEPTH],
-    depth: usize,
-    leaf: &'a Leaf,
-    at: usize,
+    table: &'a FrozenMemtable,
+    rows: Rows,
 }
 
 impl<'a> Iterator for Records<'a> {
     type Item = Record<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        while self.at == self.leaf.len() {
-            // Climb to the nearest branch with a child to the right, then
-            // descend to that child's first leaf.
-            loop {
-                let (branch, child) = self.path[self.depth.checked_sub(1)?]?;
-                if child + 1 < branch.len() {
-                    self.path[self.depth - 1] = Some((branch, child + 1));
-                    let mut node = &**branch.child(child + 1);
-                    while let Node::Branch(branch) = node {
-                        self.path[self.depth] = Some((branch, 0));
-                        self.depth += 1;
-                        node = branch.child(0);
-                    }
-                    let Node::Leaf(leaf) = node else {
-                        unreachable!("the loop above stops at a leaf")
-                    };
-                    self.leaf = leaf;
-                    self.at = 0;
-                    break;
-                }
-                self.depth -= 1;
-            }
-        }
-        let slot = &self.leaf.slots[self.at];
-        self.at += 1;
-        Some(Record {
-            key: slot.key(self.arena),
-            seq: slot.seq,
-            value: slot.value(self.arena),
-        })
+        let row = self.rows.next(&self.table.table.tree.0)?;
+        Some(self.table.borrow(row))
+    }
+}
+
+impl Records<'_> {
+    /// Touches the next key in the current leaf so its arena cache line is
+    /// already in flight before this iterator advances again.
+    #[inline]
+    pub(crate) fn touch_next_key(&self) -> u8 {
+        self.rows
+            .peek()
+            .and_then(|row| self.table.borrow(row).key.first().copied())
+            .unwrap_or(0)
     }
 }
 

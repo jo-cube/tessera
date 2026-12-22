@@ -55,7 +55,6 @@ pub(super) struct Shared {
     /// Set once every stripe is locked exclusively during [`Engine::close`],
     /// allowing cheap lock-free pre-checks before running caller callbacks.
     closed: std::sync::atomic::AtomicBool,
-    pub(super) pool: Arc<read::Pool>,
     /// The metadata of the latest committed checkpoint.
     metadata: Mutex<Option<Vec<u8>>>,
     #[cfg(feature = "diagnostics")]
@@ -73,8 +72,7 @@ impl Drop for DirectoryLock {
 
 #[derive(Default)]
 struct Workers {
-    compaction: Option<JoinHandle<()>>,
-    flush: Option<JoinHandle<()>>,
+    pool: Vec<JoinHandle<()>>,
 }
 
 impl Shared {
@@ -104,33 +102,18 @@ impl Shared {
         }
     }
 
-    /// Joins both workers, then the builder pool, reporting a worker's panic.
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.core.waves.stop();
+        for handle in workers.pool.drain(..) {
+            let _ = handle.join();
+        }
+        #[cfg(test)]
         self.core.cohorts.stop();
-        if let Some(signal) = &self.core.background {
-            signal.stop();
-            // Relief may be waiting on the ledger for a flush.
-            self.core.resources.changed();
-        }
-        if let Some(handle) = workers.flush.take() {
-            let _ = handle.join();
-        }
-        let flush_error = self.core.cohorts.failure();
-        if let Some(handle) = workers.compaction.take() {
-            // The thread catches its own panics, so joining cannot fail.
-            let _ = handle.join();
-        }
-        self.core.builders.stop();
-        if let Some(message) = self
-            .core
-            .background
-            .as_ref()
-            .and_then(|signal| signal.status().panic)
-        {
+        if let Some(message) = self.core.waves.panic_message() {
             return Err(BackgroundError::Panicked(message));
         }
-        flush_error.map_or(Ok(()), Err)
+        self.core.cohorts.failure().map_or(Ok(()), Err)
     }
 }
 
@@ -138,14 +121,14 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.core.stop_writers();
         let _ = self.stop_workers();
-        self.pool.clear();
+        self.core.reader_pool.clear();
         let caches = self
             .core
             .reader_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            *cache.cached.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            *cache.pins.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
 }
@@ -178,7 +161,10 @@ impl Engine {
     /// the next one.
     ///
     /// # Errors
-    /// [`ErrorKind::Config`] for invalid options, before `dir` is touched;
+    /// [`ErrorKind::Config`] for invalid options (checked before touching
+    /// `dir`) or a checkpoint from a different storage layout.
+    /// Wave recovery can return [`ErrorKind::MemoryLimit`] if the catalog
+    /// and recovery buffers exceed the limit.
     /// [`ErrorKind::Locked`] if another engine or process holds the lock;
     /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks;
     /// [`ErrorKind::Io`] if the directory or a file cannot be read or a
@@ -201,7 +187,7 @@ impl Engine {
             }
         };
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
-            Some((core, metadata)) => (core, metadata),
+            Some(recovered) => recovered,
             None => (Core::new(&options), None),
         };
         Self::start(core, &options, Some((dir.to_owned(), lock)), metadata)
@@ -215,7 +201,8 @@ impl Engine {
     /// worker thread cannot start.
     pub fn in_memory(options: Options) -> Result<Engine> {
         options.validate()?;
-        Self::start(Core::new(&options), &options, None, None)
+        let core = Core::new(&options);
+        Self::start(core, &options, None, None)
     }
 
     /// Starts the workers of `core`. On failure nothing is left running.
@@ -225,13 +212,7 @@ impl Engine {
         dir: Option<(PathBuf, DirectoryLock)>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
-        #[cfg(test)]
-        let enabled = options.background_compaction.is_some();
-        #[cfg(not(test))]
-        let enabled = {
-            let _ = options;
-            true
-        };
+        let _ = options;
         let core = Arc::new(core);
         let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
@@ -242,20 +223,17 @@ impl Engine {
             workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
-            pool: Arc::new(read::Pool::new(core.chunks.ledger())),
             metadata: Mutex::new(metadata),
             #[cfg(feature = "diagnostics")]
             last_checkpoint: Mutex::new(None),
         });
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
-        core.builders
-            .start(core.background_threads)
-            .map_err(OpenError::Worker)?;
-        if enabled {
-            workers.compaction = Some(worker::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
+        for index in 0..core.background_threads {
+            workers
+                .pool
+                .push(waves::start(core.clone(), index).map_err(OpenError::Worker)?);
         }
-        workers.flush = Some(flusher::start(Arc::clone(&core)).map_err(OpenError::Worker)?);
         drop(workers);
         Ok(Engine { core, shared })
     }
@@ -305,12 +283,8 @@ impl Engine {
             );
             return Ok(self.handle(id, space));
         }
-        let id = state.create_keyspace(
-            name,
-            self.core.level_ratio,
-            options.prefix_filter,
-            &self.core.gates.dir_version,
-        )?;
+        let id =
+            state.create_keyspace(name, options.prefix_filter, &self.core.gates.dir_version)?;
         Ok(self.handle(id, &state.keyspaces[&id]))
     }
 
@@ -331,12 +305,7 @@ impl Engine {
         if let Some(&id) = state.names.get(name) {
             return Ok(Some(self.handle(id, &state.keyspaces[&id])));
         }
-        let id = state.create_keyspace(
-            name,
-            self.core.level_ratio,
-            PrefixFilter::None,
-            &self.core.gates.dir_version,
-        )?;
+        let id = state.create_keyspace(name, PrefixFilter::None, &self.core.gates.dir_version)?;
         Ok(Some(self.handle(id, &state.keyspaces[&id])))
     }
 
@@ -411,10 +380,10 @@ impl Engine {
     /// [`Options::memtable_size`]; [`ErrorKind::MemoryLimit`] when admission
     /// cannot reclaim memory; [`ErrorKind::KeyspaceDropped`] or
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
-    /// [`ErrorKind::Corruption`] if a synchronous compaction during admission
-    /// encounters damaged or conflicting runs; [`ErrorKind::Background`] if
-    /// the write-queue applier running this write's group panicked;
-    /// [`ErrorKind::Stopped`] after [`Engine::close`].
+    /// [`ErrorKind::Corruption`] if a worker reports damaged or conflicting
+    /// runs during admission. [`ErrorKind::Background`] indicates a worker
+    /// failure such as a repeated panic, or a panic in the writer applying
+    /// this group. Returns [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
     /// Panics if the state lock is poisoned or a synchronous build panics.
@@ -435,14 +404,11 @@ impl Engine {
     /// atomic and admitted like a write of its own. Other writes may apply
     /// between parts, and a read, [`Snapshot`] or checkpoint taken during
     /// the call may hold any parts applied so far: a later operation without
-    /// an earlier one. A call takes [`Engine::write`]'s path when it meets
-    /// no other `write_each` call in flight, or when its batch has 32
-    /// operations or more, or is large enough that [`Engine::write`] may
-    /// build it into runs. An empty batch changes nothing.
+    /// an earlier one. Do not rely on a batch of any size applying whole; some
+    /// do, including single-partition batches. An empty
+    /// batch changes nothing.
     ///
-    /// Where updates can be grouped, larger [`Engine::write`] batches are
-    /// usually faster, and with only two concurrent callers `write_each` may
-    /// gain nothing or lose a little.
+    /// Larger batches are faster than smaller ones here too.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -470,12 +436,8 @@ impl Engine {
     /// # Ok::<(), tessera::Error>(())
     /// ```
     pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
-        let all = |error: Error| error.with_unapplied(error::Unapplied::all(batch.len()));
-        let _entered = match self.core.each_route(batch) {
-            each::Route::Atomic(_entered) => return self.write(batch).map_err(all),
-            each::Route::Sliced(entered) => entered,
-        };
-        {
+        let all = |error: Error| error.with_unapplied((0..batch.len()).collect());
+        if batch.multi_partition {
             let _open = self.shared.enter().map_err(all)?;
             batch.check_engine(self.shared.id).map_err(all)?;
             if let Some(result) = self.core.write_each(batch) {
@@ -605,10 +567,11 @@ impl Engine {
             .iter()
             .map(|(name, id)| {
                 let space = &state.keyspaces[id];
+                let (_, stored, logical_bytes) = self.core.storage(*id, space);
                 KeyspaceStats {
                     name: name.to_string(),
-                    stored_bytes: space.run_bytes + space.dictionary_storage(),
-                    logical_bytes: space.runs.backings.logical,
+                    stored_bytes: stored,
+                    logical_bytes,
                 }
             })
             .collect();
@@ -620,7 +583,7 @@ impl Engine {
             memory_limit: self.core.memory_limit,
             stored_bytes,
             logical_bytes,
-            snapshot_bytes: usage.snapshots,
+            snapshot_bytes: usage.snapshots + self.core.waves.retained().bytes,
             block_cache_hits: blocks.map_or(0, |b| b.hits),
             block_cache_misses: blocks.map_or(0, |b| b.misses),
             block_cache_bytes: blocks.map_or(0, |b| b.bytes),
@@ -634,7 +597,7 @@ impl Engine {
     }
 
     /// Closes the engine: cancels waiting writers, drains operations in progress,
-    /// stops both workers and releases the directory lock. Writes, latest-state reads,
+    /// stops the worker pool and releases the directory lock. Writes, latest-state reads,
     /// keyspace changes and checkpoints through other handles then fail with
     /// [`ErrorKind::Stopped`]. Snapshots, and readers of them, keep working,
     /// and [`Engine::snapshot`], [`Engine::stats`], [`Engine::keyspaces`] and
@@ -671,6 +634,11 @@ impl Engine {
                 false
             }
         };
+        // Registration precedes checking closed under the reader's
+        // own gate. Registrations missed here therefore see closed.
+        for cache in self.core.live_readers() {
+            drop(cache.reading.lock().unwrap_or_else(PoisonError::into_inner));
+        }
         let stopped = self.shared.stop_workers();
         drop(
             self.shared
@@ -851,10 +819,11 @@ impl Keyspace {
         let space = state
             .keyspace(self.id)
             .map_err(|error| self.named(error.into()))?;
+        let (_, stored, logical_bytes) = self.shared.core.storage(self.id, space);
         Ok(KeyspaceStats {
             name: self.name.to_string(),
-            stored_bytes: space.run_bytes + space.dictionary_storage(),
-            logical_bytes: space.runs.backings.logical,
+            stored_bytes: stored,
+            logical_bytes,
         })
     }
 }
@@ -876,7 +845,7 @@ pub struct Stats {
     /// and indexes, shared dictionaries and prepared tables, retained snapshot
     /// sources, real build output, admitted workspace (including dictionary
     /// training), unused checked-out pool capacity, record- and block-cache
-    /// entries, directory pages and idle reader buffers, including unused
+    /// entries, catalog pages and idle reader buffers, including unused
     /// active memtable credit. Free pool chunks are not charged: the limit
     /// sets a share aside for them. An admission budget, not a process
     /// memory figure.
@@ -893,7 +862,7 @@ pub struct Stats {
     pub logical_bytes: usize,
     /// Retired runs and memtables held outside the live catalog (by snapshots,
     /// scans, dropped keyspaces and transient publication cleanup); excludes
-    /// live-memtable pinned history and retired dictionaries.
+    /// retired dictionaries.
     pub snapshot_bytes: usize,
     /// Point-read blocks found in the block cache, without decompressing.
     pub block_cache_hits: u64,
@@ -945,8 +914,8 @@ impl Engine {
         self.core.complete_compaction()
     }
 
-    pub(crate) fn background_status(&self) -> Option<BackgroundStatus> {
-        self.core.background.as_ref().map(|signal| signal.status())
+    pub(crate) fn background_status(&self) -> BackgroundStatus {
+        self.core.waves.status()
     }
 
     /// Writes `batch`, strictly sorted, directly into runs, returning its
@@ -1228,14 +1197,7 @@ mod close_tests {
             "tessera-concurrent-close-{:032x}",
             checkpoint::new_run_id()
         ));
-        let engine = Engine::open(
-            &dir,
-            Options {
-                background_compaction: None,
-                ..Options::default()
-            },
-        )
-        .unwrap();
+        let engine = Engine::open(&dir, Options::default()).unwrap();
         let ks = engine.ks();
         ks.put(b"k", b"v").unwrap();
         drop(ks);
@@ -1249,7 +1211,7 @@ mod close_tests {
         }));
         {
             let mut parts = engine.core.write_all_partitions();
-            engine.core.freeze_cohort(&mut parts, false, false);
+            engine.core.freeze_cohort(&mut parts, false);
         }
         flush_started_rx.recv().unwrap();
 
@@ -1290,13 +1252,7 @@ mod close_tests {
                     }
                 })?;
                 let _ = c2_returned_tx.send(());
-                let reopened = Engine::open(
-                    &reopen_dir,
-                    Options {
-                        background_compaction: None,
-                        ..Options::default()
-                    },
-                )?;
+                let reopened = Engine::open(&reopen_dir, Options::default())?;
                 reopened.close()
             });
 

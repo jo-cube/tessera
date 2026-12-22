@@ -179,9 +179,6 @@ impl Store {
                 .checked_mul(1 << 20)
                 .expect("memtable size fits usize");
         }
-        if let Ok(ratio) = std::env::var("TESSERA_BENCH_LEVEL_RATIO") {
-            options.level_ratio = ratio.parse().expect("integer level ratio");
-        }
         if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
             options.background_threads = threads.parse().expect("integer builder count");
         }
@@ -214,11 +211,8 @@ impl Store {
     pub fn tessera() -> Self {
         let options = Self::tessera_options();
         eprintln!(
-            "Tessera: level_ratio={}, background_threads={}, compression={:?}, record_cache_size={}",
-            options.level_ratio,
-            options.background_threads,
-            options.compression,
-            options.record_cache_size
+            "Tessera: background_threads={}, compression={:?}, record_cache_size={}",
+            options.background_threads, options.compression, options.record_cache_size
         );
         let engine = Engine::in_memory(options).unwrap();
         let ks = engine.keyspace("bench").unwrap();
@@ -434,7 +428,7 @@ impl Store {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         e.wait_for_compaction().unwrap();
-        let s = e.background_status().unwrap();
+        let s = e.background_status();
         assert!(
             s.failures == 0 && s.panic.is_none(),
             "compaction failed: {s:?}"
@@ -446,7 +440,7 @@ impl Store {
             Self::T(e, _) => {
                 e.flush().unwrap();
                 e.wait_for_compaction().unwrap();
-                let s = e.background_status().unwrap();
+                let s = e.background_status();
                 assert!(
                     s.failures == 0 && s.panic.is_none(),
                     "compaction failed: {s:?}"
@@ -456,26 +450,26 @@ impl Store {
         }
     }
     pub fn emit_memtables(&self, phase: &str, out: &super::Out) {
-        if std::env::var_os("TESSERA_BENCH_LEVEL_DIAG").is_some()
+        if std::env::var_os("TESSERA_BENCH_STRIPE_DIAG").is_some()
             && let Self::T(engine, _) = self
         {
             memtable_metrics(phase, out, engine.engine_stats());
         }
     }
 
-    pub fn emit_levels(&self, phase: &str, live_keys: impl FnOnce() -> usize, out: &super::Out) {
-        if std::env::var_os("TESSERA_BENCH_LEVEL_DIAG").is_none() {
+    pub fn emit_stripes(&self, phase: &str, live_keys: impl FnOnce() -> usize, out: &super::Out) {
+        if std::env::var_os("TESSERA_BENCH_STRIPE_DIAG").is_none() {
             return;
         }
         let live_keys = live_keys();
         if let Self::T(engine, _) = self {
-            let levels = tessera::diagnostics::levels(engine);
-            let bottom = levels.len().saturating_sub(1);
+            let stripes = tessera::diagnostics::stripes(engine);
+            let bottom = stripes.len().saturating_sub(1);
             let mut total_records = 0usize;
             let mut non_bottom_runs = 0usize;
             let mut non_bottom_records = 0usize;
             let mut non_bottom_stored = 0usize;
-            for (idx, l) in levels.iter().enumerate() {
+            for (idx, l) in stripes.iter().enumerate() {
                 let stored = l.frames + l.dictionaries + l.segment_table + l.index + l.footer;
                 total_records += l.records;
                 if idx < bottom {
@@ -483,24 +477,24 @@ impl Store {
                     non_bottom_records += l.records;
                     non_bottom_stored += stored;
                 }
-                out.emit(phase, &format!("level_{idx}_runs"), l.runs);
-                out.emit(phase, &format!("level_{idx}_records"), l.records);
-                out.emit(phase, &format!("level_{idx}_raw_bytes"), l.raw);
-                out.emit(phase, &format!("level_{idx}_frames_bytes"), l.frames);
-                out.emit(phase, &format!("level_{idx}_dict_bytes"), l.dictionaries);
-                out.emit(phase, &format!("level_{idx}_stored_bytes"), stored);
-                out.emit(phase, &format!("level_{idx}_filter_bytes"), l.filters);
+                out.emit(phase, &format!("stripe_{idx}_runs"), l.runs);
+                out.emit(phase, &format!("stripe_{idx}_records"), l.records);
+                out.emit(phase, &format!("stripe_{idx}_raw_bytes"), l.raw);
+                out.emit(phase, &format!("stripe_{idx}_frames_bytes"), l.frames);
+                out.emit(phase, &format!("stripe_{idx}_dict_bytes"), l.dictionaries);
+                out.emit(phase, &format!("stripe_{idx}_stored_bytes"), stored);
+                out.emit(phase, &format!("stripe_{idx}_filter_bytes"), l.filters);
                 out.emit(
                     phase,
-                    &format!("level_{idx}_prefix_filter_bytes"),
+                    &format!("stripe_{idx}_prefix_filter_bytes"),
                     l.prefix_filters,
                 );
             }
-            out.emit(phase, "bottom_level_index", bottom);
+            out.emit(phase, "bottom_stripe_index", bottom);
             out.emit(
                 phase,
-                "level0_flushes",
-                tessera::diagnostics::level0_flushes(engine),
+                "max_waiting_rows",
+                tessera::diagnostics::max_waiting_rows(engine),
             );
             out.emit(phase, "non_bottom_runs", non_bottom_runs);
             out.emit(phase, "non_bottom_records", non_bottom_records);
@@ -518,17 +512,13 @@ impl Store {
                 total_records.saturating_sub(live_keys),
             );
             let stats = engine.engine_stats();
-            let bg = engine.background_status().unwrap();
+            let bg = engine.background_status();
             memtable_metrics(phase, out, stats);
             out.emit(phase, "flushes_total", stats.flushes);
-            let (cohorts, tags, timing) = tessera::diagnostics::flush_ticket_counts(engine);
-            out.emit(phase, "frozen_cohorts_total", cohorts);
-            out.emit(phase, "flush_tags_total", tags);
-            out.emit(phase, "timing_tickets_total", timing);
+            let (rotations, timing) = tessera::diagnostics::rotation_counts(engine);
+            out.emit(phase, "rotations_total", rotations);
+            out.emit(phase, "timed_rotations_total", timing);
             out.emit(phase, "compactions_total", bg.compactions);
-            let copy = tessera::diagnostics::copy_forward(engine);
-            out.emit(phase, "copy_forward_blocks", copy.blocks);
-            out.emit(phase, "copy_forward_raw", copy.raw);
         }
     }
     /// Stored runs plus held filters/segment metadata, after a drain.
@@ -558,7 +548,7 @@ impl Store {
         match self {
             Self::T(e, _) => {
                 let s = e.engine_stats();
-                let b = e.background_status().unwrap();
+                let b = e.background_status();
                 [s.flushed_bytes, b.output_bytes, s.run_bytes as u64]
             }
             Self::R(p) => {

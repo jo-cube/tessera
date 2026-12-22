@@ -4,14 +4,13 @@
 
 use super::*;
 use crate::ledger::Account;
-use crate::test_support::wait_until;
+use crate::test_support::{HANG_GUARD, wait_until};
 use std::thread;
 
 /// At most 1 MiB, so that the cache has one shard on every machine.
 fn cached(bytes: usize) -> Options {
     Options {
         block_cache_size: bytes,
-        background_compaction: None,
         ..Options::default()
     }
 }
@@ -31,14 +30,16 @@ fn value(i: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Ingests `count` keys straight into runs, so that no flush is left to
-/// finish in the background.
+/// Publishes `count` keys and waits for runnable compactions. Workers can
+/// still be releasing their inputs and workspace.
 fn load(engine: &Engine, ks: &Keyspace, count: u32) {
     let mut batch = WriteBatch::new();
     for i in 0..count {
         batch.put(ks, &i.to_be_bytes(), &value(i));
     }
-    engine.ingest_sorted(&batch).unwrap();
+    engine.write_each(&batch).unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
 }
 
 /// Reads every key with two readers in turn, so that each block's second
@@ -93,6 +94,7 @@ fn the_charge_follows_what_the_cache_holds() {
     let engine = Engine::in_memory(cached(capacity)).unwrap();
     let ks = engine.ks();
     load(&engine, &ks, 20_000);
+    wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
     let used = engine.stats().memory_used;
     let readers = engine.engine_stats().reader_bytes;
     read_twice(&engine, &ks, 20_000);
@@ -129,6 +131,19 @@ fn admission_at_capacity_keeps_shed_doorkeepers_empty() {
     }
     let _ = cache.get(1, 0);
     assert!(cache_charge(&engine) > 0);
+
+    // Two entries in the same shard can share a ledger step. Evicting
+    // only one can leave the entire step charged.
+    for excess in [0, 1] {
+        cache.admit(1, 0, b"first");
+        cache.admit(1, 1, b"second");
+        let _held = ledger.charge(Account::Runs, ceiling + excess - ledger.used());
+        assert_eq!(
+            engine.core.admit_unlocked(resources::WriteKind::Put),
+            Ok(ceiling)
+        );
+        assert!(ledger.used() < ceiling);
+    }
 }
 
 #[test]
@@ -225,7 +240,13 @@ fn the_option_is_validated() {
 #[test]
 fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     use std::sync::mpsc::channel;
-    let engine = Engine::in_memory(cached(1 << 20)).unwrap();
+
+    // A second worker can finish the training check while the publisher pauses.
+    let engine = Engine::in_memory(Options {
+        background_threads: 2,
+        ..cached(1 << 20)
+    })
+    .unwrap();
     let retiring = engine.keyspace("retiring").unwrap();
     load(&engine, &retiring, 2000);
     read_twice(&engine, &retiring, 2000);
@@ -238,34 +259,58 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     load(&engine, &other, 2000);
     read_twice(&engine, &other, 2000);
     engine.drop_keyspace("other").unwrap();
-    let (entered, received) = channel();
-    let (release, resume) = channel();
-    blocks(&engine).on_drain(move || {
-        entered.send(()).unwrap();
-        resume.recv().unwrap();
-    });
+
+    let cache = blocks(&engine);
+    let pool = &engine.core.waves;
+    let old: Vec<_> = pool
+        .picture(ks.id())
+        .unwrap()
+        .packed_runs()
+        .iter()
+        .map(|run| run.cache_identity())
+        .collect();
+    let cached = cache.held_blocks_for(|id| old.contains(&id));
+    assert!(cached > 0);
+
+    // Keep the replaced picture alive across the compaction wait.
+    let (published, folded) = channel();
+    let (finish, paused) = channel::<()>();
+    *pool.after_fold_publish.lock().unwrap() = Some(Box::new(move || {
+        published.send(()).unwrap();
+        let _ = paused.recv();
+    }));
     thread::scope(|scope| {
-        let drain = scope.spawn(|| blocks(&engine).drain_retired());
-        received.recv().unwrap();
-        if !blocks(&engine).retirement_queue_available() {
-            release.send(()).unwrap();
-            drain.join().unwrap();
-            panic!("removal held the producer queue");
-        }
-        // Publish a replacement and release cached backing references while
-        // the cache's consumer is paused outside the queue lock.
+        let (entered, received) = channel();
+        let (release, resume) = channel::<()>();
+        cache.on_drain(move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv();
+        });
+        let drain = scope.spawn(|| cache.drain_retired());
+        received.recv_timeout(HANG_GUARD).unwrap();
+        assert!(cache.retirement_queue_available());
+
         load(&engine, &ks, 2000);
-        while engine
-            .compact(&mut MergeWorkspace::new())
-            .unwrap()
-            .is_some()
-        {}
-        // The default keyspace cannot be dropped; compaction releases its inputs.
+        folded.recv_timeout(HANG_GUARD).unwrap();
+        let current = pool.picture(ks.id()).unwrap().packed_runs();
+        assert!(!current.is_empty());
+        assert!(
+            current
+                .iter()
+                .all(|run| !old.contains(&run.cache_identity()))
+        );
+        assert!(old.iter().all(|&id| !cache.retirement_queued(id)));
+
+        // Only the final backing drop enqueues removal. It must finish
+        // while the consumer is still paused on the other keyspace.
+        finish.send(()).unwrap();
+        wait_until(|| old.iter().all(|&id| cache.retirement_queued(id)));
         release.send(()).unwrap();
         drain.join().unwrap();
     });
-    blocks(&engine).drain_retired();
-    assert_eq!(blocks(&engine).held_blocks(), 0);
+    assert_eq!(cache.held_blocks(), cached);
+    cache.drain_retired();
+    assert_eq!(cache.held_blocks(), 0);
 }
 
 #[test]
@@ -288,4 +333,58 @@ fn repeated_keyspace_gets_on_one_block_do_not_lock_the_cache() {
             .join()
             .unwrap()
     });
+}
+
+#[test]
+fn packed_blocks_are_shared_by_snapshots_and_record_hits_follow_publications() {
+    let options = Options {
+        record_cache_size: 1 << 20,
+        ..cached(1 << 20)
+    };
+    let core = Core::new(&options);
+    let engine = Engine::start(core, &options, None, None).unwrap();
+    let ks = engine.ks();
+    for i in 0..2000u32 {
+        ks.put(&i.to_be_bytes(), &value(i)).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let old = engine.snapshot();
+    assert_eq!(on_new_thread(|| engine.reader(), 0, &ks), 1);
+    assert_eq!(on_new_thread(|| old.reader(), 0, &ks), 1);
+    assert_eq!(on_new_thread(|| engine.reader(), 1, &ks), 0);
+    assert_eq!(on_new_thread(|| old.reader(), 2, &ks), 0);
+    assert!(engine.stats().block_cache_bytes > 0);
+    let records = engine.core.records.as_ref().unwrap();
+    let keys = [0u32, 9999, 1, 0].map(u32::to_be_bytes);
+    let mut r = engine.reader();
+    let verify = |r: &mut Reader<'_>, a: Option<&[u8]>, b: Option<&[u8]>| {
+        let v = value(1);
+        let found = r.multi_get(&ks, &keys).unwrap();
+        assert_eq!(&*found, &[a, b, Some(v.as_slice()), a]);
+    };
+    for _ in 0..4 {
+        verify(&mut r, Some(&value(0)), None);
+    }
+    assert!(records.lookups().0 >= 3);
+    assert!(records.charged() > 0);
+    ks.delete(&keys[0]).unwrap();
+    ks.put(&keys[1], b"found").unwrap();
+    for phase in 0..3 {
+        if phase == 1 {
+            engine.flush().unwrap();
+        }
+        if phase == 2 {
+            engine.wait_for_compaction().unwrap();
+        }
+        for _ in 0..3 {
+            verify(&mut r, None, Some(b"found"));
+            assert!(ks.get(&keys[0]).unwrap().is_none());
+            assert_eq!(
+                ks.get(&keys[1]).unwrap().as_deref(),
+                Some(b"found".as_slice())
+            );
+            verify(&mut old.reader(), Some(&value(0)), None);
+        }
+    }
 }

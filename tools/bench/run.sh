@@ -77,7 +77,6 @@ fi
 
 {
   echo "RAM disk: $disk_gib GiB (0 means none)"
-  echo "Tessera level ratio: ${TESSERA_BENCH_LEVEL_RATIO:-default}"
   echo "Tessera compression: ${TESSERA_BENCH_COMPRESSION:-zstd}"
   echo "Tessera record cache MiB: ${TESSERA_BENCH_RECORD_CACHE_MIB:-0}"
   echo "date: $(date '+%Y-%m-%d %H:%M:%S %z')"

@@ -1,5 +1,4 @@
-//! Keyspaces inside the engine: each one's runs, levels and directory, and
-//! the prefix that keeps its records apart in the shared memtables.
+//! Keyspace options and the prefix that separates records in shared memtables.
 //!
 //! Memtable keys are the keyspace ID as an LEB128 varint followed by the
 //! caller's key. The varint is prefix-free, so each keyspace's records are
@@ -360,7 +359,17 @@ impl KeyPrefix {
 
     /// The keyspace ID and the caller's key of a key as the memtables store
     /// it, or `None` if it does not start with a prefix [`Self::new`] makes.
+    #[inline]
     pub(super) fn split(stored: &[u8]) -> Option<(u32, &[u8])> {
+        let (&first, rest) = stored.split_first()?;
+        if first < 0x80 {
+            return Some((u32::from(first), rest));
+        }
+        Self::split_multi(stored)
+    }
+
+    #[cold]
+    fn split_multi(stored: &[u8]) -> Option<(u32, &[u8])> {
         let mut id = 0u64;
         for (at, &byte) in stored.iter().take(MAX_PREFIX_LEN).enumerate() {
             id |= u64::from(byte & 0x7f) << (7 * at);
@@ -386,36 +395,17 @@ impl KeyPrefix {
 pub(super) struct KeyspaceState {
     pub(super) dictionaries: Arc<crate::run::DictionaryContext>,
     pub(super) name: Arc<str>,
-    pub(super) prefix: KeyPrefix,
+
     /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Canonical [`PrefixFilter::tag`] for this keyspace; shared with its
     /// handles so scans read the current rule lock-free.
     pub(super) prefix_filter: Arc<AtomicU64>,
-    /// Shared so that a compaction can read its inputs without the lock while
-    /// flushes publish beside them.
-    pub(super) runs: super::live::LiveRuns,
-    /// The same runs indexed for reading, installed with live membership
-    /// at publication or recovery. Readers and snapshots share this immutable
-    /// directory; the live owner preserves publication order for enumeration.
-    pub(super) directory: Arc<RunDirectory>,
-    pub(super) run_bytes: usize,
-    pub(super) held_bytes: usize,
-    /// The same runs as compaction sees them, in levels. Changed in the same
-    /// write section as `runs`, and never read by lookups or scans.
-    pub(super) levels: Levels,
 }
 
 impl KeyspaceState {
     pub(super) fn dictionary_storage(&self) -> usize {
-        let active = self.dictionaries.active();
-        let mut seen = HashSet::new();
-        active
-            .iter()
-            .chain(physical_runs(&self.runs).filter_map(|r| r.run.dictionary()))
-            .filter(|d| seen.insert(d.id))
-            .map(|d| d.bytes.len())
-            .sum()
+        self.dictionaries.active().map_or(0, |d| d.bytes.len())
     }
 
     pub(super) fn prefix_filter(&self) -> PrefixFilter {
@@ -423,59 +413,16 @@ impl KeyspaceState {
             .expect("valid keyspace prefix filter tag")
     }
 
-    pub(super) fn new(
-        id: u32,
-        name: Arc<str>,
-        level_ratio: usize,
-        prefix_filter: PrefixFilter,
-    ) -> Self {
+    pub(super) fn new(name: Arc<str>, prefix_filter: PrefixFilter) -> Self {
         Self {
             dictionaries: Arc::default(),
             name,
-            prefix: KeyPrefix::new(id),
+
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             prefix_filter: Arc::new(AtomicU64::new(prefix_filter.tag())),
-            runs: super::live::LiveRuns::default(),
-            directory: Arc::new(RunDirectory::empty()),
-            run_bytes: 0,
-            held_bytes: 0,
-            levels: Levels::new(level_ratio),
-        }
-    }
-
-    /// Where a flush beginning now splits this keyspace's runs. Ordinary flushes
-    /// cut only at `target_run_len` so flush output is independent of compaction
-    /// timing; quiet tail flushes still align to pending level-0 slices.
-    pub(super) fn flush_cuts(&self, split: bool, target_run_len: usize, quiet: bool) -> FlushCuts {
-        if split && quiet {
-            self.levels.quiet_flush_cuts(target_run_len)
-        } else {
-            FlushCuts::default()
         }
     }
 }
-
-/// A keyspace's ID, prefix, flush cuts, dictionaries and prefix filter, as a
-/// flush uses them.
-pub(super) type FlushSpaceOf = (
-    u32,
-    KeyPrefix,
-    FlushCuts,
-    crate::run::CapturedDictionary,
-    PrefixFilter,
-);
-
-/// Every live keyspace's directory, by ID: what a view reads its runs from.
-pub(super) type Directories = Arc<[(u32, Arc<RunDirectory>)]>;
-
-/// The directory of keyspace `id` in `directories`, if it is there.
-pub(super) fn directory_of(directories: &Directories, id: u32) -> Option<&Arc<RunDirectory>> {
-    directories
-        .binary_search_by_key(&id, |(id, _)| *id)
-        .ok()
-        .map(|at| &directories[at].1)
-}
-
 impl SharedState {
     /// The live keyspace `id`, or [`UpdateError::KeyspaceDropped`].
     pub(super) fn keyspace(&self, id: u32) -> Result<&KeyspaceState, UpdateError> {
@@ -491,7 +438,6 @@ impl SharedState {
     pub(super) fn create_keyspace(
         &mut self,
         name: &str,
-        level_ratio: usize,
         prefix_filter: PrefixFilter,
         dir_version: &AtomicU64,
     ) -> Result<u32, UpdateError> {
@@ -503,103 +449,13 @@ impl SharedState {
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
-            .insert(id, KeyspaceState::new(id, name, level_ratio, prefix_filter));
-        self.refresh_directories(dir_version);
+            .insert(id, KeyspaceState::new(name, prefix_filter));
+        self.live_ids = self.keyspaces.keys().copied().collect();
+        dir_version.fetch_add(1, Ordering::Release);
         Ok(id)
     }
 
-    /// Publishes changed roots and cached byte deltas, then the catalog and
-    /// level-0 mirror once.
-    pub(super) fn published(
-        &mut self,
-        ids: impl IntoIterator<Item = u32>,
-        level0: &AtomicUsize,
-        dir_version: &AtomicU64,
-    ) {
-        for id in ids {
-            let space = self.space_mut(id);
-            let directory = Arc::new(RunDirectory::from_levels(&space.levels));
-            #[cfg(feature = "diagnostics")]
-            super::diagnostics::observe_publication(id, &space.directory, &directory);
-            space.directory = directory;
-            self.account_runs(id);
-        }
-        self.refresh_directories(dir_version);
-        self.levels_changed(level0);
-    }
-
-    /// A level-only move keeps cached values valid for the unchanged run set.
-    pub(super) fn relabeled(&mut self, id: u32, level0: &AtomicUsize, dir_version: &AtomicU64) {
-        let space = self.space_mut(id);
-        space.directory = Arc::new(RunDirectory::relabeled(&space.levels, &space.directory));
-        self.refresh_directories(dir_version);
-        self.levels_changed(level0);
-    }
-
-    /// Updates the byte counts after changing a keyspace's runs.
-    pub(super) fn account_runs(&mut self, id: u32) {
-        let space = self.space_mut(id);
-        if cfg!(debug_assertions) {
-            space.levels.check(&space.runs);
-        }
-        let (run_bytes, held_bytes) = (space.run_bytes, space.held_bytes);
-        let (stored, held) = (space.runs.backings.stored, space.runs.backings.held);
-        space.run_bytes = stored;
-        space.held_bytes = held;
-        self.run_bytes = self.run_bytes - run_bytes + stored;
-        self.held_bytes = self.held_bytes - held_bytes + held;
-    }
-
-    /// Recomputes the deepest level 0 after levels changed.
-    pub(super) fn levels_changed(&mut self, mirror: &AtomicUsize) {
-        self.level0_flushes = self
-            .keyspaces
-            .values()
-            .map(|space| space.levels.level0_flushes())
-            .max()
-            .unwrap_or(0);
-        self.max_level0_flushes = self.max_level0_flushes.max(self.level0_flushes);
-        super::shared_writes::note(super::Scope::Global, 1);
-        mirror.store(self.level0_flushes, Ordering::Release);
-    }
-
-    pub(super) fn refresh_directories(&mut self, dir_version: &AtomicU64) {
-        self.directories = self
-            .keyspaces
-            .iter()
-            .map(|(&id, space)| (id, Arc::clone(&space.directory)))
-            .collect();
-        super::shared_writes::note(super::Scope::Global, 1);
-        dir_version.fetch_add(1, Ordering::Release);
-    }
-
-    /// Retires those of `inputs` that keyspace `id` does not hold.
-    pub(super) fn retire_runs(&mut self, id: u32, inputs: &[SharedRun]) {
-        for input in physical_runs(inputs) {
-            if self
-                .keyspaces
-                .get(&id)
-                .is_some_and(|space| space.runs.backings.contains(input.run.storage_id()))
-            {
-                continue;
-            }
-            input.run.retire();
-            self.retire(super::Retired::Run {
-                source: input.run.retirement(),
-                bytes: input.run.stored_len(),
-                held_bytes: input.run.held_bytes(),
-            });
-        }
-    }
-
-    /// Removes keyspace `name` and retires its runs; returns whether it
-    /// was live. Its memtable records stay until a flush leaves them out.
-    pub(super) fn remove_keyspace(
-        &mut self,
-        name: &str,
-        level0: &AtomicUsize,
-        dir_version: &AtomicU64,
-    ) -> bool {
+    pub(super) fn remove_keyspace(&mut self, name: &str, dir_version: &AtomicU64) -> bool {
         let Some(id) = self.names.remove(name) else {
             return false;
         };
@@ -608,56 +464,9 @@ impl SharedState {
             .remove(&id)
             .expect("named keyspaces are live");
         space.live.store(false, Ordering::Release);
-        self.run_bytes -= space.run_bytes;
-        self.held_bytes -= space.held_bytes;
-        self.retire_runs(id, &space.runs.iter().cloned().collect::<Vec<_>>());
-        self.refresh_directories(dir_version);
-        self.levels_changed(level0);
+        self.live_ids = self.keyspaces.keys().copied().collect();
+        dir_version.fetch_add(1, Ordering::Release);
         true
-    }
-
-    /// The live keyspaces' prefixes, flush cuts and dictionaries, sorted by
-    /// prefix, as a flush beginning now uses them.
-    pub(super) fn flush_spaces(&self, target_run_len: usize, quiet: bool) -> Vec<FlushSpaceOf> {
-        #[cfg(test)]
-        let split = self.split_flushes;
-        #[cfg(not(test))]
-        let split = true;
-        let mut spaces: Vec<_> = self
-            .keyspaces
-            .iter()
-            .map(|(&id, space)| {
-                (
-                    id,
-                    space.prefix,
-                    space.flush_cuts(split, target_run_len, quiet),
-                    space.dictionaries.capture(),
-                    space.prefix_filter(),
-                )
-            })
-            .collect();
-        spaces.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
-        spaces
-    }
-
-    /// The single live keyspace, for tests of one keyspace.
-    #[cfg(test)]
-    pub(super) fn only(&self) -> &KeyspaceState {
-        assert_eq!(self.keyspaces.len(), 1, "one live keyspace");
-        self.keyspaces.values().next().unwrap()
-    }
-
-    #[cfg(test)]
-    pub(super) fn only_mut(&mut self) -> &mut KeyspaceState {
-        assert_eq!(self.keyspaces.len(), 1, "one live keyspace");
-        self.keyspaces.values_mut().next().unwrap()
-    }
-
-    /// The single live keyspace's ID.
-    #[cfg(test)]
-    pub(super) fn only_id(&self) -> u32 {
-        assert_eq!(self.keyspaces.len(), 1, "one live keyspace");
-        *self.keyspaces.keys().next().unwrap()
     }
 }
 

@@ -2,11 +2,7 @@ use super::*;
 use std::sync::mpsc;
 
 fn engine() -> Engine {
-    Engine::in_memory(Options {
-        background_compaction: None,
-        ..Options::default()
-    })
-    .unwrap()
+    Engine::in_memory(Options::default()).unwrap()
 }
 
 fn slot() -> Weak<BufferSlot> {
@@ -92,7 +88,7 @@ fn thread_exit_releases_buffers_while_engine_lives() {
     .join()
     .unwrap();
     assert!(idle.upgrade().is_none());
-    assert_eq!(engine.shared.pool.len(), 0);
+    assert_eq!(engine.core.reader_pool.len(), 0);
     assert_eq!(engine.core.chunks.ledger().held(Account::Readers), 0);
 }
 
@@ -103,10 +99,20 @@ fn engine_drop_clears_directories_carried_by_a_snapshot_reader() {
     let snapshot = engine.snapshot();
     ks.put(b"key", &[5; 1024]).unwrap();
     engine.flush().unwrap();
-    let run = engine.core.read_shared().only().runs[0].run.retirement();
+    let run = engine.core.waves.picture(ks.id()).unwrap().packed_runs()[0].retirement();
     ks.get(b"key").unwrap();
     let reader = snapshot.reader();
-    assert!(reader.has_cached_dirs());
+    assert!(
+        reader
+            .buffers
+            .dir_cache
+            .as_ref()
+            .unwrap()
+            .pins
+            .lock()
+            .unwrap()
+            .is_some()
+    );
     drop(ks);
     drop(engine);
     assert!(run.upgrade().is_none());
@@ -179,7 +185,10 @@ fn convenience_get_reuses_buffers_trims_oversized_and_coexists_with_reader() {
 #[should_panic(expected = "read buffers re-entered")]
 fn a_reader_created_under_a_point_lookup_names_the_rule() {
     let engine = engine();
-    engine.shared.pool.with_buffers(|_| drop(engine.reader()));
+    engine
+        .core
+        .reader_pool
+        .with_buffers(|_| drop(engine.reader()));
 }
 
 #[test]
@@ -187,15 +196,15 @@ fn a_reader_created_under_a_point_lookup_names_the_rule() {
 fn clearing_buffers_under_a_point_lookup_names_the_rule() {
     let engine = engine();
     engine
-        .shared
-        .pool
-        .with_buffers(|_| engine.shared.pool.clear());
+        .core
+        .reader_pool
+        .with_buffers(|_| engine.core.reader_pool.clear());
 }
 
 #[test]
 fn idle_reader_charges_follow_checkout_trim_clear_and_unwind() {
     let engine = engine();
-    let pool = &engine.shared.pool;
+    let pool = &engine.core.reader_pool;
     let ledger = engine.core.chunks.ledger();
     let before = engine.engine_stats().used;
     pool.with_buffers(|buffers| buffers.value = vec![0; 4096]);
@@ -227,6 +236,46 @@ fn idle_reader_charges_follow_checkout_trim_clear_and_unwind() {
 }
 
 #[test]
+fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(8 << 20),
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.keyspace("rows").unwrap();
+    let pool = &engine.core.reader_pool;
+    let ledger = engine.core.chunks.ledger();
+    let ceiling = ledger.writer_limits().0;
+    let budget = ceiling / 16;
+    pool.with_buffers(|buffers| buffers.value = vec![0; budget]);
+    assert_eq!(ledger.held(Account::Readers), budget);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut reader = engine.reader();
+            reader.buffers.value = vec![0; 4096];
+            drop(reader);
+            assert_eq!(pool.len(), 0, "other threads share the same budget");
+        });
+    });
+    pool.with_buffers(|buffers| buffers.lower = vec![0; 4096]);
+    assert_eq!(pool.len(), 0, "growth beyond the budget clears the slot");
+    assert_eq!(ledger.held(Account::Readers), 0);
+    let _held = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
+    pool.with_buffers(|buffers| buffers.value = vec![7; 8192]);
+    assert!(ledger.used() >= ceiling);
+    pool.with_buffers(|buffers| {
+        let error =
+            std::thread::scope(|s| s.spawn(|| ks.put(b"k", b"v")).join().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::MemoryLimit);
+        assert_eq!(buffers.value, [7; 8192]);
+    });
+    assert_eq!(ledger.held(Account::Readers), 8192);
+    ks.put(b"k", b"v").unwrap();
+    assert_eq!(ledger.held(Account::Readers), 0);
+    assert_eq!(ks.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+#[test]
 #[cfg(feature = "diagnostics")]
 fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
     let engine = engine();
@@ -247,8 +296,8 @@ fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
     // Make the counter demonstrate that a capacity change is observed.
     let before = shared_writes::this_thread();
     engine
-        .shared
-        .pool
+        .core
+        .reader_pool
         .with_buffers(|buffers| buffers.lower = vec![0; 8192]);
     assert_eq!((shared_writes::this_thread() - before).global, 1);
 }

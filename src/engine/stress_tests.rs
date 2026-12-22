@@ -140,7 +140,6 @@ fn workload(iterations: usize, long: bool) {
         memtable_size: 4096,
         memory_limit: Some(8 << 20),
         target_run_len: 2048,
-        level_ratio: 2,
         background_threads: 2,
         block_size: 128,
         ..Options::default()
@@ -251,7 +250,7 @@ fn workload(iterations: usize, long: bool) {
     for count in &admitted {
         assert!(count.load(Ordering::Relaxed) > 0);
     }
-    assert!(engine.background_status().unwrap().compactions > 0);
+    assert!(engine.background_status().compactions > 0);
     engine.close().unwrap();
     eprintln!(
         "concurrent model: {} writes, {} refusals, {} snapshots, {} checkpoints; {:?}",
@@ -442,19 +441,16 @@ impl Hooks {
                         outcome,
                     });
                 }
-                // The flusher cannot wait for room it makes itself.
-                Act::Rotate if stage == Stage::Flushing && !core.cohorts.has_room() => {}
+                // Neither the flusher nor an ingest holding off rotations
+                // can wait for room it makes itself.
                 Act::Rotate => {
-                    core.rotate_all(Some(core.cohorts.current_epoch()), 0, true, false);
+                    // Test room and rotate under the same partition locks.
+                    core.freeze_if(|_| true);
                 }
                 Act::Snapshot => self.snapshots.lock().unwrap().push(engine.snapshot()),
                 Act::Settle => {
                     engine.flush().unwrap();
-                    while engine
-                        .compact(&mut MergeWorkspace::new())
-                        .unwrap()
-                        .is_some()
-                    {}
+                    engine.wait_for_compaction().unwrap();
                     self.settles.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -549,13 +545,10 @@ fn ingestion(seed: u64, rounds: usize) {
     let mut rng = Rng(seed);
     let engine = Engine::in_memory(Options {
         partitions: Some(2),
-        max_frozen_memtables: 1 + rng.below(2),
         background_threads: 2,
         ..Options::default()
     })
     .unwrap();
-    // Waits at the level-0 stop would add drains.
-    engine.set_level0_stop(usize::MAX / 2);
     let ks = engine.ks();
     let oracle = Oracle::default();
     let hooks = Arc::new(Hooks {
@@ -590,7 +583,7 @@ fn ingestion(seed: u64, rounds: usize) {
             let operations = vec![(key, Some(format!("r{round}/before/{n}").into_bytes()))];
             record(apply(&engine, &operations).unwrap(), operations, 1);
             if rng.below(3) == 0 {
-                engine.core.rotate_all(None, 0, true, false);
+                engine.core.rotate_all(None, 0, true);
             }
         }
         let mut batch = WriteBatch::new();

@@ -2,9 +2,7 @@
 
 use super::*;
 
-/// Why a write can never be applied with the engine's current options. A
-/// write that only needs room flushes instead; see
-/// [Flushing](super#flushing).
+/// Why a write can never be applied with the engine's current options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum WriteError {
@@ -77,8 +75,9 @@ pub(crate) enum UpdateError {
     Stopped,
     /// The write-queue applier panicked before completing this request.
     ApplierPanicked,
-    /// The writer's own compaction of a full level 0 or under memory
-    /// pressure, after the background worker failed or stopped, failed too.
+    /// The worker reported a stale publication or panicked again.
+    Worker,
+    /// Background work failed during writer admission.
     Compaction(CompactionError),
 }
 
@@ -99,8 +98,9 @@ impl fmt::Display for UpdateError {
                 keyspaces::MAX_KEYSPACES
             ),
             Self::Stopped => f.write_str("the engine was closed"),
+            Self::Worker => f.write_str("a background worker failed"),
             Self::ApplierPanicked => f.write_str("a write-queue applier panicked"),
-            Self::Compaction(error) => write!(f, "level-0 compaction failed: {error}"),
+            Self::Compaction(error) => write!(f, "catalog maintenance failed: {error}"),
         }
     }
 }

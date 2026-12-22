@@ -15,7 +15,7 @@
 //!
 //! Four concerns are kept apart:
 //!
-//! - **Structural validation** is [`Run::recover_with_dictionary`], for checkpoint bytes.
+//! - **Structural validation** is [`Run::recover_persisted`], for checkpoint bytes.
 //!   It verifies every checksum, decompresses every block and walks every
 //!   record, using memory for one decoded block at a time.
 //! - **Trusted runs** come from [`RunBuilder::finish`], which is not walked
@@ -43,8 +43,8 @@
 //! block length and dictionary always encode to the same bytes. A run
 //! contains no process pointers.
 //!
-//! Version 4 stores independently decodable split blocks, the sparse block
-//! index, keys and footer. A run holds one external immutable dictionary.
+//! A run stores independently decodable blocks, the sparse block index, keys
+//! and footer. It refers to at most one external immutable dictionary.
 //!
 //! ```text
 //! frame := decoded_len_and_layout:u32 checksum:u32 stored
@@ -54,16 +54,35 @@
 //!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
-//! The frame's low two bits are its layout and its upper 30 bits the decoded
-//! length. Layout 0 stores the block uncompressed. Layout 1 stores the blocks
-//! of a Zstandard frame without its frame header; layout 2 stores one
-//! compressed Zstandard block without its block header. A store holds no byte
-//! the frame header or the index determines: the omitted frame header is a
-//! zero descriptor and a window of the decoded length rounded up to a power of
-//! two, at least 1 KiB; the omitted block header marks the last, compressed
-//! block of the stored length. Frames carry no content size, checksum or
-//! dictionary ID. Dictionary ID zero means no dictionary. The frame CRC covers its first four bytes and stored
-//! payload. The index CRC covers the dictionary ID followed by table and keys.
+//! The frame's low two bits are its layout, the third marks a split payload
+//! and the upper 29 bits are the decoded length. Layout 0 stores the block
+//! uncompressed. Layout 1 stores the blocks of a Zstandard frame without its
+//! frame header; layout 2 also omits the header of the last, compressed
+//! Zstandard block. A store holds no byte the frame header or the index
+//! determines: the omitted frame header is a zero descriptor and a window of
+//! the decoded length rounded up to a power of two, at least 1 KiB; the
+//! omitted block header marks the last block, which fills the rest of the
+//! payload. Frames carry no content size, checksum or dictionary ID.
+//! Dictionary ID zero means no dictionary. The frame CRC covers its first four
+//! bytes and stored payload. The index CRC covers the dictionary ID followed by
+//! table and keys.
+//!
+//! A split payload's first Zstandard block decodes to exactly the block's
+//! lengths and keys, everything before its values, and is readable alone as a
+//! frame of one block. The values follow in the same Zstandard frame and may
+//! refer back to the keys, so decoding them needs the whole frame.
+//! If the final block is raw, reads can borrow it after verifying the CRC
+//! and checking its length against the decoded directory. The first
+//! block's header is omitted too: a split frame keeps its decoded length, at
+//! most 128 KiB, in 18 bits, whether that block is compressed or raw in the
+//! next bit, and its stored length in the upper 10. `codec.rs` decides which
+//! blocks are split.
+//!
+//! The CRC is checked before either part is decoded, so changed bytes are
+//! reported whichever part they lie in. A reader that decodes only the keys
+//! does not notice values that were written wrongly under a valid CRC.
+//! Recovery decodes both parts.
+//!
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
@@ -82,9 +101,6 @@
 mod builder;
 mod cache;
 mod codec;
-mod compact;
-#[cfg(feature = "diagnostics")]
-pub(crate) mod copy_audit;
 mod dictionary;
 mod filter;
 mod frame;
@@ -92,10 +108,10 @@ mod group;
 mod index;
 mod logical;
 mod merge;
-mod output_budget;
 mod reader;
 mod settled;
 mod storage;
+pub(crate) mod waiting;
 
 #[cfg(test)]
 mod tests;
@@ -105,56 +121,43 @@ use std::fmt;
 use crate::block::Corruption;
 
 pub use builder::RunBuilder;
-pub(crate) use builder::reservation_bound;
+pub(crate) use builder::builder_workspace;
 pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
-#[cfg(test)]
-pub use compact::CompactStats;
-#[cfg(feature = "diagnostics")]
-pub(crate) use compact::CopyStats;
-#[cfg(test)]
-pub use compact::workspace_estimate;
-pub(crate) use compact::{
-    BuildPlan, CompactBuildError, PiecePlan, SeqFloor, assemble_pieces, compact_limited_in,
-    compact_piece, compact_with_in, plan_pieces,
-};
-pub use compact::{CompactLimits, Compacted, OutputCuts, workspace_estimate_for};
-#[cfg(test)]
-pub(crate) use compact::{compact_erasing, compact_with};
+
 pub(crate) use filter::hash as key_hash;
 #[cfg(feature = "diagnostics")]
 pub(crate) use filter::take_prefix_hashes_built;
 pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
+pub(crate) use logical::ReadError;
 #[cfg(test)]
 pub(crate) use logical::latest_in;
-pub(crate) use logical::{ConflictingCopies, ReadError};
-pub use logical::{LiveRecord, LiveValue, LogicalCursor, LogicalWorkspace};
-pub(crate) use logical::{LookupQueue, LookupSource, has_version_at, latest_from};
+pub use logical::{LiveRecord, LiveValue, LogicalWorkspace};
+pub(crate) use merge::Groups;
 pub use merge::{MergeCursor, MergeWorkspace};
-pub(crate) use output_budget::{OutputBudget, OutputCounters};
+
 #[cfg(feature = "diagnostics")]
 pub use reader::{
     BlockDecode, LookupBlock, SegmentSample, with_block_observer, with_lookup_observer,
 };
 pub use reader::{Run, RunView};
 
-// Used beyond this module only by its tests.
-#[cfg(test)]
-pub use compact::{CONTEXT_ALLOWANCE, compact};
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
-pub(crate) use dictionary::dictionary_size;
 pub(crate) use dictionary::{
-    CapturedDictionary, DictionaryBaseline, DictionaryContext, SEGMENT_RAW_LEN, SharedDictionary,
+    CapturedDictionary, DictionaryBaseline, DictionaryContext, SharedDictionary,
 };
 pub(crate) use dictionary::{
     MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,
 };
+pub(crate) use dictionary::{dictionary_size, incompressible_sample};
 #[cfg(test)]
-pub use logical::RunSet;
+pub(crate) use logical::ConflictingCopies;
+#[cfg(test)]
+pub use logical::{LogicalCursor, RunSet};
 #[cfg(test)]
 pub use reader::RunCursor;
-pub(crate) use reader::{PersistedFilters, ReadWorkspace};
+pub(crate) use reader::{LookupWorkspace, PersistedFilters, ReadWorkspace};
 
 /// Default stored target: amortize the mandatory 8-byte frame header and
 /// 10-byte index entry below one fortieth of a block, rounded up to a power
@@ -196,6 +199,7 @@ pub(crate) const RETAINED_BUFFER_BYTES: usize = 1 << 20;
 /// The largest input per output run accepted when flushing or compacting. It
 /// keeps every run far enough inside the format's 32-bit index limits that
 /// building one cannot fail.
+#[cfg(test)]
 pub const MAX_TARGET_RUN_LEN: usize = 1 << 30;
 
 /// Input counted per record beyond its key and value when splitting output
@@ -217,7 +221,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 7;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 48;
 

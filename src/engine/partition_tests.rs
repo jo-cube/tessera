@@ -80,7 +80,6 @@ fn distinct_partition_keys(
 fn empty_partitions_hold_no_arena_chunks() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -118,7 +117,6 @@ fn keys_the_rule_does_not_fit_spread_by_whole_key() {
         let engine = Engine::in_memory(Options {
             partitions: Some(8),
             partition_key: rule,
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -150,7 +148,6 @@ fn keys_sharing_a_partition_key_colocate_across_keyspaces() {
     let engine = Engine::in_memory(Options {
         partitions: Some(8),
         partition_key: seg(b':', 1),
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -189,7 +186,6 @@ fn reopening_with_another_rule_reads_everything_stored() {
             Options {
                 partitions: Some(parts),
                 partition_key: rule,
-                background_compaction: None,
                 ..Options::default()
             },
         )
@@ -282,6 +278,9 @@ fn put_items(
 
 #[test]
 fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
+    fn settle(engine: &Engine) {
+        engine.wait_for_compaction().unwrap();
+    }
     for (rule, lead) in [
         (
             PrefixFilter::Segments {
@@ -303,7 +302,6 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         // memtable partitioning.
         let engine = Engine::in_memory(Options {
             partitions: Some(4),
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -316,13 +314,12 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         assert_eq!(
             engine
                 .core
-                .read_shared()
-                .keyspaces
-                .get(&plain.id())
+                .waves
+                .picture(plain.id())
                 .unwrap()
-                .runs
+                .packed_runs()
                 .iter()
-                .map(|r| r.run.prefix_filter_bytes())
+                .map(|r| r.prefix_filter_bytes())
                 .sum::<usize>(),
             0,
             "{rule:?}"
@@ -330,13 +327,12 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
 
         let present_prefix = format!("{lead}00000020/");
         let absent_prefix = format!("{lead}00000021/");
-        // Two level-0 runs, each spanning every item (>= 16 records/item).
+        // Two flushes, each spanning every item (>= 16 records/item).
         put_items(&engine, &ks, lead, (0..64).step_by(2));
         put_items(&engine, &ks, lead, (1..64).step_by(2));
-        // Compact into the bottom level, then verify settled runs skip absent
+        // Compact into one stripe, then verify settled runs skip absent
         // prefixes with 0 block decodes (and present scans return all 64).
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         for (records, blocks) in scan_counts(&engine, &ks, present_prefix.as_bytes()) {
             assert!(records == 64 && blocks > 0, "{rule:?}: settled present");
         }
@@ -346,7 +342,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             "{rule:?}: settled absent"
         );
 
-        // Beside settled data, add scattered-update level-0 flushes with only
+        // Beside settled data, add scattered-update flushes with only
         // 1 or 2 locations per item (far below the 16-record bottom gate).
         put_items(&engine, &ks, lead, 0..1);
         put_items(&engine, &ks, lead, 1..3);
@@ -356,7 +352,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         assert_eq!(
             scan_counts(&engine, &ks, absent_prefix.as_bytes()),
             [(0, 0); 2],
-            "{rule:?}: scattered L0 absent must load zero blocks"
+            "{rule:?}: scattered updates absent must load zero blocks"
         );
     }
 
@@ -370,7 +366,6 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         };
         let engine = Engine::in_memory(Options {
             partitions: Some(4),
-            background_compaction: None,
             ..Options::default()
         })
         .unwrap();
@@ -391,8 +386,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
         // 16 items x 4 locations x 20 dates = 1280 records (both L1 and L2 >= 16 rec/prefix).
         put_two_level(0..10);
         put_two_level(10..20);
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         // Present at L1 (80 records) and L2 (20 records).
         for (records, blocks) in scan_counts(&engine, &ks, b"00000010/") {
             assert!(records == 80 && blocks > 0, "settled L1 present");
@@ -427,23 +421,23 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             "range sharing only L1 must skip"
         );
 
-        // Scattered L0 updates (1 date per item-location) still skip at both levels.
+        // Scattered updates (1 date per item-location) still skip at both levels.
         put_two_level(0..1);
         put_two_level(1..2);
         assert_eq!(
             scan_counts(&engine, &ks, b"00000011/"),
             [(0, 0); 2],
-            "scattered L0 L1 absent"
+            "scattered updates L1 absent"
         );
         assert_eq!(
             scan_counts(&engine, &ks, b"00000011/0002/"),
             [(0, 0); 2],
-            "scattered L0 L2 absent item"
+            "scattered updates L2 absent item"
         );
         assert_eq!(
             scan_counts(&engine, &ks, b"00000010/0003/"),
             [(0, 0); 2],
-            "scattered L0 L2 absent location"
+            "scattered updates L2 absent location"
         );
 
         // Sparse level 2 on a bottom run (4 dates/location < 16, but 32 records/item >= 16):
@@ -460,7 +454,7 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
             }
         }
         engine.flush().unwrap();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        settle(&engine);
         assert_eq!(
             scan_counts(&engine, &sparse, b"00000011/"),
             [(0, 0); 2],
@@ -486,7 +480,6 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
     let dir = temp_dir("prefix-filter");
     let manual_opts = || Options {
         partitions: Some(1),
-        background_compaction: None,
         ..Options::default()
     };
     let rule_a = PrefixFilter::Segments {
@@ -630,11 +623,13 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
                 .iter()
                 .all(|(path, bytes)| files.get(path) == Some(bytes))
         );
-        // Rewrite the runs by flushing and compacting into the bottom level:
+        // Rewrite the runs by flushing and compacting into one stripe:
         // rewritten runs carry `rule_b` and skip absent `rule_b` prefixes.
+        let pool = &engine.core.waves;
+        // An append alone would just extend the ordered stripe.
+        ks.put(b"item/00000020:a/0000", b"updated").unwrap();
         engine.flush().unwrap();
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        pool.tidy(&engine.core);
         assert_eq!(
             scan_counts(&engine, &ks, b"item/00000021:"),
             [(0, 0); 2],
@@ -667,9 +662,11 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
             .keyspace_with("items", KeyspaceOptions::default().prefix_filter(multi))
             .unwrap();
         ks.put(b"zzzz/loc/0", b"later").unwrap();
+        let pool = &engine.core.waves;
+        // An append alone would just extend the ordered stripe.
+        ks.put(b"item/00000020:a/0000", b"updated").unwrap();
         engine.flush().unwrap();
-        let mut ws = MergeWorkspace::new();
-        while engine.compact(&mut ws).unwrap().is_some() {}
+        pool.tidy(&engine.core);
         assert_eq!(scan_counts(&engine, &ks, b"absent/"), [(0, 0); 2]);
         assert_eq!(scan_counts(&engine, &ks, b"item/00000021:a/"), [(0, 0); 2]);
         engine.checkpoint().unwrap();
@@ -695,7 +692,6 @@ fn entity_scans_and_multi_get_lock_only_touched_partitions() {
     let engine = Engine::in_memory(Options {
         partition_key: seg(b':', 1),
         partitions: Some(4),
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -762,13 +758,11 @@ fn scans_after_writes_take_shared_locks_and_share_views() {
     const SCANNERS: usize = 3;
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("items").unwrap();
     let picked = distinct_partition_keys(&ks, 4, |i| format!("k{i}").into_bytes());
-    let _flushing = engine.core.serialize_flush();
     let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
     let scan = |snapshot: &Snapshot| {
         let mut reader = snapshot.reader();
@@ -840,20 +834,15 @@ fn scans_after_writes_take_shared_locks_and_share_views() {
         for (snapshot, rows) in &done {
             assert_eq!(rows, &expected(1));
             let tables = &snapshot.view.tables;
-            assert!(first.iter().zip(tables).all(|(a, b)| Arc::ptr_eq(a, b)));
+            assert!(first.iter().zip(tables).all(|(a, b)| a.same(b)));
         }
 
         // A later write changes only the partition it touches.
         ks.put(&picked[0].1, b"v2").unwrap();
         let after = engine.snapshot();
         let tables = &after.view.tables;
-        assert!(!Arc::ptr_eq(&first[0], &tables[0]));
-        assert!(
-            first[1..]
-                .iter()
-                .zip(&tables[1..])
-                .all(|(a, b)| Arc::ptr_eq(a, b))
-        );
+        assert!(!first[0].same(&tables[0]));
+        assert!(first[1..].iter().zip(&tables[1..]).all(|(a, b)| a.same(b)));
         assert_eq!(scan(&done[0].0), expected(1));
         let mut rows = expected(1);
         let changed = rows.iter_mut().find(|(k, _)| *k == picked[0].1).unwrap();
@@ -867,7 +856,6 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
     let engine = Engine::in_memory(Options {
         partition_key: seg(b':', 1),
         partitions: Some(4),
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -926,34 +914,18 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
         let g1_t = scope.spawn(move || g1_tx.send(ks_ref.get(k1).unwrap()).unwrap());
         let g2_t = scope.spawn(move || g2_tx.send(ks_ref.get(k2).unwrap()).unwrap());
 
-        // Wait until readers are actually queued behind the locked partitions.
-        crate::test_support::wait_until(|| {
-            engine
-                .core
-                .partition_at(picked[0].0)
-                .state
-                .try_read()
-                .is_err()
-                && engine
-                    .core
-                    .partition_at(picked[1].0)
-                    .state
-                    .try_read()
-                    .is_err()
-        });
-        assert!(snap_rx.try_recv().is_err());
-        assert!(mg_rx.try_recv().is_err());
-        assert!(g1_rx.try_recv().is_err());
-        assert!(g2_rx.try_recv().is_err());
-
+        // A pinned cut can read both old values before commit.
+        let old = (Some(b"100".to_vec()), Some(b"100".to_vec()));
+        let snap = snap_rx.recv_timeout(HANG_GUARD);
+        let multi = mg_rx.recv_timeout(HANG_GUARD);
+        let one = g1_rx.recv_timeout(HANG_GUARD);
+        let two = g2_rx.recv_timeout(HANG_GUARD);
         release.wait();
         writer.join().unwrap();
-
-        let expected = (Some(b"50".to_vec()), Some(b"150".to_vec()));
-        assert_eq!(snap_rx.recv_timeout(HANG_GUARD).unwrap(), expected);
-        assert_eq!(mg_rx.recv_timeout(HANG_GUARD).unwrap(), expected);
-        assert_eq!(g1_rx.recv_timeout(HANG_GUARD).unwrap(), expected.0);
-        assert_eq!(g2_rx.recv_timeout(HANG_GUARD).unwrap(), expected.1);
+        assert_eq!(snap.unwrap(), old);
+        assert_eq!(multi.unwrap(), old);
+        assert_eq!(one.unwrap(), old.0);
+        assert_eq!(two.unwrap(), old.1);
         snap_t.join().unwrap();
         mg_t.join().unwrap();
         g1_t.join().unwrap();
@@ -1159,8 +1131,6 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
     let opts = |parts: usize| Options {
         memtable_size: 4 << 10,
         target_run_len: 1 << 10,
-        level_ratio: 2,
-        background_compaction: None,
         partitions: Some(parts),
         partition_key: rule,
         ..Options::default()
@@ -1273,8 +1243,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
             }
             90..=93 => {
                 // Compact
-                let mut ws = MergeWorkspace::new();
-                let _ = engine.compact(&mut ws).unwrap();
+                engine.wait_for_compaction().unwrap();
             }
             94..=96 => {
                 // Drop and recreate ephemeral keyspace
@@ -1356,8 +1325,7 @@ fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
         check_reader_against_model(&mut r, &aux_ks, &am, &keys, &prefixes, &mut rng);
     }
     engine.flush().unwrap();
-    let mut ws = MergeWorkspace::new();
-    while engine.compact(&mut ws).unwrap().is_some() {}
+    engine.wait_for_compaction().unwrap();
     {
         let mut reader = engine.reader();
         check_reader_against_model(
@@ -1449,7 +1417,6 @@ fn skewed_single_partition_flushes_at_memtable_size() {
         partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -1475,8 +1442,7 @@ fn skewed_single_partition_flushes_at_memtable_size() {
     }
     assert_eq!(engine.core.cohorts.current_epoch(), 3);
     engine.flush().unwrap();
-    // The flusher may take two frozen tables in one job, so count tables:
-    // three rotated at `memtable_size`, then the tail.
+    // Count the three tables rotated at `memtable_size` and the tail.
     assert_eq!(engine.core.read_shared().flush_totals.tables, 4);
     for i in 0..200u32 {
         let key = format!("hot:k{i:04}");
@@ -1494,7 +1460,6 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
         partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -1502,7 +1467,7 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
     let groups = distinct_partition_keys(&ks, 8, |i| format!("g{i:02}:").into_bytes());
     // Write 3 rounds of just over 1 * memtable_size each, spread evenly across
     // all 8 partitions (~2 KiB per partition per round, well below each
-    // partition's 16 KiB local cap). Letting the flusher drain between rounds
+    // partition's 16 KiB local cap). Draining between rounds
     // proves each memtable_size of total data produces exactly one flush, not K.
     let val = vec![b'x'; 165]; // 1 prefix + 9 key + 165 val + 80 overhead = 255 B
     let per_round = 66u32; // ~16.8 KiB > 16 KiB budget
@@ -1550,14 +1515,12 @@ fn spread_writes_across_k_partitions_produce_one_flush_per_memtable_size() {
 }
 
 #[test]
-fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
+fn paused_flush_stops_writers_at_max_frozen_cohorts() {
     let budget = 4 << 10;
     let engine = Engine::in_memory(Options {
         partition_key: seg(b':', 1),
         partitions: Some(8),
         memtable_size: budget,
-        max_frozen_memtables: 2,
-        background_compaction: None,
         ..Options::default()
     })
     .unwrap();
@@ -1582,7 +1545,7 @@ fn paused_flusher_stops_writers_at_max_frozen_cohorts() {
         next_id += 1;
     };
 
-    // Fill until cohort 1 freezes; flusher pauses inside `before_flush_build`.
+    // Fill until cohort 1 freezes. The worker pauses inside `before_flush_build`.
     while engine.core.cohorts.current_epoch() < 1 {
         put_next(&ks);
     }
@@ -1660,61 +1623,4 @@ fn idle_engine_freezes_and_flushes_nothing() {
     assert_eq!(stats.pool_in_use_bytes, 0);
     assert_eq!(engine.core.cohorts.visible().len(), 0);
     assert_eq!(engine.core.cohorts.current_epoch(), 0);
-}
-
-#[test]
-fn level0_shape_matches_between_k1_and_k8() {
-    let run = |k: usize| {
-        let engine = Engine::in_memory(Options {
-            partition_key: seg(b':', 1),
-            partitions: Some(k),
-            memtable_size: 16 << 10,
-            target_run_len: 8 << 10,
-            compression: Compression::Uncompressed,
-            background_compaction: None,
-            ..Options::default()
-        })
-        .unwrap();
-        let ks = engine.keyspace("shape").unwrap();
-        // Establish 3 disjoint L1 runs so flush cuts exercise L1 boundaries too.
-        for band in ["a", "m", "z"] {
-            for i in 0..20u32 {
-                ks.put(format!("{band}{i:02}:seed").as_bytes(), &[b'0'; 200])
-                    .unwrap();
-            }
-            engine.flush().unwrap();
-            let mut ws = MergeWorkspace::new();
-            while engine.compact(&mut ws).unwrap().is_some() {}
-        }
-        assert_eq!(engine.engine_stats().level0_runs, 0);
-
-        // Write the exact same 300 records (~76 KiB = ~4.75x memtable_size)
-        // spread across 16 groups so K=8 spans all partitions.
-        let val = vec![b'v'; 165];
-        for i in 0..300u32 {
-            let key = format!("g{:02}:k{i:04}", i % 16);
-            ks.put(key.as_bytes(), &val).unwrap();
-        }
-        engine.flush().unwrap();
-        let stats = engine.engine_stats();
-        for i in 0..300u32 {
-            let key = format!("g{:02}:k{i:04}", i % 16);
-            assert_eq!(
-                ks.get(key.as_bytes()).unwrap().as_deref(),
-                Some(val.as_slice())
-            );
-        }
-        (stats.level0_runs, stats.level0_flushes)
-    };
-
-    let (runs_1, flushes_1) = run(1);
-    let (runs_8, flushes_8) = run(8);
-    assert!(
-        runs_1.abs_diff(runs_8) <= 1,
-        "level-0 runs diverged: K=1 had {runs_1} ({flushes_1} flushes), K=8 had {runs_8} ({flushes_8} flushes)"
-    );
-    assert!(
-        flushes_1.abs_diff(flushes_8) <= 1,
-        "level-0 flushes diverged: K=1 had {flushes_1}, K=8 had {flushes_8}"
-    );
 }

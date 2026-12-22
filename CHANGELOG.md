@@ -2,7 +2,110 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-22
+
+Tessera 0.7.0 replaces leveled compaction with an engine that merges keys
+first and packs surviving values together. **Rebuild existing stores in a
+fresh directory before upgrading.**
+
+### Highlights
+
+- Overlapping writes can share value pages while workers merge keys.
+  Ordered loads can go straight to packed files. In paired runs with
+  three writers adding new receipts (9-byte keys and 1,000-byte JSON
+  values), the encoder processed about half as many bytes through the
+  final fold as with the previous engine.
+- Point reads can often resolve a key without decoding all the values in
+  its block. After one writer loaded new ordered 8-byte keys with 8-byte
+  counters, hits decoded a small fraction of the previous bytes. During
+  a burst of overwrites by one writer on 9-byte keys with 256-byte values,
+  a concurrent reader decoded less than half as many bytes per hit.
+- Checkpoints preserve pending merges and gathers. Recovery checks the
+  files, value references and completed ranges before resuming work.
+  A writer can restart the pool after a worker panic.
+
+### Compatibility
+
+- Remove assignments to `Options::level_ratio`. The engine schedules folds
+  automatically. There is no replacement setting. Rust 1.89 remains the
+  minimum supported version.
+- Checkpoints use manifest 6, packed run format 7 and table file version 2.
+  A 0.6.0 checkpoint returns `ErrorKind::Corruption` with the reason
+  `unsupported manifest version 4`. There is no converter. Follow the
+  [migration procedure](docs/releases.md#moving-to-a-new-format).
+- In the hidden `diagnostics` feature, `EngineStats` replaces
+  `level0_flushes`, `level0_runs` and `levels` with `max_waiting_rows`,
+  `waiting_files` and `max_stripes`. Use `pending_folds` for `cascades`,
+  `advance_folds` without a workspace for `compact_step`, and the
+  `rotation_counts` pair for `flush_ticket_counts`. `background_status()`
+  returns the status directly. See [catalog checks](docs/guide.md#checking-a-wave-catalog).
+
+### Known costs
+
+- Overwrites can leave more stored bytes until workers discard older
+  versions. With one writer repeatedly replacing 8-byte counters under
+  9-byte keys and a memory limit, files held several times more bytes
+  when writes stopped than after draining.
+- Some settled hits decoded slightly more bytes than before. With one
+  writer per load, this affected mostly new secondary index entries
+  (about 24 bytes per operation), frequently overwritten page views
+  (38 bytes) and a mix of new and updated reports (about 22 kB).
+  Sizes include keys and values.
+- The timing of a second dictionary training can change store size.
+  With one writer inserting shuffled new 9-byte keys and 1,000-byte
+  values under a memory limit, one run with a second dictionary used
+  about a fifth more space. The difference disappeared on repeat.
+
+[Full change list](https://github.com/jo-cube/tessera/compare/v0.6.0...v0.7.0)
+
 ## 0.6.0 - 2026-12-15
+
+Tessera 0.6.0 makes writing from several threads faster and adds a batch mode
+for independent operations. Prefix filters can index several key levels, and
+compaction does less work and spreads it over more threads.
+
+### Highlights
+
+- Atomic `Engine::write` batches that span partitions are combined when
+  several threads write at once, and waiting callers help insert them.
+  Batches stay all-or-nothing and become visible at once.
+- `Engine::write_each` applies a `WriteBatch` of independent operations part
+  by part, so small batches from several threads proceed in parallel.
+  Operations on one key keep their order. If a call fails,
+  `Error::unapplied_indices` lists the positions it did not apply.
+- `PrefixFilter::SegmentsUpTo { delim, count }` indexes every leading segment
+  level up to `count` in one filter per run, for keyspaces scanned at more
+  than one depth.
+- The memtable tree reads fewer cold cache lines for each insert and lookup.
+- Level-0 merges into the bottom level split into balanced pieces and leave
+  out bottom runs they do not touch. Other large merges also build in
+  parallel.
+- Point reads wait less beside multi-partition batches.
+- A queued write whose application panics now returns an error. Before, its
+  caller could wait forever.
+- Memory accounting no longer counts part of a memtable twice when a snapshot
+  outlives it.
+
+### Compatibility
+
+- No public API was removed or changed, and the manifest and run formats are
+  the same as in 0.5.0. Tessera 0.5.0 rejects a checkpoint with a keyspace
+  that uses `SegmentsUpTo`.
+- The minimum Rust version stays 1.89.
+
+### Known costs
+
+- A fast writer reaches the flusher's limit sooner. In a short burst, a few
+  writes can wait longer for a memtable to flush, while typical writes are
+  faster.
+- Merges use more threads at once, so the process can hold more working memory
+  after a burst of updates.
+- With two writing threads, `write_each` can be a little slower than `write`.
+  See [when it pays](docs/guide.md#bulk-loading-and-write-heavy-tuning).
+- `SegmentsUpTo` hashes each indexed level of a key while building runs and
+  stores the extra prefixes.
+- Write throughput still falls as a store grows, because deeper levels rewrite
+  records more often.
 
 ### Features
 

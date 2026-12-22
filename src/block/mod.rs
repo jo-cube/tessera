@@ -33,6 +33,19 @@
 //! unless values have common width. Readers validate exact region coverage,
 //! plane dimensions, restart placement and key order.
 
+//!
+//! With a shared value suffix, the common tag still describes a whole
+//! value. The values section stores each distinct front followed by the
+//! common ending once. Removing one full width leaves one front for
+//! each remaining record, so no extra length is stored.
+//!
+//! A series block holds fixed-width, sequence-zero rows in consecutive
+//! ranges. Its header is a flag byte, row count, key width and range count
+//! (three u32s), then one byte of value width. Each range starts with a
+//! u16 row ordinal and a full key. The last four key bytes advance as a
+//! big-endian integer. Values follow in byte planes, or one base per range
+//! when the same increment reconstructs them too.
+
 mod builder;
 mod reader;
 mod varint;
@@ -47,7 +60,7 @@ pub use builder::{BlockBuilder, BuildError};
 pub use reader::Block;
 #[cfg(test)]
 pub(crate) use reader::opens as block_view_opens;
-pub(crate) use reader::{BlockLayout, Corruption, LocatedValue, PlaneBuffer, RecordWalk};
+pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record, Version};
 
 /// Number of records between restart points written by [`BlockBuilder`].
@@ -68,7 +81,17 @@ pub const MAX_VALUE_LEN: usize = 1 << 26;
 pub const MAX_BLOCK_LEN: usize = 1 << 27;
 
 const HEADER_LEN: usize = 13;
+pub(crate) const SERIES: u8 = 16;
+const SERIES_VALUES: u8 = 32;
+pub(crate) const SHARED_SUFFIX: u8 = 64;
+/// Bound each reader's scratch for assembling one value.
+const MAX_SHARED_WIDTH: usize = 4096;
 const ZERO_SEQ: u8 = 1;
+
+/// The low word of a fixed-width, big-endian counter.
+fn low_word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(*bytes.last_chunk().expect("at least four bytes"))
+}
 pub(crate) const FIXED_VALUE: u8 = 2;
 const U8_META: u8 = 4;
 pub(crate) const BYTE_PLANES: u8 = 8;

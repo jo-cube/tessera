@@ -29,7 +29,7 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
     let memory = Arc::default();
     let dictionary = trained(7, Arc::clone(&memory));
     let mut builder = RunBuilder::new(Codec::Zstd);
-    builder.set_dictionary(Some(dictionary.clone()));
+    builder.set_dictionary(Some(&dictionary));
     for i in 0..2000u32 {
         builder
             .add(
@@ -112,7 +112,7 @@ fn trained_dictionaries_preserve_uncompressed_literal_encoding() {
         codec: Codec::Zstd,
         raw_literals: true,
     });
-    builder.set_dictionary(Some(dictionary));
+    builder.set_dictionary(Some(&dictionary));
     for i in 0..3000u32 {
         if let Some(value) = text_value(i) {
             builder.add(&text_key(i), 0, Value::Bytes(&value)).unwrap();
@@ -151,10 +151,11 @@ fn dictionary_comparisons_and_probes_preserve_literal_mode() {
     let normal = crate::run::dictionary_size(&blocks, None, Codec::Zstd.into());
     assert!(raw > normal);
     let context = Arc::<crate::run::DictionaryContext>::default();
+    let dict = trained(19, Arc::default());
     let mut encoder = crate::run::codec::Compressor::new(encoding);
-    encoder.dictionary = Some(trained(19, Arc::default()));
+    encoder.dictionary = Some(&dict);
     encoder.context = Some(context.clone());
-    encoder.begin_segment(&[], blocks[0].len());
+    encoder.begin_segment(blocks[0].len());
     encoder.compress(&blocks[0], &mut Vec::new());
     assert_eq!(context.observation().probe as usize, raw);
 }
@@ -341,8 +342,7 @@ fn text_value(i: u32) -> Option<Vec<u8>> {
     Some(value.into_bytes())
 }
 
-/// The default encoding is pinned: these bytes were recorded from the
-/// builder before literal settings existed.
+/// Pin the default encoding and check the explicit literal setting against it.
 #[test]
 fn the_default_encoding_builds_the_recorded_bytes() {
     let run = build_text(Codec::Zstd);
@@ -355,7 +355,7 @@ fn the_default_encoding_builds_the_recorded_bytes() {
     assert_eq!(build_text(Encoding::default()).as_bytes(), bytes);
 }
 const DEFAULT_TEXT_LEN: usize = 1_587_068;
-const DEFAULT_TEXT_CRC: u32 = 922_644_458;
+const DEFAULT_TEXT_CRC: u32 = 3_435_878_062;
 
 #[test]
 fn raw_literal_runs_round_trip_without_literal_tables() {
@@ -434,7 +434,7 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
             raw_literals,
         };
         let mut builder = RunBuilder::with_target_block_compressed(encoding, 1);
-        builder.set_dictionary(Some(dict.clone()));
+        builder.set_dictionary(Some(&dict));
         let slices = [
             &dict.bytes[dict.bytes.len() / 8..dict.bytes.len() / 8 + 128],
             &dict.bytes[dict.bytes.len() / 2..dict.bytes.len() / 2 + 128],
@@ -448,6 +448,10 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         let oversized = vec![b'x'; 512 << 10];
         builder.add(b"k9", 0, Value::Bytes(&oversized)).unwrap();
         let run = builder.finish();
+        if raw_literals {
+            let counts = super::literal_counts(&run);
+            assert_eq!(counts[2] + counts[3], 0);
+        }
         let mut ws = ReadWorkspace::new();
         for (i, slice) in slices.iter().enumerate() {
             let found = run
@@ -458,5 +462,26 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         }
         let found = run.get(b"k9", &mut ws).unwrap().unwrap();
         assert_eq!(found.value, Value::Bytes(&oversized));
+
+        // Multi-record blocks above Zstd's default 16 KiB attach cutoff.
+        let mut wide = RunBuilder::with_raw_block_target(encoding, 32 << 10);
+        wide.set_dictionary(Some(&dict));
+        for i in 0..400u32 {
+            wide.add(&i.to_be_bytes(), 0, Value::Bytes(&vocab[i as usize]))
+                .unwrap();
+        }
+        let wide_run = wide.finish();
+        assert!(
+            (0..wide_run.block_count())
+                .any(|b| wide_run.view().frame(b).unwrap().decoded_len > (16 << 10))
+        );
+        if raw_literals {
+            let counts = super::literal_counts(&wide_run);
+            assert_eq!(counts[2] + counts[3], 0);
+        }
+        for i in (0..400u32).step_by(11) {
+            let found = wide_run.get(&i.to_be_bytes(), &mut ws).unwrap().unwrap();
+            assert_eq!(found.value, Value::Bytes(&vocab[i as usize]));
+        }
     }
 }

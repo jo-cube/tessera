@@ -1,117 +1,58 @@
 # Performance characteristics
 
-Tessera spends CPU to save RAM and keep reads fast. This page explains where
-memory and CPU go, how tuning options shift the trade-offs and how to measure
-your workload. For option defaults and ranges see [docs/options.md](options.md);
-for internals and rejected alternatives see [ARCHITECTURE.md](../ARCHITECTURE.md).
+Compare the same keys, values, write order, batch sizes and writer count.
+Keep the read mix and the time at which you sample the store fixed. A
+benchmark that stops as soon as writers finish can miss most of the cost
+of maintaining the store.
 
-## Where memory goes
+## Where the work goes
 
-- **Compressed runs:** almost all settled memory is Zstandard blocks targeting
-  `block_size` stored bytes (default 1 KiB), with raw length adapting up to
-  64 × `block_size`. Memory tracks compressed size rather than raw size.
-  Blocks whose values all share one width of 2–64 bytes store them as byte
-  planes, which compress better, so such a block holds more records and a
-  point read in it decompresses more raw bytes.
-- **Dictionaries:** each compressible keyspace trains and shares one immutable
-  Zstandard dictionary and its prepared tables across runs, retiring old
-  generations once their runs and snapshots drop; see
-  [Runs](../ARCHITECTURE.md#runs).
-- **Indexes and filters:** a sparse prefix-compressed index holds each block's
-  last key. Key Bloom filters (10 bits per key, 512-bit blocks) exist
-  only above the bottom level. A keyspace that declares a
-  [prefix filter](options.md#keyspaceoptionsprefix_filter) adds one to its
-  runs: on every upper run, and on bottom runs where prefixes are dense.
-- **Memtable cohorts:** active and frozen memtables hold up to three cohorts
-  (1 active + 2 frozen) of `memtable_size` each across partitions; quiet tails
-  flush and settle automatically (see [Data flow](../ARCHITECTURE.md#data-flow)).
-- **Level-0 stop peak:** under heavy updates, writers stall at the
-  [level-0 backstop](guide.md#waits) while pending frozen cohorts finish
-  flushing, bounding peak level-0 accumulation to a fixed multiple of the
-  compressed flush size rather than the total dataset size (see
-  [Data flow](../ARCHITECTURE.md#data-flow)).
-- **Transient builds and snapshots:** compaction holds inputs until each piece
-  publishes (bounded by key-range pieces and a shared output allowance);
-  long-lived snapshots keep replaced runs and memtables alive until dropped.
-- **Per-keyspace overhead:** each keyspace owns its own runs, indexes, filters
-  and dictionaries, so many tiny keyspaces cost more stored bytes than one
-  keyspace with key prefixes.
+An ordered load can extend packed data directly. Overlapping writes usually
+enter [waiting runs](../ARCHITECTURE.md#waiting-runs). Merging keys first
+lets a later gather skip values already superseded. When most values
+survive, the gather still has to fetch and encode them. Folds can share
+untouched files or copy eligible frames. Track incoming bytes, bytes sent
+to the encoder and bytes stored separately.
 
-For what `Stats::memory_used` counts and what sits outside it, see
-[Memory and admission](guide.md#memory-and-admission).
+Active tables retain overwritten payloads until their arena is released.
+Frozen tables can coexist with their newly built files. A single reference
+can keep an entire shared value page alive. Scans and snapshots can pin
+tables and files across many publications. Allow headroom beyond the
+settled store size. See [memory and admission](guide.md#memory-and-admission).
 
-## Where CPU goes
-
-- **Partitioned writes and grouping:** uncontended writes acquire their
-  partition's exclusive lock directly without copying. Under contention, each
-  partition's FIFO write queue lets one applier apply up to 64 requests (or
-  1 MiB of payload) per lock acquisition. Keeping each `WriteBatch` inside one
-  partition lets writers scale across partitions; multi-partition batches lock
-  every partition they touch.
-- **Compaction and write amplification:** flushes build level-0 runs outside
-  locks; compaction merges generations down the leveled tree
-  (`level_ratio`, default 10). Write CPU grows with level depth and with how
-  broadly updates scatter across keys.
-- **Bottom-level erasure and copy-forward:** once no older run can hold a key,
-  its sequence is erased. During bottom merges, compaction can reuse the
-  compressed frames of untouched, settled blocks with a matching dictionary. It decodes them to
-  recover index keys and filter prefixes but skips recompression.
-  Clustered updates leave untouched bottom ranges alone; uniform random updates
-  recompress most blocks.
-- **Large sorted writes:** large batches build runs directly outside partition
-  locks, skipping the memtable and first flush; see
-  [Bulk loading and write-heavy tuning](guide.md#bulk-loading-and-write-heavy-tuning).
-- **Point reads and scans:** point lookups probe the key's partition
-  [memtable trees](../ARCHITECTURE.md#data-flow). Keys that differ early
-  in their inline heads need fewer arena reads, including on scan seeks.
-  A lookup then probes at most one run per disjoint directory group
-  (pruned by key range, Bloom filter and sequence bound before decoding
-  one block per admitted candidate into reused thread-local buffers).
-  `multi_get` sorts keys and decodes each block once per call. Scans merge
-  memtables with one cursor per disjoint group, skipping runs whose
-  prefix filter rules out the scan's prefix. As flushes accumulate, scans can
-  merge multiple generations before the [writer stop](guide.md#waits).
+A point read checks tables first, then files from newest to oldest. A miss
+in a waiting row can be resolved from keys alone. A packed lookup can
+need a block decode in each overlapping stripe. Scans merge ordered streams
+and fetch values for winning keys. Seeking to the first result can dominate
+a short scan.
 
 ## Tuning trade-offs
 
-Every direction below is relative; measure with your own data before changing
-defaults. Full option ranges live in [docs/options.md](options.md).
+| Symptom | What to try | What to measure |
+| --- | --- | --- |
+| Random gets decode too much | Reduce the [block target](options.md#block_size) | Decoded bytes per hit and miss, index size and compression |
+| Frequent reads revisit the same data | Try the [record or block cache](guide.md#caches) with a fixed memory budget | Hit rate, decoded bytes and remaining headroom for writes |
+| Short prefix scans visit many files | Match the [prefix filter](options.md#keyspaceoptionsprefix_filter) to the query boundary | Blocks visited for present and absent prefixes, filter bytes |
+| Update bursts stall writers | Allow larger [active tables](options.md#memtable_size) if memory permits | Writer waits, peak memory and work left after writes stop |
+| Runnable work builds up | Try more [workers](options.md#background_threads) where independent jobs fit | Worker utilization, waits for memory and drain time |
+| Checkpoints write more than expected | Check which files a fold replaced between saves | Bytes written, bytes reused and space held by the previous generation |
 
-- **Bulk loads and smaller footprint:** raise [`block_size`](options.md#block_size)
-  or [`memtable_size`](options.md#memtable_size) when point-read latency or peak
-  memory can absorb the trade-off.
-- **Read-heavy workloads:** use [`Compression::ZstdFastDecode`](options.md#compression)
-  (or `Uncompressed` on weakly compressible data), raise
-  [`level_ratio`](options.md#level_ratio) to probe fewer levels, and consider
-  [`record_cache_size`](options.md#record_cache_size) or
-  [`block_cache_size`](options.md#block_cache_size) (see [Caches](guide.md#caches)).
-- **Write-heavy workloads:** lower [`level_ratio`](options.md#level_ratio) or
-  raise [`background_threads`](options.md#background_threads) to absorb updates
-  and drain compaction faster.
-- **Checkpoint cadence:** checkpoints flush nothing and add no compaction;
-  incremental table files scale with writes since the previous checkpoint (see
-  [Durability, checkpoints and recovery](guide.md#durability-checkpoints-and-recovery)).
-  After a bottom-level compaction, the directory briefly holds both generations'
-  runs (~2× stored bytes) until the next commit.
+## When to measure
 
-## Linux resident memory
+Sample at writer completion, after draining and after outstanding folds.
+The [catalog checks](guide.md#checking-a-wave-catalog) distinguish these
+states. An overwrite burst can retain old versions until a fold. Dictionary
+training can also change which files are rewritten and how well they
+compress. Compare the same state across runs and check for variation.
 
-Under glibc, freed buffers can stay resident after compaction, leaving process
-RSS well above `Stats::memory_used`. Setting
-`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288` at process start lets large
-freed allocations return to the OS and removes most of that gap (it applies
-process-wide and may affect throughput, so measure it). Allocators that return
-freed pages by default, such as mimalloc or jemalloc, avoid this retention too.
+Use `Engine::stats()` to follow `memory_used` and `snapshot_bytes`. For
+records in runs, compare `logical_bytes` with `stored_bytes` across the
+store or by keyspace. Use the [diagnostic tools](../tools/README.md) to
+attribute work and the [regression procedure](development.md#checking-for-regressions)
+to compare changes.
 
-## Measuring a workload
-
-- **`Engine::stats()`:** divide `logical_bytes` by `stored_bytes` (total or
-  per keyspace) to observe your dataset's compression ratio on the records
-  currently held in runs, and watch `memory_used` and `snapshot_bytes`.
-- **Diagnostics counters:** run `cargo run --release --features diagnostics
-  --example counters` (via `scripts/validate.sh exec` for large scenarios) to
-  inspect per-level raw/stored bytes, write amplification, sequence erasure and
-  decoded bytes per read; see [tools/README.md](../tools/README.md).
-- **Benchmarks and A/B checks:** see
-  [Checking for regressions](development.md#checking-for-regressions) and
-  [tools/bench/README.md](../tools/bench/README.md).
+On Linux, glibc can keep freed buffers resident long after a fold. Compare
+process RSS with engine accounting and live allocations before raising
+the memory limit. If allocator retention dominates, measure the effect of
+changing `glibc.malloc.mmap_threshold` at process startup. The setting
+affects the whole process and can change throughput.

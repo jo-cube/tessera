@@ -8,9 +8,10 @@ use super::*;
 pub struct FlushReport {
     /// Memtables flushed.
     pub tables: usize,
-    /// Records written, including tombstones.
+    /// Records written, including tombstones. Waves count the input
+    /// records, including any discarded during the flush.
     pub records: usize,
-    /// Runs published.
+    /// Runs published. A waiting key file with its value pages counts once.
     pub runs: usize,
     /// Stored bytes published.
     pub run_bytes: usize,
@@ -24,7 +25,11 @@ pub struct FlushReport {
     pub filter_build_bytes: usize,
 }
 
-/// A summary of an engine's state.
+/// A summary of the engine. Diagnostics index waiting rows at zero
+/// and packed stripes in order from newest to oldest. File
+/// counts include waiting key files, and their encoded keys, restart
+/// index and shared value pages enter stored bytes once. The value
+/// frames contribute their byte length to chunk and frame counts.
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -41,18 +46,16 @@ pub struct EngineStats {
     pub index_bytes: usize,
     /// The last sequence number used.
     pub last_seq: u64,
-    /// Total memory charged to writer admission: the sum of `memtable_bytes`,
-    /// `run_bytes`, `held_bytes`, `snapshot_bytes`,
-    /// `pool_unaccounted_bytes`, `build_output_bytes`, `build_workspace_bytes`,
-    /// `directory_bytes`, `reader_bytes` and the record and block caches (if
-    /// enabled).
+    /// Total memory charged to writer admission by the ledger. Published
+    /// file totals and retained catalog pins are a separate inventory
+    /// and can race with publication and the release of worker scratch.
     pub used: usize,
     /// Configured writer admission budget, or unlimited.
     pub memory_limit: Option<usize>,
-    /// Charged active and frozen memtables, including pinned history and
+    /// Charged active and frozen memtables, including replaced values and
     /// unused active credit.
     pub memtable_bytes: usize,
-    /// Retired sources held by snapshots/readers, excluding history already in memtables.
+    /// Retired sources held by snapshots/readers.
     pub snapshot_bytes: usize,
     /// Checked-out chunk capacity not already counted in sources or builder output.
     pub pool_unaccounted_bytes: usize,
@@ -60,7 +63,7 @@ pub struct EngineStats {
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,
-    /// Shared directory page allocations, including their vector capacity.
+    /// Shared catalog page allocations, including their vector capacity.
     pub directory_bytes: usize,
     /// Rust buffer capacity retained in idle reader slots.
     pub reader_bytes: usize,
@@ -85,38 +88,29 @@ pub struct EngineStats {
     /// by builders, memtables or snapshots. Exact run tails and oversized
     /// allocations are excluded.
     pub pool_in_use_bytes: usize,
-    /// Maximum free reserve: `min(32 MiB, memory_limit / 32)` in whole
-    /// chunks, or 32 MiB without a limit. The pool does not preallocate this
-    /// amount. Reserve bytes are resident engine memory.
+    /// Maximum capacity of free chunks kept for reuse.
     pub pool_reserve_limit: usize,
-    /// The most published runs whose key ranges share one key: the most
-    /// blocks a point read of a key absent from the memtables may decode.
-    /// Scans may have one additional lazy input per deeper level.
+    /// Maximum overlap of published file ranges at any one key.
     pub max_overlap: usize,
     /// Live snapshots.
     pub snapshots: usize,
     /// Released memtables and runs still held by snapshots, readers or
     /// temporary references during publication cleanup.
     pub retained_sources: usize,
-    /// Bytes of retained sources, including run filters and segment metadata,
-    /// plus history pinned in the engine's memtables. Sources may be held by
-    /// snapshots, readers or publication cleanup. Memtable history is also
-    /// reported as [`MemoryUsage::pinned`] in `active` and `frozen`.
+    /// Bytes of retained sources, including run filters and segment metadata.
+    /// Sources may be held by snapshots, readers or publication cleanup.
     pub retained_bytes: usize,
     /// The part of `retained_bytes` that is runs: stored bytes of runs that
     /// compaction replaced and snapshots, readers or publication cleanup still hold.
     pub retained_run_bytes: usize,
     /// The part of `retained_bytes` that is runs' filters and segment metadata.
     pub retained_held_bytes: usize,
-    /// Flushes whose runs level 0 holds, a tail run counting as the flushes
-    /// merged into it. Writers pace above 12 and stop at 20; pending flushes
-    /// can still publish while they wait.
-    pub level0_flushes: usize,
-    /// Runs in level 0.
-    pub level0_runs: usize,
-    /// Levels below level 0, including empty ones, which compaction adds
-    /// as the data grows.
-    pub levels: usize,
+    /// Maximum number of waiting rows across keyspaces.
+    pub max_waiting_rows: usize,
+    /// Waiting files across all keyspaces.
+    pub waiting_files: usize,
+    /// Maximum packed stripe count across keyspaces.
+    pub max_stripes: usize,
     /// Memtable partitions, fixed at open.
     pub partitions: usize,
     /// Flushes published since the engine started, whether a write or the
@@ -124,15 +118,16 @@ pub struct EngineStats {
     pub flushes: u64,
     /// Stored bytes those flushes published.
     pub flushed_bytes: u64,
-    /// Live keyspaces. The run, byte and level figures above are totals,
-    /// or for `max_overlap`, `level0_flushes` and `levels` the most, over
+    /// Live keyspaces. The file, byte and stripe figures above are totals,
+    /// or for `max_overlap`, `max_waiting_rows` and `max_stripes` the most, over
     /// them; [`KeyspaceDetail`] gives each one's.
     pub keyspaces: usize,
 }
 
-/// One keyspace's runs and levels.
+/// One keyspace's files and stripes, with the same interpretation of
+/// waiting files and stripes as [`EngineStats`].
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyspaceDetail {
     /// Its name.
@@ -155,11 +150,79 @@ pub struct KeyspaceDetail {
     pub block_bytes_live: usize,
     /// The most of its runs whose key ranges share one key.
     pub max_overlap: usize,
-    /// Flushes whose runs its level 0 holds, its tail run counting as the
-    /// flushes merged into it.
-    pub level0_flushes: usize,
-    /// Runs in its level 0.
-    pub level0_runs: usize,
-    /// Its levels below level 0.
-    pub levels: usize,
+    /// Waiting rows in this keyspace.
+    pub waiting_rows: usize,
+    /// Waiting files in this keyspace.
+    pub waiting_files: usize,
+    /// Packed stripes in this keyspace.
+    pub stripes: usize,
+}
+
+impl FlushReport {
+    // Lifetime counters can roll over. Differences still give the exact
+    // work between two samples as long as that work fits in a counter.
+    pub(super) fn add(&mut self, report: Self) {
+        self.tables = self.tables.wrapping_add(report.tables);
+        self.records = self.records.wrapping_add(report.records);
+        self.runs = self.runs.wrapping_add(report.runs);
+        self.run_bytes = self.run_bytes.wrapping_add(report.run_bytes);
+        self.held_bytes = self.held_bytes.wrapping_add(report.held_bytes);
+        self.filter_build_bytes = self.filter_build_bytes.max(report.filter_build_bytes);
+    }
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn since(self, before: Self) -> Self {
+        Self {
+            tables: self.tables.wrapping_sub(before.tables),
+            records: self.records.wrapping_sub(before.records),
+            runs: self.runs.wrapping_sub(before.runs),
+            run_bytes: self.run_bytes.wrapping_sub(before.run_bytes),
+            held_bytes: self.held_bytes.wrapping_sub(before.held_bytes),
+            filter_build_bytes: if self.tables == before.tables {
+                0
+            } else {
+                self.filter_build_bytes
+            },
+        }
+    }
+}
+
+#[test]
+fn flush_reports_keep_exact_deltas_across_counter_rollover() {
+    let mut totals = FlushReport {
+        tables: usize::MAX,
+        records: usize::MAX,
+        runs: usize::MAX,
+        run_bytes: usize::MAX - 1,
+        held_bytes: usize::MAX - 2,
+        filter_build_bytes: 9,
+    };
+    let before = totals;
+    let flush = FlushReport {
+        tables: 1,
+        records: 12,
+        runs: 2,
+        run_bytes: 512,
+        held_bytes: 64,
+        filter_build_bytes: 16,
+    };
+    totals.add(flush);
+    assert_eq!(totals.since(before), flush);
+    assert_eq!(totals.since(totals), FlushReport::default());
+}
+
+#[test]
+fn publishing_a_flush_at_the_counter_limit_keeps_the_data_readable() {
+    let e = Engine::in_memory(Options::default()).unwrap();
+    let ks = e.ks();
+    ks.put(b"key", b"value").unwrap();
+    {
+        let mut shared = e.core.write_shared();
+        shared.flushed_bytes = u64::MAX;
+        shared.flushes = u64::MAX;
+    }
+    let report = e.flush().unwrap();
+    let stats = e.engine_stats();
+    assert_eq!(stats.flushes, 0);
+    assert_eq!(stats.flushed_bytes, report.run_bytes as u64 - 1);
+    assert_eq!(e.reader().get(&ks, b"key").unwrap(), Some(&b"value"[..]));
 }

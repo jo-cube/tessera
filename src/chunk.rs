@@ -25,6 +25,7 @@ pub(crate) fn free_reserve(memory_limit: Option<usize>) -> usize {
 #[derive(Debug)]
 struct State {
     free: Vec<Box<[u8]>>,
+    /// Bytes checked out, including short arena pages.
     in_use: usize,
     limit: usize,
 }
@@ -49,15 +50,16 @@ impl UsageSlot {
             .saturating_sub(self.used.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn returned(&self, used: usize) {
+    pub(crate) fn returned(&self, used: usize, capacity: usize) {
         self.used.fetch_sub(used, Ordering::Relaxed);
-        self.capacity.fetch_sub(CHUNK_BYTES, Ordering::Relaxed);
+        self.capacity.fetch_sub(capacity, Ordering::Relaxed);
     }
 }
 
 #[derive(Debug)]
 struct Pool {
     state: Mutex<State>,
+    arena_bytes: AtomicUsize,
     /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
     slots: Arc<[UsageSlot]>,
     counters: Counters,
@@ -70,8 +72,7 @@ struct Pool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BuildCounters {
-    /// Settled blocks a merge into the bottom level copied forward without
-    /// decoding them.
+    /// Settled blocks copied into the bottom stripe without re-encoding.
     pub blocks_reused: u64,
     /// Their frame bytes, including headers.
     pub bytes_reused: u64,
@@ -94,57 +95,10 @@ struct Counters {
     /// Raw input, raw output and stored output bytes by [`work_slot`].
     #[cfg(feature = "diagnostics")]
     work: [[AtomicU64; 3]; WORK_SLOTS],
-    /// Records written into the bottom level, by [`Erasure`] field.
-    #[cfg(feature = "diagnostics")]
-    erasure: [AtomicU64; 5],
-    /// Copying forward, by [`CopyForward`] field.
-    #[cfg(feature = "diagnostics")]
-    copied: [AtomicU64; 8],
-}
-
-/// What merges into the bottom level copied forward.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CopyForward {
-    /// Input blocks copied.
-    pub blocks: u64,
-    /// Their raw bytes.
-    pub raw: u64,
-    /// Their stored frame bytes.
-    pub stored: u64,
-    /// Input segments reached and judged.
-    pub segments: u64,
-    /// Judged segments given an output segment with their dictionary.
-    pub inherited: u64,
-    /// Blocks of the bottom-level inputs of merges from level 0.
-    pub input_blocks: u64,
-    /// Their raw bytes.
-    pub input_raw: u64,
-    /// Their segments.
-    pub input_segments: u64,
-}
-
-/// What sequence erasure did to the records of jobs into the bottom level.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Erasure {
-    /// Records written.
-    pub records: u64,
-    /// Records written with sequence 0.
-    pub erased: u64,
-    /// Filter probes of unselected runs that cover a record's key.
-    pub probes: u64,
-    /// Records kept because a covering run without a filter may hold the key.
-    pub kept_unfiltered: u64,
-    /// Records kept because a covering run's filter may hold the key.
-    pub kept_filtered: u64,
 }
 
 #[cfg(feature = "diagnostics")]
 pub(crate) const WORK_SLOTS: usize = 16;
-
-/// Slot 0 is flush and ingestion; compaction into level `n` is slot `n`,
-/// or `n + 8` if it is the bottom level.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn work_slot(level: Option<usize>, bottom: bool) -> usize {
     level.map_or(0, |n| n.min(7) + if bottom { 8 } else { 0 })
@@ -177,6 +131,7 @@ impl ChunkPool {
         let slots = (0..count).map(|_| UsageSlot::default()).collect();
         ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
+            arena_bytes: AtomicUsize::new(CHUNK_BYTES),
             state: Mutex::new(State {
                 free: Vec::new(),
                 in_use: 0,
@@ -232,17 +187,19 @@ impl ChunkPool {
             .fetch_add(stored as u64, Ordering::Relaxed);
     }
     pub(crate) fn compressed(&self, raw: usize, stored: usize, compressed: bool) {
-        self.0
-            .counters
+        self.compressed_many(1, if compressed { raw } else { 0 }, stored);
+    }
+
+    pub(crate) fn compressed_many(&self, blocks: u64, raw: usize, stored: usize) {
+        let counters = &self.0.counters;
+        counters
             .blocks_compressed
-            .fetch_add(1, Ordering::Relaxed);
-        self.0
-            .counters
+            .fetch_add(blocks, Ordering::Relaxed);
+        counters
             .bytes_compressed
             .fetch_add(stored as u64, Ordering::Relaxed);
-        if compressed {
-            self.0
-                .counters
+        if raw != 0 {
+            counters
                 .raw_bytes_compressed
                 .fetch_add(raw as u64, Ordering::Relaxed);
         }
@@ -257,79 +214,6 @@ impl ChunkPool {
         }
     }
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn erasure(&self, add: Erasure) {
-        let fields = [
-            add.records,
-            add.erased,
-            add.probes,
-            add.kept_unfiltered,
-            add.kept_filtered,
-        ];
-        for (counter, n) in self.0.counters.erasure.iter().zip(fields) {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn copied(&self, add: crate::run::CopyStats) {
-        let fields = [add.blocks, add.raw, add.stored, add.segments, add.inherited];
-        for (counter, n) in self.0.counters.copied.iter().zip(fields) {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn bottom_inputs(&self, blocks: u64, raw: u64, segments: u64) {
-        for (counter, n) in self.0.counters.copied[5..]
-            .iter()
-            .zip([blocks, raw, segments])
-        {
-            counter.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn copy_counters(&self) -> CopyForward {
-        let [
-            blocks,
-            raw,
-            stored,
-            segments,
-            inherited,
-            input_blocks,
-            input_raw,
-            input_segments,
-        ] = self
-            .0
-            .counters
-            .copied
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        CopyForward {
-            blocks,
-            raw,
-            stored,
-            segments,
-            inherited,
-            input_blocks,
-            input_raw,
-            input_segments,
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn erasure_counters(&self) -> Erasure {
-        let [records, erased, probes, kept_unfiltered, kept_filtered] = self
-            .0
-            .counters
-            .erasure
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        Erasure {
-            records,
-            erased,
-            probes,
-            kept_unfiltered,
-            kept_filtered,
-        }
-    }
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn work_counters(&self) -> [[u64; 3]; WORK_SLOTS] {
         self.0
             .counters
@@ -337,25 +221,46 @@ impl ChunkPool {
             .each_ref()
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
+    /// Set once before the first write. A sparse table can otherwise
+    /// leave one full chunk per partition pinned by every snapshot.
+    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) -> usize {
+        let size = (limit / (256 * partitions)).clamp(32 << 10, CHUNK_BYTES);
+        self.0.arena_bytes.store(size, Ordering::Relaxed);
+        let mut state = self.0.state.lock().unwrap();
+        state.limit = state.limit.min(limit / 128 / CHUNK_BYTES);
+        state.limit * CHUNK_BYTES
+    }
+
+    pub(crate) fn arena_bytes(&self) -> usize {
+        self.0.arena_bytes.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn take(&self) -> Chunk {
         self.take_in(self.default_slot())
     }
 
     pub(crate) fn take_in(&self, slot: usize) -> Chunk {
         let slot = self.slot_index(slot);
+        let capacity = if slot == self.default_slot() {
+            CHUNK_BYTES
+        } else {
+            self.arena_bytes()
+        };
         let bytes = {
             let mut state = self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.in_use += 1;
+            state.in_use += capacity;
             self.0.slots[slot]
                 .capacity
-                .fetch_add(CHUNK_BYTES, Ordering::Relaxed);
-            state.free.pop()
+                .fetch_add(capacity, Ordering::Relaxed);
+            (capacity == CHUNK_BYTES)
+                .then(|| state.free.pop())
+                .flatten()
         }
-        .unwrap_or_else(|| vec![0; CHUNK_BYTES].into_boxed_slice());
+        .unwrap_or_else(|| vec![0; capacity].into_boxed_slice());
         Chunk {
             bytes,
             used: 0,
@@ -386,9 +291,9 @@ impl ChunkPool {
             .sum();
         (
             state.free.len() * CHUNK_BYTES,
-            state.in_use * CHUNK_BYTES,
+            state.in_use,
             state.limit * CHUNK_BYTES,
-            (state.in_use * CHUNK_BYTES).saturating_sub(used),
+            state.in_use.saturating_sub(used),
         )
     }
     #[cfg(test)]
@@ -416,7 +321,7 @@ pub(crate) struct Chunk {
 }
 
 impl Chunk {
-    pub(crate) fn exact(bytes: &[u8]) -> Self {
+    pub(crate) fn exact(bytes: impl Into<Box<[u8]>>) -> Self {
         Self {
             bytes: bytes.into(),
             pool: Weak::new(),
@@ -485,7 +390,7 @@ impl Clone for Chunk {
             copy.set_used_in(&pool, self.used);
             copy
         } else {
-            Self::exact(&self.bytes)
+            Self::exact(self.bytes.clone())
         }
     }
 }
@@ -494,16 +399,14 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade() {
             let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.ledger.return_chunk(self.slot, self.used);
-            state.in_use -= 1;
-            if state.free.len() < state.limit {
+            pool.ledger
+                .return_chunk(self.slot, self.used, self.bytes.len());
+            state.in_use -= self.bytes.len();
+            if self.bytes.len() == CHUNK_BYTES && state.free.len() < state.limit {
                 state.free.push(std::mem::take(&mut self.bytes));
             }
         } else if let Some(ledger) = &self.ledger {
-            ledger.return_chunk(self.slot, self.used);
-        }
-        if let Some(ledger) = &self.ledger {
-            ledger.notify();
+            ledger.return_chunk(self.slot, self.used, self.bytes.len());
         }
     }
 }
@@ -584,7 +487,7 @@ mod tests {
     fn exact_allocations_do_not_raise_or_fill_the_reserve() {
         let pool = ChunkPool::new(CHUNK_BYTES);
         let chunks = [pool.take(), pool.take(), pool.take()];
-        let oversized = Chunk::exact(&vec![4; CHUNK_BYTES + 1]);
+        let oversized = Chunk::exact(vec![4; CHUNK_BYTES + 1]);
         drop(chunks);
         assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
         drop(oversized);

@@ -27,6 +27,7 @@ LOCKFILES = ('Cargo.lock', 'tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.l
              'tools/entropy/Cargo.lock')
 STABLE_SEMVER = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 SEMVER = STABLE_SEMVER + r'(?:-rc\.([1-9][0-9]*))?'
+CURATED = '<!-- curated -->'
 GROUPS = ('Features', 'Fixes', 'Performance', 'API', 'Other')
 # Commit types left out of the changelog unless scoped `api`.
 SKIPPED = {'test', 'ci', 'chore', 'docs'}
@@ -149,6 +150,10 @@ def entry(commit, subject):
 
 
 def changelog_entries(commits, version, date, unreleased=''):
+    if unreleased.startswith(CURATED):
+        body = unreleased[len(CURATED):].strip()
+        require(body, 'curated release notes are empty')
+        return f'## {version} - {date}\n\n{body}\n'
     grouped = {group: [] for group in GROUPS}
     for commit, subject in commits:
         group = group_of(subject)
@@ -198,21 +203,26 @@ def release_prep(root, version, dry_run=None, date=None, out=sys.stdout):
     changelog = (root / 'CHANGELOG.md').read_text()
     require(changelog_section(changelog, version) is None, f'CHANGELOG.md already has {version}')
     section = changelog_entries(commits_since_tag(root), version, date, unreleased_notes(changelog))
+    readme = root / 'README.md'
+    updated, count = re.subn(r'^(tessera = \{ [^}\n]*\btag = )"[^"\n]+"',
+                             lambda m: f'{m[1]}"{tag}"', readme.read_text(), flags=re.M)
+    require(count == 1, 'expected one Tessera install tag in README.md')
     if dry_run:
         Path(dry_run).write_text(section + '\n')
         change = f'keep {current}' if version == current else f'set {current} -> {version} in Cargo.toml, ' + ', '.join(LOCKFILES)
-        print(f'dry run: would {change}, add this section to CHANGELOG.md and commit; '
+        print(f'dry run: would {change}, set README.md to {tag}, add this section to CHANGELOG.md and commit; '
               f'section written to {dry_run}', file=out)
         return section
     require(not git(root, 'status', '--porcelain'), 'the working tree must be clean')
     if version != current:
         bump(root, current, version)
+    readme.write_text(updated)
     (root / 'CHANGELOG.md').write_text(prepend_section(changelog, version, section))
     validate_version(root, tag)
-    git(root, 'add', 'Cargo.toml', *LOCKFILES, 'CHANGELOG.md')
-    git(root, 'commit', '--quiet', '-m', f'chore: release {version}')
+    git(root, 'add', 'Cargo.toml', *LOCKFILES, 'CHANGELOG.md', 'README.md')
+    git(root, 'commit', '--quiet', '-m', f'chore(ci): release {version}')
     prerelease_note = ' and mark it as a pre-release' if is_prerelease(version) else ''
-    print(f'Committed "chore: release {version}". Review it and merge it to main through the usual pull request.\n'
+    print(f'Committed "chore(ci): release {version}". Review it and merge it to main through the usual pull request.\n'
           f'Then create the {tag} release in the GitHub Releases UI targeting main{prerelease_note}.', file=out)
     return section
 

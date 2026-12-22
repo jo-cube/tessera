@@ -330,28 +330,10 @@ fn env_list(var: &str) -> Option<Vec<String>> {
     (!items.is_empty()).then_some(items)
 }
 
-/// Emits each bottom merge's path and piece concurrency since `first`, and
-/// the engine's work counters by destination.
-fn emit_merge_work(out: &Out, case: &str, store: &Store, first: usize) {
+fn emit_merge_work(out: &Out, case: &str, store: &Store) {
     let Some(engine) = store.engine() else {
         return;
     };
-    let jobs: Vec<String> = crate::piece_jobs_since(first)
-        .iter()
-        .filter(|job| job.bottom)
-        .map(|job| {
-            format!(
-                "{}:{}:{}:{:.1}:{:.1}:{:.1}",
-                job.mode,
-                job.pieces,
-                job.max_active,
-                job.wall_ns as f64 / 1e6,
-                job.piece_build_ns as f64 / 1e6,
-                job.input_bytes as f64 / (1 << 20) as f64,
-            )
-        })
-        .collect();
-    out.emit(case, "bottom_jobs", jobs.join(";"));
     for (slot, work) in tessera::diagnostics::work(engine).iter().enumerate() {
         if work.raw_in | work.raw_out | work.stored != 0 {
             out.emit(case, &format!("work_{slot}_raw_in"), work.raw_in);
@@ -491,7 +473,6 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 {
                     continue;
                 }
-                let first_job = crate::piece_job_count();
                 let sub = format!("{dir}/{case}");
                 fs::create_dir_all(&sub).unwrap();
                 let store = match engine {
@@ -624,7 +605,7 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                 );
                 out.emit(&case, "drain_s", format!("{drain_s:.3}"));
                 span.finish(out, &case, total_records, 0);
-                emit_merge_work(out, &case, &store, first_job);
+                emit_merge_work(out, &case, &store);
                 out.lat(&case, &h);
                 if let Some(m) = store.maintenance() {
                     out.emit(&case, "write_locks", m.write_locks);
@@ -637,11 +618,6 @@ pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
                         .collect::<Vec<_>>()
                         .join(";");
                     out.emit(&case, "write_group_sizes", dist);
-                    out.emit(
-                        &case,
-                        "level0_wait_s",
-                        format!("{:.3}", m.level0_wait_ns as f64 / 1e9),
-                    );
                     out.emit(
                         &case,
                         "flush_wait_s",

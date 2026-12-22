@@ -10,23 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::engine::{
-    CompactionPolicy, Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace,
-    MAX_KEY_LEN, MergeWorkspace, Options, Snapshot,
+    Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN, Options,
+    Snapshot,
 };
-
-/// The defaults without the background worker: these tests flush and
-/// compact by hand and count what each step leaves.
-fn manual() -> Options {
-    Options {
-        background_compaction: None,
-        ..Options::default()
-    }
-}
 
 type Live = (Vec<u8>, u64, Vec<u8>);
 
 fn engine() -> Engine {
-    Engine::in_memory(manual()).unwrap()
+    Engine::in_memory(Options::default()).unwrap()
 }
 
 fn value_of(engine: &Engine, key: &[u8]) -> Option<(u64, Vec<u8>)> {
@@ -112,7 +103,7 @@ fn a_reused_reader_returns_each_value_alone() {
 fn sequence_numbers_start_after_the_configured_value_and_increase() {
     let engine = Engine::in_memory(Options {
         last_seq: 41,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(42));
@@ -136,8 +127,7 @@ fn sequence_numbers_continue_across_flushes() {
 fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
     let engine = Engine::in_memory(Options {
         memtable_size: 200,
-        max_frozen_memtables: 1,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -166,7 +156,7 @@ fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
 fn the_last_sequence_number_is_used_once() {
     let engine = Engine::in_memory(Options {
         last_seq: u64::MAX - 1,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(u64::MAX));
@@ -180,7 +170,7 @@ fn the_last_sequence_number_is_used_once() {
 fn a_write_after_the_largest_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
         last_seq: u64::MAX,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let _ = engine.ks().put(b"a", b"v");
@@ -271,7 +261,7 @@ fn a_repeated_flush_adds_nothing() {
 fn a_flush_splits_output_at_the_configured_run_length() {
     let engine = Engine::in_memory(Options {
         target_run_len: 1,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -285,7 +275,7 @@ fn a_report_describes_what_was_published() {
     // One partition: both keys in one table.
     let engine = Engine::in_memory(Options {
         partitions: Some(1),
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().put(b"a", b"v").unwrap();
@@ -305,7 +295,7 @@ fn a_write_to_a_full_table_flushes_it_and_lands_in_the_next() {
     let budget = 1 + 1 + 3 + ENTRY_OVERHEAD;
     let engine = Engine::in_memory(Options {
         memtable_size: budget,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let a = engine.ks().put_seq(b"a", b"vvv").unwrap();
@@ -335,7 +325,7 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
         target_run_len: 1 << 30,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     let key = |writer: u8, at: u32| [&[writer][..], &at.to_be_bytes()].concat();
@@ -390,8 +380,7 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let mut sorted = seqs.clone();
     sorted.sort_unstable();
     assert_eq!(sorted, (1..=total).collect::<Vec<_>>());
-    // Drain before counting publications: writers may leave frozen tables,
-    // and one background flush can coalesce up to two of them.
+    // Drain the frozen tables writers may have left before counting publications.
     engine.flush().unwrap();
     let stats = engine.engine_stats();
     assert_eq!(stats.last_seq, total);
@@ -402,7 +391,11 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
     let full_tables = total * charge / BUDGET as u64;
     assert!(stats.flushes >= full_tables.div_ceil(2), "{stats:?}");
     assert!(stats.flushes <= 2 * full_tables + 2, "{stats:?}");
-    assert_eq!(stats.runs as u64, stats.flushes);
+    // A wave can split or gather files. Count published records
+    // before gathering and verify the entire unique key set after it.
+    assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
+    engine.wait_for_compaction().unwrap();
+    assert_eq!(engine.stats().logical_bytes as u64, total * 105);
     for writer in 0..WRITERS {
         for at in [0, EACH / 2, EACH - 1] {
             let found = engine.ks().get(&key(writer, at)).unwrap().unwrap();
@@ -588,7 +581,10 @@ fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
     const WRITES: u64 = 3000;
     const FLUSHES: usize = 25;
 
-    let engine = Engine::in_memory(Options { ..manual() }).unwrap();
+    let engine = Engine::in_memory(Options {
+        ..Options::default()
+    })
+    .unwrap();
     for writer in 0..WRITERS {
         engine
             .ks()
@@ -776,14 +772,11 @@ fn engine_model(seeds: u64, counted: bool) {
         let budget = [1_500, 6_000, 40_000][rng.below(3)];
         let engine = Engine::in_memory(Options {
             memtable_size: budget,
-            max_frozen_memtables: 2,
             bulk_ingest_min: None,
             background_threads: 1 + rng.below(4),
-            level_ratio: [2, 4, 10][rng.below(3)],
             target_run_len: [1, 512, 1 << 20][rng.below(3)],
 
             last_seq: 0,
-            background_compaction: None,
 
             compression: [Compression::Zstd, Compression::Uncompressed][rng.below(2)],
             block_size: [64, 1 << 10, 4 << 10][rng.below(3)],
@@ -858,11 +851,7 @@ fn engine_model(seeds: u64, counted: bool) {
 #[test]
 fn the_defaults_compact_in_the_background() {
     let defaults = Options::default();
-    assert_eq!(
-        defaults.background_compaction,
-        Some(CompactionPolicy::default())
-    );
-    assert_eq!(CompactionPolicy::default().max_overlap, 8);
+    assert!(defaults.background_threads > 0);
     assert_eq!(
         (defaults.compression, defaults.block_size),
         (Compression::Zstd, 1024)
@@ -872,7 +861,7 @@ fn the_defaults_compact_in_the_background() {
         ..defaults
     })
     .unwrap();
-    assert!(engine.background_status().unwrap().running);
+    assert!(engine.background_status().running);
     // Eight flushes of the same keys form one generation and compact.
     for round in 0..8u32 {
         for i in 0..50u32 {
@@ -884,7 +873,7 @@ fn the_defaults_compact_in_the_background() {
         engine.flush().unwrap();
     }
     engine.wait_for_compaction().unwrap();
-    let status = engine.background_status().unwrap();
+    let status = engine.background_status();
     assert!(status.compactions >= 1, "{status:?}");
     assert!(
         engine.engine_stats().max_overlap <= 8,
@@ -903,7 +892,7 @@ fn the_defaults_compact_in_the_background() {
 fn the_smallest_budget_admits_the_smallest_record() {
     let engine = Engine::in_memory(Options {
         memtable_size: ENTRY_OVERHEAD + 5,
-        ..manual()
+        ..Options::default()
     })
     .unwrap();
     engine.ks().delete(b"").unwrap();
@@ -921,7 +910,7 @@ fn adaptive_compression_accepts_every_compressed_target() {
         let engine = Engine::in_memory(Options {
             compression: Compression::Zstd,
             block_size,
-            ..manual()
+            ..Options::default()
         })
         .unwrap();
         for round in 0..6u32 {
@@ -931,13 +920,7 @@ fn adaptive_compression_accepts_every_compressed_target() {
             }
             engine.flush().unwrap();
         }
-        let mut workspace = MergeWorkspace::new();
-        while engine
-            .core
-            .compact(CompactionPolicy::default(), &mut workspace)
-            .unwrap()
-            .is_some()
-        {}
+        engine.wait_for_compaction().unwrap();
         let found = engine.ks().get(&7u32.to_be_bytes()).unwrap();
         assert_eq!(
             found.unwrap(),
@@ -949,14 +932,11 @@ fn adaptive_compression_accepts_every_compressed_target() {
 
 // Lifecycle.
 
-/// Closing an idle engine succeeds, with or without a worker.
 #[test]
 fn closing_an_idle_engine_succeeds() {
-    for options in [Options::default(), manual()] {
-        let engine = Engine::in_memory(options).unwrap();
-        engine.ks().put(b"k", b"v").unwrap();
-        engine.close().unwrap();
-    }
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    engine.ks().put(b"k", b"v").unwrap();
+    engine.close().unwrap();
 }
 
 /// Snapshots outlive the engine: readers on other threads keep reading
@@ -966,10 +946,6 @@ fn closing_an_idle_engine_succeeds() {
 fn snapshots_stay_readable_while_and_after_the_engine_closes() {
     let engine = Engine::in_memory(Options {
         memtable_size: 16 << 10,
-        background_compaction: Some(CompactionPolicy {
-            max_overlap: 1,
-            ..CompactionPolicy::default()
-        }),
         ..Options::default()
     })
     .unwrap();

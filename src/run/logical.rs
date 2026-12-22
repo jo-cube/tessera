@@ -4,16 +4,22 @@
 
 use std::collections::BinaryHeap;
 use std::fmt;
-use std::ops::Range;
 
+#[cfg(test)]
 use crate::block::Value;
 
 use super::CorruptRun;
+#[cfg(test)]
 use super::cache::BlockCache;
+#[cfg(test)]
 use super::filter::PrefixProbe;
-use super::group::RunList;
-use super::merge::{MergeCursor, MergeWorkspace};
-use super::reader::{Found, LookupWorkspace, Run, RunView};
+
+#[cfg(test)]
+use super::merge::MergeCursor;
+use super::merge::MergeWorkspace;
+use super::reader::LookupWorkspace;
+#[cfg(test)]
+use super::reader::{Found, Run, RunView};
 
 /// A fixed collection of immutable runs, read as the latest state of each key.
 ///
@@ -40,9 +46,9 @@ pub struct RunSet<'a> {
 /// whatever the number of runs, and one key.
 #[derive(Debug, Default)]
 pub struct LogicalWorkspace {
-    merge: MergeWorkspace,
+    pub(crate) merge: MergeWorkspace,
     lookup: LookupWorkspace,
-    key: Vec<u8>,
+    pub(crate) key: Vec<u8>,
     #[cfg(feature = "diagnostics")]
     filter_probes: u64,
     #[cfg(feature = "diagnostics")]
@@ -53,8 +59,8 @@ pub struct LogicalWorkspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LiveValue<'a> {
-    /// The deciding version's sequence, or 0 when bottom-level compaction
-    /// erased it from settled data. This is not a stable update identifier.
+    /// The deciding version's sequence, or 0 for settled data.
+    /// This is not a stable update identifier.
     pub seq: u64,
     /// The value, borrowed from a decoded block or the run itself.
     pub value: &'a [u8],
@@ -66,8 +72,8 @@ pub struct LiveValue<'a> {
 pub struct LiveRecord<'a> {
     /// The user key.
     pub key: &'a [u8],
-    /// The deciding version's sequence, or 0 when bottom-level compaction
-    /// erased it from settled data. This is not a stable update identifier.
+    /// The deciding version's sequence, or 0 for settled data.
+    /// This is not a stable update identifier.
     pub seq: u64,
     /// The value, borrowed from a decoded block or the run itself.
     pub value: &'a [u8],
@@ -80,12 +86,14 @@ pub(crate) enum ReadError {
     /// An input run is damaged.
     Corrupt(CorruptRun),
     /// Two runs disagree about one logical update.
+    #[cfg(test)]
     ConflictingCopies(ConflictingCopies),
 }
 
 /// Two copies of one internal key that differ in value or kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg(test)]
 pub(crate) struct ConflictingCopies {
     /// The user key.
     pub key: Vec<u8>,
@@ -105,6 +113,7 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Corrupt(error) => error.fmt(f),
+            #[cfg(test)]
             Self::ConflictingCopies(conflict) => write!(
                 f,
                 "runs {} and {} hold different records for sequence {} of a key",
@@ -118,6 +127,7 @@ impl std::error::Error for ReadError {}
 
 /// Lookup order can differ from directory rank; reports always name the
 /// lower position first.
+#[cfg(test)]
 pub(super) fn conflict(key: &[u8], seq: u64, lower: usize, higher: usize) -> ReadError {
     ReadError::ConflictingCopies(ConflictingCopies {
         key: key.to_vec(),
@@ -154,6 +164,12 @@ impl LogicalWorkspace {
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn blocks_loaded(&self) -> u64 {
         self.merge.blocks_loaded() + self.lookup.blocks_loaded()
+    }
+
+    /// Returns how many times they decoded a block's values.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub fn values_loaded(&self) -> u64 {
+        self.merge.values_loaded() + self.lookup.values_loaded()
     }
 
     #[cfg(feature = "diagnostics")]
@@ -261,6 +277,7 @@ where
 /// version found so far, and may stop offering runs once none it has left can
 /// hold a version at or above it; one that does can still be checked for a
 /// conflicting copy. Blocks are shared through `cache`, if given.
+#[cfg(test)]
 pub(crate) fn latest_from<'a, 'r, S>(
     mut source: S,
     key: &[u8],
@@ -326,38 +343,12 @@ where
     )
 }
 
-/// Reports whether any run `source` offers holds a version of `key` with
-/// sequence number at least `floor` (including tombstones).
-pub(crate) fn has_version_at<'a, S>(
-    mut source: S,
-    key: &[u8],
-    floor: u64,
-    workspace: &mut LogicalWorkspace,
-) -> Result<bool, CorruptRun>
-where
-    S: LookupSource<'a>,
-{
-    let lookup = &mut workspace.lookup;
-    lookup.candidates.clear();
-    let mut hash = None;
-    while let Some((_, run)) = source.next_run(key, Some(floor), &mut lookup.candidates) {
-        if run.max_seq() < floor || run.excludes(key, &mut hash) {
-            continue;
-        }
-        if let Some((seq, _)) = lookup.get(run.view(), key, 0, None)?
-            && seq >= floor
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Reusable pending bounds and rank ranges. A zero-length range names a run;
 /// a nonempty range names an index page. No entry owns or borrows a source.
 pub(crate) type LookupQueue = BinaryHeap<(u64, usize, usize)>;
 
 /// The runs a lookup reads, offered one at a time.
+#[cfg(test)]
 pub(crate) trait LookupSource<'a> {
     type Run: LookupInput<'a>;
 
@@ -393,6 +384,7 @@ where
 
 /// A run as [`latest_from`] reads it: what rules it out without opening it,
 /// and the view it reads otherwise.
+#[cfg(test)]
 pub(crate) trait LookupInput<'a>: Copy {
     /// The largest sequence number of any record, `u64::MAX` if unknown.
     fn max_seq(self) -> u64;
@@ -426,6 +418,7 @@ impl<'a> LookupInput<'a> for RunView<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a, B: AsRef<[u8]>> LookupInput<'a> for &'a Run<B> {
     fn max_seq(self) -> u64 {
         Run::max_seq(self)
@@ -451,13 +444,15 @@ impl<'a, B: AsRef<[u8]>> LookupInput<'a> for &'a Run<B> {
 /// Iterates live keys in ascending order, each once with its latest value.
 ///
 /// This is a filter over a [`MergeCursor`]. Each physical record costs one key
-/// comparison against the key just decided, and values are neither compared
-/// nor copied unless two runs hold the same internal key. One key is copied per
+/// comparison against the key just decided, and values are neither decoded for
+/// records passed over, nor compared unless two runs hold the same internal
+/// key. One key is copied per
 /// distinct user key, into a buffer in the workspace, because moving past a
 /// record overwrites the buffer holding its key.
 ///
 /// A failure is returned and repeated until a later seek succeeds.
 #[derive(Debug)]
+#[cfg(test)]
 pub struct LogicalCursor<'a> {
     merge: MergeCursor<'a>,
     key: &'a mut Vec<u8>,
@@ -465,6 +460,7 @@ pub struct LogicalCursor<'a> {
     failure: Option<ReadError>,
 }
 
+#[cfg(test)]
 impl<'r> LogicalCursor<'r> {
     /// Creates a cursor over `runs`, as [`RunSet::cursor`] does.
     #[cfg(test)]
@@ -475,21 +471,6 @@ impl<'r> LogicalCursor<'r> {
     {
         let LogicalWorkspace { merge, key, .. } = workspace;
         Self::merging(MergeCursor::new(runs, merge), key)
-    }
-
-    /// Creates a cursor over groups of key-disjoint runs, as
-    /// [`MergeCursor::grouped`] reads them: one decoding buffer per group.
-    pub(crate) fn grouped<I>(
-        runs: &'r dyn RunList,
-        groups: I,
-        workspace: &'r mut LogicalWorkspace,
-    ) -> Self
-    where
-        I: IntoIterator<Item = Range<usize>>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        let LogicalWorkspace { merge, key, .. } = workspace;
-        Self::merging(MergeCursor::grouped(runs, groups, merge), key)
     }
 
     fn merging(merge: MergeCursor<'r>, key: &'r mut Vec<u8>) -> Self {
@@ -505,18 +486,6 @@ impl<'r> LogicalCursor<'r> {
     #[cfg(test)]
     pub fn seek(&mut self, target: &[u8]) -> Result<(), ReadError> {
         self.reposition(|merge| merge.seek(target))
-    }
-
-    /// Moves before the first live key at or above `target` and iterates
-    /// only while keys are within `end`. `prefix_probe` is as for
-    /// [`seek_prefix`](Self::seek_prefix), for every key in bounds.
-    pub fn seek_range(
-        &mut self,
-        target: &[u8],
-        end: std::ops::Bound<&[u8]>,
-        prefix_probe: Option<&PrefixProbe>,
-    ) -> Result<(), ReadError> {
-        self.reposition(|merge| merge.seek_range(target, end, prefix_probe))
     }
 
     /// Moves before the first live key starting with `prefix` and iterates
@@ -543,47 +512,53 @@ impl<'r> LogicalCursor<'r> {
 
     /// Advances to the next live key, or returns `None` when none is left.
     /// After `None`, it keeps returning `None` until a seek.
+    #[cfg(test)]
     pub fn next_record(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        self.advance()?;
+        self.live()
+    }
+
+    /// Advances to the next live key, if any is left, without its value.
+    pub(crate) fn advance(&mut self) -> Result<(), ReadError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        match self.find_live() {
-            Ok(found) => Ok(found.then(|| self.live()).flatten()),
-            Err(error) => {
-                self.failure = Some(error.clone());
-                Err(error)
-            }
-        }
+        self.find_live().inspect_err(|error| {
+            self.failure = Some(error.clone());
+        })
     }
 
     /// Moves the merge to the next record that decides a live key.
-    fn find_live(&mut self) -> Result<bool, ReadError> {
-        while let Some(record) = self.merge.next_record()? {
-            if self.has_key && record.key == self.key.as_slice() {
+    fn find_live(&mut self) -> Result<(), ReadError> {
+        while self.merge.advance()? {
+            let (key, _, tombstone) = self.merge.current_key().expect("a record was found");
+            if self.has_key && key == self.key.as_slice() {
                 continue;
             }
             self.key.clear();
-            self.key.extend_from_slice(record.key);
+            self.key.extend_from_slice(key);
             self.has_key = true;
-            let tombstone = record.value == Value::Tombstone;
             self.merge.collapse_copies()?;
             if !tombstone {
-                return Ok(true);
+                break;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    /// Returns the record the last read stopped on, if it found one.
-    pub(crate) fn live(&self) -> Option<LiveRecord<'_>> {
-        let record = self.merge.current()?;
-        match record.value {
+    /// Returns that record, decoding its value if that has not been done.
+    pub(crate) fn live(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+        let failure = &mut self.failure;
+        let record = self.merge.current().inspect_err(|&error| {
+            *failure = Some(error.into());
+        })?;
+        Ok(record.and_then(|record| match record.value {
             Value::Bytes(value) => Some(LiveRecord {
                 key: record.key,
                 seq: record.seq,
                 value,
             }),
             Value::Tombstone => None,
-        }
+        }))
     }
 }

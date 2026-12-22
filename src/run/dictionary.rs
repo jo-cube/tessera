@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zstd_safe::{CDict, DDict};
 
+#[cfg(test)]
 pub(crate) const SEGMENT_RAW_LEN: usize = 4 << 20;
 pub(crate) const MIN_DICTIONARY: usize = 16 << 10;
 pub(crate) const MAX_DICTIONARY: usize = 256 << 10;
@@ -60,7 +61,7 @@ pub(crate) struct DictionaryContext {
 #[derive(Clone, Debug)]
 pub(crate) struct CapturedDictionary {
     pub(super) context: Arc<DictionaryContext>,
-    pub(super) active: Option<Arc<SharedDictionary>>,
+    pub(crate) active: Option<Arc<SharedDictionary>>,
 }
 
 impl PartialEq for DictionaryContext {
@@ -108,6 +109,7 @@ pub(crate) struct SharedDictionary {
     pub(crate) id: u64,
     pub(crate) bytes: Box<[u8]>,
     pub(super) cdict: CDict<'static>,
+    pub(super) waiting: Option<CDict<'static>>,
     pub(super) ddict: DDict<'static>,
     /// Held until the last run, snapshot or build using it drops.
     charge: Charge,
@@ -125,9 +127,21 @@ impl SharedDictionary {
             id,
             bytes: bytes.into_boxed_slice(),
             cdict,
+            waiting: None,
             ddict,
             charge: ledger.charge(Account::Dictionaries, charged),
         }))
+    }
+
+    /// Prepare once before publication. A failed allocation leaves the
+    /// ordinary tables available for both kinds of file.
+    pub(crate) fn prepare_waiting(&mut self) {
+        if self.waiting.is_none()
+            && let Some(tables) = CDict::try_create(&self.bytes, super::codec::WAITING_LEVEL)
+        {
+            self.charge.resize(self.charge.bytes() + tables.sizeof());
+            self.waiting = Some(tables);
+        }
     }
 
     pub(crate) fn train(
@@ -161,15 +175,36 @@ impl fmt::Debug for SharedDictionary {
     }
 }
 
+/// When large blocks supply only full chunks, try compressing adjacent
+/// training chunks together. This gives repeated patterns across records
+/// a chance to pay even if each record looks like noise on its own.
+pub(crate) fn incompressible_sample(
+    train: &[u8],
+    sizes: &[usize],
+    encoding: super::Encoding,
+) -> bool {
+    let window = super::codec::BLOCK_SIZE_MAX;
+    if train.len() < window || sizes.iter().any(|&n| n != SAMPLE_CHUNK) {
+        return false;
+    }
+    let mut encoder = super::codec::Compressor::new(encoding);
+    encoder.begin_segment(window);
+    let mut out = Vec::new();
+    train.chunks(window).all(|bytes| {
+        encoder.compress(bytes, &mut out);
+        out.len() >= bytes.len()
+    })
+}
+
 pub(crate) fn dictionary_size(
     blocks: &[Vec<u8>],
     dictionary: Option<Arc<SharedDictionary>>,
     encoding: super::Encoding,
 ) -> usize {
     let mut encoder = super::codec::Compressor::new(encoding);
-    encoder.dictionary = dictionary;
+    encoder.dictionary = dictionary.as_ref();
     let max_len = blocks.iter().map(Vec::len).max().unwrap_or(0);
-    encoder.begin_segment(&[], max_len);
+    encoder.begin_segment(max_len);
     let mut out = Vec::new();
     blocks
         .iter()
@@ -179,37 +214,4 @@ pub(crate) fn dictionary_size(
             out.len()
         })
         .sum()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn literal_mode_evaluation_loads_dictionary_once_for_all_blocks() {
-        let mut samples = Vec::new();
-        let mut sizes = Vec::new();
-        for i in 0..300u32 {
-            let s = format!(
-                "{{\"kind\":\"event\",\"id\":{i},\"payload\":\"repeated-vocabulary-segment-{}\"}}",
-                i % 16
-            );
-            samples.extend_from_slice(s.as_bytes());
-            sizes.push(s.len());
-        }
-        let dict = SharedDictionary::train(&samples, &sizes, MIN_DICTIONARY, Ledger::new())
-            .expect("trained dictionary");
-        let blocks: Vec<Vec<u8>> = (0..16)
-            .map(|i| format!("{{\"kind\":\"event\",\"id\":{i},\"payload\":\"repeated-vocabulary-segment-0\"}}").into_bytes())
-            .collect();
-        let fast = super::super::Encoding {
-            codec: super::super::Codec::Zstd,
-            raw_literals: true,
-        };
-        super::super::codec::DICT_LOADS.with(|n| n.set(0));
-        let sized = dictionary_size(&blocks, Some(dict), fast);
-        let loads = super::super::codec::DICT_LOADS.with(std::cell::Cell::get);
-        assert!(sized > 0);
-        assert_eq!(loads, 1, "dictionary must be prepared once per evaluation");
-    }
 }
