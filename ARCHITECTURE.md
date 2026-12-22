@@ -147,7 +147,7 @@ Merges and gathers read a span of keys out of whole files.
 A wave seals when its waiting reservation reaches an eighth of the raw
 bytes in stripes and waiting rows together, with a floor of one table
 budget. Cheap waiting pages therefore need fewer gathers. The ceilings
-are 1,024 cohorts, their raw-byte allowance, or a reservation equal to
+are 1,024 cohorts of one keyspace, a raw-byte allowance, or a reservation equal to
 one sixteenth of that allowance. A fresh file reserves its charged
 key stream, restart index, filters, source descriptors, page indexes
 and encoded value backings. Empty values and deletions need only the
@@ -238,7 +238,7 @@ allocations as work progresses. No decision assumes inputs will disappear
 when an interval publishes.
 
 If space runs out, finish frozen tables one slice at a time. With no
-tables left, park rewrites until another request. Writers wait outside
+tables left, park rewrites until another request or a deadline. Writers wait outside
 partition locks and never wait for a parked worker. Work can overshoot
 by a skewed interval, a large record or the last increments of concurrent
 writers. The [guide](docs/guide.md#memory-and-admission) describes refusal
@@ -248,13 +248,18 @@ and recovery.
 
 The scheduler owns the planner and catalogs. It follows the partition and
 shared metadata locks and precedes the cohort queue. The last slice assembles
-the files and sums their raw sizes outside the scheduler lock. Complete
+the files and sums their raw sizes outside the scheduler lock. It stays
+claimed until then, so a failure in between is repeated like any other and
+a frozen table always has a worker to finish it. Complete
 cohorts publish in freeze order. Publication installs all the pictures under
 these locks before removing the cohort. Readers take the current pictures from
 a map with a lock of its own, held for a few pointers, so they never wait for
 the scheduler.
-Writers waiting for a slot sleep on the queue. Workers sleep on planner
-changes, with one worker tracking the next keyspace silence deadline.
+Writers waiting for a slot sleep on the queue. Whoever has something for
+the workers wakes one. A worker that takes a task wakes another if more is
+left to begin or a deadline has nobody to wake up for it. A worker that falls
+asleep sets its alarm for the first deadline, unless another one has. This
+also holds while the pool is parked.
 Writers press when the previous work is still outstanding at handover.
 Otherwise workers are free to work ahead. After a second without a new
 cohort the keyspace becomes still. If the active-tail watch is armed and
@@ -503,7 +508,8 @@ affected picture together.
 Workers claim pieces under the planner lock and build outside it.
 See [publishing an interval](#publishing-an-interval) for publication order.
 A failed build leaves its inputs readable and returns its claim. [Writer admission](src/engine/waves.rs)
-can restart the pool at unfinished intervals. See [errors](docs/guide.md#errors)
-for failure reporting. On shutdown
+can restart the pool at unfinished intervals. A panic with the scheduler
+locked may leave the planner and a catalog at odds. The pool then stops for good.
+See [errors](docs/guide.md#errors) for failure reporting. On shutdown
 the engine wakes waiters and joins the workers before releasing the
 directory lock. A snapshot owns the sources it needs after close.

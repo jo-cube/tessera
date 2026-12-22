@@ -102,8 +102,9 @@
 //!
 //! A panic while an internal state lock is held poisons that lock, causing
 //! later operations on it to panic. After a background build panics, the
-//! next writer can resume the pending work. [`Engine::close`] reports
-//! the panic as [`ErrorKind::Background`].
+//! next writer can resume the pending work. After a panic in a scheduling
+//! step, later writes fail with [`ErrorKind::Background`] and reads continue.
+//! [`Engine::close`] reports either panic as [`ErrorKind::Background`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

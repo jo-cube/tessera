@@ -88,7 +88,8 @@ Other Unix platforms are untested.
   until dropped, counting toward writer admission.
 - Keyspace counts are bounded; see [Limits](guide.md#limits).
 - After a background build fails, its inputs stay readable. A writer can
-  restart the pool. `Engine::close` still reports a worker panic. See
+  restart the pool, unless a scheduling step panicked. `Engine::close` still
+  reports a worker panic. See
   [error handling](guide.md#errors).
 
 ## Releasing

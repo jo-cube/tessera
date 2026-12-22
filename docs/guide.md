@@ -529,12 +529,16 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | `Stopped` | engine was closed | stop using the handle |
 | `Background` | a worker failed or the writer applying a group panicked | report a bug |
 
-A panic while holding an internal state lock poisons that lock (later calls
-panic). A panic during a background build is reported by `Engine::close`
+A panic during a background build is reported by `Engine::close`
 as `ErrorKind::Background`. The inputs of a failed build stay readable.
 The next writer can resume the pool. A repeated panic can reach that
 writer as `Background`. A damaged input gives `Corruption`. A refused
 atomic write uses no sequence number.
+
+A panic in the middle of a scheduling step stops background work for good.
+Waiting and later writes fail with `Background`, and checkpoints fail with
+`Io`, leaving the previous one in place. Reads continue. A panic while
+holding any other internal state lock poisons that lock (later calls panic).
 
 ### Limits
 

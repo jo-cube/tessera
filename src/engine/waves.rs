@@ -1,6 +1,22 @@
-//! Workers share one planner. Lock order is partitions, shared metadata,
-//! pool, cohort queue. A worker never holds the pool while choosing cuts,
-//! building a file, training a dictionary or releasing a replaced picture.
+//! The background pool. Its workers share one [`Planner`], which decides what
+//! to do next. This file says when a worker asks it, runs what it offers and
+//! deals with failures. [`State`] is all there is to know about the pool at a
+//! moment: its [`Mode`], every frozen [`Table`], every keyspace, and the watch
+//! over the active table ([`Tail`]).
+//!
+//! Lock order is partitions, shared metadata, pool, cohort queue. A worker
+//! never holds the pool while choosing cuts, building a file, training a
+//! dictionary or releasing a replaced picture.
+//!
+//! Nobody waits for ever:
+//! - A worker waits only for other workers, for a deadline, or because there
+//!   is nothing to do. It never waits for a writer or a reader to let go of
+//!   memory: with nothing under way it builds in what is left, or parks.
+//! - A writer waits for workers: for room in the cohort queue, or on `done`
+//!   for memory. Workers tell both after each publication, when they come to
+//!   rest or park, and on failure. Then the writer goes on or gets an error.
+//! - A failed task goes back to the planner. Whoever sees the failure first
+//!   resumes the pool, so the work is tried again once per request.
 use super::*;
 use crate::ledger::Account;
 use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
@@ -119,7 +135,9 @@ pub(super) struct Pool {
     /// scheduler, which plans and publishes under the lock of `state`. This
     /// one is held for a few pointers, and may be taken with that one held.
     pictures: Mutex<Pictures>,
+    /// Wakes a worker: there is something to do, or a new deadline.
     work: Condvar,
+    /// Wakes writers that wait for memory, and whoever waits for the pool.
     done: Condvar,
     /// Sequence through the last whole cohort installed in the catalogs.
     published: AtomicU64,
@@ -167,11 +185,15 @@ struct State {
     planner: Planner,
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
+    /// When to ask whether each keyspace has fallen silent.
     deadlines: std::collections::BTreeSet<(Instant, u32)>,
+    /// When each quiet keyspace has earned its last fold.
     tidies: std::collections::BTreeSet<(Instant, u32)>,
+    /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
-    /// Kept until retired pictures and the worker's scratch have dropped.
+    /// Memory set aside for the tasks under way, beside what they have charged
+    /// already. Kept until retired pictures and the worker's scratch have dropped.
     reserved: usize,
     mode: Mode,
     tail: Tail,
@@ -194,7 +216,7 @@ enum Mode {
     /// could free some. Workers look again when a writer, a dropped keyspace
     /// or a deadline wakes them.
     Parked,
-    /// A task failed. None is begun until a writer or [`Pool::settle`] resumes
+    /// A task failed. None is begun until a writer or `settle` resumes
     /// the pool. That writer gets the error, unless it is the first panic,
     /// which is kept for whoever waits or closes.
     Failed {
@@ -212,11 +234,15 @@ pub(super) struct Space {
     context: Arc<DictionaryContext>,
     prefix: Arc<AtomicU64>,
     live: Arc<AtomicBool>,
+    /// The highest key in the catalog and in the tables cut so far. A table
+    /// wholly above it can extend the last stripe.
     high: Option<Vec<u8>>,
-    // Planning can run ahead of publication. Only this bound belongs
-    // to the pinned picture, including deletes that produced no file.
+    /// The same without tables that are still to be published. It belongs to
+    /// the pinned picture, and counts deletes that produced no file.
     published_high: Option<Vec<u8>>,
+    /// Set from a write until the keyspace has fallen silent.
     silence: Option<Silence>,
+    /// Set while its last fold waits: when it is paid, and for how many bytes.
     tidy: Option<(Instant, u64)>,
 }
 
@@ -264,7 +290,9 @@ enum Task {
     Tail(TailWatch),
 }
 
+/// A keyspace without writes for so long gets its waiting records gathered.
 const SILENCE: Duration = Duration::from_secs(1);
+
 impl State {
     fn writing(
         &mut self,

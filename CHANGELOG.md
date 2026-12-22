@@ -16,6 +16,21 @@ had several missing folders, although its first checkpoint had succeeded.
 When `Engine::open` refuses a damaged checkpoint, the error now names the
 earlier generation in the directory, if its manifest is whole.
 
+Workers now start a large rewrite while writers can still go on. Before, a
+writer could have to wait for a whole rewrite of a very large keyspace that
+was filled in short rotations.
+
+A write pause no longer makes the records after it gather too early, so
+loads with pauses need less rewriting.
+
+A panic in a background worker can no longer leave a frozen table
+unpublished, large writes failing, or a waiting writer asleep for ever.
+If a scheduling step itself panics, writes fail with
+`ErrorKind::Background` and reads continue.
+
+Quiet keyspaces are now tidied on time while another keyspace keeps a
+worker busy, or while a memory limit leaves no room for rewrites.
+
 Dictionary training now samples both packed files and waiting rows.
 It checks again when writes pause after substantial growth, so the final
 dictionary can reflect the whole load. Reopening a checkpoint prepares
