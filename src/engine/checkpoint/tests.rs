@@ -59,7 +59,7 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     }
     engine.checkpoint_to(&dir).unwrap();
     engine.close().unwrap();
-    let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
+    let (path, mut manifest) = committed(&dir);
     assert_eq!(manifest.runs.len(), 5);
     let damaged = Folder::Runs.path(&dir, manifest.runs[1].id);
     let mut data = fs::read(&damaged).unwrap();
@@ -106,7 +106,7 @@ fn recovery_with_an_exhausted_run_counter_can_flush_and_checkpoint() {
     engine.ks().put(b"a", b"old").unwrap();
     engine.checkpoint_to(&dir).unwrap();
     engine.close().unwrap();
-    let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
+    let (path, mut manifest) = committed(&dir);
     manifest.next_run_id = u64::MAX;
     fs::write(path, manifest.encode().unwrap()).unwrap();
     let recovered = Engine::open(&dir, Options::default()).unwrap();
@@ -633,8 +633,13 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The committed manifest and its path.
+pub(super) fn committed(dir: &Path) -> (PathBuf, Manifest) {
+    committed_manifest(dir, None).unwrap().unwrap()
+}
+
 pub(super) fn manifest(dir: &Path) -> Manifest {
-    committed_manifest(dir).unwrap().2
+    committed(dir).1
 }
 
 fn compact_all(engine: &Engine) {
@@ -1275,7 +1280,7 @@ mod diagnostics_tests {
         });
         let error = result.unwrap_err();
         let reported = engine.last_checkpoint().unwrap().generation;
-        let (_, _, manifest) = committed_manifest(&dir).unwrap();
+        let manifest = manifest(&dir);
         let metadata = engine.metadata();
 
         drop(ks);

@@ -532,14 +532,9 @@ impl Core {
         if matches!(metadata, Metadata::New(bytes) if bytes.len() > MAX_METADATA_LEN) {
             return Err(CheckpointError::MetadataLimit);
         }
-        let previous = match committed_manifest(dir) {
-            Ok((_, _, manifest)) => Some(manifest),
-            Err(OpenError::Corrupt {
-                path,
-                damage: Damage::Missing,
-            }) if path == dir.join(CURRENT) => None,
-            Err(error) => return Err(CheckpointError::Previous(error)),
-        };
+        let previous = committed_manifest(dir, None)
+            .map_err(CheckpointError::Previous)?
+            .map(|(_, manifest)| manifest);
         let metadata = match metadata {
             Metadata::New(bytes) => Some(bytes),
             Metadata::Carried(carried) => {

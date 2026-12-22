@@ -1,4 +1,5 @@
 //! Mutate real checkpoint files, then exercise both validation and recovery.
+use super::tests::{committed, manifest};
 use super::*;
 use crate::block::Value;
 use crate::engine::{Compression, Engine, ErrorKind};
@@ -278,7 +279,7 @@ fn mutations(iterations: usize, seed: u64) {
             let expected = contents(&engine);
             engine.checkpoint_to(&scratch.0).unwrap();
             engine.close().unwrap();
-            let (_, manifest_path, mut manifest) = committed_manifest(&scratch.0).unwrap();
+            let (manifest_path, mut manifest) = committed(&scratch.0);
             // Namespace randomness must not change mutated bytes or checksums.
             // Keep the engine's run bytes and all other manifest fields, only
             // renaming IDs to stable fixture-local values.
@@ -521,7 +522,7 @@ fn keyspace_checkpoint(scratch: &Scratch) -> Manifest {
     }
     engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
-    let (_, _, manifest) = committed_manifest(&scratch.0).unwrap();
+    let manifest = manifest(&scratch.0);
     let ids: Vec<_> = manifest
         .keyspaces
         .iter()
@@ -568,7 +569,7 @@ fn rejected_files(scratch: &Scratch, files: &[(PathBuf, Vec<u8>)], message: &str
 
 /// Writes `bytes` over the committed manifest, as [`rejected_files`] does.
 fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
-    let (_, path, _) = committed_manifest(&scratch.0).unwrap();
+    let (path, _) = committed(&scratch.0);
     rejected_files(scratch, &[(path, bytes.to_vec())], message);
 }
 
@@ -811,7 +812,7 @@ fn recovery_names_each_resealed_inconsistency() {
         bytes[at..at + value.len()].copy_from_slice(&value);
         reseal(&mut bytes);
         let sum = crc(&[&bytes[..bytes.len() - 4]]);
-        let (_, manifest_path, _) = committed_manifest(&scratch.0).unwrap();
+        let (manifest_path, _) = committed(&scratch.0);
         let resealed = damaged(&|m| m.tables[0].sum = sum);
         rejected_files(
             &scratch,
@@ -820,7 +821,7 @@ fn recovery_names_each_resealed_inconsistency() {
         );
     }
     // A run file shorter than its filter trailer is corruption, even when run_len is zero.
-    let (_, manifest_path, _) = committed_manifest(&scratch.0).unwrap();
+    let (manifest_path, _) = committed(&scratch.0);
     let run = &manifest.runs[0];
     let run_path = Folder::Runs.path(&scratch.0, run.id);
     for len in 4..16 {
@@ -978,7 +979,7 @@ fn recovery_names_each_resealed_inconsistency() {
         drop(ks);
         engine.close().unwrap();
 
-        let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
+        let (pf_manifest_path, pf_manifest) = committed(&pf_scratch.0);
         let pf_run = &pf_manifest.runs[0];
         let pf_run_path = Folder::Runs.path(&pf_scratch.0, pf_run.id);
         let original = fs::read(&pf_run_path).unwrap();
@@ -1082,7 +1083,7 @@ fn recovery_names_each_resealed_inconsistency() {
         drop(ks);
         engine.close().unwrap();
 
-        let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
+        let (pf_manifest_path, pf_manifest) = committed(&pf_scratch.0);
         let pf_run = &pf_manifest.runs[0];
         let pf_run_path = Folder::Runs.path(&pf_scratch.0, pf_run.id);
         let original = fs::read(&pf_run_path).unwrap();

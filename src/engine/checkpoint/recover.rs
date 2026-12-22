@@ -106,18 +106,10 @@ pub(in crate::engine) fn recover(
     dir: &Path,
     options: &Options,
 ) -> Result<Option<Recovered>, OpenError> {
-    let current = dir.join(CURRENT);
-    match fs::metadata(&current) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(OpenError::Io {
-                path: current,
-                error,
-            });
-        }
-    }
-    let mut loaded = load(dir, options)?;
+    let Some((path, manifest)) = committed_manifest(dir, options.memory_limit)? else {
+        return Ok(None);
+    };
+    let mut loaded = load(dir, path, manifest, options)?;
     let metadata = loaded.metadata.take();
     Ok(Some((loaded.into_core(options)?, metadata)))
 }
@@ -232,75 +224,49 @@ pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
     }
 }
 
-/// CURRENT's generation and checked manifest, bounded before allocation.
-pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
-    read_manifest(dir, None)
-}
-
-fn read_manifest(
+/// The manifest CURRENT names in `dir`, and its path, or `None` if `dir` has
+/// no CURRENT. One that would take more than `limit` bytes to load is refused
+/// before it is read.
+pub(super) fn committed_manifest(
     dir: &Path,
     limit: Option<usize>,
-) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
+) -> Result<Option<(PathBuf, Manifest)>, OpenError> {
     let current = dir.join(CURRENT);
-    let bytes = read_exactly(&current, CURRENT_LEN as u64)?;
+    let bytes = match read_exactly(&current, CURRENT_LEN as u64) {
+        Err(OpenError::Corrupt {
+            damage: Damage::Missing,
+            ..
+        }) => return Ok(None),
+        bytes => bytes?,
+    };
     let generation = decode_current(&bytes).map_err(|damage| corrupt(&current, damage))?;
-    let path = checkpoint_dir(dir, generation);
-    let manifest_path = path.join(MANIFEST);
-    let mut file = File::open(&manifest_path).map_err(read_error(&manifest_path))?;
-    let found = file.metadata().map_err(read_error(&manifest_path))?.len();
-    // The version is checked first, so that a manifest of another version
-    // reports its version rather than its length.
-    let mut header = [0u8; MANIFEST_HEADER_LEN];
-    let head = found.min(MANIFEST_HEADER_LEN as u64) as usize;
-    file.read_exact(&mut header[..head])
-        .map_err(read_error(&manifest_path))?;
-    if head >= 16 {
-        check_version(&header).map_err(|damage| corrupt(&manifest_path, damage))?;
-    }
-    if found < (MANIFEST_HEADER_LEN + 4) as u64 {
-        return Err(corrupt(
-            &manifest_path,
-            Damage::Length {
-                expected: (MANIFEST_HEADER_LEN + 4) as u64,
-                found,
-            },
-        ));
-    }
-    let expected = Lengths::of(&header)
-        .file_len()
-        .map_err(|damage| corrupt(&manifest_path, damage))?;
-    if found != expected {
-        return Err(corrupt(&manifest_path, Damage::Length { expected, found }));
-    }
+    let path = checkpoint_dir(dir, generation).join(MANIFEST);
+    let file = File::open(&path).map_err(read_error(&path))?;
+    let found = file.metadata().map_err(read_error(&path))?.len();
+    let mut bytes = Vec::new();
+    ((&file).take(MANIFEST_HEADER_LEN as u64))
+        .read_to_end(&mut bytes)
+        .map_err(read_error(&path))?;
+    Lengths::check(&bytes, found).map_err(|damage| corrupt(&path, damage))?;
     if let Some(limit) = limit
-        && expected.saturating_mul(3) > limit as u64
+        && found.saturating_mul(3) > limit as u64
     {
         return Err(OpenError::MemoryLimit(limit));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(expected).map_err(|_| {
-        corrupt(
-            &manifest_path,
-            Damage::Length {
-                expected: usize::MAX as u64,
-                found,
-            },
-        )
-    })?);
-    bytes.extend_from_slice(&header);
-    file.take(expected - MANIFEST_HEADER_LEN as u64 + 1)
+    let rest = found - bytes.len() as u64;
+    bytes.reserve_exact(rest as usize);
+    (file.take(rest))
         .read_to_end(&mut bytes)
-        .map_err(read_error(&manifest_path))?;
-    let manifest = Manifest::decode(&bytes).map_err(|damage| corrupt(&manifest_path, damage))?;
+        .map_err(read_error(&path))?;
+    let manifest = Manifest::decode(&bytes).map_err(|damage| corrupt(&path, damage))?;
     if manifest.generation != generation {
-        return Err(corrupt(
-            &manifest_path,
-            Damage::Generation {
-                expected: generation,
-                found: manifest.generation,
-            },
-        ));
+        let damage = Damage::Generation {
+            expected: generation,
+            found: manifest.generation,
+        };
+        return Err(corrupt(&path, damage));
     }
-    Ok((path, manifest_path, manifest))
+    Ok(Some((path, manifest)))
 }
 
 fn read_run(
@@ -354,9 +320,13 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
     }
 }
 
-/// Reads and checks exactly CURRENT's generation under LOCK.
-pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
-    let (_, manifest_path, manifest) = read_manifest(dir, options.memory_limit)?;
+/// Reads and checks every file of the generation.
+fn load(
+    dir: &Path,
+    manifest_path: PathBuf,
+    manifest: Manifest,
+    options: &Options,
+) -> Result<Loaded, OpenError> {
     let pool = ChunkPool::with_slots(
         free_reserve(options.memory_limit),
         options.partition_count() + 1,

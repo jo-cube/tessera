@@ -1,4 +1,4 @@
-use super::tests::{CRASHES, crash_at, manifest, state};
+use super::tests::{CRASHES, committed, crash_at, manifest, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -113,7 +113,7 @@ fn a_resealed_catalog_cannot_claim_a_future_publication() {
     let dir = Scratch::new("catalog-future");
     let e = waiting_store(&dir.0);
     e.checkpoint_to(&dir.0).unwrap();
-    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    let (path, mut image) = committed(&dir.0);
     image.catalog[..8].copy_from_slice(&(image.last_seq + 1).to_le_bytes());
     fs::write(&path, image.encode().unwrap()).unwrap();
     assert!(matches!(
@@ -184,7 +184,7 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     let dir = Scratch::new("waiting-orphan");
     let e = waiting_store(&dir.0);
     e.checkpoint_to(&dir.0).unwrap();
-    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    let (path, mut image) = committed(&dir.0);
     assert_eq!(image.keyspaces.len(), 1);
     assert!(image.waiting.iter().any(|w| w.records > 0));
     // Keep the publication and watermark, but describe an empty wave and

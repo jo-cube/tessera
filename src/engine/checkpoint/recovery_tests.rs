@@ -1,3 +1,4 @@
+use super::super::tests::committed;
 use super::*;
 use crate::engine::Engine;
 use crate::test_support::Scratch;
@@ -101,7 +102,7 @@ fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
     e.checkpoint_to(&dir.0).unwrap();
-    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    let (path, mut image) = committed(&dir.0);
     assert_eq!(image.runs.len(), 1);
     image.runs[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
     fs::write(&path, image.encode().unwrap()).unwrap();

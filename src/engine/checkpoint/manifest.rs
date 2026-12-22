@@ -132,49 +132,54 @@ impl Lengths {
         }
     }
 
-    /// The file length these lengths make, or the damage of a length
-    /// beyond what the formats allow, checked before anything is allocated.
-    pub(super) fn file_len(&self) -> Result<u64, Damage> {
-        let max_bounds = self.runs * 2 * crate::block::MAX_KEY_LEN as u64;
-        let max_table = self.catalog
-            + self.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
-            + (self.runs + self.keyspaces) * 16;
-        if self.keyspaces > MAX_KEYSPACES as u64
-            || self.table > max_table
-            || self.table < self.keyspaces * (KEYSPACE_ENTRY_LEN as u64 + 1)
+    /// The lengths in a manifest file of `found` bytes that starts with
+    /// `head`: at least its header, if it has one. Checks that this is a
+    /// manifest this build reads and that its lengths are within the limits
+    /// and make this file, so that the rest can be read into memory.
+    pub(super) fn check(head: &[u8], found: u64) -> Result<Self, Damage> {
+        let shortest = (MANIFEST_HEADER_LEN + 4) as u64;
+        // The version comes first: another one's lengths mean nothing here.
+        if let Some(start) = head.first_chunk::<16>() {
+            let version = u32::from_le_bytes(start[8..12].try_into().unwrap());
+            let flags = u32::from_le_bytes(start[12..].try_into().unwrap());
+            if start[..8] != MANIFEST_MAGIC {
+                return Err(Damage::BadMagic);
+            }
+            if version != MANIFEST_VERSION || flags & !MANIFEST_METADATA != 0 {
+                return Err(Damage::Unsupported { version, flags });
+            }
+        }
+        if found < shortest || head.len() < MANIFEST_HEADER_LEN {
+            let expected = shortest;
+            return Err(Damage::Length { expected, found });
+        }
+        let lengths = Self::of(head);
+        let max_table = lengths.catalog
+            + lengths.keyspaces * (KEYSPACE_ENTRY_LEN + MAX_KEYSPACE_NAME_LEN) as u64
+            + (lengths.runs + lengths.keyspaces) * 16;
+        if lengths.keyspaces > MAX_KEYSPACES as u64
+            || lengths.table > max_table
+            || lengths.table < lengths.keyspaces * (KEYSPACE_ENTRY_LEN as u64 + 1)
         {
             return Err(Damage::Keyspaces);
         }
-        let expected = MANIFEST_HEADER_LEN as u64
-            + self.table
-            + self.runs * MANIFEST_ENTRY_LEN as u64
-            + self.tables * TABLE_ENTRY_LEN as u64
-            + self.catalog
-            + self.bounds.min(max_bounds)
-            + self.metadata.min(MAX_METADATA_LEN as u64)
-            + 4;
-        if self.bounds > max_bounds || self.metadata > MAX_METADATA_LEN as u64 {
-            return Err(Damage::Length {
-                expected,
-                found: u64::MAX,
-            });
+        if lengths.bounds > lengths.runs * 2 * crate::block::MAX_KEY_LEN as u64
+            || lengths.metadata > MAX_METADATA_LEN as u64
+        {
+            return Err(Damage::Order);
         }
-        Ok(expected)
+        let expected = shortest
+            + lengths.table
+            + lengths.runs * MANIFEST_ENTRY_LEN as u64
+            + lengths.tables * TABLE_ENTRY_LEN as u64
+            + lengths.catalog
+            + lengths.bounds
+            + lengths.metadata;
+        if found != expected {
+            return Err(Damage::Length { expected, found });
+        }
+        Ok(lengths)
     }
-}
-
-/// Refuses a manifest whose first bytes are not this format's: the magic
-/// number, then version 6 with known flags. Needs at least 16 bytes.
-pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
-    if bytes[..8] != MANIFEST_MAGIC {
-        return Err(Damage::BadMagic);
-    }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    if version != MANIFEST_VERSION || flags & !MANIFEST_METADATA != 0 {
-        return Err(Damage::Unsupported { version, flags });
-    }
-    Ok(())
 }
 
 impl Manifest {
@@ -311,22 +316,7 @@ impl Manifest {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, Damage> {
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let length = |expected| Damage::Length {
-            expected,
-            found: bytes.len() as u64,
-        };
-        if bytes.len() < 16 {
-            return Err(length((MANIFEST_HEADER_LEN + 4) as u64));
-        }
-        check_version(bytes)?;
-        if bytes.len() < MANIFEST_HEADER_LEN + 4 {
-            return Err(length((MANIFEST_HEADER_LEN + 4) as u64));
-        }
-        let lengths = Lengths::of(bytes);
-        let expected = lengths.file_len()?;
-        if bytes.len() as u64 != expected {
-            return Err(length(expected));
-        }
+        let lengths = Lengths::check(bytes, bytes.len() as u64)?;
         let body = bytes.len() - 4;
         if crc(&[&bytes[..body]]).to_le_bytes() != bytes[body..] {
             return Err(Damage::Checksum);
