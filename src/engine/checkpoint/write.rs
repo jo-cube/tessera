@@ -491,7 +491,8 @@ impl<'a> Commit<'a> {
     }
 
     /// Removes what neither this generation nor the one before it needs, once
-    /// the commit is durable.
+    /// the commit is durable. The removals are not synced: what a crash
+    /// brings back, the next commit removes.
     fn reclaim(&mut self, found: &[u64], previous: Option<&Manifest>) {
         let kept = std::iter::once(&self.manifest).chain(previous);
         let keep = kept.flat_map(Manifest::files).collect();
@@ -506,10 +507,6 @@ impl<'a> Commit<'a> {
             }
         }
         self.report.unreclaimed = failed;
-        for folder in Folder::ALL {
-            let _ = sync_dir(&folder.at(self.dir));
-        }
-        let _ = sync_dir(self.dir);
     }
 }
 
