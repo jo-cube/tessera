@@ -4,6 +4,11 @@
 //! limit, which the writer ceiling leaves out.
 //! Shared ownership returns an allocation only after its last user releases it,
 //! bounding idle capacity without constraining live data.
+//!
+//! Slack and diagnostic counts use relaxed operations. Each number has
+//! its own modification order, and none publishes the bytes it counts.
+//! The free list mutex hands storage to its next owner. The arena size
+//! is set before sharing the engine, so it needs no ordering of its own.
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -257,21 +262,21 @@ impl ChunkPool {
         }
     }
 
-    /// (free reserve bytes, checked-out bytes, reserve cap bytes).
-    #[cfg(test)]
+    /// Free bytes, checked-out bytes and the free cap. The ledger already
+    /// samples slack for engine statistics, so skip the partition walk.
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
-        let (reserve, in_use, cap, _) = self.accounting();
-        (reserve, in_use, cap)
-    }
-    /// Pool counters sampled separately, exact when the pool is idle.
-    pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
         let free = self.0.free.lock().unwrap_or_else(|e| e.into_inner()).len();
         (
             free * CHUNK_BYTES,
             self.0.ledger.checked_out(),
             self.reserve_limit(),
-            self.0.ledger.pool_slack(),
         )
+    }
+
+    /// Pool counters sampled separately, exact when the pool is idle.
+    pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
+        let (free, used, cap) = self.stats();
+        (free, used, cap, self.0.ledger.pool_slack())
     }
     #[cfg(test)]
     pub(crate) fn trim(&self) {
@@ -302,25 +307,7 @@ impl Chunk {
     }
 
     pub(crate) fn exact_parts(parts: &[&[u8]]) -> Self {
-        let bytes = parts.concat().into_boxed_slice();
-        Self {
-            bytes,
-            pool: Weak::new(),
-            used: 0,
-            slot: 0,
-            ledger: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_used(&mut self, used: usize) {
-        if used == self.used {
-            return;
-        }
-        if let Some(pool) = self.pool.upgrade() {
-            Self::update_slack(&pool, self.slot, self.used, used);
-        }
-        self.used = used;
+        Self::exact(parts.concat())
     }
 
     /// Updates used bytes using the caller's strong handle to this chunk's
@@ -331,17 +318,13 @@ impl Chunk {
         }
         debug_assert!(used <= self.bytes.len());
         debug_assert!(self.pool.ptr_eq(&Arc::downgrade(&pool.0)));
-        Self::update_slack(&pool.0, self.slot, self.used, used);
-        self.used = used;
-    }
-
-    fn update_slack(pool: &Pool, slot: usize, old: usize, new: usize) {
-        let counter = &pool.slots[slot].slack;
-        if new > old {
-            counter.fetch_sub(new - old, Ordering::Relaxed);
+        let counter = &pool.0.slots[self.slot].slack;
+        if used > self.used {
+            counter.fetch_sub(used - self.used, Ordering::Relaxed);
         } else {
-            counter.fetch_add(old - new, Ordering::Relaxed);
+            counter.fetch_add(self.used - used, Ordering::Relaxed);
         }
+        self.used = used;
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -506,10 +489,10 @@ mod tests {
             pool.accounting(),
             (0, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES)
         );
-        first.set_used(1000);
-        second.set_used(3000);
+        first.set_used_in(&pool, 1000);
+        second.set_used_in(&pool, 3000);
         assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 4000);
-        first.set_used(400);
+        first.set_used_in(&pool, 400);
         assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 3400);
         drop(first);
         assert_eq!(pool.accounting().3, CHUNK_BYTES - 3000);

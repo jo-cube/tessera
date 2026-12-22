@@ -212,7 +212,7 @@ impl Core {
 
     pub(super) fn usage_stats(&self, _shared: &SharedState) -> Usage {
         let mut usage = self.usage_all();
-        let (free, in_use, cap, _) = self.chunks.accounting();
+        let (free, in_use, cap) = self.chunks.stats();
         usage.pool_reserve = free;
         usage.pool_in_use = in_use;
         usage.pool_cap = cap;
