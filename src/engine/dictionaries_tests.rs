@@ -347,6 +347,7 @@ fn outrun_a_training(pause: bool) {
         ..Options::default()
     };
     let engine = Engine::in_memory(options).unwrap();
+    engine.core.waves.freeze_time();
     let space = engine.keyspace("data").unwrap();
     let (entered, ready) = sync_channel(0);
     let (release, resume) = sync_channel(0);

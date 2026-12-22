@@ -101,6 +101,8 @@ impl Pool {
                     mode: Mode::Working,
                     tail: Tail::Off,
                     alarm: None,
+                    #[cfg(test)]
+                    frozen_time: None,
                     stop: false,
                     status: worker::BackgroundStatus::default(),
                 }),
@@ -199,6 +201,8 @@ struct State {
     tail: Tail,
     /// The next time that a sleeping worker wakes up by itself.
     alarm: Option<Instant>,
+    #[cfg(test)]
+    frozen_time: Option<Instant>,
     /// The engine closes. Workers finish their piece and end, whatever the
     /// mode: a failure still has to reach whoever closes.
     stop: bool,
@@ -417,6 +421,10 @@ impl State {
 
     /// Whether a deadline comes before anyone wakes up.
     fn unwatched(&self) -> Option<Instant> {
+        #[cfg(test)]
+        if self.frozen_time.is_some() {
+            return None;
+        }
         let deadline = self.earliest_deadline()?;
         (self.alarm.is_none_or(|alarm| deadline < alarm)).then_some(deadline)
     }
@@ -760,6 +768,12 @@ impl Pool {
         s.verdict()
     }
 
+    /// Only explicit requests such as `quiet_now` may advance deadlines.
+    #[cfg(test)]
+    pub(super) fn freeze_time(&self) {
+        self.lock().frozen_time = Some(Instant::now());
+    }
+
     #[cfg(test)]
     pub(super) fn quiet_now(&self) {
         self.lock().quiet(None, None);
@@ -847,6 +861,8 @@ impl Pool {
     /// Takes on the most urgent task there is room for.
     fn choose(&self, core: &Core, s: &mut State, scratch: &mut catalog::Scratch) -> Option<Task> {
         let now = Instant::now();
+        #[cfg(test)]
+        let now = s.frozen_time.unwrap_or(now);
         if !s.deadlines.is_empty() || !s.tidies.is_empty() {
             let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
             s.quiet(Some(now), growing);
