@@ -452,7 +452,7 @@ struct Core {
     /// option is 0.
     blocks: Option<Arc<BlockCache>>,
     #[cfg(any(test, feature = "diagnostics"))]
-    resources: resources::Progress,
+    resources: stats::Progress,
     /// Writers that have waited at an ingest's gate.
     #[cfg(test)]
     ingest_gate_waits: std::sync::atomic::AtomicUsize,
@@ -600,7 +600,7 @@ impl Core {
                 Arc::new(BlockCache::new(bytes, max_block, &ledger))
             }),
             #[cfg(any(test, feature = "diagnostics"))]
-            resources: resources::Progress::default(),
+            resources: stats::Progress::default(),
             #[cfg(test)]
             ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
