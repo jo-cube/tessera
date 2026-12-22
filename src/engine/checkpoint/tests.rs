@@ -99,6 +99,44 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A refused generation is never replaced by the one before it, but the error
+/// says that this one is there, whichever file is damaged.
+#[test]
+fn an_error_about_damage_names_the_generation_before() {
+    let dir = Scratch::new("earlier-generation");
+    let dir = &dir.0;
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let named = |error: Error| {
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+        (error
+            .to_string()
+            .split_once(". The manifest of generation "))
+        .map(|(_, rest)| rest.split(' ').next().unwrap().to_owned())
+    };
+    for generation in 1..=3u64 {
+        engine.ks().put(b"key", &generation.to_le_bytes()).unwrap();
+        engine.checkpoint_to(dir).unwrap();
+        let (path, manifest) = committed(dir);
+        assert_eq!(manifest.generation, generation);
+        let earlier = (generation > 1).then(|| (generation - 1).to_string());
+        let table = Folder::Tables.path(dir, manifest.tables.last().unwrap().id);
+        for path in [table, path, dir.join(CURRENT)] {
+            let bytes = fs::read(&path).unwrap();
+            fs::write(&path, &bytes[1..]).unwrap();
+            let error = refused(dir, &Options::default());
+            assert_eq!(error.path(), Some(path.as_path()));
+            // Without CURRENT, the newest generation left is named.
+            let expected = if path.ends_with(CURRENT) {
+                Some(generation.to_string())
+            } else {
+                earlier.clone()
+            };
+            assert_eq!(named(error), expected, "{}", path.display());
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+}
+
 #[test]
 fn recovery_with_an_exhausted_run_counter_can_flush_and_checkpoint() {
     let dir = scratch("exhausted-run-counter");

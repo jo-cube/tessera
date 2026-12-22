@@ -687,9 +687,11 @@ fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine()
     let mut bytes = pristine.last().unwrap().1.clone();
     bytes[0] ^= 1;
     fs::write(&current, &bytes).unwrap();
+    // The committed generation is whole, so the error names it.
     assert_eq!(
         damage(&current),
-        "the file does not start with its magic number"
+        "the file does not start with its magic number. \
+         The manifest of generation 1 beside it is whole"
     );
     restore();
 

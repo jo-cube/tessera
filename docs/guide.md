@@ -480,7 +480,10 @@ checkpoint.
   (or starts empty if no `CURRENT` exists). It never falls back to an older
   generation. Recovery verifies lengths, checksums, frames, dictionaries,
   records, Bloom filter membership, sequence bounds and cross-run consistency
-  before starting workers. Invalid data gives `ErrorKind::Corruption`.
+  before starting workers. Invalid data gives `ErrorKind::Corruption`. The
+  message names the damaged file and, if the directory still has an earlier
+  generation with a whole manifest, that generation. Its data files are not
+  checked for this.
   File access and thread startup failures give `ErrorKind::Io`.
   Table records return as frozen cohorts for background flushing.
   The manifest must include a catalog. A missing catalog or unsupported

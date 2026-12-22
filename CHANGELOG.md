@@ -9,6 +9,13 @@ checkpoint was taken while workers were merging them. Such checkpoints
 now open with all their data, including those written by 0.7.0. The file
 format is unchanged.
 
+`Engine::open` now syncs the parent of every folder it creates, not only
+of the last one. Before, a power loss could remove a new store whose path
+had several missing folders, although its first checkpoint had succeeded.
+
+When `Engine::open` refuses a damaged checkpoint, the error now names the
+earlier generation in the directory, if its manifest is whole.
+
 ## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys

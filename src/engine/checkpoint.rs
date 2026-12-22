@@ -1,73 +1,35 @@
-//! Incremental checkpoints of immutable runs and unflushed memtables, with no
-//! re-encoding, recompression or flush.
+//! Checkpoints: the state at one sequence number, written to a directory and
+//! read back from it.
 //!
-//! In one section under every partition lock and the shared state lock, a
-//! checkpoint pins the runs, the frozen cohorts not yet published and a
-//! snapshot of each active table at one sequence ceiling. Later writes,
-//! flushes and compactions proceed while checkpoint files
-//! are written, outside those locks.
+//! A commit pins the state under every lock, which copies no record, and
+//! writes it while writers go on (`write.rs`). Its data files are shared by all
+//! generations and never change (`files.rs`, `tables.rs`). A generation has
+//! one file of its own, the [`Manifest`], which lists the data files it needs
+//! and holds the rest of the state. `CURRENT` names the committed generation.
 //!
-//! Each cohort carries an ID from the run-ID space, taken when its tables
-//! start as the active ones. A cohort's records go to table files
-//! (`tables/<32-hex-digit file ID>`, format in the `tables` module): a checkpoint lists the
-//! previous commit's files for each cohort still unflushed, if all are
-//! present at their lengths, and adds one file with the cohort's records
-//! whose sequence numbers lie above them, if any; otherwise it writes the
-//! cohort in full. A cohort published since is in the runs, so its files are
-//! no longer listed. Recovery loads every listed file, in manifest order, into
-//! one table per partition and freezes them as one cohort, which the flush
-//! worker publishes once it starts; records of keyspaces dropped before the
-//! ceiling are left out.
+//! A commit reaches the disk in this order:
 //!
-//! Layout: `runs/<32-hex-digit RunId>` holds the exact run chunks, followed
-//! by the little-endian Bloom words of the key filter, then of the prefix filter, the
-//! prefix filter rule's tag (`u64`, 0 for none),
-//! the key filter's length in bytes (`u32`) and a CRC-32 of everything after the run;
-//! `dicts/<16-hex-digit DictionaryId>`
-//! holds each referenced trained dictionary (format 1) with its CRC-32. The manifest records both
-//! lengths and a CRC-32 of the entire file. Filters use the fixed hash defined
-//! in `run/filter.rs`; recovery validates runs and filter membership (validating each
-//! persisted prefix filter against the rule decoded from its own tag), then
-//! restores the saved order. The catalog also names key streams and value backings in
-//! `runs/`. Key files include the encoded keys, restart index, filter
-//! tags and references to the value pages. Recovery validates each key
-//! and its page reference before installing any catalog.
-//! `ckpt-<20-digit generation>/MANIFEST` (manifest format 6; see [`Manifest`])
-//! records keyspaces, dictionary and filter rules, packed and waiting files,
-//! catalog order, unfinished work, tables, sequence ceiling and application metadata.
+//! 1. the data files that the directory lacks, folder by folder, each synced
+//!    before it gets its name;
+//! 2. the manifest in the new folder `ckpt-<20-digit generation>`;
+//! 3. `CURRENT.tmp`, renamed over `CURRENT`, which is the commit;
+//! 4. the removal of files that neither this generation nor the one before
+//!    it needs, once the rename is synced.
 //!
-//! Publication uses the LOCK/CURRENT protocol: sync every new run and table
-//! file, their directories, the manifest, its directory and the parent; write
-//! and sync CURRENT.tmp, rename over CURRENT (the commit point), then sync the
-//! parent. Only after that sync does GC remove files outside the union of the
-//! new and previous manifests. Before rename an error leaves the old commit intact;
-//! after rename a sync error retains both generations. A rename that reports
-//! an error is judged by reading CURRENT back: if it names the new
-//! generation, the commit stands and both generations are retained; if it
-//! cannot be read, the new generation is kept but reported as not committed,
-//! and the next commit reclaims it unless CURRENT names it. Atomic
-//! temporary run and table files prevent an interrupted write from becoming a
-//! reusable final file. A reused run file of the wrong length is rewritten from memory
-//! the same way; damage that keeps the length is found only by recovery.
+//! Every step is synced before the next. So a crash before the rename leaves
+//! `CURRENT` naming the previous generation, of which nothing has been
+//! touched, and a crash after it leaves a new generation that is complete.
+//! The next commit removes what is left over.
 //!
-//! LOCK is an advisory exclusive file lock, released on close or process exit.
-//! Recovery reads exactly CURRENT, with no fallback, and leaves checkpoint data
-//! unchanged. It may create LOCK when the lock file is absent.
-//! Durability assumes local POSIX rename and working file/directory fsync
-//! (Linux ext4/XFS); network filesystems and external writers are unsupported.
-//! Checksums detect damage rather than repairing it. CURRENT visibility after
-//! process death is tested; power-loss durability depends on the filesystem.
+//! Opening reads exactly the generation in `CURRENT`, checks every file and
+//! changes nothing (`recover.rs`). The writer runs the checks of the manifest
+//! and of the schedule in it before it commits, so that no commit replaces a
+//! generation that opens by one that does not.
 //!
-//! Run IDs combine a random process namespace and a monotonic counter. The
-//! counter is persisted and advanced on recovery; a fresh namespace after a
-//! restart also prevents collisions with abandoned or forked recovery branches.
-//! File names remain unchanged for recovered runs. A checkpoint retains one
-//! structural snapshot, but builds no additional copy of an existing run.
-//! Recovered memtables may exceed their budget: they hold what was unflushed
-//! at the ceiling, under the partition count of the opening engine.
-//! Each validator reads one packed file at a time. A memory limit selects
-//! a single validator and disables the waiting page cache during recovery.
-//! Application metadata is bounded at 16 MiB.
+//! This holds on a local POSIX file system on which syncing files and folders
+//! and renaming work as specified, with no other program changing the
+//! directory. [`lock`] keeps other engines out. Checksums find damage and
+//! cannot repair it.
 
 use crate::chunk::{ChunkPool, free_reserve};
 
@@ -120,8 +82,10 @@ const MANIFEST_METADATA: u32 = 1;
 const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_ENTRY_LEN: usize = 80;
 const TABLE_ENTRY_LEN: usize = 68;
-// Keep namespace and counter together, including when recovery advances the
-// counter to the end of its range. Rollover starts a fresh namespace.
+/// The namespace and the counter of new file IDs. The namespace is random and
+/// the counter is saved with each checkpoint, so that an ID is not given twice
+/// even if a copy of a directory goes its own way. A counter that runs out
+/// starts a fresh namespace.
 static RUN_IDS: Mutex<(Option<u64>, u64)> = Mutex::new((None, 1));
 
 pub(super) fn new_run_id() -> u128 {
@@ -139,8 +103,8 @@ pub(super) fn new_run_id() -> u128 {
 }
 
 /// What a committed checkpoint holds and the I/O performed for it.
-/// In a wave checkpoint the run counts and largest file include waiting
-/// key and value files separately. Records count their keys once.
+/// Run files are packed runs and the key files and value files of flushed
+/// records that are not packed yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckpointReport {
@@ -149,7 +113,7 @@ pub struct CheckpointReport {
     /// Every update through this sequence ceiling is included; later
     /// updates are excluded.
     pub last_seq: u64,
-    /// Physical records in runs and table files, including retained
+    /// Physical records in run and table files, including retained
     /// versions and tombstones.
     pub records: u64,
     /// Total referenced run files.
@@ -177,6 +141,25 @@ pub struct CheckpointReport {
 
 fn checkpoint_dir(dir: &Path, generation: u64) -> PathBuf {
     dir.join(format!("{PREFIX}{generation:020}"))
+}
+
+/// Generations of the `ckpt-*` directories present.
+fn generations(dir: &Path) -> Result<Vec<u64>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).map_err(write_error(dir))? {
+        let entry = entry.map_err(write_error(dir))?;
+        let name = entry.file_name();
+        let Some(digits) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
+            continue;
+        };
+        if digits.len() == 20
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(generation) = digits.parse()
+        {
+            found.push(generation);
+        }
+    }
+    Ok(found)
 }
 
 fn crc(parts: &[&[u8]]) -> u32 {

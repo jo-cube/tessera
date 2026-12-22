@@ -162,11 +162,12 @@ impl Engine {
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for invalid options (checked before touching
-    /// `dir`) or a checkpoint from a different storage layout.
-    /// Wave recovery can return [`ErrorKind::MemoryLimit`] if the catalog
-    /// and recovery buffers exceed the limit.
+    /// `dir`);
+    /// [`ErrorKind::MemoryLimit`] if the checkpoint and the buffers to read
+    /// it do not fit the memory limit;
     /// [`ErrorKind::Locked`] if another engine or process holds the lock;
-    /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks;
+    /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks or has
+    /// a format this version does not read;
     /// [`ErrorKind::Io`] if the directory or a file cannot be read or a
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.

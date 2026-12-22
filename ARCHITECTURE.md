@@ -453,11 +453,13 @@ not fit.
 A checkpoint flushes nothing. In one section under every partition lock and
 the shared state lock it pins the runs, the frozen cohorts not yet published
 and a view of each active table at one sequence ceiling, then writes
-files outside those locks. Packed files have stable `u128` IDs, so later
-checkpoints can reuse the same backing even when visible ranges change.
-Each file holds run bytes, key and prefix filter words, the prefix rule's
-tag, the key filter length and a CRC-32. A `SegmentsUpTo` filter starts
-with an eight-byte mask of retained prefix depths. Memtable records go to table files. Each cohort has a `u128` ID
+files outside those locks. A data file is named by its ID and never
+changes, so later checkpoints reuse it, even when the visible range of a run
+does change. [`files.rs`](src/engine/checkpoint/files.rs) describes
+the three kinds: dictionaries, runs with their filters or waiting keys and
+values, and tables.
+
+Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
 unflushed cohort, a checkpoint lists the previous commit's table files of that
 cohort (if all are present at their lengths; otherwise it writes the cohort
@@ -467,11 +469,10 @@ and the distance back from the file's sequence ceiling. Larger lengths or
 distances use a full sixteen-byte header. Once the cohort publishes, the
 next checkpoint references its runs and omits its table files.
 
-The [writer](src/engine/checkpoint/write.rs) syncs new data files and
-their directories, then the manifest, generation directory and parent.
-It writes and syncs `CURRENT.tmp`, renames it over `CURRENT` and syncs the
-parent again. Only then can it collect files outside the union of the
-new and previous manifests. Recovery follows `CURRENT` exclusively.
+The [module's introduction](src/engine/checkpoint.rs) gives the order in which
+a commit reaches the disk and why a crash at any point leaves a directory
+that opens. The writer decodes its own manifest with the code that opening
+uses before it commits.
 
 For validation and failure handling see [recovery](src/engine/checkpoint/recover.rs)
 and the [durability guide](docs/guide.md#durability-checkpoints-and-recovery).

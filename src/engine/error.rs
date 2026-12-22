@@ -21,7 +21,8 @@ pub enum ErrorKind {
     /// limits, invalid [`KeyspaceOptions`](crate::KeyspaceOptions), or a
     /// keyspace this engine cannot create.
     InvalidInput,
-    /// Writer admission found no memory it can reclaim for this write.
+    /// Writer admission found no memory it can reclaim for this write, or a
+    /// checkpoint being opened does not fit the memory limit.
     MemoryLimit,
     /// The keyspace was dropped.
     KeyspaceDropped,
@@ -104,7 +105,12 @@ impl Error {
     /// Records that a checkpoint is committed although it failed.
     pub(super) fn with_committed(mut self, report: CheckpointReport) -> Self {
         self.inner.committed = Some(report);
-        self.inner.message += ", after CURRENT was replaced";
+        self.with_note(", after CURRENT was replaced")
+    }
+
+    /// Adds `note` to the end of the message.
+    pub(super) fn with_note(mut self, note: &str) -> Self {
+        self.inner.message += note;
         self
     }
 

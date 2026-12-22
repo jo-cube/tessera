@@ -1,4 +1,5 @@
-//! Committing checkpoints: run files, manifests, CURRENT and reclamation.
+//! Committing a checkpoint: the pinned state, the files, `CURRENT`, and the
+//! removal of what is no longer needed.
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
@@ -13,9 +14,9 @@ use crate::run::waiting::persist::Object;
 pub(super) enum Step {
     /// The state is pinned and writers continue.
     Pinned,
-    /// A file of `runs` is written under its temporary name.
+    /// A data file is written under its temporary name.
     FileWritten,
-    /// A file of `runs` has its final name.
+    /// A data file has its final name.
     FileNamed,
     /// The manifest is synced, the directories that lead to it are not.
     Manifest,
@@ -50,12 +51,6 @@ pub(super) fn reached(step: Step) -> io::Result<()> {
     })
 }
 
-/// The generation CURRENT in `dir` names, or `None` if it cannot be read.
-fn current_generation(dir: &Path) -> Option<u64> {
-    let bytes = read_exactly(&dir.join(CURRENT), CURRENT_LEN as u64).ok()?;
-    decode_current(&bytes).ok()
-}
-
 /// Removes what a commit that did not reach the rename holds for itself. Its
 /// data files stay: the next attempt reuses them or removes them.
 fn discard(dir: &Path, generation: u64) {
@@ -63,25 +58,6 @@ fn discard(dir: &Path, generation: u64) {
         let _ = fs::remove_file(dir.join(CURRENT_TMP));
         let _ = fs::remove_dir_all(checkpoint_dir(dir, generation));
     }
-}
-
-/// Generations of the `ckpt-*` directories present.
-fn generations(dir: &Path) -> Result<Vec<u64>> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(dir).map_err(write_error(dir))? {
-        let entry = entry.map_err(write_error(dir))?;
-        let name = entry.file_name();
-        let Some(digits) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
-            continue;
-        };
-        if digits.len() == 20
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(generation) = digits.parse()
-        {
-            found.push(generation);
-        }
-    }
-    Ok(found)
 }
 
 /// One keyspace of a checkpoint image.
@@ -267,9 +243,8 @@ impl<'a> Commit<'a> {
         self.manifest()
     }
 
-    /// Puts data file `id` in `folder`: the one there if its
-    /// length is that of the `known` stamp, else a new one from `fill`, which
-    /// returns its stamp.
+    /// Puts data file `id` in `folder`: the one there if its length is that of
+    /// the `known` stamp, else a new one from `fill`, which returns its stamp.
     fn file(
         &mut self,
         folder: Folder,
@@ -558,7 +533,7 @@ impl Core {
             // stays and is reported as not committed, and the next commit
             // removes it unless CURRENT names it.
             let failed = write_error(dir)(error);
-            return Err(match current_generation(dir) {
+            return Err(match current_generation(dir).ok().flatten() {
                 Some(named) if named == generation => {
                     let _ = sync_dir(dir);
                     failed.with_committed(commit.report)

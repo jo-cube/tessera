@@ -13,6 +13,10 @@ pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 /// numbers continue after its ceiling. Returns `None` if nothing has been
 /// committed there.
 pub(in crate::engine) fn recover(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
+    open_current(dir, options).map_err(|error| name_earlier(dir, options.memory_limit, error))
+}
+
+fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     let Some((path, manifest)) = committed_manifest(dir, options.memory_limit)? else {
         return Ok(None);
     };
@@ -359,19 +363,30 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
     }
 }
 
-/// The manifest CURRENT names in `dir`, and its path, or `None` if `dir` has
-/// no CURRENT. One that would take more than `limit` bytes to load is refused
-/// before it is read.
+/// The generation CURRENT names in `dir`, or `None` if `dir` has no CURRENT.
+pub(super) fn current_generation(dir: &Path) -> Result<Option<u64>> {
+    let path = dir.join(CURRENT);
+    if !path.try_exists().map_err(read_error(&path))? {
+        return Ok(None);
+    }
+    let bytes = read_exactly(&path, CURRENT_LEN as u64)?;
+    let generation = decode_current(&bytes).map_err(|damage| corrupt(&path, damage))?;
+    Ok(Some(generation))
+}
+
+/// The manifest of the generation CURRENT names, and its path.
 pub(super) fn committed_manifest(
     dir: &Path,
     limit: Option<usize>,
 ) -> Result<Option<(PathBuf, Manifest)>> {
-    let current = dir.join(CURRENT);
-    if !current.try_exists().map_err(read_error(&current))? {
-        return Ok(None);
-    }
-    let bytes = read_exactly(&current, CURRENT_LEN as u64)?;
-    let generation = decode_current(&bytes).map_err(|damage| corrupt(&current, damage))?;
+    current_generation(dir)?
+        .map(|generation| read_manifest(dir, generation, limit))
+        .transpose()
+}
+
+/// The manifest of `generation`, and its path. One that would take more than
+/// `limit` bytes to load is refused before it is read.
+fn read_manifest(dir: &Path, generation: u64, limit: Option<usize>) -> Result<(PathBuf, Manifest)> {
     let path = checkpoint_dir(dir, generation).join(MANIFEST);
     let file = File::open(&path).map_err(read_error(&path))?;
     let found = file.metadata().map_err(read_error(&path))?.len();
@@ -395,7 +410,26 @@ pub(super) fn committed_manifest(
         let damage = Damage::Inconsistent("CURRENT names another generation than the manifest");
         return Err(corrupt(&path, damage));
     }
-    Ok(Some((path, manifest)))
+    Ok((path, manifest))
+}
+
+/// Adds to an error about damage which earlier generation is left, so that
+/// nobody takes the whole directory for lost. A commit keeps one.
+fn name_earlier(dir: &Path, limit: Option<usize>, error: Error) -> Error {
+    if error.kind() != ErrorKind::Corruption {
+        return error;
+    }
+    let refused = current_generation(dir).ok().flatten();
+    let earlier = (generations(dir).unwrap_or_default().into_iter())
+        .filter(|&generation| refused.is_none_or(|refused| generation < refused))
+        .filter(|&generation| read_manifest(dir, generation, limit).is_ok())
+        .max();
+    match earlier {
+        Some(generation) => error.with_note(&format!(
+            ". The manifest of generation {generation} beside it is whole"
+        )),
+        None => error,
+    }
 }
 
 pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<()> {

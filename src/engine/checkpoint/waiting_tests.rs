@@ -185,5 +185,5 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     fs::write(&path, image.encode().unwrap()).unwrap();
     let error = refused(&dir.0, &Options::default());
     assert_eq!(error.path(), Some(path.as_path()));
-    assert!(error.to_string().ends_with(&Damage::ORDER.to_string()));
+    assert!(error.to_string().contains(&Damage::ORDER.to_string()));
 }
